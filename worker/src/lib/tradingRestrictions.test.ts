@@ -70,8 +70,8 @@ assert(
 assert(
   source.includes('function reconcileStatements') &&
     source.includes("end_date = date(?, '-1 day')") &&
-    source.includes('await reconcileOfficialRestrictions') &&
-    source.includes("if (result.status === 'rejected')") &&
+    source.includes('reconcileOfficialRestrictions(') &&
+    source.includes("if ('error' in outcome)") &&
     !source.includes('if (!symbols.length) return'),
   'a parsed empty official snapshot still closes prior attention rows, but a failed feed never reconciles',
 )

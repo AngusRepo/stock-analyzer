@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { captureL4AccountContext } from './l4AccountContext'
+import { resolveConfirmedHaltedHoldings } from './haltedHoldings'
 import { finalizeSinglePlan } from './premarketSinglePlan'
 import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
 import { storeL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
@@ -12,9 +13,12 @@ import { withPaperExecutionScope } from './paperExecutionScope'
 import {
   loadTradingRestrictionBuckets,
   OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY,
+  PREMARKET_OFFICIAL_RESTRICTION_SOURCE_TIMEOUT_MS,
   PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
+  PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS,
   refreshPremarketOfficialRestrictions,
 } from './tradingRestrictions'
+import { getPrevTradingDay } from './paperMarketData'
 import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
@@ -496,7 +500,10 @@ test('Card #973 AC3: empty restriction list produces bit-for-bit identical accou
 // ─── SPEC #1: Live pre-account refresh + bucket load executes strictly BEFORE reading account tables ───
 test('Card #973 SPEC #1: live premarket refresh & loadTradingRestrictionBuckets run strictly before reading paper account state', async () => {
   const todayTw = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
-  const { f } = seedGreenAccountFixture({ signalDate: todayTw, tradeDate: todayTw, dailyPlanOwner: 'premarket_once_v1' })
+  const probe = l4NativeFixture()
+  const prevTradingDay = await getPrevTradingDay(probe.env.DB, probe.env.KV, todayTw)
+  probe.close()
+  const { f } = seedGreenAccountFixture({ signalDate: prevTradingDay, tradeDate: todayTw, dailyPlanOwner: 'premarket_once_v1' })
   try {
     const events: string[] = []
     const origPaperPrepare = f.env.PAPER_DB.prepare.bind(f.env.PAPER_DB)
@@ -514,7 +521,7 @@ test('Card #973 SPEC #1: live premarket refresh & loadTradingRestrictionBuckets 
       return origMarketPrepare(sql)
     }
 
-    // Run UNSCOPED (production Worker path: scopedPaperAccountId() === null) with mocked global fetch.
+    // Run UNSCOPED (production Worker morning path: scopedPaperAccountId() === null, signalDate !== todayTw) with mocked global fetch.
     const account = await withMockedGlobalFetch(async (input) => {
       const urlStr = String(input)
       events.push('official_refresh_fetch:' + new URL(urlStr).pathname)
@@ -524,7 +531,7 @@ test('Card #973 SPEC #1: live premarket refresh & loadTradingRestrictionBuckets 
         twseHaltSymbols: [],
         tpexHaltSymbols: [],
       })
-    }, () => captureL4AccountContext(f.env, todayTw))
+    }, () => captureL4AccountContext(f.env, prevTradingDay))
 
     assert.equal(account.complete, true)
     assert.ok(account.forbidden_buys.includes('8932'), `live pre-account TPEX disposition must land in forbidden_buys: ${JSON.stringify(account.forbidden_buys)}`)
@@ -548,8 +555,11 @@ test('Card #973 SPEC #1: live premarket refresh & loadTradingRestrictionBuckets 
 // ─── AC4 + SPEC #4 & #5: Refresh timeout cap & fail-open behavior ───
 test('Card #973 AC4 & SPEC #4/#5: refresh timeout respects wall-clock cap (both AbortSignal-aware and signal-ignoring hangs) and fails open', async () => {
   const todayTw = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const probe = l4NativeFixture()
+  const prevTradingDay = await getPrevTradingDay(probe.env.DB, probe.env.KV, todayTw)
+  probe.close()
   for (const mode of ['respects_abort', 'ignores_abort', 'http_503'] as const) {
-    const { f } = seedGreenAccountFixture({ signalDate: todayTw, tradeDate: todayTw, dailyPlanOwner: 'premarket_once_v1' })
+    const { f } = seedGreenAccountFixture({ signalDate: prevTradingDay, tradeDate: todayTw, dailyPlanOwner: 'premarket_once_v1' })
     const danglingTimers: Array<ReturnType<typeof setTimeout>> = []
     try {
       // Seed an existing cached restriction in D1 so we verify fail-open STILL preserves cached restrictions.
@@ -572,7 +582,7 @@ test('Card #973 AC4 & SPEC #4/#5: refresh timeout respects wall-clock cap (both 
             }, { once: true })
           }
         })
-      }, () => captureL4AccountContext(f.env, todayTw, { restrictionRefreshTimeoutMs: 180 }))
+      }, () => captureL4AccountContext(f.env, prevTradingDay, { restrictionRefreshTimeoutMs: 180 }))
       const elapsedMs = Date.now() - started
 
       assert.equal(account.complete, true, `${mode}: account capture must still complete fail-open`)
@@ -584,6 +594,8 @@ test('Card #973 AC4 & SPEC #4/#5: refresh timeout respects wall-clock cap (both 
     }
   }
   assert.equal(PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS, 12_000)
+  assert.equal(PREMARKET_OFFICIAL_RESTRICTION_SOURCE_TIMEOUT_MS, 8_000)
+  assert.equal(PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS, 30 * 60_000)
 })
 
 test('Card #973 SPEC #4: refreshPremarketOfficialRestrictions reports timedOut=true within cap on hang', async () => {
@@ -750,6 +762,374 @@ test('Card #973 AC5: sealed private-research replay makes 0 external HTTP calls 
     assert.equal(frozenFetchCalls, 0, 'sealed replay must make 0 fetchFrozen calls')
     assert.equal(globalFetchCalls, 0, 'sealed replay must make 0 global fetch calls')
   } finally {
+    f.close()
+  }
+})
+
+function wrapD1WithLatency(db: D1Database, delayMs: number, onWrite?: (sql: string) => void): D1Database {
+  const sleep = () => new Promise<void>((resolve) => setTimeout(resolve, delayMs))
+  const wrapStmt = (stmt: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    const proxy: any = {
+      bind: (...args: unknown[]) => wrapStmt(stmt.bind(...args), sql),
+      first: async (...args: unknown[]) => {
+        await sleep()
+        return (stmt.first as any)(...args)
+      },
+      all: async () => {
+        await sleep()
+        return stmt.all()
+      },
+      run: async () => {
+        await sleep()
+        onWrite?.(sql)
+        return stmt.run()
+      },
+      raw: async (...args: unknown[]) => {
+        await sleep()
+        return (stmt.raw as any)(...args)
+      },
+      __rawStmt: stmt,
+      __sql: sql,
+    }
+    return proxy as D1PreparedStatement
+  }
+  return {
+    prepare: (sql: string) => wrapStmt(db.prepare(sql), sql),
+    batch: async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      await sleep()
+      for (const s of stmts as any[]) {
+        if (typeof s?.__sql === 'string') onWrite?.(s.__sql)
+      }
+      return db.batch<T>(stmts.map((s: any) => s?.__rawStmt ?? s))
+    },
+    exec: async (sql: string) => {
+      await sleep()
+      onWrite?.(sql)
+      return db.exec(sql)
+    },
+    dump: () => (db as any).dump?.(),
+    withSession: (db as any).withSession?.bind(db),
+  } as D1Database
+}
+
+// ─── CR r1 F1: One stalling source (TWSE halt) with 50ms D1 latency must NOT drop fast healthy source (TPEX disposal) ───
+test('Card #973 CR r1 F1: stalling TWSE halt + 50ms D1 latency still writes & blocks fast TPEX disposal in both captureL4AccountContext and finalizeSinglePlan', async () => {
+  const todayTw = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const probe = l4NativeFixture()
+  const prevTradingDay = await getPrevTradingDay(probe.env.DB, probe.env.KV, todayTw)
+  probe.close()
+  const timers: Array<ReturnType<typeof setTimeout>> = []
+  const seedOpenHaltAndUniverse = (f: ReturnType<typeof l4NativeFixture>, S: string) => {
+    f.sqls.market.prepare(`
+      INSERT INTO canonical_trading_restrictions
+        (symbol, restriction_type, source, source_date, start_date, end_date, active, lineage_json)
+      VALUES
+        ('9136', 'halted', 'official.twse_halt', '2026-08-01', '2026-08-01', NULL, 1, '{}'),
+        ('8111', 'halted', 'official.tpex_halt', '2026-08-15', '2026-08-15', NULL, 1, '{}')
+    `).run()
+    f.sqls.market.prepare(`
+      INSERT OR IGNORE INTO canonical_market_daily (stock_id, date, close, volume, source)
+      VALUES ('9136', ?, 10, 0, 'finlab.price'), ('8111', ?, 20, 0, 'finlab.price'), ('8932', ?, 50, 1000, 'finlab.price')
+    `).run(S, S, S)
+  }
+
+  // Part 1: captureL4AccountContext (pre-L4, unscoped production Worker path)
+  {
+    const { f, S, T } = seedGreenAccountFixture({ signalDate: prevTradingDay, tradeDate: todayTw, dailyPlanOwner: 'premarket_once_v1' })
+    try {
+      seedOpenHaltAndUniverse(f, S)
+      let tpexWriteElapsedMs: number | null = null
+      let twseAbortElapsedMs: number | null = null
+      const t0 = Date.now()
+      f.env.MARKET_DB = wrapD1WithLatency(f.env.MARKET_DB, 50, (sql) => {
+        if (tpexWriteElapsedMs === null && /INSERT INTO canonical_trading_restrictions/i.test(sql)) {
+          tpexWriteElapsedMs = Date.now() - t0
+        }
+      })
+
+      const account = await withMockedGlobalFetch(async (input, init) => {
+        const urlStr = String(input)
+        const parsed = new URL(urlStr)
+        if (parsed.hostname === 'www.twse.com.tw' && parsed.pathname === '/rwd/zh/afterTrading/TWTAWU') {
+          return new Promise<Response>((resolve, reject) => {
+            const t = setTimeout(() => resolve(new Response('late', { status: 200 })), 10_000)
+            timers.push(t)
+            init?.signal?.addEventListener('abort', () => {
+              clearTimeout(t)
+              twseAbortElapsedMs = Date.now() - t0
+              reject(init.signal!.reason ?? new DOMException('The operation was aborted', 'TimeoutError'))
+            }, { once: true })
+          })
+        }
+        return buildOfficialResponse(urlStr, {
+          tradeDate: T,
+          tpexPunishSymbols: ['8932'],
+          tpexHaltSymbols: [],
+        })
+      }, () => captureL4AccountContext(f.env, S, { restrictionRefreshTimeoutMs: 1_000 }))
+      const totalElapsedMs = Date.now() - t0
+
+      assert.equal(account.complete, true)
+      assert.ok(account.forbidden_buys.includes('8932'), `captureL4AccountContext must block newly arrived 8932 even when TWSE halt stalls: ${JSON.stringify(account.forbidden_buys)}`)
+      assert.ok(tpexWriteElapsedMs !== null && twseAbortElapsedMs !== null, `expected immediate write (${tpexWriteElapsedMs}ms) before TWSE halt abort (${twseAbortElapsedMs}ms)`)
+      assert.ok(tpexWriteElapsedMs! < twseAbortElapsedMs!, `fast TPEX disposal must write to D1 immediately (${tpexWriteElapsedMs}ms) before stalling TWSE halt times out (${twseAbortElapsedMs}ms)`)
+      assert.ok(totalElapsedMs < 2_000, `expected bounded wall-clock completion, got ${totalElapsedMs}ms`)
+
+      const status = JSON.parse(f.kvs.get(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY) ?? 'null')
+      assert.ok(status?.source_failed_at?.['official.twse_halt'], 'stalling TWSE halt must record source_failed_at promptly for 5m negative cache')
+      assert.equal(status?.source_dates?.['official.tpex_punish'], T, 'healthy TPEX disposal must record today source_date')
+    } finally {
+      f.close()
+    }
+  }
+
+  // Part 2: finalizeSinglePlan (post-L4 safety net at 07:29 TW, signal-ignoring stalling TWSE halt + 50ms D1 latency)
+  {
+    const { f, S, T, l3, modelChecksum } = seedGreenAccountFixture({ dailyPlanOwner: 'premarket_once_v1' })
+    try {
+      seedOpenHaltAndUniverse(f, S)
+      const plan = await seedAndStoreSyntheticL4Plan(f, {
+        signalDate: S,
+        tradeDate: T,
+        l3,
+        modelChecksum,
+        targets: {
+          '8932': { weight: 0.179, current_weight: 0, locked: false },
+          '2330': { weight: 0.179, current_weight: 0, locked: false },
+        },
+      })
+      f.env.MARKET_DB = wrapD1WithLatency(f.env.MARKET_DB, 50)
+      f.ports.nowMs = Date.parse(`${T}T07:29:00+08:00`)
+      f.ports.fetchFrozen = async (input) => {
+        const urlStr = String(input)
+        const parsed = new URL(urlStr)
+        if (parsed.hostname === 'www.twse.com.tw' && parsed.pathname === '/rwd/zh/afterTrading/TWTAWU') {
+          return new Promise<Response>((resolve) => {
+            timers.push(setTimeout(() => resolve(new Response('late', { status: 200 })), 10_000))
+          })
+        }
+        return buildOfficialResponse(urlStr, {
+          tradeDate: T,
+          tpexPunishSymbols: ['8932'],
+          tpexHaltSymbols: [],
+        })
+      }
+
+      await withPaperExecutionScope(f.ports, async () => {
+        const fin = await finalizeSinglePlan(
+          f.env,
+          T,
+          { plan_id: plan.plan_id, signal_date: S, context_hash: 'f'.repeat(64) },
+          { restrictionRefreshTimeoutMs: 1_000 },
+        )
+        assert.equal(fin.ready, true)
+        const execPlan = await readL4ExecutionPlan(f.env, undefined, T)
+        assert.equal(execPlan?.execution_review?.weights['8932'], 0, 'finalizeSinglePlan must zero newly arrived 8932 even when TWSE halt stalls')
+        assert.equal(execPlan?.execution_review?.weights['2330'], 0.179)
+      })
+      const status = JSON.parse(f.kvs.get(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY) ?? 'null')
+      assert.ok(status?.source_failed_at?.['official.twse_halt'], 'finalizeSinglePlan stalling TWSE halt must record source_failed_at promptly')
+    } finally {
+      for (const t of timers) clearTimeout(t)
+      f.close()
+    }
+  }
+})
+
+// ─── CR r1 F2: Retry after finalization with advancing clock + new restricted symbol returns finalized plan cleanly ───
+test('Card #973 CR r1 F2: finalizeSinglePlan retry in separate scope after clock advance with new restricted symbol returns existing finalized plan without daily_plan_unpublished_cap', async () => {
+  const { f, S, T, l3, modelChecksum } = seedGreenAccountFixture({ dailyPlanOwner: 'premarket_once_v1' })
+  try {
+    const plan = await seedAndStoreSyntheticL4Plan(f, {
+      signalDate: S,
+      tradeDate: T,
+      l3,
+      modelChecksum,
+      targets: {
+        '2330': { weight: 0.179, current_weight: 0, locked: false },
+        '2454': { weight: 0.179, current_weight: 0, locked: false },
+      },
+    })
+    const input = { plan_id: plan.plan_id, signal_date: S, context_hash: 'f'.repeat(64) }
+
+    // Call 1 at 07:29 TW: 2330 is NOT restricted -> finalize seals and persists review with 2330=0.179.
+    let call1Fetches = 0
+    f.ports.nowMs = Date.parse(`${T}T07:29:00+08:00`)
+    f.ports.fetchFrozen = async (urlInput) => {
+      call1Fetches += 1
+      return buildOfficialResponse(String(urlInput), {
+        tradeDate: T,
+        tpexPunishSymbols: [],
+        twseHaltSymbols: [],
+        tpexHaltSymbols: [],
+      })
+    }
+    const fin1 = (await withPaperExecutionScope({ ...f.ports }, () =>
+      finalizeSinglePlan(f.env, T, input),
+    )).result
+    assert.equal(fin1.ready, true)
+    assert.equal(call1Fetches, 3)
+
+    // Call 2 at 07:31 TW (SEPARATE withPaperExecutionScope so paperExecutionNow() advances >60s!):
+    // Wire now reports 2330 as newly restricted on TPEX disposal.
+    let call2Fetches = 0
+    f.ports.nowMs = Date.parse(`${T}T07:31:00+08:00`)
+    f.ports.fetchFrozen = async (urlInput) => {
+      call2Fetches += 1
+      return buildOfficialResponse(String(urlInput), {
+        tradeDate: T,
+        tpexPunishSymbols: ['2330'],
+        twseHaltSymbols: [],
+        tpexHaltSymbols: [],
+      })
+    }
+    const fin2 = (await withPaperExecutionScope({ ...f.ports }, () =>
+      finalizeSinglePlan(f.env, T, input),
+    )).result
+
+    assert.deepEqual(fin2, fin1, 'retry after finalization must return identical finalized receipt without throwing daily_plan_unpublished_cap')
+    assert.equal(call2Fetches, 0, 'already-finalized retry must make 0 external official restriction fetches')
+    const execPlan = (await withPaperExecutionScope({ ...f.ports }, () => readL4ExecutionPlan(f.env, undefined, T))).result
+    assert.equal(execPlan?.execution_review?.weights['2330'], 0.179, 'existing finalized weights must remain intact')
+  } finally {
+    f.close()
+  }
+})
+
+// ─── Claude 12/26 Ruling #1: Evening call (signalDate === todayTw) skips restriction refresh & load ───
+test('Card #973 Claude 12/26 ruling #1: evening captureL4AccountContext (signalDate === todayTw) skips official restriction refresh and bucket load', async () => {
+  const { f, T } = seedGreenAccountFixture({ signalDate: '2026-09-14', tradeDate: '2026-09-14', dailyPlanOwner: 'premarket_once_v1' })
+  try {
+    // Seed a held stock and a non-held active disposition in D1, with empty refresh_status (stale).
+    f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market,sector) VALUES(1,'2330','TSMC','TWSE','半導體')")
+    f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close) VALUES(1,?,100)').run(T)
+    f.sqls.paper.prepare(
+      "INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_date,entry_price) VALUES(1,'2330','TSMC',1000,100,'2026-09-01',100)",
+    ).run()
+    f.sqls.market.prepare(`
+      INSERT INTO canonical_trading_restrictions
+        (symbol, restriction_type, source, source_date, start_date, end_date, active, lineage_json)
+      VALUES ('8932', 'disposition', 'official.tpex_punish', ?, ?, ?, 1, '{}')
+    `).run(T, T, T)
+
+    let fetchCalls = 0
+    let restrictionBucketReads = 0
+    const origMarketPrepare = f.env.MARKET_DB.prepare.bind(f.env.MARKET_DB)
+    f.env.MARKET_DB.prepare = (sql: string) => {
+      if (/\brestriction_sources\b/i.test(sql)) {
+        restrictionBucketReads += 1
+      }
+      return origMarketPrepare(sql)
+    }
+    f.ports.nowMs = Date.parse(`${T}T18:30:00+08:00`)
+    f.ports.fetchFrozen = async () => {
+      fetchCalls += 1
+      throw new Error('evening_account_read_must_not_refresh_restrictions')
+    }
+
+    const account = (await withPaperExecutionScope(f.ports, () =>
+      captureL4AccountContext(f.env, T, { refreshOfficialRestrictions: true }),
+    )).result
+
+    assert.equal(account.complete, true)
+    assert.equal(account.holdings.length, 1)
+    assert.equal(account.holdings[0].symbol, '2330')
+    assert.equal(fetchCalls, 0, 'evening signalDate === todayTw must trigger 0 restriction refresh fetches')
+    assert.equal(restrictionBucketReads, 0, 'evening signalDate === todayTw must skip loadTradingRestrictionBuckets D1 reads')
+    assert.ok(!account.forbidden_buys.includes('8932'), 'evening call must not load non-held restrictions')
+  } finally {
+    f.close()
+  }
+})
+
+// ─── Claude 12/26 Ruling #2: Pre-L4 30-minute staleness TTL catches new symbol after post-midnight 00:30 fetch ───
+test('Card #973 Claude 12/26 ruling #2: post-midnight 00:30 fetch does NOT mask 07:20 pre-L4 refresh (30m TTL catches new symbol)', async () => {
+  const { f, S, T } = seedGreenAccountFixture({ dailyPlanOwner: 'premarket_once_v1' })
+  try {
+    // Seed 00:30 TW post-midnight refresh status for tradeDate T (only 6h50m before 07:20 -> would have been skipped under 12h TTL!).
+    const midnightFetchIso = `${T}T00:30:00+08:00`
+    f.kvs.set(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY, JSON.stringify({
+      status: 'success',
+      trade_date: T,
+      source_dates: {
+        'official.tpex_punish': T,
+        'official.twse_halt': T,
+        'official.tpex_halt': T,
+      },
+      source_succeeded_at: {
+        'official.tpex_punish': midnightFetchIso,
+        'official.twse_halt': midnightFetchIso,
+        'official.tpex_halt': midnightFetchIso,
+      },
+      checked_at: midnightFetchIso,
+    }))
+    f.kvs.set('market:trading_restrictions:checked_at', midnightFetchIso)
+
+    // 07:20 TW morning captureL4AccountContext (separate scope, signalDate S !== T).
+    let fetchCalls = 0
+    f.ports.nowMs = Date.parse(`${T}T07:20:00+08:00`)
+    f.ports.fetchFrozen = async (urlInput) => {
+      fetchCalls += 1
+      return buildOfficialResponse(String(urlInput), {
+        tradeDate: T,
+        tpexPunishSymbols: ['8932'],
+        twseHaltSymbols: [],
+        tpexHaltSymbols: [],
+      })
+    }
+
+    const acct0720 = (await withPaperExecutionScope({ ...f.ports }, () =>
+      captureL4AccountContext(f.env, S, { refreshOfficialRestrictions: true }),
+    )).result
+    assert.equal(acct0720.complete, true)
+    assert.equal(fetchCalls, 3, '07:20 pre-L4 read must refresh all 3 sources (>30m since 00:30 fetch)')
+    assert.ok(acct0720.forbidden_buys.includes('8932'), 'newly arrived 8932 must enter forbidden_buys at 07:20')
+
+    // 07:25 TW retry (5 minutes later, within 30m TTL) must make 0 additional fetches.
+    f.ports.nowMs = Date.parse(`${T}T07:25:00+08:00`)
+    const acct0725 = (await withPaperExecutionScope({ ...f.ports }, () =>
+      captureL4AccountContext(f.env, S, { refreshOfficialRestrictions: true }),
+    )).result
+    assert.equal(fetchCalls, 3, '07:25 retry within 30m TTL must not re-fetch')
+    assert.ok(acct0725.forbidden_buys.includes('8932'))
+  } finally {
+    f.close()
+  }
+})
+
+// ─── CR r1 Suggestion #4: haltedHoldings.ts stale-halt refresh uses bounded timeout cap ───
+test('Card #973 CR r1 suggestion #4: resolveConfirmedHaltedHoldings bounds stale halt refresh timeout instead of stacking unbounded waits', async () => {
+  const { f, S, T } = seedGreenAccountFixture({ dailyPlanOwner: 'premarket_once_v1' })
+  const timers: Array<ReturnType<typeof setTimeout>> = []
+  try {
+    f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market) VALUES(1,'2330','TSMC','TWSE')")
+    f.sqls.market.prepare(`
+      INSERT INTO canonical_trading_restrictions
+        (symbol, restriction_type, source, source_date, start_date, end_date, active, lineage_json)
+      VALUES ('2330', 'halted', 'official.twse_halt', ?, ?, NULL, 1, '{}')
+    `).run(S, S)
+    f.ports.fetchFrozen = async () => new Promise<Response>((resolve) => {
+      timers.push(setTimeout(() => resolve(new Response('late', { status: 200 })), 10_000))
+    })
+
+    const t0 = Date.now()
+    const res = (await withPaperExecutionScope(f.ports, () =>
+      resolveConfirmedHaltedHoldings(f.env, {
+        sessionDate: S,
+        symbols: ['2330'],
+        mode: 'eod',
+        refreshIfStale: true,
+        refreshTradeDate: T,
+        refreshTimeoutMs: 180,
+      }),
+    )).result
+    const elapsedMs = Date.now() - t0
+
+    assert.ok(elapsedMs < 800, `haltedHoldings refresh must respect bounded refreshTimeoutMs (got ${elapsedMs}ms)`)
+    assert.equal(res.halted.size, 0, 'stale/timed-out halt source remains fail-closed')
+    assert.ok(res.blockers.some((b) => b.symbol === '2330' && b.reason === 'official_halt_source_stale'))
+  } finally {
+    for (const t of timers) clearTimeout(t)
     f.close()
   }
 })

@@ -108,36 +108,39 @@ export async function finalizeSinglePlan(
  // A complete halted publication is a veto of new allocations, not a fabricated liquidation of missing holdings.
  if(state.meta?.status==='halted')for(const [symbol,t]of Object.entries(plan.targets))
    if(!t.locked&&t.current_weight===0)restrictions.push({symbol,maxWeight:0,reason:'premarket_halted'})
- // board#802 + Card #208 (r1 F1) + Card #973 (SPEC Part A #3): keep a post-L4 safety-net check (bounded, fail-open).
- // Skip live external HTTP fetches inside sealed private-research replay (offline preopen contract).
- // Any non-held symbol with positive L4 target weight that first appears restricted here is zeroed and logged with its late source(s).
- if (!privateL4ResearchAllowed(env.KV)) {
-   await refreshPremarketOfficialRestrictions(env,date,{
-     timeoutMs: options?.restrictionRefreshTimeoutMs ?? PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
-     refreshTtlMs: options?.restrictionRefreshTtlMs ?? PREMARKET_POST_L4_RESTRICTION_REFRESH_TTL_MS,
-   }).catch(()=>{})
- }
- const lateRestrictions: Array<{ symbol: string; previous_weight: number; late_sources: string[] }> = []
- const restrictionPolicy=await loadTradingRestrictionBuckets(env,date,{refreshOfficialIfStale:false}).catch(()=>null)
- if(restrictionPolicy?.hardBlockedSymbols.size) {
-   for(const [symbol,t]of Object.entries(plan.targets)) {
-     if(!t.locked&&t.current_weight===0&&restrictionPolicy.hardBlockedSymbols.has(symbol)) {
-       restrictions.push({symbol,maxWeight:0,reason:'premarket_disposition_restricted'})
-       if (t.weight > 0) {
-         lateRestrictions.push({
-           symbol,
-           previous_weight: t.weight,
-           late_sources: restrictionPolicy.hardSourcesBySymbol[symbol] ?? ['unknown'],
-         })
-       }
-     }
-   }
- }
+ // Card #973 (CR r1 F2): check for an already-finalized daily plan review FIRST so a retry
+ // after finalization returns the existing finalized result immediately without re-fetching
+ // official restrictions or throwing non-retryable daily_plan_unpublished_cap on late arrivals.
  let review
- try {review=(await readL4ExecutionPlan(env))?.execution_review} catch(error) {
+ try {review=(await readL4ExecutionPlan(env, undefined, date))?.execution_review} catch(error) {
    if(!String(error).includes('daily_plan_not_finalized'))throw error
  }
  if(!review) {
+   // board#802 + Card #208 (r1 F1) + Card #973 (SPEC Part A #3): keep a post-L4 safety-net check (bounded, fail-open).
+   // Skip live external HTTP fetches inside sealed private-research replay (offline preopen contract).
+   // Any non-held symbol with positive L4 target weight that first appears restricted here is zeroed and logged with its late source(s).
+   if (!privateL4ResearchAllowed(env.KV)) {
+     await refreshPremarketOfficialRestrictions(env,date,{
+       timeoutMs: options?.restrictionRefreshTimeoutMs ?? PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
+       refreshTtlMs: options?.restrictionRefreshTtlMs ?? PREMARKET_POST_L4_RESTRICTION_REFRESH_TTL_MS,
+     }).catch(()=>{})
+   }
+   const lateRestrictions: Array<{ symbol: string; previous_weight: number; late_sources: string[] }> = []
+   const restrictionPolicy=await loadTradingRestrictionBuckets(env,date,{refreshOfficialIfStale:false}).catch(()=>null)
+   if(restrictionPolicy?.hardBlockedSymbols.size) {
+     for(const [symbol,t]of Object.entries(plan.targets)) {
+       if(!t.locked&&t.current_weight===0&&restrictionPolicy.hardBlockedSymbols.has(symbol)) {
+         restrictions.push({symbol,maxWeight:0,reason:'premarket_disposition_restricted'})
+         if (t.weight > 0) {
+           lateRestrictions.push({
+             symbol,
+             previous_weight: t.weight,
+             late_sources: restrictionPolicy.hardSourcesBySymbol[symbol] ?? ['unknown'],
+           })
+         }
+       }
+     }
+   }
    review=await sealDailyReview({plan,tradeDate:date,contextHash:String(input.context_hash),nowMs:paperExecutionNow(),restrictions})
    await persistDailyReview(db,plan,review)
    if (lateRestrictions.length > 0) {

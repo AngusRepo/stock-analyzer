@@ -36,6 +36,7 @@ from services.live_trial import (
     is_trial_enabled,
     is_trial_scope,
     load_trial_authorization,
+    matches_degraded_sell_approval,
     trial_approval_scope,
 )
 
@@ -183,11 +184,15 @@ def _emit_trial_degraded_alert(
     trading_date: str,
     now: datetime,
     env: Mapping[str, str],
+    order_key: str | None = None,
 ) -> None:
     control = getattr(execution_gateway, "submission_control", None)
     notifier = getattr(control, "notify_trial_degraded_sell", None)
     if callable(notifier):
-        notifier(reason, side=side, trading_date=trading_date)
+        if _accepts_kwarg(notifier, "order_key"):
+            notifier(reason, side=side, trading_date=trading_date, order_key=order_key)
+        else:
+            notifier(reason, side=side, trading_date=trading_date)
     else:
         notify_trial_degraded_sell(
             reason=reason,
@@ -195,6 +200,7 @@ def _emit_trial_degraded_alert(
             trading_date=trading_date,
             now=now,
             env=env,
+            order_key=order_key,
         )
 
 
@@ -275,7 +281,9 @@ def _submit(
 
     pre_control_state: Mapping[str, Any] | None = None
     trial_enabled_now = is_trial_enabled(values)
-    if trial_enabled_now and side == "sell":
+    packet_approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
+    trial_packet_now = str(packet_approval.get("kind") or "").strip() == "trial" or is_trial_scope(packet_approval.get("scope"))
+    if side == "sell" and (trial_enabled_now or trial_packet_now):
         pre_control_state = _read_control_state(gateway)
 
     packet_errors = validate_execution_packet(
@@ -295,7 +303,9 @@ def _submit(
         return _blocked(packet, packet_errors, env_status=env_status)
     # Valid here: validate_execution_packet already refused any config error.
     validated_live_config, _ = live_limits(live_config, values)
-    trial_mode = validated_live_config["mode"] == "paper" and trial_enabled_now
+    trial_mode = validated_live_config["mode"] == "paper" and (
+        trial_enabled_now or (side == "sell" and matches_degraded_sell_approval(pre_control_state, packet_approval))
+    )
 
     execution_gateway = gateway
     symbol = str(packet_intent.get("symbol") or "")
@@ -348,102 +358,117 @@ def _submit(
         return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}", env_status=env_status)
 
     trial_degraded_alert: str | None = None
+    order_key = str(packet.get("idempotency_key") or "").strip() or None
+    final_response: dict[str, Any] | None = None
+
+    def _assert_allowed_in_lock() -> None:
+        if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "side"):
+            if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "trading_date"):
+                execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
+            else:
+                execution_gateway.assert_live_submission_allowed(side=side)
+        else:
+            execution_gateway.assert_live_submission_allowed()
+
     with _SUBMIT_LOCK:
         if trial_mode:
-            # SPEC 附錄：試單 Rule 3 & Wei 12/25 AQ: re-check authorization and all 3 caps right
-            # before reserve/submit; reject without shrinking. When control is readable & unpaused
-            # active trial resume, release SHA mismatch / unreadable auth blocks buys (0 buys)
-            # while allowing sells/stop-losses + emitting an alert.
+            # SPEC 附錄：試單 Rule 3 + Wei 12/25 & 12/26 AQ (CR r2 F1/F2):
+            # Re-check authorization and all 3 caps right before reserve/submit; reject without shrinking.
+            # In degraded sell-only mode, ONLY record alert intent here — NEVER call Discord before submit_leg!
             lock_now = current_now()
             approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
-            try:
-                trial_auth, trial_sha = load_trial_authorization(
-                    values,
-                    loader=trial_authorization_loader,
-                    service="gateway",
-                    now=lock_now,
-                )
-            except TrialAuthorizationError as exc:
-                degraded_sell_ok = False
-                if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS:
-                    try:
-                        if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "side"):
-                            if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "trading_date"):
-                                execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
-                            else:
-                                execution_gateway.assert_live_submission_allowed(side=side)
-                        else:
-                            execution_gateway.assert_live_submission_allowed()
-                    except LiveSubmissionBlocked as blocked_exc:
-                        return _blocked(packet, str(blocked_exc), env_status=env_status)
-                    lock_control = _read_control_state(execution_gateway)
-                    if (
-                        isinstance(lock_control, Mapping)
-                        and lock_control.get("status") == "live_submission_open"
-                        and lock_control.get("authorization_kind") == "trial"
-                        and lock_control.get("trial_phase") == "degraded_sell_only"
-                        and is_trial_scope(approval.get("scope"))
-                        and str(approval.get("scope") or "").strip() == str(lock_control.get("trial_approval_scope") or "").strip()
-                        and str(approval.get("trial_authorization_sha256") or "").strip().lower()
-                        == str(lock_control.get("trial_authorization_sha256") or "").strip().lower()
-                    ):
-                        degraded_sell_ok = True
-                        trial_degraded_alert = exc.reason
-                        _emit_trial_degraded_alert(
-                            execution_gateway,
-                            reason=exc.reason,
-                            side=side,
-                            trading_date=trade_date,
-                            now=lock_now,
-                            env=values,
-                        )
-                if not degraded_sell_ok:
-                    return _blocked(packet, exc.reason, env_status=env_status)
+            if not trial_enabled_now:
+                if side != "sell":
+                    return _blocked(packet, "live_trial_disabled", env_status=env_status)
+                try:
+                    _assert_allowed_in_lock()
+                except LiveSubmissionBlocked as blocked_exc:
+                    return _blocked(packet, str(blocked_exc), env_status=env_status)
+                lock_control = _read_control_state(execution_gateway)
+                if matches_degraded_sell_approval(lock_control, approval):
+                    trial_degraded_alert = str((lock_control or {}).get("reason") or "live_trial_disabled")
+                else:
+                    return _blocked(packet, "live_trial_disabled", env_status=env_status)
             else:
-                window_err = check_trial_window(trial_auth, now=lock_now, side=side)
-                if window_err:
-                    return _blocked(packet, window_err, env_status=env_status)
-                if side == "sell":
-                    pkt_degraded = str(approval.get("degraded_sell_only_reason") or "").strip()
-                    if pkt_degraded in DEGRADED_SELL_ONLY_REASONS:
-                        trial_degraded_alert = pkt_degraded
-                        _emit_trial_degraded_alert(
-                            execution_gateway,
-                            reason=pkt_degraded,
-                            side=side,
-                            trading_date=trade_date,
-                            now=lock_now,
-                            env=values,
-                        )
-                if side == "buy":
-                    key_str = str(packet.get("idempotency_key") or "")
-                    try:
-                        scope_str = trial_approval_scope(trial_sha)
-                        if _accepts_kwarg(repo.scope_buy_notional, "start_date"):
-                            cumulative_buy = float(
-                                repo.scope_buy_notional(
-                                    scope_str,
-                                    exclude_key=key_str,
-                                    start_date=str(trial_auth["start_date"]),
-                                )
-                            )
-                        else:
-                            cumulative_buy = float(repo.scope_buy_notional(scope_str, exclude_key=key_str))
-                        open_buy_syms = list(repo.open_buy_symbols(str(packet.get("trade_date") or ""), exclude_key=key_str))
-                    except Exception:
-                        return _blocked(packet, "trial_cumulative_buy_unreadable", env_status=env_status)
-                    raw_held = actual_broker_truth.get("held_symbols")
-                    if not isinstance(raw_held, (list, tuple, set)) or any(not isinstance(item, str) for item in raw_held):
-                        return _blocked(packet, "trial_held_symbols_unavailable", env_status=env_status)
-                    cap_err = check_trial_buy_caps(
-                        trial_auth,
-                        symbol=symbol,
-                        order_notional_twd=int(packet_intent.get("requestedShares") or 0) * price,
-                        cumulative_buy_twd=cumulative_buy,
-                        held_symbols=set(raw_held) | set(open_buy_syms),
+                try:
+                    trial_auth, trial_sha = load_trial_authorization(
+                        values,
+                        loader=trial_authorization_loader,
+                        service="gateway",
+                        now=lock_now,
                     )
-                    if cap_err:
-                        return _blocked(packet, cap_err, env_status=env_status)
+                except TrialAuthorizationError as exc:
+                    degraded_sell_ok = False
+                    if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS:
+                        try:
+                            _assert_allowed_in_lock()
+                        except LiveSubmissionBlocked as blocked_exc:
+                            return _blocked(packet, str(blocked_exc), env_status=env_status)
+                        lock_control = _read_control_state(execution_gateway)
+                        if matches_degraded_sell_approval(lock_control, approval):
+                            degraded_sell_ok = True
+                            trial_degraded_alert = str((lock_control or {}).get("reason") or exc.reason)
+                    if not degraded_sell_ok:
+                        return _blocked(packet, exc.reason, env_status=env_status)
+                else:
+                    scope_and_sha_ok = (
+                        str(approval.get("scope") or "").strip() == trial_approval_scope(trial_sha)
+                        and str(approval.get("trial_authorization_sha256") or "").strip().lower() == trial_sha
+                    )
+                    if not scope_and_sha_ok:
+                        if side == "sell":
+                            try:
+                                _assert_allowed_in_lock()
+                            except LiveSubmissionBlocked as blocked_exc:
+                                return _blocked(packet, str(blocked_exc), env_status=env_status)
+                            lock_control = _read_control_state(execution_gateway)
+                            if matches_degraded_sell_approval(lock_control, approval):
+                                trial_degraded_alert = str(
+                                    (lock_control or {}).get("reason") or "trial_authorization_changed_since_resume"
+                                )
+                            else:
+                                return _blocked(packet, "live_trial_approval_mismatch", env_status=env_status)
+                        else:
+                            return _blocked(packet, "trial_authorization_changed_since_resume", env_status=env_status)
+                    else:
+                        window_err = check_trial_window(trial_auth, now=lock_now, side=side)
+                        if window_err:
+                            return _blocked(packet, window_err, env_status=env_status)
+                        if side == "sell":
+                            pkt_degraded = str(approval.get("degraded_sell_only_reason") or "").strip()
+                            if pkt_degraded in DEGRADED_SELL_ONLY_REASONS:
+                                trial_degraded_alert = pkt_degraded
+                        if side == "buy":
+                            key_str = str(packet.get("idempotency_key") or "")
+                            try:
+                                scope_str = trial_approval_scope(trial_sha)
+                                if _accepts_kwarg(repo.scope_buy_notional, "start_date"):
+                                    cumulative_buy = float(
+                                        repo.scope_buy_notional(
+                                            scope_str,
+                                            exclude_key=key_str,
+                                            start_date=str(trial_auth["start_date"]),
+                                        )
+                                    )
+                                else:
+                                    cumulative_buy = float(repo.scope_buy_notional(scope_str, exclude_key=key_str))
+                                open_buy_syms = list(
+                                    repo.open_buy_symbols(str(packet.get("trade_date") or ""), exclude_key=key_str)
+                                )
+                            except Exception:
+                                return _blocked(packet, "trial_cumulative_buy_unreadable", env_status=env_status)
+                            raw_held = actual_broker_truth.get("held_symbols")
+                            if not isinstance(raw_held, (list, tuple, set)) or any(not isinstance(item, str) for item in raw_held):
+                                return _blocked(packet, "trial_held_symbols_unavailable", env_status=env_status)
+                            cap_err = check_trial_buy_caps(
+                                trial_auth,
+                                symbol=symbol,
+                                order_notional_twd=int(packet_intent.get("requestedShares") or 0) * price,
+                                cumulative_buy_twd=cumulative_buy,
+                                held_symbols=set(raw_held) | set(open_buy_syms),
+                            )
+                            if cap_err:
+                                return _blocked(packet, cap_err, env_status=env_status)
         if side == "sell":
             exclude_key = str(packet.get("idempotency_key") or "")
             requested_shares = int(packet_intent.get("requestedShares") or 0)
@@ -474,204 +499,228 @@ def _submit(
                     else:
                         has_system_buy = int(repo.system_sellable_shares(symbol, exclude_key=exclude_key)) > 0
             except Exception as exc:
-                return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}",
-                                env_status=env_status)
-            if not has_system_buy:
-                return _blocked(packet, "system_ledger_no_buy_record_at_submit", env_status=env_status)
-            if int(actual_broker_truth.get("position_shares") or 0) - int(open_sells) < requested_shares:
-                return _blocked(packet, "broker_position_insufficient_at_submit", env_status=env_status)
-        # CR r4 F1(1): re-check remaining packet TTL right before reserving the intent.
-        # If insufficient margin remains after pre-reserve reads, block BEFORE reservation
-        # so Live intake can re-sign and retry same day cleanly.
-        pre_reserve_expires = parse_time(packet.get("expires_at"))
-        min_pre_reserve_ttl = _pre_reserve_min_ttl_seconds(values)
-        if pre_reserve_expires is None or (pre_reserve_expires - current_now()).total_seconds() <= min_pre_reserve_ttl:
-            return _blocked(packet, "execution_packet_expired_before_reserve", env_status=env_status)
-        try:
-            reservation = repo.reserve_intent(packet)
-        except Exception as exc:
-            return _blocked(packet, f"execution_reservation_failed:{exc.__class__.__name__}", env_status=env_status,
-                            before_reservation=False)  # the reservation write may have landed
-        if reservation.get("status") == "conflict":
-            return _blocked(packet, "execution_idempotency_conflict", env_status=env_status,
-                            before_reservation=False)  # this key already has an intent
+                final_response = _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}",
+                                          env_status=env_status)
+            else:
+                if not has_system_buy:
+                    final_response = _blocked(packet, "system_ledger_no_buy_record_at_submit", env_status=env_status)
+                elif int(actual_broker_truth.get("position_shares") or 0) - int(open_sells) < requested_shares:
+                    final_response = _blocked(packet, "broker_position_insufficient_at_submit", env_status=env_status)
 
-        intent_id = str(reservation.get("intent_id") or "")
-        generated_at = parse_time(packet.get("generated_at"))
-        source_legs = _leg_map(packet_intent)
-        existing_legs = repo.list_legs(intent_id)
-        if existing_legs and all(str(leg.get("status") or "") in NON_RETRYABLE_LEG_STATES for leg in existing_legs):
-            return {
+        # CR r4 F1(1): re-check remaining packet TTL right before reserving the intent,
+        # AFTER trial's and sell's in-lock reads so their latency is covered!
+        if final_response is None:
+            pre_reserve_expires = parse_time(packet.get("expires_at"))
+            min_pre_reserve_ttl = _pre_reserve_min_ttl_seconds(values)
+            if pre_reserve_expires is None or (pre_reserve_expires - current_now()).total_seconds() <= min_pre_reserve_ttl:
+                final_response = _blocked(packet, "execution_packet_expired_before_reserve", env_status=env_status)
+
+        if final_response is None:
+            try:
+                reservation = repo.reserve_intent(packet)
+            except Exception as exc:
+                final_response = _blocked(packet, f"execution_reservation_failed:{exc.__class__.__name__}", env_status=env_status,
+                                          before_reservation=False)  # the reservation write may have landed
+            else:
+                if reservation.get("status") == "conflict":
+                    final_response = _blocked(packet, "execution_idempotency_conflict", env_status=env_status,
+                                              before_reservation=False)  # this key already has an intent
+
+        if final_response is None:
+            intent_id = str(reservation.get("intent_id") or "")
+            generated_at = parse_time(packet.get("generated_at"))
+            source_legs = _leg_map(packet_intent)
+            existing_legs = repo.list_legs(intent_id)
+            if existing_legs and all(str(leg.get("status") or "") in NON_RETRYABLE_LEG_STATES for leg in existing_legs):
+                final_response = {
+                    "schema_version": SCHEMA_VERSION,
+                    "status": "idempotent_replay",
+                    "reason": "existing_broker_lifecycle_returned_without_resubmit",
+                    "symbol": symbol,
+                    "side": side,
+                    "intent_id": intent_id,
+                    "submitted_orders": [],
+                    "legs": existing_legs,
+                    "can_submit_real_order": True,
+                    "live_submit_enabled": True,
+                    "env_status": env_status,
+                }
+
+        if final_response is None:
+            for stored_leg in existing_legs:
+                leg_key = str(stored_leg.get("leg_key") or "")
+                current_status = str(stored_leg.get("status") or "")
+                if current_status in NON_RETRYABLE_LEG_STATES:
+                    continue
+                claimed = repo.claim_leg(intent_id, leg_key)
+                if claimed is None:
+                    continue
+                leg = source_legs.get(leg_key)
+                if leg is None:
+                    repo.mark_submit_rejected(str(claimed.get("leg_id") or ""), "execution_leg_payload_missing", {"intent_id": intent_id})
+                    break
+                expires_at = parse_time(packet.get("expires_at"))
+                if expires_at is None or current_now() >= expires_at:
+                    leg_errors = ["execution_packet_expired_before_leg"]
+                else:
+                    leg_packet = {**packet, "intent": {**packet_intent, "orderLegs": [leg]}}
+                    try:
+                        leg_check = (
+                            snapshot_revalidator(leg_packet)
+                            if snapshot_revalidator is not None
+                            else revalidate_authoritative_snapshots(leg_packet, env=values)
+                        )
+                        leg_errors = list(leg_check.get("errors") or [])
+                    except Exception as exc:
+                        leg_errors = [f"leg_market_data_revalidation_failed:{exc.__class__.__name__}"]
+                if leg_errors:
+                    reason = ",".join(sorted(set(leg_errors)))
+                    repo.mark_submit_rejected(
+                        str(claimed.get("leg_id") or ""), reason,
+                        {"intent_id": intent_id, "leg_key": leg_key},
+                    )
+                    _reject_unclaimed_reserved_legs(repo, intent_id, reason)
+                    final_legs = repo.list_legs(intent_id)
+                    final_response = {
+                        "schema_version": SCHEMA_VERSION,
+                        "status": "partial" if submitted else "blocked",
+                        "reason": "leg_market_data_revalidation_failed",
+                        "blocked_reasons": sorted(set(leg_errors)),
+                        "symbol": symbol,
+                        "side": side,
+                        "intent_id": intent_id,
+                        "submitted_orders": submitted,
+                        "legs": final_legs,
+                        "can_submit_real_order": True,
+                        "live_submit_enabled": True,
+                        "env_status": env_status,
+                    }
+                    break
+                quantity = int(leg.get("finlabQuantity") or leg.get("finlab_quantity") or 0)
+                odd_lot = bool(leg.get("oddLot") if "oddLot" in leg else leg.get("odd_lot"))
+                try:
+                    submit_kwargs: dict[str, Any] = {
+                        "symbol": symbol,
+                        "side": side,
+                        "quantity": quantity,
+                        "price": price,
+                        "odd_lot": odd_lot,
+                        "exchange": exchange,
+                        "client_tag": str(claimed.get("client_tag") or ""),
+                        "expires_at": expires_at,
+                        "trading_date": trade_date,
+                    }
+                    if now is not None:
+                        submit_kwargs["now"] = current_now
+                    order_id = execution_gateway.submit_leg(**submit_kwargs)
+                    submitted_at = current_now()
+                    leg_sign_to_submit_ms = (
+                        round(max(0.0, (submitted_at - generated_at).total_seconds() * 1000.0), 2)
+                        if generated_at is not None and generated_at.tzinfo is not None and submitted_at.tzinfo is not None
+                        else None
+                    )
+                    ack = repo.mark_submit_ack(
+                        str(claimed.get("leg_id") or ""),
+                        order_id,
+                        {
+                            "intent_id": intent_id,
+                            "leg_id": claimed.get("leg_id"),
+                            "leg_key": leg_key,
+                            "lot_type": claimed.get("lot_type"),
+                            "sign_to_submit_ms": leg_sign_to_submit_ms,
+                        },
+                    )
+                    submitted.append(
+                        {
+                            "leg_id": claimed.get("leg_id"),
+                            "lot_type": claimed.get("lot_type"),
+                            "shares": claimed.get("requested_shares"),
+                            "broker_quantity": quantity,
+                            "odd_lot": odd_lot,
+                            "broker_order_id": order_id,
+                            "status": ack.get("status"),
+                            "sign_to_submit_ms": leg_sign_to_submit_ms,
+                        }
+                    )
+                except BrokerOrderRejected as exc:
+                    repo.mark_submit_rejected(
+                        str(claimed.get("leg_id") or ""),
+                        str(exc),
+                        {"intent_id": intent_id, "leg_key": leg_key},
+                    )
+                    _reject_unclaimed_reserved_legs(repo, intent_id, str(exc))
+                    final_legs = repo.list_legs(intent_id)
+                    final_response = {
+                        "schema_version": SCHEMA_VERSION,
+                        "status": "partial" if submitted else ("blocked" if isinstance(exc, LiveSubmissionBlocked) else "rejected"),
+                        "reason": str(exc) if isinstance(exc, LiveSubmissionBlocked) else "broker_order_rejected",
+                        "blocked_reasons": [str(exc)] if isinstance(exc, LiveSubmissionBlocked) else [],
+                        "symbol": symbol,
+                        "side": side,
+                        "intent_id": intent_id,
+                        "submitted_orders": submitted,
+                        "legs": final_legs,
+                        "can_submit_real_order": not isinstance(exc, LiveSubmissionBlocked),
+                        "live_submit_enabled": True,
+                        "env_status": env_status,
+                    }
+                    break
+                except Exception as exc:
+                    error = _sanitize(f"{exc.__class__.__name__}:{exc}", values)
+                    repo.mark_submit_unknown(
+                        str(claimed.get("leg_id") or ""),
+                        error,
+                        {"intent_id": intent_id, "leg_key": leg_key},
+                    )
+                    final_response = {
+                        "schema_version": SCHEMA_VERSION,
+                        "status": "unknown",
+                        "reason": "broker_submit_outcome_unknown_reconciliation_required",
+                        "symbol": symbol,
+                        "side": side,
+                        "intent_id": intent_id,
+                        "submitted_orders": submitted,
+                        "legs": repo.list_legs(intent_id),
+                        "can_submit_real_order": True,
+                        "live_submit_enabled": True,
+                        "env_status": env_status,
+                        "error_type": exc.__class__.__name__,
+                        "error": error,
+                        "trace_tail": _sanitize(traceback.format_exc(limit=2), values),
+                    }
+                    break
+
+        if final_response is None:
+            latencies = [float(item["sign_to_submit_ms"]) for item in submitted if item.get("sign_to_submit_ms") is not None]
+            final_response = {
                 "schema_version": SCHEMA_VERSION,
-                "status": "idempotent_replay",
-                "reason": "existing_broker_lifecycle_returned_without_resubmit",
+                "status": "submitted",
+                "reason": "broker_orders_acknowledged",
                 "symbol": symbol,
                 "side": side,
+                "price": price,
                 "intent_id": intent_id,
-                "submitted_orders": [],
-                "legs": existing_legs,
+                "submitted_orders": submitted,
+                "legs": repo.list_legs(intent_id),
+                "sign_to_submit_ms": max(latencies) if latencies else None,
                 "can_submit_real_order": True,
                 "live_submit_enabled": True,
                 "env_status": env_status,
+                "gateway_health": execution_gateway.health(),
             }
 
-        for stored_leg in existing_legs:
-            leg_key = str(stored_leg.get("leg_key") or "")
-            current_status = str(stored_leg.get("status") or "")
-            if current_status in NON_RETRYABLE_LEG_STATES:
-                continue
-            claimed = repo.claim_leg(intent_id, leg_key)
-            if claimed is None:
-                continue
-            leg = source_legs.get(leg_key)
-            if leg is None:
-                repo.mark_submit_rejected(str(claimed.get("leg_id") or ""), "execution_leg_payload_missing", {"intent_id": intent_id})
-                break
-            expires_at = parse_time(packet.get("expires_at"))
-            if expires_at is None or current_now() >= expires_at:
-                leg_errors = ["execution_packet_expired_before_leg"]
-            else:
-                leg_packet = {**packet, "intent": {**packet_intent, "orderLegs": [leg]}}
-                try:
-                    leg_check = (
-                        snapshot_revalidator(leg_packet)
-                        if snapshot_revalidator is not None
-                        else revalidate_authoritative_snapshots(leg_packet, env=values)
-                    )
-                    leg_errors = list(leg_check.get("errors") or [])
-                except Exception as exc:
-                    leg_errors = [f"leg_market_data_revalidation_failed:{exc.__class__.__name__}"]
-            if leg_errors:
-                reason = ",".join(sorted(set(leg_errors)))
-                repo.mark_submit_rejected(
-                    str(claimed.get("leg_id") or ""), reason,
-                    {"intent_id": intent_id, "leg_key": leg_key},
-                )
-                _reject_unclaimed_reserved_legs(repo, intent_id, reason)
-                final_legs = repo.list_legs(intent_id)
-                return {
-                    "schema_version": SCHEMA_VERSION,
-                    "status": "partial" if submitted else "blocked",
-                    "reason": "leg_market_data_revalidation_failed",
-                    "blocked_reasons": sorted(set(leg_errors)),
-                    "symbol": symbol,
-                    "side": side,
-                    "intent_id": intent_id,
-                    "submitted_orders": submitted,
-                    "legs": final_legs,
-                    "can_submit_real_order": True,
-                    "live_submit_enabled": True,
-                    "env_status": env_status,
-                }
-            quantity = int(leg.get("finlabQuantity") or leg.get("finlab_quantity") or 0)
-            odd_lot = bool(leg.get("oddLot") if "oddLot" in leg else leg.get("odd_lot"))
-            try:
-                submit_kwargs: dict[str, Any] = {
-                    "symbol": symbol,
-                    "side": side,
-                    "quantity": quantity,
-                    "price": price,
-                    "odd_lot": odd_lot,
-                    "exchange": exchange,
-                    "client_tag": str(claimed.get("client_tag") or ""),
-                    "expires_at": expires_at,
-                    "trading_date": trade_date,
-                }
-                if now is not None:
-                    submit_kwargs["now"] = current_now
-                order_id = execution_gateway.submit_leg(**submit_kwargs)
-                submitted_at = current_now()
-                leg_sign_to_submit_ms = (
-                    round(max(0.0, (submitted_at - generated_at).total_seconds() * 1000.0), 2)
-                    if generated_at is not None and generated_at.tzinfo is not None and submitted_at.tzinfo is not None
-                    else None
-                )
-                ack = repo.mark_submit_ack(
-                    str(claimed.get("leg_id") or ""),
-                    order_id,
-                    {
-                        "intent_id": intent_id,
-                        "leg_id": claimed.get("leg_id"),
-                        "leg_key": leg_key,
-                        "lot_type": claimed.get("lot_type"),
-                        "sign_to_submit_ms": leg_sign_to_submit_ms,
-                    },
-                )
-                submitted.append(
-                    {
-                        "leg_id": claimed.get("leg_id"),
-                        "lot_type": claimed.get("lot_type"),
-                        "shares": claimed.get("requested_shares"),
-                        "broker_quantity": quantity,
-                        "odd_lot": odd_lot,
-                        "broker_order_id": order_id,
-                        "status": ack.get("status"),
-                        "sign_to_submit_ms": leg_sign_to_submit_ms,
-                    }
-                )
-            except BrokerOrderRejected as exc:
-                repo.mark_submit_rejected(
-                    str(claimed.get("leg_id") or ""),
-                    str(exc),
-                    {"intent_id": intent_id, "leg_key": leg_key},
-                )
-                _reject_unclaimed_reserved_legs(repo, intent_id, str(exc))
-                final_legs = repo.list_legs(intent_id)
-                return {
-                    "schema_version": SCHEMA_VERSION,
-                    "status": "partial" if submitted else ("blocked" if isinstance(exc, LiveSubmissionBlocked) else "rejected"),
-                    "reason": str(exc) if isinstance(exc, LiveSubmissionBlocked) else "broker_order_rejected",
-                    "blocked_reasons": [str(exc)] if isinstance(exc, LiveSubmissionBlocked) else [],
-                    "symbol": symbol,
-                    "side": side,
-                    "intent_id": intent_id,
-                    "submitted_orders": submitted,
-                    "legs": final_legs,
-                    "can_submit_real_order": not isinstance(exc, LiveSubmissionBlocked),
-                    "live_submit_enabled": True,
-                    "env_status": env_status,
-                }
-            except Exception as exc:
-                error = _sanitize(f"{exc.__class__.__name__}:{exc}", values)
-                repo.mark_submit_unknown(
-                    str(claimed.get("leg_id") or ""),
-                    error,
-                    {"intent_id": intent_id, "leg_key": leg_key},
-                )
-                return {
-                    "schema_version": SCHEMA_VERSION,
-                    "status": "unknown",
-                    "reason": "broker_submit_outcome_unknown_reconciliation_required",
-                    "symbol": symbol,
-                    "side": side,
-                    "intent_id": intent_id,
-                    "submitted_orders": submitted,
-                    "legs": repo.list_legs(intent_id),
-                    "can_submit_real_order": True,
-                    "live_submit_enabled": True,
-                    "env_status": env_status,
-                    "error_type": exc.__class__.__name__,
-                    "error": error,
-                    "trace_tail": _sanitize(traceback.format_exc(limit=2), values),
-                }
-
-        latencies = [float(item["sign_to_submit_ms"]) for item in submitted if item.get("sign_to_submit_ms") is not None]
-        response: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "status": "submitted",
-            "reason": "broker_orders_acknowledged",
-            "symbol": symbol,
-            "side": side,
-            "price": price,
-            "intent_id": intent_id,
-            "submitted_orders": submitted,
-            "legs": repo.list_legs(intent_id),
-            "sign_to_submit_ms": max(latencies) if latencies else None,
-            "can_submit_real_order": True,
-            "live_submit_enabled": True,
-            "env_status": env_status,
-            "gateway_health": execution_gateway.health(),
-        }
-        if trial_degraded_alert is not None:
-            response["trial_degraded_alert"] = trial_degraded_alert
-        return response
+    # CR r2 F1: emit degraded Discord alert strictly AFTER submission finishes AND outside _SUBMIT_LOCK
+    # (whether submission succeeded or failed).
+    if trial_degraded_alert is not None:
+        _emit_trial_degraded_alert(
+            execution_gateway,
+            reason=trial_degraded_alert,
+            side=side,
+            trading_date=trade_date,
+            now=current_now(),
+            env=values,
+            order_key=order_key,
+        )
+        final_response["trial_degraded_alert"] = trial_degraded_alert
+        final_response["trial_degraded_alert_attempted"] = True
+    return final_response

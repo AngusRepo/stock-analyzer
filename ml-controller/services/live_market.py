@@ -33,6 +33,7 @@ from services.live_trial import (
     DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
     check_trial_window,
+    is_degraded_sell_control_binding,
     is_sha256_hex,
     is_trial_enabled,
     is_trial_scope,
@@ -198,59 +199,84 @@ class GatewayLiveMarket:
                 raise LiveMarketUnavailable("live_packet_config_incomplete")
             approval: dict[str, Any] = {"approved_by": "Wei", "scope": scope}
         else:
-            if not trial_enabled:
-                raise LiveMarketUnavailable("live_config_mode_not_live")
             side = str(intent.get("side") or "").lower()
             now_pre = self._now().astimezone(timezone.utc)
-            try:
-                trial_auth, trial_sha = load_trial_authorization(
-                    self._env,
-                    loader=self._trial_authorization_loader,
-                    service="controller",
-                    now=now_pre,
-                )
-            except TrialAuthorizationError as exc:
-                if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS and self._submission_state is not None:
-                    try:
-                        ctrl_state = dict(self._submission_state())
-                    except Exception:
-                        ctrl_state = {}
-                    active_scope = str(ctrl_state.get("trial_approval_scope") or "").strip()
-                    active_sha = str(ctrl_state.get("trial_authorization_sha256") or "").strip().lower()
-                    if (
-                        ctrl_state.get("status") == "live_submission_open"
-                        and ctrl_state.get("authorization_kind") == "trial"
-                        and ctrl_state.get("trial_phase") == "degraded_sell_only"
-                        and is_trial_scope(active_scope)
-                        and is_sha256_hex(active_sha)
-                        and active_scope == trial_approval_scope(active_sha)
-                    ):
-                        approval = {
-                            "approved_by": "Wei",
-                            "kind": "trial",
-                            "scope": active_scope,
-                            "trial_authorization_sha256": active_sha,
-                            "degraded_sell_only_reason": exc.reason,
-                        }
-                        if exc.auth is not None:
-                            approval["controller_release_sha"] = exc.auth["controller_release_sha"]
-                            approval["gateway_release_sha"] = exc.auth["gateway_release_sha"]
+
+            def _read_degraded_binding() -> dict[str, Any] | None:
+                if self._submission_state is None:
+                    return None
+                try:
+                    raw_state = self._submission_state()
+                except Exception:
+                    return None
+                if not isinstance(raw_state, Mapping) or not is_degraded_sell_control_binding(raw_state):
+                    return None
+                return dict(raw_state)
+
+            def _degraded_approval(binding: Mapping[str, Any], reason: str, *, auth_obj: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                out_approval: dict[str, Any] = {
+                    "approved_by": "Wei",
+                    "kind": "trial",
+                    "scope": str(binding["trial_approval_scope"]).strip(),
+                    "trial_authorization_sha256": str(binding["trial_authorization_sha256"]).strip().lower(),
+                    "degraded_sell_only_reason": reason,
+                }
+                if auth_obj is not None:
+                    out_approval["controller_release_sha"] = auth_obj["controller_release_sha"]
+                    out_approval["gateway_release_sha"] = auth_obj["gateway_release_sha"]
+                return out_approval
+
+            if not trial_enabled:
+                binding = _read_degraded_binding() if side == "sell" else None
+                if binding is not None:
+                    reason = str(binding.get("reason") or "live_trial_disabled")
+                    approval = _degraded_approval(binding, reason)
+                else:
+                    raise LiveMarketUnavailable("live_config_mode_not_live")
+            else:
+                try:
+                    trial_auth, trial_sha = load_trial_authorization(
+                        self._env,
+                        loader=self._trial_authorization_loader,
+                        service="controller",
+                        now=now_pre,
+                    )
+                except TrialAuthorizationError as exc:
+                    if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS:
+                        binding = _read_degraded_binding()
+                        if binding is not None:
+                            binding_sha = str(binding["trial_authorization_sha256"]).strip().lower()
+                            reason = str(binding.get("reason") or exc.reason)
+                            matched_auth = exc.auth if (exc.auth is not None and exc.auth_sha == binding_sha) else None
+                            approval = _degraded_approval(binding, reason, auth_obj=matched_auth)
+                        else:
+                            raise LiveMarketUnavailable(exc.reason) from None
                     else:
                         raise LiveMarketUnavailable(exc.reason) from None
                 else:
-                    raise LiveMarketUnavailable(exc.reason) from None
-            else:
-                window_err = check_trial_window(trial_auth, now=now_pre, side=side)
-                if window_err:
-                    raise LiveMarketUnavailable(window_err)
-                approval = {
-                    "approved_by": "Wei",
-                    "kind": "trial",
-                    "scope": trial_approval_scope(trial_sha),
-                    "trial_authorization_sha256": trial_sha,
-                    "controller_release_sha": trial_auth["controller_release_sha"],
-                    "gateway_release_sha": trial_auth["gateway_release_sha"],
-                }
+                    binding = _read_degraded_binding()
+                    if binding is not None:
+                        if side == "sell":
+                            reason = str(binding.get("reason") or "trial_authorization_changed_since_resume")
+                            binding_sha = str(binding["trial_authorization_sha256"]).strip().lower()
+                            matched_auth = trial_auth if trial_sha == binding_sha else None
+                            approval = _degraded_approval(binding, reason, auth_obj=matched_auth)
+                        else:
+                            raise LiveMarketUnavailable(
+                                str(binding.get("reason") or "trial_authorization_changed_since_resume")
+                            )
+                    else:
+                        window_err = check_trial_window(trial_auth, now=now_pre, side=side)
+                        if window_err:
+                            raise LiveMarketUnavailable(window_err)
+                        approval = {
+                            "approved_by": "Wei",
+                            "kind": "trial",
+                            "scope": trial_approval_scope(trial_sha),
+                            "trial_authorization_sha256": trial_sha,
+                            "controller_release_sha": trial_auth["controller_release_sha"],
+                            "gateway_release_sha": trial_auth["gateway_release_sha"],
+                        }
         # Latency optimization (Card #162 11:42 TW): complete Hub + broker-truth reads BEFORE
         # stamping packet generated_at / expires_at so network I/O does not burn the 5s TTL.
         snapshots = {lot: {"schema_version": "authoritative_execution_snapshot_v1", "lot_type": lot,

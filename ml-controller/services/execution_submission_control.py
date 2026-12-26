@@ -165,7 +165,7 @@ def build_trial_degraded_sell_alert_payload(
         f"**交易日：** `{safe_day}`",
         f"**觸發委託方向：** `{safe_side}`",
         f"**時間：** {tw_stamp}",
-        "試單授權異常或換版 SHA 不符（控制紀錄可讀且未停止）：已停止新買單（0 筆買單），既有試單持股賣單／停損照常送出。",
+        "試單授權異常、已更換尚未重開、換版 SHA 不符或試單開關未設（控制紀錄可讀且未停止）：已停止新買單（0 筆買單），既有試單持股賣單／停損照常送出（同交易日同原因每日一次）。",
     ])
     return {
         "embeds": [
@@ -412,11 +412,17 @@ class SubmissionControlAlerter:
         self._lock = threading.Lock()
         self._last_sent: dict[tuple[str, str, str], datetime] = {}
         self._pending_counts: dict[tuple[str, str], tuple[int, int]] = {}
+        self._trial_degraded_sent_days: set[tuple[str, str]] = set()
+        self._trial_degraded_failed_orders: set[tuple[str, str, str]] = set()
+        self._trial_degraded_in_flight: set[tuple[str, str]] = set()
 
     def reset(self) -> None:
         with self._lock:
             self._last_sent.clear()
             self._pending_counts.clear()
+            self._trial_degraded_sent_days.clear()
+            self._trial_degraded_failed_orders.clear()
+            self._trial_degraded_in_flight.clear()
 
     def _window_elapsed(self, key: tuple[str, str, str], current: datetime) -> bool:
         previous = self._last_sent.get(key)
@@ -541,8 +547,15 @@ class SubmissionControlAlerter:
         trading_date: str | None = None,
         now: datetime | None = None,
         env: Mapping[str, str] | None = None,
+        order_key: str | None = None,
     ) -> bool:
-        """Emit a deduplicated Discord alert when trial enters degraded sell-only mode (Wei 12/25 AQ)."""
+        """Emit a daily-once-per-reason Discord alert for degraded sell-only mode (Wei 12/25 & 12/26 AQ).
+
+        CR r2 F1:
+        - Must only be invoked AFTER order submission finishes (never before submit).
+        - On send failure/timeout: logs one logger.error line (no account, amount, symbol, or secrets),
+          does NOT retry again for the same order_key, and leaves retry for the next pass/order.
+        """
         normalized = str(reason or "").strip()
         if normalized.startswith(f"{PAUSED}:"):
             normalized = normalized.split(":", 1)[1]
@@ -552,13 +565,18 @@ class SubmissionControlAlerter:
         if current.tzinfo is None:
             current = current.replace(tzinfo=timezone.utc)
         day = str(trading_date or "").strip() or current.astimezone(TW).date().isoformat()
-        dedupe_key = (day, f"trial_degraded:{normalized}")
+        daily_key = (day, normalized)
+        normalized_order = str(order_key or "").strip()
+        attempt_key = (day, normalized, normalized_order) if normalized_order else None
 
         with self._lock:
-            previous = self._last_sent.get(dedupe_key)
-            if previous is not None and (current - previous).total_seconds() < self._dedupe_window_seconds:
+            if daily_key in self._trial_degraded_sent_days:
                 return False
-            self._last_sent[dedupe_key] = current
+            if attempt_key is not None and attempt_key in self._trial_degraded_failed_orders:
+                return False
+            if daily_key in self._trial_degraded_in_flight:
+                return False
+            self._trial_degraded_in_flight.add(daily_key)
 
         payload = build_trial_degraded_sell_alert_payload(
             reason=normalized,
@@ -566,23 +584,36 @@ class SubmissionControlAlerter:
             trading_date=day,
             at=current,
         )
+        sent = False
         try:
             if self._sender is not None:
                 outcome = self._sender(payload)
                 sent = True if outcome is None else bool(outcome)
+                if not sent:
+                    logger.error(
+                        "[LiveSubmissionControl] trial degraded Discord alert sender returned false (reason=%s, trading_date=%s)",
+                        normalized,
+                        day,
+                    )
             else:
                 sent = _send_discord_webhook(payload, env=env if env is not None else self._env)
         except Exception as exc:
-            logger.warning("[LiveSubmissionControl] trial degraded alert sender failed: %s", exc.__class__.__name__)
+            logger.error(
+                "[LiveSubmissionControl] trial degraded Discord alert send failed (reason=%s, trading_date=%s, error=%s)",
+                normalized,
+                day,
+                exc.__class__.__name__,
+            )
             sent = False
-
-        if not sent:
+        finally:
             with self._lock:
-                if self._last_sent.get(dedupe_key) == current:
-                    if previous is None:
-                        self._last_sent.pop(dedupe_key, None)
-                    else:
-                        self._last_sent[dedupe_key] = previous
+                self._trial_degraded_in_flight.discard(daily_key)
+                if sent:
+                    self._trial_degraded_sent_days.add(daily_key)
+                elif attempt_key is not None:
+                    if len(self._trial_degraded_failed_orders) >= 4096:
+                        self._trial_degraded_failed_orders.clear()
+                    self._trial_degraded_failed_orders.add(attempt_key)
         return sent
 
 
@@ -597,6 +628,7 @@ def notify_trial_degraded_sell(
     now: datetime | None = None,
     env: Mapping[str, str] | None = None,
     alerter: SubmissionControlAlerter | None = None,
+    order_key: str | None = None,
 ) -> bool:
     if not reason:
         return False
@@ -607,6 +639,7 @@ def notify_trial_degraded_sell(
         trading_date=trading_date,
         now=now,
         env=env,
+        order_key=order_key,
     )
 
 
@@ -852,12 +885,24 @@ class D1SubmissionControl:
     ) -> tuple[str | None, str | None, str | None]:
         """Return (invalid_reason, trial_phase, phase_reason) for a trial resume row.
 
-        Wei 12/25 AQ: when the control chain is readable and the latest row is an active
-        unpaused trial resume, release SHA mismatch or unreadable/missing authorization
-        transitions to ``degraded_sell_only`` (0 buys, sells proceed + alert).
+        Wei 12/25 AQ + Wei 12/26 AQ (CR r2 F2):
+        When all 3 conditions hold:
+          (a) control chain is readable,
+          (b) latest row is a valid trial resume (evaluated using its stored resume-time binding),
+          (c) that resume-time authorization hash was never revoked by a pause,
+        then any auth/switch/SHA error (missing/unreadable/broken field/replaced auth/unset
+        LIVE_TRIAL_ENABLED/release SHA mismatch) transitions to ``degraded_sell_only``
+        (0 buys, sells proceed normally, daily-once alert strictly AFTER submit).
         """
+        row_sha = str(row.get("gate_receipt_sha256") or "").strip().lower()
+        if not is_sha256_hex(row_sha) or row.get("approval_scope") != trial_approval_scope(row_sha):
+            return "live_trial_resume_row_invalid", None, None
+        if row_sha in self._revoked_trial_hashes(rows):
+            return "live_trial_authorization_revoked_by_pause", None, None
+
         if not is_trial_enabled(self._env):
-            return "live_trial_disabled", None, None
+            return None, "degraded_sell_only", "live_trial_disabled"
+
         now = self._now()
         try:
             auth, auth_sha = load_trial_authorization(
@@ -868,26 +913,22 @@ class D1SubmissionControl:
             )
         except TrialAuthorizationError as exc:
             if exc.reason == "trial_release_sha_mismatch" and exc.auth is not None and exc.auth_sha is not None:
-                expected_scope = trial_approval_scope(exc.auth_sha)
-                if row.get("approval_scope") != expected_scope or row.get("gate_receipt_sha256") != exc.auth_sha:
-                    return "trial_authorization_changed_since_resume", None, None
+                if exc.auth_sha != row_sha:
+                    return None, "degraded_sell_only", "trial_authorization_changed_since_resume"
                 if self._trial_revoked_by_pause(exc.auth, exc.auth_sha, rows):
                     return "live_trial_authorization_revoked_by_pause", None, None
                 if check_trial_window(exc.auth, now=now, side="sell") == "trial_authorization_not_started":
                     return "trial_authorization_not_started", None, None
                 return None, "degraded_sell_only", "trial_release_sha_mismatch"
-            if exc.reason in {"trial_authorization_read_failed", "trial_authorization_missing"}:
-                row_sha = str(row.get("gate_receipt_sha256") or "").strip().lower()
-                if (
-                    is_sha256_hex(row_sha)
-                    and row.get("approval_scope") == trial_approval_scope(row_sha)
-                    and row_sha not in self._revoked_trial_hashes(rows)
-                ):
-                    return None, "degraded_sell_only", exc.reason
+            if exc.reason in DEGRADED_SELL_ONLY_REASONS:
+                return None, "degraded_sell_only", exc.reason
             return exc.reason, None, None
+
         expected_scope = trial_approval_scope(auth_sha)
-        if row.get("approval_scope") != expected_scope or row.get("gate_receipt_sha256") != auth_sha:
-            return "trial_authorization_changed_since_resume", None, None
+        if row.get("approval_scope") != expected_scope or row_sha != auth_sha:
+            # Replaced with another valid new authorization before re-opening:
+            # active trial resume is evaluated against resume-time stored row_sha (already verified unrevoked above).
+            return None, "degraded_sell_only", "trial_authorization_changed_since_resume"
         if self._trial_revoked_by_pause(auth, auth_sha, rows):
             return "live_trial_authorization_revoked_by_pause", None, None
         window_buy = check_trial_window(auth, now=now, side="buy")
@@ -985,12 +1026,13 @@ class D1SubmissionControl:
         *,
         trading_date: str | None = None,
     ) -> str | None:
-        """None only when a new Live order of `side` may be submitted (strict 1-attempt, 1-2s cap).
+        """Pure fail-closed admission check with ZERO network I/O (CR r2 F1).
 
-        During trial wind-down (after end_date) or degraded sell-only (Wei 12/25 AQ:
-        release SHA mismatch / unreadable auth while control is readable & unpaused),
-        sells remain allowed (with alert in degraded mode) while buys fail closed.
+        During trial wind-down (after end_date) or degraded sell-only (Wei 12/25 & 12/26 AQ),
+        sells remain allowed while buys fail closed. Callers emit degraded alerts strictly AFTER
+        order submission finishes.
         """
+        _ = trading_date  # accepted for signature compatibility; pure check performs no alert I/O
         state = self.state(fast_fail=True)
         if state["status"] != OPEN:
             return f"live_submission_paused:{state['reason']}"
@@ -998,15 +1040,9 @@ class D1SubmissionControl:
         lowered_side = str(side or "").lower()
         if phase == "expired_sell_only" and lowered_side != "sell":
             return "live_submission_paused:trial_authorization_expired"
-        if phase == "degraded_sell_only":
+        if phase == "degraded_sell_only" and lowered_side != "sell":
             degraded = str(state.get("reason") or "trial_authorization_read_failed")
-            self.notify_trial_degraded_sell(
-                degraded,
-                side=lowered_side or None,
-                trading_date=trading_date,
-            )
-            if lowered_side != "sell":
-                return f"live_submission_paused:{degraded}"
+            return f"live_submission_paused:{degraded}"
         return None
 
     def closed_reason(self, *, side: str | None = None, trading_date: str | None = None) -> str | None:
@@ -1019,8 +1055,9 @@ class D1SubmissionControl:
         *,
         side: str | None = None,
         trading_date: str | None = None,
+        order_key: str | None = None,
     ) -> bool:
-        """Emit a deduplicated Discord alert when trial enters degraded sell-only mode."""
+        """Emit a daily-once-per-reason Discord alert for degraded sell-only mode (call strictly AFTER submit)."""
         if not reason:
             return False
         return self._alerter.notify_trial_degraded_sell(
@@ -1029,6 +1066,7 @@ class D1SubmissionControl:
             trading_date=trading_date,
             now=self._now(),
             env=self._env,
+            order_key=order_key,
         )
 
     def notify_blocked_if_unreadable(

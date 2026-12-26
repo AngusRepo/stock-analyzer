@@ -310,14 +310,32 @@ def _submit(
     execution_gateway = gateway
     symbol = str(packet_intent.get("symbol") or "")
     side = str(packet_intent.get("side") or "").lower()
+    expected_auth_kind = "trial" if trial_mode else "formal"
+
+    def _call_assert_allowed() -> None:
+        fn = execution_gateway.assert_live_submission_allowed
+        assert_kwargs: dict[str, Any] = {}
+        if _accepts_kwarg(fn, "side"):
+            assert_kwargs["side"] = side
+        if _accepts_kwarg(fn, "trading_date"):
+            assert_kwargs["trading_date"] = trade_date
+        accepts_kind = _accepts_kwarg(fn, "expected_kind")
+        if accepts_kind:
+            assert_kwargs["expected_kind"] = expected_auth_kind
+        fn(**assert_kwargs)
+        # Fallback for stub gateways that expose submission_control.state() without expected_kind kwarg.
+        if not accepts_kind:
+            ctrl = getattr(execution_gateway, "submission_control", None)
+            state_fn = getattr(ctrl, "state", None)
+            if callable(state_fn):
+                ctrl_state = state_fn(fast_fail=True) if _accepts_kwarg(state_fn, "fast_fail") else state_fn()
+                if isinstance(ctrl_state, Mapping) and ctrl_state.get("status") == "live_submission_open":
+                    actual_kind = str(ctrl_state.get("authorization_kind") or "").strip() or "formal"
+                    if actual_kind != expected_auth_kind:
+                        raise LiveSubmissionBlocked("live_submission_paused:live_trial_formal_authorization_mismatch")
+
     try:
-        if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "side"):
-            if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "trading_date"):
-                execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
-            else:
-                execution_gateway.assert_live_submission_allowed(side=side)
-        else:
-            execution_gateway.assert_live_submission_allowed()
+        _call_assert_allowed()
     except LiveSubmissionBlocked as exc:
         if unreadable_control_reason(str(exc)) is not None and not _accepts_kwarg(
             execution_gateway.assert_live_submission_allowed, "trading_date"
@@ -362,13 +380,7 @@ def _submit(
     final_response: dict[str, Any] | None = None
 
     def _assert_allowed_in_lock() -> None:
-        if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "side"):
-            if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "trading_date"):
-                execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
-            else:
-                execution_gateway.assert_live_submission_allowed(side=side)
-        else:
-            execution_gateway.assert_live_submission_allowed()
+        _call_assert_allowed()
 
     with _SUBMIT_LOCK:
         if trial_mode:
@@ -612,6 +624,8 @@ def _submit(
                     }
                     if now is not None:
                         submit_kwargs["now"] = current_now
+                    if _accepts_kwarg(execution_gateway.submit_leg, "expected_kind"):
+                        submit_kwargs["expected_kind"] = expected_auth_kind
                     order_id = execution_gateway.submit_leg(**submit_kwargs)
                     submitted_at = current_now()
                     leg_sign_to_submit_ms = (

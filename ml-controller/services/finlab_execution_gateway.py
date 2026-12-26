@@ -503,16 +503,23 @@ class PersistentFinlabExecutionGateway:
         buy_count: int = 0,
         sell_count: int = 0,
         trading_date: str | None = None,
+        expected_kind: str | None = None,
     ) -> None:
         try:
             if side is not None and hasattr(self.submission_control, "closed_reason_for_side"):
                 fn = self.submission_control.closed_reason_for_side
+                kwargs: dict[str, Any] = {}
                 if _accepts_kwarg(fn, "trading_date"):
-                    reason = fn(side, trading_date=trading_date)
-                else:
-                    reason = fn(side)
+                    kwargs["trading_date"] = trading_date
+                if expected_kind is not None and _accepts_kwarg(fn, "expected_kind"):
+                    kwargs["expected_kind"] = expected_kind
+                reason = fn(side, **kwargs)
             else:
-                reason = self.submission_control.closed_reason()
+                fn = self.submission_control.closed_reason
+                kwargs = {}
+                if expected_kind is not None and _accepts_kwarg(fn, "expected_kind"):
+                    kwargs["expected_kind"] = expected_kind
+                reason = fn(**kwargs)
         except Exception as exc:
             self._notify_unreadable_block(
                 "live_submission_control_unavailable",
@@ -545,11 +552,14 @@ class PersistentFinlabExecutionGateway:
         expires_at: datetime | str,
         now: datetime | Callable[[], datetime] | None = None,
         trading_date: str | None = None,
+        expected_kind: str | None = None,
     ) -> str:
         if not re.fullmatch(r"[A-Za-z0-9]{6}", client_tag):
             raise RuntimeError("broker_client_tag_invalid")
         with self._lock:
-            self.assert_live_submission_allowed(side=side, trading_date=trading_date)
+            self.assert_live_submission_allowed(
+                side=side, trading_date=trading_date, expected_kind=expected_kind
+            )
             slow_path = not self._started  # broker login has no time bound
             self.ensure_started()
             if self._trade_cache_degraded():
@@ -557,7 +567,9 @@ class PersistentFinlabExecutionGateway:
                 slow_path = True
             if slow_path:
                 # A pause acknowledged during login or reconciliation must still stop this leg.
-                self.assert_live_submission_allowed(side=side, trading_date=trading_date)
+                self.assert_live_submission_allowed(
+                    side=side, trading_date=trading_date, expected_kind=expected_kind
+                )
             health = self.health()
             if not health["healthy"]:
                 raise RuntimeError(str(health["unhealthy_reason"] or "execution_gateway_unhealthy"))

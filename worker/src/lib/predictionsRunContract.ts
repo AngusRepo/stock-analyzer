@@ -145,3 +145,19 @@ export async function hydratePredictionRows<R extends Record<string, any>>(env: 
 export function manualPredictionForecastData(result: { forecasts?: unknown; models?: unknown; signal?: unknown }) {
   return JSON.stringify({ forecasts: result.forecasts, models: result.models, signal: result.signal })
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const PREDICTIONS_RUN_CONTRACT_PG_SQL = {
+  readPredictionsRunContract: {
+    statementKey: 'ops:read:84c323b966cabe69',
+    pgSql: `SELECT artifact_id, r2_key, checksum, byte_size
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1
+   AND domain = $2
+   AND schema_version = $3
+   AND status = 'ready'
+   AND checksum_verified_at IS NOT NULL
+   AND payload_deleted_at IS NULL
+ LIMIT 1`,
+  },
+} as const

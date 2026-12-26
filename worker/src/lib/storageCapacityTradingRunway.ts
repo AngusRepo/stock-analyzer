@@ -371,3 +371,18 @@ export async function formatEveningMarketDrainRunwayNote(
 ): Promise<string> {
   return (await inspectEveningMarketDrainRunway(env, observedDate)).note
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+// Tie-breaker matches SQLite PK index sqlite_autoindex_storage_capacity_daily_1 (observed_date, domain, binding_name)
+// fed into temp B-tree for observed_at ASC -> deterministic (observed_date ASC NULLS FIRST,
+// observed_at ASC NULLS FIRST, domain ASC, binding_name ASC).
+export const STORAGE_CAPACITY_TRADING_RUNWAY_PG_SQL = {
+  readStorageCapacityHistory: {
+    statementKey: 'ops:read:884e4fb029322c51',
+    pgSql: `SELECT binding_name, used_bytes, observed_date
+  FROM ops.storage_capacity_daily
+ WHERE observed_date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($1, '-45 days'))
+   AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(observed_at, '+8 hours')) = observed_date
+ ORDER BY observed_date ASC NULLS FIRST, observed_at ASC NULLS FIRST, domain ASC, binding_name ASC`,
+  },
+} as const

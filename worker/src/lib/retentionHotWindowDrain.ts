@@ -20,9 +20,11 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
 import { buildBoundedRetentionSelect, RETENTION_CHUNK_MAX_BYTES, buildRetentionBacklogProbe, retentionCandidateScan } from './retentionExactRows'
 import {
+  buildPgArchiveBoundClause,
   retentionR2PolicyConfig,
   retentionSourceAtCutoff,
   retentionSourceDatabase,
+  resolveRetentionPgSourceFragments,
   type RetentionArchiveOnlyPolicyId,
   type RetentionArchiveSource,
 } from './retentionArchiveOnly'
@@ -897,3 +899,108 @@ export function summarizeRetentionHotWindowDrain(
     `blocked=${result.blocked_datasets.length}`,
   ].join(' ')
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants & builders (D1 runtime untouched).
+const PG_HOT_DRAIN_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+export function buildRetentionPilotCutoffPgSql(
+  source: RetentionArchiveSource,
+  options?: { marketAnchorCount?: number },
+): string {
+  const pg = resolveRetentionPgSourceFragments(source, 'archive', options)
+  const { ctePrefix, upperBound } = buildPgArchiveBoundClause(pg.archiveDateBoundSql, '$1')
+  return `${ctePrefix}SELECT MIN(${pg.dateExpression}) AS oldest
+  FROM ${pg.fromSql}
+ WHERE (${pg.eligibilitySql})
+   AND ${pg.dateExpression} < ${upperBound}`
+}
+
+export function buildRetentionRowsRemainBeforePgSql(
+  source: RetentionArchiveSource,
+  options?: { marketAnchorCount?: number },
+): string {
+  const pg = resolveRetentionPgSourceFragments(source, 'archive', options)
+  const { ctePrefix, upperBound } = buildPgArchiveBoundClause(pg.archiveDateBoundSql, '$2')
+  return `${ctePrefix}SELECT 1 AS "1"
+  FROM ${pg.fromSql}
+ WHERE (${pg.eligibilitySql})
+   AND ${pg.dateExpression} >= $1
+   AND ${pg.dateExpression} < ${upperBound}
+ LIMIT 1`
+}
+
+export function buildRetentionRecheckQueryPgSql(
+  source: RetentionArchiveSource,
+  keyCount: number,
+  columns: readonly string[],
+  options?: { marketAnchorCount?: number },
+): string {
+  if (!Number.isSafeInteger(keyCount) || keyCount < 1 || keyCount > 250) {
+    throw new Error(`retention_hot_drain_pg_recheck_key_count_invalid:${keyCount}`)
+  }
+  if (!columns.length || columns.some((c) => !PG_HOT_DRAIN_IDENT_RE.test(c))) {
+    throw new Error('retention_hot_drain_pg_recheck_columns_invalid')
+  }
+  const pg = resolveRetentionPgSourceFragments(source, 'exact', options)
+  const innerSelectCols = columns.map((c) => `${pg.table}."${c}"`).join(', ')
+  const outerSelectCols = columns.map((c) => `archive_rows."${c}"`).join(', ')
+  const placeholders = Array.from({ length: keyCount }, (_, index) => `$${index + 2}::bigint`).join(', ')
+  return `SELECT archive_rows.__cursor_key, archive_rows.__archive_date, ${outerSelectCols}
+  FROM (
+    SELECT ${pg.keyExpression} AS __cursor_key,
+           substr(${pg.dateExpression}, 1, 10) AS __archive_date,
+           ${innerSelectCols}
+      FROM ${pg.fromSql}
+     WHERE (${pg.eligibilitySql})
+  ) AS archive_rows
+ WHERE archive_rows.__archive_date IS NOT NULL
+   AND archive_rows.__archive_date < $1
+   AND archive_rows.__cursor_key IN (${placeholders})
+ ORDER BY archive_rows."${pg.dateColumn}" ASC, archive_rows.__cursor_key ASC`
+}
+
+export const RETENTION_HOT_WINDOW_DRAIN_PG_SQL = {
+  loadPolicy: {
+    statementKey: 'ops:read:8eee013912c503b9',
+    pgSql: `SELECT policy_id, hot_retention_days, cold_retention_days, archive_store,
+       action, hard_reference_protected, status
+  FROM ops.data_retention_policies
+ WHERE policy_id = $1`,
+  },
+  loadPolicyCursors: {
+    statementKey: 'ops:read:fd83b11fbc16a506',
+    pgSql: `SELECT dataset_id, status, backlog_remaining, last_error,
+       CASE
+         WHEN sv_compat.sqlite_date(updated_at) IS NULL THEN NULL
+         WHEN sv_compat.sqlite_date(updated_at) = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD') THEN 1
+         ELSE 0
+       END AS updated_today
+  FROM ops.data_retention_cursors
+ WHERE policy_id = $1`,
+  },
+  readTableColumns: {
+    statementKey: 'system_meta:read:706685f2288ccb2e',
+    pgSql: `SELECT column_name AS name
+  FROM information_schema.columns
+ WHERE table_schema = $1
+   AND table_name = $2
+   AND column_name <> 'legacy_rowid'
+ ORDER BY ordinal_position ASC`,
+  },
+  readTableRestoreSchemaSql: {
+    statementKey: 'system_meta:read:ea8df28197d9b3b4',
+    pgSql: `SELECT 'CREATE TABLE ' || n.nspname || '.' || c.relname || ' ('
+       || string_agg(a.attname || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod), ', ' ORDER BY a.attnum)
+       || ')' AS sql
+  FROM pg_catalog.pg_class AS c
+  JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+  JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid
+ WHERE n.nspname = $1
+   AND c.relname = $2
+   AND c.relkind IN ('r', 'p')
+   AND a.attnum > 0
+   AND NOT a.attisdropped
+   AND a.attname <> 'legacy_rowid'
+ GROUP BY n.nspname, c.relname`,
+  },
+} as const

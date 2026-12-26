@@ -1410,3 +1410,25 @@ async def batch_update_arf(payloads: list[dict]) -> list[dict]:
         logger.info(f"[ml_client] HTTP parallel ARF × {len(payloads)}")
         return await _http_batch("/arf/update", payloads, concurrency=4)
     raise RuntimeError("Neither MODAL_TOKEN_ID nor ML_SERVICE_URL is set")
+
+
+# Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+# Tie-breaker matches SQLite idx_compute_profile_events_provider_date (provider, event_date DESC)
+# fed into temp B-tree ORDER BY created_at DESC -> deterministic (created_at DESC NULLS LAST,
+# event_date DESC NULLS LAST, id ASC).
+PG_MODAL_CLIENT_SQL = {
+    "fetch_chunk_observations": {
+        "statement_key": "ops:read:d8ced3cb1adab2bf",
+        "pg_sql": (
+            "SELECT wall_sec, symbols, profile_json "
+            "FROM ops.compute_profile_events "
+            "WHERE provider = 'modal' "
+            "AND job_name = $1 "
+            "AND event_date >= sv_compat.sqlite_date("
+            "sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $2)"
+            ") "
+            "ORDER BY created_at DESC NULLS LAST, event_date DESC NULLS LAST, id ASC "
+            "LIMIT $3"
+        ),
+    },
+}

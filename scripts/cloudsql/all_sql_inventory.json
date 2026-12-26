@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 53
       },
       "market": {
         "total": 569,
@@ -69,7 +69,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 736,
         "writes_requiring_lock": 48,
-        "writes_missing_lock": 48
+        "writes_missing_lock": 45
       },
       "core": {
         "total": 240,
@@ -99,7 +99,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 450,
         "writes_requiring_lock": 25,
-        "writes_missing_lock": 25
+        "writes_missing_lock": 24
       },
       "research": {
         "total": 51,
@@ -22770,8 +22770,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4 locking symmetry): paired in same PG transaction with insertLearningRetentionRelease under shared learning:decision_log_released_floor advisory lock + deterministic FOR UPDATE on prediction_cold_stats_v1."
     },
     {
       "statement_key": "learning:write:bad6eb1a464ac18a",
@@ -22793,8 +22793,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "Card #956 956-b3 (CRITICAL cross-batch lock alignment with PR #930 / 954-b2): inserts into learning_retention_releases_v1 after checking prediction_cold_stats_v1 invariants; shares exact 64-bit advisory lock ('learning:decision_log_released_floor', 5s timeout) with strategyLearning.ts (954-b2 PR #930), learningReleasedDateFloor.ts (954-b6), retentionPredictionColdStats.ts (954-b3), and retentionSourceRelease.ts (954-wait), plus deterministic FOR UPDATE on prediction_cold_stats_v1."
     },
     {
       "statement_key": "learning:read:875b5eccb0a48b1d",
@@ -56662,8 +56662,8 @@
       "untranslatable_reason": "json_extract_table_column_unsupported",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4): recordPipelineBatchProgress inspects parent (business_date, 'pipeline_execution') row before upserting batch progress; shares per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) + FOR SHARE guard with pipelineL3SealAcceptance.ts (956-b3), pipelineStageLease.ts (956-batch1 PR #904), and pipelineProgress.ts (956-b4)."
     },
     {
       "statement_key": "ops:read:096266f9f625f68c",
@@ -56729,8 +56729,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4): acceptEveningRootL3Wait inspects pipeline_stage_runs (pipeline_execution + 4 upstream stages + 3 downstream stages) and latest evening-chain physical_root ticket before updating; serialized via shared per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) + FOR SHARE on inspected stages + FOR UPDATE on target physical_root ticket."
     },
     {
       "statement_key": "ops:write:46dfc93da8208475",
@@ -56751,8 +56751,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4 locking symmetry): acceptPipelineL3Seal mutates (business_date, 'pipeline_execution'); shares per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) with acceptEveningRootL3Wait and recordPipelineBatchProgress."
     },
     {
       "statement_key": "ops:write:b10f547a583c9248",
@@ -58129,8 +58129,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4 locking symmetry): reclaimExpiredPremarketLeases resets expired premarket_v3:* leases; shares ops:premarket_event_chain:<business_date> with completePremarketStage + enqueuePremarketSuccessorStage to prevent lease split-brain."
     },
     {
       "statement_key": "ops:write:a0cf2da74abf65b4",
@@ -58217,8 +58217,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4 locking symmetry): paired with enqueuePremarketSuccessorStage in same PG transaction under ops:premarket_event_chain:<business_date>."
     },
     {
       "statement_key": "ops:write:b4fe08f69eb3e275",
@@ -58239,8 +58239,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4): enqueuePremarketSuccessorStage inspects parent premarket_v3:* stage status='success' and lease_owner before enqueuing successor; serialized per business_date with completePremarketStage and reclaimExpiredPremarketLeases via ops:premarket_event_chain:<business_date> + FOR SHARE on parent stage."
     },
     {
       "statement_key": "ops:read:7652e215ecb33958",
@@ -59122,8 +59122,8 @@
       "untranslatable_reason": "changes_outside_receipt_guard",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:retention_cold_restamp:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4): PG replaces SQLite changes()=1 with single-parse JSONB containment check on retired ops.run_artifacts row; runs in same locked PG transaction under ops:retention_cold_restamp:<old_artifact_id> + FOR UPDATE."
     },
     {
       "statement_key": "ops:write:8010437b648e73fd",
@@ -59188,8 +59188,8 @@
       "untranslatable_reason": "function_not_whitelisted",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:retention_cold_restamp:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4): retires old cold archive manifest before insertRestampedColdArchiveManifest verifies retirement in same PG transaction; serialized via per-artifact_id advisory lock ops:retention_cold_restamp:<old_artifact_id> + FOR UPDATE on ops.run_artifacts."
     },
     {
       "statement_key": "ops:read:c614bfc5b0b38672",
@@ -71006,8 +71006,8 @@
       "untranslatable_reason": "insert_select_missing_identity",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('paper:pending_buy_runs_trade_date:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-b3 (SPEC #2-#4): recordPremarketNoDecision guards INSERT with cross-row WHERE NOT EXISTS on paper.pending_buy_runs for trade_date; without per-trade_date advisory lock, two concurrent overdue sweeps insert duplicate non-superseded error runs under PG READ COMMITTED."
     },
     {
       "statement_key": "paper:read:e1d003376708f085",

@@ -427,3 +427,27 @@ export function resolveLearningDrainSource(
 ): ResolvedDrainSource {
   return resolvePolicyDrainSource(LEARNING_DRAIN_POLICY_ID, configured, gates)
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const RETENTION_LEARNING_DRAIN_GATES_PG_SQL = {
+  checkDrainGatesTableExists: {
+    statementKey: 'system_meta:read:510645b466179d87',
+    pgSql: `SELECT table_name AS name
+  FROM information_schema.tables
+ WHERE table_schema = 'ops'
+   AND table_type = 'BASE TABLE'
+   AND table_name = $1`,
+  },
+  loadPolicyDrainGatesWithUnit: {
+    statementKey: 'ops:read:a2f73814e81e086b',
+    pgSql: `SELECT dataset_id, hot_retention_days, hot_window_unit, action, status
+  FROM ops.data_retention_dataset_gates
+ WHERE policy_id = $1`,
+  },
+  loadPolicyDrainGatesLegacyShape: {
+    statementKey: 'ops:read:ef76d5f6d9572de7',
+    pgSql: `SELECT dataset_id, hot_retention_days, action, status
+  FROM ops.data_retention_dataset_gates
+ WHERE policy_id = $1`,
+  },
+} as const

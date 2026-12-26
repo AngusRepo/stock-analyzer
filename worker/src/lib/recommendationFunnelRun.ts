@@ -45,3 +45,24 @@ export async function resolveRecommendationFunnelRun(
   if (!runId) return null
   return { run_id: runId, is_canonical_head: Number(row?.is_canonical_head ?? 0) === 1 }
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+// Tie-breaker matches SQLite idx_screener_funnel_runs_date (date DESC, created_at DESC, rowid ASC);
+// CASE WHEN EXISTS (...) THEN 1 ELSE 0 END preserves SQLite 0/1 integer output for parity & consumer.
+export const RECOMMENDATION_FUNNEL_RUN_PG_SQL = {
+  resolveRecommendationFunnelRun: {
+    statementKey: 'ops:read:093cfaa5c8572269',
+    pgSql: `SELECT r.run_id,
+       CASE WHEN EXISTS (
+         SELECT 1
+           FROM ops.canonical_run_heads AS h
+          WHERE h.logical_run_key = $1
+            AND h.run_id = r.run_id
+       ) THEN 1 ELSE 0 END AS is_canonical_head
+  FROM ops.screener_funnel_runs AS r
+ WHERE r.date = $2
+   AND r.status = 'success'
+ ORDER BY r.created_at DESC NULLS LAST, r.legacy_rowid ASC
+ LIMIT 1`,
+  },
+} as const

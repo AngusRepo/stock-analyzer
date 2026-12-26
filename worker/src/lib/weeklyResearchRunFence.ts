@@ -170,3 +170,59 @@ export async function acceptWeeklyBacktestCallback(
   }
   return { accepted: true, reason: 'accepted', activeRunId: current.run_id }
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+// Uses ILIKE to match SQLite ASCII case-insensitive LIKE semantics on owner predicates.
+export const WEEKLY_RESEARCH_RUN_FENCE_PG_SQL = {
+  readWeeklyBacktestFence: {
+    statementKey: 'ops:read:8ce3b39902bcbf10',
+    pgSql: `SELECT run_date, run_id, owner
+  FROM ops.scheduler_locks
+ WHERE lock_key = $1
+ LIMIT 1`,
+  },
+  reserveWeeklyBacktestDispatch: {
+    statementKey: 'ops:write:e6cf4dcc7529a02a',
+    pgSql: `INSERT INTO ops.scheduler_locks (
+  lock_key, owner, run_date, run_id, created_at, expires_at
+) VALUES ($1, $2, $3, $4, $5, NULL)
+ON CONFLICT (lock_key) DO UPDATE SET
+  owner = EXCLUDED.owner,
+  run_date = EXCLUDED.run_date,
+  run_id = EXCLUDED.run_id,
+  created_at = EXCLUDED.created_at,
+  expires_at = NULL
+WHERE ops.scheduler_locks.owner ILIKE 'weekly_backtest_terminal:%'
+   OR ops.scheduler_locks.owner = 'weekly_backtest_dispatch_failed'`,
+  },
+  markWeeklyBacktestDispatchRunning: {
+    statementKey: 'ops:write:081a6272b6704efc',
+    pgSql: `UPDATE ops.scheduler_locks
+   SET owner = $1,
+       expires_at = NULL
+ WHERE lock_key = $2
+   AND run_date = $3
+   AND run_id = $4
+   AND owner = $5`,
+  },
+  markWeeklyBacktestDispatchFailed: {
+    statementKey: 'ops:write:01ac76577d843600',
+    pgSql: `UPDATE ops.scheduler_locks
+   SET owner = $1,
+       expires_at = NULL
+ WHERE lock_key = $2
+   AND run_date = $3
+   AND run_id = $4
+   AND owner = $5`,
+  },
+  acceptWeeklyBacktestCallback: {
+    statementKey: 'ops:write:ac94b5e9948d6ce4',
+    pgSql: `UPDATE ops.scheduler_locks
+   SET owner = $1,
+       expires_at = NULL
+ WHERE lock_key = $2
+   AND run_date = $3
+   AND run_id = $4
+   AND (owner = $5 OR owner ILIKE $6)`,
+  },
+} as const

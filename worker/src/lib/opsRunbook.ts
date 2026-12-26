@@ -203,3 +203,17 @@ export function buildOpsRunbook(): OpsRunbookReport {
     ],
   }
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants for storage page/dead-tuple audit
+// (D1 runtime untouched). Preserves exact result column names (`page_count`, `freelist_count`)
+// consumed by `firstNumber()` in `buildOpsResourceAudit()`.
+export const OPS_RUNBOOK_PG_SQL = {
+  readDatabasePageCount: {
+    statementKey: 'system_meta:read:56376e883ee0a16e',
+    pgSql: `SELECT (pg_database_size(current_database()) / NULLIF(current_setting('block_size')::bigint, 0))::bigint AS page_count`,
+  },
+  readDatabaseFreelistCount: {
+    statementKey: 'system_meta:read:08ec8984e7e5f0b3',
+    pgSql: `SELECT COALESCE(SUM(n_dead_tup), 0)::bigint AS freelist_count FROM pg_stat_user_tables`,
+  },
+} as const

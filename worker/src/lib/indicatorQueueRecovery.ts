@@ -333,3 +333,23 @@ export async function runIndicatorQueueRecoveryWatchdog(
   ])
   return summary
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const INDICATOR_QUEUE_RECOVERY_PG_SQL = {
+  readScreenerHandedOff: {
+    statementKey: 'ops:read:8253e0185fc25318',
+    pgSql: `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'screener_v2'
+   AND cursor_key IS NOT NULL
+   AND cursor_key <> ''
+   AND status IN ('running', 'success', 'waiting')`,
+  },
+  claimOperatorContinuationLock: {
+    statementKey: 'ops:write:0d2407ec37fdf919',
+    pgSql: `INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (lock_key) DO NOTHING`,
+  },
+} as const

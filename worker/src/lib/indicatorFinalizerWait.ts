@@ -27,3 +27,14 @@ export async function loadIndicatorFinalizerWait(
     return null
   }
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const INDICATOR_FINALIZER_WAIT_PG_SQL = {
+  readLeaseExpiry: {
+    statementKey: 'ops:read:31d94dd4a7aaef01',
+    pgSql: `SELECT expires_at
+  FROM ops.scheduler_locks
+ WHERE lock_key = $1
+ LIMIT 1`,
+  },
+} as const

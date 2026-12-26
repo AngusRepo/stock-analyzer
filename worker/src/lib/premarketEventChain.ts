@@ -346,3 +346,265 @@ export async function processPremarketEvent(env: Bindings, msg: UpdateQueueMsg, 
     WHERE business_date=? AND canonical_run_id=? AND stage LIKE 'premarket_v3:%'`).bind(date,RUN(date)).all<Row>()
   await projectPremarketProgress(env,date,results)
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL & concurrency lock contracts (D1 runtime untouched).
+// Lock Group 1 (`paper:pending_buy_runs_trade_date:<trade_date>`):
+//   Serializes cross-row NOT EXISTS no-decision insert on `paper.pending_buy_runs` per `trade_date`.
+//   Shared writers across batches on `paper.pending_buy_runs`:
+//     - worker/src/lib/premarketEventChain.ts (956-b3): recordPremarketNoDecision
+//     - worker/src/lib/pendingBuyStore.ts (957-ng): primary pending_buy_runs writer
+//     - worker/src/lib/premarketInfraHaltRebuild.ts (957-batch1): halt rebuild pending_buy_runs writes
+//     - worker/src/lib/retentionExactRows.ts (957-b2): retention exact delete on pending_buy_runs
+// Lock Group 2 (`ops:premarket_event_chain:<business_date>`):
+//   Serializes all `premarket_v3:*` stage transitions (seed/reclaim/claim/complete+enqueueSuccessor/expire/fail/retry)
+//   on `ops.pipeline_stage_runs` per `business_date` so lease reclaim cannot race stage completion + successor enqueue.
+//   Cross-batch consumer: worker/src/lib/premarketReadinessTickets.ts (956-b2, `ops:premarket_readiness_settle:<business_date>`).
+export const PREMARKET_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const PREMARKET_PENDING_BUY_RUNS_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('paper:pending_buy_runs_trade_date:' || $1::text, 0))"
+export const PREMARKET_PENDING_BUY_RUNS_GUARD_FOR_SHARE_PG_SQL = `SELECT id
+  FROM paper.pending_buy_runs
+ WHERE trade_date = $1
+   AND status <> 'superseded'
+ ORDER BY id ASC
+ FOR SHARE`
+export const PREMARKET_EVENT_CHAIN_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))"
+export const PREMARKET_STAGE_SUCCESSOR_GUARD_FOR_SHARE_PG_SQL = `SELECT business_date, stage
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND status = 'success'
+   AND lease_owner = $4
+ FOR SHARE`
+
+export const PREMARKET_EVENT_CHAIN_PG_SQL = {
+  readChain: {
+    statementKey: 'ops:read:1180480375dee616',
+    pgSql: `SELECT stage, status, cursor_key, last_error
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND stage ILIKE 'premarket_v3:%'
+ ORDER BY created_at ASC NULLS FIRST, stage ASC`,
+  },
+  readDailyPlanHeadReviewed: {
+    statementKey: 'paper:read:c5b132b480f1cc33',
+    pgSql: `SELECT 1 AS ok
+  FROM paper.paper_daily_plan_heads_v1 AS h
+  JOIN paper.paper_daily_plan_reviews_v1 AS r
+    ON r.account_id = h.account_id
+   AND r.trade_date = h.trade_date
+   AND r.checksum = h.checksum
+ WHERE h.account_id = $1
+   AND h.trade_date = $2`,
+  },
+  recordPremarketNoDecision: {
+    statementKey: 'paper:write:16c672c265accef8',
+    pgSql: `INSERT INTO paper.pending_buy_runs (
+  trade_date, source_reco_date, status, debate_status, candidate_count, error_message, created_at, updated_at
+)
+SELECT $1, NULL, 'error', 'skipped', 0, $2,
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE NOT EXISTS (
+   SELECT 1
+     FROM paper.pending_buy_runs
+    WHERE trade_date = $3
+      AND status <> 'superseded'
+ )`,
+  },
+  listQueuedPremarketStages: {
+    statementKey: 'ops:read:f72bf3ce9a4fa8b7',
+    pgSql: `SELECT stage
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND stage ILIKE 'premarket_v3:%'
+   AND status = 'queued'`,
+  },
+  readPremarketProgressRows: {
+    statementKey: 'ops:read:bd58bc76fd5a5167',
+    pgSql: `SELECT stage, status, cursor_key, attempt_count, lease_owner
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND stage ILIKE 'premarket_v3:%'`,
+  },
+  seedContextStage: {
+    statementKey: 'ops:write:a0cf2da74abf65b4',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, cursor_key, queued_at
+)
+VALUES (
+  $1, $2, $3, 'queued', '{}',
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (business_date, stage) DO NOTHING`,
+  },
+  reclaimExpiredPremarketLeases: {
+    statementKey: 'ops:write:9abe198d7af44dad',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = CASE WHEN attempt_count >= $1 THEN 'error' ELSE 'queued' END,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND canonical_run_id = $3
+   AND stage ILIKE 'premarket_v3:%'
+   AND status IN ('running', 'waiting')
+   AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  listPremarketStagesOrdered: {
+    statementKey: 'ops:read:b10e749ca833e260',
+    pgSql: `SELECT stage, status, cursor_key, attempt_count, lease_owner
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND stage ILIKE 'premarket_v3:%'
+ ORDER BY created_at ASC NULLS FIRST, stage ASC`,
+  },
+  expirePremarketStage: {
+    statementKey: 'ops:write:4c66e0d0ea4fd9d7',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'error',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       last_error = CASE
+         WHEN COALESCE(last_error, '') = '' THEN '${EXPIRED}'
+         WHEN substr(last_error, 1, ${EXPIRED.length}) = '${EXPIRED}' THEN last_error
+         ELSE substr('${EXPIRED}:' || last_error, 1, 900)
+       END
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND status <> 'success'`,
+  },
+  failPremarketStageNonTradingDay: {
+    statementKey: 'ops:write:85768b6b8511ad3d',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'error',
+       last_error = $1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id = $4
+   AND status <> 'success'`,
+  },
+  claimPremarketStage: {
+    statementKey: 'ops:write:cc200953b99dbf03',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'running',
+       lease_owner = $1,
+       lease_expires_at = sv_compat.sqlite_datetime(
+         to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+         '+600 seconds'
+       ),
+       attempt_count = attempt_count + 1,
+       started_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id = $4
+   AND (
+     status = 'queued'
+     OR (
+       status = 'waiting'
+       AND lease_expires_at <= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+     )
+   )
+   AND attempt_count < $5
+ RETURNING cursor_key, last_error, attempt_count`,
+  },
+  checkPremarketLeaseActive: {
+    statementKey: 'ops:read:b16b2a0adeda1b93',
+    pgSql: `SELECT 1 AS ok
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND lease_owner = $4
+   AND status = 'running'
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  completePremarketStage: {
+    statementKey: 'ops:write:7333a1751a689a69',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'success',
+       cursor_key = $1,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       last_error = NULL
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id = $4
+   AND lease_owner = $5
+   AND status = 'running'
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  enqueuePremarketSuccessorStage: {
+    statementKey: 'ops:write:b4fe08f69eb3e275',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, cursor_key, queued_at
+)
+SELECT $1, $2, $3, 'queued', $4,
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $5
+   AND stage = $6
+   AND canonical_run_id = $7
+   AND status = 'success'
+   AND lease_owner = $8
+   FOR SHARE
+ON CONFLICT (business_date, stage) DO NOTHING`,
+  },
+  checkPremarketStageCommitted: {
+    statementKey: 'ops:read:346228b8d57dd771',
+    pgSql: `SELECT 1 AS ok
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND status = 'success'
+   AND lease_owner = $4`,
+  },
+  retryOrFailPremarketStage: {
+    statementKey: 'ops:write:80425ba4c5169708',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET attempt_count = attempt_count - $1,
+       status = CASE
+         WHEN $2 = 1 THEN 'error'
+         WHEN attempt_count >= $3 AND $4 = 0 THEN 'error'
+         ELSE 'waiting'
+       END,
+       last_error = $5,
+       lease_expires_at = sv_compat.sqlite_datetime(
+         to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+         '+' || $6::text || ' seconds'
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $7
+   AND stage = $8
+   AND canonical_run_id = $9
+   AND lease_owner = $10
+   AND status = 'running'`,
+  },
+  checkPremarketStageWaitingForRetry: {
+    statementKey: 'ops:read:a6290d80093e397a',
+    pgSql: `SELECT 1 AS ok
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND lease_owner = $4
+   AND status = 'waiting'`,
+  },
+  readPremarketProgressRowsPostDispatch: {
+    statementKey: 'ops:read:7652e215ecb33958',
+    pgSql: `SELECT stage, status, cursor_key, attempt_count, lease_owner
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND stage ILIKE 'premarket_v3:%'`,
+  },
+} as const

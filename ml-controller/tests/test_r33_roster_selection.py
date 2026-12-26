@@ -14,7 +14,7 @@ from services.alpha_model_roster import R33_CANDIDATE_MODELS, R33_CHALLENGER_BAS
 
 FOLDS, DAYS_PER_FOLD, SYMBOLS = 4, 20, 40
 ROW_KEYS = {"model_name", "family", "is_challenger", "market_block", "passed_all_gates", "in_roster",
-            "first_failed_gate", "failed_gates", "block_precheck",
+            "first_failed_gate", "failed_gates", "block_precheck", "completeness",
             "leakage", "signal", "tail_guard", "stepwise_removed",
             "family_pick", "family_pick_reason",
             "dedup_kept", "dedup_reason", "dedup_max_rho", "dedup_matched_model"}
@@ -155,9 +155,9 @@ def test_no_passing_candidate_is_fail_closed_without_a_composite():
 
 
 def test_a_not_ready_challenger_fold_fails_leakage():
+    """Even when a challenger has complete OOF dates, a non-ready fold attestation still fails leakage."""
     oof, att, pool = _cohort(["LightGBM", "LightGBM_MKT0"])
     att["LightGBM_MKT0"]["w3"] = {"status": "skipped", "reason": "tail_cap", "test_start": att["LightGBM"]["w3"]["test_start"]}
-    oof = oof.filter(~((pl.col("model_name") == "LightGBM_MKT0") & (pl.col("fold_id") == "w3")))
     got = sel.select_roster(oof=oof, pool_by_date=pool, attestations=att, candidates=R33_CANDIDATE_MODELS,
                             round_trip_cost=0.00585, seed=1)
     row = got["gate"]["models"]["LightGBM_MKT0"]
@@ -185,12 +185,19 @@ def test_a_degenerate_candidate_cannot_empty_the_family_days():
 
 
 def test_an_rw_family_without_three_common_days_reports_no_p_value():
-    """Each model has its own days but the family shares two: RW is not run, so rw_p_adj and hac_t are
-    null (never a 1.0/0.0 stand-in a reader could take for a real p value) next to the reason."""
+    """Each model passes completeness and has 5 own IC days (constant scores on the remaining days),
+    sharing only two IC days: RW is not run, so rw_p_adj and hac_t are null next to the reason."""
     oof, att, pool = _cohort(["LightGBM", "LightGBM_MKT0"])
     days = sorted(oof["prediction_date"].unique().to_list())
-    oof = oof.filter(((pl.col("model_name") == "LightGBM") & pl.col("prediction_date").is_in(days[:5]))
-                     | ((pl.col("model_name") == "LightGBM_MKT0") & pl.col("prediction_date").is_in(days[3:8])))
+    oof = oof.with_columns(
+        pl.when(
+            ((pl.col("model_name") == "LightGBM") & ~pl.col("prediction_date").is_in(days[:5]))
+            | ((pl.col("model_name") == "LightGBM_MKT0") & ~pl.col("prediction_date").is_in(days[3:8]))
+        )
+        .then(pl.lit(0.5))
+        .otherwise(pl.col("raw_score"))
+        .alias("raw_score")
+    )
     got = sel.select_roster(oof=oof, pool_by_date=pool, attestations=att, candidates=R33_CANDIDATE_MODELS,
                             round_trip_cost=0.00585, seed=1)
     assert got["gate"]["signal_days"] == 2 and got["gate"]["rw_family"] == ["LightGBM", "LightGBM_MKT0"]
@@ -372,7 +379,7 @@ def test_the_worker_fixture_has_the_evidence_shape(receipt):
             return [shape(v) for v in value[:1]]
         return None
     # Filled per run (empty / null in this receipt): their own shapes are checked below.
-    free = {"serving_at_selection", "block_precheck", "block_precheck_receipt"}
+    free = {"serving_at_selection", "block_precheck", "block_precheck_receipt", "completeness"}
     assert shape({k: v for k, v in fixture.items() if k not in free}) == shape(
         {k: v for k, v in body.items() if k not in free})
     assert free <= set(fixture) and free <= set(body)

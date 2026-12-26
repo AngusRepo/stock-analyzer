@@ -29,6 +29,17 @@ from services.execution_gateway_live_relay import _config, _headers
 from services.execution_gateway_shadow_relay import fetch_google_identity_token
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.live_config import LiveConfigInvalid, in_continuous_session, live_limits
+from services.live_trial import (
+    DEGRADED_SELL_ONLY_REASONS,
+    TrialAuthorizationError,
+    check_trial_window,
+    is_degraded_sell_control_binding,
+    is_sha256_hex,
+    is_trial_enabled,
+    is_trial_scope,
+    load_trial_authorization,
+    trial_approval_scope,
+)
 
 TW = ZoneInfo("Asia/Taipei")
 BOOK_SOURCE = "shioaji_proxy_orderbook"
@@ -61,7 +72,9 @@ class GatewayLiveMarket:
                  env: Mapping[str, str] | None = None,
                  post_fn: Callable[..., Any] = httpx.post,
                  identity_token_provider: Callable[[str], str] | None = None,
-                 now: Callable[[], datetime] | None = None) -> None:
+                 now: Callable[[], datetime] | None = None,
+                 trial_authorization_loader: Callable[[], Any] | None = None,
+                 submission_state: Callable[[], Mapping[str, Any]] | None = None) -> None:
         self._env = env if env is not None else os.environ
         try:
             self._config, self._freshness = live_limits(live_config, self._env)
@@ -74,6 +87,8 @@ class GatewayLiveMarket:
         self._post = post_fn
         self._identity = identity_token_provider or fetch_google_identity_token
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._trial_authorization_loader = trial_authorization_loader
+        self._submission_state = submission_state
         self.marks_error: str | None = None  # why the last account() read has no marks at all
 
     # --- private execution gateway (read routes only) ---
@@ -171,11 +186,97 @@ class GatewayLiveMarket:
             raise LiveMarketUnavailable("kill_switch_active_or_unknown")
         if not in_continuous_session(self._config, self._now().astimezone(TW)):
             raise LiveMarketUnavailable("market_session_closed")
-        scope = str(self._env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
         secret = str(self._env.get("LIVE_EXECUTION_HMAC_SECRET") or "")
-        if not scope or not secret:
+        if not secret:
             raise LiveMarketUnavailable("live_packet_config_incomplete")
         quote_limits = self._require_quote_max_age_ms()
+        trial_enabled = is_trial_enabled(self._env)
+        if self._config["mode"] == "live":
+            if trial_enabled:
+                raise LiveMarketUnavailable("live_trial_conflicts_with_formal_mode")
+            scope = str(self._env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
+            if not scope:
+                raise LiveMarketUnavailable("live_packet_config_incomplete")
+            approval: dict[str, Any] = {"approved_by": "Wei", "scope": scope}
+        else:
+            side = str(intent.get("side") or "").lower()
+            now_pre = self._now().astimezone(timezone.utc)
+
+            def _read_degraded_binding() -> dict[str, Any] | None:
+                if self._submission_state is None:
+                    return None
+                try:
+                    raw_state = self._submission_state()
+                except Exception:
+                    return None
+                if not isinstance(raw_state, Mapping) or not is_degraded_sell_control_binding(raw_state):
+                    return None
+                return dict(raw_state)
+
+            def _degraded_approval(binding: Mapping[str, Any], reason: str, *, auth_obj: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                out_approval: dict[str, Any] = {
+                    "approved_by": "Wei",
+                    "kind": "trial",
+                    "scope": str(binding["trial_approval_scope"]).strip(),
+                    "trial_authorization_sha256": str(binding["trial_authorization_sha256"]).strip().lower(),
+                    "degraded_sell_only_reason": reason,
+                }
+                if auth_obj is not None:
+                    out_approval["controller_release_sha"] = auth_obj["controller_release_sha"]
+                    out_approval["gateway_release_sha"] = auth_obj["gateway_release_sha"]
+                return out_approval
+
+            if not trial_enabled:
+                binding = _read_degraded_binding() if side == "sell" else None
+                if binding is not None:
+                    reason = str(binding.get("reason") or "live_trial_disabled")
+                    approval = _degraded_approval(binding, reason)
+                else:
+                    raise LiveMarketUnavailable("live_config_mode_not_live")
+            else:
+                try:
+                    trial_auth, trial_sha = load_trial_authorization(
+                        self._env,
+                        loader=self._trial_authorization_loader,
+                        service="controller",
+                        now=now_pre,
+                    )
+                except TrialAuthorizationError as exc:
+                    if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS:
+                        binding = _read_degraded_binding()
+                        if binding is not None:
+                            binding_sha = str(binding["trial_authorization_sha256"]).strip().lower()
+                            reason = str(binding.get("reason") or exc.reason)
+                            matched_auth = exc.auth if (exc.auth is not None and exc.auth_sha == binding_sha) else None
+                            approval = _degraded_approval(binding, reason, auth_obj=matched_auth)
+                        else:
+                            raise LiveMarketUnavailable(exc.reason) from None
+                    else:
+                        raise LiveMarketUnavailable(exc.reason) from None
+                else:
+                    binding = _read_degraded_binding()
+                    if binding is not None:
+                        if side == "sell":
+                            reason = str(binding.get("reason") or "trial_authorization_changed_since_resume")
+                            binding_sha = str(binding["trial_authorization_sha256"]).strip().lower()
+                            matched_auth = trial_auth if trial_sha == binding_sha else None
+                            approval = _degraded_approval(binding, reason, auth_obj=matched_auth)
+                        else:
+                            raise LiveMarketUnavailable(
+                                str(binding.get("reason") or "trial_authorization_changed_since_resume")
+                            )
+                    else:
+                        window_err = check_trial_window(trial_auth, now=now_pre, side=side)
+                        if window_err:
+                            raise LiveMarketUnavailable(window_err)
+                        approval = {
+                            "approved_by": "Wei",
+                            "kind": "trial",
+                            "scope": trial_approval_scope(trial_sha),
+                            "trial_authorization_sha256": trial_sha,
+                            "controller_release_sha": trial_auth["controller_release_sha"],
+                            "gateway_release_sha": trial_auth["gateway_release_sha"],
+                        }
         # Latency optimization (Card #162 11:42 TW): complete Hub + broker-truth reads BEFORE
         # stamping packet generated_at / expires_at so network I/O does not burn the 5s TTL.
         snapshots = {lot: {"schema_version": "authoritative_execution_snapshot_v1", "lot_type": lot,
@@ -194,7 +295,7 @@ class GatewayLiveMarket:
             "schema_version": SCHEMA_VERSION, "idempotency_key": idempotency_key, "trade_date": trade_date,
             "generated_at": generated.isoformat(),
             "expires_at": (generated + timedelta(seconds=self._freshness["max_packet_age_seconds"])).isoformat(),
-            "approval": {"approved_by": "Wei", "scope": scope},
+            "approval": approval,
             "controls": {"risk_checks_passed": True, "kill_switch_active": False, "market_session_open": True,
                          "trading_day_confirmed": True, "market_phase": "continuous", "broker_truth_ready": True},
             "execution_quote_max_age_ms": quote_limits,

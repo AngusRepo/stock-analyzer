@@ -517,3 +517,41 @@ def test_c6_files_are_not_in_identity_release_lists_and_readiness_passes():
     assert "r33_colab_equivalence_v1.json" not in native_src
 
     assert r33_readiness.check_tabpack_closure_skipped()["status"] == "pass"
+
+
+def test_shadow_a_evidence_bundle_matches_equivalence_table() -> None:
+    """Card #702: verify Shadow-A evidence bundle exists and matches r33_colab_equivalence_v1.json."""
+    repo_root = Path(__file__).resolve().parents[2]
+    eq_path = repo_root / "ml-controller/services/r33_colab_equivalence_v1.json"
+    eq_table = json.loads(eq_path.read_text(encoding="utf-8"))
+    lock_sha = "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628"
+    entry = eq_table[lock_sha]
+
+    report_rel = "audits/r33-colab-shadow-a-20261219/REPORT.md"
+    s3a2_rel = "audits/r33-colab-shadow-a-20261219/s3a2_w3_results.json"
+    s3b_rel = "audits/r33-colab-shadow-a-20261219/s3b_oof7_results.json"
+    s3c_rel = "audits/r33-colab-shadow-a-20261219/s3c_fullfit_results.json"
+
+    assert entry["evidence"] == report_rel
+    for rel in (report_rel, s3a2_rel, s3b_rel, s3c_rel):
+        assert (repo_root / rel).is_file(), f"missing Shadow-A evidence file: {rel}"
+
+    s3a2 = json.loads((repo_root / s3a2_rel).read_text(encoding="utf-8"))
+    s3b = json.loads((repo_root / s3b_rel).read_text(encoding="utf-8"))
+    s3c = json.loads((repo_root / s3c_rel).read_text(encoding="utf-8"))
+
+    assert s3a2["ga0_ok"] is True
+    assert s3a2["lock_sha256"] == lock_sha
+    assert s3b["ga0_ok"] is True
+
+    worst_grades = s3b["ga1_worst_grade_per_model"]
+    eq_models = {k: v for k, v in entry.items() if k != "evidence"}
+    assert eq_models == worst_grades
+
+    assert s3c["env_probe_ga0_ok"] is True
+    assert s3c["gc1_forward_pass"] is True
+    assert s3c["gc1_metadata_pass"] is True
+    assert s3c["grade_counts"] == {"D": 0, "E": 9, "MISSING": 0, "N": 0}
+    assert s3c["contract_checks"]["release_artifact_receipts_valid"] is True
+    assert s3c["contract_checks"]["pit_binding_ok"] is True
+    assert s3c["contract_checks"]["artifacts_missing_pit_binding"] == []

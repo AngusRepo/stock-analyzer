@@ -1,0 +1,511 @@
+{
+  "alstm_fixture_rows": 2365,
+  "contract_checks": {
+    "artifacts_missing_pit_binding": [],
+    "contract_checksum": "a45750b68303dfe664acf029bd4d0e0939e7dbeac20329c760b2c338c669ad01",
+    "pit_binding_ok": true,
+    "ran": true,
+    "release_artifact_receipts_valid": true,
+    "terminal_canonical_serialization": true,
+    "terminal_status": "completed"
+  },
+  "env_probe_ga0_ok": true,
+  "execution_receipt_summary": {
+    "env_tree_sha256": null,
+    "present": true,
+    "producer_runtime": "colab-l4",
+    "producer_source_sha": "7591361fed556a3cf5b8a11d99277283cee13176",
+    "shim_tree_sha256": "65e62be400645fc56449ac53c614633bb36f56296a255e66629c1eaec3132b57",
+    "status": null
+  },
+  "gc1_forward_pass": true,
+  "gc1_metadata_pass": true,
+  "grade_counts": {
+    "D": 0,
+    "E": 9,
+    "MISSING": 0,
+    "N": 0
+  },
+  "models": {
+    "ALSTM": {
+      "cand_sha256": "97acf667e9ddc00f44aed9624f92af8d6787e85892ea29d38969108f0dbbc24d",
+      "file_bytes_identical": false,
+      "fixture_rows": 2365,
+      "forward_parity": {
+        "bytes_identical": true,
+        "grade": "E",
+        "max_abs_diff": 0.0,
+        "max_scaled_diff": 0.0,
+        "rank_diff_count": 0,
+        "rank_diff_share": 0.0,
+        "reason": "exact_byte_match",
+        "row_count_cand": 2365,
+        "row_count_ref": 2365,
+        "same_key_order": true,
+        "same_key_set": true,
+        "spearman": 1.0,
+        "thresholds": {
+          "numeric_max_rank_diff_share": 0.0001,
+          "numeric_min_spearman": 0.99999,
+          "numeric_rel_tol": 1e-06
+        }
+      },
+      "kind": "pt_alstm",
+      "metadata_diff": {
+        "expected_diff_paths_sample": [
+          "checksum",
+          "dataset_snapshot.prep_lineage.batch_objects[0].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[10].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[11].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[12].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[13].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[14].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[15].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[16].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[17].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[18].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[19].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[1].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[20].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[21].updated"
+        ],
+        "expected_runtime_or_timestamp_diffs": 53,
+        "semantic_diff_count": 0,
+        "semantic_diffs": [],
+        "total_diffs": 53
+      },
+      "present": true,
+      "pt_weights": {
+        "all_tensors_bit_exact": true,
+        "exact_tensors": 15,
+        "max_abs_diff": 0.0,
+        "same_keys": true,
+        "total_tensors": 15
+      },
+      "ref_sha256": "d8aeb7748f8e95fdce9e3f0c230a32d11f8ffeb82865ac735b0d170256489c18",
+      "slug": "alstm"
+    },
+    "ExtraTrees": {
+      "cand_sha256": "b854b8ef9b5022e1f9f80d7d02334a87740cd85672e74e8ea1d5433badb8fddd",
+      "file_bytes_identical": true,
+      "fixture_rows": 2041,
+      "forward_parity": {
+        "bytes_identical": true,
+        "grade": "E",
+        "max_abs_diff": 0.0,
+        "max_scaled_diff": 0.0,
+        "rank_diff_count": 0,
+        "rank_diff_share": 0.0,
+        "reason": "exact_byte_match",
+        "row_count_cand": 2041,
+        "row_count_ref": 2041,
+        "same_key_order": true,
+        "same_key_set": true,
+        "spearman": 1.0,
+        "thresholds": {
+          "numeric_max_rank_diff_share": 0.0001,
+          "numeric_min_spearman": 0.99999,
+          "numeric_rel_tol": 1e-06
+        }
+      },
+      "kind": "joblib",
+      "metadata_diff": {
+        "expected_diff_paths_sample": [
+          "prep_lineage.batch_objects[0].updated",
+          "prep_lineage.batch_objects[10].updated",
+          "prep_lineage.batch_objects[11].updated",
+          "prep_lineage.batch_objects[12].updated",
+          "prep_lineage.batch_objects[13].updated",
+          "prep_lineage.batch_objects[14].updated",
+          "prep_lineage.batch_objects[15].updated",
+          "prep_lineage.batch_objects[16].updated",
+          "prep_lineage.batch_objects[17].updated",
+          "prep_lineage.batch_objects[18].updated",
+          "prep_lineage.batch_objects[19].updated",
+          "prep_lineage.batch_objects[1].updated",
+          "prep_lineage.batch_objects[20].updated",
+          "prep_lineage.batch_objects[21].updated",
+          "prep_lineage.batch_objects[22].updated"
+        ],
+        "expected_runtime_or_timestamp_diffs": 27,
+        "semantic_diff_count": 0,
+        "semantic_diffs": [],
+        "total_diffs": 27
+      },
+      "present": true,
+      "ref_sha256": "b854b8ef9b5022e1f9f80d7d02334a87740cd85672e74e8ea1d5433badb8fddd",
+      "slug": "extratrees"
+    },
+    "ExtraTrees_MKT0": {
+      "cand_sha256": "dc2c98ef1472a7243a07c23d6170da870baae56be65b28e537adfdd69d19df74",
+      "file_bytes_identical": true,
+      "fixture_rows": 2041,
+      "forward_parity": {
+        "bytes_identical": true,
+        "grade": "E",
+        "max_abs_diff": 0.0,
+        "max_scaled_diff": 0.0,
+        "rank_diff_count": 0,
+        "rank_diff_share": 0.0,
+        "reason": "exact_byte_match",
+        "row_count_cand": 2041,
+        "row_count_ref": 2041,
+        "same_key_order": true,
+        "same_key_set": true,
+        "spearman": 1.0,
+        "thresholds": {
+          "numeric_max_rank_diff_share": 0.0001,
+          "numeric_min_spearman": 0.99999,
+          "numeric_rel_tol": 1e-06
+        }
+      },
+      "kind": "joblib",
+      "metadata_diff": {
+        "expected_diff_paths_sample": [
+          "prep_lineage.batch_objects[0].updated",
+          "prep_lineage.batch_objects[10].updated",
+          "prep_lineage.batch_objects[11].updated",
+          "prep_lineage.batch_objects[12].updated",
+          "prep_lineage.batch_objects[13].updated",
+          "prep_lineage.batch_objects[14].updated",
+          "prep_lineage.batch_objects[15].updated",
+          "prep_lineage.batch_objects[16].updated",
+          "prep_lineage.batch_objects[17].updated",
+          "prep_lineage.batch_objects[18].updated",
+          "prep_lineage.batch_objects[19].updated",
+          "prep_lineage.batch_objects[1].updated",
+          "prep_lineage.batch_objects[20].updated",
+          "prep_lineage.batch_objects[21].updated",
+          "prep_lineage.batch_objects[22].updated"
+        ],
+        "expected_runtime_or_timestamp_diffs": 27,
+        "semantic_diff_count": 0,
+        "semantic_diffs": [],
+        "total_diffs": 27
+      },
+      "present": true,
+      "ref_sha256": "dc2c98ef1472a7243a07c23d6170da870baae56be65b28e537adfdd69d19df74",
+      "slug": "extratrees_mkt0"
+    },
+    "ExtraTrees_MKT16": {
+      "cand_sha256": "9a6486ef5e1e2fc1e6574371f2f9a1e37539893e37ad39295db8d3ee7607e61e",
+      "file_bytes_identical": true,
+      "fixture_rows": 2041,
+      "forward_parity": {
+        "bytes_identical": true,
+        "grade": "E",
+        "max_abs_diff": 0.0,
+        "max_scaled_diff": 0.0,
+        "rank_diff_count": 0,
+        "rank_diff_share": 0.0,
+        "reason": "exact_byte_match",
+        "row_count_cand": 2041,
+        "row_count_ref": 2041,
+        "same_key_order": true,
+        "same_key_set": true,
+        "spearman": 1.0,
+        "thresholds": {
+          "numeric_max_rank_diff_share": 0.0001,
+          "numeric_min_spearman": 0.99999,
+          "numeric_rel_tol": 1e-06
+        }
+      },
+      "kind": "joblib",
+      "metadata_diff": {
+        "expected_diff_paths_sample": [
+          "prep_lineage.batch_objects[0].updated",
+          "prep_lineage.batch_objects[10].updated",
+          "prep_lineage.batch_objects[11].updated",
+          "prep_lineage.batch_objects[12].updated",
+          "prep_lineage.batch_objects[13].updated",
+          "prep_lineage.batch_objects[14].updated",
+          "prep_lineage.batch_objects[15].updated",
+          "prep_lineage.batch_objects[16].updated",
+          "prep_lineage.batch_objects[17].updated",
+          "prep_lineage.batch_objects[18].updated",
+          "prep_lineage.batch_objects[19].updated",
+          "prep_lineage.batch_objects[1].updated",
+          "prep_lineage.batch_objects[20].updated",
+          "prep_lineage.batch_objects[21].updated",
+          "prep_lineage.batch_objects[22].updated"
+        ],
+        "expected_runtime_or_timestamp_diffs": 27,
+        "semantic_diff_count": 0,
+        "semantic_diffs": [],
+        "total_diffs": 27
+      },
+      "present": true,
+      "ref_sha256": "9a6486ef5e1e2fc1e6574371f2f9a1e37539893e37ad39295db8d3ee7607e61e",
+      "slug": "extratrees_mkt16"
+    },
+    "ExtraTrees_MKT18": {
+      "cand_sha256": "8beb95841d2a7359247cd992e39468000ec79fb5a208c872947d13cbd653644d",
+      "file_bytes_identical": true,
+      "fixture_rows": 2041,
+      "forward_parity": {
+        "bytes_identical": true,
+        "grade": "E",
+        "max_abs_diff": 0.0,
+        "max_scaled_diff": 0.0,
+        "rank_diff_count": 0,
+        "rank_diff_share": 0.0,
+        "reason": "exact_byte_match",
+        "row_count_cand": 2041,
+        "row_count_ref": 2041,
+        "same_key_order": true,
+        "same_key_set": true,
+        "spearman": 1.0,
+        "thresholds": {
+          "numeric_max_rank_diff_share": 0.0001,
+          "numeric_min_spearman": 0.99999,
+          "numeric_rel_tol": 1e-06
+        }
+      },
+      "kind": "joblib",
+      "metadata_diff": {
+        "expected_diff_paths_sample": [
+          "prep_lineage.batch_objects[0].updated",
+          "prep_lineage.batch_objects[10].updated",
+          "prep_lineage.batch_objects[11].updated",
+          "prep_lineage.batch_objects[12].updated",
+          "prep_lineage.batch_objects[13].updated",
+          "prep_lineage.batch_objects[14].updated",
+          "prep_lineage.batch_objects[15].updated",
+          "prep_lineage.batch_objects[16].updated",
+          "prep_lineage.batch_objects[17].updated",
+          "prep_lineage.batch_objects[18].updated",
+          "prep_lineage.batch_objects[19].updated",
+          "prep_lineage.batch_objects[1].updated",
+          "prep_lineage.batch_objects[20].updated",
+          "prep_lineage.batch_objects[21].updated",
+          "prep_lineage.batch_objects[22].updated"
+        ],
+        "expected_runtime_or_timestamp_diffs": 27,
+        "semantic_diff_count": 0,
+        "semantic_diffs": [],
+        "total_diffs": 27
+      },
+      "present": true,
+      "ref_sha256": "8beb95841d2a7359247cd992e39468000ec79fb5a208c872947d13cbd653644d",
+      "slug": "extratrees_mkt18"
+    },
+    "ExtraTrees_MKT9": {
+      "cand_sha256": "3642b692b85f1ebbd7c37bf23d1a7b5fbd6084ddf1a59892b1c778e4b2ad3396",
+      "file_bytes_identical": true,
+      "fixture_rows": 2041,
+      "forward_parity": {
+        "bytes_identical": true,
+        "grade": "E",
+        "max_abs_diff": 0.0,
+        "max_scaled_diff": 0.0,
+        "rank_diff_count": 0,
+        "rank_diff_share": 0.0,
+        "reason": "exact_byte_match",
+        "row_count_cand": 2041,
+        "row_count_ref": 2041,
+        "same_key_order": true,
+        "same_key_set": true,
+        "spearman": 1.0,
+        "thresholds": {
+          "numeric_max_rank_diff_share": 0.0001,
+          "numeric_min_spearman": 0.99999,
+          "numeric_rel_tol": 1e-06
+        }
+      },
+      "kind": "joblib",
+      "metadata_diff": {
+        "expected_diff_paths_sample": [
+          "prep_lineage.batch_objects[0].updated",
+          "prep_lineage.batch_objects[10].updated",
+          "prep_lineage.batch_objects[11].updated",
+          "prep_lineage.batch_objects[12].updated",
+          "prep_lineage.batch_objects[13].updated",
+          "prep_lineage.batch_objects[14].updated",
+          "prep_lineage.batch_objects[15].updated",
+          "prep_lineage.batch_objects[16].updated",
+          "prep_lineage.batch_objects[17].updated",
+          "prep_lineage.batch_objects[18].updated",
+          "prep_lineage.batch_objects[19].updated",
+          "prep_lineage.batch_objects[1].updated",
+          "prep_lineage.batch_objects[20].updated",
+          "prep_lineage.batch_objects[21].updated",
+          "prep_lineage.batch_objects[22].updated"
+        ],
+        "expected_runtime_or_timestamp_diffs": 27,
+        "semantic_diff_count": 0,
+        "semantic_diffs": [],
+        "total_diffs": 27
+      },
+      "present": true,
+      "ref_sha256": "3642b692b85f1ebbd7c37bf23d1a7b5fbd6084ddf1a59892b1c778e4b2ad3396",
+      "slug": "extratrees_mkt9"
+    },
+    "LightGBM_MKT0": {
+      "cand_sha256": "ce92987ce2302553dde1032d6fad6bbdd75563a98960fc61d5a5767de1b9b462",
+      "file_bytes_identical": true,
+      "fixture_rows": 2041,
+      "forward_parity": {
+        "bytes_identical": true,
+        "grade": "E",
+        "max_abs_diff": 0.0,
+        "max_scaled_diff": 0.0,
+        "rank_diff_count": 0,
+        "rank_diff_share": 0.0,
+        "reason": "exact_byte_match",
+        "row_count_cand": 2041,
+        "row_count_ref": 2041,
+        "same_key_order": true,
+        "same_key_set": true,
+        "spearman": 1.0,
+        "thresholds": {
+          "numeric_max_rank_diff_share": 0.0001,
+          "numeric_min_spearman": 0.99999,
+          "numeric_rel_tol": 1e-06
+        }
+      },
+      "kind": "joblib",
+      "metadata_diff": {
+        "expected_diff_paths_sample": [
+          "prep_lineage.batch_objects[0].updated",
+          "prep_lineage.batch_objects[10].updated",
+          "prep_lineage.batch_objects[11].updated",
+          "prep_lineage.batch_objects[12].updated",
+          "prep_lineage.batch_objects[13].updated",
+          "prep_lineage.batch_objects[14].updated",
+          "prep_lineage.batch_objects[15].updated",
+          "prep_lineage.batch_objects[16].updated",
+          "prep_lineage.batch_objects[17].updated",
+          "prep_lineage.batch_objects[18].updated",
+          "prep_lineage.batch_objects[19].updated",
+          "prep_lineage.batch_objects[1].updated",
+          "prep_lineage.batch_objects[20].updated",
+          "prep_lineage.batch_objects[21].updated",
+          "prep_lineage.batch_objects[22].updated"
+        ],
+        "expected_runtime_or_timestamp_diffs": 27,
+        "semantic_diff_count": 0,
+        "semantic_diffs": [],
+        "total_diffs": 27
+      },
+      "present": true,
+      "ref_sha256": "ce92987ce2302553dde1032d6fad6bbdd75563a98960fc61d5a5767de1b9b462",
+      "slug": "lightgbm_mkt0"
+    },
+    "LightGBM_NOETF": {
+      "cand_sha256": "59905651970162fa0827202d244ff3265f4ee521130413d26cfc2ae6e14c732f",
+      "file_bytes_identical": true,
+      "fixture_rows": 2041,
+      "forward_parity": {
+        "bytes_identical": true,
+        "grade": "E",
+        "max_abs_diff": 0.0,
+        "max_scaled_diff": 0.0,
+        "rank_diff_count": 0,
+        "rank_diff_share": 0.0,
+        "reason": "exact_byte_match",
+        "row_count_cand": 2041,
+        "row_count_ref": 2041,
+        "same_key_order": true,
+        "same_key_set": true,
+        "spearman": 1.0,
+        "thresholds": {
+          "numeric_max_rank_diff_share": 0.0001,
+          "numeric_min_spearman": 0.99999,
+          "numeric_rel_tol": 1e-06
+        }
+      },
+      "kind": "joblib",
+      "metadata_diff": {
+        "expected_diff_paths_sample": [
+          "prep_lineage.batch_objects[0].updated",
+          "prep_lineage.batch_objects[10].updated",
+          "prep_lineage.batch_objects[11].updated",
+          "prep_lineage.batch_objects[12].updated",
+          "prep_lineage.batch_objects[13].updated",
+          "prep_lineage.batch_objects[14].updated",
+          "prep_lineage.batch_objects[15].updated",
+          "prep_lineage.batch_objects[16].updated",
+          "prep_lineage.batch_objects[17].updated",
+          "prep_lineage.batch_objects[18].updated",
+          "prep_lineage.batch_objects[19].updated",
+          "prep_lineage.batch_objects[1].updated",
+          "prep_lineage.batch_objects[20].updated",
+          "prep_lineage.batch_objects[21].updated",
+          "prep_lineage.batch_objects[22].updated"
+        ],
+        "expected_runtime_or_timestamp_diffs": 27,
+        "semantic_diff_count": 0,
+        "semantic_diffs": [],
+        "total_diffs": 27
+      },
+      "present": true,
+      "ref_sha256": "59905651970162fa0827202d244ff3265f4ee521130413d26cfc2ae6e14c732f",
+      "slug": "lightgbm_noetf"
+    },
+    "TabM_MKT9": {
+      "cand_sha256": "089e472fdbef033c0fe946164493ef84725ad1d7ff80e72450bf0c7716f2c85a",
+      "file_bytes_identical": false,
+      "fixture_rows": 2041,
+      "forward_parity": {
+        "bytes_identical": true,
+        "grade": "E",
+        "max_abs_diff": 0.0,
+        "max_scaled_diff": 0.0,
+        "rank_diff_count": 0,
+        "rank_diff_share": 0.0,
+        "reason": "exact_byte_match",
+        "row_count_cand": 2041,
+        "row_count_ref": 2041,
+        "same_key_order": true,
+        "same_key_set": true,
+        "spearman": 1.0,
+        "thresholds": {
+          "numeric_max_rank_diff_share": 0.0001,
+          "numeric_min_spearman": 0.99999,
+          "numeric_rel_tol": 1e-06
+        }
+      },
+      "kind": "pt_tabm",
+      "metadata_diff": {
+        "expected_diff_paths_sample": [
+          "checksum",
+          "dataset_snapshot.prep_lineage.batch_objects[0].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[10].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[11].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[12].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[13].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[14].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[15].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[16].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[17].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[18].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[19].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[1].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[20].updated",
+          "dataset_snapshot.prep_lineage.batch_objects[21].updated"
+        ],
+        "expected_runtime_or_timestamp_diffs": 53,
+        "semantic_diff_count": 0,
+        "semantic_diffs": [],
+        "total_diffs": 53
+      },
+      "present": true,
+      "pt_weights": {
+        "all_tensors_bit_exact": true,
+        "exact_tensors": 14,
+        "max_abs_diff": 0.0,
+        "same_keys": true,
+        "total_tensors": 14
+      },
+      "ref_sha256": "55bcb1b8cfe051139216fedc6db6521dd4f1698724594cb54bfdf7260113c692",
+      "slug": "tabm_mkt9"
+    }
+  },
+  "run_dir": "shadow-a-primary-e1-fullfit-20261225-s3c4-r2b",
+  "schema_version": "shadow-a-s3c-gc1-eval-v1",
+  "semantic_diff_models": [],
+  "signal_date": "2026-11-27",
+  "tabular_fixture_rows": 2041,
+  "terminal_error": null,
+  "terminal_status": "completed"
+}

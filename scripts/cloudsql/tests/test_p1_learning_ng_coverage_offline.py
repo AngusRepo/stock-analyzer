@@ -141,7 +141,17 @@ class TestP1LearningNgCoverageOffline(unittest.TestCase):
         self.assertIn("ON learning.predictions", code_only)
         self.assertIn("position('r33-roster-isotonic-v1' in forecast_data) > 0", code_only)
         self.assertIn("forecast_data IS JSON OBJECT", code_only)
+        self.assertIn("indisvalid", code_only, "Online CONCURRENTLY SQL must guard and readback-verify indisvalid!")
         self.assertNotIn("role", code_only.lower(), "SPEC prohibits role='pool' in partial index predicate!")
+
+        # CR r1 delivery #1: partial index MUST also be registered in build_pg_ddl.PG_ONLY_INDEXES (20_indexes.sql)
+        import build_pg_ddl as bpd
+        learning_pg_only = bpd.PG_ONLY_INDEXES.get("learning", ())
+        names = [x["name"] for x in learning_pg_only]
+        self.assertIn("idx_pred_p7_r33_valid_pg", names)
+        p7_ddl = next(x["ddl"] for x in learning_pg_only if x["name"] == "idx_pred_p7_r33_valid_pg")
+        self.assertNotIn("role", p7_ddl.lower())
+        self.assertIn("IS JSON OBJECT", p7_ddl)
 
     def test_card_979_pg_rules_lint_zero_pg_errors_on_all_15_ng_files(self) -> None:
         report = lint.scan_repo(REPO_ROOT, explicit_paths=list(NG_ALL_FILES), dialect_filter="pg")
@@ -150,6 +160,25 @@ class TestP1LearningNgCoverageOffline(unittest.TestCase):
             [],
             f"pg_rules_lint reported PG findings on 954-ng files: {report['findings']}",
         )
+        # Also verify PG009 lock symmetry & PG001..PG010 pair rules across entire 954-ng catalog!
+        self.assertEqual(lint.lint_write_locks_symmetry(REPO_ROOT), [])
+        exemptions = lint.load_exemptions()
+        tbd, dbt = lint.inv.load_all_domain_tables(REPO_ROOT)
+        pair_findings = []
+        for sk, spec in sorted(self.catalog.items()):
+            pair_findings.extend(
+                lint.lint_dual_sql_pair(
+                    statement_key=sk,
+                    d1_sql=spec.d1_sql,
+                    pg_sql=spec.pg_sql,
+                    rel_path=spec.file,
+                    function=spec.function,
+                    tables_by_domain=tbd,
+                    domains_by_table=dbt,
+                    exemptions=exemptions,
+                )
+            )
+        self.assertEqual(pair_findings, [], f"pg_rules_lint pair findings on 954-ng: {pair_findings}")
 
     def test_spec_rule_7_sha_lockfile_matches_live_verified_catalog(self) -> None:
         self.assertTrue(LOCKFILE_PATH.is_file(), f"Missing SHA lockfile: {LOCKFILE_PATH}")

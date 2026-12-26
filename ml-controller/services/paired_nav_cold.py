@@ -580,18 +580,23 @@ def remember_verified_projection(query, saved, fields):
 
 # ---- Cloud SQL PostgreSQL 16 PG-native SQL constants & locks (Card #954-ng, Phase 1 unwired) ----
 # Shared writers across batches:
-#   - `learning.paired_nav_frozen_parts_v1`:
-#       * ml-controller/services/paired_nav_cold.py::release_hot_copy (954-ng, DELETE, requires_lock=True)
-#       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng, INSERT)
-#       * ml-controller/services/paired_nav_orphan_archive.py::release_orphan (other batch, DELETE)
-#     All writers on `paired_nav_frozen_parts_v1` serialize per `snapshot_id` via 64-bit advisory lock
-#     `learning:paired_nav_frozen_parts:<snapshot_id>` with `SET LOCAL lock_timeout = '5s'` plus standalone
-#     `SELECT ... ORDER BY part_no ASC FOR UPDATE` row-lock before DELETE.
+#   - `learning.paired_nav_frozen_parts_v1`, `learning.paired_nav_hot_releases_v1`,
+#     `learning.paired_nav_frozen_manifests_v1`, and `learning.paired_nav_orphan_archives_v1`:
+#       * ml-controller/services/paired_nav_cold.py::release_hot_copy (954-ng: hot release INSERT + hot parts DELETE, requires_lock=True)
+#       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng: ALL 3 manifest INSERTs + hot parts INSERT)
+#       * ml-controller/services/paired_nav_orphan_archive.py::archive_orphan & release_orphan (954-b3: orphan archive INSERT + parts DELETE)
+#       * ml-controller/services/learning_write_outbox.py::_replay_allocation_context_projection (other batch: MUST acquire this same lock)
+#     ALL writers on this cross-table trigger family (including `RELEASE_HOT_COPY_INSERT_RELEASE_PG_SQL` on
+#     `paired_nav_hot_releases_v1`, which is checked by `t002_paired_nav_parts_retired_no_insert` on
+#     `paired_nav_frozen_parts_v1`) serialize per `snapshot_id` via canonical 64-bit advisory lock
+#     `learning:paired_nav_frozen_parts:<snapshot_id>` with `SET LOCAL lock_timeout = '5s'`, plus standalone
+#     `SELECT ... ORDER BY part_no ASC FOR UPDATE` row-lock before DELETE on `paired_nav_frozen_parts_v1`.
 #   - `learning.paired_nav_cold_objects_v1` & `learning.paired_nav_cold_views_v1`:
 #       * ml-controller/services/paired_nav_cold.py::write_cold_projection (954-ng, single_row PK + immutability triggers)
 #       * ml-controller/services/learning_write_outbox.py::_replay_allocation_context_projection (other batch, single_row)
-#   - `learning.paired_nav_hot_releases_v1`:
-#       * ml-controller/services/paired_nav_cold.py::release_hot_copy (sole writer, single_row PK + immutability triggers)
+# Known D1 vs PG behavioral difference (intentionally stricter in PG):
+#   - SQLite `INSERT OR IGNORE` silently ignores `CHECK` constraint violations; PG `ON CONFLICT DO NOTHING` only suppresses
+#     uniqueness/exclusion conflicts and raises `CheckViolation` on invalid column values.
 # D1 SQL above remains 100% untouched.
 
 PAIRED_NAV_COLD_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"

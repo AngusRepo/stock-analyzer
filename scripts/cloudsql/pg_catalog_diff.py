@@ -328,6 +328,7 @@ def inspect_pg_domain_catalog(conn: Any, domain: str) -> dict[str, Any]:
           ic.relname AS index_name,
           tc.relname AS table_name,
           i.indisunique,
+          i.indisvalid,
           i.indnkeyatts,
           ARRAY(
             SELECT CASE WHEN k.attnum = 0 THEN '<expr>' ELSE a.attname END
@@ -361,6 +362,7 @@ def inspect_pg_domain_catalog(conn: Any, domain: str) -> dict[str, Any]:
         iname: {
             "table": tname,
             "unique": bool(is_u),
+            "indisvalid": bool(is_valid),
             "indnkeyatts": int(nkeyatts),
             "key_cols": list(key_cols or []),
             "key_descs": [bool(x) for x in (key_descs or [])],
@@ -368,7 +370,7 @@ def inspect_pg_domain_catalog(conn: Any, domain: str) -> dict[str, Any]:
             "indexprs": indexprs,
             "def": idef,
         }
-        for iname, tname, is_u, nkeyatts, key_cols, key_descs, indpred, indexprs, idef in idx_rows
+        for iname, tname, is_u, is_valid, nkeyatts, key_cols, key_descs, indpred, indexprs, idef in idx_rows
     }
 
     # Triggers (non-internal)
@@ -567,11 +569,35 @@ def diff_pg_catalog_against_logical(
         exp_idxs[builder.safe_pg_ident(idx["name"])] = idx
 
     pg_idxs = dict(pg_cat["indexes"])
+    # Card #979 CR r1: fail closed on any invalid PG index (e.g. aborted CONCURRENTLY build)
+    for iname, pi in sorted(pg_idxs.items()):
+        if not pi.get("indisvalid", True):
+            diffs.append({"kind": "invalid_index_in_pg", "index": iname, "table": pi["table"]})
+
     for lr_idx in sorted(expected_legacy_uidxs):
         if lr_idx not in pg_idxs:
             diffs.append({"kind": "missing_legacy_rowid_uidx", "index": lr_idx})
         else:
             pg_idxs.pop(lr_idx)
+
+    # Card #979: Verify PG-only indexes registered in build_pg_ddl.PG_ONLY_INDEXES
+    for pg_only_idx in builder.PG_ONLY_INDEXES.get(domain, ()):
+        if pg_only_idx["table"] not in exp_tbl_map:
+            continue
+        pname = pg_only_idx["name"]
+        if pname not in pg_idxs:
+            diffs.append({"kind": "missing_pg_only_index_in_pg", "index": pname, "table": pg_only_idx["table"]})
+        else:
+            pi = pg_idxs.pop(pname)
+            if pi["table"] != pg_only_idx["table"]:
+                diffs.append(
+                    {
+                        "kind": "index_table_mismatch",
+                        "index": pname,
+                        "expected": pg_only_idx["table"],
+                        "actual": pi["table"],
+                    }
+                )
 
     for iname in sorted(set(exp_idxs) - set(pg_idxs)):
         diffs.append({"kind": "missing_index_in_pg", "index": iname, "table": exp_idxs[iname]["table"]})

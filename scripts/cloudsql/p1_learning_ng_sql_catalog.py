@@ -329,11 +329,11 @@ def _load_py_pg_namespace(repo_root: Path, rel_path: str) -> dict[str, Any]:
         if isinstance(node, ast.Assign):
             targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
             if any(
-                t == "TABLE" or t.endswith("_PG_SQL") or t.endswith("_PG_COLUMNS")
+                t == "TABLE" or t.endswith("_PG_SQL") or t.endswith("_PG_COLUMNS") or t.endswith("_PREFIX")
                 for t in targets
             ):
                 selected_nodes.append(node)
-        elif isinstance(node, ast.FunctionDef) and node.name.endswith("_pg_sql"):
+        elif isinstance(node, ast.FunctionDef) and node.name.endswith(("_pg_sql", "_pg")):
             selected_nodes.append(node)
     mod_ast = ast.Module(body=selected_nodes, type_ignores=[])
     ast.fix_missing_locations(mod_ast)

@@ -197,6 +197,112 @@ class TestPgRulesLint(unittest.TestCase):
         )
         self.assertEqual(report_pg["findings"], [])
 
+    def test_pg004_to_pg010_spec_shared_rules_catch_mutations(self) -> None:
+        # PG004: json_patch -> shallow ||
+        f4 = lint.lint_dual_sql_pair(
+            statement_key="learning:write:test004",
+            d1_sql="UPDATE t SET meta = json_patch(meta, ?) WHERE id = ?",
+            pg_sql="UPDATE learning.t SET meta = (meta::jsonb || $1::text::jsonb)::text WHERE id = $2",
+            rel_path="worker/src/lib/x.ts",
+            function="fn",
+            tables_by_domain=self.tbd,
+            domains_by_table=self.dbt,
+        )
+        self.assertTrue(any(f.rule == "PG004" for f in f4), f4)
+
+        # PG005: last_row_id without RETURNING
+        f5 = lint.lint_dual_sql_pair(
+            statement_key="learning:write:test005",
+            d1_sql="INSERT INTO predictions(stock_id) VALUES(?)",
+            pg_sql="INSERT INTO learning.predictions(stock_id) VALUES($1)",
+            rel_path="worker/src/lib/x.ts",
+            function="fn",
+            tables_by_domain=self.tbd,
+            domains_by_table=self.dbt,
+            caller_uses_last_row_id=True,
+        )
+        self.assertTrue(any(f.rule == "PG005" for f in f5), f5)
+
+        # PG006: LIMIT without unique tie-breaker
+        f6 = lint.lint_dual_sql_pair(
+            statement_key="learning:read:test006",
+            d1_sql="SELECT status FROM predictions ORDER BY created_at DESC LIMIT 1",
+            pg_sql="SELECT status FROM learning.predictions ORDER BY created_at DESC LIMIT 1",
+            rel_path="worker/src/lib/x.ts",
+            function="fn",
+            tables_by_domain=self.tbd,
+            domains_by_table=self.dbt,
+        )
+        self.assertTrue(any(f.rule == "PG006" for f in f6), f6)
+
+        # PG007: MAX(a,b) -> GREATEST(a,b)
+        f7 = lint.lint_dual_sql_pair(
+            statement_key="learning:write:test007",
+            d1_sql="UPDATE legs SET filled_shares = MAX(filled_shares, ?) WHERE leg_id = ?",
+            pg_sql="UPDATE execution.legs SET filled_shares = GREATEST(filled_shares, $1) WHERE leg_id = $2",
+            rel_path="ml-controller/services/x.py",
+            function="fn",
+            tables_by_domain=self.tbd,
+            domains_by_table=self.dbt,
+        )
+        self.assertTrue(any(f.rule == "PG007" for f in f7), f7)
+
+        # PG008: julianday(x, '-1 day') truncated via sqlite_datetime
+        f8 = lint.lint_dual_sql_pair(
+            statement_key="learning:read:test008",
+            d1_sql="SELECT id FROM active8_ensemble_artifacts_v1 WHERE julianday(created_at) <= julianday(?, '-1 day')",
+            pg_sql="SELECT id FROM learning.active8_ensemble_artifacts_v1 WHERE sv_compat.sqlite_datetime(created_at) <= sv_compat.sqlite_datetime($1)",
+            rel_path="ml-controller/services/x.py",
+            function="fn",
+            tables_by_domain=self.tbd,
+            domains_by_table=self.dbt,
+        )
+        self.assertTrue(any(f.rule == "PG008" for f in f8), f8)
+
+        # PG010: local-only SQLite table translated to PG
+        f10 = lint.lint_dual_sql_pair(
+            statement_key="local:read:test010",
+            d1_sql="SELECT v FROM _native_private_kv WHERE k = ?",
+            pg_sql="SELECT v FROM learning._native_private_kv WHERE k = $1",
+            rel_path="ml-controller/services/paired_native_session.py",
+            function="fn",
+            tables_by_domain=self.tbd,
+            domains_by_table=self.dbt,
+        )
+        self.assertTrue(any(f.rule == "PG010" for f in f10), f10)
+
+    def test_pg009_and_exemptions_forbid_whole_file_exempt(self) -> None:
+        # Live repo sql_write_locks.json passes PG009
+        self.assertEqual(lint.lint_write_locks_symmetry(REPO_ROOT), [])
+
+        # Whole-file exemption ('*' or missing statement_key) MUST fail closed
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad_exempt.json"
+            bad.write_text(
+                '{"schema_version":"stockvision-pg-rules-exempt-v1","exemptions":[{"rule":"PG006","statement_key":"*","reason":"nope"}]}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                lint.load_exemptions(bad)
+
+            good = Path(td) / "good_exempt.json"
+            good.write_text(
+                '{"schema_version":"stockvision-pg-rules-exempt-v1","exemptions":[{"rule":"PG006","statement_key":"learning:read:test006","reason":"tested"}]}',
+                encoding="utf-8",
+            )
+            ex = lint.load_exemptions(good)
+            f6_ex = lint.lint_dual_sql_pair(
+                statement_key="learning:read:test006",
+                d1_sql="SELECT status FROM predictions ORDER BY created_at DESC LIMIT 1",
+                pg_sql="SELECT status FROM learning.predictions ORDER BY created_at DESC LIMIT 1",
+                rel_path="worker/src/lib/x.ts",
+                function="fn",
+                tables_by_domain=self.tbd,
+                domains_by_table=self.dbt,
+                exemptions=ex,
+            )
+            self.assertEqual(f6_ex, [])
+
 
 if __name__ == "__main__":
     unittest.main()

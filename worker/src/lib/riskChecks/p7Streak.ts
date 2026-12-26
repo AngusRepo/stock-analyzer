@@ -132,7 +132,13 @@ export const P7_VERIFIED_AS_OF_PG_SQL =
   'AND sv_compat.sqlite_datetime(verified_at) <= sv_compat.sqlite_datetime($2)'
 
 /**
- * Full-range PG-native counterpart of `P7_R33_COHORT_SQL` (Card #979):
+ * COMPARISON / PARITY-ONLY full-range PG-native counterpart of `P7_R33_COHORT_SQL` (Card #979):
+ *   - WARNING (Card #979 CR r1): DO NOT wire this full-window query into the production P7 path!
+ *     In steady-state 75d all-R33 windows it scans ~32k rows (~4.5s local PG16). Production Phase 2
+ *     wiring MUST use `computeP7CohortsPg` (`P7_R33_COHORT_DATES_PG_SQL` + `P7_R33_COHORT_BY_DATE_PG_SQL`),
+ *     which skips overlapping dates via Index-Only Scan without JSON parsing (~0.07-0.13s current /
+ *     ~0.35-0.42s steady-state local PG16).
+ *   - Retained strictly for 1:1 SQL parity verification against D1 `P7_R33_COHORT_SQL`.
  *   - Pre-filters via `idx_pred_p7_r33_valid_pg` partial index (`position('r33-roster-isotonic-v1' in forecast_data) > 0`
  *     AND `forecast_data IS JSON OBJECT`, intentionally omitting `role = 'pool'` so dedup order is preserved).
  *   - Parses `forecast_data` EXACTLY ONCE via two-CTE MATERIALIZED barrier (`valid_rows` -> `src`),

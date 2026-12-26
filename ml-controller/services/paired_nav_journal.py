@@ -1281,19 +1281,23 @@ def mature_staged_pairs(*, business_date: str, query: Query, writer: Writer,
 #       * ml-controller/services/paired_nav_journal.py::materialize_pair (954-ng, INSERT with NOT EXISTS + predecessor check, requires_lock=True)
 #       * ml-controller/services/learning_write_outbox.py::_replay_daily_journal (other batch, INSERT with same hash-chain guard, requires_lock=True)
 #     Both serialize per `pair_id` via 64-bit advisory lock `learning:paired_nav_daily_journal:<pair_id>` with `SET LOCAL lock_timeout = '5s'`.
-#   - `learning.paired_nav_frozen_parts_v1`:
-#       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng, INSERT)
-#       * ml-controller/services/paired_nav_cold.py::release_hot_copy (954-ng, DELETE, requires_lock=True)
-#       * ml-controller/services/paired_nav_orphan_archive.py::release_orphan (other batch, DELETE)
-#     All serialize per `snapshot_id` via shared 64-bit advisory lock `learning:paired_nav_frozen_parts:<snapshot_id>` with `SET LOCAL lock_timeout = '5s'`.
-#   - `learning.paired_nav_frozen_manifests_v1`:
-#       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng, single_row PK/UNIQUE + immutability triggers)
-#       * ml-controller/services/learning_write_outbox.py::_replay_allocation_context_projection (other batch, single_row)
+#   - `learning.paired_nav_frozen_parts_v1`, `learning.paired_nav_frozen_manifests_v1`,
+#     `learning.paired_nav_hot_releases_v1`, and `learning.paired_nav_orphan_archives_v1` (cross-table trigger family):
+#       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng: ALL 3 manifest INSERTs + hot parts INSERT)
+#       * ml-controller/services/paired_nav_cold.py::release_hot_copy (954-ng: hot release INSERT + hot parts DELETE + FOR UPDATE)
+#       * ml-controller/services/paired_nav_orphan_archive.py::archive_orphan & release_orphan (954-b3: orphan archive INSERT + parts DELETE)
+#       * ml-controller/services/learning_write_outbox.py::_replay_allocation_context_projection (other batch: MUST acquire this same lock; NOT single_row!)
+#     ALL writers across this 4-table trigger family serialize per `snapshot_id` via the canonical 64-bit advisory lock
+#     `learning:paired_nav_frozen_parts:<snapshot_id>` (`PAIRED_NAV_JOURNAL_LOCK_FROZEN_PARTS_PG_SQL`) with `SET LOCAL lock_timeout = '5s'`.
 #   - `paper.allocation_context_manifests_v1`:
 #       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng, single_row PK)
 #       * ml-controller/services/backfill_paper_allocation_manifests.py (other batch, single_row PK)
+# Known D1 vs PG behavioral difference (intentionally stricter in PG):
+#   - SQLite `INSERT OR IGNORE` silently ignores `CHECK` constraint violations; PG `ON CONFLICT DO NOTHING` only suppresses
+#     uniqueness/exclusion conflicts and raises `CheckViolation` on invalid column values (stricter data integrity preserved).
 # D1 SQL above remains 100% untouched.
 
+PAIRED_NAV_SNAPSHOT_LOCK_KEY_PREFIX = "learning:paired_nav_frozen_parts:"
 PAIRED_NAV_JOURNAL_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 PAIRED_NAV_JOURNAL_LOCK_DAILY_PAIR_PG_SQL = (
     "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"

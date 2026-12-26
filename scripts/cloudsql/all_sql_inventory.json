@@ -13054,8 +13054,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "954-ng F2 cross-table trigger guard: paired_nav_hot_releases_v1 INSERT is read by t002_paired_nav_parts_retired_no_insert on paired_nav_frozen_parts_v1; serialized per snapshot_id via canonical 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout, symmetric with paired_nav_journal.py::freeze_snapshot."
     },
     {
       "statement_key": "learning:read:763b0de237085f75",
@@ -13428,8 +13428,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "954-ng F2 cross-table mutual-exclusion guard: all 3 paired_nav_frozen_manifests_v1 INSERT statements (projection/cold/hot in freeze_snapshot) participate in cross-table triggers with paired_nav_orphan_archives_v1 (t001_paired_nav_orphan_retired_no_manifest / t002_paired_nav_orphan_archive_guard); serialized per snapshot_id via canonical 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout, symmetric with paired_nav_orphan_archive.py (954-b3) and learning_write_outbox.py::_replay_allocation_context_projection."
     },
     {
       "statement_key": "learning:write:3eb6c773a1b24f71",
@@ -13450,8 +13450,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "954-ng F2 cross-table mutual-exclusion guard: all 3 paired_nav_frozen_manifests_v1 INSERT statements (projection/cold/hot in freeze_snapshot) participate in cross-table triggers with paired_nav_orphan_archives_v1 (t001_paired_nav_orphan_retired_no_manifest / t002_paired_nav_orphan_archive_guard); serialized per snapshot_id via canonical 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout, symmetric with paired_nav_orphan_archive.py (954-b3) and learning_write_outbox.py::_replay_allocation_context_projection."
     },
     {
       "statement_key": "learning:write:4346923becc76fd8",
@@ -13472,8 +13472,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "954-ng F2 cross-table mutual-exclusion guard: all 3 paired_nav_frozen_manifests_v1 INSERT statements (projection/cold/hot in freeze_snapshot) participate in cross-table triggers with paired_nav_orphan_archives_v1 (t001_paired_nav_orphan_retired_no_manifest / t002_paired_nav_orphan_archive_guard); serialized per snapshot_id via canonical 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout, symmetric with paired_nav_orphan_archive.py (954-b3) and learning_write_outbox.py::_replay_allocation_context_projection."
     },
     {
       "statement_key": "learning:write:8e5f0105176c850a",
@@ -13495,7 +13495,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
-      "lock_rationale": "954-ng symmetric lock on learning.paired_nav_frozen_parts_v1 hot-part insertion; serialized per snapshot_id with paired_nav_cold.py::release_hot_copy (954-ng) and paired_nav_orphan_archive.py::release_orphan (other batch) via shared 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout."
+      "lock_rationale": "954-ng symmetric lock on learning.paired_nav_frozen_parts_v1 hot-part insertion; serialized per snapshot_id with paired_nav_cold.py::release_hot_copy (954-ng), paired_nav_journal.py::freeze_snapshot manifests (954-ng), paired_nav_orphan_archive.py (954-b3), and learning_write_outbox.py::_replay_allocation_context_projection via shared 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout."
     },
     {
       "statement_key": "learning:read:03d7e77f52a83739",

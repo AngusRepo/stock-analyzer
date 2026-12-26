@@ -90,6 +90,28 @@ REDUNDANT_INDEXES_17: dict[str, frozenset[str]] = {
     ),
 }
 
+# Card #979: PG-only covering partial indexes emitted automatically into `20_indexes.sql`
+# and verified (incl. `indisvalid = true`) by `pg_catalog_diff.py` so M1-c loads/reloads
+# always install and readback-verify them without manual steps or `extra_index_in_pg` drift.
+# NOTE: D1 schema stays 100% untouched per Card #979 SPEC.
+PG_ONLY_INDEXES: dict[str, tuple[dict[str, str], ...]] = {
+    "learning": (
+        {
+            "name": "idx_pred_p7_r33_valid_pg",
+            "table": "predictions",
+            "ddl": (
+                'CREATE INDEX IF NOT EXISTS "idx_pred_p7_r33_valid_pg" ON "learning"."predictions" '
+                '("prediction_date" DESC, "stock_id", "generated_at" DESC NULLS LAST, "id" DESC) '
+                'INCLUDE ("verified_at", "actual_return_pct", "verification_label_known_date", '
+                '"verification_label_end_date", "verification_label_schema_version") '
+                "WHERE \"model_name\" = 'ensemble' "
+                "AND position('r33-roster-isotonic-v1' in \"forecast_data\") > 0 "
+                'AND "forecast_data" IS JSON OBJECT;'
+            ),
+        },
+    ),
+}
+
 # Exact SQLite declared type -> PostgreSQL 16 mapping (SPEC / Card #681)
 TYPE_MAP: dict[str, str] = {
     "INTEGER": "BIGINT",
@@ -1465,6 +1487,14 @@ def build_domain_ddl_bundle(
             where_sql = f" WHERE {pg_where}"
         idx_ident = safe_pg_ident(iname)
         i_lines.append(f"CREATE {uniq_kw}INDEX IF NOT EXISTS {qident(idx_ident)} ON {q_tbl} ({cols_sql}){where_sql};")
+
+    # Card #979: PG-only performance indexes (installed automatically by load_pg_domain.py via 20_indexes.sql)
+    pg_only_for_dom = [entry for entry in PG_ONLY_INDEXES.get(domain, ()) if entry["table"] in active_table_names]
+    if pg_only_for_dom:
+        i_lines.append("")
+        i_lines.append(f"-- PG-only covering/partial indexes for domain `{domain}` (verified by pg_catalog_diff.py)")
+        for entry in pg_only_for_dom:
+            i_lines.append(entry["ddl"])
 
     return {
         "00_schema_compat.sql": sql_00,

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import re
 import json
 import math
 import os
@@ -221,9 +222,14 @@ class TestP1LearningNgParityLive(unittest.TestCase):
         # Apply sv_compat 0001 precision fix
         cls.pg_conn.execute(SV_COMPAT_0001.read_text(encoding="utf-8"))
         cls.pg_conn.commit()
-        # Apply Card #979 P7 partial index migration with autocommit (CREATE INDEX CONCURRENTLY)
+        # Apply Card #979 P7 partial index migration statement-by-statement with autocommit
+        # (PG wraps multi-statement execute() in an implicit transaction, forbidding CREATE INDEX CONCURRENTLY)
         with psycopg.connect(cls.dsn, autocommit=True) as ac_conn:
-            ac_conn.execute(P7_PARTIAL_INDEX_SQL.read_text(encoding="utf-8"))
+            raw_mig = P7_PARTIAL_INDEX_SQL.read_text(encoding="utf-8")
+            for chunk in re.split(r"(?=^-- Step \d+:)", raw_mig, flags=re.MULTILINE):
+                sql_part = "\n".join(ln for ln in chunk.splitlines() if not ln.lstrip().startswith("--")).strip()
+                if sql_part:
+                    ac_conn.execute(sql_part)
         cls.exercised_keys: set[str] = set()
         cls._seed_core_fixtures()
 
@@ -301,6 +307,7 @@ class TestP1LearningNgParityLive(unittest.TestCase):
             ("snap-ctx-l4r2-lower", "2026-11-10", "l4-r2:pairA", "2026-11-10T02:00:00Z", "3" * 64, 1, 1, "allocation_context", None),
             ("snap-ctx-l4r2-upper", "2026-11-10", "L4-R2:pairB", "2026-11-10T03:00:00Z", "4" * 64, 1, 1, "allocation_context", None),
             ("snap-alloc-1", "2026-11-10", "pair-1", "2026-11-10T01:10:00Z", "5" * 64, 1, 1, "allocation_pair", None),
+            ("snap-exec-0", "2026-11-09", "pair-1", "2026-11-09T01:20:00Z", "0" * 64, 1, 1, "execution_pair", None),
             ("snap-exec-1", "2026-11-10", "pair-1", "2026-11-10T01:20:00Z", "6" * 64, 2, 1, "execution_pair", None),
             ("snap-exec-2", "2026-11-11", "pair-1", "2026-11-11T01:20:00Z", "7" * 64, 1, 1, "execution_pair", None),
             ("snap-exec-3", "2026-11-11", "pair-2", "2026-11-11T01:20:00Z", "8" * 64, 1, 1, "execution_pair", None),
@@ -338,9 +345,10 @@ class TestP1LearningNgParityLive(unittest.TestCase):
                 [sid, pno, txt],
             )
 
-        # 4. paired_nav_daily_journal_v1
+        # 4. paired_nav_daily_journal_v1 (multi-day seed for pair-1 so DESC vs ASC flips fail parity immediately!)
         for pid, sdate, sid, prev, pjson, pchk in [
-            ("pair-1", "2026-11-11", "snap-exec-1", None, '{"day":1}', "j1" * 32),
+            ("pair-1", "2026-11-10", "snap-exec-0", None, '{"day":0}', "j0" * 32),
+            ("pair-1", "2026-11-11", "snap-exec-1", "j0" * 32, '{"day":1}', "j1" * 32),
             ("pair-2", "2026-11-11", "snap-exec-3", None, '{"day":1}', "j2" * 32),
         ]:
             _seed_dual(
@@ -621,17 +629,20 @@ class TestP1LearningNgParityLive(unittest.TestCase):
 
         # 2. paired_native_prestart.py (6 reads)
         self._run_read_parity("system_meta:read:19dfb1fea9790994", ["paired_native_prestart_successions_v1"])
-        # Trigger metadata check: verify both SQLite and PG return identical trigger names + required immutability markers
+        # Trigger metadata check (F1): structured pg_trigger catalog columns (name, tgenabled, tgtype, fn_def)
         spec_trg = CATALOG["system_meta:read:f7aa09b2e00f82c4"]
         d1_trgs = {r["name"]: r["sql"] for r in self._query_sqlite_dicts("learning", spec_trg.d1_sql, ["paired_native_prestart_successions_v1"])}
         pg_q, pg_p = _pg_exec_params(spec_trg.pg_sql, ["paired_native_prestart_successions_v1"])
         with self.pg_conn.cursor() as cur:
             cur.execute(pg_q, pg_p)
-            pg_trgs = {row[0]: row[1] for row in cur.fetchall()}
+            pg_cols = [d.name for d in (cur.description or ())]
+            pg_trg_rows = [dict(zip(pg_cols, row)) for row in cur.fetchall()]
         self.pg_conn.commit()
+        pg_trgs = {r["name"]: r for r in pg_trg_rows}
         self.assertEqual(set(pg_trgs.keys()), set(d1_trgs.keys()))
-        for name, body in pg_trgs.items():
-            self.assertIn("paired_native_immutable_prestart", body, f"PG trigger {name} missing immutability error code")
+        for name, row in pg_trgs.items():
+            self.assertIn(row["tgenabled"], ("O", "A"))
+            self.assertIn("paired_native_immutable_prestart", row["fn_def"], f"PG trigger {name} missing immutability error code")
         self.exercised_keys.add("system_meta:read:f7aa09b2e00f82c4")
 
         self._run_read_parity("learning:read:a052d67c69913339", ["snap-old-1"])
@@ -698,16 +709,18 @@ class TestP1LearningNgParityLive(unittest.TestCase):
         )
         self.assertEqual([c["artifact_id"] for c in cands], ["r33-roster:cand-1", "r33-roster:cand-2"])
 
-        # 10. paired_nav_lifecycle.py (6 reads)
+        # 10. paired_nav_lifecycle.py (6 reads) — F1 structured pg_trigger catalog check
         spec_lc = CATALOG["system_meta:read:4455b2b7496de21a"]
         d1_lc = {r["name"]: r["sql"] for r in self._query_sqlite_dicts("learning", spec_lc.d1_sql, ["paired_nav_lifecycle_closures_v1"])}
         pg_q, pg_p = _pg_exec_params(spec_lc.pg_sql, ["paired_nav_lifecycle_closures_v1"])
         with self.pg_conn.cursor() as cur:
             cur.execute(pg_q, pg_p)
-            pg_lc = {row[0]: row[1] for row in cur.fetchall()}
+            pg_cols = [d.name for d in (cur.description or ())]
+            pg_lc_rows = [dict(zip(pg_cols, row)) for row in cur.fetchall()]
         self.pg_conn.commit()
+        pg_lc = {r["name"]: r for r in pg_lc_rows}
         self.assertEqual(set(pg_lc.keys()), set(d1_lc.keys()))
-        self.assertIn("paired_nav_lifecycle_closures_v1", pg_lc)
+        self.assertEqual(pg_lc["paired_nav_lifecycle_closures_v1"]["kind"], "table")
         self.exercised_keys.add("system_meta:read:4455b2b7496de21a")
 
         self._run_read_parity("learning:read:05069174129d797c", ["pair-c1", "2026-11-12"])
@@ -775,6 +788,82 @@ class TestP1LearningNgParityLive(unittest.TestCase):
             ["2026-11-10", "2026-12-01T00:00:00Z"],
             disable_indexscan=True,
         )
+
+    def test_01b_f1_real_pg_trigger_verifiers_happy_and_negative_mutations(self) -> None:
+        """CR r1 F1: invoke REAL `validate_schema_pg` & `validate_prestart_schema_pg` on live PG16 (happy + broken triggers)."""
+        from p1_learning_ng_sql_catalog import _load_py_pg_namespace
+
+        lc_ns = _load_py_pg_namespace(REPO_ROOT, "ml-controller/services/paired_nav_lifecycle.py")
+        pre_ns = _load_py_pg_namespace(REPO_ROOT, "ml-controller/services/paired_native_prestart.py")
+        validate_lifecycle_pg = lc_ns["validate_schema_pg"]
+        validate_prestart_pg = pre_ns["validate_prestart_schema_pg"]
+
+        def make_pg_query(conn: psycopg.Connection):
+            def _q(sql: str, params: list[Any]) -> list[dict[str, Any]]:
+                q, p = _pg_exec_params(sql, params)
+                with conn.cursor() as cur:
+                    cur.execute(q, p)
+                    cols = [d.name for d in (cur.description or ())]
+                    return [dict(zip(cols, row)) for row in cur.fetchall()]
+            return _q
+
+        with psycopg.connect(self.dsn, autocommit=False) as conn:
+            q = make_pg_query(conn)
+            # 1. Happy path on intact schema
+            validate_lifecycle_pg(q)
+            validate_prestart_pg(q)
+            conn.rollback()
+
+            # 2. Drop EACH of the 3 lifecycle triggers -> MUST raise paired_nav_lifecycle_immutability_missing
+            for trg in (
+                "paired_nav_lifecycle_no_update_v1",
+                "paired_nav_lifecycle_no_delete_v1",
+                "paired_nav_lifecycle_no_replace_v1",
+            ):
+                conn.execute(f"DROP TRIGGER {trg} ON learning.paired_nav_lifecycle_closures_v1")
+                with self.assertRaisesRegex(RuntimeError, "paired_nav_lifecycle_immutability_missing"):
+                    validate_lifecycle_pg(q)
+                conn.rollback()
+
+                # Disable trigger (`tgenabled = 'D'`) -> MUST also fail!
+                conn.execute(f"ALTER TABLE learning.paired_nav_lifecycle_closures_v1 DISABLE TRIGGER {trg}")
+                with self.assertRaisesRegex(RuntimeError, "paired_nav_lifecycle_immutability_missing"):
+                    validate_lifecycle_pg(q)
+                conn.rollback()
+
+            # 3. Tamper lifecycle trigger function error code -> MUST fail!
+            conn.execute(
+                "CREATE OR REPLACE FUNCTION learning.trgfn_paired_nav_lifecycle_no_update_v1() "
+                "RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'wrong_code'; RETURN NEW; END; $$"
+            )
+            with self.assertRaisesRegex(RuntimeError, "paired_nav_lifecycle_immutability_missing"):
+                validate_lifecycle_pg(q)
+            conn.rollback()
+
+            # 4. Drop & disable EACH of the 3 prestart triggers -> MUST raise paired_native_prestart_immutability_missing
+            for trg in (
+                "paired_native_prestart_no_update_v1",
+                "paired_native_prestart_no_delete_v1",
+                "paired_native_prestart_no_replace_v1",
+            ):
+                conn.execute(f"DROP TRIGGER {trg} ON learning.paired_native_prestart_successions_v1")
+                with self.assertRaisesRegex(RuntimeError, "paired_native_prestart_immutability_missing"):
+                    validate_prestart_pg(q)
+                conn.rollback()
+
+                conn.execute(f"ALTER TABLE learning.paired_native_prestart_successions_v1 DISABLE TRIGGER {trg}")
+                with self.assertRaisesRegex(RuntimeError, "paired_native_prestart_immutability_missing"):
+                    validate_prestart_pg(q)
+                conn.rollback()
+
+            # 5. Tamper prestart trigger function error code -> MUST fail!
+            conn.execute(
+                "CREATE OR REPLACE FUNCTION learning.trgfn_paired_native_prestart_no_delete_v1() "
+                "RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'wrong_code'; RETURN OLD; END; $$"
+            )
+            with self.assertRaisesRegex(RuntimeError, "paired_native_prestart_immutability_missing"):
+                validate_prestart_pg(q)
+            conn.rollback()
 
     def test_02_all_15_write_statements_live_parity_and_on_conflict(self) -> None:
         # 1. paired_native_prestart.py (1 write + idempotent retry ON CONFLICT DO NOTHING)
@@ -1085,6 +1174,192 @@ class TestP1LearningNgParityLive(unittest.TestCase):
         # Mutation proof (dropping lock): c2 does NOT wait and races concurrently -> TURNS RED!
         fin_early_nolock, _ = run_parts_race("race-parts-nolock", delete_first=True, use_lock=False)
         self.assertTrue(fin_early_nolock, "Mutation proof failed: dropping lock must allow concurrent interleaving!")
+
+    def test_05b_f2_two_conn_race_manifest_vs_orphan_archive_both_orderings_and_mutation_red(self) -> None:
+        """CR r1 F2: 2-conn race between `paired_nav_journal.py` manifest INSERTs and `paired_nav_orphan_archive.py`
+        `PAIRED_NAV_ORPHAN_INSERT_ARCHIVE_PG_SQL` (954-b3 real PG constant) on `learning:paired_nav_frozen_parts:<snapshot_id>`.
+        """
+        lock_timeout_sql = LOCKS["PAIRED_NAV_JOURNAL_LOCK_TIMEOUT_PG_SQL"]
+        lock_sql = LOCKS["PAIRED_NAV_JOURNAL_LOCK_FROZEN_PARTS_PG_SQL"]
+        manifest_ins_pg = CATALOG["learning:write:3eb6c773a1b24f71"].pg_sql  # FREEZE_INSERT_HOT_MANIFEST_PG_SQL
+        # Real production PG constant from paired_nav_orphan_archive.py (954-b3, PR #937)
+        orphan_ins_pg = (
+            "INSERT INTO learning.paired_nav_orphan_archives_v1 "
+            "(snapshot_id, fragment_checksum, object_key, object_bytes, fragment_count, verified_at, retain_until, approval_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+        )
+
+        def seed_orphan_parts(sid: str) -> None:
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(
+                    "INSERT INTO learning.paired_nav_frozen_parts_v1(snapshot_id,part_no,payload_text) VALUES(%s,0,'{\"p\":0}'),(%s,1,'{\"p\":1}')",
+                    (sid, sid),
+                )
+
+        def run_manifest_orphan_race(
+            sid: str, *, manifest_first: bool, lock_manifest: bool, lock_orphan: bool
+        ) -> tuple[str, str, int, int]:
+            seed_orphan_parts(sid)
+            lk_q, lk_p = _pg_exec_params(lock_sql, [sid])
+            m_q, m_p = _pg_exec_params(
+                manifest_ins_pg,
+                [sid, "2026-11-25", f"run-{sid}", "2026-11-25T01:00:00Z", "c" * 64, 2, 1, "execution_pair", None],
+            )
+            o_q, o_p = _pg_exec_params(
+                orphan_ins_pg,
+                [sid, "d" * 64, f"paired-nav-orphan/{sid}.json.gz", 128, 2, "2026-11-25T01:05:00Z", "2036-11-25T01:05:00Z", "appr-f2"],
+            )
+            c1 = psycopg.connect(self.dsn, autocommit=False)
+            c2 = psycopg.connect(self.dsn, autocommit=False)
+            res = {"c1": "ok", "c2": "ok"}
+            t2_started = threading.Event()
+            try:
+                def exec_side(conn: psycopg.Connection, is_manifest: bool, use_lock: bool) -> str:
+                    conn.execute(lock_timeout_sql)
+                    if use_lock:
+                        conn.execute(lk_q, lk_p)
+                    try:
+                        if is_manifest:
+                            conn.execute(m_q, m_p)
+                        else:
+                            conn.execute(o_q, o_p)
+                        return "ok"
+                    except psycopg.Error as exc:
+                        conn.rollback()
+                        return str(exc)
+
+                # Side 1 executes inside open tx (before commit)
+                res["c1"] = exec_side(c1, manifest_first, lock_manifest if manifest_first else lock_orphan)
+
+                def worker2() -> None:
+                    t2_started.set()
+                    out = exec_side(c2, not manifest_first, lock_orphan if manifest_first else lock_manifest)
+                    res["c2"] = out
+                    if out == "ok":
+                        c2.commit()
+
+                t2 = threading.Thread(target=worker2)
+                t2.start()
+                t2_started.wait(timeout=3)
+                import time
+                time.sleep(0.15)
+                if res["c1"] == "ok":
+                    c1.commit()
+                t2.join(timeout=5)
+                with psycopg.connect(self.dsn) as chk:
+                    m_cnt = chk.execute(
+                        "SELECT COUNT(*) FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = %s", (sid,)
+                    ).fetchone()[0]
+                    o_cnt = chk.execute(
+                        "SELECT COUNT(*) FROM learning.paired_nav_orphan_archives_v1 WHERE snapshot_id = %s", (sid,)
+                    ).fetchone()[0]
+                return res["c1"], res["c2"], m_cnt, o_cnt
+            finally:
+                c1.close()
+                c2.close()
+
+        # Ordering A (manifest first, both locked): manifest commits, orphan archive blocked by trigger!
+        r1, r2, mc, oc = run_manifest_orphan_race("race-f2-ab", manifest_first=True, lock_manifest=True, lock_orphan=True)
+        self.assertEqual(r1, "ok")
+        self.assertIn("paired_nav_orphan_source_changed", r2)
+        self.assertEqual((mc, oc), (1, 0))
+
+        # Ordering B (orphan archive first, both locked): orphan commits, manifest blocked by trigger!
+        r1, r2, mc, oc = run_manifest_orphan_race("race-f2-ba", manifest_first=False, lock_manifest=True, lock_orphan=True)
+        self.assertEqual(r1, "ok")
+        self.assertIn("paired_nav_orphan_cannot_become_snapshot", r2)
+        self.assertEqual((mc, oc), (0, 1))
+
+        # Mutation RED proof #1 (drop manifest lock): BOTH commit -> mutual exclusion broken (1, 1)!
+        r1, r2, mc, oc = run_manifest_orphan_race("race-f2-nomlock", manifest_first=True, lock_manifest=False, lock_orphan=True)
+        self.assertEqual((r1, r2, mc, oc), ("ok", "ok", 1, 1), "Dropping manifest lock must reproduce F2 race!")
+
+        # Mutation RED proof #2 (drop orphan lock): BOTH commit -> mutual exclusion broken (1, 1)!
+        r1, r2, mc, oc = run_manifest_orphan_race("race-f2-noolock", manifest_first=False, lock_manifest=True, lock_orphan=False)
+        self.assertEqual((r1, r2, mc, oc), ("ok", "ok", 1, 1), "Dropping orphan lock must reproduce F2 race!")
+
+    def test_05c_f2_two_conn_race_hot_release_vs_hot_part_insert_both_orderings_and_mutation_red(self) -> None:
+        """CR r1 F2 #3: 2-conn race between `paired_nav_cold.py` hot release INSERT and `paired_nav_journal.py`
+        hot part INSERT on shared lock `learning:paired_nav_frozen_parts:<snapshot_id>`."""
+        lock_timeout_sql = LOCKS["PAIRED_NAV_COLD_LOCK_TIMEOUT_PG_SQL"]
+        lock_sql = LOCKS["PAIRED_NAV_COLD_LOCK_FROZEN_PARTS_PG_SQL"]
+        rel_ins_pg = CATALOG["learning:write:34a4fd6a9550303b"].pg_sql
+        part_ins_pg = CATALOG["learning:write:8e5f0105176c850a"].pg_sql
+
+        def setup_cold_ready(sid: str) -> None:
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(
+                    "INSERT INTO learning.paired_nav_frozen_manifests_v1("
+                    "snapshot_id,signal_date,source_run_id,frozen_at,payload_checksum,part_count,prospective,snapshot_kind,parent_snapshot_id"
+                    ") VALUES(%s,'2026-11-26',%s,'2026-11-26T01:00:00Z',%s,1,1,'execution_pair',NULL)",
+                    (sid, sid, "e" * 64),
+                )
+                conn.execute(
+                    "INSERT INTO learning.paired_nav_cold_objects_v1("
+                    "snapshot_id,payload_checksum,object_key,payload_bytes,original_part_count,view_kind,view_checksum,view_part_count,verified_at,retain_until"
+                    ") VALUES(%s,%s,%s,256,1,'none',%s,0,'2026-11-26T01:00:00Z','2036-11-26T01:00:00Z')",
+                    (sid, "e" * 64, f"paired-nav-cold/v1/{'e'*64}.json.gz", "0" * 64),
+                )
+
+        def run_rel_part_race(sid: str, *, release_first: bool, use_lock: bool) -> tuple[str, str, int, int]:
+            setup_cold_ready(sid)
+            lk_q, lk_p = _pg_exec_params(lock_sql, [sid])
+            r_q, r_p = _pg_exec_params(rel_ins_pg, [sid, "e" * 64, "appr-rel"])
+            p_q, p_p = _pg_exec_params(part_ins_pg, [sid, 0, '{"late":true}'])
+            c1 = psycopg.connect(self.dsn, autocommit=False)
+            c2 = psycopg.connect(self.dsn, autocommit=False)
+            res = {"c1": "ok", "c2": "ok"}
+            t2_started = threading.Event()
+            try:
+                def exec_side(conn: psycopg.Connection, is_rel: bool) -> str:
+                    conn.execute(lock_timeout_sql)
+                    if use_lock:
+                        conn.execute(lk_q, lk_p)
+                    try:
+                        conn.execute(r_q, r_p) if is_rel else conn.execute(p_q, p_p)
+                        return "ok"
+                    except psycopg.Error as exc:
+                        conn.rollback()
+                        return str(exc)
+
+                res["c1"] = exec_side(c1, release_first)
+
+                def worker2() -> None:
+                    t2_started.set()
+                    out = exec_side(c2, not release_first)
+                    res["c2"] = out
+                    if out == "ok":
+                        c2.commit()
+
+                t2 = threading.Thread(target=worker2)
+                t2.start()
+                t2_started.wait(timeout=3)
+                import time
+                time.sleep(0.15)
+                if res["c1"] == "ok":
+                    c1.commit()
+                t2.join(timeout=5)
+                with psycopg.connect(self.dsn) as chk:
+                    rc = chk.execute("SELECT COUNT(*) FROM learning.paired_nav_hot_releases_v1 WHERE snapshot_id = %s", (sid,)).fetchone()[0]
+                    pc = chk.execute("SELECT COUNT(*) FROM learning.paired_nav_frozen_parts_v1 WHERE snapshot_id = %s", (sid,)).fetchone()[0]
+                return res["c1"], res["c2"], rc, pc
+            finally:
+                c1.close()
+                c2.close()
+
+        # Release first (locked): release commits, late part INSERT blocked by t002_paired_nav_parts_retired_no_insert!
+        r1, r2, rc, pc = run_rel_part_race("race-f2c-ab", release_first=True, use_lock=True)
+        self.assertEqual(r1, "ok")
+        self.assertNotEqual(r2, "ok")
+        self.assertEqual((rc, pc), (1, 0))
+
+        # Part first (locked): serialized cleanly (both succeed in strict order, no interleaving)
+        r1, r2, rc, pc = run_rel_part_race("race-f2c-ba", release_first=False, use_lock=True)
+        self.assertEqual((r1, r2, rc, pc), ("ok", "ok", 1, 1))
+
+        # Mutation RED proof (drop lock, release first): late part slips in BEFORE release commits -> (1, 1) RED!
+        r1, r2, rc, pc = run_rel_part_race("race-f2c-nolock", release_first=True, use_lock=False)
+        self.assertEqual((r1, r2, rc, pc), ("ok", "ok", 1, 1), "Dropping lock must allow late part insert past hot release!")
 
     def test_06_card_979_p7_40_cutoff_dates_and_all_edge_cases_sqlite_vs_pg16(self) -> None:
         """Card #979 mandatory acceptance: 40 distinct cutoff dates + ALL 7 edge cases + planner check."""

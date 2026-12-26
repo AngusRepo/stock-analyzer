@@ -274,14 +274,37 @@ PRESTART_AVAILABLE_PG_SQL = (
     "WHERE schemaname = 'learning' AND tablename = $1"
 )
 PRESTART_SCHEMA_TRIGGERS_PG_SQL = (
-    "SELECT t.tgname AS name, "
-    "(pg_catalog.pg_get_triggerdef(t.oid) || ' ' || pg_catalog.pg_get_functiondef(t.tgfoid)) AS sql "
+    "SELECT t.tgname::text AS name, t.tgenabled::text AS tgenabled, t.tgtype::integer AS tgtype, "
+    "pg_catalog.pg_get_functiondef(t.tgfoid)::text AS fn_def "
     "FROM pg_catalog.pg_trigger t "
     "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
     "WHERE NOT t.tgisinternal AND n.nspname = 'learning' AND c.relname = $1 "
     "ORDER BY t.tgname ASC"
 )
+
+
+def validate_prestart_schema_pg(query):
+    """PG16 counterpart of `_schema`: inspects `pg_trigger` catalog flags directly (no trigger-text regex)."""
+    if not query(PRESTART_AVAILABLE_PG_SQL, [TABLE]):
+        raise RuntimeError('paired_native_prestart_migration_missing')
+    triggers = {r['name']: r for r in query(PRESTART_SCHEMA_TRIGGERS_PG_SQL, [TABLE])}
+    # PG pg_trigger.tgtype bitmasks: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16
+    for suffix, event_bit in (('update', 16), ('delete', 8), ('replace', 4)):
+        trg = triggers.get('paired_native_prestart_no_' + suffix + '_v1')
+        if not trg:
+            raise RuntimeError('paired_native_prestart_immutability_missing')
+        tgtype = int(trg.get('tgtype') or 0)
+        enabled = str(trg.get('tgenabled') or '')
+        fn_def_lower = str(trg.get('fn_def') or '').lower()
+        if (enabled not in ('O', 'A')
+                or (tgtype & 1) == 0
+                or (tgtype & 2) == 0
+                or (tgtype & event_bit) == 0
+                or 'raise exception' not in fn_def_lower
+                or 'paired_native_immutable_prestart' not in fn_def_lower
+                or (suffix == 'replace' and 'return null' not in fn_def_lower)):
+            raise RuntimeError('paired_native_prestart_immutability_missing')
 
 
 def build_prestart_succession_lookup_pg_sql(*, field: str) -> str:

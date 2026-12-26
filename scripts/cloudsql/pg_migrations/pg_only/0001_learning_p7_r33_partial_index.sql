@@ -22,12 +22,37 @@
 --      local PG16 single-thread; ~0.3-0.9s on Cloud SQL 2 vCPU vs 20.7s before).
 --
 -- Execution policy (M1-c via Auth Proxy as table owner / admin):
---   - MUST run OUTSIDE a transaction block (`autocommit=True` / `psql -c`)
---     because `CREATE INDEX CONCURRENTLY` cannot execute inside a transaction.
---   - 100% idempotent (`IF NOT EXISTS`); safe for zero-downtime online apply.
+--   - Fresh loads / reloads of `learning` AUTOMATICALLY install this index via
+--     `build_pg_ddl.py` (`20_indexes.sql`) and verify `indisvalid = true` via
+--     `pg_catalog_diff.py` (`PG_ONLY_INDEXES["learning"]`).
+--   - For zero-downtime online application on an already-loaded Cloud SQL
+--     instance, run this file OUTSIDE a transaction block (`autocommit=True` /
+--     `psql` without `-1`) because `CREATE INDEX CONCURRENTLY` cannot run in a
+--     transaction.
+--   - Step 1 checks `pg_index.indisvalid` and drops any leftover INVALID index
+--     from a previously interrupted `CREATE INDEX CONCURRENTLY` attempt so
+--     `IF NOT EXISTS` never silently skips a broken index (CR r1 suggestion #2).
+--   - Step 3 verifies `indisvalid = true` after creation (fails closed if invalid).
 --   - Contains zero project IDs, SA emails, or host identifiers.
 -- ============================================================================
 
+-- Step 1: Drop any leftover INVALID index from an aborted CONCURRENTLY build.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'learning'
+      AND c.relname = 'idx_pred_p7_r33_valid_pg'
+      AND NOT i.indisvalid
+  ) THEN
+    EXECUTE 'DROP INDEX learning.idx_pred_p7_r33_valid_pg';
+  END IF;
+END $$;
+
+-- Step 2: Online non-blocking creation (idempotent when valid index already exists).
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pred_p7_r33_valid_pg
   ON learning.predictions (
     prediction_date DESC,
@@ -45,3 +70,20 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pred_p7_r33_valid_pg
   WHERE model_name = 'ensemble'
     AND position('r33-roster-isotonic-v1' in forecast_data) > 0
     AND forecast_data IS JSON OBJECT;
+
+-- Step 3: Readback verify `indisvalid = true` (fail closed if build left an invalid index).
+DO $$
+DECLARE
+  v_valid boolean;
+BEGIN
+  SELECT i.indisvalid
+    INTO v_valid
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'learning'
+     AND c.relname = 'idx_pred_p7_r33_valid_pg';
+  IF v_valid IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'idx_pred_p7_r33_valid_pg missing or indisvalid=%', v_valid;
+  END IF;
+END $$;

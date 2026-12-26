@@ -207,16 +207,43 @@ _LIFECYCLE_CLOSURE_PG_COLUMNS = (
     "transition_signal_date, final_session_date, payload_json, payload_checksum, recorded_at"
 )
 LIFECYCLE_VALIDATE_SCHEMA_PG_SQL = (
-    "SELECT tablename AS name, tablename AS sql FROM pg_catalog.pg_tables "
+    "SELECT 'table'::text AS kind, tablename::text AS name, ''::text AS tgenabled, 0::integer AS tgtype, ''::text AS fn_def "
+    "FROM pg_catalog.pg_tables "
     "WHERE schemaname = 'learning' AND tablename = $1 "
     "UNION ALL "
-    "SELECT t.tgname AS name, "
-    "(pg_catalog.pg_get_triggerdef(t.oid) || ' ' || pg_catalog.pg_get_functiondef(t.tgfoid)) AS sql "
+    "SELECT 'trigger'::text AS kind, t.tgname::text AS name, t.tgenabled::text AS tgenabled, t.tgtype::integer AS tgtype, "
+    "pg_catalog.pg_get_functiondef(t.tgfoid)::text AS fn_def "
     "FROM pg_catalog.pg_trigger t "
     "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE NOT t.tgisinternal AND n.nspname = 'learning' AND c.relname = $1"
+    "WHERE NOT t.tgisinternal AND n.nspname = 'learning' AND c.relname = $1 "
+    "ORDER BY kind ASC, name ASC"
 )
+
+
+def validate_schema_pg(query):
+    """PG16 counterpart of `validate_schema`: inspects `pg_trigger` catalog flags directly (no trigger-text regex)."""
+    rows = query(LIFECYCLE_VALIDATE_SCHEMA_PG_SQL, [TABLE])
+    has_table = any(r.get('kind') == 'table' and r.get('name') == TABLE for r in rows)
+    if not has_table:
+        raise RuntimeError('paired_nav_migration_0043_missing')
+    triggers = {r['name']: r for r in rows if r.get('kind') == 'trigger'}
+    # PG pg_trigger.tgtype bitmasks: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16
+    for suffix, event_bit in (('update', 16), ('delete', 8), ('replace', 4)):
+        trg = triggers.get('paired_nav_lifecycle_no_' + suffix + '_v1')
+        if not trg:
+            raise RuntimeError('paired_nav_lifecycle_immutability_missing')
+        tgtype = int(trg.get('tgtype') or 0)
+        enabled = str(trg.get('tgenabled') or '')
+        fn_def_lower = str(trg.get('fn_def') or '').lower()
+        if (enabled not in ('O', 'A')
+                or (tgtype & 1) == 0
+                or (tgtype & 2) == 0
+                or (tgtype & event_bit) == 0
+                or 'raise exception' not in fn_def_lower
+                or 'paired_nav_immutable_lifecycle' not in fn_def_lower
+                or (suffix == 'replace' and 'return null' not in fn_def_lower)):
+            raise RuntimeError('paired_nav_lifecycle_immutability_missing')
 LIFECYCLE_CLOSURE_FOR_PAIR_PG_SQL = (
     f"SELECT {_LIFECYCLE_CLOSURE_PG_COLUMNS} FROM learning.paired_nav_lifecycle_closures_v1 "
     "WHERE pair_id = $1 AND transition_signal_date <= $2"

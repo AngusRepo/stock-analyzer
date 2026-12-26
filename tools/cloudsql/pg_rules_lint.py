@@ -1,26 +1,41 @@
 #!/usr/bin/env python3
-"""Cloud SQL PostgreSQL 16 SQL lint rules (Card #979 / cloudsql-migration).
+"""Cloud SQL PostgreSQL 16 SQL lint rules (Card #979 / SPEC 12/26 shared rules).
 
 Rules:
   - PG001 (repeated_json_column_parse):
       Flags ANY SQL statement (D1 or PG-native) that parses the same JSON text
       column >= 2 times in one statement (e.g., `json_extract(forecast_data, ...)`
       or `(forecast_data::jsonb)->>...` or `col -> '$.foo'` appearing >= 2 times).
-      Root cause of Card #979: 23 KB `predictions.forecast_data` parsed 8x per row
-      across 28,609 rows caused 20.7s Cloud SQL latency. Fix: pre-filter + parse
-      once inside a `MATERIALIZED` CTE (`((col::json)->'sub')::jsonb AS v`).
   - PG002 (pg_sqlite_syntax_leak):
-      Flags PG-native SQL statements (`*_PG_SQL` / schema-qualified `<domain>.<table>`
-      / `$1` params) that accidentally retain SQLite-only syntax (`INDEXED BY`,
-      `INSERT OR REPLACE`, `INSERT OR IGNORE`, `group_concat(`, `json_extract(`,
-      `json_valid(`, `sqlite_master`, unqualified `julianday(`).
+      Flags PG-native SQL statements that accidentally retain SQLite-only syntax
+      (`INDEXED BY`, `INSERT OR REPLACE`, `INSERT OR IGNORE`, `group_concat(`,
+      `json_extract(`, `json_valid(`, `sqlite_master`, unqualified `julianday(`).
   - PG003 (pg_lock_missing_timeout):
-      Flags production files that declare PG advisory/row locks
-      (`pg_advisory_xact_lock` / `FOR UPDATE` / `FOR SHARE`) without a matching
-      `SET LOCAL lock_timeout` guard in the same file.
+      Flags production files declaring PG advisory/row locks without `SET LOCAL lock_timeout`.
+  - PG004 (json_patch_shallow_concat):
+      D1 uses `json_patch(...)` while PG uses shallow `||` instead of recursive RFC 7396 merge.
+  - PG005 (last_row_id_missing_returning):
+      Caller relies on `last_row_id`/`lastrowid` while PG INSERT omits `RETURNING`.
+  - PG006 (order_by_missing_unique_tiebreaker):
+      PG SQL with `LIMIT` / `ROW_NUMBER()` / `DISTINCT ON` whose `ORDER BY` lacks a unique/PK tie-breaker.
+  - PG007 (max_min_greatest_least_null_divergence):
+      D1 2-arg scalar `MAX(a,b)` / `MIN(a,b)` translated to PG `GREATEST`/`LEAST` (NULL semantics differ).
+  - PG008 (julianday_truncated_to_whole_second):
+      D1 `julianday(x, ...)` translated via whole-second text truncation instead of `sv_compat.julianday(x)`.
+  - PG009 (asymmetric_write_lock):
+      `sql_write_locks.json` asymmetry: a table has an advisory lock on one writer while another writer
+      to the same table is marked `single_row`.
+  - PG010 (local_sqlite_pg_leak_or_untracked_ddl):
+      PG SQL targeting local-SQLite-only tables (e.g. `_native_private_kv`), or runtime `pragma_*` /
+      `CREATE`/`ALTER` DDL statements absent from `all_sql_inventory.json`.
+
+Per-statement exemptions are loaded from `tools/cloudsql/pg_rules_exempt.json` (whole-file
+exemptions are strictly rejected fail-closed).
 
 Usage:
-  python3 tools/cloudsql/pg_rules_lint.py [--dialect all|pg|d1] [--rule PG001] [--json] [--fail-on-hits] [--path ...]
+  python3 tools/cloudsql/pg_rules_lint.py [--dialect all|pg|d1] [--rule PG001] [--catalog ng|p0]
+    [--check-locks] [--exempt-file tools/cloudsql/pg_rules_exempt.json] [--json]
+    [--fail-on-hits] [--fail-on-pg-errors] [--path ...]
 """
 from __future__ import annotations
 
@@ -131,6 +146,233 @@ _PG_SQLITE_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _PG_LOCK_RE = re.compile(r"\bpg_advisory_xact_lock\s*\(|\bFOR\s+(?:UPDATE|SHARE)\b", re.IGNORECASE)
 _PG_LOCK_TIMEOUT_RE = re.compile(r"\bSET\s+LOCAL\s+lock_timeout\b", re.IGNORECASE)
+
+# ---- PG004..PG010 (SPEC 12/26 shared rules) ----
+
+ALL_RULE_IDS: tuple[str, ...] = (
+    "PG001",
+    "PG002",
+    "PG003",
+    "PG004",
+    "PG005",
+    "PG006",
+    "PG007",
+    "PG008",
+    "PG009",
+    "PG010",
+)
+
+DEFAULT_EXEMPT_PATH = Path(__file__).resolve().parent / "pg_rules_exempt.json"
+
+_D1_JSON_PATCH_RE = re.compile(r"\bjson_patch\s*\(", re.IGNORECASE)
+_PG_JSONB_CONCAT_RE = re.compile(r"\|\|", re.IGNORECASE)
+_PG_RECURSIVE_JSON_PATCH_RE = re.compile(r"\bsv_compat\.json_patch\s*\(|\bWITH\s+RECURSIVE\b", re.IGNORECASE)
+_PG_RETURNING_RE = re.compile(r"\bRETURNING\b", re.IGNORECASE)
+_D1_SCALAR_MAX_MIN_RE = re.compile(r"\b(?:MAX|MIN)\s*\([^(),]+,[^()]+\)", re.IGNORECASE)
+_PG_GREATEST_LEAST_RE = re.compile(r"\b(?:GREATEST|LEAST)\s*\(", re.IGNORECASE)
+_D1_JULIANDAY_MOD_RE = re.compile(r"\bjulianday\s*\([^(),]+,[^()]+\)", re.IGNORECASE)
+_PG_WHOLE_SEC_TRUNC_RE = re.compile(
+    r"\bsv_compat\.sqlite_datetime\s*\(|\bto_char\s*\([^)]*HH24:MI:SS|\bleft\s*\([^,]+,\s*19\s*\)",
+    re.IGNORECASE,
+)
+_PG_JULIANDAY_RE = re.compile(r"\bsv_compat\.julianday\s*\(", re.IGNORECASE)
+_PG_NEEDS_DETERMINISTIC_ORDER_RE = re.compile(r"\bLIMIT\b|\bROW_NUMBER\s*\(\s*\)|\bDISTINCT\s+ON\b", re.IGNORECASE)
+_ORDER_BY_CLAUSE_RE = re.compile(
+    r"\bORDER\s+BY\s+([^)]+?)(?=\bLIMIT\b|\bOFFSET\b|\bFOR\s+(?:UPDATE|SHARE)\b|\bFETCH\b|\)|$)",
+    re.IGNORECASE,
+)
+_DEFAULT_UNIQUE_TIEBREAK_COLS = frozenset(
+    {
+        "id",
+        "legacy_rowid",
+        "snapshot_id",
+        "pair_id",
+        "session_date",
+        "part_no",
+        "artifact_id",
+        "stock_id",
+        "date",
+        "prediction_date",
+        "signal_date",
+        "business_date",
+        "leg_id",
+        "receipt_id",
+        "run_id",
+        "source_run_id",
+        "tgname",
+        "name",
+        "tablename",
+        "key",
+    }
+)
+_LOCAL_ONLY_SQLITE_TABLES = frozenset({"_native_private_kv"})
+_RUNTIME_DDL_OR_PRAGMA_RE = re.compile(
+    r"\bPRAGMA\s+[a-zA-Z_][a-zA-Z0-9_]*|\bpragma_[a-zA-Z_][a-zA-Z0-9_]*|\b(?:CREATE|ALTER)\s+(?:TABLE|INDEX|TRIGGER|VIEW)\b",
+    re.IGNORECASE,
+)
+
+
+def load_exemptions(path: Path | None = None) -> dict[tuple[str, str], str]:
+    """Load per-statement exemptions `(rule, statement_key) -> reason`; reject whole-file exemptions fail-closed."""
+    target = path or DEFAULT_EXEMPT_PATH
+    if not target.exists():
+        return {}
+    doc = json.loads(target.read_text(encoding="utf-8"))
+    if doc.get("schema_version") != "stockvision-pg-rules-exempt-v1":
+        raise ValueError(f"Unexpected exemption schema_version: {doc.get('schema_version')!r}")
+    out: dict[tuple[str, str], str] = {}
+    for idx, entry in enumerate(doc.get("exemptions") or []):
+        rule = str(entry.get("rule") or "").strip()
+        sk = str(entry.get("statement_key") or "").strip()
+        reason = str(entry.get("reason") or "").strip()
+        if rule not in ALL_RULE_IDS:
+            raise ValueError(f"Exemption #{idx} invalid rule {rule!r}")
+        if not sk or sk == "*" or ":" not in sk:
+            raise ValueError(
+                f"Exemption #{idx} must specify an exact per-statement `statement_key` (whole-file exemptions forbidden): {entry!r}"
+            )
+        if not reason:
+            raise ValueError(f"Exemption #{idx} missing non-empty `reason`: {entry!r}")
+        out[(rule, sk)] = reason
+    return out
+
+
+def _extract_order_by_cols(sql: str) -> list[str]:
+    cols: list[str] = []
+    for m in _ORDER_BY_CLAUSE_RE.finditer(sql):
+        clause = m.group(1)
+        for part in clause.split(","):
+            tok = re.sub(r"\b(?:ASC|DESC|NULLS|FIRST|LAST)\b", "", part, flags=re.IGNORECASE).strip()
+            tok = tok.split(".")[-1].strip().strip('"').strip("`").lower()
+            if tok:
+                cols.append(tok)
+    return cols
+
+
+def lint_dual_sql_pair(
+    *,
+    statement_key: str,
+    d1_sql: str,
+    pg_sql: str,
+    rel_path: str,
+    function: str,
+    tables_by_domain: dict[str, set[str]],
+    domains_by_table: dict[str, list[str]],
+    caller_uses_last_row_id: bool = False,
+    table_unique_cols: set[str] | None = None,
+    rules: set[str] | None = None,
+    exemptions: dict[tuple[str, str], str] | None = None,
+) -> list[LintFinding]:
+    """Lint a `(d1_sql, pg_sql)` migration pair against PG001/PG002/PG004/PG005/PG006/PG007/PG008/PG010."""
+    ex = exemptions or {}
+    raw: list[LintFinding] = []
+    raw.extend(
+        lint_sql_statement(
+            sql=pg_sql,
+            rel_path=rel_path,
+            function=function,
+            tables_by_domain=tables_by_domain,
+            domains_by_table=domains_by_table,
+            rules=rules,
+        )
+    )
+    norm_pg = inv._normalize_sql_whitespace(pg_sql)
+    domain, _, tables, _ = inv._extract_tables_and_domains(rel_path, norm_pg, tables_by_domain, domains_by_table)
+    preview = norm_pg[:140] + ("..." if len(norm_pg) > 140 else "")
+    d1_clean = _SINGLE_QUOTED_RE.sub("''", _strip_sql_comments(d1_sql))
+    pg_clean = _SINGLE_QUOTED_RE.sub("''", _strip_sql_comments(pg_sql))
+
+    def _add(rule: str, msg: str, col: str | None = None) -> None:
+        if rules is not None and rule not in rules:
+            return
+        if (rule, statement_key) in ex:
+            return
+        raw.append(
+            LintFinding(
+                rule=rule,
+                severity="error",
+                file=rel_path,
+                function=function,
+                dialect="pg",
+                domain=domain,
+                tables=tuple(tables),
+                column=col,
+                parse_count=None,
+                message=f"[{statement_key}] {msg}",
+                sql_preview=preview,
+            )
+        )
+
+    # PG004: D1 json_patch translated to shallow `||`
+    if _D1_JSON_PATCH_RE.search(d1_clean) and _PG_JSONB_CONCAT_RE.search(pg_clean) and not _PG_RECURSIVE_JSON_PATCH_RE.search(pg_clean):
+        _add("PG004", "D1 `json_patch()` translated to shallow PG `||`; must use recursive RFC 7396 merge.")
+
+    # PG005: caller uses last_row_id without RETURNING
+    if caller_uses_last_row_id and re.match(r"^\s*INSERT\b", pg_clean, re.IGNORECASE) and not _PG_RETURNING_RE.search(pg_clean):
+        _add("PG005", "Caller relies on `last_row_id` but PG INSERT lacks `RETURNING`.")
+
+    # PG006: LIMIT / ROW_NUMBER / DISTINCT ON without deterministic unique tie-breaker
+    if _PG_NEEDS_DETERMINISTIC_ORDER_RE.search(pg_clean):
+        order_cols = _extract_order_by_cols(pg_clean)
+        unique_set = {c.lower() for c in (table_unique_cols or _DEFAULT_UNIQUE_TIEBREAK_COLS)}
+        if not order_cols or not any(c in unique_set for c in order_cols):
+            _add("PG006", f"PG query with LIMIT/ROW_NUMBER/DISTINCT ON lacks unique/PK ORDER BY tie-breaker (got {order_cols}).")
+
+    # PG007: D1 2-arg MAX/MIN translated to PG GREATEST/LEAST (NULL semantics diverge)
+    if _D1_SCALAR_MAX_MIN_RE.search(d1_clean) and _PG_GREATEST_LEAST_RE.search(pg_clean):
+        _add("PG007", "D1 scalar 2-arg MAX/MIN translated to PG GREATEST/LEAST (diverges when either arg is NULL; use CASE WHEN ... IS NULL).")
+
+    # PG008: D1 julianday(x, modifier) truncated to whole-second text in PG
+    if _D1_JULIANDAY_MOD_RE.search(d1_clean) and _PG_WHOLE_SEC_TRUNC_RE.search(pg_clean) and not _PG_JULIANDAY_RE.search(pg_clean):
+        _add("PG008", "D1 `julianday(x, modifier)` translated via whole-second text truncation; use `sv_compat.julianday(x) +/- N`.")
+
+    # PG010: local-only SQLite table referenced in PG SQL
+    for ltbl in _LOCAL_ONLY_SQLITE_TABLES:
+        if re.search(rf"\b{re.escape(ltbl)}\b", pg_clean, re.IGNORECASE):
+            _add("PG010", f"Local-SQLite-only table `{ltbl}` must never be translated to PG SQL.")
+
+    return [f for f in raw if (f.rule, statement_key) not in ex]
+
+
+def lint_write_locks_symmetry(repo_root: Path) -> list[LintFinding]:
+    """PG009: verify sql_write_locks.json has no asymmetric lock/single_row conflicts on the same table."""
+    locks_path = repo_root / "scripts" / "cloudsql" / "sql_write_locks.json"
+    if not locks_path.exists():
+        return []
+    doc = json.loads(locks_path.read_text(encoding="utf-8"))
+    by_table: dict[str, list[dict[str, Any]]] = {}
+    table_re = re.compile(r"\b(?:INTO|FROM|UPDATE)\s+([a-zA-Z_][a-zA-Z0-9_]*)", re.IGNORECASE)
+    for rule in doc.get("rules") or []:
+        m = table_re.search(str(rule.get("sql_contains") or ""))
+        if not m:
+            continue
+        tbl = m.group(1).lower()
+        by_table.setdefault(tbl, []).append(rule)
+    findings: list[LintFinding] = []
+    for tbl, entries in sorted(by_table.items()):
+        has_advisory = any(str(e.get("lock") or "").strip() not in ("", "single_row") for e in entries)
+        single_entries = [e for e in entries if str(e.get("lock") or "").strip() == "single_row"]
+        if has_advisory and single_entries:
+            for e in single_entries:
+                findings.append(
+                    LintFinding(
+                        rule="PG009",
+                        severity="error",
+                        file=str(e.get("file") or ""),
+                        function="<sql_write_locks.json>",
+                        dialect="pg",
+                        domain="unknown",
+                        tables=(tbl,),
+                        column=None,
+                        parse_count=None,
+                        message=(
+                            f"Asymmetric write lock on `{tbl}`: another writer holds an advisory lock "
+                            f"while `{e.get('file')}` is marked `single_row`."
+                        ),
+                        sql_preview=str(e.get("sql_contains") or "")[:140],
+                    )
+                )
+    return findings
 
 
 @dataclass(frozen=True)
@@ -467,15 +709,50 @@ def _render_markdown(report: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lint SQL statements for Cloud SQL PostgreSQL 16 anti-patterns.")
     parser.add_argument("--dialect", choices=("all", "pg", "d1"), default="all", help="Filter SQL dialect to check.")
-    parser.add_argument("--rule", action="append", choices=("PG001", "PG002", "PG003"), help="Filter specific rules.")
+    parser.add_argument("--rule", action="append", choices=ALL_RULE_IDS, help="Filter specific rules.")
     parser.add_argument("--path", action="append", help="Restrict scan to specific file(s) or directory(ies).")
+    parser.add_argument("--exempt-file", type=Path, default=DEFAULT_EXEMPT_PATH, help="Per-statement exemptions JSON.")
+    parser.add_argument("--check-locks", action="store_true", help="Run PG009 sql_write_locks.json symmetry check.")
+    parser.add_argument("--catalog", choices=("ng", "p0"), action="append", help="Run pair rules (PG001..PG008/PG010) against a dual-SQL catalog.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--fail-on-hits", action="store_true", help="Exit 1 if any findings match.")
     parser.add_argument("--fail-on-pg-errors", action="store_true", help="Exit 1 if any PG-dialect error findings match.")
     args = parser.parse_args(argv)
 
+    exemptions = load_exemptions(args.exempt_file)
     rules = set(args.rule) if args.rule else None
     report = scan_repo(REPO_ROOT, explicit_paths=args.path, dialect_filter=args.dialect, rules=rules)
+    extra: list[LintFinding] = []
+    if args.check_locks and (rules is None or "PG009" in rules):
+        extra.extend(lint_write_locks_symmetry(REPO_ROOT))
+    if args.catalog:
+        tbd, dbt = inv.load_all_domain_tables(REPO_ROOT)
+        for cat_name in args.catalog:
+            if cat_name == "ng":
+                import p1_learning_ng_sql_catalog as ng_cat
+                cat_map = ng_cat.load_all_ng_dual_sql(REPO_ROOT)
+            else:
+                import p0_pilot_sql_catalog as p0_cat
+                cat_map = p0_cat.load_all_pilot_dual_sql(REPO_ROOT)
+            for sk, spec in sorted(cat_map.items()):
+                extra.extend(
+                    lint_dual_sql_pair(
+                        statement_key=sk,
+                        d1_sql=spec.d1_sql,
+                        pg_sql=spec.pg_sql,
+                        rel_path=spec.file,
+                        function=spec.function,
+                        tables_by_domain=tbd,
+                        domains_by_table=dbt,
+                        rules=rules,
+                        exemptions=exemptions,
+                    )
+                )
+    if extra:
+        for f in extra:
+            report["findings"].append(f.to_dict())
+            report["by_rule"][f.rule] = report["by_rule"].get(f.rule, 0) + 1
+        report["total_findings"] = len(report["findings"])
     if args.as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:

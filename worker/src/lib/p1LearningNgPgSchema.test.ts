@@ -104,4 +104,21 @@ test('Card #979 computeP7CohortsPg skips overlapping dates without querying DB a
   // 12-02 (overlap), 11-18 (overlap), and 10-20 (after 5 chosen) MUST NOT be queried!
   assert.deepEqual(queriedDates, ['2026-12-03', '2026-11-25', '2026-11-24', '2026-11-16', '2026-11-09', '2026-11-02'])
   assert.ok(ev.notes.some((n) => n.includes('p7_cohort_skipped date=2026-11-25 reason=coverage total=500')))
+
+  // Insufficient (<5 qualifying cohorts) verdict check
+  const evInsuff = await computeP7CohortsPg(
+    async <T,>(sql: string, params: unknown[]): Promise<T[]> => {
+      if (sql === P7_R33_COHORT_DATES_PG_SQL) return candidateDates.slice(0, 2) as unknown as T[]
+      if (sql === P7_R33_COHORT_BY_DATE_PG_SQL) {
+        const d = String(params[0])
+        return byDate[d] ? ([byDate[d]] as unknown as T[]) : []
+      }
+      throw new Error(`Unexpected SQL: ${sql}`)
+    },
+    P7_COHORT_POLICY_DEFAULTS,
+    '2026-12-13T00:00:00Z',
+    '2026-12-12',
+  )
+  assert.equal(evInsuff.fired, false)
+  assert.ok(evInsuff.notes[0]?.includes('p7_cohorts_insufficient n=1/5'))
 })

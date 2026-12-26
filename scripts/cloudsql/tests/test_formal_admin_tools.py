@@ -603,5 +603,104 @@ class TestCanarySecretRedactionAcrossAllTools(unittest.TestCase):
             self.assertNotIn("sslmode", kw)
 
 
+class TestCard972R3GrantorDiffAndCleanupOffline(unittest.TestCase):
+    def test_membership_diff_and_restore_sql_for_added_and_modified_rows(self) -> None:
+        # Added row from cloudsqlsuperuser -> REVOKE ... GRANTED BY "cloudsqlsuperuser"
+        before_added: list[dict[str, Any]] = []
+        after_added = [
+            {
+                "grantor": "cloudsqlsuperuser",
+                "admin_option": False,
+                "inherit_option": False,
+                "set_option": True,
+            }
+        ]
+        diff_added = efm._compute_membership_diff(before_added, after_added)
+        self.assertEqual(len(diff_added), 1)
+        self.assertEqual(diff_added[0]["kind"], "added")
+        self.assertEqual(diff_added[0]["grantor"], "cloudsqlsuperuser")
+        stmts_added = efm._build_restore_statements(diff_added, target_role="sv_controller")
+        self.assertEqual(
+            stmts_added,
+            ['REVOKE "sv_controller" FROM CURRENT_USER GRANTED BY "cloudsqlsuperuser"'],
+        )
+
+        # Modified pre-existing row (set_option false -> true) -> REVOKE SET OPTION FOR ... (never deletes row!)
+        before_mod = [
+            {
+                "grantor": "cloudsqlsuperuser",
+                "admin_option": True,
+                "inherit_option": False,
+                "set_option": False,
+            }
+        ]
+        after_mod = [
+            {
+                "grantor": "cloudsqlsuperuser",
+                "admin_option": True,
+                "inherit_option": False,
+                "set_option": True,
+            }
+        ]
+        diff_mod = efm._compute_membership_diff(before_mod, after_mod)
+        self.assertEqual(len(diff_mod), 1)
+        self.assertEqual(diff_mod[0]["kind"], "modified")
+        stmts_mod = efm._build_restore_statements(diff_mod, target_role="sv_controller")
+        self.assertEqual(
+            stmts_mod,
+            ['REVOKE SET OPTION FOR "sv_controller" FROM CURRENT_USER GRANTED BY "cloudsqlsuperuser"'],
+        )
+
+    def test_unexpected_revoke_notice_detection(self) -> None:
+        self.assertTrue(
+            efm._is_unexpected_revoke_notice(
+                "WARNING",
+                'role "postgres" has not been granted membership in role "sv_controller" by role "postgres"',
+            )
+        )
+        self.assertTrue(efm._is_unexpected_revoke_notice("NOTICE", "no privileges could be revoked for role"))
+        self.assertFalse(efm._is_unexpected_revoke_notice("NOTICE", "schema does not exist, skipping"))
+
+    def test_cleanup_temp_role_cli_mutual_exclusion_rejects_schema_and_redacts_canary(self) -> None:
+        # Mutual exclusion: formal flags + PG_DSN -> exit 2 before gcloud
+        gc = _FakeGcloud()
+        so, se = io.StringIO(), io.StringIO()
+        env = {**_clean_env(), "PG_DSN": "host=127.0.0.1 port=55471 dbname=sv_test"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(fpc.subprocess, "run", gc), \
+                contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+            rc = efm.main(["cleanup-temp-role", *FORMAL_ARGS])
+        self.assertEqual(rc, efm.EXIT_REFUSED)
+        self.assertIn("REFUSED", se.getvalue())
+        self.assertEqual(gc.calls, [])
+
+        # --schema rejected on cleanup-temp-role too
+        so2, se2 = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, _clean_env(), clear=True), \
+                contextlib.redirect_stdout(so2), contextlib.redirect_stderr(se2):
+            with self.assertRaises(SystemExit) as sysex:
+                efm.main(["cleanup-temp-role", "--schema", "learning", *FORMAL_ARGS])
+        self.assertEqual(sysex.exception.code, 2)
+
+        # Canary secret redaction on cleanup-temp-role error
+        gc3 = _FakeGcloud(password=CANARY_PASS, project=CANARY_PROJECT)
+
+        def _boom(*a: Any, **k: Any) -> Any:
+            raise RuntimeError(f"cleanup connect fail host={CANARY_HOST} pw={CANARY_PASS} sa={CANARY_CTRL_SA}")
+
+        fake_pg = types.ModuleType("psycopg")
+        fake_pg.connect = _boom  # type: ignore[attr-defined]
+        so3, se3 = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, _clean_env(), clear=True), \
+                mock.patch.dict(sys.modules, {"psycopg": fake_pg}), \
+                mock.patch.object(fpc.subprocess, "run", gc3), \
+                contextlib.redirect_stdout(so3), contextlib.redirect_stderr(se3):
+            rc3 = efm.main(["cleanup-temp-role", *FORMAL_ARGS])
+        self.assertNotEqual(rc3, 0)
+        blob = so3.getvalue() + se3.getvalue()
+        for needle in _canary_needles():
+            self.assertNotIn(needle, blob)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -798,6 +798,424 @@ class TestFormalAdminToolsLivePG16(unittest.TestCase):
                 sconn.execute(f'REVOKE sv_controller FROM "{admin_role}"')
                 sconn.execute(f'DROP ROLE IF EXISTS "{admin_role}"')
 
+    def test_04_r3_multi_grantor_repro_cleanup_temp_role_and_receipt_preservation(self) -> None:
+        """Card #972 r3 live PG16 suite:
+          1. Multi-grantor Cloud SQL repro (cloudsqlsuperuser_sim has ADMIN on sv_controller; cs_admin inherits it):
+             - Old `REVOKE ... GRANTED BY CURRENT_USER` fails (emits WARNING & leaves set_option=true).
+             - `readback` catches residual `set_option=true` (turns RED, PR #922 r2 Suggestion #1).
+             - `cleanup-temp-role` dry-run (0 changes) -> `--execute` cleans cleanly -> `readback` GREEN.
+             - New `e2e_formal_mirror.py` passes GREEN using actual grantor `cloudsqlsuperuser_sim`!
+          2. Pre-existing row modified in-place (set_option false->true) restores ONLY SET OPTION (preserves row!).
+          3. Extra case (a): Pre-existing identical grant (set_option=true) already present -> preserved untouched!
+          4. Extra case (b): Two different grantors -> ONLY test delta reverted, pre-existing grantor row untouched!
+          5. Extra case (c): Connection drop during revoke -> latency JSON receipt STILL written to `--out`,
+             error surfaced, and `cleanup-temp-role` (dry-run -> `--execute`) cleans up the residue!
+          6. Warning capture: wrong-grantor REVOKE warning is NEVER swallowed and surfaces grantor/options!
+          7. `cleanup-temp-role` fail-closed (`CLEANUP_AMBIGUOUS`, exit 2, 0 changes) on ambiguous states:
+             (i) inherit_option=true, (ii) external grantor, (iii) multiple set_option=true rows.
+        """
+        cs_super = "sv_cloudsqlsuper_sim_972r3"
+        cs_admin = "sv_cs_admin_972r3"
+        ext_grantor = "sv_ext_grantor_972r3"
+        ctrl_sa = "stockvision-ml-controller@r3-972.iam"
+        pipe_sa = "stockvision-pipeline@r3-972.iam"
+        r3_db = "stockvision_card972_r3_test"
+
+        parts = self.dsn.split()
+        su_r3_dsn = " ".join(f"dbname={r3_db}" if p.startswith("dbname=") else p for p in parts)
+        admin_r3_dsn = " ".join(
+            f"user={cs_admin}" if p.startswith("user=") else (f"dbname={r3_db}" if p.startswith("dbname=") else p)
+            for p in parts
+        )
+
+        with self.psycopg.connect(self.dsn, autocommit=True) as sconn:
+            sconn.execute(f'DROP DATABASE IF EXISTS "{r3_db}"')
+            for r in (ctrl_sa, pipe_sa, cs_admin, cs_super, ext_grantor):
+                sconn.execute(
+                    f"""
+                    DO $$
+                    BEGIN
+                      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_controller')
+                         AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{r}') THEN
+                        EXECUTE 'REVOKE sv_controller FROM "{r}" CASCADE';
+                      END IF;
+                    END $$;
+                    """
+                )
+            # Simulate Cloud SQL hierarchy: cs_super has CREATEROLE+CREATEDB & ADMIN on sv_controller;
+            # cs_admin inherits cs_super (and does NOT directly have ADMIN on sv_controller).
+            sconn.execute(
+                f"""
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{cs_super}') THEN
+                    CREATE ROLE "{cs_super}" NOLOGIN CREATEROLE CREATEDB NOSUPERUSER;
+                  END IF;
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{cs_admin}') THEN
+                    CREATE ROLE "{cs_admin}" LOGIN INHERIT CREATEROLE CREATEDB NOSUPERUSER;
+                  END IF;
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ext_grantor}') THEN
+                    CREATE ROLE "{ext_grantor}" NOLOGIN CREATEROLE NOSUPERUSER;
+                  END IF;
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ctrl_sa}') THEN
+                    CREATE ROLE "{ctrl_sa}" LOGIN INHERIT;
+                  END IF;
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{pipe_sa}') THEN
+                    CREATE ROLE "{pipe_sa}" LOGIN INHERIT;
+                  END IF;
+                END $$;
+                """
+            )
+            sconn.execute(f'GRANT "{cs_super}" TO "{cs_admin}" WITH ADMIN FALSE, INHERIT TRUE, SET TRUE')
+            sconn.execute(f'GRANT sv_controller TO "{cs_super}" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE')
+            sconn.execute(f'GRANT sv_controller TO "{ext_grantor}" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE')
+            sconn.execute(
+                f"""
+                CREATE DATABASE "{r3_db}"
+                  WITH OWNER "{cs_admin}" ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0
+                """
+            )
+
+        with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+            sconn.execute(f'ALTER SCHEMA public OWNER TO "{cs_admin}"')
+            sconn.execute(f'REVOKE sv_controller FROM "{ctrl_sa}"')
+            sconn.execute(f'REVOKE sv_controller FROM "{pipe_sa}"')
+
+        try:
+            # Bootstrap Stage 1 DB as cs_admin (non-superuser inheriting cs_super)
+            with self.psycopg.connect(admin_r3_dsn, autocommit=True) as aconn:
+                aconn.execute("CREATE SCHEMA sv_compat")
+                aconn.execute(
+                    """
+                    CREATE SCHEMA learning;
+                    CREATE TABLE learning.l4_opb_arm_replay_v2 (
+                      id BIGINT PRIMARY KEY,
+                      signal_date TEXT NOT NULL,
+                      context_identity TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE TABLE learning.l4_opb_arm_replay_runs_v1 (
+                      id BIGINT PRIMARY KEY,
+                      business_date TEXT NOT NULL,
+                      finished_at TEXT
+                    );
+                    """
+                )
+                for dom in afs.OTHER_DOMAIN_SCHEMAS:
+                    aconn.execute(f'CREATE SCHEMA "{dom}"')
+                    aconn.execute(f'CREATE TABLE "{dom}".sample_tbl (id BIGINT PRIMARY KEY)')
+
+            rc_app, out_app, err_app = _run_afs(
+                ["apply", "--execute", "--expected-sha", self.head_sha], admin_r3_dsn
+            )
+            self.assertEqual(rc_app, 0, f"stdout={out_app}\nstderr={err_app}")
+            rc_gl, out_gl, err_gl = _run_afs(
+                ["grant-logins", "--execute", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
+                admin_r3_dsn,
+            )
+            self.assertEqual(rc_gl, 0, f"stdout={out_gl}\nstderr={err_gl}")
+
+            # ----------------------------------------------------------------
+            # 1. REPRO: Old `REVOKE ... GRANTED BY CURRENT_USER` FAILS on multi-grantor!
+            # ----------------------------------------------------------------
+            with self.psycopg.connect(admin_r3_dsn, autocommit=True) as aconn:
+                notices, handler = efm._attach_notice_collector(aconn)
+                try:
+                    aconn.execute('GRANT "sv_controller" TO CURRENT_USER WITH INHERIT FALSE, SET TRUE')
+                    with aconn.cursor() as cur:
+                        after_grant = efm._snapshot_role_memberships(cur)
+                        self.assertEqual(len(after_grant), 1)
+                        # Actual grantor chosen by PG16 is cs_super, NOT cs_admin!
+                        self.assertEqual(after_grant[0]["grantor"], cs_super)
+                        self.assertTrue(after_grant[0]["set_option"])
+
+                    # Old broken REVOKE -> emits WARNING and leaves set_option=True!
+                    aconn.execute('REVOKE "sv_controller" FROM CURRENT_USER GRANTED BY CURRENT_USER')
+                    with aconn.cursor() as cur:
+                        still_there = efm._snapshot_role_memberships(cur)
+                        self.assertEqual(len(still_there), 1)
+                        self.assertTrue(still_there[0]["set_option"], "Old REVOKE must leave set_option=True")
+                    self.assertTrue(
+                        any(efm._is_unexpected_revoke_notice(n["severity"], n["message"]) for n in notices),
+                        f"Old REVOKE must emit a captured WARNING, got {notices}",
+                    )
+                finally:
+                    efm._detach_notice_collector(aconn, handler)
+
+            # PR #922 r2 Suggestion #1: `readback` MUST turn RED while residual set_option=true exists!
+            rc_rb_red, out_rb_red, _ = _run_afs(
+                ["readback", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
+                admin_r3_dsn,
+            )
+            self.assertNotEqual(rc_rb_red, 0)
+            rb_red_doc = json.loads(out_rb_red)
+            self.assertEqual(rb_red_doc["checks"]["admin_temp_set_role_grants"]["count"], 1)
+            self.assertEqual(rb_red_doc["checks"]["admin_temp_set_role_grants"]["grants"][0]["grantor"], cs_super)
+            self.assertTrue(any("admin_residual_set_role_on_sv_controller" in f for f in rb_red_doc["failures"]))
+
+            # `cleanup-temp-role` default dry-run (0 changes) -> then `--execute` cleans it cleanly!
+            rc_cdry, out_cdry, err_cdry = _run_efm(["cleanup-temp-role"], admin_r3_dsn)
+            self.assertEqual(rc_cdry, 0, err_cdry)
+            cdry = json.loads(out_cdry)
+            self.assertEqual(cdry["status"], "CLEANUP_DRY_RUN")
+            self.assertFalse(cdry["executed"])
+            self.assertEqual(cdry["residual_row"]["grantor"], cs_super)
+
+            # Confirm dry-run made 0 DB changes
+            with self.psycopg.connect(admin_r3_dsn, autocommit=True) as aconn:
+                with aconn.cursor() as cur:
+                    self.assertEqual(len(efm._snapshot_role_memberships(cur)), 1)
+
+            rc_cex, out_cex, err_cex = _run_efm(["cleanup-temp-role", "--execute"], admin_r3_dsn)
+            self.assertEqual(rc_cex, 0, err_cex)
+            cex = json.loads(out_cex)
+            self.assertEqual(cex["status"], "CLEANUP_OK")
+            self.assertEqual(cex["after_rows"], [])
+            self.assertEqual(cex["revoke_warnings"], [])
+
+            # No-op re-run of cleanup-temp-role returns CLEANUP_NOOP
+            rc_cnoop, out_cnoop, err_cnoop = _run_efm(["cleanup-temp-role"], admin_r3_dsn)
+            self.assertEqual(rc_cnoop, 0, err_cnoop)
+            self.assertEqual(json.loads(out_cnoop)["status"], "CLEANUP_NOOP")
+
+            # `readback` returns GREEN now!
+            rc_rb_ok, out_rb_ok, err_rb_ok = _run_afs(
+                ["readback", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
+                admin_r3_dsn,
+            )
+            self.assertEqual(rc_rb_ok, 0, f"stdout={out_rb_ok}\nstderr={err_rb_ok}")
+
+            # NEW `e2e_formal_mirror.py` passes GREEN on the exact same multi-grantor Cloud SQL setup!
+            rc_new, out_new, err_new = _run_efm(["--iterations", "3"], admin_r3_dsn)
+            self.assertEqual(rc_new, 0, f"stdout={out_new}\nstderr={err_new}")
+            new_doc = json.loads(out_new)
+            self.assertEqual(new_doc["status"], "E2E_OK")
+            self.assertEqual(new_doc["temp_role_audit"]["grant_diff"][0]["grantor"], cs_super)
+            self.assertEqual(new_doc["temp_role_audit"]["after_revoke_rows"], [])
+            self.assertEqual(new_doc["temp_role_audit"]["revoke_warnings"], [])
+
+            # ----------------------------------------------------------------
+            # 2. Pre-existing row modified in-place -> restores ONLY SET OPTION (preserves row!)
+            # ----------------------------------------------------------------
+            with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                sconn.execute(
+                    f'GRANT sv_controller TO "{cs_admin}" WITH ADMIN FALSE, INHERIT FALSE, SET FALSE GRANTED BY "{cs_super}"'
+                )
+            try:
+                rc_mod, out_mod, err_mod = _run_efm(["--iterations", "2"], admin_r3_dsn)
+                self.assertEqual(rc_mod, 0, f"stdout={out_mod}\nstderr={err_mod}")
+                mod_doc = json.loads(out_mod)
+                self.assertEqual(mod_doc["temp_role_audit"]["grant_diff"][0]["kind"], "modified")
+                self.assertEqual(
+                    mod_doc["temp_role_audit"]["after_revoke_rows"],
+                    mod_doc["temp_role_audit"]["before_rows"],
+                )
+                self.assertEqual(len(mod_doc["temp_role_audit"]["after_revoke_rows"]), 1)
+                self.assertFalse(mod_doc["temp_role_audit"]["after_revoke_rows"][0]["set_option"])
+            finally:
+                with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                    sconn.execute(f'REVOKE sv_controller FROM "{cs_admin}" GRANTED BY "{cs_super}"')
+
+            # ----------------------------------------------------------------
+            # 3. Extra case (a): Pre-existing identical grant (set_option=true) -> completely preserved untouched!
+            # ----------------------------------------------------------------
+            with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                sconn.execute(
+                    f'GRANT sv_controller TO "{cs_admin}" WITH ADMIN FALSE, INHERIT FALSE, SET TRUE GRANTED BY "{ext_grantor}"'
+                )
+            try:
+                rc_pre, out_pre, err_pre = _run_efm(["--iterations", "2"], admin_r3_dsn)
+                self.assertEqual(rc_pre, 0, f"stdout={out_pre}\nstderr={err_pre}")
+                pre_doc = json.loads(out_pre)
+                self.assertFalse(pre_doc["temp_role_audit"]["granted_temp_set_role"])
+                with self.psycopg.connect(admin_r3_dsn, autocommit=True) as aconn:
+                    with aconn.cursor() as cur:
+                        rows_after_pre = efm._snapshot_role_memberships(cur)
+                        self.assertEqual(len(rows_after_pre), 1)
+                        self.assertEqual(rows_after_pre[0]["grantor"], ext_grantor)
+                        self.assertTrue(rows_after_pre[0]["set_option"])
+            finally:
+                with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                    sconn.execute(f'REVOKE sv_controller FROM "{cs_admin}" GRANTED BY "{ext_grantor}"')
+
+            # ----------------------------------------------------------------
+            # 4. Extra case (b): Two different grantors -> ONLY test delta reverted, pre-existing grantor untouched!
+            # ----------------------------------------------------------------
+            with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                sconn.execute(
+                    f'GRANT sv_controller TO "{cs_admin}" WITH ADMIN FALSE, INHERIT FALSE, SET FALSE GRANTED BY "{ext_grantor}"'
+                )
+            try:
+                rc_two, out_two, err_two = _run_efm(["--iterations", "2"], admin_r3_dsn)
+                self.assertEqual(rc_two, 0, f"stdout={out_two}\nstderr={err_two}")
+                two_doc = json.loads(out_two)
+                self.assertEqual(len(two_doc["temp_role_audit"]["grant_diff"]), 1)
+                self.assertEqual(two_doc["temp_role_audit"]["grant_diff"][0]["grantor"], cs_super)
+                self.assertEqual(
+                    two_doc["temp_role_audit"]["after_revoke_rows"],
+                    [
+                        {
+                            "grantor": ext_grantor,
+                            "admin_option": False,
+                            "inherit_option": False,
+                            "set_option": False,
+                        }
+                    ],
+                )
+            finally:
+                with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                    sconn.execute(f'REVOKE sv_controller FROM "{cs_admin}" GRANTED BY "{ext_grantor}"')
+
+            # ----------------------------------------------------------------
+            # 5. Extra case (c): Connection drop during revoke -> JSON receipt WITH latency STILL written,
+            #    then `cleanup-temp-role` cleans up the residue!
+            # ----------------------------------------------------------------
+            def _disconnect_during_revoke(*a: object, **k: object) -> dict[str, object]:
+                raise OSError("server closed the connection unexpectedly during REVOKE")
+
+            with tempfile.TemporaryDirectory() as td:
+                out_json = Path(td) / "12-e2e.json"
+                with mock.patch.object(efm, "_restore_role_memberships_and_verify", _disconnect_during_revoke):
+                    rc_drop, out_drop, err_drop = _run_efm(
+                        ["--iterations", "3", "--out", str(out_json)], admin_r3_dsn
+                    )
+                self.assertNotEqual(rc_drop, 0)
+                self.assertIn("E2E_TEMP_SET_ROLE_REVOKE_FAILED", err_drop)
+                self.assertTrue(out_json.is_file(), "JSON receipt MUST be written even when revoke fails!")
+                drop_doc = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(drop_doc["status"], "E2E_FAIL")
+                self.assertIsNotNone(drop_doc["latency_ms"])
+                self.assertEqual(drop_doc["latency_ms"]["iterations"], 3)
+                self.assertGreaterEqual(drop_doc["latency_ms"]["p50_ms"], 0.0)
+                self.assertTrue(drop_doc["idempotency"]["ok"])
+                self.assertTrue(drop_doc["atomicity"]["ok"])
+                self.assertEqual(drop_doc["cleanup"]["schemata_readback_count"], 0)
+
+            # Recover leftover temp grant via cleanup-temp-role (dry-run -> --execute)
+            rc_rec_dry, out_rec_dry, _ = _run_efm(["cleanup-temp-role"], admin_r3_dsn)
+            self.assertEqual(rc_rec_dry, 0)
+            self.assertEqual(json.loads(out_rec_dry)["status"], "CLEANUP_DRY_RUN")
+            rc_rec_ex, out_rec_ex, err_rec_ex = _run_efm(["cleanup-temp-role", "--execute"], admin_r3_dsn)
+            self.assertEqual(rc_rec_ex, 0, err_rec_ex)
+            self.assertEqual(json.loads(out_rec_ex)["status"], "CLEANUP_OK")
+
+            # ----------------------------------------------------------------
+            # 6. Warning capture: wrong-grantor REVOKE warning MUST fail and surface grantor + options!
+            # ----------------------------------------------------------------
+            with self.psycopg.connect(admin_r3_dsn, autocommit=True) as aconn:
+                aconn.execute('GRANT "sv_controller" TO CURRENT_USER WITH INHERIT FALSE, SET TRUE')
+            try:
+                spec_admin = fpc.PgConnSpec(mode="dsn", dsn=admin_r3_dsn)
+                bad_rev = efm._restore_role_memberships_and_verify(
+                    spec_admin,
+                    before_rows=[],
+                    grant_diff=[
+                        {
+                            "kind": "added",
+                            "grantor": cs_admin,  # deliberately wrong grantor!
+                            "after": {
+                                "grantor": cs_admin,
+                                "admin_option": False,
+                                "inherit_option": False,
+                                "set_option": True,
+                            },
+                        }
+                    ],
+                )
+                self.assertFalse(bad_rev["ok"])
+                self.assertFalse(bad_rev["exact_match"])
+                self.assertGreaterEqual(len(bad_rev["revoke_warnings"]), 1)
+                self.assertEqual(bad_rev["after_revoke_rows"][0]["grantor"], cs_super)
+            finally:
+                rc_fix, _, err_fix = _run_efm(["cleanup-temp-role", "--execute"], admin_r3_dsn)
+                self.assertEqual(rc_fix, 0, err_fix)
+
+            # ----------------------------------------------------------------
+            # 7. `cleanup-temp-role` fail-closed (`CLEANUP_AMBIGUOUS`, exit 2, 0 changes) on ambiguous states
+            # ----------------------------------------------------------------
+            # (i) inherit_option=true -> AMBIGUOUS
+            with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                sconn.execute(
+                    f'GRANT sv_controller TO "{cs_admin}" WITH ADMIN FALSE, INHERIT TRUE, SET TRUE GRANTED BY "{cs_super}"'
+                )
+            try:
+                rc_amb1, out_amb1, err_amb1 = _run_efm(["cleanup-temp-role", "--execute"], admin_r3_dsn)
+                self.assertEqual(rc_amb1, efm.EXIT_REFUSED)
+                self.assertIn("CLEANUP_TEMP_ROLE_AMBIGUOUS", err_amb1)
+                self.assertEqual(json.loads(out_amb1)["status"], "CLEANUP_AMBIGUOUS")
+                # Confirm 0 DB mutations
+                with self.psycopg.connect(admin_r3_dsn, autocommit=True) as aconn:
+                    with aconn.cursor() as cur:
+                        self.assertEqual(len(efm._snapshot_role_memberships(cur)), 1)
+            finally:
+                with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                    sconn.execute(f'REVOKE sv_controller FROM "{cs_admin}" GRANTED BY "{cs_super}"')
+
+            # (ii) External grantor not in cs_admin's role tree -> AMBIGUOUS
+            with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                sconn.execute(
+                    f'GRANT sv_controller TO "{cs_admin}" WITH ADMIN FALSE, INHERIT FALSE, SET TRUE GRANTED BY "{ext_grantor}"'
+                )
+            try:
+                rc_amb2, out_amb2, err_amb2 = _run_efm(["cleanup-temp-role", "--execute"], admin_r3_dsn)
+                self.assertEqual(rc_amb2, efm.EXIT_REFUSED)
+                self.assertEqual(json.loads(out_amb2)["status"], "CLEANUP_AMBIGUOUS")
+                self.assertIn("CLEANUP_TEMP_ROLE_AMBIGUOUS", err_amb2)
+            finally:
+                with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                    sconn.execute(f'REVOKE sv_controller FROM "{cs_admin}" GRANTED BY "{ext_grantor}"')
+
+            # (iii) Multiple set_option=true rows (cs_admin + cs_super) -> AMBIGUOUS
+            with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                sconn.execute(
+                    f'GRANT sv_controller TO "{cs_admin}" WITH ADMIN TRUE, INHERIT FALSE, SET TRUE GRANTED BY "{cs_super}"'
+                )
+                sconn.execute(
+                    f'GRANT sv_controller TO "{cs_admin}" WITH ADMIN FALSE, INHERIT FALSE, SET TRUE GRANTED BY "{cs_admin}"'
+                )
+            try:
+                rc_amb3, out_amb3, _ = _run_efm(["cleanup-temp-role", "--execute"], admin_r3_dsn)
+                self.assertEqual(rc_amb3, efm.EXIT_REFUSED)
+                self.assertEqual(json.loads(out_amb3)["status"], "CLEANUP_AMBIGUOUS")
+            finally:
+                with self.psycopg.connect(su_r3_dsn, autocommit=True) as sconn:
+                    sconn.execute(f'REVOKE sv_controller FROM "{cs_admin}" GRANTED BY "{cs_admin}"')
+                    sconn.execute(f'REVOKE sv_controller FROM "{cs_admin}" GRANTED BY "{cs_super}"')
+
+            # Final readback green!
+            rc_final, out_final, err_final = _run_afs(
+                ["readback", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
+                admin_r3_dsn,
+            )
+            self.assertEqual(rc_final, 0, f"stdout={out_final}\nstderr={err_final}")
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as sconn:
+                sconn.execute(f'DROP DATABASE IF EXISTS "{r3_db}"')
+                for r in (ctrl_sa, pipe_sa, cs_admin, cs_super, ext_grantor):
+                    sconn.execute(
+                        f"""
+                        DO $$
+                        BEGIN
+                          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_controller')
+                             AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{r}') THEN
+                            EXECUTE 'REVOKE sv_controller FROM "{r}" CASCADE';
+                          END IF;
+                        END $$;
+                        """
+                    )
+                sconn.execute(
+                    f"""
+                    DO $$
+                    BEGIN
+                      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{cs_super}')
+                         AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{cs_admin}') THEN
+                        EXECUTE 'REVOKE "{cs_super}" FROM "{cs_admin}" CASCADE';
+                      END IF;
+                    END $$;
+                    """
+                )
+                for r in (ctrl_sa, pipe_sa, cs_admin, cs_super, ext_grantor):
+                    sconn.execute(f'DROP ROLE IF EXISTS "{r}"')
+
 
 if __name__ == "__main__":
     unittest.main()

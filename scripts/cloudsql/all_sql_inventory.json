@@ -6036,7 +6036,7 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "execution:write:db5d3e9c129a4706",
+      "statement_key": "execution:write:ba9ca9391903f0b2",
       "file": "worker/src/lib/riskAudit.ts",
       "function": "sendDailyDedupedDiscordAlert",
       "runtime": "worker",
@@ -6055,7 +6055,7 @@
       "pg_native_status": "migrated_verified",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))",
-      "lock_rationale": "F4/F6/F8 idempotent backfill checks _backfill_id existence before insert; serialized per backfillId advisory lock with 5s lock_timeout inside the same PG transaction via routedLockedExecute."
+      "lock_rationale": "F4/F6/F8/S2 idempotent backfill checks (timestamp, _backfill_id) using idx_risk_audit_ts before insert; serialized per backfillId advisory lock with 5s lock_timeout inside the same PG transaction via routedLockedExecute."
     },
     {
       "statement_key": "execution:read:432be2d85abb6bbe",

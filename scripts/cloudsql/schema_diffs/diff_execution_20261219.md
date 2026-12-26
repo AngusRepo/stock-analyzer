@@ -1,29 +1,35 @@
-# SQLite Schema Diff: `execution` (prod@2026-12-19 vs repo@d1e77e7e)
+# SQLite Schema Diff: `execution` (prod@2026-12-19 vs repo@PR-912)
 
 - **Snapshot**: `.claude-scratch/cloudsql-s1/prod_schema_20261219/execution_sqlite_master.json` (captured `2026-12-19T01:41:26Z` / `2026-12-19 09:41:26 TW`, prod capture `rows_read=42`, `objects=36`, `sequences=2`)
-- **Repo baseline**: `origin/main` (`d1e77e7e`, 2026-12-24)
-- **12/19 baseline cross-check**: `repo@8136599b` — identical (**0** diff, 100% parity)
+- **Repo baseline**: `origin/main` (`d40cdee35`) + PR #909 (`f06a87055`) + PR #912 (`execution/0005`–`0009`)
+- **12/19 baseline cross-check**: `repo@8136599b` — identical (**0** diff, 100% parity at capture time)
 - **`schema_logical.py --diff --fail-on-diff` exit code**: `0`
 - **Exclusions file**: `scripts/cloudsql/s1_exclusions.json`
 - **Unclassified objects**: **0**
 
 ## Summary Counts
 
-| Metric | Prod (2026-12-19) | Repo (`d1e77e7e`) | Diff / Notes |
+| Metric | Prod (2026-12-19) | Repo (`PR #912`) | Diff / Notes |
 |---|---:|---:|---|
-| Tables (non-system / total) | 6 / 8 | 6 | 0 diff |
-| Indexes | 14 | 14 | 0 diff |
-| Triggers | 3 | 3 | 0 diff |
+| Tables (non-system / total) | 6 / 8 | 12 | +6 repo-only (post-12/19 migrations `0005`–`0009`) |
+| Indexes | 14 | 21 | +7 repo-only (post-12/19 migrations `0006`–`0008`) |
+| Triggers | 3 | 15 | +12 repo-only (post-12/19 migrations `0005`–`0008`; 12/12 translate cleanly to PG16) |
 | Views | 0 | 0 | 0 diff |
 | Common table / index / trigger / trigger-order diffs | — | — | `0 / 0 / 0 / 0` |
 | Prod-only objects | 4 | — | `allowed_system=4`, `excluded_by_policy=0`, `needs_sa_decision=0` |
-| Repo-only objects | — | 0 | 0 |
-| Post-12/19 repo migrations | — | 0 | None |
+| Repo-only objects | — | 25 | 25 objects from post-12/19 `execution/0005`–`0009` (NOT prod missing) |
+| Post-12/19 repo migrations | — | 5 | `0005`–`0009` (PR #912, Card #160/#161/#133 / 832-L1 PR-L1) |
 | **Unclassified** | — | — | **0** |
 
-## Post-12/19 Repo Migrations
+## Post-12/19 Repo Migrations (Separated — NOT Prod Missing)
 
-- None (`worker/domain-migrations/execution/` and `worker/domain-schemas/execution.sql` have 0 commits after `2026-12-19T01:41:26Z`).
+| Migration File | Commit / PR | Schema Impact | Notes |
+|---|---|---|---|
+| `worker/domain-migrations/execution/0005_live_submission_control.sql` | PR #912 (Card #160 / 832-L1 PR-L1) | **+1 table, +3 triggers** | Append-only hash-chained `live_submission_control_v1` (seeded paused); uses existing `actor` column (CR r1 F5). |
+| `worker/domain-migrations/execution/0006_live_account_observations.sql` | PR #912 (Card #161 / 832-L1 PR-L1) | **+1 table, +2 indexes, +3 triggers** | Immutable Live broker observations (`live_account_observations_v1`), incl. `(observed_at)` intraday index (CR r1 F5). |
+| `worker/domain-migrations/execution/0007_live_ledger.sql` | PR #912 (Card #161 / #133 / 832-L1 PR-L1) | **+2 tables, +1 index, +4 triggers** | Separate Live ledger (`live_cash_flows_v1` incl. `cash_dividend`, `live_daily_snapshots_v1`), flow-adjusted NAV & drawdown. |
+| `worker/domain-migrations/execution/0008_live_intake_orders.sql` | PR #912 (Card #160 / 832-L1 PR-L1) | **+1 table, +4 indexes, +2 triggers** | Immutable D-6 conversion ledger (`live_intake_orders_v1`) with `writer TEXT NOT NULL CHECK(writer = 'live_intake')` (CR r1 F5) and indexes on `(trade_date, status)`, `(status)`, `(symbol)`, `(sent_on)` (CR r2 F3b). |
+| `worker/domain-migrations/execution/0009_live_intake_alert_state.sql` | PR #912 (Card #160 / 832-L1 PR-L1) | **+1 table** | Deduplicated ops alert state (`live_intake_alert_state_v1`) with `writer TEXT NOT NULL CHECK(writer = 'live_intake')` (CR r1 F5). |
 
 ## Prod-Only Objects Disposition
 
@@ -34,9 +40,35 @@
 | `table` | `sqlite_sequence` | — | `allowed_system` | **排除** | SQLite AUTOINCREMENT metadata (`s1_exclusions.json`); sequence values consumed by `50_identity_setval.sql` (A10). |
 | `index` | `sqlite_autoindex_d1_migrations_1` | `d1_migrations` | `allowed_system` | **排除** | Autoindex belonging to excluded `d1_migrations` (`s1_exclusions.json` prefix `sqlite_autoindex_`). |
 
-## Repo-Only Objects Disposition
+## Repo-Only Objects Disposition (Post-12/19 `execution/0005`–`0009`)
 
-- None (`0` objects).
+| Type | Object Name | Table | Origin | 處置 (Disposition) | Rationale |
+|---|---|---|---|---|---|
+| `table` | `live_submission_control_v1` | — | Post-12/19 `execution/0005_live_submission_control.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | R17 append-only kill-switch table; M1-c applies `0005`–`0009` on prod D1 before Worker CD and re-captures before X-5. |
+| `trigger` | `live_submission_control_v1_no_update` | `live_submission_control_v1` | Post-12/19 `execution/0005_live_submission_control.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Immutability `BEFORE UPDATE` guard (`live_submission_control_immutable`); translates cleanly to PG16. |
+| `trigger` | `live_submission_control_v1_no_delete` | `live_submission_control_v1` | Post-12/19 `execution/0005_live_submission_control.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Immutability `BEFORE DELETE` guard (`live_submission_control_immutable`); translates cleanly to PG16. |
+| `trigger` | `live_submission_control_v1_append_only` | `live_submission_control_v1` | Post-12/19 `execution/0005_live_submission_control.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Hash-chain sequence `BEFORE INSERT` guard (`live_submission_control_chain_conflict`); translates cleanly to PG16. |
+| `table` | `live_account_observations_v1` | — | Post-12/19 `execution/0006_live_account_observations.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | R18 immutable Live broker account observations table. |
+| `index` | `idx_live_account_observations_time` | `live_account_observations_v1` | Post-12/19 `execution/0006_live_account_observations.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Composite index `(account_scope, observed_at)`; migrates with parent table. |
+| `index` | `idx_live_account_observations_observed_at` | `live_account_observations_v1` | Post-12/19 `execution/0006_live_account_observations.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Intraday query index `(observed_at)` (CR r1 F5); migrates with parent table. |
+| `trigger` | `live_account_observations_no_update` | `live_account_observations_v1` | Post-12/19 `execution/0006_live_account_observations.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Immutability `BEFORE UPDATE` guard (`live_account_observation_immutable`); translates cleanly to PG16. |
+| `trigger` | `live_account_observations_no_delete` | `live_account_observations_v1` | Post-12/19 `execution/0006_live_account_observations.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Immutability `BEFORE DELETE` guard (`live_account_observation_immutable`); translates cleanly to PG16. |
+| `trigger` | `live_account_observations_no_replace` | `live_account_observations_v1` | Post-12/19 `execution/0006_live_account_observations.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Conflict `BEFORE INSERT` guard (`live_account_observation_conflict`); translates cleanly to PG16. |
+| `table` | `live_cash_flows_v1` | — | Post-12/19 `execution/0007_live_ledger.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | R18 / NEW-H1g external cash flows ledger table. |
+| `index` | `idx_live_cash_flows_date` | `live_cash_flows_v1` | Post-12/19 `execution/0007_live_ledger.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index `(account_scope, flow_date)`; migrates with parent table. |
+| `trigger` | `live_cash_flows_v1_no_update` | `live_cash_flows_v1` | Post-12/19 `execution/0007_live_ledger.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Immutability `BEFORE UPDATE` guard (`live_cash_flow_immutable`); translates cleanly to PG16. |
+| `trigger` | `live_cash_flows_v1_no_delete` | `live_cash_flows_v1` | Post-12/19 `execution/0007_live_ledger.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Immutability `BEFORE DELETE` guard (`live_cash_flow_immutable`); translates cleanly to PG16. |
+| `table` | `live_daily_snapshots_v1` | — | Post-12/19 `execution/0007_live_ledger.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | R18 / NEW-H1g daily flow-adjusted NAV & drawdown snapshot table. |
+| `trigger` | `live_daily_snapshots_v1_no_update` | `live_daily_snapshots_v1` | Post-12/19 `execution/0007_live_ledger.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Immutability `BEFORE UPDATE` guard (`live_daily_snapshot_immutable`); translates cleanly to PG16. |
+| `trigger` | `live_daily_snapshots_v1_no_delete` | `live_daily_snapshots_v1` | Post-12/19 `execution/0007_live_ledger.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Immutability `BEFORE DELETE` guard (`live_daily_snapshot_immutable`); translates cleanly to PG16. |
+| `table` | `live_intake_orders_v1` | — | Post-12/19 `execution/0008_live_intake_orders.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | R21 immutable D-6 conversion ledger table (`writer = 'live_intake'`). |
+| `index` | `idx_live_intake_orders_day` | `live_intake_orders_v1` | Post-12/19 `execution/0008_live_intake_orders.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index `(trade_date, status)`; migrates with parent table. |
+| `index` | `idx_live_intake_orders_status` | `live_intake_orders_v1` | Post-12/19 `execution/0008_live_intake_orders.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index `(status)` (CR r2 F3b); migrates with parent table. |
+| `index` | `idx_live_intake_orders_symbol` | `live_intake_orders_v1` | Post-12/19 `execution/0008_live_intake_orders.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index `(symbol)` (CR r2 F3b); migrates with parent table. |
+| `index` | `idx_live_intake_orders_sent_on` | `live_intake_orders_v1` | Post-12/19 `execution/0008_live_intake_orders.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index `(sent_on)` (CR r2 F3b); migrates with parent table. |
+| `trigger` | `live_intake_orders_v1_no_delete` | `live_intake_orders_v1` | Post-12/19 `execution/0008_live_intake_orders.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Immutability `BEFORE DELETE` guard (`live_intake_order_immutable`); translates cleanly to PG16. |
+| `trigger` | `live_intake_orders_v1_conversion_immutable` | `live_intake_orders_v1` | Post-12/19 `execution/0008_live_intake_orders.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Conversion & state-machine `BEFORE UPDATE` guard (`live_intake_order_immutable`); translates cleanly to PG16. |
+| `table` | `live_intake_alert_state_v1` | — | Post-12/19 `execution/0009_live_intake_alert_state.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | R21 deduplicated alert state table (`writer = 'live_intake'`). |
 
 ## Common Table / Index / Trigger / View Diffs
 

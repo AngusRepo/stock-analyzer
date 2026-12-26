@@ -16,7 +16,7 @@ from services.broker_execution_contract import (
     validate_execution_packet,
 )
 from services.broker_execution_repository import BrokerExecutionRepository, D1BrokerExecutionRepository
-from services.finlab_execution_gateway import BrokerOrderRejected, PersistentFinlabExecutionGateway
+from services.finlab_execution_gateway import BrokerOrderRejected, LiveSubmissionBlocked, PersistentFinlabExecutionGateway
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
 from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
@@ -96,11 +96,12 @@ def run_finlab_live_submit(
     gateway: PersistentFinlabExecutionGateway | None = None,
     risk_loader: Callable[[], Mapping[str, Any] | None] | None = None,
     snapshot_revalidator: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
-    now: datetime | None = None,
+    now: datetime | Callable[[], datetime] | None = None,
     # Legacy input is retained only to return an explicit fail-closed reason.
     intent: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     values = env or os.environ
+    current_now = (lambda: now()) if callable(now) else ((lambda: now) if now is not None else (lambda: datetime.now(timezone.utc)))
     if packet is None:
         return _blocked(None, "signed_execution_packet_required")
     if intent is not None:
@@ -142,12 +143,16 @@ def run_finlab_live_submit(
         env=values,
         risk_config=risk_config,
         daily_side_order_count=daily_count,
-        now=now,
+        now=current_now(),
     )
     if packet_errors:
         return _blocked(packet, packet_errors, env_status=env_status)
 
     execution_gateway = gateway
+    try:
+        execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
+    except LiveSubmissionBlocked as exc:
+        return _blocked(packet, str(exc), env_status=env_status)
     symbol = str(packet_intent.get("symbol") or "")
     side = str(packet_intent.get("side") or "").lower()
     price = limit_price(packet_intent)
@@ -216,7 +221,7 @@ def run_finlab_live_submit(
                 repo.mark_submit_rejected(str(claimed.get("leg_id") or ""), "execution_leg_payload_missing", {"intent_id": intent_id})
                 break
             expires_at = parse_time(packet.get("expires_at"))
-            if expires_at is None or (now or datetime.now(timezone.utc)) >= expires_at:
+            if expires_at is None or current_now() >= expires_at:
                 leg_errors = ["execution_packet_expired_before_leg"]
             else:
                 leg_packet = {**packet, "intent": {**packet_intent, "orderLegs": [leg]}}
@@ -252,15 +257,20 @@ def run_finlab_live_submit(
             quantity = int(leg.get("finlabQuantity") or leg.get("finlab_quantity") or 0)
             odd_lot = bool(leg.get("oddLot") if "oddLot" in leg else leg.get("odd_lot"))
             try:
-                order_id = execution_gateway.submit_leg(
-                    symbol=symbol,
-                    side=side,
-                    quantity=quantity,
-                    price=price,
-                    odd_lot=odd_lot,
-                    exchange=exchange,
-                    client_tag=str(claimed.get("client_tag") or ""),
-                )
+                submit_kwargs: dict[str, Any] = {
+                    "symbol": symbol,
+                    "side": side,
+                    "quantity": quantity,
+                    "price": price,
+                    "odd_lot": odd_lot,
+                    "exchange": exchange,
+                    "client_tag": str(claimed.get("client_tag") or ""),
+                    "expires_at": expires_at,
+                    "trading_date": trade_date,
+                }
+                if now is not None:
+                    submit_kwargs["now"] = current_now
+                order_id = execution_gateway.submit_leg(**submit_kwargs)
                 ack = repo.mark_submit_ack(
                     str(claimed.get("leg_id") or ""),
                     order_id,
@@ -290,14 +300,14 @@ def run_finlab_live_submit(
                 )
                 return {
                     "schema_version": SCHEMA_VERSION,
-                    "status": "partial" if submitted else "rejected",
-                    "reason": "broker_order_rejected",
+                    "status": "partial" if submitted else ("blocked" if isinstance(exc, LiveSubmissionBlocked) else "rejected"),
+                    "reason": str(exc) if isinstance(exc, LiveSubmissionBlocked) else "broker_order_rejected",
                     "symbol": symbol,
                     "side": side,
                     "intent_id": intent_id,
                     "submitted_orders": submitted,
                     "legs": repo.list_legs(intent_id),
-                    "can_submit_real_order": True,
+                    "can_submit_real_order": not isinstance(exc, LiveSubmissionBlocked),
                     "live_submit_enabled": True,
                     "env_status": env_status,
                 }

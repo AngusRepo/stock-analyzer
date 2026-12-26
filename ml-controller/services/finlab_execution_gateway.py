@@ -15,7 +15,15 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
+from services.broker_execution_contract import parse_time
 from services.broker_execution_repository import BrokerExecutionRepository
+from services.execution_submission_control import (
+    ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS,
+    AsyncSubmissionControlAlertDispatcher,
+    D1SubmissionControl,
+    notify_control_unreadable_blocked,
+    unreadable_control_reason,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -23,6 +31,10 @@ logger = logging.getLogger(__name__)
 
 class BrokerOrderRejected(RuntimeError):
     """The broker explicitly rejected the order before acknowledgement."""
+
+
+class LiveSubmissionBlocked(BrokerOrderRejected):
+    """No broker call was made because submission admission is closed or unavailable."""
 
 
 def _truthy(value: Any) -> bool:
@@ -62,10 +74,15 @@ class PersistentFinlabExecutionGateway:
         *,
         env: Mapping[str, str] | None = None,
         account_factory: Callable[[], Any] | None = None,
+        submission_control: Any | None = None,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         self.repository = repository
         self.env = env or os.environ
         self.account_factory = account_factory
+        # R17: every leg re-reads the durable pause/resume chain under the broker lock.
+        self.submission_control = submission_control if submission_control is not None else D1SubmissionControl(env=self.env)
+        self._now = now or (lambda: datetime.now(timezone.utc))
         self._account: Any | None = None
         self._lock = threading.RLock()
         self._started = False
@@ -78,6 +95,9 @@ class PersistentFinlabExecutionGateway:
         self._events: queue.Queue[tuple[str, dict[str, Any], str]] = queue.Queue(maxsize=size)
         self._event_thread: threading.Thread | None = None
         self._reconcile_thread: threading.Thread | None = None
+        self._alert_dispatcher = AsyncSubmissionControlAlertDispatcher(
+            flush_timeout_seconds=ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS,
+        )
 
     def _runtime_guard(self) -> None:
         if str(self.env.get("LIVE_EXECUTION_GATEWAY_MODE") or "") != "persistent_singleton":
@@ -298,6 +318,110 @@ class PersistentFinlabExecutionGateway:
             raise BrokerOrderRejected("broker_order_rejected")
         return str(_field(status, "id", "") or _field(_field(trade, "order", {}), "id", ""))
 
+    def _dispatch_unreadable_block_alert(
+        self,
+        reason: str,
+        *,
+        side: str | None = None,
+        buy_count: int = 0,
+        sell_count: int = 0,
+        trading_date: str | None = None,
+        occurred_at: datetime | None = None,
+    ) -> None:
+        notifier = getattr(self.submission_control, "notify_blocked_if_unreadable", None)
+        if callable(notifier):
+            try:
+                notifier(
+                    reason,
+                    buy_count=buy_count,
+                    sell_count=sell_count,
+                    side=side,
+                    trading_date=trading_date,
+                    now=occurred_at,
+                )
+            except TypeError:
+                notifier(
+                    reason,
+                    buy_count=buy_count,
+                    sell_count=sell_count,
+                    side=side,
+                    trading_date=trading_date,
+                )
+        else:
+            notify_control_unreadable_blocked(
+                reason=reason,
+                buy_count=buy_count,
+                sell_count=sell_count,
+                side=side,
+                trading_date=trading_date,
+                now=occurred_at if occurred_at is not None else self._now(),
+                env=self.env,
+            )
+
+    def _notify_unreadable_block(
+        self,
+        reason: str,
+        *,
+        side: str | None = None,
+        buy_count: int = 0,
+        sell_count: int = 0,
+        trading_date: str | None = None,
+    ) -> None:
+        if unreadable_control_reason(reason) is None:
+            return
+        occurred_at = self._now()
+        enqueued = self._alert_dispatcher.enqueue(
+            lambda: self._dispatch_unreadable_block_alert(
+                reason,
+                side=side,
+                buy_count=buy_count,
+                sell_count=sell_count,
+                trading_date=trading_date,
+                occurred_at=occurred_at,
+            )
+        )
+        if not enqueued:
+            logger.warning(
+                "[ExecutionGateway] async alert queue unavailable or full (reason=%s, side=%s, buys=%d, sells=%d)",
+                unreadable_control_reason(reason),
+                side or "unknown",
+                max(0, int(buy_count)),
+                max(0, int(sell_count)),
+            )
+
+    def flush_alerts(self, timeout: float = ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS) -> bool:
+        """Wait up to ``timeout`` seconds for queued unreadable-control alerts to finish dispatching."""
+        return self._alert_dispatcher.flush(timeout=timeout)
+
+    def assert_live_submission_allowed(
+        self,
+        *,
+        side: str | None = None,
+        buy_count: int = 0,
+        sell_count: int = 0,
+        trading_date: str | None = None,
+    ) -> None:
+        try:
+            reason = self.submission_control.closed_reason()
+        except Exception as exc:
+            self._notify_unreadable_block(
+                "live_submission_control_unavailable",
+                side=side,
+                buy_count=buy_count,
+                sell_count=sell_count,
+                trading_date=trading_date,
+            )
+            raise LiveSubmissionBlocked("live_submission_control_unavailable") from exc
+        if reason is not None:
+            self._notify_unreadable_block(
+                str(reason),
+                side=side,
+                buy_count=buy_count,
+                sell_count=sell_count,
+                trading_date=trading_date,
+            )
+            raise LiveSubmissionBlocked(str(reason))
+
     def submit_leg(
         self,
         *,
@@ -308,16 +432,30 @@ class PersistentFinlabExecutionGateway:
         odd_lot: bool,
         exchange: str,
         client_tag: str,
+        expires_at: datetime | str,
+        now: datetime | Callable[[], datetime] | None = None,
+        trading_date: str | None = None,
     ) -> str:
-        self.ensure_started()
         if not re.fullmatch(r"[A-Za-z0-9]{6}", client_tag):
             raise RuntimeError("broker_client_tag_invalid")
         with self._lock:
+            self.assert_live_submission_allowed(side=side, trading_date=trading_date)
+            slow_path = not self._started  # broker login has no time bound
+            self.ensure_started()
             if self._trade_cache_degraded():
                 self.reconcile_once()
+                slow_path = True
+            if slow_path:
+                # A pause acknowledged during login or reconciliation must still stop this leg.
+                self.assert_live_submission_allowed(side=side, trading_date=trading_date)
             health = self.health()
             if not health["healthy"]:
                 raise RuntimeError(str(health["unhealthy_reason"] or "execution_gateway_unhealthy"))
+            # F2: Re-check order expiry AFTER reading control state (and login/reconcile) and BEFORE place_order.
+            deadline = parse_time(expires_at) if isinstance(expires_at, str) else expires_at
+            current_time = now() if callable(now) else (now if now is not None else self._now())
+            if deadline is None or deadline.tzinfo is None or current_time >= deadline:
+                raise LiveSubmissionBlocked("execution_packet_expired_before_place_order")
             order_id = self._place_direct(
                 symbol=symbol,
                 side=side,
@@ -356,6 +494,25 @@ class PersistentFinlabExecutionGateway:
                 "position_shares": position_shares,
                 "account_match": bool(actual_account_id and expected_account_id and actual_account_id == expected_account_id),
             }
+
+    def capture_account_observation(self, *, request_id: str, repository: Any = None) -> dict[str, Any]:
+        # Read admission is independent of order admission. A return to Paper
+        # must retain broker reconciliation without granting submission rights.
+        if not _truthy(self.env.get("LIVE_EXECUTION_SHADOW_BROKER_READ_ENABLED")):
+            raise RuntimeError("live_account_broker_read_disabled")
+        if not request_id.strip() or len(request_id) > 128:
+            raise ValueError("live_account_request_id_invalid")
+        from services.live_account_snapshot import LiveAccountObservations, capture_observation
+        import shioaji as sj
+
+        self.ensure_started()
+        with self._lock:
+            if self._account is None:
+                raise RuntimeError("execution_gateway_not_started")
+            return capture_observation(self._account,
+                expected_account_id=str(self.env.get("SHIOAJI_ACCOUNT_ID") or ""),
+                request_id=request_id, repository=repository if repository is not None else LiveAccountObservations(),
+                share_unit=sj.Unit.Share)
 
     def reconcile_once(self) -> dict[str, Any]:
         if self._account is None:
@@ -422,3 +579,4 @@ class PersistentFinlabExecutionGateway:
             self._account = None
             self._started = False
             self._connected = False
+        self._alert_dispatcher.close(timeout=ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS)

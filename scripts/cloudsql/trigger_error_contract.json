@@ -1,6 +1,6 @@
 {
   "schema_version": "cloudsql-s0-3-trigger-error-contract-v2",
-  "git_rev": "334db902",
+  "git_rev": "376a787b",
   "summary": {
     "domains": [
       "learning",
@@ -11,13 +11,13 @@
       "execution",
       "research"
     ],
-    "total_triggers": 162,
-    "total_trigger_tables": 65,
-    "distinct_error_messages": 45,
-    "domain_message_pairs": 52,
-    "messages_with_code_match_sites": 12,
+    "total_triggers": 174,
+    "total_trigger_tables": 70,
+    "distinct_error_messages": 52,
+    "domain_message_pairs": 59,
+    "messages_with_code_match_sites": 13,
     "messages_with_runtime_error_matchers": 2,
-    "sqlite_master_audit_sites_for_stage1_rewrite": 13,
+    "sqlite_master_audit_sites_for_stage1_rewrite": 14,
     "global_sqlite_constraint_match_sites": 1
   },
   "d1_surface_formats": {
@@ -102,7 +102,7 @@
       "code_match_sites": [
         {
           "file": "ml-controller/routers/finlab.py",
-          "line": 36,
+          "line": 39,
           "surface": "controller",
           "match_kind": "substring",
           "pattern": "stocks_listing_capture_conflict",
@@ -141,6 +141,206 @@
       "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
       "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'stocks_listing_capture_conflict: SQLITE_CONSTRAINT'}]",
       "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: stocks_listing_capture_conflict: SQLITE_CONSTRAINT",
+      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
+    },
+    {
+      "domain": "execution",
+      "message": "live_account_observation_conflict",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "live_account_observations_v1",
+          "trigger_name": "live_account_observations_no_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/live_account_snapshot.py",
+          "line": 139,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "live_account_observation_conflict",
+          "flags": "",
+          "purpose": "schema_trigger_audit",
+          "is_runtime_error_matcher": false,
+          "stage1_rewrite": "sqlite_master_audit",
+          "snippet": "raise RuntimeError(\"live_account_observation_conflict\")"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: live_account_observation_conflict: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
+      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'live_account_observation_conflict: SQLITE_CONSTRAINT'}]",
+      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: live_account_observation_conflict: SQLITE_CONSTRAINT",
+      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
+    },
+    {
+      "domain": "execution",
+      "message": "live_account_observation_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "live_account_observations_v1",
+          "trigger_name": "live_account_observations_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "live_account_observations_v1",
+          "trigger_name": "live_account_observations_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: live_account_observation_immutable: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
+      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'live_account_observation_immutable: SQLITE_CONSTRAINT'}]",
+      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: live_account_observation_immutable: SQLITE_CONSTRAINT",
+      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
+    },
+    {
+      "domain": "execution",
+      "message": "live_cash_flow_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "live_cash_flows_v1",
+          "trigger_name": "live_cash_flows_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "live_cash_flows_v1",
+          "trigger_name": "live_cash_flows_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: live_cash_flow_immutable: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
+      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'live_cash_flow_immutable: SQLITE_CONSTRAINT'}]",
+      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: live_cash_flow_immutable: SQLITE_CONSTRAINT",
+      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
+    },
+    {
+      "domain": "execution",
+      "message": "live_daily_snapshot_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "live_daily_snapshots_v1",
+          "trigger_name": "live_daily_snapshots_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "live_daily_snapshots_v1",
+          "trigger_name": "live_daily_snapshots_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: live_daily_snapshot_immutable: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
+      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'live_daily_snapshot_immutable: SQLITE_CONSTRAINT'}]",
+      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: live_daily_snapshot_immutable: SQLITE_CONSTRAINT",
+      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
+    },
+    {
+      "domain": "execution",
+      "message": "live_intake_order_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "live_intake_orders_v1",
+          "trigger_name": "live_intake_orders_v1_conversion_immutable",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "live_intake_orders_v1",
+          "trigger_name": "live_intake_orders_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: live_intake_order_immutable: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
+      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'live_intake_order_immutable: SQLITE_CONSTRAINT'}]",
+      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: live_intake_order_immutable: SQLITE_CONSTRAINT",
+      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
+    },
+    {
+      "domain": "execution",
+      "message": "live_submission_control_chain_conflict",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "live_submission_control_v1",
+          "trigger_name": "live_submission_control_v1_append_only",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: live_submission_control_chain_conflict: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
+      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'live_submission_control_chain_conflict: SQLITE_CONSTRAINT'}]",
+      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: live_submission_control_chain_conflict: SQLITE_CONSTRAINT",
+      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
+    },
+    {
+      "domain": "execution",
+      "message": "live_submission_control_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "live_submission_control_v1",
+          "trigger_name": "live_submission_control_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "live_submission_control_v1",
+          "trigger_name": "live_submission_control_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: live_submission_control_immutable: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
+      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'live_submission_control_immutable: SQLITE_CONSTRAINT'}]",
+      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: live_submission_control_immutable: SQLITE_CONSTRAINT",
       "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
     },
     {

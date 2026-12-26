@@ -351,7 +351,7 @@
     },
     {
       "file": "ml-controller/services/execution_submission_control.py",
-      "line": 1266,
+      "line": 1337,
       "verb": "INSERT INTO",
       "table": "live_submission_control_v1",
       "context": "C1/C2",
@@ -371,8 +371,31 @@
       "omits_rowid_alias_pk": false
     },
     {
+      "file": "ml-controller/services/execution_submission_control.py",
+      "line": 1518,
+      "verb": "INSERT INTO",
+      "table": "live_intake_alert_state_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
       "file": "ml-controller/services/live_account_snapshot.py",
-      "line": 132,
+      "line": 250,
       "verb": "INSERT INTO",
       "table": "live_account_observations_v1",
       "context": "C1/C2",
@@ -481,30 +504,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 503,
-      "verb": "DELETE FROM",
-      "table": "live_intake_alert_state_v1",
-      "context": "C1/C2",
-      "runtimes": [
-        "controller"
-      ],
-      "d1_execution_path": [
-        "controller_client"
-      ],
-      "writes_domain_db": true,
-      "non_domain_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "on_conflict"
-      ],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "ml-controller/services/live_intake.py",
-      "line": 517,
+      "line": 509,
       "verb": "INSERT INTO",
       "table": "live_intake_orders_v1",
       "context": "C1/C2",
@@ -528,7 +528,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 529,
+      "line": 521,
       "verb": "UPDATE",
       "table": "live_intake_orders_v1",
       "context": "C1/C2",

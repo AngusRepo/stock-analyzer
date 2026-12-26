@@ -42,6 +42,7 @@ class ShadowRequest(BaseModel):
 
 class AccountObservationRequest(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
+    persist: bool = True
 
 
 class BrokerTruthRequest(BaseModel):
@@ -200,7 +201,9 @@ def capture_account_observation(req: AccountObservationRequest,
                                 authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _verify_service_token(authorization)
     try:
-        return gateway.capture_account_observation(request_id=req.request_id)
+        if req.persist:
+            return gateway.capture_account_observation(request_id=req.request_id)
+        return gateway.capture_account_observation(request_id=req.request_id, persist=False)
     except ValueError as exc:
         raise HTTPException(422, "live account source rejected") from exc
     except Exception as exc:

@@ -129,6 +129,34 @@ def _warning_dedupe_reason(raw: Mapping[str, Any], record: Mapping[str, Any]) ->
     return base[:300]
 
 
+REASON_ZH_LABELS: dict[str, str] = {
+    "live_trial_conflicts_with_formal_mode": "試單開關與正式實盤模式衝突（買賣皆停）",
+    "trial_authorization_not_started": "試單尚未到開始日（買停、賣照送）",
+    "trial_authorization_expired": "試單授權已到期（買停、賣照送）",
+    "live_trial_disabled": "試單開關未啟用（進入降級只賣）",
+    "trial_authorization_changed_since_resume": "試單授權已更換但尚未重開（進入降級只賣）",
+    "trial_release_sha_mismatch": "部署版本 SHA 與試單授權不符（進入降級只賣）",
+    "trial_authorization_read_failed": "試單授權無法讀取（進入降級只賣）",
+    "trial_authorization_missing": "試單授權遺失（進入降級只賣）",
+    "exit_waits_for_open_buy_at_close": "收盤時賣單仍在等待在途買單成交（視為未送出，順延隔日）",
+    "same_day_retry_not_sent_before_close": "當日補送／換 key 重送賣單於收盤前尚未送出",
+    "partial_leg_remainder_same_day_retry": "多筆賣單部分未送出，已排入當日換 key 補送",
+    "pass_time_budget_exceeded_unsent_remaining": "單輪 45 秒時間上限已到且尚有未送出委託",
+}
+
+
+def reason_zh_label(reason: str | None) -> str | None:
+    if not reason:
+        return None
+    key = str(reason).strip()
+    if key in REASON_ZH_LABELS:
+        return REASON_ZH_LABELS[key]
+    for prefix, label in REASON_ZH_LABELS.items():
+        if key.startswith(prefix):
+            return label
+    return None
+
+
 def build_intake_warning_discord_payload(
     record: Mapping[str, Any],
     *,
@@ -138,8 +166,9 @@ def build_intake_warning_discord_payload(
     """Build a Discord embed payload with symbol, shares, and reason ONLY (zero account/amount)."""
     tw_stamp = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
     safe_day = re.sub(r"[^0-9-]", "", str(trading_date or ""))[:10] or at.astimezone(TW).date().isoformat()
+    zh = reason_zh_label(record.get("reason"))
     lines = [
-        f"**原因：** `{record['reason']}`",
+        f"**原因：** `{record['reason']}`" + (f"（{zh}）" if zh else ""),
         f"**事件：** `{record['event']}`",
     ]
     if record.get("symbol"):
@@ -182,7 +211,8 @@ def build_batched_intake_warnings_discord_payload(
             parts.append(f"標的 `{rec['symbol']}`")
         if rec.get("shares") is not None:
             parts.append(f"股數 `{rec['shares']}`")
-        parts.append(f"原因 `{rec['reason']}`")
+        zh = reason_zh_label(rec.get("reason"))
+        parts.append(f"原因 `{rec['reason']}`" + (f"（{zh}）" if zh else ""))
         lines.append(f"{idx}. " + " / ".join(parts))
     return {
         "embeds": [
@@ -401,19 +431,6 @@ def _clear_pending_alert(
             repository.clear_alert_reason(DISCORD_PENDING_ALERT_KEY, today, pending_encoded)
         except Exception as exc:
             logger.warning("[LiveIntakeAlerts] clear pending alert failed: %s", exc.__class__.__name__)
-
-
-def _rollback_upstream_alert(repository: Any | None, today: str, raw: Mapping[str, Any]) -> None:
-    """R2: Roll back upstream _emit_once registration when Discord delivery fails."""
-    alert_key = raw.get("_alert_key")
-    alert_reason = raw.get("_alert_reason")
-    if not alert_key or not alert_reason or repository is None:
-        return
-    if hasattr(repository, "clear_alert_reason"):
-        try:
-            repository.clear_alert_reason(str(alert_key)[:100], today, str(alert_reason)[:300])
-        except Exception as exc:
-            logger.warning("[LiveIntakeAlerts] upstream alert rollback failed: %s", exc.__class__.__name__)
 
 
 def dispatch_intake_warnings(

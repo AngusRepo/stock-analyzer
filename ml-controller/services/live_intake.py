@@ -497,14 +497,6 @@ class D1IntakeRepository:
         )
         return [str(r["reason"]) for r in rows if r.get("reason") is not None]
 
-    def clear_alert_reason(self, alert: str, day: str, reason: str) -> None:
-        """Rollback a single (alert, day, reason) dedup row (e.g. after Discord send failure so next pass retries)."""
-        self._execute(
-            "DELETE FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? AND reason=?",
-            [alert, day, reason[:300]],
-            5.0,
-        )
-
     def get(self, ref: str) -> dict[str, Any] | None:
         rows = self._query(f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 WHERE paper_order_ref=?",
                            [ref], 5.0)
@@ -879,15 +871,15 @@ def run_live_intake(
         seen_sells: set[str] = set()
         for row in repository.pending():
             if row["status"] in {"RECEIVED", "DEFERRED"}:
-                ref_key = str(row["paper_order_ref"])
+                ref_key = _base_paper_order_ref(str(row["paper_order_ref"]))
                 if str(row.get("side") or "") == "sell":
                     seen_sells.add(ref_key)
                 else:
                     seen_buys.add(ref_key)
         for order in paper_orders:
-            ref_key = paper_order_ref(order)
+            ref_key = _base_paper_order_ref(paper_order_ref(order))
             placed = paper_order_time(order)
-            if placed.date().isoformat() == today and repository.get(ref_key) is None:
+            if placed.date().isoformat() == today and repository.get(paper_order_ref(order)) is None:
                 if str(order.get("side") or "") == "sell":
                     seen_sells.add(ref_key)
                 else:
@@ -1481,7 +1473,7 @@ def run_live_intake(
                     int(row["live_shares"]), "same_day_retry_not_sent_before_close",
                 )
         elif budget_exhausted():
-            budget_skipped_refs.add(row["paper_order_ref"])
+            budget_skipped_refs.add(_base_paper_order_ref(str(row["paper_order_ref"])))
             summary["deferred"].append(row["paper_order_ref"])
         else:
             _send(row, **ctx)
@@ -1499,7 +1491,7 @@ def run_live_intake(
         if day < first or day > today or repository.get(ref) is not None:
             continue
         if not close_pass and budget_exhausted():
-            budget_skipped_refs.add(ref)
+            budget_skipped_refs.add(_base_paper_order_ref(ref))
             summary["deferred"].append(ref)
             break
         try:
@@ -1615,7 +1607,7 @@ def run_live_intake(
                 if effective_held == 0 and in_flight_buy:
                     # CR r4 F4: system buy is still open/in-flight and broker has 0 shares yet.
                     # Never mark terminal SKIPPED while the buy can still fill!
-                    if not after_close and day == today:
+                    if not close_pass and not after_close and day == today:
                         summary["waiting"].append(ref)
                         _hold(ref, summary, "exit_waits_for_open_buy")
                         continue
@@ -1742,7 +1734,7 @@ def run_live_intake(
                 record_unreadable_block(row, control.get("reason"))
         elif paused is False and open_ and in_session:
             if budget_exhausted():
-                budget_skipped_refs.add(row["paper_order_ref"])
+                budget_skipped_refs.add(_base_paper_order_ref(str(row["paper_order_ref"])))
                 summary["deferred"].append(row["paper_order_ref"])
                 continue
             _send(row, **ctx)
@@ -1840,23 +1832,39 @@ def _eod_unsent_sell_sweep(
         fallback_reason
         or (str(control.get("reason") or "live_submission_not_open") if not open_ else "sell_not_sent_before_close")
     )
+    alerted_base_refs: set[str] = set()
     for row in repository.pending():
         if row["side"] != "sell":
             continue
         if paused_before_send(row, control) is True:
             continue
+        ref_str = str(row["paper_order_ref"])
+        base_ref = _base_paper_order_ref(ref_str)
+        if base_ref in alerted_base_refs:
+            continue
         due_today = False
         row_reason = default_reason
+        is_child_sell = (
+            SAME_DAY_RETRY_MARK in ref_str
+            or REMAINDER_MARK in ref_str
+            or BUY_FILL_SELL_MARK in ref_str
+        )
         if row["status"] == "RECEIVED" and row["trade_date"] == today:
             due_today = True
         elif row["status"] == "DEFERRED":
-            if _is_same_day_retry(row) and row.get("sent_on") == today:
+            status_reason = str(row.get("status_reason") or "")
+            if status_reason == "exit_waits_for_open_buy_at_close" and row["trade_date"] == today:
+                # CR r4 F4 + PR #917 sync: sell waiting on in-flight buy is treated as unsent + alerted at close.
+                due_today = True
+                row_reason = fallback_reason or "exit_waits_for_open_buy_at_close"
+            elif (_is_same_day_retry(row) or is_child_sell) and (row.get("sent_on") == today or row["trade_date"] == today):
                 due_today = True
                 row_reason = fallback_reason or "same_day_retry_not_sent_before_close"
             elif row["trade_date"] < today and row.get("sent_on") != today:
                 due_today = True
                 row_reason = fallback_reason or "deferred_sell_not_sent_before_close"
         if due_today:
+            alerted_base_refs.add(base_ref)
             _emit_sell_alert(
                 repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today, row,
                 int(row["live_shares"]), row_reason,
@@ -1869,7 +1877,10 @@ def _eod_unsent_sell_sweep(
         if placed.date().isoformat() != today:
             continue
         ref = paper_order_ref(order)
+        if _base_paper_order_ref(ref) in alerted_base_refs:
+            continue
         if repository.get(ref) is None:
+            alerted_base_refs.add(_base_paper_order_ref(ref))
             _emit_sell_alert(
                 repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today,
                 {"paper_order_ref": ref, "symbol": str(order["symbol"])},

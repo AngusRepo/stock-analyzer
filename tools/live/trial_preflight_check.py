@@ -11,10 +11,10 @@ zero order placements, zero secrets/account numbers/symbols/amounts in output):
   4. release_shas               — controller & gateway STOCKVISION_SOURCE_SHA match authorization SHAs
   5. trading_live_config        — valid live-config-v1, mode == 'paper', pause.enabled == False
   6. trading_fees               — trading:config fees.commission, fees.minCommission, executionQuoteMaxAgeMs
-  7. execution_migrations       — execution D1 tables 0005-0010 present
+  7. execution_migrations       — execution D1 migrations 0005-0011 present (incl. 0010 index + 0011 lease)
   8. scheduler_states           — live-intake & live-intake-close Cloud Scheduler states
   9. latest_control_record      — live_submission_control_v1 chain valid + latest sequence/action/created_at
- 10. broker_holdings_count      — Wei's broker account holdings COUNT ONLY (0 symbols, 0 amounts, 0 accounts)
+ 10. broker_holdings_count      — Wei's broker holdings & open orders COUNT ONLY (0 symbols, 0 amounts, 0 accounts)
 
 F6 Strict Deployed-Truth Rule:
 - ``collect_live_readonly_snapshot`` NEVER falls back to local ``os.environ`` for deployed
@@ -68,6 +68,10 @@ REQUIRED_EXECUTION_TABLES = (
     "live_intake_orders_v1",
     "live_intake_alert_state_v1",
     "live_intake_lease_v1",
+)
+
+REQUIRED_EXECUTION_INDEXES = (
+    "idx_broker_execution_intents_symbol_side",
 )
 
 REQUIRED_SCHEDULER_JOBS = ("live-intake", "live-intake-close")
@@ -381,7 +385,11 @@ def evaluate_trial_preflight(
             pause_enabled = (validated_cfg.get("pause") or {}).get("enabled")
             live_cfg_detail = {"schema_version": validated_cfg.get("schema_version"), "mode": mode, "pause_enabled": pause_enabled}
             if mode != "paper":
-                live_cfg_reason = "trial_requires_live_config_mode_paper"
+                live_cfg_reason = (
+                    "live_trial_conflicts_with_formal_mode"
+                    if mode == "live" and trial_on
+                    else "trial_requires_live_config_mode_paper"
+                )
             elif pause_enabled is not False:
                 live_cfg_reason = "live_config_pause_must_be_false"
             else:
@@ -414,16 +422,24 @@ def evaluate_trial_preflight(
         None if fees_all_ok else ("trading_fees_unavailable" if not fees_ok else "execution_quote_max_age_unavailable"),
     ))
 
-    # 7. Execution D1 migrations (tables 0005-0010 present)
+    # 7. Execution D1 migrations (0005-0011: 7 live tables + 0010 symbol/side index)
     raw_tables = snapshot.get("execution_tables")
     present_tables = {str(t).strip() for t in raw_tables} if isinstance(raw_tables, list) else set()
     missing_tables = [tbl for tbl in REQUIRED_EXECUTION_TABLES if tbl not in present_tables]
-    migrations_ok = len(missing_tables) == 0
+    raw_indexes = snapshot.get("execution_indexes")
+    missing_indexes: list[str] = []
+    if isinstance(raw_indexes, list):
+        present_indexes = {str(i).strip() for i in raw_indexes}
+        missing_indexes = [idx for idx in REQUIRED_EXECUTION_INDEXES if idx not in present_indexes]
+    migrations_ok = len(missing_tables) == 0 and len(missing_indexes) == 0
+    mig_detail: dict[str, Any] = {"required_count": len(REQUIRED_EXECUTION_TABLES), "missing_tables": missing_tables}
+    if isinstance(raw_indexes, list):
+        mig_detail["missing_indexes"] = missing_indexes
     checks.append(_check_item(
         "execution_migrations",
-        "Execution D1 Migration (0005–0010)",
+        "Execution D1 Migration (0005–0011)",
         migrations_ok,
-        {"required_count": len(REQUIRED_EXECUTION_TABLES), "missing_tables": missing_tables},
+        mig_detail,
         None if migrations_ok else "execution_migrations_incomplete",
     ))
 
@@ -494,7 +510,7 @@ def evaluate_trial_preflight(
         ctrl_reason,
     ))
 
-    # 10. Broker account holdings & alignment (SA #2 & #3) — COUNT ONLY (zero symbols, zero shares, zero amounts!)
+    # 10. Broker account holdings, open orders & alignment (SA #2/#3 + CR r3 F1) — COUNT ONLY (zero symbols/shares/amounts!)
     holdings_count: int | None = None
     if isinstance(snapshot.get("broker_holdings_count"), int) and not isinstance(snapshot.get("broker_holdings_count"), bool):
         holdings_count = int(snapshot["broker_holdings_count"])
@@ -505,6 +521,13 @@ def evaluate_trial_preflight(
             for pos in snapshot["broker_positions"]
             if isinstance(pos, Mapping) and int(pos.get("shares") or 0) > 0
         )
+
+    # CR r3 F1: open_orders MUST be explicitly present (NEVER default missing open_orders to 0/[]!).
+    open_orders_count: int | None = None
+    if isinstance(snapshot.get("broker_open_orders_count"), int) and not isinstance(snapshot.get("broker_open_orders_count"), bool):
+        open_orders_count = int(snapshot["broker_open_orders_count"])
+    elif isinstance(snapshot.get("broker_open_orders"), list):
+        open_orders_count = len(snapshot["broker_open_orders"])
 
     has_prior_trial_resume = snapshot.get("has_prior_trial_resume") is True or (
         isinstance(raw_chain, list)
@@ -520,16 +543,22 @@ def evaluate_trial_preflight(
     if holdings_count is None or holdings_count < 0:
         holdings_ok = False
         holdings_reason = "broker_holdings_unreadable"
+    elif open_orders_count is None or open_orders_count < 0:
+        holdings_ok = False
+        holdings_reason = "broker_open_orders_unreadable"
     elif not has_prior_trial_resume:
-        # SA Ruling #2: First trial start REQUIRES broker holdings == 0!
+        # SA Ruling #2 + CR r3 F1: First trial start REQUIRES BOTH holdings == 0 AND open_orders == 0!
         if holdings_count > 0:
             holdings_ok = False
             holdings_reason = "first_trial_start_requires_zero_broker_holdings"
+        elif open_orders_count > 0:
+            holdings_ok = False
+            holdings_reason = "first_trial_start_requires_zero_broker_open_orders"
         else:
             holdings_ok = True
             holdings_reason = None
     else:
-        # SA Ruling #3: Resume after pause REQUIRES broker-ledger alignment!
+        # SA Ruling #3 + CR r3 F1: Resume after pause REQUIRES broker-ledger alignment (holdings + open orders)!
         if alignment_info is None:
             holdings_ok = False
             holdings_reason = "broker_ledger_alignment_required_before_resume"
@@ -542,6 +571,7 @@ def evaluate_trial_preflight(
 
     holdings_detail: dict[str, Any] = {
         "holdings_count": holdings_count,
+        "open_orders_count": open_orders_count,
         "first_trial_start": not has_prior_trial_resume,
         "max_concurrent_symbols": max_symbols,
     }
@@ -551,9 +581,10 @@ def evaluate_trial_preflight(
         holdings_detail["open_order_mismatch_count"] = (
             len(alignment_info.get("open_order_mismatches") or []) if alignment_info else None
         )
+        holdings_detail["alignment_tool"] = "tools/live/live_position_align.py"
     checks.append(_check_item(
         "broker_holdings_count",
-        "券商帳戶既有持股（僅列檔數）",
+        "券商帳戶既有持股與未完成委託（僅列數量）",
         holdings_ok,
         holdings_detail,
         holdings_reason,
@@ -602,6 +633,63 @@ def _extract_service_env_and_secrets(desc: Any) -> tuple[dict[str, str], set[str
     return plain, secrets
 
 
+def _fetch_gcloud_identity_token(audience: str) -> str | None:
+    """CR r3 F4: Fetch Google OIDC identity token via gcloud CLI (works on Mac where metadata server does not exist)."""
+    for cmd in (
+        ["gcloud", "auth", "print-identity-token", f"--audiences={audience}"],
+        ["gcloud", "auth", "print-identity-token"],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        except Exception:
+            continue
+        tok = (proc.stdout or "").strip()
+        if proc.returncode == 0 and tok:
+            return tok
+    return None
+
+
+def _fetch_identity_token_with_gcloud_fallback(audience: str) -> str | None:
+    """Try GCP metadata server first; fall back to `gcloud auth print-identity-token` on Mac/local CLI."""
+    try:
+        from services.execution_gateway_shadow_relay import fetch_google_identity_token
+
+        token = fetch_google_identity_token(audience)
+        if token and str(token).strip():
+            return str(token).strip()
+    except Exception:
+        pass
+    return _fetch_gcloud_identity_token(audience)
+
+
+def _fetch_controller_preflight_status(controller_url: str) -> dict[str, Any] | None:
+    """CR r3 F4: Query controller GET /finlab/execution/trial-preflight-status (read-only, persist=False, zero secrets).
+
+    Lets Mac/local CLI obtain gateway trial status + broker holdings/open-orders count without needing
+    metadata.google.internal or direct gateway IAM invoker rights.
+    """
+    url = str(controller_url or "").strip().rstrip("/")
+    if not url:
+        return None
+    token = str(os.environ.get("ML_CONTROLLER_SECRET") or "").strip()
+    if not token:
+        return None
+    try:
+        import httpx
+
+        headers: dict[str, str] = {"X-Controller-Token": token}
+        id_token = _fetch_identity_token_with_gcloud_fallback(url)
+        if id_token:
+            headers["Authorization"] = f"Bearer {id_token}"
+        resp = httpx.get(f"{url}/finlab/execution/trial-preflight-status", headers=headers, timeout=10.0)
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+        return dict(payload) if isinstance(payload, Mapping) else None
+    except Exception:
+        return None
+
+
 def _fetch_controller_trial_status(controller_url: str) -> dict[str, Any] | None:
     """Read-only probe of deployed controller /finlab/execution/submission-state for Secret-mounted auth."""
     url = str(controller_url or "").strip().rstrip("/")
@@ -612,15 +700,11 @@ def _fetch_controller_trial_status(controller_url: str) -> dict[str, Any] | None
         return None
     try:
         import httpx
-        from services.execution_gateway_shadow_relay import fetch_google_identity_token
 
         headers: dict[str, str] = {"X-Controller-Token": token}
-        try:
-            id_token = fetch_google_identity_token(url)
-            if id_token:
-                headers["Authorization"] = f"Bearer {id_token}"
-        except Exception:
-            pass
+        id_token = _fetch_identity_token_with_gcloud_fallback(url)
+        if id_token:
+            headers["Authorization"] = f"Bearer {id_token}"
         resp = httpx.get(f"{url}/finlab/execution/submission-state", headers=headers, timeout=5.0)
         if resp.status_code != 200:
             return None
@@ -632,7 +716,7 @@ def _fetch_controller_trial_status(controller_url: str) -> dict[str, Any] | None
 
 
 def _fetch_gateway_trial_status(gateway_url: str) -> dict[str, Any] | None:
-    """R4: Read-only probe of deployed gateway /v1/control/submission-state for trial validation & confirmation_code."""
+    """R4 + F4: Read-only probe of deployed gateway /v1/control/submission-state (with gcloud token fallback)."""
     url = str(gateway_url or "").strip().rstrip("/")
     if not url:
         return None
@@ -642,11 +726,13 @@ def _fetch_gateway_trial_status(gateway_url: str) -> dict[str, Any] | None:
     try:
         import httpx
         from services.execution_gateway_live_relay import _headers
-        from services.execution_gateway_shadow_relay import fetch_google_identity_token
 
+        id_token = _fetch_identity_token_with_gcloud_fallback(url)
+        if not id_token:
+            return None
         resp = httpx.get(
             f"{url}/v1/control/submission-state",
-            headers=_headers(fetch_google_identity_token(url), gw_token),
+            headers=_headers(id_token, gw_token),
             timeout=5.0,
         )
         if resp.status_code != 200:
@@ -675,13 +761,17 @@ def collect_live_readonly_snapshot(
     controller_service: str = "ml-controller",
     controller_status_fetcher: Any = None,
     gateway_status_fetcher: Any = None,
+    controller_preflight_fetcher: Any = None,
 ) -> dict[str, Any]:
-    """Read-only probe against GCP Cloud Run / Cloud Scheduler / KV / Execution D1 / Gateway.
+    """Read-only probe against GCP Cloud Run / Cloud Scheduler / KV / Execution D1 / Controller preflight.
 
-    F6 + R4: NEVER reads local ``os.environ`` as a fallback for deployed switches, release SHAs,
-    or trial authorization content. Probes BOTH controller AND gateway read-only status endpoints.
-    Missing/unreadable deployed values stay None/missing -> FAIL.
-    Never writes, never places orders, and strips all symbols/amounts/secrets before returning.
+    F6 + R4 + CR r3 F4:
+    - NEVER reads local ``os.environ`` as a fallback for deployed switches, release SHAs,
+      or trial authorization content.
+    - Prefers controller's read-only ``GET /finlab/execution/trial-preflight-status`` (which
+      uses ``persist=False`` and returns gateway trial status + broker holdings/open-orders counts
+      with zero secrets and zero DB writes), falling back to ``gcloud auth print-identity-token``
+      whenever ``metadata.google.internal`` is unavailable (e.g. on Mac).
     """
     snapshot: dict[str, Any] = {}
 
@@ -718,6 +808,39 @@ def collect_live_readonly_snapshot(
         "gateway": gw_env.get("STOCKVISION_SOURCE_SHA", ""),
     }
 
+    ctrl_url = str(((ctrl_desc or {}).get("status") or {}).get("url") or "").strip().rstrip("/")
+    gw_url = str(((gw_desc or {}).get("status") or {}).get("url") or "").strip().rstrip("/")
+
+    # CR r3 F4: Query controller's read-only preflight endpoint (works on Mac without metadata server or direct gateway IAM).
+    preflight_fetcher = controller_preflight_fetcher or _fetch_controller_preflight_status
+    ctrl_preflight = preflight_fetcher(ctrl_url) if ctrl_url else None
+    if isinstance(ctrl_preflight, Mapping):
+        if isinstance(ctrl_preflight.get("gateway_trial_status"), Mapping):
+            snapshot["gateway_trial_status"] = dict(ctrl_preflight["gateway_trial_status"])
+        broker_r = ctrl_preflight.get("broker_readiness")
+        if isinstance(broker_r, Mapping):
+            if isinstance(broker_r.get("holdings_count"), int) and not isinstance(broker_r.get("holdings_count"), bool):
+                snapshot["broker_holdings_count"] = int(broker_r["holdings_count"])
+            if isinstance(broker_r.get("open_orders_count"), int) and not isinstance(broker_r.get("open_orders_count"), bool):
+                snapshot["broker_open_orders_count"] = int(broker_r["open_orders_count"])
+            if broker_r.get("mode") == "resume_after_pause":
+                snapshot["has_prior_trial_resume"] = True
+                snapshot["broker_ledger_alignment"] = {
+                    "aligned": broker_r.get("aligned") is True,
+                    "can_resume_buys": broker_r.get("can_resume_buys") is True,
+                    "mismatches": [{} for _ in range(int(broker_r.get("mismatch_count") or 0))],
+                    "open_order_mismatches": [{} for _ in range(int(broker_r.get("open_order_mismatch_count") or 0))],
+                }
+        chain_s = ctrl_preflight.get("control_chain_status")
+        if isinstance(chain_s, Mapping) and chain_s.get("chain_valid") is True:
+            snapshot["latest_control_record"] = {
+                "sequence": chain_s.get("latest_sequence"),
+                "action": chain_s.get("latest_action"),
+                "created_at": chain_s.get("latest_created_at"),
+            }
+            if chain_s.get("has_prior_trial_resume") is True:
+                snapshot["has_prior_trial_resume"] = True
+
     # Trial authorization: read ONLY from deployed service (plaintext env or Secret verified via controller status).
     raw_deployed_auth = ctrl_env.get("LIVE_TRIAL_AUTHORIZATION_JSON")
     if raw_deployed_auth:
@@ -726,19 +849,24 @@ def collect_live_readonly_snapshot(
         except Exception:
             snapshot["trial_authorization"] = None
     elif "LIVE_TRIAL_AUTHORIZATION_JSON" in ctrl_secrets:
-        ctrl_url = str(((ctrl_desc or {}).get("status") or {}).get("url") or "").strip()
-        fetcher = controller_status_fetcher or _fetch_controller_trial_status
-        status_obj = fetcher(ctrl_url) if ctrl_url else None
+        if controller_status_fetcher is not None:
+            status_obj = controller_status_fetcher(ctrl_url) if ctrl_url else None
+        elif isinstance(ctrl_preflight, Mapping) and isinstance(ctrl_preflight.get("controller_trial_status"), Mapping):
+            status_obj = dict(ctrl_preflight["controller_trial_status"])
+        else:
+            status_obj = _fetch_controller_trial_status(ctrl_url) if ctrl_url else None
         if isinstance(status_obj, Mapping):
             snapshot["controller_trial_status"] = dict(status_obj)
 
-    # R4: Always probe gateway read-only submission-state to verify gateway LIVE_TRIAL_ENABLED,
-    # actual gateway release SHA match, and gateway confirmation_code parity with controller!
-    gw_url = str(((gw_desc or {}).get("status") or {}).get("url") or "").strip().rstrip("/")
-    gw_fetcher = gateway_status_fetcher or _fetch_gateway_trial_status
-    gw_status_obj = gw_fetcher(gw_url) if gw_url else None
-    if isinstance(gw_status_obj, Mapping):
-        snapshot["gateway_trial_status"] = dict(gw_status_obj)
+    # R4 + F4: If caller injected gateway_status_fetcher or controller preflight didn't supply gateway status, probe gateway directly.
+    if gateway_status_fetcher is not None:
+        gw_status_obj = gateway_status_fetcher(gw_url) if gw_url else None
+        if isinstance(gw_status_obj, Mapping):
+            snapshot["gateway_trial_status"] = dict(gw_status_obj)
+    elif "gateway_trial_status" not in snapshot and gw_url:
+        gw_status_obj = _fetch_gateway_trial_status(gw_url)
+        if isinstance(gw_status_obj, Mapping):
+            snapshot["gateway_trial_status"] = dict(gw_status_obj)
 
     sched_states: dict[str, str] = {}
     for job_id in REQUIRED_SCHEDULER_JOBS:
@@ -762,6 +890,8 @@ def collect_live_readonly_snapshot(
         exec_client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
         tbl_rows = exec_client.query("SELECT name FROM sqlite_master WHERE type='table'", [], 5.0)
         snapshot["execution_tables"] = [str(r["name"]) for r in tbl_rows if r.get("name")]
+        idx_rows = exec_client.query("SELECT name FROM sqlite_master WHERE type='index'", [], 5.0)
+        snapshot["execution_indexes"] = [str(r["name"]) for r in idx_rows if r.get("name")]
         ctrl_rows = exec_client.query(
             "SELECT sequence,action,request_id,actor,reason,approval_scope,approval_expires_at,"
             "gate_receipt_sha256,created_at,previous_sha256,row_sha256 "
@@ -773,48 +903,53 @@ def collect_live_readonly_snapshot(
     except Exception:
         pass
 
-    # Read-only broker account observation via deployed gateway URL (count + alignment ONLY, zero symbols/amounts!).
+    # Fallback direct gateway observation ONLY if controller preflight didn't already supply broker counts
+    # (uses persist=False + gcloud identity token fallback; F1 strict open_orders presence check!).
     gw_token = str(os.environ.get("EXECUTION_GATEWAY_SERVICE_TOKEN") or "").strip()
-    if gw_url and gw_token:
+    if ("broker_holdings_count" not in snapshot or "broker_open_orders_count" not in snapshot) and gw_url and gw_token:
         try:
             import uuid
             import httpx
             from services.execution_gateway_live_relay import _headers
-            from services.execution_gateway_shadow_relay import fetch_google_identity_token
 
-            resp = httpx.post(
-                f"{gw_url}/v1/account/observations",
-                headers=_headers(fetch_google_identity_token(gw_url), gw_token),
-                json={"request_id": f"trial-preflight-{uuid.uuid4().hex}"},
-                timeout=5.0,
-            )
-            if resp.status_code == 200:
-                obs = resp.json()
-                positions = obs.get("positions") if isinstance(obs, Mapping) else None
-                if isinstance(positions, list):
-                    snapshot["broker_holdings_count"] = sum(
-                        1 for p in positions if isinstance(p, Mapping) and int(p.get("shares") or 0) > 0
-                    )
-                    # SA #3: if resuming after a prior trial resume, also run shared alignment check
-                    # (storing ONLY aligned/can_resume_buys/counts — never symbols/shares/amounts!).
-                    raw_chain = snapshot.get("control_chain") or []
-                    if exec_client is not None and any(
-                        isinstance(r, Mapping) and r.get("action") == "resume" and is_trial_scope(r.get("approval_scope"))
-                        for r in raw_chain
-                    ):
-                        from services.live_position_alignment import check_broker_ledger_alignment
-
-                        alignment = check_broker_ledger_alignment(
-                            exec_client.query,
-                            obs,
-                            broker_open_orders=obs.get("open_orders") if isinstance(obs.get("open_orders"), list) else None,
+            id_token = _fetch_identity_token_with_gcloud_fallback(gw_url)
+            if id_token:
+                resp = httpx.post(
+                    f"{gw_url}/v1/account/observations",
+                    headers=_headers(id_token, gw_token),
+                    json={"request_id": f"trial-preflight-{uuid.uuid4().hex}", "persist": False},
+                    timeout=8.0,
+                )
+                if resp.status_code == 200:
+                    obs = resp.json()
+                    positions = obs.get("positions") if isinstance(obs, Mapping) else None
+                    raw_open_orders = obs.get("open_orders") if isinstance(obs, Mapping) else None
+                    if isinstance(positions, list):
+                        snapshot["broker_holdings_count"] = sum(
+                            1 for p in positions if isinstance(p, Mapping) and int(p.get("shares") or 0) > 0
                         )
-                        snapshot["broker_ledger_alignment"] = {
-                            "aligned": bool(alignment.get("aligned")),
-                            "can_resume_buys": bool(alignment.get("can_resume_buys")),
-                            "mismatches": [{} for _ in (alignment.get("mismatches") or [])],
-                            "open_order_mismatches": [{} for _ in (alignment.get("open_order_mismatches") or [])],
-                        }
+                    # CR r3 F1: NEVER default missing open_orders to []! Only set if explicitly a list.
+                    if isinstance(raw_open_orders, list):
+                        snapshot["broker_open_orders_count"] = len(raw_open_orders)
+                    if isinstance(positions, list) and isinstance(raw_open_orders, list):
+                        raw_chain = snapshot.get("control_chain") or []
+                        if exec_client is not None and any(
+                            isinstance(r, Mapping) and r.get("action") == "resume" and is_trial_scope(r.get("approval_scope"))
+                            for r in raw_chain
+                        ):
+                            from services.live_position_alignment import check_broker_ledger_alignment
+
+                            alignment = check_broker_ledger_alignment(
+                                exec_client.query,
+                                obs,
+                                broker_open_orders=raw_open_orders,
+                            )
+                            snapshot["broker_ledger_alignment"] = {
+                                "aligned": bool(alignment.get("aligned")),
+                                "can_resume_buys": bool(alignment.get("can_resume_buys")),
+                                "mismatches": [{} for _ in (alignment.get("mismatches") or [])],
+                                "open_order_mismatches": [{} for _ in (alignment.get("open_order_mismatches") or [])],
+                            }
         except Exception:
             pass
 

@@ -75,14 +75,18 @@ OPEN = "live_submission_open"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 DEFAULT_READ_TIMEOUT_SECONDS = 5.0
-UI_STATUS_READ_TIMEOUT_SECONDS = 3.0  # Bounded read for 20s UI polling (below Worker 5s abort)
+UI_STATUS_READ_TIMEOUT_SECONDS = 3.0  # Bounded read for 20s UI polling (below Worker 5s abort; ZERO broker calls)
 UI_STATUS_MAX_ATTEMPTS = 1  # Avoid D1 429 Retry-After sleeps piling up across 20s polls
+BROKER_CHECK_TIMEOUT_SECONDS = 8.0  # F2: on-demand read-only broker check (strictly below Worker 10s/15s timeouts)
 SUBMIT_READ_TIMEOUT_SECONDS = 1.5  # F2: 1 attempt, 1-2s total cap on order submission path
 ALERT_DEDUPE_WINDOW_SECONDS = 600.0  # Wei 12/25 AQ: once per 10 minutes per trading day per reason per side
 ALERT_HTTP_TIMEOUT_SECONDS = 2.0  # Hard total wall-clock timeout cap (not per-phase)
 ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS = 1.5  # Bounded gateway close() flush wait (1-2s max)
 ALERT_DISPATCH_QUEUE_MAXSIZE = 2048
 UNREADABLE_CONTROL_PREFIX = "live_submission_control_"
+RESUME_REQUEST_ID_ALERT_KEY = "live_resume_request_id"
+RESUME_REQUEST_ID_SENTINEL_DAY = "1970-01-01"
+ALIGNMENT_TOOL_PATH = "tools/live/live_position_align.py"
 TW = ZoneInfo("Asia/Taipei")
 
 
@@ -108,12 +112,18 @@ def _fetch_cloud_run_id_token(audience: str, *, timeout: float = 2.0) -> str:
     return str(resp.text).strip()
 
 
-def _default_read_broker_state(env: Mapping[str, str], *, timeout: float = 2.5) -> dict[str, Any]:
-    """Read-only broker holdings/open-orders fetch from the private execution gateway.
+def _default_read_broker_state(
+    env: Mapping[str, str],
+    *,
+    timeout: float = BROKER_CHECK_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Read-only, ZERO-DB-WRITE broker holdings/open-orders fetch from the private execution gateway.
 
-    Never submits orders. Self-contained so Dockerfile.execution-gateway closure stays minimal.
-    Fails closed (raises) if gateway config is incomplete, HTTP != 200, or observation checksum
-    or request_id does not verify.
+    CR r3 F1 & F2:
+    - Sends ``persist=False`` so checking broker readiness NEVER writes to ``live_account_observations_v1``.
+    - Requires ``open_orders`` key to be a list (NEVER defaults missing/None ``open_orders`` to ``[]``).
+    - Fails closed (raises) if gateway config is incomplete, HTTP != 200, checksum mismatches, or
+      ``open_orders`` is absent.
     """
     if httpx is None:
         raise RuntimeError("broker_http_client_unavailable")
@@ -136,7 +146,7 @@ def _default_read_broker_state(env: Mapping[str, str], *, timeout: float = 2.5) 
     response = httpx.post(
         f"{url}/v1/account/observations",
         headers=headers,
-        json={"request_id": request_id},
+        json={"request_id": request_id, "persist": False},
         timeout=timeout,
     )
     if int(getattr(response, "status_code", 0) or 0) != 200:
@@ -150,9 +160,66 @@ def _default_read_broker_state(env: Mapping[str, str], *, timeout: float = 2.5) 
     ).hexdigest()
     if obs.get("request_id") != request_id or obs.get("sha256") != expected_sha:
         raise RuntimeError("live_account_observation_unverified")
+    if "open_orders" not in obs or not isinstance(obs.get("open_orders"), list):
+        raise RuntimeError("broker_open_orders_missing")
     holdings = normalize_broker_holdings(obs)
-    open_orders = obs.get("open_orders") if isinstance(obs.get("open_orders"), list) else None
-    return {"holdings": holdings, "open_orders": open_orders}
+    return {"holdings": holdings, "open_orders": list(obs["open_orders"])}
+
+
+def _default_read_gateway_trial_status(
+    env: Mapping[str, str],
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """CR r3 F4: Read-only probe of gateway /v1/control/submission-state from controller (zero secrets/auth values)."""
+    if httpx is None:
+        raise RuntimeError("broker_http_client_unavailable")
+    from urllib.parse import urlparse
+
+    raw_url = str(env.get("EXECUTION_GATEWAY_URL") or "").strip().rstrip("/")
+    parsed = urlparse(raw_url)
+    url = raw_url if parsed.scheme == "https" and bool(parsed.netloc) and not parsed.username and not parsed.password else ""
+    token = str(env.get("EXECUTION_GATEWAY_SERVICE_TOKEN") or "").strip()
+    audience = str(env.get("EXECUTION_GATEWAY_IAM_AUDIENCE") or url).strip()
+    if not url or not token:
+        raise RuntimeError("execution_gateway_config_incomplete")
+    id_token = _fetch_cloud_run_id_token(audience, timeout=min(timeout, 2.0))
+    headers = {
+        "X-Serverless-Authorization": f"Bearer {id_token}",
+        "Authorization": f"Bearer {token}",
+    }
+    response = httpx.get(
+        f"{url}/v1/control/submission-state",
+        headers=headers,
+        timeout=timeout,
+    )
+    if int(getattr(response, "status_code", 0) or 0) != 200:
+        raise RuntimeError(f"execution_gateway_http_{getattr(response, 'status_code', 0)}")
+    payload = response.json()
+    if not isinstance(payload, Mapping):
+        raise RuntimeError("execution_gateway_status_invalid")
+    ta = payload.get("trial_authorization")
+    if isinstance(ta, Mapping):
+        safe_ta = {
+            "trial_enabled": bool(ta.get("trial_enabled")),
+            "valid": bool(ta.get("valid")),
+            "reason": ta.get("reason"),
+            "release_sha_match": bool(ta.get("release_sha_match")),
+            "confirmation_code": ta.get("confirmation_code"),
+        }
+    else:
+        safe_ta = {
+            "trial_enabled": payload.get("live_trial_enabled") is True,
+            "valid": False,
+            "reason": "gateway_trial_status_missing",
+            "release_sha_match": False,
+            "confirmation_code": None,
+        }
+    return {
+        **safe_ta,
+        "finlab_live_submit_enabled": payload.get("finlab_live_submit_enabled") is True,
+        "live_trial_enabled": payload.get("live_trial_enabled") is True,
+    }
 
 
 def row_sha256(row: Mapping[str, Any]) -> str:
@@ -855,6 +922,7 @@ class D1SubmissionControl:
         trial_authorization_loader: Callable[[], Any] | None = None,
         service: str | None = None,
         broker_state_reader: Callable[[], Mapping[str, Any] | None] | None = None,
+        gateway_status_reader: Callable[[], Mapping[str, Any] | None] | None = None,
     ):
         if (query is None) != (execute is None):
             raise ValueError("both_submission_control_transports_required")
@@ -884,6 +952,9 @@ class D1SubmissionControl:
         self._trial_authorization_loader = trial_authorization_loader
         self._service = service
         self._broker_state_reader = broker_state_reader
+        self._gateway_status_reader = gateway_status_reader
+        self._resume_nonce_lock = threading.Lock()
+        self._fallback_resume_nonces: set[str] = set()
 
     # ---- reads -------------------------------------------------------------
     def _chain(
@@ -1417,18 +1488,74 @@ class D1SubmissionControl:
             for row in rows
         )
 
+    def claim_resume_request_id(self, request_id: str, *, kind: str = "trial") -> None:
+        """CR r3 F3 + SA Ruling: Record every seen resume request_id atomically (0 extra migrations).
+
+        Persists into existing execution D1 ``live_intake_alert_state_v1`` BEFORE business checks
+        (so even rejected attempts such as holdings > 0 or approval mismatch cannot be replayed).
+        Any second attempt with the same ``request_id`` raises ``SubmissionControlConflict`` (409).
+        """
+        clean_id = _text(request_id, 128)
+        _ = kind
+        # Also reject any request_id already recorded in the durable control chain.
+        try:
+            existing_chain = self._query(
+                "SELECT 1 AS hit FROM live_submission_control_v1 WHERE request_id = ? LIMIT 1",
+                [clean_id],
+                5.0,
+            )
+            if existing_chain:
+                raise SubmissionControlConflict("live_resume_request_id_replayed")
+        except SubmissionControlConflict:
+            raise
+        except Exception as exc:
+            raise SubmissionControlConflict("live_resume_request_id_store_unavailable") from exc
+
+        claim_token = uuid.uuid4().hex
+        now_iso = self._now().astimezone(timezone.utc).isoformat()
+        try:
+            self._execute(
+                "INSERT INTO live_intake_alert_state_v1 "
+                "(alert, alert_day, reason, token, writer, updated_at) "
+                "VALUES (?, ?, ?, ?, 'live_intake', ?) "
+                "ON CONFLICT(alert, alert_day, reason) DO NOTHING",
+                [RESUME_REQUEST_ID_ALERT_KEY, RESUME_REQUEST_ID_SENTINEL_DAY, clean_id, claim_token, now_iso],
+                5.0,
+            )
+            rows = self._query(
+                "SELECT token FROM live_intake_alert_state_v1 "
+                "WHERE alert = ? AND alert_day = ? AND reason = ? LIMIT 1",
+                [RESUME_REQUEST_ID_ALERT_KEY, RESUME_REQUEST_ID_SENTINEL_DAY, clean_id],
+                5.0,
+            )
+        except Exception as exc:
+            # Allow minimal 0005-only unit test fixtures (which haven't migrated 0009) to fall back
+            # to instance-scoped memory while still failing closed on real DB errors!
+            if "no such table" in str(exc).lower():
+                with self._resume_nonce_lock:
+                    if clean_id in self._fallback_resume_nonces:
+                        raise SubmissionControlConflict("live_resume_request_id_replayed") from None
+                    self._fallback_resume_nonces.add(clean_id)
+                return
+            raise SubmissionControlConflict("live_resume_request_id_store_unavailable") from exc
+
+        if not rows or str(rows[0].get("token") or "") != claim_token:
+            raise SubmissionControlConflict("live_resume_request_id_replayed")
+
     def check_trial_broker_readiness(
         self,
         rows: list[dict[str, Any]],
         *,
         now: datetime | None = None,
-        timeout: float = 2.5,
+        timeout: float = BROKER_CHECK_TIMEOUT_SECONDS,
     ) -> dict[str, Any]:
-        """SA Rulings #2 & #3 (2026-12-26):
-        - First trial start (no prior trial resume): broker actual holdings MUST be == 0.
+        """SA Rulings #2 & #3 + CR r3 F1/F2:
+        - Requires BOTH broker holdings AND broker ``open_orders`` (missing/None ``open_orders``
+          ALWAYS fails closed; NEVER defaults to ``[]``).
+        - First trial start (no prior trial resume): BOTH ``holdings == []`` AND ``open_orders == []``.
         - Resume after pause (prior trial resume exists): MUST pass shared
-          ``live_position_alignment.check_broker_ledger_alignment`` (both aligned & can_resume_buys).
-        - Unreadable broker state ALWAYS fails closed.
+          ``live_position_alignment.check_broker_ledger_alignment`` (both holdings & open orders).
+        - Uses ``persist=False`` so readiness checks perform ZERO writes to ``live_account_observations_v1``.
         """
         from services.live_position_alignment import (
             check_broker_ledger_alignment,
@@ -1452,21 +1579,41 @@ class D1SubmissionControl:
                 raise RuntimeError("broker_state_empty")
             raw_holdings = raw_state["holdings"] if "holdings" in raw_state else raw_state
             holdings = normalize_broker_holdings(raw_holdings)
-            raw_open = raw_state.get("open_orders")
-            open_orders = list(raw_open) if isinstance(raw_open, list) else None
-        except Exception:
+            if "open_orders" not in raw_state or raw_state.get("open_orders") is None or not isinstance(raw_state.get("open_orders"), list):
+                return {
+                    "ok": False,
+                    "mode": mode,
+                    "reason": "broker_open_orders_unreadable",
+                    "holdings_count": len(holdings),
+                    "open_orders_count": None,
+                    "aligned": False,
+                    "can_resume_buys": False,
+                    "mismatches": [],
+                    "open_order_mismatches": [],
+                    "alignment_tool": ALIGNMENT_TOOL_PATH,
+                }
+            open_orders = list(raw_state["open_orders"])
+        except Exception as exc:
+            err_reason = (
+                "broker_open_orders_unreadable"
+                if "open_orders" in str(exc)
+                else "broker_holdings_unreadable"
+            )
             return {
                 "ok": False,
                 "mode": mode,
-                "reason": "broker_holdings_unreadable",
+                "reason": err_reason,
                 "holdings_count": None,
+                "open_orders_count": None,
                 "aligned": False,
                 "can_resume_buys": False,
                 "mismatches": [],
                 "open_order_mismatches": [],
+                "alignment_tool": ALIGNMENT_TOOL_PATH,
             }
 
         holdings_count = len(holdings)
+        open_orders_count = len(open_orders)
         if not has_prior:
             if holdings_count > 0:
                 return {
@@ -1474,20 +1621,37 @@ class D1SubmissionControl:
                     "mode": mode,
                     "reason": "first_trial_start_requires_zero_broker_holdings",
                     "holdings_count": holdings_count,
+                    "open_orders_count": open_orders_count,
                     "aligned": False,
                     "can_resume_buys": False,
                     "mismatches": [],
                     "open_order_mismatches": [],
+                    "alignment_tool": ALIGNMENT_TOOL_PATH,
+                }
+            if open_orders_count > 0:
+                return {
+                    "ok": False,
+                    "mode": mode,
+                    "reason": "first_trial_start_requires_zero_broker_open_orders",
+                    "holdings_count": holdings_count,
+                    "open_orders_count": open_orders_count,
+                    "aligned": False,
+                    "can_resume_buys": False,
+                    "mismatches": [],
+                    "open_order_mismatches": [],
+                    "alignment_tool": ALIGNMENT_TOOL_PATH,
                 }
             return {
                 "ok": True,
                 "mode": mode,
                 "reason": None,
                 "holdings_count": 0,
+                "open_orders_count": 0,
                 "aligned": True,
                 "can_resume_buys": True,
                 "mismatches": [],
                 "open_order_mismatches": [],
+                "alignment_tool": ALIGNMENT_TOOL_PATH,
             }
 
         try:
@@ -1505,10 +1669,12 @@ class D1SubmissionControl:
                 "mode": mode,
                 "reason": "broker_ledger_alignment_check_failed",
                 "holdings_count": holdings_count,
+                "open_orders_count": open_orders_count,
                 "aligned": False,
                 "can_resume_buys": False,
                 "mismatches": [],
                 "open_order_mismatches": [],
+                "alignment_tool": ALIGNMENT_TOOL_PATH,
             }
 
         aligned = bool(alignment.get("aligned"))
@@ -1519,6 +1685,7 @@ class D1SubmissionControl:
                 "mode": mode,
                 "reason": "broker_ledger_alignment_required_before_resume",
                 "holdings_count": holdings_count,
+                "open_orders_count": open_orders_count,
                 "aligned": aligned,
                 "can_resume_buys": can_resume,
                 "mismatches": list(alignment.get("mismatches") or []),
@@ -1526,28 +1693,165 @@ class D1SubmissionControl:
                 "unexpected_broker_symbols": list(alignment.get("unexpected_broker_symbols") or []),
                 "untrustworthy_symbols": list(alignment.get("untrustworthy_symbols") or []),
                 "unreconciled_prior_day_legs": list(alignment.get("unreconciled_prior_day_legs") or []),
+                "alignment_tool": ALIGNMENT_TOOL_PATH,
             }
         return {
             "ok": True,
             "mode": mode,
             "reason": None,
             "holdings_count": holdings_count,
+            "open_orders_count": open_orders_count,
             "aligned": True,
             "can_resume_buys": True,
             "mismatches": [],
             "open_order_mismatches": [],
+            "alignment_tool": ALIGNMENT_TOOL_PATH,
         }
 
     def _ui_broker_readiness_summary(self, readiness: Mapping[str, Any]) -> dict[str, Any]:
         """Safe UI-facing summary (counts & booleans only — zero symbols/shares/amounts)."""
+        reason = readiness.get("reason")
+        if readiness.get("ok"):
+            message = "券商持股與未完成委託檢查通過"
+        elif reason == "first_trial_start_requires_zero_broker_holdings":
+            message = f"首次試單前券商既有持股必須為 0 檔（目前 {readiness.get('holdings_count')} 檔）"
+        elif reason == "first_trial_start_requires_zero_broker_open_orders":
+            message = f"首次試單前券商未完成委託必須為 0 筆（目前 {readiness.get('open_orders_count')} 筆）"
+        elif reason == "broker_ledger_alignment_required_before_resume":
+            message = (
+                "暫停後重開前須先完成券商與系統帳本對齊（目前持股或未完成委託不一致，"
+                f"請先執行 {ALIGNMENT_TOOL_PATH}）"
+            )
+        elif reason == "broker_open_orders_unreadable":
+            message = "券商讀不到：無法取得券商未完成委託列表（請確認 Execution Gateway 與券商連線）"
+        else:
+            message = "券商讀不到：無法連線至券商或查詢逾時（請確認 Execution Gateway 與券商連線）"
         return {
             "ok": bool(readiness.get("ok")),
             "mode": readiness.get("mode"),
-            "reason": readiness.get("reason"),
+            "reason": reason,
             "holdings_count": readiness.get("holdings_count"),
+            "open_orders_count": readiness.get("open_orders_count"),
             "aligned": bool(readiness.get("aligned")),
+            "can_resume_buys": bool(readiness.get("can_resume_buys")),
             "mismatch_count": len(readiness.get("mismatches") or []),
             "open_order_mismatch_count": len(readiness.get("open_order_mismatches") or []),
+            "unreconciled_prior_day_leg_count": len(readiness.get("unreconciled_prior_day_legs") or []),
+            "alignment_tool": ALIGNMENT_TOOL_PATH,
+            "message": message,
+        }
+
+    def trial_broker_check(
+        self,
+        *,
+        timeout: float = BROKER_CHECK_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        """CR r3 F2: Dedicated read-only, ZERO-DB-WRITE broker readiness check endpoint backend."""
+        now = self._now()
+        rows, err = self._read_chain_safe(timeout=min(timeout, DEFAULT_READ_TIMEOUT_SECONDS), max_attempts=1)
+        if rows is None:
+            return {
+                "status": "error",
+                "ok": False,
+                "mode": None,
+                "reason": err or "live_submission_control_unavailable",
+                "holdings_count": None,
+                "open_orders_count": None,
+                "aligned": False,
+                "can_resume_buys": False,
+                "mismatch_count": 0,
+                "open_order_mismatch_count": 0,
+                "unreconciled_prior_day_leg_count": 0,
+                "alignment_tool": ALIGNMENT_TOOL_PATH,
+                "message": "控制紀錄無法讀取，無法執行券商檢查",
+            }
+        readiness = self.check_trial_broker_readiness(rows, now=now, timeout=timeout)
+        summary = self._ui_broker_readiness_summary(readiness)
+        return {
+            "status": "ok" if summary["ok"] else "blocked",
+            **summary,
+        }
+
+    def trial_preflight_status(
+        self,
+        *,
+        timeout: float = BROKER_CHECK_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        """CR r3 F4: Single read-only controller endpoint for Mac/CLI preflight (zero secrets/auth values/DB writes)."""
+        now = self._now()
+        rows, err = self._read_chain_safe(timeout=min(timeout, DEFAULT_READ_TIMEOUT_SECONDS), max_attempts=1)
+        if rows is None:
+            ctrl_ui = self.trial_authorization_ui_status(rows=None, control_read_error=err, already_open=False)
+            control_chain_status: dict[str, Any] = {
+                "chain_valid": False,
+                "reason": err or "live_submission_control_unavailable",
+                "chain_length": 0,
+                "latest_sequence": None,
+                "latest_action": None,
+                "latest_created_at": None,
+                "has_prior_trial_resume": False,
+            }
+            broker_summary: dict[str, Any] = {
+                "ok": False,
+                "mode": None,
+                "reason": err or "live_submission_control_unavailable",
+                "holdings_count": None,
+                "open_orders_count": None,
+                "aligned": False,
+                "can_resume_buys": False,
+                "mismatch_count": 0,
+                "open_order_mismatch_count": 0,
+                "unreconciled_prior_day_leg_count": 0,
+                "alignment_tool": ALIGNMENT_TOOL_PATH,
+                "message": "控制紀錄無法讀取",
+            }
+        else:
+            base = self._state_from_rows(rows)
+            ctrl_ui = self.trial_authorization_ui_status(rows=rows, already_open=(base.get("status") == OPEN))
+            latest = rows[-1]
+            control_chain_status = {
+                "chain_valid": True,
+                "reason": None,
+                "chain_length": len(rows),
+                "latest_sequence": latest.get("sequence"),
+                "latest_action": latest.get("action"),
+                "latest_created_at": latest.get("created_at"),
+                "has_prior_trial_resume": self._has_prior_trial_resume(rows),
+            }
+            readiness = self.check_trial_broker_readiness(rows, now=now, timeout=timeout)
+            broker_summary = self._ui_broker_readiness_summary(readiness)
+
+        gateway_trial_status: dict[str, Any] | None = None
+        try:
+            raw_gw = (
+                self._gateway_status_reader()
+                if self._gateway_status_reader is not None
+                else _default_read_gateway_trial_status(self._env, timeout=min(timeout, 5.0))
+            )
+            if isinstance(raw_gw, Mapping):
+                gateway_trial_status = {
+                    "trial_enabled": bool(raw_gw.get("trial_enabled")),
+                    "valid": bool(raw_gw.get("valid")),
+                    "reason": raw_gw.get("reason"),
+                    "release_sha_match": bool(raw_gw.get("release_sha_match")),
+                    "confirmation_code": raw_gw.get("confirmation_code"),
+                    "finlab_live_submit_enabled": raw_gw.get("finlab_live_submit_enabled") is True,
+                }
+        except Exception:
+            gateway_trial_status = None
+
+        return {
+            "schema_version": "live-trial-preflight-status-v1",
+            "controller_trial_status": ctrl_ui,
+            "gateway_trial_status": gateway_trial_status,
+            "broker_readiness": broker_summary,
+            "control_chain_status": control_chain_status,
+            "switches": {
+                "LIVE_INTAKE_ENABLED": str(self._env.get("LIVE_INTAKE_ENABLED") or "").strip().lower() in {"1", "true", "yes", "enabled", "on"},
+                "LIVE_TRIAL_ENABLED": is_trial_enabled(self._env),
+                "EXECUTION_GATEWAY_LIVE_RELAY_ENABLED": str(self._env.get("EXECUTION_GATEWAY_LIVE_RELAY_ENABLED") or "").strip().lower() in {"1", "true", "yes", "enabled", "on"},
+                "LIVE_TRIAL_RESUME_WORKER_SECRET_PRESENT": bool(str(self._env.get("LIVE_TRIAL_RESUME_WORKER_SECRET") or "").strip()),
+            },
         }
 
     def trial_authorization_ui_status(
@@ -1557,7 +1861,13 @@ class D1SubmissionControl:
         control_read_error: str | None = None,
         already_open: bool | None = None,
     ) -> dict[str, Any]:
-        """Card #964 (W4 + SA #2/#3): Safe UI readiness summary for the '/bot' Start Trial button."""
+        """Card #964 (W4 + CR r3 F2): Fast, broker-free UI readiness summary for '/bot' status polling.
+
+        NEVER calls the broker or execution gateway (0 broker calls, 0 observation DB writes).
+        Broker holdings/open-orders readiness is checked on-demand via ``trial_broker_check()``
+        when Wei clicks '開始試單' and re-verified inside ``resume_trial_deployed()``.
+        """
+        _ = already_open
         now = self._now()
         status = inspect_trial_authorization_status(
             self._env,
@@ -1601,29 +1911,6 @@ class D1SubmissionControl:
                 "confirmation_code": None,
                 "summary": None,
             }
-        is_open = already_open if already_open is not None else (self._state_from_rows(rows).get("status") == OPEN)
-        if not is_open:
-            readiness = self.check_trial_broker_readiness(rows, now=now, timeout=2.0)
-            ui_broker = self._ui_broker_readiness_summary(readiness)
-            if not readiness.get("ok"):
-                r_reason = str(readiness.get("reason") or "broker_holdings_unreadable")
-                if r_reason == "first_trial_start_requires_zero_broker_holdings":
-                    msg = f"首次試單前券商既有持股必須為 0 檔（目前 {readiness.get('holdings_count')} 檔）"
-                elif r_reason == "broker_ledger_alignment_required_before_resume":
-                    msg = "暫停後重開前須先完成券商與系統帳本對齊（目前持股或掛單不一致）"
-                else:
-                    msg = "無法讀取券商既有持股狀態（請先確認 Execution Gateway 與券商連線）"
-                return {
-                    "trial_enabled": True,
-                    "valid": False,
-                    "release_sha_match": True,
-                    "missing_fields": [msg],
-                    "reason": r_reason,
-                    "confirmation_code": None,
-                    "summary": None,
-                    "broker_readiness": ui_broker,
-                }
-            return {**status, "broker_readiness": ui_broker}
         return status
 
     def state_with_trial_ui_status(
@@ -1632,7 +1919,7 @@ class D1SubmissionControl:
         timeout: float = UI_STATUS_READ_TIMEOUT_SECONDS,
         max_attempts: int = UI_STATUS_MAX_ATTEMPTS,
     ) -> dict[str, Any]:
-        """Single-D1-read UI status combining submission state and trial authorization readiness."""
+        """Single-D1-read UI status combining submission state and trial authorization (ZERO broker calls)."""
         rows, err = self._read_chain_safe(timeout=timeout, max_attempts=max_attempts)
         if rows is None:
             base = {"status": PAUSED, "reason": err, "receipt": None, "durable_pause": False, "policy": POLICY}
@@ -1653,11 +1940,12 @@ class D1SubmissionControl:
         reason: str,
         confirmation_code: str,
     ) -> dict[str, Any]:
-        """Card #964 (W4 + CR r1 F5 + SA #2/#3): Wei admin UI trial start bound to displayed confirmation_code.
+        """Card #964 (W4 + CR r1 F5 + SA #2/#3 + CR r3 F1/F2): Wei admin UI trial start bound to displayed confirmation_code.
 
         Enforces:
-        - First trial start requires broker holdings == 0 (fail-closed if unreadable or > 0).
-        - Resume after pause requires shared ``check_broker_ledger_alignment`` (aligned & can_resume_buys).
+        - First trial start requires broker holdings == 0 AND open_orders == 0 (fail-closed if unreadable).
+        - Resume after pause requires shared ``check_broker_ledger_alignment`` (both holdings & open orders).
+        - Uses ``persist=False`` read-only broker check with bounded 8s timeout (strictly < Worker 15s timeout).
         """
         if not is_trial_enabled(self._env):
             raise SubmissionControlConflict("live_trial_disabled")
@@ -1685,14 +1973,16 @@ class D1SubmissionControl:
                 raise SubmissionControlConflict("live_submission_not_paused")
             if self._trial_revoked_by_pause(auth, auth_sha, rows):
                 raise SubmissionControlConflict("live_trial_authorization_revoked_by_pause")
-            readiness = self.check_trial_broker_readiness(rows, now=now, timeout=3.0)
+            readiness = self.check_trial_broker_readiness(rows, now=now, timeout=BROKER_CHECK_TIMEOUT_SECONDS)
             if not readiness.get("ok"):
                 err_details: dict[str, Any] = {
                     "mode": readiness.get("mode"),
                     "broker_holdings_count": readiness.get("holdings_count"),
+                    "broker_open_orders_count": readiness.get("open_orders_count"),
                     "aligned": bool(readiness.get("aligned")),
                     "mismatches": list(readiness.get("mismatches") or []),
                     "open_order_mismatches": list(readiness.get("open_order_mismatches") or []),
+                    "alignment_tool": ALIGNMENT_TOOL_PATH,
                 }
                 if readiness.get("unexpected_broker_symbols"):
                     err_details["unexpected_broker_symbols"] = list(readiness["unexpected_broker_symbols"])

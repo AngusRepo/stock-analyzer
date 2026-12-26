@@ -286,11 +286,20 @@ export async function checkLiveIntakeIntradayHeartbeat(
   const lastStatus = todayHeartbeat?.last_status ?? 'not_called'
   const lastReason = todayHeartbeat?.last_reason ?? (latestSuccessMs === null ? 'no_success_since_open' : 'missed_consecutive_passes')
   const safeReason = String(lastReason).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 120)
+  const reasonZhMap: Record<string, string> = {
+    live_trial_conflicts_with_formal_mode: '試單開關與正式實盤模式衝突（買賣皆停）',
+    live_trial_disabled: '試單開關未啟用（進入降級只賣）',
+    trial_authorization_changed_since_resume: '試單授權已變更尚未重開（進入降級只賣）',
+    trial_authorization_not_started: '試單尚未到開始日（買停、賣照送）',
+    pass_time_budget_exceeded_unsent_remaining: '單輪 45 秒逾時且尚有未送出委託',
+  }
+  const reasonZh = reasonZhMap[safeReason]
+  const reasonDisplay = reasonZh ? `${safeReason}（${reasonZh}）` : safeReason
 
   const message = [
     `⚠️ Live Intake 盤中心跳告警（連續 ${missedPasses} 輪未成功執行）`,
     `交易日：${day}`,
-    `最後狀態：${lastStatus}（原因：${safeReason}）`,
+    `最後狀態：${lastStatus}（原因：${reasonDisplay}）`,
     `最後成功時間：${latestSuccessMs !== null ? new Date(latestSuccessMs).toISOString() : '今日尚無成功紀錄'}`,
   ].join('\n')
 

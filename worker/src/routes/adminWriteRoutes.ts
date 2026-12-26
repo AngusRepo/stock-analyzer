@@ -41,10 +41,15 @@ adminWriteRoutes.post('/api/admin/execution/return-to-paper', async (c) => {
   }))
 })
 
-// R17 resume: Wei scope, expiry and R4-gate receipt; the controller checks them against the deployed values.
+// R17 + SA 12/26 formal resume: Wei primary admin JWT ONLY + Worker HMAC binding actor & one-time request_id.
 adminWriteRoutes.post('/api/admin/execution/resume', async (c) => {
   const authError = await requireAdminJWT(c)
   if (authError) return authError
+  const token = getBearerToken(c.req.header('Authorization'))
+  const verified = token ? await verifyActiveJWT(token, c.env) : null
+  if (!verified?.ok || !isPrimaryAdmin(verified.payload, c.env.ADMIN_EMAIL)) {
+    return c.json({ error: 'Primary admin only' }, 403)
+  }
   const body = await c.req.json<Record<string, unknown>>().catch(() => null)
   const fields = ['request_id', 'reason', 'approval_scope', 'approval_expires_at', 'gate_receipt_sha256'] as const
   if (!body || fields.some((key) => typeof body[key] !== 'string')) return c.json({ error: 'resume_fields_required' }, 400)
@@ -56,7 +61,7 @@ adminWriteRoutes.post('/api/admin/execution/resume', async (c) => {
   }))
 })
 
-// Card #964 (W4 + CR r1 F5): Start Live trial from /bot UI — Wei primary admin JWT ONLY.
+// Card #964 (W4 + CR r1 F5 + CR r3 F3): Start Live trial from /bot UI — Wei primary admin JWT ONLY.
 // Rejects anonymous, non-admin JWT, revoked JWT, non-primary admin, unset/empty ADMIN_EMAIL (403 fail-closed),
 // missing confirmation_code, and service tokens (schedulers / agents / M1-c must NEVER call this endpoint).
 adminWriteRoutes.post('/api/admin/execution/resume-trial', async (c) => {
@@ -91,6 +96,14 @@ adminWriteRoutes.get('/api/admin/execution/submission-state', async (c) => {
   const authError = await requireAdminJWT(c)
   if (authError) return authError
   return c.json(await executionSubmissionControl(c.env, { kind: 'state' }))
+})
+
+// CR r3 F2: On-demand read-only, ZERO-DB-WRITE broker holdings/open-orders readiness check
+// (called ONLY when Wei clicks '開始試單' to open the confirmation modal — NEVER on 20s status polls).
+adminWriteRoutes.get('/api/admin/execution/trial-broker-check', async (c) => {
+  const authError = await requireAdminJWT(c)
+  if (authError) return authError
+  return c.json(await executionSubmissionControl(c.env, { kind: 'trial-broker-check' }))
 })
 
 adminWriteRoutes.post('/api/admin/pit-residual/funnel-enrichment/recover', async (c) => {

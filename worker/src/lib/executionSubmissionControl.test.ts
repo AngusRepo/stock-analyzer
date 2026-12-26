@@ -1,12 +1,30 @@
 import assert from 'node:assert/strict'
 import { Hono } from 'hono'
 import { signJWT } from './auth'
-import { executionSubmissionControl } from './executionSubmissionControl'
+import {
+  BROKER_CHECK_TIMEOUT_MS,
+  RESUME_TIMEOUT_MS,
+  STATE_TIMEOUT_MS,
+  TRIAL_RESUME_ACTOR_HEADER,
+  TRIAL_RESUME_SIGNATURE_HEADER,
+  TRIAL_RESUME_TIMESTAMP_HEADER,
+  executionSubmissionControl,
+  signFormalResumeWorkerRequest,
+  signTrialResumeWorkerRequest,
+} from './executionSubmissionControl'
 import { adminWriteRoutes } from '../routes/adminWriteRoutes'
 import type { Bindings, Variables } from '../types'
 
 async function main() {
-  const env = { ML_CONTROLLER_URL: 'https://controller.invalid', ML_CONTROLLER_SECRET: 'test-controller-token' }
+  const env = {
+    ML_CONTROLLER_URL: 'https://controller.invalid',
+    ML_CONTROLLER_SECRET: 'test-controller-token',
+    LIVE_TRIAL_RESUME_WORKER_SECRET: 'dedicated-worker-hmac-secret-test',
+  }
+  const envNoWorkerSecret = {
+    ML_CONTROLLER_URL: 'https://controller.invalid',
+    ML_CONTROLLER_SECRET: 'test-controller-token',
+  }
   const pause = { kind: 'pause' as const, request_id: 'r1', actor: 'admin:1', reason: 'admin_return_to_paper' }
   const sha = 'a'.repeat(64)
   const resume = {
@@ -88,21 +106,66 @@ async function main() {
     const user = await signJWT({ sub: '2', role: 'user' }, bindings.JWT_SECRET)
     assert.equal((await app.request(url, { headers: { Authorization: `Bearer ${user}` } }, bindings)).status, 403)
   }
-  const admin = await signJWT({ sub: '1', role: 'admin' }, bindings.JWT_SECRET)
+  const admin = await signJWT({ sub: '1', email: 'wei@example.test', role: 'admin' }, bindings.JWT_SECRET)
   const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${admin}` }
+  const primaryBindings = { ...bindings, ADMIN_EMAIL: 'wei@example.test' } as Bindings
   const revokedBindings = {
-    ...bindings,
+    ...primaryBindings,
     KV: { get: async (key: string) => (key.startsWith('jwt_blacklist:') ? '1' : null) } as unknown as KVNamespace,
   } as Bindings
   assert.equal((await app.request('https://worker.invalid/api/admin/execution/return-to-paper',
     { method: 'POST', headers: auth, body: JSON.stringify({ request_id: 'r1' }) }, revokedBindings)).status, 401)
+  // SA 12/26: formal resume requires primary admin (403 when ADMIN_EMAIL unset or non-primary admin)
+  assert.equal((await app.request('https://worker.invalid/api/admin/execution/resume',
+    { method: 'POST', headers: auth, body: JSON.stringify({ request_id: 'r1' }) }, bindings)).status, 403)
   const missing = await app.request('https://worker.invalid/api/admin/execution/resume',
-    { method: 'POST', headers: auth, body: JSON.stringify({ request_id: 'r1' }) }, bindings)
+    { method: 'POST', headers: auth, body: JSON.stringify({ request_id: 'r1' }) }, primaryBindings)
   assert.equal(missing.status, 400)
   const unconfigured = await app.request('https://worker.invalid/api/admin/execution/return-to-paper',
-    { method: 'POST', headers: auth, body: JSON.stringify({ request_id: 'r1' }) }, bindings)
+    { method: 'POST', headers: auth, body: JSON.stringify({ request_id: 'r1' }) }, primaryBindings)
   assert.equal(unconfigured.status, 200)
   assert.equal((await unconfigured.json() as { status: string }).status, 'blocked', 'unconfigured controller never claims a stop')
+
+  // CR r3 F2: Dedicated read-only trial-broker-check route & timeout invariants
+  {
+    const url = 'https://worker.invalid/api/admin/execution/trial-broker-check'
+    assert.equal((await app.request(url, {}, primaryBindings)).status, 401)
+    const user = await signJWT({ sub: '2', role: 'user' }, bindings.JWT_SECRET)
+    assert.equal((await app.request(url, { headers: { Authorization: `Bearer ${user}` } }, primaryBindings)).status, 403)
+    const uncfgCheck = await app.request(url, { headers: auth }, primaryBindings)
+    assert.equal(uncfgCheck.status, 200)
+    const uncfgBody = await uncfgCheck.json() as { ok: boolean; message: string }
+    assert.equal(uncfgBody.ok, false)
+    assert.ok(uncfgBody.message.includes('券商讀不到'))
+
+    // Timeout invariants: state (5s) < broker-check (10s) < resume/resume-trial (15s)
+    assert.ok(STATE_TIMEOUT_MS <= 5_000)
+    assert.ok(BROKER_CHECK_TIMEOUT_MS >= 8_000 && BROKER_CHECK_TIMEOUT_MS <= 10_000)
+    assert.ok(RESUME_TIMEOUT_MS > BROKER_CHECK_TIMEOUT_MS, 'Worker resume timeout must strictly exceed controller broker check timeout')
+
+    // Network error / timeout on trial-broker-check returns 券商讀不到
+    const failedBroker = await executionSubmissionControl(
+      env,
+      { kind: 'trial-broker-check' },
+      (async () => { throw new Error('timeout') }) as typeof fetch,
+    )
+    assert.equal(failedBroker.ok, false)
+    assert.equal(failedBroker.reason, 'broker_holdings_unreadable')
+    assert.ok(String(failedBroker.message ?? '').includes('券商讀不到'))
+
+    // Success pass-through on trial-broker-check
+    const okBroker = await executionSubmissionControl(
+      env,
+      { kind: 'trial-broker-check' },
+      (async (reqUrl, options) => {
+        assert.equal(String(reqUrl), 'https://controller.invalid/finlab/execution/trial-broker-check')
+        assert.equal(options?.method, 'GET')
+        return Response.json({ status: 'ok', ok: true, holdings_count: 0, open_orders_count: 0 })
+      }) as typeof fetch,
+    )
+    assert.equal(okBroker.ok, true)
+    assert.equal(okBroker.open_orders_count, 0)
+  }
 
   // Card #964 (W4 + CR r1 F5): POST /api/admin/execution/resume-trial rejects anonymous, non-admin,
   // service tokens (current & previous), revoked JWT, non-primary admin email, UNSET ADMIN_EMAIL (403!),
@@ -155,10 +218,10 @@ async function main() {
     assert.equal(okRes.status, 200)
     assert.equal((await okRes.json() as { status: string }).status, 'blocked')
 
-    // F5: Missing LIVE_TRIAL_RESUME_WORKER_SECRET fails closed without calling controller!
+    // F5 + SA 12/26: Missing LIVE_TRIAL_RESUME_WORKER_SECRET fails closed for BOTH trial & formal resume!
     let calledWhenNoSecret = 0
     const noSecretReply = await executionSubmissionControl(
-      env,
+      envNoWorkerSecret,
       { kind: 'resume-trial', request_id: 'trial-no-secret', actor: 'admin:1', reason: 'admin_ui_start_trial', use_deployed_authorization: true, confirmation_code: code },
       (async () => { calledWhenNoSecret += 1; return Response.json({}) }) as typeof fetch,
     )
@@ -166,18 +229,35 @@ async function main() {
     assert.equal(noSecretReply.status, 'blocked')
     assert.equal(noSecretReply.reason, 'live_trial_resume_worker_secret_missing')
 
-    // F5: Worker HMAC secret identical to ML_CONTROLLER_SECRET fails closed!
+    const noSecretFormal = await executionSubmissionControl(
+      envNoWorkerSecret,
+      resume,
+      (async () => { calledWhenNoSecret += 1; return Response.json({}) }) as typeof fetch,
+    )
+    assert.equal(calledWhenNoSecret, 0)
+    assert.equal(noSecretFormal.status, 'blocked')
+    assert.equal(noSecretFormal.reason, 'live_trial_resume_worker_secret_missing')
+
+    // F5 + SA 12/26: Worker HMAC secret identical to ML_CONTROLLER_SECRET fails closed for BOTH trial & formal!
     const sameSecretReply = await executionSubmissionControl(
-      { ...env, LIVE_TRIAL_RESUME_WORKER_SECRET: env.ML_CONTROLLER_SECRET },
+      { ...envNoWorkerSecret, LIVE_TRIAL_RESUME_WORKER_SECRET: env.ML_CONTROLLER_SECRET },
       { kind: 'resume-trial', request_id: 'trial-same-secret', actor: 'admin:1', reason: 'admin_ui_start_trial', use_deployed_authorization: true, confirmation_code: code },
       (async () => Response.json({})) as typeof fetch,
     )
     assert.equal(sameSecretReply.status, 'blocked')
     assert.equal(sameSecretReply.reason, 'live_trial_resume_worker_secret_must_be_distinct')
 
-    // F5: Client forwarding contract for resume-trial signs X-Trial-Resume-Timestamp + X-Trial-Resume-Signature
+    const sameSecretFormal = await executionSubmissionControl(
+      { ...envNoWorkerSecret, LIVE_TRIAL_RESUME_WORKER_SECRET: env.ML_CONTROLLER_SECRET },
+      resume,
+      (async () => Response.json({})) as typeof fetch,
+    )
+    assert.equal(sameSecretFormal.status, 'blocked')
+    assert.equal(sameSecretFormal.reason, 'live_trial_resume_worker_secret_must_be_distinct')
+
+    // F3 + SA 12/26: Client forwarding signs Timestamp + Signature + Actor for BOTH resume-trial AND formal resume!
     const trialCalls: Array<{ url: string; body: string; headers: Record<string, string> }> = []
-    const signedEnv = { ...env, LIVE_TRIAL_RESUME_WORKER_SECRET: 'dedicated-worker-trial-hmac-secret-v1' }
+    const signedEnv = { ...envNoWorkerSecret, LIVE_TRIAL_RESUME_WORKER_SECRET: 'dedicated-worker-trial-hmac-secret-v1' }
     const trialReply = await executionSubmissionControl(
       signedEnv,
       { kind: 'resume-trial', request_id: 'trial-2', actor: 'admin:1', reason: 'admin_ui_start_trial', use_deployed_authorization: true, confirmation_code: code },
@@ -192,8 +272,9 @@ async function main() {
     )
     assert.equal(trialCalls.length, 1)
     assert.equal(trialCalls[0].url, 'https://controller.invalid/finlab/execution/resume-trial')
-    assert.match(trialCalls[0].headers['X-Trial-Resume-Timestamp'] ?? '', /^\d{9,12}$/)
-    assert.match(trialCalls[0].headers['X-Trial-Resume-Signature'] ?? '', /^[0-9a-f]{64}$/)
+    assert.match(trialCalls[0].headers[TRIAL_RESUME_TIMESTAMP_HEADER] ?? '', /^\d{9,12}$/)
+    assert.match(trialCalls[0].headers[TRIAL_RESUME_SIGNATURE_HEADER] ?? '', /^[0-9a-f]{64}$/)
+    assert.equal(trialCalls[0].headers[TRIAL_RESUME_ACTOR_HEADER], 'admin:1')
     assert.deepEqual(JSON.parse(trialCalls[0].body), {
       request_id: 'trial-2',
       actor: 'admin:1',
@@ -202,6 +283,29 @@ async function main() {
       confirmation_code: code,
     })
     assert.equal(trialReply.status, 'live_submission_open')
+
+    // Formal resume also attaches actor-bound HMAC headers!
+    const formalCalls: Array<{ url: string; headers: Record<string, string> }> = []
+    await executionSubmissionControl(
+      signedEnv,
+      resume,
+      (async (reqUrl, options) => {
+        formalCalls.push({ url: String(reqUrl), headers: (options?.headers ?? {}) as Record<string, string> })
+        return Response.json({ status: 'live_submission_open', resume_receipt: { sha256: 'r'.repeat(64), action: 'resume' } })
+      }) as typeof fetch,
+    )
+    assert.equal(formalCalls.length, 1)
+    assert.equal(formalCalls[0].url, 'https://controller.invalid/finlab/execution/resume')
+    assert.equal(formalCalls[0].headers[TRIAL_RESUME_ACTOR_HEADER], 'admin:1')
+    assert.match(formalCalls[0].headers[TRIAL_RESUME_SIGNATURE_HEADER] ?? '', /^[0-9a-f]{64}$/)
+
+    // Deterministic actor-sensitivity check: changing actor changes signature!
+    const sigWei = await signTrialResumeWorkerRequest('sec', 'req-x', code, 'admin:wei', 1799974800)
+    const sigOther = await signTrialResumeWorkerRequest('sec', 'req-x', code, 'agent:someone-else', 1799974800)
+    assert.notEqual(sigWei[TRIAL_RESUME_SIGNATURE_HEADER], sigOther[TRIAL_RESUME_SIGNATURE_HEADER])
+    const fSigWei = await signFormalResumeWorkerRequest('sec', 'req-x', 's', '2027-01-01T00:00:00Z', sha, 'admin:wei', 1799974800)
+    const fSigOther = await signFormalResumeWorkerRequest('sec', 'req-x', 's', '2027-01-01T00:00:00Z', sha, 'agent:someone-else', 1799974800)
+    assert.notEqual(fSigWei[TRIAL_RESUME_SIGNATURE_HEADER], fSigOther[TRIAL_RESUME_SIGNATURE_HEADER])
 
     // SA #3: Structured 409 conflict detail (e.g. alignment mismatches) is preserved intact!
     const mismatchReply = await executionSubmissionControl(

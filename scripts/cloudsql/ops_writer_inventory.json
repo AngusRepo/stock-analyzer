@@ -764,7 +764,7 @@
     },
     {
       "file": "ml-controller/services/live_intake_alerts.py",
-      "line": 226,
+      "line": 256,
       "verb": "INSERT INTO",
       "table": "system_logs",
       "context": "C1/C2",
@@ -7860,7 +7860,7 @@
     },
     {
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "line": 235,
+      "line": 248,
       "verb": "INSERT INTO",
       "table": "cost_events",
       "context": "W1",
@@ -7881,7 +7881,7 @@
     },
     {
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "line": 1665,
+      "line": 1678,
       "verb": "INSERT OR IGNORE INTO",
       "table": "artifact_expected_digests_v1",
       "context": "W1",

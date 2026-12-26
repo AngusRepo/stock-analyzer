@@ -861,7 +861,8 @@ def _run_one_trial_random_scenario(seed: int) -> None:
         oversell_violation: list[str] = []
         degraded_buy_violation: list[str] = []
 
-        # Pick randomized trial window & event profile covering all 7 trial events!
+        # Pick randomized trial window & event profile covering all 7 PR #914 trial events
+        # + PR #917 3 operational events (lease_expiry, time_budget_exceeded, close_pass)!
         event_kind = rng.choice([
             "live_trial_disabled",
             "replaced_auth",
@@ -870,6 +871,9 @@ def _run_one_trial_random_scenario(seed: int) -> None:
             "before_start_date",
             "pause_and_reopen",
             "mode_switch_conflict",
+            "lease_expiry",
+            "time_budget_exceeded",
+            "close_pass",
         ])
         max_single = rng.choice([5_000, 10_000, 15_000])
         max_cum = max_single * rng.choice([2, 3])
@@ -934,7 +938,11 @@ def _run_one_trial_random_scenario(seed: int) -> None:
 
         # Seed prior holding on 2330 when starting before_start_date or degraded so stop-loss sell can be exercised!
         seed_shares = rng.choice([50, 80, 100])
-        if event_kind in {"before_start_date", "expired", "mode_switch_conflict", "live_trial_disabled", "replaced_auth", "sha_mismatch"}:
+        if event_kind in {
+            "before_start_date", "expired", "mode_switch_conflict",
+            "live_trial_disabled", "replaced_auth", "sha_mismatch",
+            "lease_expiry", "time_budget_exceeded", "close_pass",
+        }:
             seed_ts = _tw("2026-12-09", "10:00").astimezone(timezone.utc)
             seed_pkt = {
                 "schema_version": "stockvision-live-execution-packet-v1",
@@ -1128,14 +1136,23 @@ def _run_one_trial_random_scenario(seed: int) -> None:
             lc = gw_repo.intent_lifecycle(key)
             return {"status": "error", "http_status": 404} if lc is None else {"status": "ok", **lc}
 
-        def run_pass(orders: list[dict[str, Any]], moment: datetime) -> dict[str, Any]:
+        def run_pass(
+            orders: list[dict[str, Any]],
+            moment: datetime,
+            *,
+            reconcile_only: bool = False,
+            close_pass: bool = False,
+            pass_deadline_seconds: float | None = None,
+            monotonic_clock: Any = None,
+            relay_override: Any = None,
+        ) -> dict[str, Any]:
             clock["now"] = moment
             return li.run_live_intake(
                 paper_orders=orders, live_config=live_cfg, trading_day_confirmed=True,
                 submission_state=lambda: cc.state(fast_fail=True),
                 notify_trial_degraded=cc.notify_trial_degraded_sell,
                 notify_control_unreadable=lambda r, b, s, d: cc.notify_blocked_if_unreadable(r, buy_count=b, sell_count=s, trading_date=d),
-                market=market, repository=intake_repo, relay=relay_fn, status=status_fn,
+                market=market, repository=intake_repo, relay=relay_override or relay_fn, status=status_fn,
                 fees=FEES, risk_config=RISK,
                 paper_portfolio_value=lambda o: 2_000_000.0,
                 now=moment, clock=lambda: clock["now"],
@@ -1143,6 +1160,10 @@ def _run_one_trial_random_scenario(seed: int) -> None:
                 system_position_ledger=gw_repo.system_position_ledger,
                 all_system_position_ledgers=gw_repo.all_system_position_ledgers,
                 env=ce,
+                reconcile_only=reconcile_only,
+                close_pass=close_pass,
+                pass_deadline_seconds=pass_deadline_seconds,
+                monotonic_clock=monotonic_clock,
             )
 
         orders: list[dict[str, Any]] = []
@@ -1259,6 +1280,74 @@ def _run_one_trial_random_scenario(seed: int) -> None:
             next_oid += 1
             run_pass(orders, _tw(d1, "09:46"))
             run_pass(orders, _tw(d1, "13:40"))
+        elif event_kind == "lease_expiry":
+            # PR #917 W1: crashed holder leaves active lease -> 90s takeover runs reconcile_only (0 new orders),
+            # releasing lease so the next pass resumes normally!
+            from services.live_intake_lease import D1IntakeLease
+
+            t_crash = _tw(d1, "09:30").astimezone(timezone.utc)
+            lease_crash = D1IntakeLease(query=q, execute=x, now=lambda: t_crash, ttl_seconds=90.0)
+            acq_crash = lease_crash.acquire(holder_id=f"crashed-{seed}")
+            assert acq_crash.acquired is True
+            t_takeover = t_crash + timedelta(seconds=120)
+            lease_take = D1IntakeLease(query=q, execute=x, now=lambda: t_takeover, ttl_seconds=90.0)
+            acq_take = lease_take.acquire(holder_id=f"takeover-{seed}")
+            assert acq_take.acquired is True and acq_take.expired_takeover is True
+
+            orders.append(_paper_order(next_oid, "buy", 40, d1, "09:31", symbol="2317"))
+            next_oid += 1
+            orders.append(_paper_order(next_oid, "sell", seed_shares, d1, "09:31", symbol="2330"))
+            next_oid += 1
+            before_takeover_count = len(broker_orders)
+            out_take = run_pass(orders, _tw(d1, "09:32"), reconcile_only=True)
+            assert len(broker_orders) == before_takeover_count, f"seed={seed}: takeover must submit 0 new orders"
+            lease_take.release(acq_take.holder_id, status=out_take["status"], succeeded=False)
+            # Next pass runs normally -> sells & buys sent!
+            run_pass(orders, _tw(d1, "09:33"))
+            for o in list(broker_orders):
+                apply_fill(o["broker_order_id"], o["shares"])
+        elif event_kind == "time_budget_exceeded":
+            # PR #917 R3: 45s pass budget exceeded mid-pass -> sell prioritized BEFORE buy, remaining buy deferred
+            # with status='timeout' & remaining_unsent_count > 0; next pass sends remaining buy!
+            orders.append(_paper_order(next_oid, "buy", 40, d1, "09:30", symbol="2317"))
+            next_oid += 1
+            orders.append(_paper_order(next_oid, "sell", seed_shares, d1, "09:31", symbol="2330"))
+            next_oid += 1
+            mono = [0.0]
+
+            def _slow_relay(pkt: dict[str, Any], sig: str) -> dict[str, Any]:
+                res = relay_fn(pkt, sig)
+                mono[0] += 46.0
+                return res
+
+            out_slow = run_pass(
+                orders, _tw(d1, "09:32"),
+                pass_deadline_seconds=45.0,
+                monotonic_clock=lambda: mono[0],
+                relay_override=_slow_relay,
+            )
+            assert out_slow["status"] == "timeout"
+            assert out_slow["time_budget_exceeded"] is True
+            assert out_slow["remaining_unsent_count"] >= 1
+            # Sell MUST have been sent first!
+            assert any(o["side"] == "sell" and o["symbol"] == "2330" for o in broker_orders)
+            for o in list(broker_orders):
+                apply_fill(o["broker_order_id"], o["shares"])
+            # Next pass finishes remaining buy!
+            run_pass(orders, _tw(d1, "09:33"))
+            for o in list(broker_orders):
+                apply_fill(o["broker_order_id"], o["shares"])
+        elif event_kind == "close_pass":
+            # PR #917 W2/R5: 13:35 close pass concludes Day-1 unsent buy as BLOCKED & unsent sell as DEFERRED + alert,
+            # with 0 new broker orders placed!
+            orders.append(_paper_order(next_oid, "buy", 40, d1, "13:29", symbol="2317"))
+            next_oid += 1
+            orders.append(_paper_order(next_oid, "sell", seed_shares, d1, "13:29", symbol="2330"))
+            next_oid += 1
+            before_close_count = len(broker_orders)
+            out_close = run_pass(orders, _tw(d1, "13:35"), close_pass=True)
+            assert out_close["status"] == "ok" and out_close["mode"] == "close"
+            assert len(broker_orders) == before_close_count, f"seed={seed}: close pass must place 0 new orders"
 
         # Final EOD reconciliation.
         clock["now"] = _tw(d3, "13:36")

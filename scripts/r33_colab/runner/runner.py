@@ -9946,120 +9946,103 @@ def _parse_settle_evidence_file(
     evidence_path: Path,
     *,
     expected_session_name: str,
+    expected_stopped_at: datetime,
 ) -> tuple[str, float, dict[str, Any]]:
-    """Validate stop evidence file (JSON or structured text/markdown) and return `(sha256, usage_delta_cu, meta)`.
+    """Validate strict JSON-only stop evidence file and return `(sha256, usage_delta_cu, meta)` (CR r4.1 F6).
 
-    Supported formats:
-    1. JSON object:
-       - `session_name` (or `session`) MUST equal `expected_session_name`.
-       - Must confirm stop (`stopped=true`, `stop_verified=true`, `active_assignments=0`,
-         `stopped_at` non-empty, or `event`/`status` mentioning stop/closed/deleted).
-       - Usage delta via `usage_delta_cu` / `cu_delta`, OR pair
-         (`balance_before_cu`/`usage_start_cu` and `balance_after_cu`/`usage_end_cu`).
-    2. Structured text / Markdown:
-       - Must contain exact `expected_session_name` token AND a stop confirmation keyword
-         (`stopped`, `colab stop`, `Active assignments: 0`, `unassign`, `deleted`, `停機`, `已停`, `已關`).
-       - Usage delta via `usage_delta_cu: <N>`, `cu_delta: <N>`, `帳差 <N> CU`,
-         `balance_before_cu: <A>` + `balance_after_cu: <B>`, or `<A> CU -> <B> CU`.
+    Required JSON object schema (free-text / Markdown is strictly rejected fail-closed):
+    - `session_name` (or `session`) MUST equal `expected_session_name`.
+    - `stopped_at` MUST be present, timezone-aware ISO-8601, and represent the EXACT same instant
+      as CLI `--stopped-at` (`expected_stopped_at`).
+    - Explicit stop confirmation (`stopped=true`, `stop_verified=true`, `session_stopped=true`,
+      `active_assignments=0`, or `event`/`status` mentioning stop/closed/deleted/unassign);
+      `stopped=false` is explicitly rejected.
+    - Usage delta via `usage_delta_cu` / `cu_delta` / `balance_delta_cu`, OR pair
+      (`balance_before_cu`/`usage_start_cu`/`remaining_cu_before` and
+      `balance_after_cu`/`usage_end_cu`/`remaining_cu_after`).
     """
     p = Path(evidence_path)
     if not p.exists() or not p.is_file():
-        raise ValueError(f"settle_evidence_missing_or_not_file:{p}")
+        raise RunnerError(f"settle_evidence_missing_or_not_file:{p}")
     raw_bytes = p.read_bytes()
     if not raw_bytes.strip():
-        raise ValueError(f"settle_evidence_empty:{p}")
+        raise RunnerError(f"settle_evidence_empty:{p}")
     ev_sha = hashlib.sha256(raw_bytes).hexdigest()
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ValueError(f"settle_evidence_not_utf8:{p}:{exc}") from exc
+        raise RunnerError(f"settle_evidence_not_utf8:{p}:{exc}") from exc
 
     stripped = text.strip()
-    if stripped.startswith("{"):
-        try:
-            doc = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"settle_evidence_invalid_json:{p}:{exc.msg}") from exc
-        if not isinstance(doc, Mapping):
-            raise ValueError(f"settle_evidence_json_not_object:{p}")
-        ev_sess = str(doc.get("session_name") or doc.get("session") or "").strip()
-        if ev_sess != expected_session_name:
-            raise ValueError(
-                f"settle_evidence_session_name_mismatch:expected={expected_session_name!r}:actual={ev_sess!r}"
-            )
-        has_stop = bool(
-            doc.get("stopped") is True
-            or doc.get("stop_verified") is True
-            or doc.get("session_stopped") is True
-            or doc.get("active_assignments") == 0
-            or str(doc.get("stopped_at") or "").strip()
-            or any(
-                tok in str(doc.get("event") or doc.get("status") or "").lower()
-                for tok in ("stop", "closed", "deleted", "unassign")
-            )
-        )
-        if not has_stop:
-            raise ValueError(f"settle_evidence_missing_stop_record:{p}")
-        delta_val: float | None = None
-        for k in ("usage_delta_cu", "cu_delta", "balance_delta_cu"):
-            if doc.get(k) is not None and not isinstance(doc.get(k), bool):
-                delta_val = float(doc[k])
-                break
-        if delta_val is None:
-            before_raw = next(
-                (doc[k] for k in ("balance_before_cu", "usage_start_cu", "remaining_cu_before") if doc.get(k) is not None),
-                None,
-            )
-            after_raw = next(
-                (doc[k] for k in ("balance_after_cu", "usage_end_cu", "remaining_cu_after") if doc.get(k) is not None),
-                None,
-            )
-            if before_raw is not None and after_raw is not None:
-                delta_val = max(0.0, float(before_raw) - float(after_raw))
-        if delta_val is None or not math.isfinite(delta_val) or delta_val < 0.0:
-            raise ValueError(f"settle_evidence_missing_or_invalid_usage_delta:{p}")
-        return ev_sha, float(delta_val), {"format": "json", "session_name": ev_sess}
+    try:
+        doc = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise RunnerError(
+            f"settle_evidence_json_only_required:{p}:json_decode_error={exc.msg}"
+        ) from exc
+    if not isinstance(doc, Mapping):
+        raise RunnerError(f"settle_evidence_json_not_object:{p}")
 
-    # Structured text / Markdown evidence
-    sess_pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(expected_session_name)}(?![A-Za-z0-9_-])")
-    if not sess_pat.search(text):
+    ev_sess = str(doc.get("session_name") or doc.get("session") or "").strip()
+    if ev_sess != expected_session_name:
         raise ValueError(
-            f"settle_evidence_session_name_mismatch:expected={expected_session_name!r}:not_found_in_evidence"
+            f"settle_evidence_session_name_mismatch:expected={expected_session_name!r}:actual={ev_sess!r}"
         )
-    if not re.search(
-        r"(?i)(?:\bstopped\b|colab\s+stop|active\s+assignments\s*[:=]\s*0|\bunassign\b|\bdeleted\b|停機|已停|已關)",
-        text,
-    ):
-        raise ValueError(f"settle_evidence_missing_stop_record:{p}")
 
-    delta_val = None
-    m_delta = re.search(
-        r"(?i)(?:usage_delta_cu|cu_delta|balance_delta_cu|帳差)\s*[:=：]?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:CU)?",
-        text,
+    # CR r4.1 F6: Require `stopped_at` in JSON evidence AND exact UTC instant match with `--stopped-at`!
+    ev_stopped_raw = str(doc.get("stopped_at") or "").strip()
+    if not ev_stopped_raw:
+        raise RunnerError(f"settle_evidence_missing_stopped_at:{p}")
+    try:
+        ev_stopped_dt = _parse_iso_tz_utc(ev_stopped_raw, field_name="evidence.stopped_at")
+    except ValueError as exc:
+        raise RunnerError(f"settle_evidence_invalid_stopped_at:{p}:{exc}") from exc
+    expected_utc = expected_stopped_at.astimezone(timezone.utc)
+    if ev_stopped_dt != expected_utc:
+        raise RunnerError(
+            f"settle_evidence_stopped_at_mismatch:expected={expected_utc.isoformat()}"
+            f":actual={ev_stopped_dt.isoformat()}:evidence={p}"
+        )
+
+    if doc.get("stopped") is False or doc.get("stop_verified") is False or doc.get("session_stopped") is False:
+        raise RunnerError(f"settle_evidence_explicitly_not_stopped:{p}")
+
+    has_stop = bool(
+        doc.get("stopped") is True
+        or doc.get("stop_verified") is True
+        or doc.get("session_stopped") is True
+        or doc.get("active_assignments") == 0
+        or any(
+            tok in str(doc.get("event") or doc.get("status") or "").lower()
+            for tok in ("stop", "closed", "deleted", "unassign")
+        )
     )
-    if m_delta:
-        delta_val = float(m_delta.group(1))
-    else:
-        m_before = re.search(
-            r"(?i)(?:balance_before(?:_cu)?|usage_start(?:_cu)?)\s*[:=：]\s*([0-9]+(?:\.[0-9]+)?)",
-            text,
+    if not has_stop:
+        raise RunnerError(f"settle_evidence_missing_stop_record:{p}")
+
+    delta_val: float | None = None
+    for k in ("usage_delta_cu", "cu_delta", "balance_delta_cu"):
+        if doc.get(k) is not None and not isinstance(doc.get(k), bool):
+            delta_val = float(doc[k])
+            break
+    if delta_val is None:
+        before_raw = next(
+            (doc[k] for k in ("balance_before_cu", "usage_start_cu", "remaining_cu_before") if doc.get(k) is not None),
+            None,
         )
-        m_after = re.search(
-            r"(?i)(?:balance_after(?:_cu)?|usage_end(?:_cu)?)\s*[:=：]\s*([0-9]+(?:\.[0-9]+)?)",
-            text,
+        after_raw = next(
+            (doc[k] for k in ("balance_after_cu", "usage_end_cu", "remaining_cu_after") if doc.get(k) is not None),
+            None,
         )
-        if m_before and m_after:
-            delta_val = max(0.0, float(m_before.group(1)) - float(m_after.group(1)))
-        else:
-            m_arrow = re.search(
-                r"([0-9]+(?:\.[0-9]+)?)\s*(?:CU)?\s*(?:->|→)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:CU)?",
-                text,
-            )
-            if m_arrow:
-                delta_val = max(0.0, float(m_arrow.group(1)) - float(m_arrow.group(2)))
+        if before_raw is not None and after_raw is not None:
+            delta_val = max(0.0, float(before_raw) - float(after_raw))
     if delta_val is None or not math.isfinite(delta_val) or delta_val < 0.0:
-        raise ValueError(f"settle_evidence_missing_or_invalid_usage_delta:{p}")
-    return ev_sha, float(delta_val), {"format": "text", "session_name": expected_session_name}
+        raise RunnerError(f"settle_evidence_missing_or_invalid_usage_delta:{p}")
+    return (
+        ev_sha,
+        float(delta_val),
+        {"format": "json", "session_name": ev_sess, "stopped_at": ev_stopped_dt.isoformat()},
+    )
 
 
 def settle_closed_session(
@@ -10154,10 +10137,11 @@ def settle_closed_session(
                 f"settle_stopped_at_in_future:stopped_at={stopped_dt.isoformat()}:now={now_dt.isoformat()}"
             )
 
-        # Point 3b: Validate evidence file & exact session_name match + SHA-256.
+        # Point 3b: Validate strict JSON-only evidence file, exact session_name & stopped_at match + SHA-256.
         evidence_sha256, evidence_usage_delta_cu, evidence_meta = _parse_settle_evidence_file(
             Path(evidence_path),
             expected_session_name=target_session_name,
+            expected_stopped_at=stopped_dt,
         )
 
         # F4 guard: if running legacy `colab sessions` (use_public_api=False), ensure no OTHER run

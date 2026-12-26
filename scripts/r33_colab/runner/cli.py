@@ -185,9 +185,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Path to stop evidence file for --settle-closed-session. Supports JSON "
-            "({session_name, stopped/stopped_at, usage_delta_cu or balance_before_cu+balance_after_cu}) "
-            "or structured text/markdown containing session_name, stop confirmation, and usage delta."
+            "Path to strict JSON-only stop evidence file for --settle-closed-session "
+            "(JSON object requiring session_name, stopped_at matching --stopped-at, explicit stop confirmation "
+            "such as stopped=true/active_assignments=0, and usage_delta_cu or balance_before_cu+balance_after_cu; "
+            "free-text/Markdown files are rejected)."
         ),
     )
     return parser

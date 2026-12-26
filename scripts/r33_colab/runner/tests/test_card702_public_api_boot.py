@@ -1364,21 +1364,24 @@ def test_independent_watchdog_deletes_vm_after_runner_kill_9(tmp_path: Path) -> 
             sessions_store_path=sessions_store,
         )
 
-        # Fake legacy token file so watchdog reads OAuth token via `load_colab_cli_oauth_token` in a clean HOME!
+        # Fake in-memory `keyring` module on PYTHONPATH so child watchdog NEVER touches real macOS
+        # Keychain or `/usr/bin/security` (CR r4.1 F5)!
         fake_home = tmp_path / "fake_home"
-        legacy_tok = fake_home / ".config" / "colab-cli" / "token.json"
-        legacy_tok.parent.mkdir(parents=True, exist_ok=True)
-        legacy_tok.write_text(
-            json.dumps(
-                {
-                    "token": CANARY_OAUTH_TOKEN,
-                    "refresh_token": "fake-refresh",
-                    "token_uri": "https://oauth2.googleapis.com/token",
-                    "client_id": "fake-client",
-                    "client_secret": "fake-secret",
-                    "expiry": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                }
-            ),
+        fake_home.mkdir(parents=True, exist_ok=True)
+        fake_tok_json = json.dumps(
+            {
+                "token": CANARY_OAUTH_TOKEN,
+                "refresh_token": "fake-refresh",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "client_id": "fake-client",
+                "client_secret": "fake-secret",
+                "expiry": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+        fake_site = tmp_path / "_fake_keyring_site"
+        fake_site.mkdir(parents=True, exist_ok=True)
+        (fake_site / "keyring.py").write_text(
+            f"def get_password(service, username):\n    return {fake_tok_json!r}\n",
             encoding="utf-8",
         )
 
@@ -1400,7 +1403,7 @@ def test_independent_watchdog_deletes_vm_after_runner_kill_9(tmp_path: Path) -> 
         env = {
             **os.environ,
             "HOME": str(fake_home),
-            "PYTHONPATH": str(repo_root),
+            "PYTHONPATH": f"{fake_site}{os.pathsep}{repo_root}",
             "COLAB_PUBLIC_API_QUOTA_PROJECT": CANARY_QUOTA_PROJECT,
         }
         runner_proc = subprocess.Popen(
@@ -2281,21 +2284,34 @@ def test_f3_watchdog_real_subprocess_never_gives_up_on_401_then_deletes_on_recov
         run_dir = tmp_path / "runs" / "wd401"
         sessions_store = tmp_path / "sessions.json"
         fake_home = tmp_path / "home"
-        tok = fake_home / ".config" / "colab-cli" / "token.json"
-        tok.parent.mkdir(parents=True, exist_ok=True)
-        tok.write_text(
-            json.dumps(
-                {
-                    "token": CANARY_OAUTH_TOKEN,
-                    "refresh_token": "r",
-                    "token_uri": "https://oauth2.googleapis.com/token",
-                    "client_id": "c",
-                    "client_secret": "s",
-                    "expiry": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                }
-            ),
+        fake_home.mkdir(parents=True, exist_ok=True)
+        fake_tok_json = json.dumps(
+            {
+                "token": CANARY_OAUTH_TOKEN,
+                "refresh_token": "r",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "client_id": "c",
+                "client_secret": "s",
+                "expiry": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+        # Fake `keyring` module on PYTHONPATH + fake `osascript` stub ahead of PATH so child watchdog
+        # NEVER invokes real `/usr/bin/security`, macOS Keychain, or real `/usr/bin/osascript` (CR r4.1 F5)!
+        fake_site = tmp_path / "_fake_keyring_site"
+        fake_site.mkdir(parents=True, exist_ok=True)
+        (fake_site / "keyring.py").write_text(
+            f"def get_password(service, username):\n    return {fake_tok_json!r}\n",
             encoding="utf-8",
         )
+        fake_bin = tmp_path / "_fake_osascript_bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        osascript_log = tmp_path / "fake_osascript.log"
+        (fake_bin / "osascript").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(osascript_log)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "osascript").chmod(0o755)
+
         st_path = arm_watchdog_state(
             run_dir=run_dir,
             run_key="wd401",
@@ -2306,9 +2322,12 @@ def test_f3_watchdog_real_subprocess_never_gives_up_on_401_then_deletes_on_recov
             api_base=f"http://127.0.0.1:{port}",
             sessions_store_path=sessions_store,
         )
+        existing_pp = os.environ.get("PYTHONPATH", "")
         env = {
             **os.environ,
             "HOME": str(fake_home),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PYTHONPATH": f"{fake_site}{os.pathsep}{existing_pp}" if existing_pp else str(fake_site),
             "COLAB_PUBLIC_API_QUOTA_PROJECT": CANARY_QUOTA_PROJECT,
         }
         wd_pid = spawn_detached_watchdog(
@@ -4088,18 +4107,19 @@ def test_r3_f5_settle_closed_session_s3c3_exact_math_cli_and_all_4_counterexampl
     ]
     assert len(ledger_events_after) == 1
 
-    # Also verify CLI `--settle-closed-session` entrypoint & structured markdown evidence!
-    md_run = runs_root / "shadow-a-md"
-    md_run.mkdir(parents=True, exist_ok=True)
-    (md_run / "session_state.json").write_text(
+    # Also verify CLI `--settle-closed-session` entrypoint with strict JSON evidence (incl. +08:00 tz match)
+    # AND verify free-text/Markdown evidence is REJECTED fail-closed (CR r4.1 F6)!
+    cli_run = runs_root / "shadow-a-cli-json"
+    cli_run.mkdir(parents=True, exist_ok=True)
+    (cli_run / "session_state.json").write_text(
         json.dumps(
             {
-                "run_key": "shadow-a-md",
+                "run_key": "shadow-a-cli-json",
                 "stage": "shadow_a",
                 "cumulative_cu": 1.0,
                 "monthly_cu": {"2026-12": 1.0},
                 "active_session": {
-                    "session_name": "sv-md-1",
+                    "session_name": "sv-cli-json-1",
                     "started_at_iso": "2026-12-24T19:00:00+00:00",
                     "session_month": "2026-12",
                     "prior_cumulative_cu": 1.0,
@@ -4112,7 +4132,31 @@ def test_r3_f5_settle_closed_session_s3c3_exact_math_cli_and_all_4_counterexampl
     )
     ev_md = tmp_path / "evidence.md"
     ev_md.write_text(
-        "# Stop record\nSession `sv-md-1` stopped cleanly.\nActive assignments: 0\n帳差 3.50 CU\n",
+        "# Stop record\nSession `sv-cli-json-1` stopped cleanly.\nActive assignments: 0\n帳差 3.50 CU\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RunnerError, match="settle_evidence_json_only_required"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-cli-json",
+            stopped_at="2026-12-24T19:30:00Z",
+            evidence_path=ev_md,
+            transport=clean_t,
+            now_fn=lambda: real_now,
+        )
+
+    ev_cli_json = tmp_path / "evidence_cli.json"
+    ev_cli_json.write_text(
+        json.dumps(
+            {
+                "session_name": "sv-cli-json-1",
+                "stopped": True,
+                # Equivalent instant in Asia/Taipei (+08:00) matching CLI `--stopped-at 2026-12-24T19:30:00Z`!
+                "stopped_at": "2026-12-25T03:30:00+08:00",
+                "active_assignments": 0,
+                "usage_delta_cu": 3.50,
+            }
+        ),
         encoding="utf-8",
     )
     import scripts.r33_colab.runner.cli as cli_mod
@@ -4123,20 +4167,20 @@ def test_r3_f5_settle_closed_session_s3c3_exact_math_cli_and_all_4_counterexampl
             "--runs-root",
             str(runs_root),
             "--run-key",
-            "shadow-a-md",
+            "shadow-a-cli-json",
             "--settle-closed-session",
             "--stopped-at",
             "2026-12-24T19:30:00Z",
             "--evidence",
-            str(ev_md),
+            str(ev_cli_json),
         ],
         now_fn=lambda: real_now,
     )
     assert rc == 0
-    md_after = json.loads((md_run / "session_state.json").read_text(encoding="utf-8"))
-    assert md_after["active_session"] is None
+    cli_after = json.loads((cli_run / "session_state.json").read_text(encoding="utf-8"))
+    assert cli_after["active_session"] is None
     # Evidence delta 3.50 > wall_cu 1.365 -> 1.0 + 3.50 = 4.50 CU!
-    assert md_after["cumulative_cu"] == pytest.approx(4.5, abs=1e-4)
+    assert cli_after["cumulative_cu"] == pytest.approx(4.5, abs=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -4579,3 +4623,247 @@ def test_r4_1_redact_public_api_secrets_scrubs_colab_dev_proxy_urls() -> None:
     # Public API endpoint URL itself (`colab.googleapis.com`) is NOT a proxy URL and remains visible
     api_url = "POST https://colab.googleapis.com/v1beta/runtimes returned 503"
     assert "https://colab.googleapis.com/v1beta/runtimes" in str(redact_public_api_secrets(api_url))
+
+
+# ---------------------------------------------------------------------------
+# 18. CR r4.1 F5 (Shared conftest External Command Guard) & F6 (Strict JSON-only Settle)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_2_f5_conftest_guard_blocks_and_fails_unauthorized_external_commands(
+    tmp_path: Path,
+) -> None:
+    """CR r4.1 F5: `scripts/r33_colab/conftest.py` autouse guard MUST intercept unmocked calls to
+    `security`, `colab`, `gcloud`, `osascript`, and `launchctl`, set `PYTHON_KEYRING_BACKEND` to
+    `NullKeyring`, exit non-zero (97), and FAIL the offending test in teardown!
+    """
+    from scripts.r33_colab.conftest import (
+        BLOCKED_EXTERNAL_COMMANDS,
+        EXTERNAL_CMD_GUARD_LOG_ENV,
+    )
+
+    assert set(BLOCKED_EXTERNAL_COMMANDS) == {
+        "security",
+        "colab",
+        "gcloud",
+        "osascript",
+        "launchctl",
+    }
+    assert os.environ.get("PYTHON_KEYRING_BACKEND") == "keyring.backends.null.Keyring"
+    assert os.environ.get(EXTERNAL_CMD_GUARD_LOG_ENV)
+
+    # Verify EVERY blocked command resolves to the conftest stub dir (NOT real /usr/bin or Homebrew!)
+    import shutil
+
+    guard_log = Path(os.environ[EXTERNAL_CMD_GUARD_LOG_ENV])
+    stub_dir = guard_log.parent / "_r33_blocked_external_bin"
+    for cmd in BLOCKED_EXTERNAL_COMMANDS:
+        resolved = shutil.which(cmd)
+        assert resolved is not None
+        assert Path(resolved).parent == stub_dir, f"{cmd} resolved to {resolved}, not conftest stub!"
+
+    # Run a nested pytest under `scripts/r33_colab/` (loading the real `scripts/r33_colab/conftest.py`)
+    # that invokes all 5 blocked commands — EVERY inner test MUST fail in teardown with guard error!
+    repo_root = Path(__file__).resolve().parents[4]
+    inner_test_dir = repo_root / "scripts" / "r33_colab" / "runner" / "tests"
+    inner_test_file = tmp_path / "test_inner_guard_probe.py"
+    inner_test_file.write_text(
+        "import subprocess, pytest\n"
+        "@pytest.mark.parametrize('cmd', ['security', 'colab', 'gcloud', 'osascript', 'launchctl'])\n"
+        "def test_unauthorized_call_must_fail(cmd):\n"
+        "    proc = subprocess.run([cmd, '--version'], capture_output=True, text=True, check=False)\n"
+        "    assert proc.returncode == 97\n"
+        "    assert 'BLOCKED_BY_R33_TEST_GUARD' in proc.stderr\n",
+        encoding="utf-8",
+    )
+    # Invoke pytest with `-o rootdir=<repo_root>` and explicit `-p scripts.r33_colab.conftest`
+    # so the real `scripts/r33_colab/conftest.py` autouse fixture runs on `inner_test_file`!
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "scripts.r33_colab.conftest",
+            str(inner_test_file),
+            "-q",
+            "--tb=line",
+        ],
+        cwd=str(repo_root),
+        env={
+            "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+            "PYTHONPATH": str(repo_root),
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    # Teardown MUST fail ALL 5 parametrized tests!
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}:\n{proc.stdout}\n{proc.stderr}"
+    assert "5 failed" in proc.stdout or "5 errors" in proc.stdout, proc.stdout
+    assert "Unauthorized external command invocation" in proc.stdout
+
+
+def test_r4_2_f6_settle_evidence_strict_json_only_and_stopped_at_match(
+    tmp_path: Path,
+) -> None:
+    """CR r4.1 F6: `--settle-closed-session --evidence <file>` MUST:
+    1. Reject non-JSON / Markdown / plain-text evidence (`RunnerError`).
+    2. Reject JSON missing `stopped_at` (`RunnerError`).
+    3. Reject JSON whose `stopped_at` differs from `--stopped-at` (`RunnerError`).
+    4. Reject JSON with `stopped: false` (`RunnerError`).
+    5. Accept valid JSON with matching `stopped_at` (including equivalent timezone `+08:00` vs `Z`)
+       and compute exact `2.848268 CU` for `s3c3`-like run (`19:03:24Z` -> `20:06:00Z`, delta `2.81 CU`).
+    """
+    from scripts.r33_colab.runner.runner import settle_closed_session
+
+    runs_root = tmp_path / "runs"
+    s3c3_dir = runs_root / "shadow-a-s3c3-f6"
+    s3c3_dir.mkdir(parents=True, exist_ok=True)
+    (s3c3_dir / "session_state.json").write_text(
+        json.dumps(
+            {
+                "run_key": "shadow-a-s3c3-f6",
+                "stage": "shadow_a",
+                "cumulative_cu": 0.0,
+                "monthly_cu": {"2026-12": 0.0},
+                "active_session": {
+                    "session_name": "sv-r33-s3c3-f6",
+                    "started_at_iso": "2026-12-24T19:03:24+00:00",
+                    "session_month": "2026-12",
+                    "prior_cumulative_cu": 0.0,
+                    "prior_month_cu": 0.0,
+                },
+                "pending_session": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    real_now = datetime(2026, 12, 26, 8, 0, 0, tzinfo=timezone.utc)
+
+    class _CleanTransport(ColabTransport):
+        def list_session_entries(self) -> list[Any]:
+            return []
+
+        def query_usage(self) -> ColabUsageSnapshot:
+            return ColabUsageSnapshot(remaining_cu=2279.90, active_assignments=0)
+
+    clean_t = _CleanTransport()
+
+    # 1. Free-text / Markdown evidence (cross-run trap!) -> REJECTED with RunnerError!
+    ev_text = tmp_path / "cross_run_notes.md"
+    ev_text.write_text(
+        "s3c4 stopped (4.52 CU), Active assignments: 0; sv-r33-s3c3-f6 mentioned here.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RunnerError, match="settle_evidence_json_only_required"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3-f6",
+            stopped_at="2026-12-24T20:06:00Z",
+            evidence_path=ev_text,
+            transport=clean_t,
+            now_fn=lambda: real_now,
+        )
+
+    # 2. JSON missing `stopped_at` -> REJECTED with RunnerError!
+    ev_no_stopped_at = tmp_path / "missing_stopped_at.json"
+    ev_no_stopped_at.write_text(
+        json.dumps(
+            {
+                "session_name": "sv-r33-s3c3-f6",
+                "stopped": True,
+                "usage_delta_cu": 2.81,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RunnerError, match="settle_evidence_missing_stopped_at"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3-f6",
+            stopped_at="2026-12-24T20:06:00Z",
+            evidence_path=ev_no_stopped_at,
+            transport=clean_t,
+            now_fn=lambda: real_now,
+        )
+
+    # 3. JSON `stopped_at` mismatch (even 1 second off!) -> REJECTED with RunnerError!
+    ev_wrong_stopped_at = tmp_path / "wrong_stopped_at.json"
+    ev_wrong_stopped_at.write_text(
+        json.dumps(
+            {
+                "session_name": "sv-r33-s3c3-f6",
+                "stopped": True,
+                "stopped_at": "2026-12-24T20:06:01Z",
+                "usage_delta_cu": 2.81,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RunnerError, match="settle_evidence_stopped_at_mismatch"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3-f6",
+            stopped_at="2026-12-24T20:06:00Z",
+            evidence_path=ev_wrong_stopped_at,
+            transport=clean_t,
+            now_fn=lambda: real_now,
+        )
+
+    # 4. JSON with `stopped: false` -> REJECTED with RunnerError!
+    ev_not_stopped = tmp_path / "not_stopped.json"
+    ev_not_stopped.write_text(
+        json.dumps(
+            {
+                "session_name": "sv-r33-s3c3-f6",
+                "stopped": False,
+                "stopped_at": "2026-12-24T20:06:00Z",
+                "usage_delta_cu": 2.81,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RunnerError, match="settle_evidence_explicitly_not_stopped"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3-f6",
+            stopped_at="2026-12-24T20:06:00Z",
+            evidence_path=ev_not_stopped,
+            transport=clean_t,
+            now_fn=lambda: real_now,
+        )
+
+    # 5. Valid JSON with equivalent timezone (`+08:00` == `Z`) -> succeeds with exact 2.848268 CU!
+    ev_ok_tz = tmp_path / "valid_tz_equiv.json"
+    ev_ok_tz.write_text(
+        json.dumps(
+            {
+                "session_name": "sv-r33-s3c3-f6",
+                "stopped": True,
+                "stopped_at": "2026-12-25T04:06:00+08:00",  # == 2026-12-24T20:06:00Z!
+                "active_assignments": 0,
+                "balance_before_cu": 2287.23,
+                "balance_after_cu": 2284.42,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = settle_closed_session(
+        runs_root=runs_root,
+        run_key="shadow-a-s3c3-f6",
+        stopped_at="2026-12-24T20:06:00Z",
+        evidence_path=ev_ok_tz,
+        transport=clean_t,
+        now_fn=lambda: real_now,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "settled"
+    # 3756s * 2.73 / 3600 = 2.8482666... -> rounded to 4 decimals = 2.8483 (exact = 2.848267)
+    assert res["session_effective_cu"] == pytest.approx(3756.0 * 2.73 / 3600.0, abs=1e-4)
+    assert res["stopped_at"] == "2026-12-24T20:06:00+00:00"

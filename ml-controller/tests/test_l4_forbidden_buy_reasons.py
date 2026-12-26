@@ -53,6 +53,7 @@ def test_priority_table_matches_spec_order_strictly():
         'beta_reference_halt',
         'halted_holding',
         'held_no_add',
+        'trading_restriction',
         'disposition_precursor',
         'post_exit_cooldown',
         'unfillable',
@@ -668,3 +669,32 @@ def test_unlabelled_forbidden_source_maps_to_unknown_source_not_veto_and_yields_
         'B': 'execution_hard_risk_veto',
         'C': 'post_exit_cooldown',  # real reason overrides inherited unknown_source!
     }
+
+
+def test_trading_restriction_priority_after_held_no_add_and_below_halts():
+    """Card #973 + #231: trading_restriction sits immediately after held_no_add, below halt reasons, and never ranks 0."""
+    assert forbidden_buy_reason_rank('trading_restriction') == forbidden_buy_reason_rank('held_no_add') + 1
+    assert forbidden_buy_reason_rank('buys_halted') < forbidden_buy_reason_rank('trading_restriction')
+    assert forbidden_buy_reason_rank('beta_reference_halt') < forbidden_buy_reason_rank('trading_restriction')
+    assert forbidden_buy_reason_rank('halted_holding') < forbidden_buy_reason_rank('trading_restriction')
+    assert forbidden_buy_reason_rank('trading_restriction') < forbidden_buy_reason_rank('disposition_precursor')
+    assert forbidden_buy_reason_rank('trading_restriction') < forbidden_buy_reason_rank('liquidity')
+    assert forbidden_buy_reason_rank('trading_restriction') > 0
+
+    # Runtime check 1 (buys_halted=False): trading_restriction beats liquidity overlay skip.
+    recs, policy, history = fixture()
+    recs[1]['alpha_context'] = {'risk_overlay': {'skip': True, 'liquidity_level': 'low', 'flags': ['low_liquidity']}}
+    policy['runtime']['account'].update(
+        forbidden_buys=['B'],
+        forbidden_buy_reasons={'B': 'trading_restriction'},
+        risk_limits={'exposure_cap': 0.8, 'name_cap': 0.3, 'max_positions': 2, 'min_trade_value': 30000, 'buys_halted': False},
+        fees={'buy_cost': 0.001425, 'sell_cost': 0.004425},
+    )
+    plan_normal = run(deepcopy(recs), deepcopy(policy), return_history=history)[0]['_l4_portfolio_plan']
+    assert plan_normal['forbidden_buy_reasons']['B'] == 'trading_restriction'
+
+    # Runtime check 2 (buys_halted=True): buys_halted must override trading_restriction (proving it is not rank 0).
+    halted_policy = deepcopy(policy)
+    halted_policy['runtime']['account']['risk_limits']['buys_halted'] = True
+    plan_halted = run(deepcopy(recs), halted_policy, return_history=history)[0]['_l4_portfolio_plan']
+    assert plan_halted['forbidden_buy_reasons']['B'] == 'buys_halted'

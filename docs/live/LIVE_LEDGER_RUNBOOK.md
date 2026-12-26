@@ -66,6 +66,9 @@ snapshot 寫入時會檢查下面五項並發寫入不變量（D1 原子條件�
   - **手動緊急賣出（`--kind manual_sell`）**：必須填寫 `--expected-delta-shares <負整數>` 與券商對帳單實收淨額 `--net-proceeds-twd <實收淨額>`；每日關帳絕不關閉現金對帳，會將 `net_proceeds_twd` 以正常嚴格捨入容許差額逐元核對，若缺金額拒關並回 `live_ledger_manual_sell_proceeds_required`（「手動賣出金額待補」），若款項尚未進券商未交割或另夾帶未記錄現金一樣拒關。
   - **配股入帳（`--kind stock_dividend`）**：`--expected-delta-shares <正整數>`；若伴隨除權配股事件，另須執行 `tools/live/live_corporate_action_confirm.py --event-type stock_dividend --apply`。
   - **減資（`--kind capital_reduction`）**：`--expected-delta-shares <負整數>`（現金減資退還股款時加填 `--net-proceeds-twd`）；若伴隨減資事件，另須執行 `tools/live/live_corporate_action_confirm.py --event-type capital_reduction --apply`。
+  - **前一日委託沒結清、股數沒有差（`--kind reconciliation`）**：`--expected-delta-shares 0`、`--broker-shares <目前股數>`，不填金額；只結清前一日 leg。
+  - **實收淨額填錯**：同一指令改成正確金額、`--expected-delta-shares 0`，加 `--supersedes-alignment-id <填錯那筆的 alignment_id>`；舊紀錄保留，只有新金額進現金對帳。當天關帳後就不能再改。
+  - `--target d1`／`pg` 寫入時一定要給 `--account-scope`；一張對帳單可以用在同一天賣出的多檔股票，每檔各跑一次。
   ```sh
   # 手動緊急賣出持股對齊（必填 --net-proceeds-twd）
   python3 tools/live/live_position_align.py \

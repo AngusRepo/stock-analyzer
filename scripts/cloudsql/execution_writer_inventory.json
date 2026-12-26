@@ -621,7 +621,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 899,
+      "line": 903,
       "verb": "INSERT INTO",
       "table": "live_daily_snapshots_v1",
       "context": "C1/C2",
@@ -644,7 +644,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 935,
+      "line": 940,
       "verb": "INSERT INTO",
       "table": "live_daily_snapshots_v1",
       "context": "C1/C2",
@@ -667,7 +667,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 2279,
+      "line": 2231,
       "verb": "INSERT INTO",
       "table": "live_cash_flows_v1",
       "context": "C1/C2",
@@ -690,7 +690,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 2378,
+      "line": 2330,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -713,7 +713,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 2767,
+      "line": 2723,
       "verb": "INSERT INTO",
       "table": "live_daily_snapshots_v1",
       "context": "C1/C2",
@@ -757,7 +757,7 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 899,
+      "line": 950,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -780,7 +780,7 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 982,
+      "line": 1035,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -804,7 +804,7 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 1020,
+      "line": 1073,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",

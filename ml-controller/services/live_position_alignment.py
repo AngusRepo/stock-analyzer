@@ -610,8 +610,15 @@ def _find_alignment_by_evidence(
     query_fn: QueryFn,
     evidence_sha256: str,
     *,
+    symbols: Iterable[str] | None = None,
     timeout: float = 5.0,
 ) -> tuple[str, dict[str, Any]] | None:
+    """Find the alignment saved for this evidence.
+
+    One broker statement may cover several stocks, so a record that only adjusted other
+    symbols (or no shares at all) is a different alignment, not a replay or conflict.
+    """
+    wanted = {str(s).strip() for s in (symbols or ()) if str(s).strip()}
     rows = query_fn(
         """SELECT event_id, payload_json
            FROM broker_execution_events
@@ -627,6 +634,13 @@ def _find_alignment_by_evidence(
         except (TypeError, ValueError):
             continue
         if isinstance(saved, Mapping) and str(saved.get("evidence_sha256") or "").strip().lower() == evidence_sha256:
+            touched = {
+                str(adj.get("symbol") or "").strip()
+                for adj in saved.get("adjustments") or []
+                if isinstance(adj, Mapping)
+            }
+            if wanted and not (wanted & touched):
+                continue
             return str(row.get("event_id") or ""), dict(saved)
     return None
 
@@ -650,6 +664,7 @@ def align_ledger_with_broker(
     enforce_unclosed_snapshot: bool = False,
     expected_deltas: Mapping[str, int] | None = None,
     resolve_prior_day_legs: bool = True,
+    supersedes_alignment_id: str | None = None,
     today: str | None = None,
     now: datetime | None = None,
     timeout: float = 5.0,
@@ -718,12 +733,38 @@ def align_ledger_with_broker(
     broker_map = normalize_broker_holdings(broker_holdings)
     event_id = _alignment_event_id(alignment_id)
 
+    # Append-only correction of a mistyped net_proceeds_twd: the new record replaces the old amount
+    # in cash reconciliation; shares were already aligned, so it must carry zero share changes.
+    clean_supersedes = str(supersedes_alignment_id or "").strip() or None
+    if clean_supersedes is not None:
+        if clean_kind not in {"manual_sell", "capital_reduction"} or parsed_proceeds is None:
+            raise ValueError("alignment_supersedes_requires_proceeds")
+        if clean_supersedes == alignment_id:
+            raise ValueError("alignment_supersedes_self")
+        target_rows = query_fn(
+            "SELECT payload_json FROM broker_execution_events WHERE event_id = ? LIMIT 1",
+            [_alignment_event_id(clean_supersedes)],
+            timeout,
+        )
+        try:
+            target = json.loads(str(target_rows[0].get("payload_json") or "{}")) if target_rows else {}
+        except (TypeError, ValueError):
+            target = {}
+        if (
+            target.get("alignment_kind") != clean_kind
+            or target.get("account_scope") != clean_scope
+            or target.get("business_date") != clean_bdate
+        ):
+            raise ValueError("alignment_supersedes_target_invalid")
+
     def _matches_saved(saved: Mapping[str, Any]) -> bool:
         if saved.get("broker_holdings") != broker_map or saved.get("actor") != clean_actor:
             return False
         if clean_kind is not None and saved.get("alignment_kind") != clean_kind:
             return False
         if parsed_proceeds is not None and saved.get("net_proceeds_twd") != parsed_proceeds:
+            return False
+        if clean_supersedes is not None and saved.get("supersedes_alignment_id") != clean_supersedes:
             return False
         return True
 
@@ -770,7 +811,14 @@ def align_ledger_with_broker(
 
     # SA 12/26 idempotency by evidence_sha256: re-applying the same evidence writes only once.
     if clean_evidence is not None:
-        ev_match = _find_alignment_by_evidence(query_fn, clean_evidence, timeout=timeout)
+        # A correction normally cites the same broker statement; request_id already makes it idempotent.
+        ev_match = (
+            None
+            if clean_supersedes is not None
+            else _find_alignment_by_evidence(
+                query_fn, clean_evidence, symbols=(expected_deltas or {}).keys(), timeout=timeout
+            )
+        )
         if ev_match is not None:
             saved_event_id, saved = ev_match
             if not _matches_saved(saved):
@@ -874,6 +922,9 @@ def align_ledger_with_broker(
                 "after": before,
             }
 
+    if clean_supersedes is not None and before["mismatches"]:
+        raise ValueError("alignment_supersedes_requires_zero_share_diff")
+
     if enforce_unclosed_snapshot and clean_scope and clean_bdate:
         closed_pre = query_fn(
             "SELECT business_date FROM live_daily_snapshots_v1 "
@@ -964,6 +1015,8 @@ def align_ledger_with_broker(
         evidence_material["business_date"] = clean_bdate
     if clean_scope is not None:
         evidence_material["account_scope"] = clean_scope
+    if clean_supersedes is not None:
+        evidence_material["supersedes_alignment_id"] = clean_supersedes
     if resolved_prior_day_legs:
         evidence_material["resolved_prior_day_legs"] = resolved_prior_day_legs
     if resolved_overfilled_legs:

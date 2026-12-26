@@ -10,6 +10,11 @@ Supported kinds:
   - stock_dividend     Stock dividend / bonus shares (--expected-delta-shares > 0)
   - capital_reduction  Capital reduction (--expected-delta-shares < 0; optional
                        --net-proceeds-twd for cash-return capital reduction)
+  - reconciliation     Shares already match; only settles unclosed prior-day legs
+                       (--expected-delta-shares 0, no proceeds)
+
+Mistyped --net-proceeds-twd: rerun with --supersedes-alignment-id <old alignment_id>,
+--expected-delta-shares 0 and the correct amount (append-only; the old row stays).
 
 Zero new D1 migrations: append-only records are stored in `broker_execution_events`
 (`event_type='RECOVERY'`, `source='broker_holdings_alignment'`, `event_status='aligned'`)
@@ -54,7 +59,7 @@ from services.live_position_alignment import (  # noqa: E402
 )
 
 TW = ZoneInfo("Asia/Taipei")
-CLI_ALIGNMENT_KINDS = ("manual_sell", "stock_dividend", "capital_reduction")
+CLI_ALIGNMENT_KINDS = ("manual_sell", "stock_dividend", "capital_reduction", "reconciliation")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SYMBOL_RE = re.compile(r"^[0-9A-Z]{4,6}$")
 _ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -106,6 +111,7 @@ def _validate_inputs(
     request_id: str | None,
     actor: str,
     reason: str | None,
+    supersedes_alignment_id: str | None = None,
     today_tw: str | None = None,
 ) -> dict[str, Any]:
     clean_kind = str(kind or "").strip().lower()
@@ -115,7 +121,12 @@ def _validate_inputs(
     if not _SYMBOL_RE.fullmatch(clean_symbol):
         raise ValueError("alignment_symbol_invalid")
     delta = _parse_int_strict(expected_delta_shares, field="expected_delta_shares")
-    if clean_kind in {"manual_sell", "capital_reduction"} and delta >= 0:
+    supersedes = str(supersedes_alignment_id or "").strip() or None
+    if supersedes is not None and (clean_kind not in {"manual_sell", "capital_reduction"} or delta != 0):
+        raise ValueError("alignment_supersedes_requires_zero_delta")
+    if clean_kind == "reconciliation" and delta != 0:
+        raise ValueError("alignment_delta_sign_invalid:reconciliation_requires_zero_delta")
+    if supersedes is None and clean_kind in {"manual_sell", "capital_reduction"} and delta >= 0:
         raise ValueError(f"alignment_delta_sign_invalid:{clean_kind}_requires_negative_delta")
     if clean_kind == "stock_dividend" and delta <= 0:
         raise ValueError("alignment_delta_sign_invalid:stock_dividend_requires_positive_delta")
@@ -130,6 +141,10 @@ def _validate_inputs(
     proceeds = _parse_optional_proceeds(net_proceeds_twd)
     if clean_kind == "manual_sell" and (proceeds is None or proceeds <= 0):
         raise ValueError("alignment_manual_sell_net_proceeds_required")
+    if supersedes is not None and (proceeds is None or proceeds <= 0):
+        raise ValueError("alignment_supersedes_requires_proceeds")
+    if clean_kind == "reconciliation" and proceeds is not None:
+        raise ValueError("alignment_reconciliation_rejects_net_proceeds")
 
     resolved_today = str(today_tw or "").strip() or datetime.now(TW).date().isoformat()
     clean_day = str(business_date or "").strip() or resolved_today
@@ -146,7 +161,10 @@ def _validate_inputs(
     if not clean_actor or len(clean_actor) > 160:
         raise ValueError("alignment_actor_invalid")
 
-    clean_req_id = str(request_id or "").strip() or f"align-{clean_kind}-{clean_symbol}-{clean_sha[:24]}"
+    clean_req_id = str(request_id or "").strip() or (
+        f"align-{clean_kind}-{clean_symbol}-{clean_sha[:24]}"
+        + (f"-fix-{hashlib.sha256(f'{supersedes}:{proceeds}'.encode()).hexdigest()[:12]}" if supersedes else "")
+    )
     if len(clean_req_id) > 128:
         raise ValueError("alignment_request_id_invalid")
 
@@ -164,6 +182,7 @@ def _validate_inputs(
         "actor": clean_actor,
         "reason": clean_reason,
         "evidence_sha256": clean_sha,
+        "supersedes_alignment_id": supersedes,
         "wei_approval": {
             "approved_by": "Wei",
             "verbatim_text": clean_approval,
@@ -331,7 +350,11 @@ def _dry_run_check(
             "payload": dict(validated),
         }
 
-    ev_match = _find_alignment_by_evidence(query_fn, evidence_sha)
+    ev_match = (
+        None
+        if validated.get("supersedes_alignment_id")
+        else _find_alignment_by_evidence(query_fn, evidence_sha, symbols=[symbol])
+    )
     if ev_match is not None:
         saved_event_id, saved = ev_match
         if not _matches(saved):
@@ -426,7 +449,7 @@ def run_cli(
         "--kind",
         required=True,
         choices=CLI_ALIGNMENT_KINDS,
-        help="Alignment kind: manual_sell | stock_dividend | capital_reduction",
+        help="Alignment kind: manual_sell | stock_dividend | capital_reduction | reconciliation",
     )
     parser.add_argument("--symbol", required=True, help="TW stock symbol (e.g. 2330)")
     parser.add_argument(
@@ -463,6 +486,7 @@ def run_cli(
     parser.add_argument("--evidence-file", default="", help="Optional local file to hash as evidence_sha256")
     parser.add_argument("--business-date", default="", help="Trading date YYYY-MM-DD (default: today TW)")
     parser.add_argument("--account-scope", default="", help="Optional live:sinopac:<64-hex> scope (enables closed-day guard & PG advisory lock)")
+    parser.add_argument("--supersedes-alignment-id", default="", help="Correct the net proceeds of this earlier alignment (delta must be 0)")
     parser.add_argument("--request-id", default="", help="Optional unique alignment ID (1..128 chars)")
     parser.add_argument("--actor", default="m1-c", help="Operator identity (default: m1-c)")
     parser.add_argument("--reason", default="", help="Optional human reason string")
@@ -503,6 +527,7 @@ def run_cli(
             request_id=args.request_id or None,
             actor=args.actor,
             reason=args.reason or None,
+            supersedes_alignment_id=args.supersedes_alignment_id or None,
             today_tw=today_tw,
         )
     except ValueError as exc:
@@ -539,6 +564,9 @@ def run_cli(
             return (0 if result["ok"] else 1), result
 
         clean_scope = str(args.account_scope or "").strip() or None
+        if not clean_scope and query_fn is None and not args.sqlite_path:
+            # Without the scope the closed-day guard is off and the proceeds could land on a closed day.
+            return 2, {"ok": False, "mode": mode, "applied": False, "reason": "live_position_align_account_scope_required"}
         if clean_scope and not clean_scope.startswith("live:sinopac:"):
             return 2, {"ok": False, "mode": mode, "applied": False, "reason": "live_ledger_scope_invalid"}
 
@@ -570,6 +598,7 @@ def run_cli(
                 net_proceeds_twd=validated["net_proceeds_twd"],
                 expected_deltas={validated["symbol"]: validated["expected_delta_shares"]},
                 resolve_prior_day_legs=True,
+                supersedes_alignment_id=validated["supersedes_alignment_id"],
             )
         else:
             res = align_ledger_with_broker(
@@ -589,6 +618,7 @@ def run_cli(
                 enforce_unclosed_snapshot=bool(clean_scope),
                 expected_deltas={validated["symbol"]: validated["expected_delta_shares"]},
                 resolve_prior_day_legs=True,
+                supersedes_alignment_id=validated["supersedes_alignment_id"],
                 today=validated["business_date"],
                 now=now or datetime.now(timezone.utc),
             )

@@ -583,7 +583,8 @@ class LiveLedger:
         rows = self._query(
             "SELECT event_id, event_time, exchange_sequence, payload_json "
             "FROM broker_execution_events "
-            "WHERE event_type=? AND source=? AND event_status=? "
+            "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+            "AND event_type=? AND source=? AND event_status=? "
             "ORDER BY event_time ASC, received_at ASC, event_id ASC",
             [
                 CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
@@ -640,6 +641,7 @@ class LiveLedger:
         expected_deltas: Mapping[str, int] | None = None,
         allow_adopt_unbought: bool = False,
         resolve_prior_day_legs: bool = True,
+        supersedes_alignment_id: str | None = None,
     ) -> dict[str, Any]:
         scope = _scope(account_scope)
         day = _iso_day(business_date, "business_date")
@@ -660,6 +662,7 @@ class LiveLedger:
             enforce_unclosed_snapshot=True,
             expected_deltas=expected_deltas,
             resolve_prior_day_legs=resolve_prior_day_legs,
+            supersedes_alignment_id=supersedes_alignment_id,
             today=day,
             now=self._now().astimezone(timezone.utc),
         )
@@ -834,7 +837,8 @@ class LiveLedger:
             ca_rows = self._query(
                 "SELECT event_id, event_time, exchange_sequence, payload_json "
                 "FROM broker_execution_events "
-                "WHERE event_type=? AND source=? AND event_status=? "
+                "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+                "AND event_type=? AND source=? AND event_status=? "
                 "ORDER BY event_time ASC, received_at ASC, event_id ASC",
                 [
                     CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
@@ -905,7 +909,8 @@ class LiveLedger:
                 "AND kind='cash_dividend')=? "
                 "AND (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
                 "AND kind='commission_rebate')=? "
-                "AND (SELECT COUNT(*) FROM broker_execution_events WHERE event_type=? AND source=? AND event_status=?)=? "
+                "AND (SELECT COUNT(*) FROM broker_execution_events WHERE broker_order_id IS NULL AND leg_id IS NULL "
+                "AND event_type=? AND source=? AND event_status=?)=? "
                 "AND (SELECT COUNT(*) FROM broker_execution_events WHERE broker_order_id IS NULL AND leg_id IS NULL "
                 "AND event_type=? AND source=? AND event_status=?)=? "
                 "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>?) "
@@ -1446,8 +1451,25 @@ def _extract_alignment_cash_proceeds(
             return None
         return num
 
+    superseded = {
+        str(rec.get("supersedes_alignment_id") or "").strip()
+        for rec in alignment_list
+        if str(rec.get("supersedes_alignment_id") or "").strip()
+    }
+
     for rec in alignment_list:
+        if str(rec.get("alignment_id") or "").strip() in superseded:
+            continue  # amount corrected by a later append-only record
         rec_kind = str(rec.get("alignment_kind") or "").strip().lower()
+        if str(rec.get("supersedes_alignment_id") or "").strip() and not rec.get("adjustments"):
+            corrected = _valid_positive_proceeds(rec.get("net_proceeds_twd"))
+            if corrected is None:
+                manual_sell_missing = True
+            elif rec_kind == "capital_reduction":
+                capital_reduction_proceeds += corrected
+            else:
+                manual_sell_proceeds += corrected
+            continue
         adjs = [adj for adj in (rec.get("adjustments") or []) if isinstance(adj, Mapping)]
         reducing_adjs = [adj for adj in adjs if int(adj.get("delta_shares") or 0) < 0]
         increasing_adjs = [adj for adj in adjs if int(adj.get("delta_shares") or 0) > 0]
@@ -2143,76 +2165,6 @@ class PgLiveLedger:
         cols = [desc[0] for desc in cur.description]
         return dict(zip(cols, row))
 
-    def list_position_alignments(
-        self,
-        account_scope: str,
-        business_date: str,
-        *,
-        after: str | None = None,
-        previous_created_at: Any = None,
-        now_utc: datetime | None = None,
-    ) -> list[dict[str, Any]]:
-        scope = _scope(account_scope)
-        day = _iso_day(business_date, "business_date")
-        after_day = _iso_day(after, "after") if after is not None else None
-        rows = self._query(
-            "SELECT event_id, event_time, exchange_sequence, payload_json "
-            "FROM broker_execution_events "
-            "WHERE broker_order_id IS NULL AND leg_id IS NULL "
-            "AND event_type=? AND source=? AND event_status=? "
-            "ORDER BY event_time ASC, received_at ASC, event_id ASC",
-            [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
-            self._read_timeout,
-        )
-        return filter_position_alignments_for_window(
-            rows,
-            account_scope=scope,
-            business_date=day,
-            after_date=after_day,
-            previous_created_at=previous_created_at,
-            now_utc=now_utc,
-        )
-
-    def record_position_alignment(
-        self,
-        *,
-        account_scope: str,
-        business_date: str,
-        broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]],
-        actor: str,
-        reason: str,
-        request_id: str | None = None,
-        evidence_sha256: str | None = None,
-        wei_approval: Mapping[str, Any] | None = None,
-        alignment_kind: str | None = None,
-        net_proceeds_twd: float | int | None = None,
-        expected_deltas: Mapping[str, int] | None = None,
-        allow_adopt_unbought: bool = False,
-        resolve_prior_day_legs: bool = True,
-    ) -> dict[str, Any]:
-        scope = _scope(account_scope)
-        day = _iso_day(business_date, "business_date")
-        return align_ledger_with_broker(
-            self._query,
-            self._execute,
-            broker_holdings,
-            actor=actor,
-            reason=reason,
-            request_id=request_id,
-            evidence_sha256=evidence_sha256,
-            wei_approval=wei_approval,
-            allow_adopt_unbought=allow_adopt_unbought,
-            alignment_kind=alignment_kind,
-            net_proceeds_twd=net_proceeds_twd,
-            business_date=day,
-            account_scope=scope,
-            enforce_unclosed_snapshot=True,
-            expected_deltas=expected_deltas,
-            resolve_prior_day_legs=resolve_prior_day_legs,
-            today=day,
-            now=self._now().astimezone(timezone.utc),
-        )
-
     def _flow(self, flow_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -2437,7 +2389,8 @@ class PgLiveLedger:
                 cur.execute(
                     "SELECT event_id, event_time, exchange_sequence, payload_json "
                     "FROM broker_execution_events "
-                    "WHERE event_type=%s AND source=%s AND event_status=%s "
+                    "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+                    "AND event_type=%s AND source=%s AND event_status=%s "
                     "ORDER BY event_time ASC, received_at ASC, event_id ASC",
                     (
                         CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
@@ -2497,6 +2450,7 @@ class PgLiveLedger:
         expected_deltas: Mapping[str, int] | None = None,
         allow_adopt_unbought: bool = False,
         resolve_prior_day_legs: bool = True,
+        supersedes_alignment_id: str | None = None,
     ) -> dict[str, Any]:
         """Append-only broker position alignment under pg_advisory_xact_lock(account_scope) + 5s lock_timeout (CR r3 F3)."""
         scope = _scope(account_scope)
@@ -2530,6 +2484,7 @@ class PgLiveLedger:
                     enforce_unclosed_snapshot=True,
                     expected_deltas=expected_deltas,
                     resolve_prior_day_legs=resolve_prior_day_legs,
+                    supersedes_alignment_id=supersedes_alignment_id,
                     today=day,
                     now=self._now().astimezone(timezone.utc),
                 )
@@ -2729,7 +2684,8 @@ class PgLiveLedger:
                 cur.execute(
                     "SELECT event_id, event_time, exchange_sequence, payload_json "
                     "FROM broker_execution_events "
-                    "WHERE event_type=%s AND source=%s AND event_status=%s "
+                    "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+                    "AND event_type=%s AND source=%s AND event_status=%s "
                     "ORDER BY event_time ASC, received_at ASC, event_id ASC",
                     (
                         CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,

@@ -348,7 +348,7 @@ def build_live_ledger_alert_payload(
     if kind == "holdings":
         if safe_reason == "live_ledger_unreconciled_prior_day_legs":
             title = "⚠️ 實盤每日帳本偵測到前一日未結委託 leg — 當日不關帳、已暫停新買單"
-            lines.append("系統帳本仍有前一日未結委託 leg（非股數差異），請 M1-c 取得 Wei 核准後執行 `tools/live/live_position_align.py --apply` 結清前一日 leg 並對齊帳本，再重試關帳。賣單與停損不受影響。")
+            lines.append("系統帳本仍有前一日未結委託 leg（非股數差異），請 M1-c 取得 Wei 核准後執行 `tools/live/live_position_align.py --kind reconciliation --expected-delta-shares 0 --apply` 結清前一日 leg，再重試關帳。賣單與停損不受影響。")
         else:
             title = "⚠️ 實盤每日帳本持股對帳不符 — 當日不關帳、已暫停新買單"
             lines.append("系統帳本持股與券商實際持股不一致（可能為成交回報晚到、緊急手動賣出、配股或減資），當日暫不關帳並將於 30 分鐘後重試；若確認為手動賣出／配股／減資，請 M1-c 取得 Wei 核准後執行 `tools/live/live_position_align.py --apply` 完成持股對齊（手動賣出須填 `--kind manual_sell --net-proceeds-twd <實收淨額>`）。賣單與停損不受影響。")

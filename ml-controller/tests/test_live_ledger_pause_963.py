@@ -3689,3 +3689,174 @@ def test_non_blocking_1_controller_intake_enforces_1_5s_ledger_read_timeout():
     assert len(summary["blocked"]) == 1
     assert json.loads(intake_repo.get(summary["blocked"][0])["status_reason"])["reason"] == "live_pause_ledger_timeout"
     assert len(summary["relayed"]) == 1 and relayed[0]["intent"]["side"] == "sell"
+
+
+# ---------------------------------------------------------------------------
+# CR r4: the align CLI must be able to finish every case the close alert sends it to
+# ---------------------------------------------------------------------------
+
+def _cr4_env(tmp_path: Path):
+    """12/14 closed with 1,000 shares @100; returns (close(day, hhmm, cash, positions, settlements), cli, conn)."""
+    cli = _load_tool_module("tools/live/live_position_align.py", "live_position_align_cr4")
+    ledger, store, conn = _sqlite_file_env(tmp_path / "cr4.sqlite")
+    cfg = _live_config(mode="live")
+    _insert_fill(
+        conn, intent_id="cr4-buy", leg_id="cr4-buy-leg", trade_date="2026-12-10",
+        symbol="2330", side="buy", lot_type="board_lot", filled_shares=1000, price=100.0,
+    )
+
+    def close(day: str, hhmm: str, cash: float, positions=(), settlements=()):
+        now = datetime.fromisoformat(f"{day}T{hhmm}:00+08:00")
+        ledger._now = lambda: now
+        return runner.run_live_daily_snapshot(
+            business_date=day, now=now, env={}, kv_json=_kv_reader(cfg), read_holiday=lambda _k: None,
+            ledger=ledger, has_live_orders=lambda: True,
+            observation=_obs(day, cash, list(positions), settlements=list(settlements)),
+            marks={sym: _mark(day, 100.0) for sym, _ in positions},
+            alert_store=store, alert_sender=lambda _p: True,
+        )
+
+    def run(*args: str):
+        return cli.run_cli([
+            "--business-date", "2026-12-15", "--account-scope", SCOPE, "--wei-approval-text", "Wei 核准",
+            "--sqlite-path", str(tmp_path / "cr4.sqlite"), "--apply", *args,
+        ])
+
+    assert close("2026-12-14", "14:05", 100_000.0, [("2330", 1000)])["status"] == "ok"
+    return close, run, conn
+
+
+def test_cr_r4_prior_day_leg_without_share_diff_is_settled_by_cli_then_closes(tmp_path: Path):
+    close, run, conn = _cr4_env(tmp_path)
+    _insert_fill(
+        conn, intent_id="cr4-open", leg_id="cr4-open-leg", trade_date="2026-12-14",
+        symbol="2330", side="sell", lot_type="odd_lot", filled_shares=0, price=100.0,
+    )
+    conn.execute(
+        "UPDATE broker_execution_legs SET status='ACKNOWLEDGED', requested_shares=100, broker_order_id='BO-9' "
+        "WHERE leg_id='cr4-open-leg'"
+    )
+    conn.commit()
+    blocked = close("2026-12-15", "14:05", 100_000.0, [("2330", 1000)])
+    assert blocked["reason"] == "live_ledger_unreconciled_prior_day_legs"
+
+    base = ("--kind", "reconciliation", "--symbol", "2330", "--evidence-sha256", "5" * 64)
+    # Shares that do not match the ledger are never settled this way.
+    assert run(*base, "--expected-delta-shares", "0", "--broker-shares", "900")[0] == 1
+    assert run(*base, "--expected-delta-shares", "-100", "--broker-shares", "900")[0] == 2
+    code, out = run(*base, "--expected-delta-shares", "0", "--broker-shares", "1000")
+    assert code == 0 and [leg["leg_id"] for leg in out["resolved_prior_day_legs"]] == ["cr4-open-leg"]
+    assert close("2026-12-15", "14:30", 100_000.0, [("2330", 1000)])["status"] == "ok"
+
+
+def test_cr_r4_mistyped_proceeds_are_corrected_append_only_then_closes(tmp_path: Path):
+    close, run, conn = _cr4_env(tmp_path)
+    base = ("--kind", "manual_sell", "--symbol", "2330", "--broker-shares", "0", "--evidence-sha256", "6" * 64)
+    code, wrong = run(*base, "--expected-delta-shares", "-1000", "--net-proceeds-twd", "995580")
+    assert code == 0
+    sett = [("2026-12-17", 99_558.0)]
+    assert close("2026-12-15", "14:05", 100_000.0, settlements=sett)["reason"] == "live_ledger_cash_reconciliation_mismatch"
+
+    fix = (*base, "--expected-delta-shares", "0", "--net-proceeds-twd", "99558")
+    assert run(*fix, "--supersedes-alignment-id", "align-unknown")[1]["reason"] == "alignment_supersedes_target_invalid"
+    code, out = run(*fix, "--supersedes-alignment-id", wrong["alignment_id"])
+    assert code == 0 and out["applied"] is True and out["adjustments"] == []
+    assert run(*fix, "--supersedes-alignment-id", wrong["alignment_id"])[1]["idempotent_replay"] is True
+
+    done = close("2026-12-15", "14:30", 100_000.0, settlements=sett)
+    assert done["status"] == "ok" and done["reconciliation"]["manual_sell_proceeds_twd"] == 99_558.0
+    # The wrong row stays: append-only.
+    assert conn.execute(
+        "SELECT COUNT(*) FROM broker_execution_events WHERE source='broker_holdings_alignment'"
+    ).fetchone()[0] == 2
+
+
+def test_cr_r4_one_statement_covers_two_manual_sells(tmp_path: Path):
+    close, run, conn = _cr4_env(tmp_path)
+    _insert_fill(
+        conn, intent_id="cr4-b2", leg_id="cr4-b2-leg", trade_date="2026-12-10",
+        symbol="2454", side="buy", lot_type="board_lot", filled_shares=1000, price=100.0,
+    )
+    for symbol in ("2330", "2454"):
+        code, out = run(
+            "--kind", "manual_sell", "--symbol", symbol, "--expected-delta-shares", "-1000", "--broker-shares", "0",
+            "--net-proceeds-twd", "99558", "--evidence-sha256", "7" * 64,
+        )
+        assert code == 0 and out["applied"] is True
+    done = close("2026-12-15", "14:30", 100_000.0, settlements=[("2026-12-17", 199_116.0)])
+    assert done["status"] == "ok" and done["reconciliation"]["manual_sell_proceeds_twd"] == 199_116.0
+
+
+def test_cr_r4_align_cli_requires_account_scope_for_real_target():
+    cli = _load_tool_module("tools/live/live_position_align.py", "live_position_align_cr4_scope")
+    code, out = cli.run_cli([
+        "--target", "d1", "--kind", "manual_sell", "--symbol", "2330", "--expected-delta-shares", "-1000",
+        "--broker-holdings", "{}", "--net-proceeds-twd", "99558", "--business-date", "2026-12-15",
+        "--wei-approval-text", "Wei 核准", "--evidence-sha256", "8" * 64, "--apply",
+    ])
+    assert code == 2 and out["reason"] == "live_position_align_account_scope_required"
+
+
+def test_cr_r4_d1_guards_hold_between_check_and_insert(tmp_path: Path):
+    """D1 has no lock: a write landing after the pre-check but before the INSERT must still lose."""
+    def confirm(ledger):
+        ledger.record_corporate_action_confirmation(
+            confirmation_id="cr4-ca", account_scope=SCOPE, business_date="2026-12-15", symbol="2330",
+            event_type="stock_dividend", wei_approval_text="Wei 核准", evidence_sha256=EVIDENCE,
+        )
+
+    def align(ledger):
+        ledger.record_position_alignment(
+            account_scope=SCOPE, business_date="2026-12-15", broker_holdings={}, actor="m1-c", reason="manual sell",
+            request_id="cr4-race", evidence_sha256=EVIDENCE, alignment_kind="manual_sell", net_proceeds_twd=99_558.0,
+        )
+
+    def snap():
+        return ll.build_daily_snapshot(
+            observation=_obs("2026-12-15", 100_000.0), business_date="2026-12-15", marks={}, net_external_flow=0.0,
+            previous=None, session_close=SEED_CONFIG["session"],
+        )
+
+    def inject_before(ledger, marker, action):
+        real, fired = ledger._execute, []
+
+        def execute(sql, params, timeout):
+            if marker in sql and not fired:
+                fired.append(True)
+                action(ledger)
+            return real(sql, params, timeout)
+        ledger._execute = execute
+
+    for late_write in (confirm, align):
+        ledger, _, conn = _sqlite_env()
+        _insert_fill(conn, intent_id="g-buy", leg_id="g-leg", trade_date="2026-12-10", symbol="2330", side="buy",
+                     lot_type="board_lot", filled_shares=1000, price=100.0)
+        inject_before(ledger, "INSERT INTO live_daily_snapshots_v1", late_write)
+        with pytest.raises(RuntimeError, match="live_snapshot_flow_changed"):
+            ledger.append_snapshot(snap())
+
+    # Reverse order: the day closes after the alignment's own closed-day pre-check.
+    ledger, _, conn = _sqlite_env()
+    _insert_fill(conn, intent_id="g-buy", leg_id="g-leg", trade_date="2026-12-10", symbol="2330", side="buy",
+                 lot_type="board_lot", filled_shares=1000, price=100.0)
+    inject_before(ledger, "INSERT INTO broker_execution_events", lambda led: led.append_snapshot(snap()))
+    with pytest.raises(ValueError, match="live_position_alignment_date_already_closed"):
+        align(ledger)
+    assert ledger.list_position_alignments(SCOPE, "2026-12-15") == []
+
+
+@pytest.mark.parametrize("eligible,settled,ok", [(True, -434.0, True), (True, -584.0, False), (False, -584.0, True), (False, -434.0, False)])
+def test_cr_r4_day_trade_setting_reaches_the_daily_close(eligible: bool, settled: float, ok: bool):
+    ledger, store, conn = _sqlite_env()
+    _seed_snapshot(ledger, "2026-12-14", 500_000.0, prev=None, flow=500_000.0)
+    for side in ("buy", "sell"):
+        _insert_fill(conn, intent_id=f"dt-{side}", leg_id=f"dt-{side}", trade_date="2026-12-15", symbol="2330",
+                     side=side, lot_type="board_lot", filled_shares=1000, price=100.0)
+    res = runner.run_live_daily_snapshot(
+        business_date="2026-12-15", now=datetime(2026, 12, 15, 14, 5, tzinfo=TW), env={},
+        kv_json=_kv_reader({**_live_config(mode="live"), "day_trade_eligible_account": eligible}),
+        read_holiday=lambda _k: None, ledger=ledger, has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 500_000.0, settlements=[("2026-12-17", settled)]), marks={},
+        alert_store=store, alert_sender=lambda _p: True,
+    )
+    assert (res["status"] == "ok") is ok, res["reason"]

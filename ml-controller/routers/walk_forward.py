@@ -5173,6 +5173,14 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
         }
         if req.expected_cohort_id:
             env_overrides["OOF_MATERIALIZE_EXPECTED_COHORT_ID"] = req.expected_cohort_id
+        if cadence == "monthly" and req.model_profile_schema_version == R33_PROFILE:
+            # Card #968 F1: propagate normalized 4-env parity snapshot to the Cloud Run Job so any
+            # divergence between controller service and active8-oof-materialize fails closed before prep/training.
+            from services.r33_roster_selection import (
+                EXPECTED_R33_ENV_VAR,
+                serialize_expected_r33_env,
+            )
+            env_overrides[EXPECTED_R33_ENV_VAR] = serialize_expected_r33_env()
         from services.external_producer import load_cohort_dispatch, resolve_persisted_producers
 
         pre_oof = req.oof_producer

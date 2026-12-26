@@ -150,28 +150,15 @@ def _s9_cohort(
 # ==============================================================================
 
 
-def test_part_a_empty_env_replays_s9_identically_with_zero_behavior_change(monkeypatch):
-    """Empty R33_SELECTION_EXCLUDED produces identical 9-model selection and receipt (aside from new fields)."""
+def test_part_a_empty_env_replays_s9_identically_with_real_dedup_and_stepwise(monkeypatch):
+    """Empty R33_SELECTION_EXCLUDED with REAL per_model_gate + REAL dedup_select + REAL stepwise_select
+    produces exact parity with direct baseline pipeline (Suggestion #4 — no fake stepwise stub)."""
     monkeypatch.delenv("R33_SELECTION_EXCLUDED", raising=False)
+    monkeypatch.delenv("R33_ROSTER_DEDUP_DISABLED", raising=False)
     oof, att, pool, _ = _s9_cohort(extra_models={"LightGBM": "invert", "TabM": "invert"})
     candidates = list(roster.R33_CANDIDATE_MODELS)
     seed = sel.selection_seed("12" * 32)
     serving = {"ensemble_artifact_id": "ens-dec", "model_order": list(S9)}
-
-    # Stub stepwise to identity so all 9 orthogonal S9 passers are deterministically selected.
-    monkeypatch.setattr(
-        sel,
-        "stepwise_select",
-        lambda *, oof, pool_by_date, passers, round_trip_cost, max_rounds=30, start=None: {
-            "start": list(passers if start is None else start),
-            "candidates": list(passers),
-            "final": list(passers if start is None else start),
-            "steps": [],
-            "rounds": [],
-            "stop_reason": "no_qualifying_move",
-            "evaluated_sets": 0,
-        },
-    )
 
     assert sel.parse_selection_excluded() == ()
     rec_default = sel.select_roster(
@@ -183,12 +170,32 @@ def test_part_a_empty_env_replays_s9_identically_with_zero_behavior_change(monke
         round_trip_cost=0.00585, seed=seed, serving=serving, selection_excluded=(),
     )
 
+    # Independent baseline using the raw primitives (no selection_excluded plumbing):
+    folds = sel._folds(oof, att)
+    passed_base, gate_base = sel.per_model_gate(
+        oof=oof, pool_by_date=pool, attestations=att,
+        candidates=list(roster.r33_slot_order(candidates)),
+        folds=folds, rng=np.random.default_rng(seed),
+    )
+    dedup_kept_base, _ = sel.dedup_select(
+        oof=oof, pool_by_date=pool, passers=passed_base,
+        gate_models=gate_base["models"], folds=folds,
+    )
+    stepwise_base = sel.stepwise_select(
+        oof=oof, pool_by_date=pool, passers=dedup_kept_base, round_trip_cost=0.00585,
+    )
+
     assert rec_default["status"] == "selected"
-    assert rec_default["selected"] == list(S9)
+    assert rec_default["passed_per_model"] == list(S9) == passed_base
+    assert rec_default["dedup"]["applied"] is True and rec_default["dedup"]["kept"] == list(S9) == dedup_kept_base
+    assert rec_default["stepwise"]["final"] == stepwise_base["final"]
+    assert rec_default["selected"] == stepwise_base["final"] == list(S9)
     assert len(rec_default["selected"]) == 9
     assert rec_default["selection_excluded"] == []
     assert rec_default["selection_excluded_reason"] is None
     assert json.dumps(rec_default, sort_keys=True) == json.dumps(rec_empty, sort_keys=True)
+    # Worker evidence shape and bytes remain identical when env is empty
+    assert json.dumps(sel.evidence(rec_default), sort_keys=True) == json.dumps(sel.evidence(rec_empty), sort_keys=True)
 
 
 @pytest.mark.parametrize("excluded_member", ["ExtraTrees_MKT18", "ExtraTrees"])
@@ -893,7 +900,7 @@ def test_part_b_all_four_statuses_and_alerting_and_nonblocking_errors_in_lifecyc
     assert res3_rerun["incumbent_health"]["status"] == "new_blocked_incumbent_failing"
     assert len(alerts) == 1
 
-    # ---- Status 4a: unavailable due to compute error -> monthly lifecycle STILL succeeds! ----
+    # ---- Status 4a: unavailable due to transient compute error -> NOT permanently sealed on GCS, lifecycle succeeds, rerun recomputes cleanly (Suggestion #2) ----
     alerts.clear()
     bucket4a, _ = _wire_real_inputs(
         monkeypatch, oof_df=oof_ok, pool_map=pool_ok,
@@ -901,15 +908,23 @@ def test_part_b_all_four_statuses_and_alerting_and_nonblocking_errors_in_lifecyc
     )
     real_build_health = sel.build_incumbent_health
     monkeypatch.setattr(sel, "build_incumbent_health", lambda **kw: (_ for _ in ()).throw(RuntimeError("health_boom")))
-    res4a = _run(bucket4a, learning=ServingLearning(S9))
+    learning4a = ServingLearning(S9)
+    res4a = _run(bucket4a, learning=learning4a)
     monkeypatch.setattr(sel, "build_incumbent_health", real_build_health)
     assert res4a["status"] == "materialized"  # report error NEVER blocks monthly lifecycle!
     assert res4a["incumbent_health"]["status"] == "unavailable"
     assert res4a["incumbent_health"]["incumbent_healthy"] is None
+    assert res4a["incumbent_health"]["persisted"] is False
     assert "RuntimeError:health_boom" in res4a["incumbent_health"]["reason"]
-    doc4a = json.loads(bucket4a.store["r33/monthly_candidates/c-r33/incumbent_health.json"])
-    assert doc4a["status"] == "unavailable" and doc4a["incumbent_healthy"] is None
+    assert "r33/monthly_candidates/c-r33/incumbent_health.json" not in bucket4a.store
     assert alerts == []
+
+    # Rerun after transient error clears recomputes and seals incumbent_health.json cleanly
+    res4a_retry = _run(bucket4a, learning=learning4a)
+    assert res4a_retry["status"] == "materialized"
+    assert res4a_retry["incumbent_health"]["status"] == "new_ok"
+    assert res4a_retry["incumbent_health"]["persisted"] is True
+    assert "r33/monthly_candidates/c-r33/incumbent_health.json" in bucket4a.store
 
     # ---- Status 4b: unavailable when serving_at_selection is missing (None) ----
     bucket4b, _ = _wire_real_inputs(
@@ -999,3 +1014,382 @@ def test_part_b_no_candidate_passed_produces_clean_empty_pairwise_and_unavailabl
         sel.build_incumbent_health(
             oof=oof_missing, pool_by_date=pool, selection=fake_fail_receipt, round_trip_cost=0.00585,
         )
+
+
+# ==============================================================================
+# CR r2 Mandatory Fixes: F1 (4-env parity), F2 (callback/log alert), F3 (300s budget)
+# ==============================================================================
+
+
+def test_f1_service_job_four_env_parity_guard_and_research_arms_exclusion(monkeypatch):
+    """F1:
+    1. Exact 4-env tuple strictly excludes R33_RESEARCH_ARMS_DISABLED (Job-only in prod).
+    2. Service `_resolve_and_dispatch_oof_lifecycle_sync` injects `OOF_MATERIALIZE_EXPECTED_R33_ENV`
+       for monthly + R33_PROFILE (NOT for daily).
+    3. Service-only set, Job-only set, both set differently -> ALL 3 fail closed BEFORE prep and
+       BEFORE `walk_forward_run` (0 calls) with `r33_env_mismatch:<ENV>`, never overwriting Job env.
+    4. Both equal (with whitespace trimming) or both empty -> passes cleanly.
+    5. Manual direct Job run (no `OOF_MATERIALIZE_EXPECTED_R33_ENV`) -> skips comparison cleanly.
+    6. `R33_RESEARCH_ARMS_DISABLED` differing between service & Job -> NEVER blocks!
+    """
+    import logging
+    import os
+    from types import SimpleNamespace
+    import oof_materialize_job_main as job_main
+    from services import cloud_run_jobs_client, trading_config_loader, walk_forward_retrain
+
+    assert sel.R33_SERVICE_JOB_PARITY_ENVS == (
+        "R33_SELECTION_EXCLUDED",
+        "R33_FAMILY_DISABLED",
+        "R33_OOF_CHALLENGER_MODELS",
+        "R33_OOF_CHALLENGERS_DISABLED",
+    )
+    assert "R33_RESEARCH_ARMS_DISABLED" not in sel.R33_SERVICE_JOB_PARITY_ENVS
+
+    # 1. Service injects OOF_MATERIALIZE_EXPECTED_R33_ENV on monthly + R33_PROFILE dispatch
+    captured_overrides: list[dict] = []
+
+    class _FakeJobsClient:
+        def __init__(self, job_name=None):
+            self.job_name = job_name
+        def run_job(self, env_overrides=None):
+            captured_overrides.append(dict(env_overrides or {}))
+            return SimpleNamespace(
+                execution_id="exec-1",
+                execution_name=f"projects/p/locations/r/jobs/{self.job_name}/executions/exec-1",
+            )
+
+    monkeypatch.setattr(cloud_run_jobs_client, "CloudRunJobsClient", _FakeJobsClient)
+    monkeypatch.setattr(
+        trading_config_loader,
+        "load_merged_trading_config_with_contract",
+        lambda: SimpleNamespace(config={}),
+    )
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: None)
+    monkeypatch.setattr(wf, "_pre_dispatch_completed_oof_lifecycle", lambda *a, **k: None)
+
+    for k in (*sel.R33_SERVICE_JOB_PARITY_ENVS, "R33_RESEARCH_ARMS_DISABLED"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("R33_SELECTION_EXCLUDED", " ExtraTrees_MKT18 ")
+    monkeypatch.setenv("R33_FAMILY_DISABLED", "ModernNCA")
+    # Service does NOT set R33_RESEARCH_ARMS_DISABLED (matches prod M1-c readback)
+
+    req_monthly = wf.OofLifecycleRequest(
+        cadence="monthly",
+        model_profile_schema_version=R33_PROFILE,
+        end_date="2027-01-03",
+    )
+    _, _, _, _, dispatched = wf._resolve_and_dispatch_oof_lifecycle_sync(
+        req_monthly,
+        cadence="monthly",
+        scheduler_ticket_id="",
+        scheduler_run_id="",
+        allow_pre_dispatch=True,
+    )
+    assert dispatched is not None and len(captured_overrides) == 1
+    expected_json = captured_overrides[0][sel.EXPECTED_R33_ENV_VAR]
+    parsed_expected = json.loads(expected_json)
+    assert parsed_expected == {
+        "R33_SELECTION_EXCLUDED": "ExtraTrees_MKT18",
+        "R33_FAMILY_DISABLED": "ModernNCA",
+        "R33_OOF_CHALLENGER_MODELS": "",
+        "R33_OOF_CHALLENGERS_DISABLED": "",
+    }
+    assert "R33_RESEARCH_ARMS_DISABLED" not in parsed_expected
+
+    # 2. Job side: verify mismatch blocks BEFORE prep AND BEFORE walk_forward_run (0 calls)
+    prep_calls: list[dict] = []
+    wf_calls: list[dict] = []
+
+    async def _never_prep(**kw):
+        prep_calls.append(kw)
+        return {"status": "ready"}
+
+    async def _never_wf_lifecycle(req):
+        wf_calls.append(req)
+        return {"status": "spawned", "cohort_id": "c-jan"}
+
+    from services import active8_prep_lifecycle
+    monkeypatch.setattr(active8_prep_lifecycle, "ensure_active8_daily_prep", _never_prep)
+    monkeypatch.setattr(wf, "run_walk_forward_oof_lifecycle", _never_wf_lifecycle)
+
+    callbacks: list[dict] = []
+    async def _capture_cb(payload):
+        callbacks.append(payload)
+    monkeypatch.setattr(job_main, "_callback_worker", _capture_cb)
+    monkeypatch.setenv("OOF_MATERIALIZE_MODE", "oof_lifecycle")
+    monkeypatch.setenv("OOF_MATERIALIZE_CADENCE", "monthly")
+    monkeypatch.setenv("OOF_MATERIALIZE_MODEL_PROFILE_SCHEMA", R33_PROFILE)
+    monkeypatch.setenv("OOF_MATERIALIZE_END_DATE", "2027-01-03")
+    monkeypatch.setenv("OOF_MATERIALIZE_RUN_ID", "run-f1")
+    monkeypatch.delenv("OOF_MATERIALIZE_SCHEDULER_TICKET_ID", raising=False)
+    monkeypatch.delenv("OOF_MATERIALIZE_SCHEDULER_RUN_ID", raising=False)
+
+    # Case A: Service-only set (e.g. typo on service, Job has empty env) -> MUST FAIL before prep/training!
+    for k in sel.R33_SERVICE_JOB_PARITY_ENVS:
+        monkeypatch.delenv(k, raising=False)
+    svc_only_json = json.dumps({
+        "R33_SELECTION_EXCLUDED": "TYPO_NOT_A_MODEL",
+        "R33_FAMILY_DISABLED": "",
+        "R33_OOF_CHALLENGER_MODELS": "",
+        "R33_OOF_CHALLENGERS_DISABLED": "",
+    })
+    monkeypatch.setenv(sel.EXPECTED_R33_ENV_VAR, svc_only_json)
+    assert asyncio.run(job_main._run()) == 1
+    assert "r33_env_mismatch:R33_SELECTION_EXCLUDED" in callbacks[-1]["error"]
+    assert prep_calls == [] and wf_calls == []
+    assert os.environ.get("R33_SELECTION_EXCLUDED") is None  # NEVER overwrote Job env!
+
+    # Case B: Job-only set (service empty, Job disables family) -> MUST FAIL before prep/training!
+    monkeypatch.setenv("R33_FAMILY_DISABLED", "ExtraTrees")
+    empty_svc_json = sel.serialize_expected_r33_env({})
+    monkeypatch.setenv(sel.EXPECTED_R33_ENV_VAR, empty_svc_json)
+    assert asyncio.run(job_main._run()) == 1
+    assert "r33_env_mismatch:R33_FAMILY_DISABLED" in callbacks[-1]["error"]
+    assert prep_calls == [] and wf_calls == []
+    assert os.environ.get("R33_FAMILY_DISABLED") == "ExtraTrees"  # NEVER overwrote Job env!
+
+    # Case C: Both set differently (challenger override / kill switch) -> MUST FAIL naming both envs!
+    monkeypatch.setenv("R33_FAMILY_DISABLED", "ModernNCA")
+    monkeypatch.setenv("R33_OOF_CHALLENGER_MODELS", "lgbm_mkt0")
+    monkeypatch.setenv("R33_OOF_CHALLENGERS_DISABLED", "1")
+    diff_svc_json = json.dumps({
+        "R33_SELECTION_EXCLUDED": "",
+        "R33_FAMILY_DISABLED": "ModernNCA",
+        "R33_OOF_CHALLENGER_MODELS": "et_mkt9",
+        "R33_OOF_CHALLENGERS_DISABLED": "0",
+    })
+    monkeypatch.setenv(sel.EXPECTED_R33_ENV_VAR, diff_svc_json)
+    assert asyncio.run(job_main._run()) == 1
+    assert "r33_env_mismatch:R33_OOF_CHALLENGER_MODELS,R33_OOF_CHALLENGERS_DISABLED" in callbacks[-1]["error"]
+    assert prep_calls == [] and wf_calls == []
+
+    # Case D: Malformed JSON -> fail-closed
+    monkeypatch.setenv(sel.EXPECTED_R33_ENV_VAR, "{not-json")
+    assert asyncio.run(job_main._run()) == 1
+    assert "r33_env_mismatch:malformed_expected_json" in callbacks[-1]["error"]
+    assert prep_calls == [] and wf_calls == []
+
+    # Case E: Both equal (with whitespace trimming) AND Job has R33_RESEARCH_ARMS_DISABLED=1 (absent on service) -> PASSES!
+    for k in sel.R33_SERVICE_JOB_PARITY_ENVS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("R33_SELECTION_EXCLUDED", " ExtraTrees_MKT18 ")
+    monkeypatch.setenv("R33_FAMILY_DISABLED", "ModernNCA")
+    monkeypatch.setenv("R33_RESEARCH_ARMS_DISABLED", "1")  # Job-only in prod!
+    monkeypatch.setenv(sel.EXPECTED_R33_ENV_VAR, expected_json)
+    assert sel.verify_expected_r33_env()["matched"] is True
+    # Direct _execute_oof_lifecycle also runs cleanly (reaches prep & lifecycle)
+    async def _ok_exec(**kw):
+        return {"status": "spawned", "cohort_id": "c-jan"}
+    monkeypatch.setattr(job_main, "_execute_lifecycle", _ok_exec)
+    assert asyncio.run(job_main._run()) == 0
+    assert callbacks[-1]["status"] == "triggered"
+
+    # Case F: Both empty -> PASSES!
+    for k in sel.R33_SERVICE_JOB_PARITY_ENVS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv(sel.EXPECTED_R33_ENV_VAR, empty_svc_json)
+    assert sel.verify_expected_r33_env()["matched"] is True
+    assert asyncio.run(job_main._run()) == 0
+
+    # Case G: Manual direct Job run (OOF_MATERIALIZE_EXPECTED_R33_ENV absent) -> skips cleanly even with non-empty Job env!
+    monkeypatch.delenv(sel.EXPECTED_R33_ENV_VAR, raising=False)
+    monkeypatch.setenv("R33_SELECTION_EXCLUDED", "ExtraTrees_MKT18")
+    assert sel.verify_expected_r33_env() == {"checked": False, "reason": "expected_r33_env_absent"}
+    assert asyncio.run(job_main._run()) == 0
+
+
+def test_f2_incumbent_health_surfaces_in_job_summary_callback_and_warns_without_webhook(monkeypatch, caplog):
+    """F2: Without DISCORD_WEBHOOK_URL (prod state verified by M1-c):
+    - `_send_incumbent_health_alert` logs WARNING (never silent debug) and returns False.
+    - `oof_materialize_job_main._summary` and callback `metadata['incumbent_health']` surface
+      both `new_blocked_incumbent_failing` and `unavailable` so Worker ops records see them.
+    """
+    import logging
+    import oof_materialize_job_main as job_main
+
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv(sel.EXPECTED_R33_ENV_VAR, raising=False)
+
+    with caplog.at_level(logging.WARNING, logger="services.r33_monthly_lifecycle"):
+        sent = life._send_incumbent_health_alert("r33-incumbent-health", "cohort=c-jan status=new_blocked_incumbent_failing")
+    assert sent is False
+    assert any("ALERT NOT DELIVERED" in rec.message and "new_blocked_incumbent_failing" in rec.message for rec in caplog.records)
+
+    callbacks: list[dict] = []
+    async def _capture_cb(payload):
+        callbacks.append(payload)
+
+    monkeypatch.setattr(job_main, "_callback_worker", _capture_cb)
+    monkeypatch.setenv("OOF_MATERIALIZE_MODE", "oof_lifecycle")
+    monkeypatch.setenv("OOF_MATERIALIZE_CADENCE", "monthly")
+    monkeypatch.setenv("OOF_MATERIALIZE_END_DATE", "2027-01-03")
+    monkeypatch.setenv("OOF_MATERIALIZE_RUN_ID", "run-f2")
+    monkeypatch.delenv("OOF_MATERIALIZE_SCHEDULER_TICKET_ID", raising=False)
+    monkeypatch.delenv("OOF_MATERIALIZE_SCHEDULER_RUN_ID", raising=False)
+
+    # 1. new_blocked_incumbent_failing -> error callback still carries incumbent_health in BOTH summary & metadata!
+    async def _exec_failing(**kw):
+        return {
+            "materialization_owner": "r33_monthly_candidate",
+            "status": "failed",
+            "reason": "r33_roster_selection_fail_closed",
+            "cohort_id": "c-jan-fail",
+            "incumbent_health": {
+                "path": "r33/monthly_candidates/c-jan-fail/incumbent_health.json",
+                "checksum": "a" * 64,
+                "status": "new_blocked_incumbent_failing",
+                "incumbent_healthy": False,
+                "reason": None,
+                "alert_triggered": True,
+                "alert_sent": False,
+                "report_only": True,
+            },
+        }
+    monkeypatch.setattr(job_main, "_execute_lifecycle", _exec_failing)
+    assert asyncio.run(job_main._run()) == 1
+    cb_fail = callbacks[-1]
+    assert "incumbent_health=new_blocked_incumbent_failing" in cb_fail["summary"]
+    assert "incumbent_healthy=false" in cb_fail["summary"]
+    assert cb_fail["metadata"]["incumbent_health"]["status"] == "new_blocked_incumbent_failing"
+    assert cb_fail["metadata"]["incumbent_health"]["incumbent_healthy"] is False
+    assert cb_fail["metadata"]["incumbent_health"]["alert_triggered"] is True
+    assert cb_fail["metadata"]["incumbent_health"]["alert_sent"] is False
+
+    # 2. unavailable (e.g. 300s timeout) -> success callback carries incumbent_health status & reason in BOTH summary & metadata!
+    async def _exec_unavail(**kw):
+        return {
+            "materialization_owner": "r33_monthly_candidate",
+            "status": "materialized",
+            "cohort_id": "c-jan-ok",
+            "r33_candidate_bundle": {"status": "sealed", "checksum": "b" * 64},
+            "calendar": {"mature_max_date": "2026-12-31"},
+            "physical_prediction_coverage": {"max_date": "2026-12-31"},
+            "incumbent_health": {
+                "path": "r33/monthly_candidates/c-jan-ok/incumbent_health.json",
+                "checksum": None,
+                "persisted": False,
+                "status": "unavailable",
+                "incumbent_healthy": None,
+                "reason": "incumbent_health_timeout",
+                "elapsed_seconds": 301.25,
+                "alert_triggered": False,
+                "alert_sent": False,
+                "report_only": True,
+            },
+        }
+    monkeypatch.setattr(job_main, "_execute_lifecycle", _exec_unavail)
+    assert asyncio.run(job_main._run()) == 0
+    cb_unavail = callbacks[-1]
+    assert "incumbent_health=unavailable" in cb_unavail["summary"]
+    assert "incumbent_healthy=null" in cb_unavail["summary"]
+    assert "incumbent_health_reason=incumbent_health_timeout" in cb_unavail["summary"]
+    assert cb_unavail["metadata"]["incumbent_health"]["status"] == "unavailable"
+    assert cb_unavail["metadata"]["incumbent_health"]["incumbent_healthy"] is None
+    assert cb_unavail["metadata"]["incumbent_health"]["reason"] == "incumbent_health_timeout"
+    assert cb_unavail["metadata"]["incumbent_health"]["elapsed_seconds"] == 301.25
+
+
+def test_f3_incumbent_health_300s_time_budget_aborts_cleanly_without_sealing_or_blocking_full_fit(monkeypatch, caplog):
+    """F3: 5-minute (300s) time budget on incumbent health check:
+    - Default budget is 300.0s in both r33_roster_selection and r33_monthly_lifecycle.
+    - Deterministic fake clock crossing 300s inside stepwise raises IncumbentHealthTimeoutError.
+    - Inside run_r33_monthly_lifecycle, timeout produces status='unavailable', incumbent_healthy=None,
+      reason='incumbent_health_timeout', logs WARNING, does NOT seal incumbent_health.json on GCS,
+      and proceeds immediately to full-fit & sealed bundle.json!
+    """
+    import logging
+    from test_r33_monthly_lifecycle import (
+        Bucket,
+        Learning,
+        _patch_lifecycle,
+        _registry_with_metadata,
+        _run,
+    )
+
+    assert sel.INCUMBENT_HEALTH_MAX_SECONDS == 300.0
+    assert life.INCUMBENT_HEALTH_MAX_SECONDS == 300.0
+
+    oof, att, pool, _ = _s9_cohort(extra_models={"LightGBM": "strong"})
+    serving = {"ensemble_artifact_id": "ens-dec", "model_order": list(S9)}
+    receipt = sel.select_roster(
+        oof=oof, pool_by_date=pool, attestations=att, candidates=list(roster.R33_CANDIDATE_MODELS),
+        round_trip_cost=0.00585, seed=sel.selection_seed("f3" * 32), serving=serving,
+    )
+
+    # 1a. Direct build_incumbent_health timeout BEFORE _composite (tests _check_budget directly)
+    pre_ticks = iter([1000.0, 1301.0])
+    real_composite = sel._composite
+    monkeypatch.setattr(sel, "_composite", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should_not_run_composite_past_budget")))
+    try:
+        with pytest.raises(sel.IncumbentHealthTimeoutError) as pre_exc:
+            sel.build_incumbent_health(
+                oof=oof, pool_by_date=pool, selection=receipt, round_trip_cost=0.00585,
+                max_seconds=300.0, monotonic_fn=lambda: next(pre_ticks, 1400.0),
+            )
+    finally:
+        monkeypatch.setattr(sel, "_composite", real_composite)
+    assert pre_exc.value.elapsed_seconds >= 301.0
+
+    # 1b. Direct stepwise_select deadline check (proves stepwise itself aborts mid-search, not just post-stepwise)
+    sw_ticks = iter([1000.0, 1301.0])
+    with pytest.raises(TimeoutError, match="stepwise_deadline_exceeded"):
+        sel.stepwise_select(
+            oof=oof, pool_by_date=pool, passers=list(receipt["passed_per_model"]),
+            start=list(S9), round_trip_cost=0.00585,
+            deadline_monotonic=1300.0, monotonic_fn=lambda: next(sw_ticks, 1400.0),
+        )
+
+    # 1c. Direct build_incumbent_health timeout INSIDE stepwise_select
+    ticks = iter([1000.0, 1005.0, 1010.0, 1015.0, 1305.5, 1305.6, 1305.7])
+    def _fake_clock():
+        return next(ticks, 1400.0)
+
+    with pytest.raises(sel.IncumbentHealthTimeoutError) as exc_info:
+        sel.build_incumbent_health(
+            oof=oof, pool_by_date=pool, selection=receipt, round_trip_cost=0.00585,
+            max_seconds=300.0, monotonic_fn=_fake_clock,
+        )
+    assert exc_info.value.elapsed_seconds > 300.0
+    assert exc_info.value.max_seconds == 300.0
+
+    # 2. End-to-end inside run_r33_monthly_lifecycle: timeout -> unavailable (NOT sealed on GCS) + full-fit proceeds!
+    class ServingLearning(Learning):
+        def query(self, sql, params=None, *args, **kwargs):
+            if "active8_ensemble_pointer_v1" in sql:
+                return [{"artifact_id": "ens-live", "cohort_id": "c-dec", "training_run_id": "run-dec",
+                         "state": "production", "model_order": json.dumps(list(S9))}]
+            return super().query(sql, params, *args, **kwargs)
+
+    bucket = Bucket()
+    registry = _registry_with_metadata(bucket)
+    full_fit = {"status": "completed", "retry_required": False, "release_registry": registry}
+    calls, _ = _patch_lifecycle(monkeypatch, checks_status="pass", full_fit=full_fit, selected=list(roster.R33_MODELS))
+    from services import active8_oof_cohort_materializer as mat, r33_calibration_job
+    fam_rows = oof.filter(pl.col("model_name").is_in(list(roster.R33_MODELS))).to_dicts()
+    ch_rows = oof.filter(pl.col("model_name").is_in(list(roster.R33_CHALLENGER_MODELS))).to_dicts()
+    monkeypatch.setattr(mat, "load_oof_prediction_rows", lambda manifest, bucket: fam_rows)
+    monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: (ch_rows, {}))
+    monkeypatch.setattr(r33_calibration_job, "load_l2_pool", lambda q, start, end: (pool, {"days": len(pool)}))
+    monkeypatch.setattr(life, "load_raw_open_close", lambda bucket, prefix, start: (
+        pl.DataFrame({"date": ["2026-06-01"], "symbol": ["9999"], "open": [10.0], "close": [10.0]}), {"rows": 1}
+    ))
+
+    # Fake clock starts at 500.0, crosses 801.0 (> 300s) right when stepwise starts
+    lc_ticks = iter([500.0, 505.0, 510.0, 801.5, 801.6, 801.7])
+    monkeypatch.setattr(life, "INCUMBENT_HEALTH_MONOTONIC_FN", lambda: next(lc_ticks, 900.0))
+    monkeypatch.delenv("R33_SELECTION_EXCLUDED", raising=False)
+
+    with caplog.at_level(logging.WARNING, logger="services.r33_monthly_lifecycle"):
+        res = _run(bucket, learning=ServingLearning())
+
+    assert res["status"] == "materialized"
+    assert len(calls["dispatch"]) == 1  # full-fit proceeded immediately!
+    assert "r33/monthly_candidates/c-r33/bundle.json" in bucket.store
+    assert res["incumbent_health"]["status"] == "unavailable"
+    assert res["incumbent_health"]["incumbent_healthy"] is None
+    assert res["incumbent_health"]["reason"] == "incumbent_health_timeout"
+    assert res["incumbent_health"]["elapsed_seconds"] > 300.0
+    assert res["incumbent_health"]["persisted"] is False
+    assert "r33/monthly_candidates/c-r33/incumbent_health.json" not in bucket.store
+    assert any("timed out" in rec.message for rec in caplog.records)

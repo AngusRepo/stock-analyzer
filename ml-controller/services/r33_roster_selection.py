@@ -38,6 +38,7 @@ import json
 import math
 import numbers
 import os
+import time
 from typing import Any
 
 import numpy as np
@@ -58,14 +59,36 @@ DEDUP_SENSITIVITY = (0.85, 0.95)
 DEDUP_DISABLED_ENV = "R33_ROSTER_DEDUP_DISABLED"
 SELECTION_EXCLUDED_ENV = "R33_SELECTION_EXCLUDED"
 SELECTION_EXCLUDED_REASON = "screened_out_comparator_only"
+EXPECTED_R33_ENV_VAR = "OOF_MATERIALIZE_EXPECTED_R33_ENV"
+# Exact 4-env parity set between controller service and active8-oof-materialize Cloud Run Job
+# (Card #968 F1). STRICTLY excludes R33_RESEARCH_ARMS_DISABLED (Job-only per M1-c prod readback).
+R33_SERVICE_JOB_PARITY_ENVS: tuple[str, ...] = (
+    "R33_SELECTION_EXCLUDED",
+    "R33_FAMILY_DISABLED",
+    "R33_OOF_CHALLENGER_MODELS",
+    "R33_OOF_CHALLENGERS_DISABLED",
+)
 INCUMBENT_HEALTH_SCHEMA = "r33-incumbent-health-v1"
 INCUMBENT_HEALTH_PATH = "r33/monthly_candidates/{cohort_id}/incumbent_health.json"
+INCUMBENT_HEALTH_MAX_SECONDS = 300.0
+INCUMBENT_HEALTH_TIMEOUT_REASON = "incumbent_health_timeout"
 INCUMBENT_HEALTH_STATUSES = (
     "new_ok",
     "new_blocked_incumbent_ok",
     "new_blocked_incumbent_failing",
     "unavailable",
 )
+
+
+class IncumbentHealthTimeoutError(TimeoutError):
+    """Raised when monthly incumbent healthcheck exceeds its wall-clock budget (F3)."""
+
+    def __init__(self, elapsed_seconds: float, max_seconds: float):
+        self.elapsed_seconds = float(elapsed_seconds)
+        self.max_seconds = float(max_seconds)
+        super().__init__(
+            f"{INCUMBENT_HEALTH_TIMEOUT_REASON}:elapsed={self.elapsed_seconds:.2f}s>max={self.max_seconds:.2f}s"
+        )
 RULE = f"absolute-per-model-gate-then-{SELECTION_MODE}-then-bidirectional-stepwise-v3"
 # The gate (and so its RW bootstrap seed) is unchanged from v1: the seed stays keyed to the v1 rule name.
 GATE_RULE = "absolute-per-model-gate-v1"
@@ -428,25 +451,35 @@ def _qualifies(d_ic: dict, d_net: dict) -> bool:
 
 
 def stepwise_select(*, oof: pl.DataFrame, pool_by_date, passers, round_trip_cost: float,
-                    max_rounds: int = STEPWISE_MAX_ROUNDS, start=None) -> dict:
+                    max_rounds: int = STEPWISE_MAX_ROUNDS, start=None,
+                    deadline_monotonic: float | None = None, monotonic_fn=None) -> dict:
     """Bidirectional stepwise from S = start (default: passers) over the passers (rule() "stepwise");
     every evaluated move and every accepted step is recorded. When `start` is omitted (None), starts
-    at `passers` with identical behavior to the original signature."""
+    at `passers` with identical behavior to the original signature. Optional `deadline_monotonic`
+    aborts with TimeoutError once exceeded (used by F3 incumbent health time budget)."""
     from services.alpha_model_roster import r33_slot_order
     passers = list(r33_slot_order(passers))
     start_models = list(passers) if start is None else list(r33_slot_order(start))
     if not start_models:
         return dict(start=[], candidates=list(passers), final=[], steps=[], rounds=[],
                     stop_reason="not_evaluated_empty_start", evaluated_sets=0)
+    clock = time.monotonic if monotonic_fn is None else monotonic_fn
+
+    def _check_deadline() -> None:
+        if deadline_monotonic is not None and float(clock()) > deadline_monotonic:
+            raise TimeoutError("stepwise_deadline_exceeded")
+
     cache: dict[tuple, tuple[dict, dict]] = {}
 
     def series(models) -> tuple[dict, dict]:
         key = tuple(r33_slot_order(models))
         if key not in cache:
+            _check_deadline()
             cache[key] = composite_day_series(oof, pool_by_date, key, round_trip_cost)
         return cache[key]
 
     def evaluate(action: str, model: str, current: list[str]) -> dict:
+        _check_deadline()
         trial = [m for m in current if m != model] if action == "remove" else [*current, model]
         new, old = series(trial), series(current)
         d_ic, d_net = paired_difference(new[0], old[0]), paired_difference(new[1], old[1])
@@ -457,6 +490,7 @@ def stepwise_select(*, oof: pl.DataFrame, pool_by_date, passers, round_trip_cost
     seen = {tuple(current)}
     rounds, steps, stop_reason = [], [], "round_cap"
     for round_index in range(1, max_rounds + 1):
+        _check_deadline()
         changed = False
         record = dict(round=round_index, start=list(current), removals=[], additions=[], accepted=[])
         for action in ("remove", "add"):
@@ -799,6 +833,50 @@ def dedup_select(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], passer
 
 
 # ------------------------------------------------------------------------------------------------ selection_excluded
+def normalize_r33_env_snapshot(environ=None) -> dict[str, str]:
+    """Normalized snapshot of the 4 R33 service/Job parity env vars (unset -> '', stripped)."""
+    env = os.environ if environ is None else environ
+    return {key: str(env.get(key, "") or "").strip() for key in R33_SERVICE_JOB_PARITY_ENVS}
+
+
+def serialize_expected_r33_env(environ=None) -> str:
+    """Canonical JSON payload for OOF_MATERIALIZE_EXPECTED_R33_ENV (Card #968 F1)."""
+    return json.dumps(normalize_r33_env_snapshot(environ), sort_keys=True, separators=(",", ":"))
+
+
+def verify_expected_r33_env(expected_raw: str | None = None, *, environ=None) -> dict[str, Any]:
+    """Fail-closed 4-env parity check between controller service and active8-oof-materialize Job.
+
+    - Absent/empty OOF_MATERIALIZE_EXPECTED_R33_ENV (manual direct Job run) -> skipped without error.
+    - Malformed JSON or invalid keys/types -> raises ValueError('r33_env_mismatch:...').
+    - Any mismatch on the 4 parity envs -> raises ValueError('r33_env_mismatch:<comma-joined envs>').
+    - Never mutates or overwrites the Job's environment.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(EXPECTED_R33_ENV_VAR, "") if expected_raw is None else expected_raw
+    if raw is None or not str(raw).strip():
+        return {"checked": False, "reason": "expected_r33_env_absent"}
+    try:
+        parsed = json.loads(str(raw))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("r33_env_mismatch:malformed_expected_json") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("r33_env_mismatch:malformed_expected_json")
+    if set(parsed.keys()) != set(R33_SERVICE_JOB_PARITY_ENVS):
+        raise ValueError("r33_env_mismatch:invalid_expected_keys")
+    for key in R33_SERVICE_JOB_PARITY_ENVS:
+        if parsed[key] is not None and not isinstance(parsed[key], str):
+            raise ValueError(f"r33_env_mismatch:invalid_expected_value:{key}")
+    actual = normalize_r33_env_snapshot(env)
+    mismatched = [
+        key for key in R33_SERVICE_JOB_PARITY_ENVS
+        if actual[key] != str(parsed[key] or "").strip()
+    ]
+    if mismatched:
+        raise ValueError("r33_env_mismatch:" + ",".join(mismatched))
+    return {"checked": True, "matched": True, "env": actual}
+
+
 def parse_selection_excluded(raw: str | None = None) -> tuple[str, ...]:
     """Parse R33_SELECTION_EXCLUDED (Card #968 Part A).
 
@@ -1136,9 +1214,10 @@ def unavailable_incumbent_health(
     selection_status: str | None = None,
     incumbent_models=None,
     new_models=None,
+    elapsed_seconds: float | None = None,
 ) -> dict:
     """Canonical report-only unavailable payload: never treated as healthy (incumbent_healthy=None)."""
-    return _clean(dict(
+    payload = dict(
         schema_version=INCUMBENT_HEALTH_SCHEMA,
         report_only=True,
         cohort_id=cohort_id,
@@ -1162,7 +1241,10 @@ def unavailable_incumbent_health(
         pairwise_comparisons={},
         alert_triggered=False,
         alert_sent=False,
-    ))
+    )
+    if elapsed_seconds is not None:
+        payload["elapsed_seconds"] = round(max(0.0, float(elapsed_seconds)), 3)
+    return _clean(payload)
 
 
 def build_incumbent_health(
@@ -1178,10 +1260,14 @@ def build_incumbent_health(
     knowledge_cutoff_date: str | None = None,
     selection_receipt_path: str | None = None,
     selection_receipt_checksum: str | None = None,
+    max_seconds: float | None = INCUMBENT_HEALTH_MAX_SECONDS,
+    monotonic_fn=None,
 ) -> dict:
     """Monthly healthcheck of the live serving roster on this month's OOF (Card #968 Part B).
 
     Report-only: never alters roster selection, cutover verdict, or serving pointers.
+    Enforces a wall-clock time budget (`max_seconds`, default 300s / 5 min per F3) so worst-case
+    stepwise never delays full-fit into Cloud Run Job timeout.
     1. Per-member single-model gate status reused directly from `selection["gate"]["models"]`
        (never recomputed); members in `selection["selection_excluded"]` (read from receipt,
        never env) are flagged with `selection_excluded=True`.
@@ -1193,6 +1279,17 @@ def build_incumbent_health(
     5. One-line status: `new_ok` | `new_blocked_incumbent_ok` | `new_blocked_incumbent_failing`.
     """
     from services.alpha_model_roster import r33_slot_order, validate_r33_roster
+
+    clock = time.monotonic if monotonic_fn is None else monotonic_fn
+    started = float(clock())
+    budget = None if max_seconds is None else float(max_seconds)
+    deadline = None if budget is None else started + budget
+
+    def _check_budget() -> None:
+        if deadline is not None:
+            now = float(clock())
+            if now > deadline:
+                raise IncumbentHealthTimeoutError(now - started, budget)
 
     if not isinstance(selection, dict):
         raise ValueError("incumbent_health_selection_receipt_missing")
@@ -1280,6 +1377,7 @@ def build_incumbent_health(
             ))
 
     # 2. Full incumbent composite check via the exact same `_composite`.
+    _check_budget()
     incumbent_composite = _composite(oof, pool_by_date, incumbent_order, round_trip_cost)
     incumbent_ok = bool(incumbent_composite.get("passed") is True)
     incumbent_failed_checks = [
@@ -1289,6 +1387,7 @@ def build_incumbent_health(
 
     # 3. Stepwise starting from incumbent members that passed this month's per-model gate,
     #    using the exact same addable/removable candidate pool as formal stepwise.
+    _check_budget()
     passed_per_model_set = set(selection.get("passed_per_model") or [])
     incumbent_passers = [
         m for m in incumbent_order
@@ -1300,13 +1399,18 @@ def build_incumbent_health(
         formal_candidates = list(selection.get("passed_per_model") or [])
 
     if incumbent_passers:
-        incumbent_stepwise = stepwise_select(
-            oof=oof,
-            pool_by_date=pool_by_date,
-            passers=formal_candidates,
-            start=incumbent_passers,
-            round_trip_cost=round_trip_cost,
-        )
+        try:
+            incumbent_stepwise = stepwise_select(
+                oof=oof,
+                pool_by_date=pool_by_date,
+                passers=formal_candidates,
+                start=incumbent_passers,
+                round_trip_cost=round_trip_cost,
+                deadline_monotonic=deadline,
+                monotonic_fn=clock,
+            )
+        except TimeoutError as exc:
+            raise IncumbentHealthTimeoutError(float(clock()) - started, budget or 0.0) from exc
     else:
         incumbent_stepwise = dict(
             start=[],
@@ -1325,6 +1429,7 @@ def build_incumbent_health(
     def _series_for(models: list[str]) -> tuple[dict, dict]:
         key = tuple(r33_slot_order(models))
         if key not in series_cache:
+            _check_budget()
             series_cache[key] = composite_day_series(oof, pool_by_date, key, round_trip_cost)
         return series_cache[key]
 
@@ -1393,6 +1498,7 @@ def build_incumbent_health(
         status=health_status,
         incumbent_healthy=incumbent_ok,
         reason=None,
+        elapsed_seconds=round(max(0.0, float(clock()) - started), 3),
         round_trip_cost=float(round_trip_cost),
         incumbent_models=incumbent_order,
         new_models=new_models,

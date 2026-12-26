@@ -33,6 +33,8 @@ SELECTION_RECEIPT_SCHEMA = "r33-monthly-roster-selection-receipt-v1"
 BUNDLE_SCHEMA = "r33-monthly-candidate-bundle-v1"
 BUNDLE_PREFIX = "r33/monthly_candidates"
 INCUMBENT_HEALTH_ALERT_FN = None  # tests: callable(context, message) -> bool; prod calls discord_alert.alert_error
+INCUMBENT_HEALTH_MAX_SECONDS = 300.0  # F3: 5-minute wall-clock budget so incumbent healthcheck never delays full-fit into Job timeout
+INCUMBENT_HEALTH_MONOTONIC_FN = None  # tests: injectable monotonic clock for deterministic F3 timeout verification
 GATE_COST_OWNER = "trading:config.fees(buy_cost+sell_cost)"
 # The calibration's round trip (Wei 12/1): commission net of the broker discount, which is billed
 # in full and refunded at month end, so it is the economic cost, not what a fill is charged.
@@ -1007,13 +1009,29 @@ def evaluate_cross_env_full_fit_guard(
 
 
 def _send_incumbent_health_alert(context: str, message: str) -> bool:
-    """Report-only alert on `new_blocked_incumbent_failing`; never blocks monthly lifecycle."""
+    """Report-only alert on `new_blocked_incumbent_failing`; never blocks monthly lifecycle.
+
+    Keeps the Discord webhook call when configured, and always emits a loud WARNING when
+    delivery fails or no webhook is configured (Card #968 F2: prod has no DISCORD_WEBHOOK_URL).
+    """
     try:
         from services.discord_alert import alert_error
-        return bool(alert_error(context, message))
+        sent = bool(alert_error(context, message))
     except Exception:  # noqa: BLE001 - alert failure must never block monthly lifecycle
-        logger.warning("[r33_incumbent_health] discord alert failed for %s", context, exc_info=True)
+        logger.warning(
+            "[r33_incumbent_health] ALERT NOT DELIVERED (discord exception, context=%s): %s",
+            context,
+            message,
+            exc_info=True,
+        )
         return False
+    if not sent:
+        logger.warning(
+            "[r33_incumbent_health] ALERT NOT DELIVERED via Discord (webhook unset or rejected, context=%s): %s",
+            context,
+            message,
+        )
+    return sent
 
 
 def _materialize_incumbent_health(
@@ -1031,8 +1049,11 @@ def _materialize_incumbent_health(
 ) -> dict:
     """Produce write-once `incumbent_health.json` after roster selection (Card #968 Part B).
 
-    Report-only: any compute, alert, or GCS write failure produces `status="unavailable"`
-    (never treated as healthy) and never blocks the monthly lifecycle.
+    Report-only: any compute, timeout (F3 300s budget), alert, or GCS write failure produces
+    `status="unavailable"` (never treated as healthy) and never blocks the monthly lifecycle.
+    Transient failures (GCS read/write errors, compute exceptions, or timeouts) are surfaced in
+    the return summary / Job callback WITHOUT permanently sealing `unavailable` on GCS so a
+    subsequent rerun can recompute cleanly (CR Suggestion #2).
     """
     from services import r33_roster_selection
 
@@ -1051,9 +1072,11 @@ def _materialize_incumbent_health(
                 "report_only": True,
             }
     except Exception as exc:  # noqa: BLE001 - unreadable existing report must not block monthly lifecycle
+        logger.warning("[r33_incumbent_health] failed reading existing report cohort=%s: %s", cohort_id, exc)
         return {
             "path": health_blob.name,
             "checksum": None,
+            "persisted": False,
             "status": "unavailable",
             "incumbent_healthy": None,
             "reason": f"read_failed:{type(exc).__name__}:{str(exc)[:200]}",
@@ -1095,6 +1118,8 @@ def _materialize_incumbent_health(
                 knowledge_cutoff_date=as_of,
                 selection_receipt_path=selection_path,
                 selection_receipt_checksum=selection_checksum,
+                max_seconds=INCUMBENT_HEALTH_MAX_SECONDS,
+                monotonic_fn=INCUMBENT_HEALTH_MONOTONIC_FN,
             )
             if health.get("status") == "new_blocked_incumbent_failing":
                 alert_fn = INCUMBENT_HEALTH_ALERT_FN or _send_incumbent_health_alert
@@ -1104,14 +1129,54 @@ def _materialize_incumbent_health(
                     f"incumbent_models={health.get('incumbent_models')} "
                     f"incumbent_failed_checks={health.get('incumbent_failed_checks')}"
                 )
+                logger.warning("[r33_incumbent_health] %s", msg)
                 try:
                     sent = bool(alert_fn("r33-incumbent-health", msg))
                 except Exception:  # noqa: BLE001 - alert failure must never block monthly lifecycle
-                    logger.warning("[r33_incumbent_health] alert callback raised", exc_info=True)
+                    logger.warning("[r33_incumbent_health] alert callback raised for cohort=%s", cohort_id, exc_info=True)
                     sent = False
                 health["alert_triggered"] = True
                 health["alert_sent"] = sent
+        except r33_roster_selection.IncumbentHealthTimeoutError as exc:
+            logger.warning(
+                "[r33_incumbent_health] cohort=%s timed out (elapsed=%.2fs > max=%.2fs); "
+                "marking unavailable without sealing so full-fit proceeds",
+                cohort_id,
+                exc.elapsed_seconds,
+                exc.max_seconds,
+            )
+            health = r33_roster_selection.unavailable_incumbent_health(
+                reason=r33_roster_selection.INCUMBENT_HEALTH_TIMEOUT_REASON,
+                cohort_id=cohort_id,
+                manifest_checksum=manifest.get("manifest_checksum"),
+                knowledge_cutoff_date=as_of,
+                selection_receipt_path=selection_path,
+                selection_receipt_checksum=selection_checksum,
+                selection_status=selection.get("status"),
+                incumbent_models=serving_models,
+                new_models=selection.get("selected"),
+                elapsed_seconds=exc.elapsed_seconds,
+            )
+            return {
+                "path": health_blob.name,
+                "checksum": None,
+                "persisted": False,
+                "status": health.get("status"),
+                "incumbent_healthy": None,
+                "reason": health.get("reason"),
+                "elapsed_seconds": health.get("elapsed_seconds"),
+                "alert_triggered": False,
+                "alert_sent": False,
+                "report_only": True,
+            }
         except Exception as exc:  # noqa: BLE001 - report-only: never block monthly lifecycle
+            logger.warning(
+                "[r33_incumbent_health] cohort=%s healthcheck failed (%s: %s); "
+                "marking unavailable without sealing so rerun can recompute",
+                cohort_id,
+                type(exc).__name__,
+                str(exc)[:300],
+            )
             health = r33_roster_selection.unavailable_incumbent_health(
                 reason=f"{type(exc).__name__}:{str(exc)[:300]}",
                 cohort_id=cohort_id,
@@ -1123,13 +1188,26 @@ def _materialize_incumbent_health(
                 incumbent_models=serving_models,
                 new_models=selection.get("selected"),
             )
+            return {
+                "path": health_blob.name,
+                "checksum": None,
+                "persisted": False,
+                "status": health.get("status"),
+                "incumbent_healthy": None,
+                "reason": health.get("reason"),
+                "alert_triggered": False,
+                "alert_sent": False,
+                "report_only": True,
+            }
 
     try:
         health, health_checksum = _write_once(health_blob, health)
     except Exception as exc:  # noqa: BLE001 - report-only: GCS write error must never block monthly lifecycle
+        logger.warning("[r33_incumbent_health] GCS write failed for cohort=%s: %s", cohort_id, exc)
         return {
             "path": health_blob.name,
             "checksum": None,
+            "persisted": False,
             "status": "unavailable",
             "incumbent_healthy": None,
             "reason": f"write_failed:{type(exc).__name__}:{str(exc)[:200]}",
@@ -1140,6 +1218,7 @@ def _materialize_incumbent_health(
     return {
         "path": health_blob.name,
         "checksum": health_checksum,
+        "persisted": True,
         "status": health.get("status"),
         "incumbent_healthy": health.get("incumbent_healthy"),
         "reason": health.get("reason"),

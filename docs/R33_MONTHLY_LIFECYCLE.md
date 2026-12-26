@@ -17,6 +17,16 @@
     - **`R33_FAMILY_DISABLED=ModernNCA,MASTER`**（兩者皆 no-go，扣掉以上 4 個，保留 16 個）：
       `lgbm_mkt0,et_mkt0,et_mkt9,et_mkt16,tabm_mkt9,et_mkt18,et_mkt16o,et_mkt18o,lgbm_noetf,lgbm_notech,lgbm_chipfund,lgbm_h20,lgbm_notech_mkt16o,lgbm_chipfund_mkt16o,lgbm_h20_mkt16o,lgbm_noetf_crash`
   - **禁止在 cohort 執行中途切換 env**：`cohort_id` 每次非 continuation 呼叫都依當下 `R33_FAMILY_DISABLED` 重算 tag；中途修改會產生新的 `cohort_id` 並重新派訓。依 SPEC §8，僅允許於 1 月月訓 trigger 之前修改（進行中的 `continuation_only` 輪詢固定沿用 parent cohort，不受 env 影響）。
+- **現行名單比較對象排除清單（`R33_SELECTION_EXCLUDED`，board `#968` Part A）**：
+  - 逗號分隔之 30 個 `R33_CANDIDATE_MODELS` canonical 名稱子集（預設空）。被列入的現行成員本月照常訓練並產出 OOF 分數供整組比較，但在呼叫 `select_roster` 前扣掉（不進單模型關卡、RW 族群 `m = 30 − k`、dedup、stepwise 或新名單）；收據記錄 `selection_excluded` 與 `screened_out_comparator_only`，重讀已封存收據時只用收據清單、不重讀 env。
+  - **開訓前檢查（4 條規則，任一不符在訓練前 fail-closed）**：名稱必在 30 個內、只准放現行名單成員、必須真的有訓練（不得同時在停訓／漏列清單）、扣掉後候選不得為空。`r33-readiness` 另檢核現行名單每個成員皆在本月訓練計畫內（缺誰會列出 `missing_serving_models`）。新名單切換成功後，次月開訓前必須清空 `R33_SELECTION_EXCLUDED`（否則 `not_in_serving` 會擋開訓）。
+- **Controller Service 與 `active8-oof-materialize` Job 四個 R33 Env 雙邊同步邊界（board `#968` F1）**：
+  - 下列 **4 個 env** 必須**同時設定於 controller service 與 `active8-oof-materialize` Cloud Run Job**，並於執行 `r33-readiness` 前雙邊讀回核對完全一致：`R33_SELECTION_EXCLUDED`、`R33_FAMILY_DISABLED`、`R33_OOF_CHALLENGER_MODELS`、`R33_OOF_CHALLENGERS_DISABLED`。
+  - controller service 啟動 monthly + R33 Job 時會注入 `OOF_MATERIALIZE_EXPECTED_R33_ENV`（4 個 env 正規化 JSON）；Job 在 prep 與派訓**之前**比對自身環境變數，任一不符即以 `r33_env_mismatch:<ENV>` fail-closed 停機（絕不覆寫 Job env；手動直接啟動 Job 未帶該變數時跳過比對）。
+  - **`R33_RESEARCH_ARMS_DISABLED` 僅由 Job 讀取**，不屬於上述 4-env 比對範圍（controller service 未設屬預期行為）。
+- **每月現行名單體檢（`incumbent_health.json`，board `#968` Part B，只報告不改選名單／切換判定）**：
+  - 選名單完成後一律產出 `r33/monthly_candidates/<cohort>/incumbent_health.json`（單模型關卡重用 gate 收據、同一支 `_composite`、現行過關成員起步 stepwise、三組配對 HAC90、5 分鐘 `300s` 時間上限；逾時或暫時性錯誤記 `status=unavailable`／`incumbent_healthy=null` 並回報至 Job summary 與 callback metadata，不永久寫死 GCS 收據、不擋 full-fit）。
+  - **操作者判讀規則（Claude SA 補遺）**：月訓比較規則 v2 在封存後才手動執行，無論新名單因**任何原因**被擋（包含封存後比較 v2 擋下、此時檔案 `status` 仍為 `new_ok`），都必須檢視 `incumbent_health.json` 的 **`incumbent_healthy`** 欄位（不要只看 `status`）；只要 `incumbent_healthy=false`（或 `unavailable`），必須立即通知 Wei。
   - **`MASTER` `mkt16` 覆蓋率早報與 11/29 規則（Wei 12/20 AQ2）**：N13 precheck 會直接驗證 `MASTER` 與 `MASTER_RESID3` 的完整 prep 區間 `[signal_date_min, signal_date_max]`（不拿 `ExtraTrees_MKT16` 的 `[start, through]` 代理）。
     - **執行者與時點**：由 **M1-c** 在 **(1) 1 月 pre-monthly capture chain S4 封存 prep 之後、S6 月訓 trigger 之前**，以及 **(2) 12/30 C11 go／no-go** 執行；`--prep-prefix` 與 `--manifest-checksum` 帶入 S5 readiness（`check_prep_reuse`）實際綁定給本次月訓 trigger 使用的那份 sealed prep。
     - **唯讀執行指令（僅讀 GCS、不寫任何雲端物件、不呼叫 Modal）**：

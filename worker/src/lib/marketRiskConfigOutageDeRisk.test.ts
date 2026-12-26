@@ -36,10 +36,13 @@ void (async () => {
     ['missing', { get: async () => null }], ['throws', { get: async () => { throw new Error('kv_down') } }],
     ['array', { get: async () => [] }], ['string', { get: async () => 'x' }],
     ['portfolio string', { get: async () => ({ portfolio: 'x' }) }], ['no portfolio', { get: async () => ({ system: { killSwitch: false } }) }],
-    // board#736: each KV-owned portfolio field missing (absent or null) from an otherwise complete KV value.
+    // board#736 / board#750: each KV-owned portfolio field missing (absent or null) from an otherwise complete KV value.
     ...KV_OWNED_PORTFOLIO_FIELDS.flatMap(key => [null, undefined].map(value => [`${key}=${value}`, { get: async () => {
       const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
-      if (value === null) raw.portfolio[key] = null; else delete raw.portfolio[key]
+      const parts = key.split('.')
+      let target = raw.portfolio
+      for (const seg of parts.slice(0, -1)) target = target[seg]
+      if (value === null) target[parts[parts.length - 1]] = null; else delete target[parts[parts.length - 1]]
       return raw
     } }] as [string, any])),
   ]
@@ -138,22 +141,37 @@ void (async () => {
   console.log('outage-only de-risk policy contract PASS')
 })().catch(error => { console.error(error); process.exit(1) })
 
-// board#736 F1 / board#688 S3: every KV-owned portfolio field of the wrong type blocks new buys on its runtime check
-// (the 7 market-risk fields on buildCanonicalMarketRiskContext; drawdownHalt on P1 resolveDrawdownHalt + repair plan).
+// board#736 F1 / board#688 S3 / board#750: every KV-owned portfolio field of the wrong type blocks new buys on its
+// runtime check (the 10 market-risk fields on buildCanonicalMarketRiskContext; drawdownHalt on P1
+// resolveDrawdownHalt + repair plan; the KV value is present, so it is not the outage path).
 void (async () => {
   const blockerFor: Record<string, string> = {
     slotFloorCapByLevel: 'slot_floor_policy_invalid', blackHaltsNewBuys: 'black_halt_policy_invalid',
     factorPacketPolicy: 'factor_packet_policy_invalid', riskLevelThresholds: 'risk_level_policy_invalid',
-    storedRiskV2: 'risk_level_policy_invalid', regimeConfirmSessions: 'regime_confirmation_policy_invalid',
+    storedRiskV2: 'risk_level_policy_invalid', 'storedRiskV2.memberRules': 'risk_level_policy_invalid',
+    regimeConfirmSessions: 'regime_confirmation_policy_invalid',
     storedBlackRequiresFastConfirmation: 'risk_level_policy_invalid',
+    regimeFamilyLevels: 'regime_family_levels_policy_invalid',
+    constructiveVolatile: 'constructive_volatile_policy_invalid',
   }
   assert.deepEqual([...Object.keys(blockerFor), 'drawdownHalt'].sort(), [...KV_OWNED_PORTFOLIO_FIELDS].sort())
   let cases = 0
   for (const key of Object.keys(blockerFor)) {
     // 5 is a valid type for regimeConfirmSessions, so it gets a numeric string instead.
-    const wrong: unknown[] = ['x', key === 'regimeConfirmSessions' ? '2' : 5, [], {}]
+    // An empty `{}` for storedRiskV2 omits the KV-owned nested field storedRiskV2.memberRules (configUnavailable),
+    // so test wrong-shaped storedRiskV2 with memberRules present.
+    const wrong: unknown[] = [
+      'x',
+      key === 'regimeConfirmSessions' ? '2' : 5,
+      [],
+      key === 'storedRiskV2' ? { memberRules: {} } : {},
+    ]
     for (const value of wrong) {
-      const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); raw.portfolio[key] = value
+      const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
+      const parts = key.split('.')
+      let target = raw.portfolio
+      for (const seg of parts.slice(0, -1)) target = target[seg]
+      target[parts[parts.length - 1]] = value
       const cfg = await getRiskConfig({ get: async () => raw } as any)
       const name = `${key}=${JSON.stringify(value)}`
       for (const input of [base, orange]) {

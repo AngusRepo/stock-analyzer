@@ -4,7 +4,8 @@ import { fixtureQuality } from './riskProtocol.testSupport'
 import { recomputeDailyMarketRisk } from './marketRiskMaterialization'
 import { FAIL_CLOSED_RISK_CONFIG, getRiskConfig, normalizeRiskConfig, riskConfigUnavailable } from './riskConfig'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
-import { marketRiskLevelPolicy, storedRiskV2Drift } from './marketRiskStressV2'
+import { marketRiskLevelPolicy } from './marketRiskStressV2'
+import { storedRiskV2Drift } from './marketRiskStressV2Drift'
 
 // Backfill (preserved) path: a complete receipt for a past date is kept as is; v2 and the packet are rebuilt
 // from it under the current KV and read back. A missing / unreadable trading:risk_config writes nothing.

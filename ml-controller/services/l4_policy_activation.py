@@ -28,7 +28,9 @@ step from the source grant's configuration. Nothing accepts an arbitrary config.
 """
 from copy import deepcopy
 import math
+from pathlib import Path
 import re
+import sys
 
 from services.paired_nav_journal import digest
 
@@ -36,6 +38,7 @@ SCHEMA = 'l4-policy-activation-v2'
 CHANGE_SCHEMA = 'l4-policy-constraints-change-v1'
 RISK_SCHEMA = 'l4-policy-risk-change-v1'
 RISK_NESTED_ADD_SCHEMA = 'l4-policy-risk-nested-add-v1'
+RISK_RETIRED_REMOVE_SCHEMA = 'l4-policy-risk-retired-remove-v1'
 RISK_VALUE_SCHEMA = 'l4-policy-risk-value-change-v1'
 OPB_CHANGE_SCHEMA = 'l4-policy-opb-schema-change-v1'
 FEES_SCHEMA = 'l4-policy-fees-change-v1'
@@ -48,8 +51,8 @@ ADAPTIVE_META_SCHEMA = 'l4-policy-adaptive-meta-change-v1'
 DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
 SWING_ENTRY_SCHEMA = 'l4-policy-swing-entry-change-v1'
 SWING_ENTRY_VALUE_SCHEMA = 'l4-policy-swing-entry-value-change-v1'
-SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_NESTED_ADD_SCHEMA, RISK_VALUE_SCHEMA,
-           OPB_CHANGE_SCHEMA, FEES_SCHEMA,
+SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_NESTED_ADD_SCHEMA, RISK_RETIRED_REMOVE_SCHEMA,
+           RISK_VALUE_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA,
            ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, CIRCUIT_DEAD_FIELDS_SCHEMA,
            INTRADAY_DEAD_FIELDS_SCHEMA,
            ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA, POSITION_SCHEMA,
@@ -63,6 +66,27 @@ INTRADAY_DEAD_FIELDS = frozenset({
     'maxRescoreExitsPerDay',
 })
 ADAPTIVE_META_ALLOWED_PATH = 'meta_layer.immutable_risk_boundaries'
+# Retired trading:risk_config dotted paths eligible for deletion via l4-policy-risk-retired-remove-v1 (board#750 B1).
+RISK_RETIRED_ALLOWED_FIELDS = frozenset({
+    'portfolio.storedRiskV2.foreignNet5dTrigger',
+})
+# Pinned fallback copy of tools/risk_config_owned_fields.py (contract-tested against riskConfig.ts);
+# in repo/Cloud Run runtimes, _protected_kv_owned_risk_fields() unions this with the live parsed TS/JS lists.
+_PINNED_KV_OWNED_RISK_FIELDS = (
+    'position.maxSingleNamePct',
+    'position.minCorrelationOverlap',
+    'portfolio.slotFloorCapByLevel',
+    'portfolio.blackHaltsNewBuys',
+    'portfolio.factorPacketPolicy',
+    'portfolio.riskLevelThresholds',
+    'portfolio.storedRiskV2',
+    'portfolio.storedRiskV2.memberRules',
+    'portfolio.regimeConfirmSessions',
+    'portfolio.storedBlackRequiresFastConfirmation',
+    'portfolio.drawdownHalt',
+    'portfolio.regimeFamilyLevels',
+    'portfolio.constructiveVolatile',
+)
 _RISK_PATH_SEGMENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
 # Whitelisted existing trading:risk_config fields a risk-value link may change (board#669 / #229).
 # Ordered from least restrictive to most restrictive so post-change monotonicity is checked directly.
@@ -179,6 +203,35 @@ def _parse_risk_dotted_path(path, *, error_prefix):
     return tuple(parts)
 
 
+def _protected_kv_owned_risk_fields():
+    """Live KV-owned trading:risk_config paths that retired-field deletion must never remove (board#736/#750).
+
+    Reads tools/risk_config_owned_fields.py (parsed from worker/src/lib/riskConfig.ts) when the repo source is
+    present, or compiled worker-dist/src/lib/riskConfig.js in Cloud Run, unioned with _PINNED_KV_OWNED_RISK_FIELDS
+    so Modal and container runtimes remain fail-closed too.
+    """
+    protected = set(_PINNED_KV_OWNED_RISK_FIELDS)
+    repo_root = Path(__file__).resolve().parents[2]
+    ts_source = repo_root / 'worker' / 'src' / 'lib' / 'riskConfig.ts'
+    if ts_source.is_file():
+        tools_dir = str(repo_root / 'tools')
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from risk_config_owned_fields import kv_owned_fields
+        protected.update(kv_owned_fields(ts_source))
+        return frozenset(protected)
+    for js_candidate in (repo_root / 'worker-dist' / 'src' / 'lib' / 'riskConfig.js',
+                         Path('/app/worker-dist/src/lib/riskConfig.js')):
+        if js_candidate.is_file():
+            text = js_candidate.read_text(encoding='utf-8')
+            for section, name in (('position', 'KV_OWNED_POSITION_FIELDS'), ('portfolio', 'KV_OWNED_PORTFOLIO_FIELDS')):
+                match = re.search(r'(?:exports\.)?' + name + r'\s*=\s*\[(.*?)\]', text, re.S)
+                if match:
+                    protected.update(section + '.' + item for item in re.findall(r"['\"]([A-Za-z0-9_.]+)['\"]", match.group(1)))
+            break
+    return frozenset(protected)
+
+
 def _get_nested_risk_path(obj, parts):
     current = obj
     for seg in parts:
@@ -233,6 +286,68 @@ def verify_risk_nested_add_readback(before_risk, expected_risk, readback_risk, a
         del parent[parts[-1]]
     if digest(stripped) != digest(before_risk):
         raise _fail('risk_nested_add_readback_siblings_changed')
+
+
+def apply_risk_retired_removals(risk, removed_paths):
+    """Delete explicitly retired trading:risk_config leaf fields only (board#750 B1).
+
+    Refuses any live KV-owned field (or ancestor of one), any non-retired field, missing/non-dict parent,
+    or absent leaf. Sibling keys stay untouched.
+    """
+    if not isinstance(risk, dict):
+        raise _fail('risk_retired_source_invalid')
+    if (not isinstance(removed_paths, (list, tuple)) or not removed_paths
+            or not all(isinstance(p, str) for p in removed_paths)
+            or len(set(removed_paths)) != len(removed_paths)):
+        raise _fail('risk_retired_paths')
+    owned = _protected_kv_owned_risk_fields()
+    result = deepcopy(risk)
+    for path in removed_paths:
+        parts = _parse_risk_dotted_path(path, error_prefix='risk_retired_path')
+        if path in owned or any(o.startswith(path + '.') for o in owned):
+            raise _fail('risk_retired_field_is_kv_owned:' + path)
+        if path not in RISK_RETIRED_ALLOWED_FIELDS:
+            raise _fail('risk_retired_field_not_allowed:' + path)
+        parent = result
+        for seg in parts[:-1]:
+            if not isinstance(parent, dict) or seg not in parent or not isinstance(parent[seg], dict):
+                raise _fail('risk_retired_parent_invalid:' + path)
+            parent = parent[seg]
+        leaf = parts[-1]
+        if leaf not in parent:
+            raise _fail('risk_retired_field_missing:' + path)
+        del parent[leaf]
+    return result
+
+
+def verify_risk_retired_remove_readback(before_risk, expected_risk, readback_risk, removed_paths):
+    """Readback verification for l4-policy-risk-retired-remove-v1: exact digest, every retired leaf is
+    absent while its parent remains a dict, sibling keys are intact, and no live KV-owned field was lost."""
+    if not isinstance(readback_risk, dict) or digest(readback_risk) != digest(expected_risk):
+        raise _fail('risk_retired_remove_readback_digest_mismatch')
+    expected_from_before = deepcopy(before_risk)
+    for path in removed_paths:
+        parts = _parse_risk_dotted_path(path, error_prefix='risk_retired_path')
+        parent_present, parent_obj = _get_nested_risk_path(readback_risk, parts[:-1])
+        if not parent_present or not isinstance(parent_obj, dict) or parts[-1] in parent_obj:
+            raise _fail('risk_retired_remove_readback_still_present:' + path)
+        before_parent = expected_from_before
+        for seg in parts[:-1]:
+            if not isinstance(before_parent, dict) or seg not in before_parent or not isinstance(before_parent[seg], dict):
+                raise _fail('risk_retired_remove_readback_siblings_changed')
+            before_parent = before_parent[seg]
+        if parts[-1] not in before_parent:
+            raise _fail('risk_retired_remove_readback_siblings_changed')
+        del before_parent[parts[-1]]
+    if digest(expected_from_before) != digest(readback_risk):
+        raise _fail('risk_retired_remove_readback_siblings_changed')
+    for owned_path in _protected_kv_owned_risk_fields():
+        owned_parts = tuple(owned_path.split('.'))
+        had_before, val_before = _get_nested_risk_path(before_risk, owned_parts)
+        if had_before and val_before is not None:
+            has_after, val_after = _get_nested_risk_path(readback_risk, owned_parts)
+            if not has_after or val_after is None:
+                raise _fail('risk_retired_remove_readback_kv_owned_lost:' + owned_path)
 
 
 def next_trading_config(config, *, l4, scales):
@@ -488,6 +603,30 @@ def risk_nested_add_document(trading_config, risk_config, *, risk_fields, engine
         raise _fail('review_reference')
     activation = {'schema_version': RISK_NESTED_ADD_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
         'account_reset': False, 'risk_config_added_fields': deepcopy(risk_fields),
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_risk_config_checksum': digest(risk_config), 'next_risk_config_checksum': digest(risk),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, risk
+
+
+def risk_retired_remove_document(trading_config, risk_config, *, removed_paths, engineering_receipt_checksum,
+                                 source_reference):
+    """Retired risk field removal link (board#750 B1): delete retired trading:risk_config leaf fields
+    (never live KV-owned fields); trading_config and its policy stay."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('risk_retired_remove_source_policy')
+    if (not isinstance(removed_paths, (list, tuple)) or not removed_paths
+            or not all(isinstance(p, str) for p in removed_paths)
+            or len(set(removed_paths)) != len(removed_paths)):
+        raise _fail('risk_retired_paths')
+    normalized_paths = sorted(removed_paths)
+    risk = apply_risk_retired_removals(risk_config, normalized_paths)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    activation = {'schema_version': RISK_RETIRED_REMOVE_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'removed_risk_paths': normalized_paths,
         'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
         'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
         'previous_risk_config_checksum': digest(risk_config), 'next_risk_config_checksum': digest(risk),
@@ -1122,6 +1261,13 @@ def declared_risk_fields(activation):
     return {}
 
 
+def declared_removed_risk_fields(activation):
+    """('section.path...', ...) an activation deletes from risk_config."""
+    if activation.get('schema_version') == RISK_RETIRED_REMOVE_SCHEMA:
+        return tuple(activation.get('removed_risk_paths') or ())
+    return ()
+
+
 def declared_adaptive_meta_fields(activation):
     """{'meta_layer.immutable_risk_boundaries': [...]} an adaptive-meta link declares."""
     if activation.get('schema_version') == ADAPTIVE_META_SCHEMA:
@@ -1216,6 +1362,18 @@ def expected_configuration(state, activation):
                 or activation.get('next_risk_config_checksum') != digest(next_risk)
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('risk_nested_add')
+        config = deepcopy(trading)
+    elif activation.get('schema_version') == RISK_RETIRED_REMOVE_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('risk_retired_remove_source_policy')
+        removed = activation.get('removed_risk_paths')
+        next_risk = apply_risk_retired_removals(risk, removed)
+        if (list(removed) != sorted(removed)
+                or activation.get('previous_risk_config_checksum') != digest(risk)
+                or activation.get('next_risk_config_checksum') != digest(next_risk)
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('risk_retired_remove')
         config = deepcopy(trading)
     elif activation.get('schema_version') == RISK_VALUE_SCHEMA:
         l4 = trading.get('l4Distribution')

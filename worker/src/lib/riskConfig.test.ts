@@ -79,7 +79,9 @@ async function run(): Promise<void> {
     const stored = plan.seedConfig as any
     assert(!('maxSingleNamePct' in stored.position), 'seed path must never invent the KV-owned single-name cap')
     assert(!('minCorrelationOverlap' in stored.position), 'seed path must never invent the KV-owned correlation overlap')
-    for (const key of KV_OWNED_PORTFOLIO_FIELDS) assert(!(key in stored.portfolio), `seed path must never invent portfolio.${key}`)
+    for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
+      if (!key.includes('.')) assert(!(key in stored.portfolio), `seed path must never invent portfolio.${key}`)
+    }
     assert(missingKvOwnedFields(stored).join() === ['position.maxSingleNamePct', 'position.minCorrelationOverlap',
       ...KV_OWNED_PORTFOLIO_FIELDS.map(key => `portfolio.${key}`)].join(), 'the seed lacks exactly the KV-owned fields')
     let refused = ''
@@ -87,9 +89,11 @@ async function run(): Promise<void> {
     assert(refused.startsWith('risk_config_write_refused_missing_kv_owned:'), `empty seed must be refused: ${refused}`)
     assert(!kv.store.has(RISK_CONFIG_KV_KEY), 'a refused seed writes nothing')
     assert(riskConfigUnavailable(await getRiskConfig(kv)), 'market risk stays unavailable until KV-owned fields are restored')
-    assert(missingKvOwnedFields(RISK_CONFIG_FIXTURE).length === 0 && missingKvOwnedFields(null).length === 10, 'complete / null')
+    assert(missingKvOwnedFields(RISK_CONFIG_FIXTURE).length === 0 && missingKvOwnedFields(null).length === KV_OWNED_POSITION_FIELDS.length + KV_OWNED_PORTFOLIO_FIELDS.length, 'complete / null')
     const nulled: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); nulled.portfolio.storedRiskV2 = null; nulled.position = 'x'
-    assert(missingKvOwnedFields(nulled).join() === 'position.maxSingleNamePct,position.minCorrelationOverlap,portfolio.storedRiskV2', 'null / non-object section')
+    assert(missingKvOwnedFields(nulled).join() === 'position.maxSingleNamePct,position.minCorrelationOverlap,portfolio.storedRiskV2,portfolio.storedRiskV2.memberRules', 'null / non-object section')
+    const missingMemberRules: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); delete missingMemberRules.portfolio.storedRiskV2.memberRules
+    assert(missingKvOwnedFields(missingMemberRules).join() === 'portfolio.storedRiskV2.memberRules', 'missing nested storedRiskV2.memberRules')
   }
 
   {
@@ -154,11 +158,12 @@ async function run(): Promise<void> {
   }
 
   {
-    // board#736 ③c contract: DEFAULT_RISK_CONFIG holds no copy of any KV-owned field, at any depth.
+    // board#736 / board#750 ③c contract: DEFAULT_RISK_CONFIG holds no copy of any KV-owned field, at any depth.
     assert(JSON.stringify(KV_OWNED_PORTFOLIO_FIELDS) === JSON.stringify(['slotFloorCapByLevel', 'blackHaltsNewBuys', 'factorPacketPolicy',
-      'riskLevelThresholds', 'storedRiskV2', 'regimeConfirmSessions', 'storedBlackRequiresFastConfirmation', 'drawdownHalt']), 'the KV-owned portfolio fields')
+      'riskLevelThresholds', 'storedRiskV2', 'storedRiskV2.memberRules', 'regimeConfirmSessions', 'storedBlackRequiresFastConfirmation',
+      'drawdownHalt', 'regimeFamilyLevels', 'constructiveVolatile']), 'the #256 + #688 + #750 KV-owned portfolio fields')
     assert(JSON.stringify(KV_OWNED_POSITION_FIELDS) === JSON.stringify(['maxSingleNamePct', 'minCorrelationOverlap']), 'the K16a/C28-01 KV-owned position fields')
-    const owned = new Set<string>([...KV_OWNED_POSITION_FIELDS, ...KV_OWNED_PORTFOLIO_FIELDS])
+    const owned = new Set<string>([...KV_OWNED_POSITION_FIELDS, ...KV_OWNED_PORTFOLIO_FIELDS.flatMap(k => k.split('.'))])
     const copies: string[] = []
     const scan = (value: unknown, path: string) => {
       if (!value || typeof value !== 'object') return
@@ -169,7 +174,8 @@ async function run(): Promise<void> {
     }
     scan(DEFAULT_RISK_CONFIG, 'DEFAULT_RISK_CONFIG')
     assert(copies.length === 0, `DEFAULT_RISK_CONFIG must not copy KV-owned fields: ${copies.join(', ')}`)
-    for (const key of KV_OWNED_PORTFOLIO_FIELDS) assert(key in RISK_CONFIG_FIXTURE.portfolio, `the complete fixture carries portfolio.${key}`)
+    const getNested = (obj: any, path: string) => path.split('.').reduce((acc, part) => acc?.[part], obj)
+    for (const key of KV_OWNED_PORTFOLIO_FIELDS) assert(getNested(RISK_CONFIG_FIXTURE.portfolio, key) != null, `the complete fixture carries portfolio.${key}`)
   }
 
   {
@@ -180,14 +186,22 @@ async function run(): Promise<void> {
     const completePlan = await buildRiskConfigRepairPlan(complete)
     assert(completePlan.needsRepair === false && completePlan.repairReasons.length === 0, `complete KV needs no repair: ${completePlan.repairReasons}`)
     assert((await riskConfigOwnershipAudit(complete)).ok === true, 'complete KV passes the nightly ownership audit')
+    const setNested = (obj: any, path: string, val: unknown, remove = false) => {
+      const parts = path.split('.')
+      let target = obj
+      for (const seg of parts.slice(0, -1)) target = target[seg]
+      if (remove) delete target[parts[parts.length - 1]]
+      else target[parts[parts.length - 1]] = val
+    }
+    const readNested = (obj: any, path: string) => path.split('.').reduce((acc, part) => acc?.[part], obj)
     for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
       for (const absent of [true, false]) {
         const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
-        if (absent) delete raw.portfolio[key]; else raw.portfolio[key] = null
+        setNested(raw.portfolio, key, null, absent)
         const kv = { get: async () => raw } as any
         const cfg = await getRiskConfig(kv)
         assert(riskConfigUnavailable(cfg), `missing portfolio.${key} must make market risk unavailable`)
-        assert(cfg.portfolio[key] == null, `missing portfolio.${key} must not be filled from a program value`)
+        assert(readNested(cfg.portfolio, key) == null, `missing portfolio.${key} must not be filled from a program value`)
         assert(normalizeRiskConfig(raw).portfolio.configUnavailable === true, `admin view: missing portfolio.${key} is unavailable`)
         const plan = await buildRiskConfigRepairPlan(kv)
         assert(plan.needsRepair === true, `missing portfolio.${key} needs repair`)
@@ -198,12 +212,18 @@ async function run(): Promise<void> {
         assert(audit.ok === false && audit.summary.includes(key), `nightly audit must fail on missing portfolio.${key}`)
       }
     }
-    const invalid: Record<string, unknown> = { slotFloorCapByLevel: { green: 0.75, yellow: 0.65, orange: 0.55, red: 0.45 },
+    const invalid: Record<string, unknown> = {
+      slotFloorCapByLevel: { green: 0.75, yellow: 0.65, orange: 0.55, red: 0.45 },
       blackHaltsNewBuys: 'true', factorPacketPolicy: { weights: {} }, riskLevelThresholds: { storedV1: [25, 45, 65, 85] },
-      storedRiskV2: { groupCaps: [35] }, regimeConfirmSessions: 11, storedBlackRequiresFastConfirmation: 1, drawdownHalt: 1 }
+      storedRiskV2: { groupCaps: [35], marginRatioPct: { elevated: 3.7, extreme: 3.8 }, memberRules: RISK_CONFIG_FIXTURE.portfolio.storedRiskV2.memberRules },
+      'storedRiskV2.memberRules': { vix: { kind: 'bands', transform: 'none', interp: 'linear', bands: [{ op: '>=', cut: 40, severity: 1 }], otherwise: 0 } },
+      regimeConfirmSessions: 11, storedBlackRequiresFastConfirmation: 1, drawdownHalt: 1,
+      regimeFamilyLevels: { bear: 'purple', volatile: 'orange', volatileConstructive: 'green', sideways: 'yellow', bull: 'green' },
+      constructiveVolatile: { minBullAlignmentPct: 120, minAdvanceRatio: 0.58, maxVol10dShockMultiple: 3 },
+    }
     for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
       const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
-      raw.portfolio[key] = invalid[key]
+      setNested(raw.portfolio, key, invalid[key])
       const plan = await buildRiskConfigRepairPlan({ get: async () => raw } as any)
       assert(plan.needsRepair === true && plan.repairReasons.includes(`invalid_portfolio.${key}`), `invalid portfolio.${key} must be reported: ${plan.repairReasons}`)
     }

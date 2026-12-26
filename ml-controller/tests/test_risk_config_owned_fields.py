@@ -3,6 +3,7 @@ import ast
 import inspect
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,8 +22,14 @@ import risk_config_owned_fields as owned  # noqa: E402
 def complete():
     value = {'system': {'killSwitch': False}, 'portfolio': {'drawdownHalt': 0.15}, 'position': {}}
     for path in owned.kv_owned_fields():
-        section, key = path.split('.')
-        value[section][key] = 1
+        parts = path.split('.')
+        cur = value
+        for seg in parts[:-1]:
+            if not isinstance(cur.get(seg), dict):
+                cur[seg] = {}
+            cur = cur[seg]
+        if not isinstance(cur.get(parts[-1]), dict):
+            cur[parts[-1]] = 1
     return value
 
 
@@ -31,7 +38,7 @@ def test_field_list_is_parsed_from_the_typescript_source():
     fields = owned.kv_owned_fields()
     assert len(fields) == len(set(fields)) and fields[0].startswith('position.') and fields[-1].startswith('portfolio.')
     assert 'portfolio.drawdownHalt' in fields
-    assert len(fields) == 10
+    assert len(fields) == 13
     tsx = ROOT / 'worker' / 'node_modules' / 'tsx'
     if shutil.which('node') is None or not tsx.exists():
         pytest.skip('node / worker node_modules not installed (the Worker suite runs the same contract)')
@@ -45,20 +52,25 @@ def test_field_list_is_parsed_from_the_typescript_source():
 
 def test_missing_fields_and_unreadable_source_fail_closed(tmp_path):
     assert owned.missing_kv_owned_fields(complete()) == []
-    for path in owned.kv_owned_fields():
-        section, key = path.split('.')
+    all_fields = owned.kv_owned_fields()
+    for path in all_fields:
+        expected = [p for p in all_fields if p == path or p.startswith(path + '.')]
+        parts = path.split('.')
         for change in ('absent', 'null'):
             value = complete()
+            parent = value
+            for seg in parts[:-1]:
+                parent = parent[seg]
             if change == 'absent':
-                del value[section][key]
+                del parent[parts[-1]]
             else:
-                value[section][key] = None
-            assert owned.missing_kv_owned_fields(value) == [path]
-            with pytest.raises(RuntimeError, match=r'^risk_config_write_refused_missing_kv_owned:ctx:\["' + path):
+                parent[parts[-1]] = None
+            assert owned.missing_kv_owned_fields(value) == expected
+            with pytest.raises(RuntimeError, match=r'^risk_config_write_refused_missing_kv_owned:ctx:' + re.escape(json.dumps(expected)) + '$'):
                 owned.require_complete_risk_config(value, 'ctx')
-    assert owned.missing_kv_owned_fields(None) == list(owned.kv_owned_fields())
+    assert owned.missing_kv_owned_fields(None) == list(all_fields)
     assert owned.missing_kv_owned_fields({**complete(), 'position': 'x'})[:2] == [
-        p for p in owned.kv_owned_fields() if p.startswith('position.')]
+        p for p in all_fields if p.startswith('position.')]
     broken = tmp_path / 'riskConfig.ts'
     broken.write_text('export const KV_OWNED_POSITION_FIELDS = [] as const\n')
     with pytest.raises(RuntimeError, match='kv_owned_fields_unreadable:KV_OWNED_POSITION_FIELDS'):
@@ -66,14 +78,25 @@ def test_missing_fields_and_unreadable_source_fail_closed(tmp_path):
 
 
 @pytest.mark.parametrize('direction', ['forward', 'rollback'])
-def test_activation_refuses_a_risk_config_write_missing_a_kv_owned_field(direction):
+@pytest.mark.parametrize('missing_path', [
+    'portfolio.storedRiskV2',
+    'portfolio.storedRiskV2.memberRules',
+    'portfolio.regimeFamilyLevels',
+    'portfolio.constructiveVolatile',
+])
+def test_activation_refuses_a_risk_config_write_missing_a_kv_owned_field(direction, missing_path):
     """Every l4_release_packet / l4_policy_activation packet reaches KV only through activate's pending writes:
     forward writes next_risk_config, a rollback (lower --to) writes rollback_risk_config. Both are checked."""
     good, bad = complete(), complete()
-    del bad['portfolio']['storedRiskV2']
+    parts = missing_path.split('.')
+    parent = bad
+    for seg in parts[:-1]:
+        parent = parent[seg]
+    del parent[parts[-1]]
+    expected = [p for p in owned.kv_owned_fields() if p == missing_path or p.startswith(missing_path + '.')]
     start, target, label = (0, 1, 'source->P1') if direction == 'forward' else (1, 0, 'P1->source')
     pending = [('trading:risk_config', good, bad), ('trading:config', {}, {})]
-    with pytest.raises(RuntimeError, match=r'risk_config_write_refused_missing_kv_owned:' + label + r':\["portfolio.storedRiskV2"\]'):
+    with pytest.raises(RuntimeError, match=r'risk_config_write_refused_missing_kv_owned:' + re.escape(label) + r':' + re.escape(json.dumps(expected))):
         activate_l4_policy.refuse_incomplete_risk_writes(pending, activate_l4_policy.chain_label(start, target))
     activate_l4_policy.refuse_incomplete_risk_writes([('trading:risk_config', bad, good), ('trading:config', {}, {'x': 1})], 'ok')
 

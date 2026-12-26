@@ -2,8 +2,14 @@ import { riskPacketChecksum } from './riskPacketCodec'
 import { HMM_MAX_AGE_MS } from './hmmLifecycle'
 import { getPrevTradingDay } from './paperMarketData'
 import { paperExecutionNow } from './paperExecutionScope'
-import type { RiskConfig } from './riskConfig'
-import { REGIME_CONFIRMATION_LOOKBACK_SESSIONS, riskScoringPolicy, validSlotFloorCapByLevel } from './riskConfig'
+import type { RegimeFamilyLevelsPolicy, RiskConfig } from './riskConfig'
+import {
+  REGIME_CONFIRMATION_LOOKBACK_SESSIONS,
+  riskScoringPolicy,
+  validConstructiveVolatilePolicy,
+  validRegimeFamilyLevels,
+  validSlotFloorCapByLevel,
+} from './riskConfig'
 import type { MarketRegimeState } from './marketRegimeState'
 import { hmmProvenanceShapeValid, readHmmRegimeFamiliesBefore, readMarketRegimeStateForDate, readMarketRegimeStateHistory } from './marketRegimeState'
 import type { MarketRegimeFactorPacket } from './marketRegimeFactorPacket'
@@ -138,11 +144,16 @@ export function marketBreadthLevel(advanceRatio: number | null, policy: RiskConf
   return null
 }
 
-function regimeRiskLevel(family: string | null, constructiveVolatile: boolean): CanonicalMarketRiskLevel | null {
-  if (family === 'bear') return 'red'
-  if (family === 'volatile') return constructiveVolatile ? 'green' : 'orange'
-  if (family === 'sideways') return 'yellow'
-  if (family === 'bull') return 'green'
+function regimeRiskLevel(
+  family: string | null,
+  constructiveVolatile: boolean,
+  levels: RegimeFamilyLevelsPolicy | null | undefined,
+): CanonicalMarketRiskLevel | null {
+  if (!validRegimeFamilyLevels(levels)) return null
+  if (family === 'bear') return levels.bear
+  if (family === 'volatile') return constructiveVolatile ? levels.volatileConstructive : levels.volatile
+  if (family === 'sideways') return levels.sideways
+  if (family === 'bull') return levels.bull
   return null
 }
 
@@ -184,11 +195,12 @@ export function combineMarketRiskLevel(input: {
   regimeFamily: string | null
   constructiveVolatile: boolean
   storedBlackRequiresFastConfirmation: boolean
+  regimeFamilyLevels: RegimeFamilyLevelsPolicy
 }): { level: CanonicalMarketRiskLevel; storedEffectiveLevel: CanonicalMarketRiskLevel | null; regimeLevel: CanonicalMarketRiskLevel | null; storedBlackCapped: boolean } {
   const fastConfirmed = [input.shockLevel, input.breadthLevel].some(level => level != null && LEVEL_RANK[level] >= LEVEL_RANK.red)
   const storedBlackCapped = input.storedBlackRequiresFastConfirmation && input.storedRiskLevel === 'black' && !fastConfirmed
   const storedEffectiveLevel = storedBlackCapped ? 'red' : input.storedRiskLevel
-  const regimeLevel = regimeRiskLevel(input.regimeFamily, input.constructiveVolatile)
+  const regimeLevel = regimeRiskLevel(input.regimeFamily, input.constructiveVolatile, input.regimeFamilyLevels)
   return {
     level: maxLevel([input.factorPacketLevel, storedEffectiveLevel, input.shockLevel, input.breadthLevel, regimeLevel]),
     storedEffectiveLevel,
@@ -203,17 +215,19 @@ export const HMM_INPUT_CONTRACT = '8b6542b50ea5c57c768e76bd517712e42579141cc1533
 
 function constructiveVolatile(input: CanonicalMarketRiskInputs, shock: CanonicalMarketRiskLevel | null,
   breadth: CanonicalMarketRiskLevel | null): boolean {
+  const cv = input.policy.constructiveVolatile
+  if (!validConstructiveVolatilePolicy(cv)) return false
   if (input.regimeState?.family !== 'volatile' || shock || breadth || !(input.quality?.status==='complete'||input.quality?.status==='bounded'&&input.quality.known_score===input.quality.upper_score)) return false
   const alignment=finiteNumber(input.breadth?.bull_alignment_pct)
   const advances=finiteNumber(input.breadth?.advance_ratio)
-  if(alignment==null||alignment<55||alignment>100||advances==null||advances<.58||advances>1)return false
+  if(alignment==null||alignment<cv.minBullAlignmentPct||alignment>100||advances==null||advances<cv.minAdvanceRatio||advances>1)return false
   const ordinary = (value: unknown) => ['green','yellow'].includes(normalizeCanonicalMarketRiskLevel(value) ?? '')
   if (!ordinary(input.factorPacket?.level) || !ordinary(input.storedRiskV2?.level)) return false
   const evidence = (input.regimeState.regime_evidence as any)?.evidence
   const trend = evidence?.price_trend, global = evidence?.global_risk
   const bias = finiteNumber(trend?.metrics?.twii_bias_20d), return5d = finiteNumber(trend?.metrics?.twii_return_5d)
   const vol10d=finiteNumber(evidence?.atr_vturn?.metrics?.realized_vol_10d)
-  if(vol10d==null || vol10d<=0 || 3*vol10d>=Math.abs(input.policy.marketShockOrangePct))return false
+  if(vol10d==null || vol10d<=0 || cv.maxVol10dShockMultiple*vol10d>=Math.abs(input.policy.marketShockOrangePct))return false
   // This stress proxy is not a claimed portfolio VaR. Relief needs trend/global evidence and non-acute realized volatility.
   return trend?.status === 'available' && trend?.stance === 'bullish' && bias != null && bias > 0
     && return5d != null && return5d > 0 && global?.status === 'available' && global?.stance === 'bullish'
@@ -304,6 +318,9 @@ export function buildCanonicalMarketRiskContext(rawInput: CanonicalMarketRiskInp
   if (typeof input.policy.blackHaltsNewBuys !== 'boolean') blockers.push('black_halt_policy_invalid')
   // board#736: a malformed KV factorPacketPolicy blocks new buys the same day, like the other KV-owned portfolio fields.
   if (!validFactorPacketPolicy(input.policy.factorPacketPolicy)) blockers.push('factor_packet_policy_invalid')
+  // board#750: malformed KV regimeFamilyLevels / constructiveVolatile fail closed as runtime blockers.
+  if (!validRegimeFamilyLevels(input.policy.regimeFamilyLevels)) blockers.push('regime_family_levels_policy_invalid')
+  if (!validConstructiveVolatilePolicy(input.policy.constructiveVolatile)) blockers.push('constructive_volatile_policy_invalid')
   const regimeFamilyRaw = input.regimeState?.family ?? null
   const regimeFamily = confirmRegimeFamily([...(input.regimeHistory ?? []).map(row => row.family), regimeFamilyRaw], confirmSessions)
   // Relief needs today's raw state to be the constructive volatile state, and volatile to be the confirmed family.
@@ -311,6 +328,7 @@ export function buildCanonicalMarketRiskContext(rawInput: CanonicalMarketRiskInp
   const combined = combineMarketRiskLevel({
     factorPacketLevel, storedRiskLevel, shockLevel, breadthLevel, regimeFamily, constructiveVolatile: relief,
     storedBlackRequiresFastConfirmation: input.policy.storedBlackRequiresFastConfirmation === true,
+    regimeFamilyLevels: input.policy.regimeFamilyLevels,
   })
   const { level, regimeLevel } = combined
   const packetScore = finiteNumber(input.factorPacket?.score)
@@ -333,7 +351,8 @@ export function buildCanonicalMarketRiskContext(rawInput: CanonicalMarketRiskInp
   // canonical level and main's components (packet, v1, uncapped v2, HMM family without volatile relief).
   const degraded = status === 'blocked' && blockers.every(blocker => RISK_CONFIG_DEGRADED_BLOCKERS.includes(blocker))
   const deRiskLevel = degraded ? maxLevel([level, factorPacketLevel, storedRiskLevel, storedRiskLevelV1,
-    regimeRiskLevel(regimeFamilyRaw, false), regimeRiskLevel(regimeFamily, false)]) : null
+    regimeRiskLevel(regimeFamilyRaw, false, input.policy.regimeFamilyLevels),
+    regimeRiskLevel(regimeFamily, false, input.policy.regimeFamilyLevels)]) : null
   if (deRiskLevel) reasons.push(`risk_config_degraded_derisk_level=${deRiskLevel}`)
 
   return {

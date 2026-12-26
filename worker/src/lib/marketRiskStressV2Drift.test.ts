@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { fixtureQuality } from './riskProtocol.testSupport'
-import { storedRiskV2Drift, storedRiskV2FromQuality } from './marketRiskStressV2'
+import { computeStoredRiskV2, storedRiskV2FromQuality } from './marketRiskStressV2'
+import { storedRiskV2Drift } from './marketRiskStressV2Drift'
+import { LEGACY_V2_MEMBER_RULES_20261217 } from './marketRiskStressV2LegacySnapshot'
 import { runStoredRiskV2DriftCheck } from './marketRiskMaterialization'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { canonicalRiskJson, riskPacketChecksum } from './riskPacketCodec'
@@ -23,12 +25,73 @@ void (async () => {
   const clean = await storedRow('2026-09-14', quality, portfolio)
   const ok = await storedRiskV2Drift(clean, qualityRow, portfolio)
   assert.deepEqual(ok.mismatches, []); assert.equal(ok.ok, true); assert.equal(ok.policyChanged, false); assert.equal(ok.currentLevel, clean.level)
+  // Transition KV (memberRules + legacy foreignNet5dTrigger='net_sell') produces identical persisted row & zero policyChanged.
+  const transitionPortfolio = { ...portfolio, storedRiskV2: { ...portfolio.storedRiskV2, foreignNet5dTrigger: 'net_sell' } } as any
+  const transitionRow = await storedRow('2026-09-14', quality, transitionPortfolio)
+  assert.equal(transitionRow.json, clean.json)
+  const transitionDrift = await storedRiskV2Drift(transitionRow, qualityRow, transitionPortfolio)
+  assert.deepEqual(transitionDrift.mismatches, []); assert.equal(transitionDrift.ok, true); assert.equal(transitionDrift.policyChanged, false)
 
-  // Written under an older KV: recomputes under the echoed policy (no drift) but reports the policy change.
+  // Written under an older KV (different thresholds): recomputes under the echoed policy (no drift) but reports the policy change.
   const older = await storedRow('2026-09-14', quality, altPortfolio)
   const olderDrift = await storedRiskV2Drift(older, qualityRow, portfolio)
   assert.equal(olderDrift.ok, true); assert.equal(olderDrift.policyChanged, true)
   assert.equal(older.level, 'black'); assert.equal(olderDrift.currentLevel, clean.level)
+
+  // Post-cutover row written under different memberRules: drift recomputes using row-persisted member_rules, not current KV.
+  const customRulesPortfolio = {
+    ...portfolio,
+    storedRiskV2: {
+      ...portfolio.storedRiskV2,
+      memberRules: {
+        ...portfolio.storedRiskV2.memberRules,
+        vix: { kind: 'bands' as const, transform: 'none' as const, interp: 'step' as const, bands: [{ op: '>=' as const, cut: 20, severity: 1 }], otherwise: 0 },
+      },
+    },
+  }
+  const customRow = await storedRow('2026-09-14', quality, customRulesPortfolio)
+  assert.notEqual(customRow.score, clean.score)
+  const customDrift = await storedRiskV2Drift(customRow, qualityRow, portfolio)
+  assert.equal(customDrift.ok, true); assert.deepEqual(customDrift.mismatches, []); assert.equal(customDrift.policyChanged, true)
+  assert.equal(customDrift.currentLevel, clean.level)
+
+  // Tampered member_rules_digest (even with valid outer row checksum) fails drift check.
+  const badDigestObj = JSON.parse(clean.json)
+  badDigestObj.policy.member_rules_digest = '0'.repeat(64)
+  const badDigestRow = { ...clean, json: canonicalRiskJson(badDigestObj), checksum: await riskPacketChecksum(badDigestObj) }
+  const badDigestDrift = await storedRiskV2Drift(badDigestRow, qualityRow, portfolio)
+  assert.equal(badDigestDrift.ok, false); assert.ok(badDigestDrift.mismatches.includes('echoed_policy_invalid'))
+
+  // Pre-cutover legacy row (no member_rules / member_rules_digest, carries foreign_net_5d_trigger='net_sell'):
+  // replays via frozen LEGACY_V2_MEMBER_RULES_20261217 snapshot and passes with policyChanged=true.
+  const legacyStress = computeStoredRiskV2({
+    date: '2026-09-14', inputs, thresholds: portfolio.riskLevelThresholds.storedV2,
+    v1Thresholds: portfolio.riskLevelThresholds.storedV1,
+    policy: { groupCaps: portfolio.storedRiskV2.groupCaps, marginRatioPct: portfolio.storedRiskV2.marginRatioPct, memberRules: LEGACY_V2_MEMBER_RULES_20261217 },
+    qualityStatus: 'complete',
+  })
+  const legacyStoredObj = {
+    ...legacyStress,
+    policy: {
+      group_caps: legacyStress.policy.group_caps,
+      foreign_net_5d_trigger: 'net_sell',
+      margin_ratio_pct: legacyStress.policy.margin_ratio_pct,
+      thresholds: legacyStress.policy.thresholds,
+      v1_thresholds: legacyStress.policy.v1_thresholds,
+    },
+  }
+  const legacyRow = {
+    date: '2026-09-14', schema_version: legacyStoredObj.schema_version, status: legacyStoredObj.status,
+    score: legacyStoredObj.score, calibrated_score: legacyStoredObj.calibrated_score, level: legacyStoredObj.level,
+    quality_checksum: quality.checksum, json: canonicalRiskJson(legacyStoredObj),
+    checksum: await riskPacketChecksum(legacyStoredObj), updated_at: '2026-09-14T14:05:00Z',
+  }
+  const legacyDrift = await storedRiskV2Drift(legacyRow, qualityRow, portfolio)
+  assert.equal(legacyDrift.ok, true, JSON.stringify(legacyDrift)); assert.deepEqual(legacyDrift.mismatches, [])
+  assert.equal(legacyDrift.policyChanged, true); assert.equal(legacyDrift.currentLevel, clean.level)
+  const forgedLegacy = { ...legacyStoredObj, score: legacyStoredObj.score + 1 }
+  const forgedLegacyRow = { ...legacyRow, score: forgedLegacy.score, json: canonicalRiskJson(forgedLegacy), checksum: await riskPacketChecksum(forgedLegacy) }
+  assert.deepEqual((await storedRiskV2Drift(forgedLegacyRow, qualityRow, portfolio)).mismatches, ['recompute_score'])
 
   // Column edited without the json: column and checksum agree no more.
   const edited = await storedRiskV2Drift({ ...clean, level: clean.level === 'red' ? 'green' : 'red' }, qualityRow, portfolio)

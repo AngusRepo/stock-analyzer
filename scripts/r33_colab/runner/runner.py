@@ -66,6 +66,7 @@ from .boot_ledger import (
     detect_boot_abuse_signal as _boot_ledger_detect_abuse_signal,
     record_boot_abuse_block,
     record_boot_attempt_outcome,
+    record_machine_stopped,
     reserve_boot_attempt,
     resolve_boot_attempts_ledger_path,
 )
@@ -2260,6 +2261,7 @@ class R33ColabRunner:
 
         # Card #702 Public API runtime session tracking (strictly in memory for secrets).
         self._public_api_runtime_id: str | None = None
+        self._public_api_attempt_id: str | None = None
         self._public_api_session_name: str | None = None
         self._public_api_token_expires_at: datetime | None = None
         self._public_api_token_refresh_count: int = 0
@@ -3899,6 +3901,25 @@ class R33ColabRunner:
                                 and bool(self.config.public_api_watchdog_launchd)
                             ),
                         )
+                    # Card #942 r2.1 unified ledger: record `machine_stopped` on confirmed teardown
+                    # (closes active GPU slot & unblocks subsequent runs / legacy cli / settle!).
+                    try:
+                        stop_ledger_p = resolve_boot_attempts_ledger_path(self.config.boot_attempts_ledger)
+                        if stop_ledger_p.is_file():
+                            record_machine_stopped(
+                                stop_ledger_p,
+                                attempt_id=str(self._public_api_attempt_id or f"stop-{rt_short_id}"),
+                                runtime_id=rt_short_id,
+                                reason="stopped",
+                                card_id=str(self.config.boot_card_id or self.config.run_key or "702"),
+                                accelerator=ALLOWED_GPU_TYPE,
+                                transport="public_api",
+                                now_utc=self.now_fn().astimezone(timezone.utc),
+                            )
+                    except Exception as stop_ledger_exc:
+                        self._log(
+                            f"public_api_machine_stopped_ledger_warning:{type(stop_ledger_exc).__name__}:{stop_ledger_exc}"
+                        )
                     append_ledger_event(
                         self.config.run_dir,
                         "public_api_runtime_deleted_verified",
@@ -5196,6 +5217,8 @@ class R33ColabRunner:
             check_boot_allowed(
                 boot_ledger_path,
                 now_utc=self.now_fn().astimezone(timezone.utc),
+                transport="public_api",
+                accelerator=ALLOWED_GPU_TYPE,
                 daily_cap=int(self.config.boot_daily_cap),
                 cooldown_s=float(self.config.boot_cooldown_s),
             )
@@ -5375,18 +5398,22 @@ class R33ColabRunner:
             )
             spawner = self._watchdog_spawner or wd.spawn_detached_watchdog
             try:
-                watchdog_pid = spawner(
-                    watchdog_state_path,
-                    repo_root=None,
-                    poll_interval_s=float(self.config.public_api_watchdog_poll_interval_s),
-                    enable_launchd=enable_launchd,
-                    launchd_dir=self.config.public_api_watchdog_launchd_dir,
-                    load_with_launchctl=(
+                spawn_kwargs: dict[str, Any] = {
+                    "repo_root": None,
+                    "poll_interval_s": float(self.config.public_api_watchdog_poll_interval_s),
+                    "enable_launchd": enable_launchd,
+                    "launchd_dir": self.config.public_api_watchdog_launchd_dir,
+                    "load_with_launchctl": (
                         enable_launchd
                         and sys.platform == "darwin"
                         and self.config.public_api_watchdog_launchd_dir is None
                     ),
-                )
+                }
+                # Card #942 r2.1 F2: Pass single-read `api_client` credentials over `stdin=PIPE`
+                # when calling the real `spawn_detached_watchdog` (or any spawner accepting `api_client`).
+                if spawner is wd.spawn_detached_watchdog:
+                    spawn_kwargs["api_client"] = client
+                watchdog_pid = spawner(watchdog_state_path, **spawn_kwargs)
                 ready_doc = wd.wait_for_watchdog_ready(
                     watchdog_state_path,
                     require_launchagent=require_launchagent,
@@ -5449,9 +5476,11 @@ class R33ColabRunner:
                     run_key=self.config.run_key,
                     machine_type=ALLOWED_GPU_TYPE,
                     backend="public_api",
+                    runtime_id=runtime_id,
                     daily_cap=int(self.config.boot_daily_cap),
                     cooldown_s=float(self.config.boot_cooldown_s),
                 )
+                self._public_api_attempt_id = reserved_boot.attempt_id
             except BootLedgerError as ble:
                 wd.disarm_watchdog_state(
                     watchdog_state_path,
@@ -5526,12 +5555,14 @@ class R33ColabRunner:
                     )
                     block_persisted_ok = True
                     block_persist_err: str | None = None
+                    is_explicit_reject = _is_explicit_public_api_4xx_rejection(boot_exc)
                     try:
                         record_boot_attempt_outcome(
                             reserved_boot,
                             now_utc=self.now_fn().astimezone(timezone.utc),
                             status=("blocked" if abuse_signal else "failed"),
                             result=boot_err_summary,
+                            outcome=("post_rejected" if is_explicit_reject else None),
                             blocked=bool(abuse_signal),
                             abuse_signal=abuse_signal,
                         )

@@ -1364,10 +1364,12 @@ def test_independent_watchdog_deletes_vm_after_runner_kill_9(tmp_path: Path) -> 
             sessions_store_path=sessions_store,
         )
 
-        # Fake in-memory `keyring` module on PYTHONPATH so child watchdog NEVER touches real macOS
-        # Keychain or `/usr/bin/security` (CR r4.1 F5)!
+        # Pass credentials directly via `#942` r2.1 `stdin=PIPE` handoff (`oauth_credentials_json` +
+        # `quota_project`) so child watchdog NEVER touches real macOS Keychain or `/usr/bin/security`!
         fake_home = tmp_path / "fake_home"
         fake_home.mkdir(parents=True, exist_ok=True)
+        wd_ledger = tmp_path / "kill9_boot_attempts.jsonl"
+        wd_ledger.write_text("", encoding="utf-8")
         fake_tok_json = json.dumps(
             {
                 "token": CANARY_OAUTH_TOKEN,
@@ -1378,12 +1380,6 @@ def test_independent_watchdog_deletes_vm_after_runner_kill_9(tmp_path: Path) -> 
                 "expiry": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
         )
-        fake_site = tmp_path / "_fake_keyring_site"
-        fake_site.mkdir(parents=True, exist_ok=True)
-        (fake_site / "keyring.py").write_text(
-            f"def get_password(service, username):\n    return {fake_tok_json!r}\n",
-            encoding="utf-8",
-        )
 
         repo_root = Path(__file__).resolve().parents[4]
         child_script = tmp_path / "simulated_runner.py"
@@ -1393,9 +1389,12 @@ def test_independent_watchdog_deletes_vm_after_runner_kill_9(tmp_path: Path) -> 
             "from pathlib import Path\n"
             "from scripts.r33_colab.runner.public_api_watchdog import arm_watchdog_state, spawn_detached_watchdog\n"
             f"st = arm_watchdog_state(run_dir=Path({str(run_dir)!r}), run_key='kill9-run', session_name='sv-kill9', "
-            f"runtime_id={runtime_id!r}, boot_requested_at_utc=datetime.now(timezone.utc), max_runtime_s=1.8, "
+            f"runtime_id={runtime_id!r}, boot_requested_at_utc=datetime.now(timezone.utc), "
+            f"boot_attempts_ledger=Path({str(wd_ledger)!r}), max_runtime_s=1.8, "
             f"api_base='http://127.0.0.1:{port}', sessions_store_path=Path({str(sessions_store)!r}))\n"
-            f"pid = spawn_detached_watchdog(st, python_executable=sys.executable, repo_root=Path({str(repo_root)!r}), poll_interval_s=0.1, enable_launchd=False)\n"
+            f"pid = spawn_detached_watchdog(st, python_executable=sys.executable, repo_root=Path({str(repo_root)!r}), "
+            f"poll_interval_s=0.1, enable_launchd=False, "
+            f"oauth_credentials_json={fake_tok_json!r}, quota_project={CANARY_QUOTA_PROJECT!r})\n"
             "print(f'ARMED:{pid}', flush=True)\n"
             "time.sleep(60)\n",
             encoding="utf-8",
@@ -1403,7 +1402,7 @@ def test_independent_watchdog_deletes_vm_after_runner_kill_9(tmp_path: Path) -> 
         env = {
             **os.environ,
             "HOME": str(fake_home),
-            "PYTHONPATH": f"{fake_site}{os.pathsep}{repo_root}",
+            "PYTHONPATH": str(repo_root),
             "COLAB_PUBLIC_API_QUOTA_PROJECT": CANARY_QUOTA_PROJECT,
         }
         runner_proc = subprocess.Popen(
@@ -1461,12 +1460,15 @@ def test_watchdog_mac_sleep_and_reboot_recovery_with_zero_secret_plist(tmp_path:
     sessions_store = tmp_path / "sessions.json"
     register_api_runtime_in_cli_store(rt, session_name="sv-sleep", sessions_store_path=sessions_store)
 
+    wd_ledger = tmp_path / "sleep_boot_attempts.jsonl"
+    wd_ledger.write_text("", encoding="utf-8")
     st_path = arm_watchdog_state(
         run_dir=run_dir,
         run_key="sleep-run",
         session_name="sv-sleep",
         runtime_id=rt.endpoint,
         boot_requested_at_utc=clock.now(),
+        boot_attempts_ledger=wd_ledger,
         max_runtime_s=3 * 3600,
         sessions_store_path=sessions_store,
     )
@@ -1508,6 +1510,7 @@ def test_watchdog_mac_sleep_and_reboot_recovery_with_zero_secret_plist(tmp_path:
         session_name="sv-reboot",
         runtime_id=rt2.endpoint,
         boot_requested_at_utc=clock.now() - timedelta(hours=4),
+        boot_attempts_ledger=wd_ledger,
         max_runtime_s=3 * 3600,
         sessions_store_path=sessions_store,
     )
@@ -2312,22 +2315,23 @@ def test_f3_watchdog_real_subprocess_never_gives_up_on_401_then_deletes_on_recov
         )
         (fake_bin / "osascript").chmod(0o755)
 
+        wd_ledger = tmp_path / "wd401_boot_attempts.jsonl"
+        wd_ledger.write_text("", encoding="utf-8")
         st_path = arm_watchdog_state(
             run_dir=run_dir,
             run_key="wd401",
             session_name="sv-wd401",
             runtime_id=runtime_id,
             boot_requested_at_utc=datetime.now(timezone.utc),
+            boot_attempts_ledger=wd_ledger,
             max_runtime_s=0.4,
             api_base=f"http://127.0.0.1:{port}",
             sessions_store_path=sessions_store,
         )
-        existing_pp = os.environ.get("PYTHONPATH", "")
         env = {
             **os.environ,
             "HOME": str(fake_home),
             "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
-            "PYTHONPATH": f"{fake_site}{os.pathsep}{existing_pp}" if existing_pp else str(fake_site),
             "COLAB_PUBLIC_API_QUOTA_PROJECT": CANARY_QUOTA_PROJECT,
         }
         wd_pid = spawn_detached_watchdog(
@@ -2337,6 +2341,8 @@ def test_f3_watchdog_real_subprocess_never_gives_up_on_401_then_deletes_on_recov
             max_delete_backoff_s=0.05,
             enable_launchd=False,
             env=env,
+            oauth_credentials_json=fake_tok_json,
+            quota_project=CANARY_QUOTA_PROJECT,
         )
         # F4 + Mutation Gap #3: verify detached watchdog runs in its OWN OS session AND writes detached_ready_at!
         assert os.getsid(wd_pid) != os.getsid(os.getpid())
@@ -2375,12 +2381,15 @@ def test_f3_watchdog_delete_200_but_get_still_200_keeps_retrying_and_notifies(tm
     run_dir = tmp_path / "runs" / "still200"
     sessions_store = tmp_path / "sessions.json"
     register_api_runtime_in_cli_store(rt, session_name="sv-still200", sessions_store_path=sessions_store)
+    wd_ledger = tmp_path / "still200_boot_attempts.jsonl"
+    wd_ledger.write_text("", encoding="utf-8")
     st_path = arm_watchdog_state(
         run_dir=run_dir,
         run_key="still200",
         session_name="sv-still200",
         runtime_id=rt.endpoint,
         boot_requested_at_utc=clock.now() - timedelta(hours=4),
+        boot_attempts_ledger=wd_ledger,
         max_runtime_s=3 * 3600,
         sessions_store_path=sessions_store,
     )
@@ -2438,12 +2447,15 @@ def test_f3_gcloud_project_fallback_in_memory_and_zero_secrets_in_plist(
 
     # Verify LaunchAgent plist does NOT depend on zsh/zshrc and contains ZERO secrets
     run_dir = tmp_path / "runs" / "plist-check"
+    wd_ledger = tmp_path / "plist_boot_attempts.jsonl"
+    wd_ledger.write_text("", encoding="utf-8")
     st_path = arm_watchdog_state(
         run_dir=run_dir,
         run_key="plist-check",
         session_name="sv-plist",
         runtime_id="sv-r33-plist01",
         boot_requested_at_utc=datetime.now(timezone.utc),
+        boot_attempts_ledger=wd_ledger,
     )
     launchd_dir = tmp_path / "LaunchAgents"
     _, plist_path = install_launchd_plist(
@@ -2910,6 +2922,8 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
         ("702", "L4", "cli", "failed_503"),
         ("702", "L4", "public_api", "succeeded"),
     ]
+    from scripts.r33_colab.runner.boot_ledger import record_machine_stopped
+
     for i, (card, mtype, backend, outcome) in enumerate(specs):
         at = t0 + timedelta(minutes=30 * i)
         res = reserve_boot_attempt(
@@ -2923,6 +2937,18 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
         assert res.attempts_today_including_this == i + 1
         # Recording outcome MUST NOT double-count toward the 8/day cap!
         record_boot_attempt_outcome(res, now_utc=at + timedelta(seconds=12), status="done", result=outcome)
+        # Close each prior `public_api` VM via `machine_stopped` (must NOT count toward 8/day cap!)
+        # so the next `cli` / GPU attempt 30 min later is not blocked by active-VM concurrency guard.
+        if backend == "public_api":
+            record_machine_stopped(
+                ledger,
+                attempt_id=res.attempt_id,
+                reason="stopped",
+                card_id=card,
+                accelerator=mtype,
+                transport="public_api",
+                now_utc=at + timedelta(minutes=10),
+            )
 
     # Attempt 9 on SAME Taipei day (even 60 min later!) MUST FAIL CLOSED with BootDailyCapExceededError!
     with pytest.raises(BootDailyCapExceededError, match="attempts_today=8"):
@@ -2943,13 +2969,22 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
     # Seed 8 attempts ending at 23:55 TW (spaced 30 min back)
     for k in range(8):
         at = tw_2355 - timedelta(minutes=30 * (7 - k))
-        reserve_boot_attempt(
+        res_k = reserve_boot_attempt(
             ledger2,
             now_utc=at,
             card="702",
             run_key=f"pre-mid-{k}",
             machine_type="L4",
             backend="public_api",
+        )
+        record_machine_stopped(
+            ledger2,
+            attempt_id=res_k.attempt_id,
+            reason="stopped",
+            card_id="702",
+            accelerator="L4",
+            transport="public_api",
+            now_utc=at + timedelta(seconds=30),
         )
     # 2026-12-27 00:05:00+08:00 (new Taipei day, daily count == 0, BUT only 10 min since 23:55!) -> COOLDOWN BLOCKS!
     tw_0005 = tw_2355 + timedelta(minutes=10)
@@ -3337,12 +3372,15 @@ def test_r2_s3_watchdog_state_flock_prevents_concurrent_ready_bit_lost_update(
     from scripts.r33_colab.runner import public_api_watchdog as wd_mod
 
     run_dir = tmp_path / "runs" / "s3-flock"
+    wd_ledger = tmp_path / "s3_boot_attempts.jsonl"
+    wd_ledger.write_text("", encoding="utf-8")
     st_path = arm_watchdog_state(
         run_dir=run_dir,
         run_key="s3-flock",
         session_name="sv-s3",
         runtime_id="sv-r33-s3flock",
         boot_requested_at_utc=datetime.now(timezone.utc),
+        boot_attempts_ledger=wd_ledger,
     )
 
     # Inject a tiny sleep inside load_watchdog_state to maximize race window if flock were missing!
@@ -3386,12 +3424,15 @@ def test_r2_s4_watchdog_persists_triggered_deleted_status_before_launchctl_booto
     client = _make_api_client(api_state, clock)
     rt, _ = client.create_runtime(request_id="req-s4", runtime_id="sv-r33-s4order")
     run_dir = tmp_path / "runs" / "s4-order"
+    wd_ledger = tmp_path / "s4_boot_attempts.jsonl"
+    wd_ledger.write_text("", encoding="utf-8")
     st_path = arm_watchdog_state(
         run_dir=run_dir,
         run_key="s4-order",
         session_name="sv-s4",
         runtime_id=rt.endpoint,
         boot_requested_at_utc=clock.now() - timedelta(hours=4),
+        boot_attempts_ledger=wd_ledger,
         max_runtime_s=3 * 3600,
     )
     plist_file = tmp_path / "LaunchAgents" / "com.stockvision.test.plist"
@@ -3833,12 +3874,15 @@ def test_r3_f4_legacy_cli_blocked_before_colab_sessions_when_public_api_vm_still
     # Simulate crashed Public API run still alive in the same `runs_root`!
     api_run_dir = cfg_base.runs_root / "r33-crashed-api-run"
     api_run_dir.mkdir(parents=True, exist_ok=True)
+    wd_ledger = tmp_path / "r3_f4_wd_ledger.jsonl"
+    wd_ledger.write_text("", encoding="utf-8")
     arm_watchdog_state(
         run_dir=api_run_dir,
         run_key="r33-crashed-api-run",
         session_name="sv-api-alive",
         runtime_id="sv-r33-alive99",
         boot_requested_at_utc=clock.now(),
+        boot_attempts_ledger=wd_ledger,
         max_runtime_s=3 * 3600,
     )
     (api_run_dir / "session_state.json").write_text(
@@ -4395,8 +4439,10 @@ def test_r4_1_watchdog_dynamic_module_resolution_verbatim_copy_for_colab_mining(
 
     run_dir = tmp_path / "run_942"
     launchd_dir = tmp_path / "launchd_942"
+    wd_ledger = tmp_path / "dyn_boot_attempts.jsonl"
+    wd_ledger.write_text("", encoding="utf-8")
     probe_script = (
-        "import json, plistlib, sys\n"
+        "import io, json, plistlib, sys\n"
         "from datetime import datetime, timezone\n"
         "from pathlib import Path\n"
         "import research.colab_public_api.shared.public_api_watchdog as wd\n"
@@ -4404,6 +4450,7 @@ def test_r4_1_watchdog_dynamic_module_resolution_verbatim_copy_for_colab_mining(
         f"    run_dir=Path({str(run_dir)!r}),\n"
         "    run_key='card-942-test', session_name='sv-942', runtime_id='m-s-942dyn01',\n"
         "    boot_requested_at_utc=datetime(2026, 12, 26, 4, 0, 0, tzinfo=timezone.utc),\n"
+        f"    boot_attempts_ledger=Path({str(wd_ledger)!r}),\n"
         ")\n"
         "label, plist_p = wd.install_launchd_plist(\n"
         "    state_p, run_key='card-942-test', runtime_id='m-s-942dyn01',\n"
@@ -4413,6 +4460,7 @@ def test_r4_1_watchdog_dynamic_module_resolution_verbatim_copy_for_colab_mining(
         "captured = {}\n"
         "class _FakeP:\n"
         "    pid = 42424\n"
+        "    stdin = io.StringIO()\n"
         "def _fake_popen(cmd, **kw):\n"
         "    captured['cmd'] = list(cmd)\n"
         "    captured['cwd'] = kw.get('cwd')\n"
@@ -5361,3 +5409,27 @@ def test_r4_2_f4_shared_boot_ledger_active_public_api_machine_blocks_cli_and_set
     )
     with pytest.raises(RunnerError, match="card_id=942"):
         runner_cli._check_and_block_if_active_public_api_vm_present(session_name="sv-cli-hook")
+
+
+# ---------------------------------------------------------------------------
+# 20. CR r4.3 Canonical Shared Boot Module SHA-256 Pin (`#942` r2.1 Verbatim Parity)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_3_shared_boot_modules_match_canonical_card_942_r2_1_sha256() -> None:
+    """Pin exact 64-hex SHA-256 of the 3 shared boot files copied verbatim from Card #942 r2.1.
+
+    Any 1-byte drift between `stock-analyzer/scripts/r33_colab/runner/` and
+    `colab-mining/work/942-shared-boot-files/` MUST turn RED immediately!
+    """
+    expected_hashes = {
+        "boot_ledger.py": "ee1ae3ef151330a2ae36e24141330047b13bc36f60c2a2a840a72d47a5e12122",
+        "public_api.py": "0ab47e7cbba4453c5588f6de49294a4b50f6c26a4a4edc4a3dd423fe9c17ae34",
+        "public_api_watchdog.py": "aea0ded590d68722a1f65646c6d4c9aaf5405059769e968f8c606c043629fc77",
+    }
+    runner_dir = Path(__file__).resolve().parents[1]
+    for filename, want_sha in expected_hashes.items():
+        actual_sha = sha256_file(runner_dir / filename)
+        assert actual_sha == want_sha, (
+            f"shared_boot_module_sha256_drift:{filename}:actual={actual_sha}:expected={want_sha}"
+        )

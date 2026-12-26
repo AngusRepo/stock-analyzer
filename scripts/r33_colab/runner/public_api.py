@@ -1,16 +1,34 @@
-"""Official Google Colab Public API boot, token refresh, redaction, and `sessions.json` bridge (Card #702).
+"""Official Google Colab Public API boot, in-memory OAuth, redaction, and `sessions.json` bridge.
 
-Ported from approved Card #942 probe (`colab-mining/repo/research/colab_public_api/probe_942.py`,
-commit `eb25350`) and hardened for StockVision R33 runner (`SPEC.md` §3.1-§3.10):
-- Fixed L4 standard spec (`VARIANT_GPU`, `L4`, `SHAPE_STANDARD`).
-- Runner-generated `runtimeId` persisted BEFORE `POST /v1beta/runtimes`.
-- Ambiguous boot response (timeout, disconnect, 5xx, LRO timeout, 409) checks
-  `GET /v1beta/runtimes/{runtimeId}` FIRST and attaches to the same VM instead of opening a second.
-- Local registration in `google-colab-cli 0.8.1`'s `sessions.json` (`0o600`, `filelock.ReadWriteLock`),
-  preserving unrelated entries and preserving `kernel_id`/`session_id` across proactive token refreshes.
-- Strict secret redaction (SPEC §3.10): NEVER prints or persists OAuth/proxy tokens, GCP project IDs
-  or numbers, account emails, or runtime proxy connection URLs. GCP project ID is read strictly from
-  environment variables (`COLAB_PUBLIC_API_QUOTA_PROJECT`, fallback `GOOGLE_CLOUD_QUOTA_PROJECT`).
+Single canonical implementation shared byte-for-byte between:
+- `stockvision-cloudflare-v12/scripts/r33_colab/runner/public_api.py` (PR #915 / Card #702)
+- `colab-mining/repo/research/colab_public_api/shared/public_api.py` (Card #942 / #860 / #943)
+
+Guarantees (Card #942 r2.1 F1-F5 + PR #915 r4.1):
+- Optional lazy imports for `requests` and `filelock` (`_require_requests`, `_sessions_store_lock`)
+  so bare Python without third-party packages can still import cleanly.
+- F2 Keychain single-read lifecycle:
+  - Reads OAuth credentials AT MOST ONCE via `google-colab-cli`'s own Python over stdout pipe
+    (`timeout=30.0s`). ZERO fallback to `/usr/bin/security` and ZERO fallback to legacy `token.json`.
+  - Separate, explicit errors for keychain denied vs not logged in vs timeout; 0 retries, 0 POST.
+  - Holds full credential (including `refresh_token`) in memory only; refreshes expired access
+    tokens in memory without re-reading keychain; `get_secrets_best_effort()` reads the same
+    in-memory session without triggering extra keychain reads.
+  - Exports credentials strictly in memory for piping to detached watchdog via `stdin=PIPE`.
+- F4 Ambiguous boot late-appearing VM protection:
+  - `reconcile_ambiguous_runtime_until_absent_or_deleted`: polls every 15s; 404 alone is NEVER
+    sufficient — requires 10 continuous minutes (`600s`) of BOTH `GET` 404 AND `list_runtimes`
+    absent before returning `reason="confirmed_absent"`. If VM appears at any point, immediately
+    deletes it with dual verification (`reason="stopped"`).
+- F5 Strict assigned machine-type verification:
+  - `parse_runtime_dict` NEVER fabricates default `L4`/`VARIANT_GPU`/`SHAPE_STANDARD` when fields
+    are missing.
+  - Both direct `POST` success AND `GET`-recovered paths verify exact `(variant, accelerator,
+    shape)` equality; any mismatch or missing field immediately tears down the VM and raises
+    `PublicApiSpecMismatchError`.
+- ZERO automatic `POST` retries (`max_retries=0` by design).
+- Strict secret redaction: NEVER prints or persists OAuth/proxy tokens, GCP project IDs or
+  numbers, account emails, or runtime/colab proxy URLs (including `*.colab.dev`).
 """
 from __future__ import annotations
 
@@ -24,20 +42,26 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
+import threading
 import time
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 import uuid
 
 try:
     import filelock as _filelock
-except ModuleNotFoundError:  # pragma: no cover - bare Homebrew Python without filelock (CR r1 F5)
+except ModuleNotFoundError:  # pragma: no cover - bare Python without filelock (F1)
     _filelock = None  # type: ignore[assignment]
 
 try:
     import requests as _requests
-except ModuleNotFoundError:  # pragma: no cover - bare Homebrew Python without requests (CR r1 F5)
+except ModuleNotFoundError:  # pragma: no cover - bare Python without requests (F1)
     _requests = None  # type: ignore[assignment]
+
+from .boot_ledger import detect_boot_abuse_signal
+
+# ---------------------------------------------------------------------------
+# Lazy dependency helpers (F1 / PR #915 r4.1 parity)
+# ---------------------------------------------------------------------------
 
 
 def _require_requests() -> Any:
@@ -74,6 +98,7 @@ def _sessions_store_lock(store_path: Path, *, write: bool) -> Iterator[None]:
         finally:
             os.close(fd)
 
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -81,17 +106,38 @@ def _sessions_store_lock(store_path: Path, *, write: bool) -> Iterator[None]:
 DEFAULT_PUBLIC_API_BASE = "https://colaboratory.googleapis.com"
 PUBLIC_API_VARIANT_L4 = "VARIANT_GPU"
 PUBLIC_API_ACCELERATOR_L4 = "L4"
+PUBLIC_API_VARIANT_TPU = "VARIANT_TPU"
+PUBLIC_API_ACCELERATOR_V6E1 = "V6E1"
 PUBLIC_API_SHAPE_STANDARD = "SHAPE_STANDARD"
 
-# SPEC §3.1, §3.5, §3.6, §3.8, §3.9 defaults & hard caps
-DEFAULT_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600  # 10,800 s (3 hours hard max)
+DEFAULT_L4_ONLY_PUBLIC_API_SPECS: frozenset[tuple[str, str, str]] = frozenset({
+    (PUBLIC_API_VARIANT_L4, PUBLIC_API_ACCELERATOR_L4, PUBLIC_API_SHAPE_STANDARD),
+})
+
+ALLOWED_TEN_YEAR_PUBLIC_API_SPECS: frozenset[tuple[str, str, str]] = frozenset({
+    ("VARIANT_GPU", "L4", "SHAPE_STANDARD"),
+    ("VARIANT_GPU", "G4", "SHAPE_STANDARD"),
+    ("VARIANT_GPU", "A100", "SHAPE_STANDARD"),
+    ("VARIANT_TPU", "V6E1", "SHAPE_STANDARD"),
+})
+
+# SPEC defaults & hard caps
+DEFAULT_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600  # 10,800 s (3 hours default for monthly runner)
 HARD_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
-DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0  # 15 CU single-run hard cap
+MAX_TEN_YEAR_SINGLE_VM_RUNTIME_S = 20 * 3600  # 72,000 s (20 hours hard max per SPEC.md:531)
+DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
 HARD_PUBLIC_API_SESSION_CU_CAP = 15.0
-DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60  # refresh 10 min before expiry
+DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60
 DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS = 3
 DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S = 90.0
 DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S = 20.0
+
+DEFAULT_RECONCILE_GET_ATTEMPTS = 1
+DEFAULT_RECONCILE_GET_INTERVAL_S = 2.0
+DEFAULT_AMBIGUOUS_ABSENCE_WINDOW_S = 600.0  # F4: 10 continuous minutes of GET 404 + list absent
+DEFAULT_AMBIGUOUS_POLL_INTERVAL_S = 15.0    # F4: poll every 15 seconds
+DEFAULT_DELETE_VERIFY_MAX_ATTEMPTS = 5
+DEFAULT_DELETE_VERIFY_BACKOFF_S: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0)
 
 QUOTA_PROJECT_ENV_VARS: tuple[str, ...] = (
     "COLAB_PUBLIC_API_QUOTA_PROJECT",
@@ -105,10 +151,16 @@ DEFAULT_GCLOUD_BIN_CANDIDATES: tuple[str, ...] = (
 )
 DEFAULT_CLOUDSDK_PYTHON = "/opt/homebrew/bin/python3.12"
 
-# Aligned with `colab_cli/auth.py:60-66` and `colab_cli/state.py:62,147`.
+# F2: Read keyring strictly via google-colab-cli's own Python (NO `/usr/bin/security`, NO legacy token.json!).
 KEYRING_SERVICE_NAME = "google-colab-cli"
 KEYRING_USERNAME = "oauth_token"
-LEGACY_TOKEN_PATH = Path.home() / ".config" / "colab-cli" / "token.json"
+DEFAULT_COLAB_CLI_PYTHON = (
+    Path.home() / ".local" / "share" / "uv" / "tools" / "google-colab-cli" / "bin" / "python"
+)
+DEFAULT_KEYRING_TIMEOUT_S = 30.0
+DEFAULT_ACCESS_TOKEN_REFRESH_SKEW_S = 60.0
+DEFAULT_OAUTH_TOKEN_URI = "https://oauth2.googleapis.com/token"
+
 DEFAULT_COLAB_SESSIONS_PATH = Path.home() / ".config" / "colab-cli" / "sessions.json"
 _OWNER_ONLY_MODE = 0o600
 _XSSI_PREFIX = ")]}'\n"
@@ -118,6 +170,41 @@ DEFAULT_LRO_POLL_INTERVAL_S = 2.0
 DEFAULT_LRO_TIMEOUT_S = 120.0
 
 TokenProvider = Callable[[], str]
+
+_KEYCHAIN_READ_HELPER_SCRIPT = (
+    "import json, sys\n"
+    "service, user = sys.argv[1], sys.argv[2]\n"
+    "try:\n"
+    "    import keyring\n"
+    "    raw = keyring.get_password(service, user)\n"
+    "except Exception as exc:\n"
+    "    msg = f'{type(exc).__name__}:{exc}'\n"
+    "    low = msg.lower()\n"
+    "    denied = any(k in low for k in (\n"
+    "        'denied', 'cancel', 'errsecauthfailed', 'userinteractionnotallowed',\n"
+    "        '-128', '-25293', '-25308', 'refused', 'permission', 'not allowed',\n"
+    "    ))\n"
+    "    print(json.dumps({'status': 'denied' if denied else 'error', 'error': msg}))\n"
+    "    sys.exit(2 if denied else 3)\n"
+    "if not raw or not str(raw).strip():\n"
+    "    print(json.dumps({'status': 'not_found'}))\n"
+    "    sys.exit(4)\n"
+    "print(json.dumps({'status': 'ok', 'token_json': str(raw).strip()}))\n"
+)
+
+_DENIED_KEYWORDS: tuple[str, ...] = (
+    "denied",
+    "cancel",
+    "errsecauthfailed",
+    "userinteractionnotallowed",
+    "-128",
+    "-25293",
+    "-25308",
+    "refused",
+    "permission",
+    "not allowed",
+    "被拒絕",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -130,11 +217,23 @@ class PublicApiError(RuntimeError):
 
 
 class PublicApiAuthError(PublicApiError):
-    """Raised fail-closed when OAuth token or GCP quota project ID env var is unavailable."""
+    """Raised fail-closed when OAuth credentials or GCP quota project ID are unavailable."""
+
+
+class PublicApiKeychainDeniedError(PublicApiAuthError):
+    """F2: Raised when OS keychain access is denied/canceled by user (0 retries, 0 POST)."""
+
+
+class PublicApiNotLoggedInError(PublicApiAuthError):
+    """F2: Raised when no google-colab-cli login credential exists in keychain (0 retries, 0 POST)."""
+
+
+class PublicApiSpecMismatchError(PublicApiError):
+    """F5: Raised when Google returns a runtime whose variant/accelerator/shape differs or is missing."""
 
 
 class PublicApiRuntimeGoneError(PublicApiError):
-    """Raised ONLY when `GET /v1beta/runtimes/{id}` explicitly returns HTTP 404 (SPEC §3.4)."""
+    """Raised ONLY when `GET /v1beta/runtimes/{id}` explicitly returns HTTP 404."""
 
 
 class PublicApiHttpError(PublicApiError):
@@ -165,7 +264,7 @@ class PublicApiHttpError(PublicApiError):
 
 
 # ---------------------------------------------------------------------------
-# Strict Secret Redaction (SPEC §3.10: token, GCP project, account, proxy URL)
+# Strict Secret Redaction (token, GCP project ID/number, account, proxy URL)
 # ---------------------------------------------------------------------------
 
 _PUBLIC_API_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -176,20 +275,6 @@ _PUBLIC_API_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"ya29\.[A-Za-z0-9._-]{8,}"),
         "<REDACTED_TOKEN>",
-    ),
-    # Colab runtime proxy URLs (`*.colab.dev`, `*.googleusercontent.com`, etc.) — MUST run BEFORE
-    # generic `token=` redaction so neither proxy host nor query token ever leaks (SPEC §3.10 / test_f1b)!
-    (
-        re.compile(r"https?://[^\s'\"<>)\]}]*\.colab\.dev[^\s'\"<>)\]}]*", re.IGNORECASE),
-        "<REDACTED_COLAB_URL>",
-    ),
-    (
-        re.compile(
-            r"https?://[^\s'\"<>)\]}]*(?:googleusercontent\.com|colab\.research\.google\.com/tun|"
-            r"runtime[-.]?proxy|proxy\.colab)[^\s'\"<>)\]}]*",
-            re.IGNORECASE,
-        ),
-        "<REDACTED_PROXY_URL>",
     ),
     (
         re.compile(
@@ -216,10 +301,20 @@ _PUBLIC_API_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1<REDACTED>",
     ),
-    # Account / email addresses (SPEC §3.10: never print or persist accounts)
     (
         re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
         "<REDACTED_ACCOUNT>",
+    ),
+    (
+        re.compile(
+            r"https?://[^\s'\"<>)\]}]*(?:googleusercontent\.com|colab\.research\.google\.com/tun|"
+            r"colab\.dev|runtime[-.]?proxy|proxy\.colab|proxy\.)[^\s'\"<>)\]}]*"
+        ),
+        "<REDACTED_COLAB_URL>",
+    ),
+    (
+        re.compile(r"https?://[^\s'\"<>)\]}]*[?&](?:token|key|auth)=[^\s'\"<>)\]}]*"),
+        "<REDACTED_COLAB_URL>",
     ),
 )
 
@@ -250,7 +345,7 @@ _SENSITIVE_DICT_KEYS: frozenset[str] = frozenset({
 
 
 def redact_public_api_secrets(value: Any, *, extra_secrets: Iterable[str] = ()) -> Any:
-    """Recursively scrub tokens, GCP projects, account emails, and runtime proxy URLs (SPEC §3.10)."""
+    """Recursively scrub tokens, GCP project IDs/numbers, account emails, and runtime proxy URLs."""
     secrets_clean = [str(s).strip() for s in extra_secrets if s and str(s).strip()]
     secrets_clean.sort(key=len, reverse=True)
 
@@ -313,7 +408,7 @@ def generate_runtime_id(prefix: str = "sv-r33") -> str:
 
 
 # ---------------------------------------------------------------------------
-# In-Memory OAuth Token & Quota Project Loaders (SPEC §3.1 & §3.10)
+# In-Memory OAuth Credential Session & Quota Project Loaders (F2)
 # ---------------------------------------------------------------------------
 
 
@@ -324,12 +419,7 @@ def _resolve_gcloud_project_in_memory(
     cloudsdk_python: str = DEFAULT_CLOUDSDK_PYTHON,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str | None:
-    """Resolve GCP project ID strictly in memory via absolute-path `gcloud config get-value project` (F3).
-
-    Used as runtime fallback when neither `COLAB_PUBLIC_API_QUOTA_PROJECT` nor
-    `GOOGLE_CLOUD_PROJECT` is set (e.g. inside macOS LaunchAgent where `~/.zshrc` is not sourced).
-    NEVER writes the project ID to disk, plist, or logs.
-    """
+    """Resolve GCP project ID strictly in memory via absolute-path `gcloud config get-value project`."""
     gcloud_bin: str | None = None
     for cand in gcloud_candidates:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
@@ -379,7 +469,7 @@ def load_quota_project_id(
     cloudsdk_python: str = DEFAULT_CLOUDSDK_PYTHON,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
-    """Read GCP quota project ID from env vars, falling back to in-memory `gcloud` config (F3)."""
+    """Read GCP quota project ID from env vars, falling back to in-memory `gcloud` config."""
     source = os.environ if env is None else env
     for key in QUOTA_PROJECT_ENV_VARS:
         val = str(source.get(key) or "").strip()
@@ -399,105 +489,414 @@ def load_quota_project_id(
     )
 
 
-def _read_raw_colab_cli_token_json(
+def _is_denied_error_text(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(tok in low for tok in _DENIED_KEYWORDS)
+
+
+def _read_raw_colab_cli_token_json_via_cli_python(
     *,
-    legacy_token_path: Path = LEGACY_TOKEN_PATH,
+    colab_cli_python: Path | str | None = None,
+    timeout_s: float = DEFAULT_KEYRING_TIMEOUT_S,
     keyring_getter: Callable[[str, str], str | None] | None = None,
-) -> str | None:
-    """Read google-colab-cli OAuth token JSON into memory ONLY (keyring -> macOS security -> legacy)."""
-    if keyring_getter is not None:
-        raw = keyring_getter(KEYRING_SERVICE_NAME, KEYRING_USERNAME)
-        if raw:
-            return str(raw)
-    else:
-        try:
-            import keyring  # type: ignore[import-not-found]
-
-            raw = keyring.get_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME)
-            if raw:
-                return str(raw)
-        except Exception:
-            pass
-
-        if sys.platform == "darwin":
-            try:
-                proc = subprocess.run(
-                    [
-                        "security",
-                        "find-generic-password",
-                        "-s",
-                        KEYRING_SERVICE_NAME,
-                        "-a",
-                        KEYRING_USERNAME,
-                        "-w",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=15.0,
-                    check=False,
-                )
-                if proc.returncode == 0 and (proc.stdout or "").strip():
-                    return proc.stdout.strip()
-            except Exception:
-                pass
-
-    if legacy_token_path.is_file():
-        try:
-            content = legacy_token_path.read_text(encoding="utf-8").strip()
-            if content:
-                return content
-        except Exception:
-            pass
-    return None
-
-
-def load_colab_cli_oauth_token(
-    *,
-    legacy_token_path: Path = LEGACY_TOKEN_PATH,
-    keyring_getter: Callable[[str, str], str | None] | None = None,
-    refresh_transport: Any | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
-    """Load & (if expired) refresh google-colab-cli's OAuth access token strictly in memory.
+    """F2: Read OAuth credential JSON ONCE via `google-colab-cli`'s own Python over stdout pipe.
 
-    NEVER prints, logs, or writes the token to disk/keyring.
+    - NO `/usr/bin/security` fallback!
+    - NO `~/.config/colab-cli/token.json` fallback!
+    - ZERO retries on denied, not logged in, timeout (30s), or error!
+    - Distinct errors for denied (`PublicApiKeychainDeniedError`) vs not logged in
+      (`PublicApiNotLoggedInError`) vs timeout (`PublicApiAuthError`).
     """
-    raw_json = _read_raw_colab_cli_token_json(
-        legacy_token_path=legacy_token_path,
-        keyring_getter=keyring_getter,
-    )
-    if not raw_json:
-        raise PublicApiAuthError(
-            "colab_cli_oauth_token_not_found:login via google-colab-cli first"
-        )
-    try:
-        info = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
-        raise PublicApiAuthError(f"colab_cli_oauth_token_invalid_json:{exc.msg}") from None
-    if not isinstance(info, dict):
-        raise PublicApiAuthError("colab_cli_oauth_token_invalid_format")
+    if keyring_getter is not None:
+        try:
+            raw = keyring_getter(KEYRING_SERVICE_NAME, KEYRING_USERNAME)
+        except PublicApiAuthError:
+            raise
+        except Exception as exc:
+            err_txt = f"{type(exc).__name__}:{exc}"
+            if _is_denied_error_text(err_txt):
+                raise PublicApiKeychainDeniedError(
+                    "colab_cli_keychain_access_denied:鑰匙圈存取被拒絕，已停止（0 次重試、0 次 POST）"
+                ) from None
+            raise PublicApiAuthError(
+                f"colab_cli_keychain_read_error:{type(exc).__name__}"
+            ) from None
+        if not raw or not str(raw).strip():
+            raise PublicApiNotLoggedInError(
+                "colab_cli_oauth_not_logged_in:沒有登入 google-colab-cli（鑰匙圈無憑證），請先執行 colab login"
+            )
+        return str(raw).strip()
 
+    cli_py = Path(colab_cli_python) if colab_cli_python is not None else DEFAULT_COLAB_CLI_PYTHON
+    if run_cmd is None and (not cli_py.is_file() or not os.access(cli_py, os.X_OK)):
+        raise PublicApiAuthError(
+            f"colab_cli_python_missing:找不到 google-colab-cli Python（{cli_py}），無法讀取鑰匙圈"
+        )
+
+    runner_fn = run_cmd or subprocess.run
+    try:
+        proc = runner_fn(
+            [str(cli_py), "-c", _KEYCHAIN_READ_HELPER_SCRIPT, KEYRING_SERVICE_NAME, KEYRING_USERNAME],
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_s),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise PublicApiAuthError(
+            f"colab_cli_keychain_timeout:鑰匙圈 {float(timeout_s):.0f} 秒沒有回應，已停止（0 次重試、0 次 POST）"
+        ) from None
+    except FileNotFoundError:
+        raise PublicApiAuthError(
+            f"colab_cli_python_missing:找不到 google-colab-cli Python（{cli_py}），無法讀取鑰匙圈"
+        ) from None
+    except Exception as exc:
+        err_txt = f"{type(exc).__name__}:{exc}"
+        if _is_denied_error_text(err_txt):
+            raise PublicApiKeychainDeniedError(
+                "colab_cli_keychain_access_denied:鑰匙圈存取被拒絕，已停止（0 次重試、0 次 POST）"
+            ) from None
+        raise PublicApiAuthError(
+            f"colab_cli_keychain_subprocess_failed:{type(exc).__name__}"
+        ) from None
+
+    stdout_str = (proc.stdout or "").strip()
+    stderr_str = (proc.stderr or "").strip()
+    parsed: dict[str, Any] | None = None
+    if stdout_str:
+        for line in reversed(stdout_str.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    cand = json.loads(s)
+                    if isinstance(cand, dict):
+                        parsed = cand
+                        break
+                except json.JSONDecodeError:
+                    pass
+
+    if parsed is not None:
+        status = str(parsed.get("status") or "").strip().lower()
+        if status == "ok":
+            tok_json = str(parsed.get("token_json") or "").strip()
+            if tok_json:
+                return tok_json
+            raise PublicApiNotLoggedInError(
+                "colab_cli_oauth_not_logged_in:沒有登入 google-colab-cli（鑰匙圈無憑證），請先執行 colab login"
+            )
+        if status == "not_found":
+            raise PublicApiNotLoggedInError(
+                "colab_cli_oauth_not_logged_in:沒有登入 google-colab-cli（鑰匙圈無憑證），請先執行 colab login"
+            )
+        if status == "denied":
+            raise PublicApiKeychainDeniedError(
+                "colab_cli_keychain_access_denied:鑰匙圈存取被拒絕，已停止（0 次重試、0 次 POST）"
+            )
+        err_detail = str(parsed.get("error") or "")
+        if _is_denied_error_text(err_detail):
+            raise PublicApiKeychainDeniedError(
+                "colab_cli_keychain_access_denied:鑰匙圈存取被拒絕，已停止（0 次重試、0 次 POST）"
+            )
+        raise PublicApiAuthError(
+            f"colab_cli_keychain_read_error:{redact_public_api_secrets(err_detail)[:200]}"
+        )
+
+    combined = f"{stdout_str}\n{stderr_str}".strip()
+    if proc.returncode == 2 or _is_denied_error_text(combined):
+        raise PublicApiKeychainDeniedError(
+            "colab_cli_keychain_access_denied:鑰匙圈存取被拒絕，已停止（0 次重試、0 次 POST）"
+        )
+    if proc.returncode == 4:
+        raise PublicApiNotLoggedInError(
+            "colab_cli_oauth_not_logged_in:沒有登入 google-colab-cli（鑰匙圈無憑證），請先執行 colab login"
+        )
+    raise PublicApiAuthError(
+        f"colab_cli_keychain_read_failed:rc={proc.returncode}:{redact_public_api_secrets(combined)[:200]}"
+    )
+
+
+def _parse_oauth_expiry_utc(raw_expiry: Any) -> datetime | None:
+    if not raw_expiry:
+        return None
+    text = str(raw_expiry).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _refresh_oauth_info_in_memory(
+    info: dict[str, Any],
+    *,
+    refresh_transport: Any | None = None,
+    refresh_http_fn: Callable[[str, Mapping[str, str]], Mapping[str, Any]] | None = None,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> str:
+    """Refresh an expired OAuth access token purely in memory using `refresh_token` (0 keychain reads)."""
+    refresh_token = str(info.get("refresh_token") or "").strip()
+    if not refresh_token:
+        raise PublicApiAuthError("colab_cli_oauth_token_expired_without_refresh_token")
+
+    # Path A: Custom injectable refresh HTTP helper (ideal for deterministic tests & bare Python)
+    if refresh_http_fn is not None:
+        token_uri = str(info.get("token_uri") or DEFAULT_OAUTH_TOKEN_URI).strip()
+        payload = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": str(info.get("client_id") or "").strip(),
+            "client_secret": str(info.get("client_secret") or "").strip(),
+        }
+        resp_data = refresh_http_fn(token_uri, payload)
+        new_tok = str(resp_data.get("access_token") or resp_data.get("token") or "").strip()
+        if not new_tok:
+            raise PublicApiAuthError("colab_cli_oauth_refresh_empty_token")
+        expires_in = float(resp_data.get("expires_in") or 3600.0)
+        new_exp = (now_fn().astimezone(timezone.utc) + timedelta(seconds=expires_in)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        info["token"] = new_tok
+        info["expiry"] = new_exp
+        return new_tok
+
+    # Path B: google-auth Credentials if installed
     try:
         from google.auth.transport.requests import Request as GoogleAuthRequest
         from google.oauth2.credentials import Credentials
 
         creds = Credentials.from_authorized_user_info(info)
-        if not creds.valid:
-            if creds.expired and creds.refresh_token:
-                req = refresh_transport if refresh_transport is not None else GoogleAuthRequest()
-                creds.refresh(req)
-            elif not creds.token:
-                raise PublicApiAuthError("colab_cli_oauth_token_expired_without_refresh_token")
-        token = str(creds.token or "").strip()
+        req = refresh_transport if refresh_transport is not None else GoogleAuthRequest()
+        creds.refresh(req)
+        new_tok = str(creds.token or "").strip()
+        if not new_tok:
+            raise PublicApiAuthError("colab_cli_oauth_refresh_empty_token")
+        info["token"] = new_tok
+        if creds.expiry is not None:
+            exp_dt = creds.expiry
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            info["expiry"] = exp_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            info["expiry"] = (now_fn().astimezone(timezone.utc) + timedelta(hours=1)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+        return new_tok
+    except ModuleNotFoundError:
+        pass
     except PublicApiAuthError:
         raise
     except Exception as exc:
-        raise PublicApiAuthError(
-            f"colab_cli_oauth_token_load_failed:{type(exc).__name__}"
-        ) from None
+        raise PublicApiAuthError(f"colab_cli_oauth_refresh_failed:{type(exc).__name__}") from None
 
-    if not token:
-        raise PublicApiAuthError("colab_cli_oauth_token_empty")
-    return token
+    # Path C: Direct HTTPS token-endpoint POST via requests (no google-auth required)
+    reqs = _require_requests()
+    token_uri = str(info.get("token_uri") or DEFAULT_OAUTH_TOKEN_URI).strip()
+    form_data = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": str(info.get("client_id") or "").strip(),
+        "client_secret": str(info.get("client_secret") or "").strip(),
+    }
+    try:
+        resp = reqs.post(token_uri, data=form_data, timeout=30.0)
+    except Exception as exc:
+        raise PublicApiAuthError(f"colab_cli_oauth_refresh_http_failed:{type(exc).__name__}") from None
+    if not resp.ok:
+        raise PublicApiAuthError(f"colab_cli_oauth_refresh_http_{resp.status_code}")
+    try:
+        resp_data = resp.json()
+    except Exception as exc:
+        raise PublicApiAuthError(f"colab_cli_oauth_refresh_invalid_json:{type(exc).__name__}") from None
+    new_tok = str(resp_data.get("access_token") or "").strip()
+    if not new_tok:
+        raise PublicApiAuthError("colab_cli_oauth_refresh_empty_token")
+    expires_in = float(resp_data.get("expires_in") or 3600.0)
+    info["token"] = new_tok
+    info["expiry"] = (now_fn().astimezone(timezone.utc) + timedelta(seconds=expires_in)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    return new_tok
+
+
+class InMemoryOAuthCredentialSession:
+    """F2: Single-read in-memory OAuth credential holder (keychain read AT MOST ONCE per lifecycle).
+
+    - Reads keychain AT MOST ONCE (even on failure/denial, caches the error and NEVER retries!).
+    - Holds full authorized-user JSON (including `refresh_token`) purely in memory.
+    - Refreshes expired access tokens in memory without re-reading keychain.
+    - `from_credential_json(...)` creates a zero-keychain-read session (for detached watchdog stdin pipe).
+    """
+
+    def __init__(
+        self,
+        *,
+        initial_info: Mapping[str, Any] | None = None,
+        forbid_keychain_read: bool = False,
+        colab_cli_python: Path | str | None = None,
+        timeout_s: float = DEFAULT_KEYRING_TIMEOUT_S,
+        keyring_getter: Callable[[str, str], str | None] | None = None,
+        run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        refresh_transport: Any | None = None,
+        refresh_http_fn: Callable[[str, Mapping[str, str]], Mapping[str, Any]] | None = None,
+        now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
+        self._lock = threading.Lock()
+        self._info: dict[str, Any] | None = dict(initial_info) if initial_info is not None else None
+        self._load_error: PublicApiAuthError | None = None
+        self._loaded: bool = initial_info is not None
+        self._forbid_keychain_read = bool(forbid_keychain_read)
+        self._colab_cli_python = colab_cli_python
+        self._timeout_s = float(timeout_s)
+        self._keyring_getter = keyring_getter
+        self._run_cmd = run_cmd
+        self._refresh_transport = refresh_transport
+        self._refresh_http_fn = refresh_http_fn
+        self._now_fn = now_fn
+        self.keychain_read_count: int = 0
+
+    @classmethod
+    def from_credential_json(
+        cls,
+        raw_json: str | Mapping[str, Any],
+        *,
+        refresh_transport: Any | None = None,
+        refresh_http_fn: Callable[[str, Mapping[str, str]], Mapping[str, Any]] | None = None,
+        now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> "InMemoryOAuthCredentialSession":
+        """Build a zero-keychain-read session from an already-loaded JSON payload (e.g. watchdog stdin)."""
+        if isinstance(raw_json, Mapping):
+            info = dict(raw_json)
+        else:
+            try:
+                parsed = json.loads(str(raw_json or ""))
+            except json.JSONDecodeError as exc:
+                raise PublicApiAuthError(f"colab_cli_oauth_token_invalid_json:{exc.msg}") from None
+            if not isinstance(parsed, dict):
+                raise PublicApiAuthError("colab_cli_oauth_token_invalid_format")
+            info = dict(parsed)
+        return cls(
+            initial_info=info,
+            forbid_keychain_read=True,
+            refresh_transport=refresh_transport,
+            refresh_http_fn=refresh_http_fn,
+            now_fn=now_fn,
+        )
+
+    def _ensure_loaded_locked(self) -> dict[str, Any]:
+        if self._loaded:
+            if self._load_error is not None:
+                raise self._load_error
+            assert self._info is not None
+            return self._info
+
+        self._loaded = True
+        if self._forbid_keychain_read:
+            self._load_error = PublicApiAuthError(
+                "watchdog_missing_stdin_credentials:watchdog_forbids_keychain_read"
+            )
+            raise self._load_error
+
+        self.keychain_read_count += 1
+        try:
+            raw_json = _read_raw_colab_cli_token_json_via_cli_python(
+                colab_cli_python=self._colab_cli_python,
+                timeout_s=self._timeout_s,
+                keyring_getter=self._keyring_getter,
+                run_cmd=self._run_cmd,
+            )
+            try:
+                info = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                raise PublicApiAuthError(f"colab_cli_oauth_token_invalid_json:{exc.msg}") from None
+            if not isinstance(info, dict):
+                raise PublicApiAuthError("colab_cli_oauth_token_invalid_format")
+            self._info = dict(info)
+            return self._info
+        except PublicApiAuthError as auth_exc:
+            self._load_error = auth_exc
+            raise
+
+    def ensure_loaded(self) -> None:
+        with self._lock:
+            self._ensure_loaded_locked()
+
+    def get_access_token(self, *, force_refresh: bool = False) -> str:
+        with self._lock:
+            info = self._ensure_loaded_locked()
+            cur_tok = str(info.get("token") or info.get("access_token") or "").strip()
+            exp_dt = _parse_oauth_expiry_utc(info.get("expiry"))
+            now_dt = self._now_fn().astimezone(timezone.utc)
+            is_expired = (
+                force_refresh
+                or not cur_tok
+                or (
+                    exp_dt is not None
+                    and (exp_dt - now_dt).total_seconds() <= DEFAULT_ACCESS_TOKEN_REFRESH_SKEW_S
+                )
+            )
+            if is_expired:
+                if info.get("refresh_token"):
+                    return _refresh_oauth_info_in_memory(
+                        info,
+                        refresh_transport=self._refresh_transport,
+                        refresh_http_fn=self._refresh_http_fn,
+                        now_fn=self._now_fn,
+                    )
+                if not cur_tok:
+                    raise PublicApiAuthError("colab_cli_oauth_token_expired_without_refresh_token")
+                if exp_dt is not None and exp_dt <= now_dt:
+                    raise PublicApiAuthError("colab_cli_oauth_token_expired_without_refresh_token")
+            if not cur_tok:
+                raise PublicApiAuthError("colab_cli_oauth_token_empty")
+            return cur_tok
+
+    def export_credential_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._ensure_loaded_locked())
+
+    def export_credential_json(self) -> str:
+        return json.dumps(self.export_credential_dict(), sort_keys=True)
+
+    def get_known_secrets(self) -> tuple[str, ...]:
+        """Return already-in-memory secrets ONLY (NEVER triggers a keychain read or HTTP refresh!)."""
+        with self._lock:
+            if not self._info:
+                return ()
+            out: list[str] = []
+            for key in ("token", "access_token", "refresh_token", "client_secret"):
+                val = str(self._info.get(key) or "").strip()
+                if val and val not in out:
+                    out.append(val)
+            return tuple(out)
+
+
+def load_colab_cli_oauth_token(
+    *,
+    colab_cli_python: Path | str | None = None,
+    timeout_s: float = DEFAULT_KEYRING_TIMEOUT_S,
+    keyring_getter: Callable[[str, str], str | None] | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    refresh_transport: Any | None = None,
+    refresh_http_fn: Callable[[str, Mapping[str, str]], Mapping[str, Any]] | None = None,
+) -> str:
+    """Load & (if expired) refresh google-colab-cli's OAuth access token strictly in memory (1 read max)."""
+    sess = InMemoryOAuthCredentialSession(
+        colab_cli_python=colab_cli_python,
+        timeout_s=timeout_s,
+        keyring_getter=keyring_getter,
+        run_cmd=run_cmd,
+        refresh_transport=refresh_transport,
+        refresh_http_fn=refresh_http_fn,
+    )
+    return sess.get_access_token()
 
 
 # ---------------------------------------------------------------------------
@@ -521,11 +920,7 @@ def parse_expire_time_utc(raw: str | None) -> datetime | None:
 
 @dataclass(frozen=True)
 class PublicApiRuntime:
-    """In-memory representation of a runtime returned by `POST/GET /v1beta/runtimes`.
-
-    `proxy_token` and `proxy_url` are held strictly in memory for registering into
-    `google-colab-cli`'s `sessions.json` and are excluded from `__repr__` and `to_public_dict()`.
-    """
+    """In-memory representation of a runtime returned by `POST/GET /v1beta/runtimes`."""
 
     name: str
     endpoint: str
@@ -579,7 +974,7 @@ def _extract_error_details_reasons(
 
 
 def parse_runtime_dict(data: Mapping[str, Any]) -> PublicApiRuntime:
-    """Parse a `Runtime` JSON object matching `colab_cli/client.py:161-179`."""
+    """Parse a `Runtime` JSON object WITHOUT fabricating default L4/variant/shape when fields are missing (F5)."""
     name = str(data.get("name") or "").strip()
     conn = data.get("connectionInfo") or data.get("connection_info") or {}
     if not isinstance(conn, Mapping):
@@ -594,9 +989,10 @@ def parse_runtime_dict(data: Mapping[str, Any]) -> PublicApiRuntime:
     proxy_url = str(conn.get("url") or "").strip()
     proxy_token = str(conn.get("token") or "").strip()
     expire_time = str(conn.get("expireTime") or conn.get("expire_time") or "").strip() or None
-    variant = str(spec.get("variant") or PUBLIC_API_VARIANT_L4).strip()
-    accelerator = str(spec.get("accelerator") or PUBLIC_API_ACCELERATOR_L4).strip()
-    shape = str(spec.get("shape") or PUBLIC_API_SHAPE_STANDARD).strip()
+    # F5: NEVER silently default missing variant/accelerator/shape to L4/STANDARD!
+    variant = str(spec.get("variant") or "").strip()
+    accelerator = str(spec.get("accelerator") or "").strip()
+    shape = str(spec.get("shape") or "").strip()
 
     if not endpoint:
         raise PublicApiError("public_api_runtime_missing_endpoint")
@@ -614,48 +1010,190 @@ def parse_runtime_dict(data: Mapping[str, Any]) -> PublicApiRuntime:
     )
 
 
+def verify_runtime_matches_spec(
+    runtime: PublicApiRuntime,
+    *,
+    expected_variant: str,
+    expected_accelerator: str,
+    expected_shape: str,
+) -> None:
+    """F5: Require exact non-empty match on `(variant, accelerator, shape)` or raise `PublicApiSpecMismatchError`."""
+    req_v = str(expected_variant or "").strip().upper()
+    req_a = str(expected_accelerator or "").strip().upper()
+    req_s = str(expected_shape or "").strip().upper()
+    got_v = str(getattr(runtime, "variant", "") or "").strip().upper()
+    got_a = str(getattr(runtime, "accelerator", "") or "").strip().upper()
+    got_s = str(getattr(runtime, "shape", "") or "").strip().upper()
+    missing = [
+        name
+        for name, val in (("variant", got_v), ("accelerator", got_a), ("shape", got_s))
+        if not val
+    ]
+    if missing:
+        raise PublicApiSpecMismatchError(
+            f"public_api_assigned_spec_missing_fields:missing={missing}:"
+            f"requested={(req_v, req_a, req_s)}:got={(got_v, got_a, got_s)}:"
+            f"runtime_id={getattr(runtime, 'endpoint', '')}"
+        )
+    if (got_v, got_a, got_s) != (req_v, req_a, req_s):
+        raise PublicApiSpecMismatchError(
+            f"public_api_assigned_spec_mismatch:"
+            f"requested={(req_v, req_a, req_s)}:got={(got_v, got_a, got_s)}:"
+            f"runtime_id={getattr(runtime, 'endpoint', '')}"
+        )
+
+
 class ColabPublicApiClient:
-    """HTTP client for `colaboratory.googleapis.com/v1beta` with strict secret redaction."""
+    """HTTP client for `colaboratory.googleapis.com/v1beta` with single-read in-memory OAuth (F2)."""
 
     def __init__(
         self,
         *,
         api_base: str = DEFAULT_PUBLIC_API_BASE,
         token_provider: TokenProvider | None = None,
+        credential_session: InMemoryOAuthCredentialSession | None = None,
+        oauth_credentials_json: str | Mapping[str, Any] | None = None,
         quota_project_provider: Callable[[], str] | None = None,
+        quota_project: str | None = None,
+        colab_cli_python: Path | str | None = None,
+        keyring_timeout_s: float = DEFAULT_KEYRING_TIMEOUT_S,
+        keyring_getter: Callable[[str, str], str | None] | None = None,
+        keyring_run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        refresh_transport: Any | None = None,
+        refresh_http_fn: Callable[[str, Mapping[str, str]], Mapping[str, Any]] | None = None,
+        now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         request_timeout_s: float = 45.0,
         session: Any | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
+        on_abuse_block: Callable[[str, str], None] | None = None,
     ) -> None:
         self.api_base = api_base.rstrip("/")
-        self._token_provider = token_provider or load_colab_cli_oauth_token
+        self._custom_token_provider: TokenProvider | None = token_provider
+        self._cached_custom_token: str | None = None
+
+        if credential_session is not None:
+            self._credential_session: InMemoryOAuthCredentialSession | None = credential_session
+        elif oauth_credentials_json is not None:
+            self._credential_session = InMemoryOAuthCredentialSession.from_credential_json(
+                oauth_credentials_json,
+                refresh_transport=refresh_transport,
+                refresh_http_fn=refresh_http_fn,
+                now_fn=now_fn,
+            )
+        elif token_provider is None:
+            self._credential_session = InMemoryOAuthCredentialSession(
+                colab_cli_python=colab_cli_python,
+                timeout_s=keyring_timeout_s,
+                keyring_getter=keyring_getter,
+                run_cmd=keyring_run_cmd,
+                refresh_transport=refresh_transport,
+                refresh_http_fn=refresh_http_fn,
+                now_fn=now_fn,
+            )
+        else:
+            self._credential_session = None
+
         self._quota_project_provider = quota_project_provider or load_quota_project_id
+        self._cached_quota_project: str | None = (
+            str(quota_project).strip() if quota_project and str(quota_project).strip() else None
+        )
         self.request_timeout_s = float(request_timeout_s)
-        self._session = session if session is not None else _require_requests().Session()
+        self._session = session
         self._sleep_fn = sleep_fn
         self._monotonic_fn = monotonic_fn
+        self._on_abuse_block = on_abuse_block
+
+    @property
+    def keychain_read_count(self) -> int:
+        if self._credential_session is not None:
+            return int(self._credential_session.keychain_read_count)
+        return 0
+
+    def _get_http_session(self) -> Any:
+        if self._session is None:
+            reqs = _require_requests()
+            self._session = reqs.Session()
+        return self._session
+
+    def _get_quota_project(self) -> str:
+        if self._cached_quota_project:
+            return self._cached_quota_project
+        val = str(self._quota_project_provider() or "").strip()
+        if not val:
+            raise PublicApiAuthError("quota_project_empty")
+        self._cached_quota_project = val
+        return val
+
+    def _get_access_token(self, *, force_refresh: bool = False) -> str:
+        if self._credential_session is not None:
+            return self._credential_session.get_access_token(force_refresh=force_refresh)
+        assert self._custom_token_provider is not None
+        val = str(self._custom_token_provider() or "").strip()
+        if not val:
+            raise PublicApiAuthError("oauth_token_empty")
+        self._cached_custom_token = val
+        return val
+
+    def ensure_credentials_loaded(self) -> None:
+        """Load the 1-time credential & quota project into memory (so watchdog inherits the exact same copy)."""
+        if self._credential_session is not None:
+            self._credential_session.ensure_loaded()
+        elif self._custom_token_provider is not None and not self._cached_custom_token:
+            self._get_access_token()
+        if not self._cached_quota_project:
+            self._get_quota_project()
+
+    def export_watchdog_stdin_payload(self) -> str:
+        """Export in-memory credentials + quota project as a single JSON line for watchdog `stdin=PIPE` (F2)."""
+        self.ensure_credentials_loaded()
+        cred_dict: dict[str, Any]
+        if self._credential_session is not None:
+            cred_dict = self._credential_session.export_credential_dict()
+        else:
+            cred_dict = {"token": self._cached_custom_token or self._get_access_token()}
+        payload = {
+            "oauth_credentials": cred_dict,
+            "quota_project": self._cached_quota_project,
+        }
+        return json.dumps(payload, sort_keys=True)
 
     def get_secrets_best_effort(self) -> tuple[str, ...]:
+        """F2: Return in-memory secrets ONLY without triggering extra keychain reads!"""
         found: list[str] = []
-        for fn in (self._token_provider, self._quota_project_provider):
+        if self._credential_session is not None:
+            for s in self._credential_session.get_known_secrets():
+                if s and s not in found:
+                    found.append(s)
+        elif self._cached_custom_token:
+            found.append(self._cached_custom_token)
+        elif self._custom_token_provider is not None:
             try:
-                val = str(fn() or "").strip()
+                val = str(self._custom_token_provider() or "").strip()
                 if val:
+                    self._cached_custom_token = val
                     found.append(val)
+            except Exception:
+                pass
+        if self._cached_quota_project:
+            if self._cached_quota_project not in found:
+                found.append(self._cached_quota_project)
+        else:
+            try:
+                qp = str(self._quota_project_provider() or "").strip()
+                if qp:
+                    self._cached_quota_project = qp
+                    if qp not in found:
+                        found.append(qp)
             except Exception:
                 pass
         return tuple(found)
 
     def _build_headers_and_secrets(
-        self, *, include_json_content_type: bool = False
+        self, *, include_json_content_type: bool = False, force_refresh: bool = False
     ) -> tuple[dict[str, str], tuple[str, ...]]:
-        token = str(self._token_provider() or "").strip()
-        if not token:
-            raise PublicApiAuthError("oauth_token_empty")
-        quota_project = str(self._quota_project_provider() or "").strip()
-        if not quota_project:
-            raise PublicApiAuthError("quota_project_empty")
+        token = self._get_access_token(force_refresh=force_refresh)
+        quota_project = self._get_quota_project()
         headers = {
             "Authorization": f"Bearer {token}",
             "x-goog-user-project": quota_project,
@@ -663,7 +1201,11 @@ class ColabPublicApiClient:
         }
         if include_json_content_type:
             headers["Content-Type"] = "application/json"
-        return headers, (token, quota_project)
+        known = list(self.get_secrets_best_effort())
+        for s in (token, quota_project):
+            if s and s not in known:
+                known.append(s)
+        return headers, tuple(known)
 
     def _request_json(
         self,
@@ -675,13 +1217,15 @@ class ColabPublicApiClient:
         timeout_s: float | None = None,
         allow_404: bool = False,
     ) -> dict[str, Any]:
+        reqs = _require_requests()
+        http_session = self._get_http_session()
         headers, secrets = self._build_headers_and_secrets(
             include_json_content_type=(json_body is not None)
         )
         url = f"{self.api_base}/{path.lstrip('/')}"
         eff_timeout = self.request_timeout_s if timeout_s is None else float(timeout_s)
         try:
-            resp = self._session.request(
+            resp = http_session.request(
                 method,
                 url,
                 headers=headers,
@@ -689,28 +1233,56 @@ class ColabPublicApiClient:
                 json=json_body,
                 timeout=eff_timeout,
             )
-        except Exception as exc:
-            if _requests is not None and isinstance(exc, _requests.Timeout):
-                raise _requests.Timeout(
-                    redact_public_api_secrets(
-                        f"public_api_timeout:{method} {path}:{exc}", extra_secrets=secrets
-                    )
-                ) from None
-            if _requests is not None and isinstance(exc, _requests.ConnectionError):
-                raise _requests.ConnectionError(
-                    redact_public_api_secrets(
-                        f"public_api_connection_error:{method} {path}:{type(exc).__name__}:{exc}",
-                        extra_secrets=secrets,
-                    )
-                ) from None
-            if _requests is not None and isinstance(exc, _requests.RequestException):
-                raise _requests.RequestException(
+        except reqs.Timeout as exc:
+            raise reqs.Timeout(
+                redact_public_api_secrets(
+                    f"public_api_timeout:{method} {path}:{exc}", extra_secrets=secrets
+                )
+            ) from None
+        except reqs.ConnectionError as exc:
+            raise reqs.ConnectionError(
+                redact_public_api_secrets(
+                    f"public_api_connection_error:{method} {path}:{type(exc).__name__}:{exc}",
+                    extra_secrets=secrets,
+                )
+            ) from None
+        except reqs.RequestException as exc:
+            raise reqs.RequestException(
+                redact_public_api_secrets(
+                    f"public_api_transport_error:{method} {path}:{type(exc).__name__}:{exc}",
+                    extra_secrets=secrets,
+                )
+            ) from None
+
+        # F2: If access token was rejected with 401 and we have an in-memory refresh_token
+        # on a non-POST request (never auto-retry POST!), refresh strictly in memory and retry once.
+        if (
+            resp.status_code == 401
+            and method.upper() != "POST"
+            and self._credential_session is not None
+        ):
+            try:
+                headers, secrets = self._build_headers_and_secrets(
+                    include_json_content_type=(json_body is not None),
+                    force_refresh=True,
+                )
+                resp = http_session.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=json_body,
+                    timeout=eff_timeout,
+                )
+            except PublicApiAuthError:
+                pass
+            except reqs.RequestException as exc:
+                raise reqs.RequestException(
                     redact_public_api_secrets(
                         f"public_api_transport_error:{method} {path}:{type(exc).__name__}:{exc}",
                         extra_secrets=secrets,
                     )
                 ) from None
-            raise
 
         if allow_404 and resp.status_code == 404:
             return {}
@@ -738,7 +1310,7 @@ class ColabPublicApiClient:
                 from_tail=False,
                 extra_secrets=secrets,
             )
-            raise PublicApiHttpError(
+            http_exc = PublicApiHttpError(
                 redact_public_api_secrets(
                     f"public_api_http_{resp.status_code}:{method} {path}:code={err_code}:{excerpt}",
                     extra_secrets=secrets,
@@ -749,6 +1321,10 @@ class ColabPublicApiClient:
                 error_reasons=err_reasons,
                 response_excerpt=excerpt,
             )
+            sig = detect_boot_abuse_signal(http_exc)
+            if sig is not None and self._on_abuse_block is not None:
+                self._on_abuse_block(sig, str(http_exc))
+            raise http_exc
 
         body = _strip_xssi(resp.text or "").strip()
         if not body:
@@ -773,8 +1349,7 @@ class ColabPublicApiClient:
 
         - When `allow_404=True`: returns `None` ONLY on explicit HTTP 404.
         - When `allow_404=False`: raises `PublicApiRuntimeGoneError` ONLY on explicit HTTP 404.
-        - All other errors (HTTP 500/503, timeout, disconnect) raise `PublicApiHttpError` or
-          `requests.RequestException` so callers NEVER mistake transient errors for VM disappearance!
+        - All other errors (HTTP 403/500/503, timeout, disconnect) raise.
         """
         target = str(runtime_name_or_id or "").strip()
         if not target:
@@ -810,6 +1385,10 @@ class ColabPublicApiClient:
             out.append(rt.to_public_dict())
         return out
 
+    def verify_project_header_zero_cu(self) -> list[dict[str, Any]]:
+        """SPEC.md:566: 0-CU pre-boot `GET /v1beta/runtimes` verifying `x-goog-user-project` header."""
+        return self.list_runtimes()
+
     def get_operation(
         self, operation_name: str, *, allow_404: bool = False
     ) -> dict[str, Any]:
@@ -820,6 +1399,400 @@ class ColabPublicApiClient:
             "GET", f"/v1beta/{op_name.lstrip('/')}", allow_404=allow_404
         )
 
+    def delete_runtime(self, runtime_name_or_endpoint: str) -> None:
+        """`DELETE /v1beta/runtimes/{id}` (idempotent: HTTP 404 treated as already deleted)."""
+        target = str(runtime_name_or_endpoint or "").strip()
+        if not target:
+            raise ValueError("delete_runtime_target_empty")
+        path = (
+            f"/v1beta/{target.lstrip('/')}"
+            if target.startswith("runtimes/")
+            else f"/v1beta/runtimes/{target}"
+        )
+        self._request_json("DELETE", path, allow_404=True)
+
+    def delete_runtime_verified(
+        self,
+        runtime_name_or_endpoint: str,
+        *,
+        max_attempts: int = DEFAULT_DELETE_VERIFY_MAX_ATTEMPTS,
+        backoff_s: Sequence[float] = DEFAULT_DELETE_VERIFY_BACKOFF_S,
+        check_list: bool = True,
+    ) -> dict[str, Any]:
+        """Retry `DELETE /v1beta/runtimes/{id}` until BOTH `GET` confirms 404 AND `list_runtimes` is absent."""
+        target = str(runtime_name_or_endpoint or "").strip()
+        if not target:
+            raise ValueError("delete_runtime_target_empty")
+        rt_id = target.removeprefix("runtimes/").strip()
+        attempts = max(1, int(max_attempts))
+        last_error: str | None = None
+        abuse_signal: str | None = None
+        secrets = self.get_secrets_best_effort()
+
+        for idx in range(attempts):
+            try:
+                self.delete_runtime(rt_id)
+            except Exception as exc:
+                sig = detect_boot_abuse_signal(exc)
+                if sig and not abuse_signal:
+                    abuse_signal = sig
+                last_error = str(
+                    redact_public_api_secrets(
+                        f"delete_error:{type(exc).__name__}:{exc}", extra_secrets=secrets
+                    )
+                )
+            else:
+                get_404 = False
+                try:
+                    still = self.get_runtime(rt_id, allow_404=False)
+                    if still is not None:
+                        last_error = f"runtime_still_exists_after_delete:{rt_id}"
+                    else:
+                        get_404 = True
+                except PublicApiRuntimeGoneError:
+                    get_404 = True
+                except Exception as exc:
+                    sig = detect_boot_abuse_signal(exc)
+                    if sig and not abuse_signal:
+                        abuse_signal = sig
+                    last_error = str(
+                        redact_public_api_secrets(
+                            f"get_verify_error:{type(exc).__name__}:{exc}", extra_secrets=secrets
+                        )
+                    )
+
+                if get_404:
+                    if not check_list:
+                        return {
+                            "verified": True,
+                            "runtime_id": rt_id,
+                            "attempts": idx + 1,
+                            "abuse_signal": abuse_signal,
+                            "last_error": None,
+                        }
+                    try:
+                        live = self.list_runtimes()
+                        still_listed = any(
+                            str(item.get("endpoint") or "").strip() == rt_id
+                            or str(item.get("name") or "").strip() == f"runtimes/{rt_id}"
+                            for item in live
+                        )
+                        if not still_listed:
+                            return {
+                                "verified": True,
+                                "runtime_id": rt_id,
+                                "attempts": idx + 1,
+                                "abuse_signal": abuse_signal,
+                                "last_error": None,
+                            }
+                        last_error = f"runtime_still_in_list_after_delete:{rt_id}"
+                    except Exception as exc:
+                        sig = detect_boot_abuse_signal(exc)
+                        if sig and not abuse_signal:
+                            abuse_signal = sig
+                        last_error = str(
+                            redact_public_api_secrets(
+                                f"list_verify_error:{type(exc).__name__}:{exc}",
+                                extra_secrets=secrets,
+                            )
+                        )
+
+            if idx + 1 < attempts:
+                delay = float(backoff_s[min(idx, len(backoff_s) - 1)]) if backoff_s else 0.0
+                if delay > 0.0:
+                    self._sleep_fn(delay)
+
+        return {
+            "verified": False,
+            "runtime_id": rt_id,
+            "attempts": attempts,
+            "abuse_signal": abuse_signal,
+            "last_error": last_error,
+        }
+
+    def reconcile_ambiguous_runtime_until_absent_or_deleted(
+        self,
+        runtime_id: str,
+        *,
+        absence_window_s: float = DEFAULT_AMBIGUOUS_ABSENCE_WINDOW_S,
+        poll_interval_s: float = DEFAULT_AMBIGUOUS_POLL_INTERVAL_S,
+        max_total_polls: int | None = None,
+        max_consecutive_errors: int | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+        should_stop_fn: Callable[[], bool] | None = None,
+        on_abuse_fn: Callable[[str, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """F4: Protect ambiguous boot against late-appearing VMs (used by BOTH parent AND watchdog).
+
+        - Polls every `poll_interval_s` (default 15s).
+        - Single 404 is NEVER enough: requires `absence_window_s` (default 600s = 10 continuous
+          minutes) of BOTH `GET` 404 AND `list_runtimes` absent before returning `confirmed_absent`.
+        - If runtime appears at any point (e.g. +30s or +5m after 503), immediately executes
+          `delete_runtime_verified(..., check_list=True)` and returns `reason="stopped"`!
+        - Any non-404 error (503, timeout, 403) resets the continuous-absence timer!
+        """
+        rt_id = str(runtime_id or "").strip().removeprefix("runtimes/").strip()
+        if not rt_id:
+            raise ValueError("reconcile_runtime_id_empty")
+        eff_sleep = sleep_fn or self._sleep_fn
+        eff_mono = monotonic_fn or self._monotonic_fn
+        eff_window = max(0.0, float(absence_window_s))
+        eff_interval = max(0.0, float(poll_interval_s))
+        secrets = self.get_secrets_best_effort()
+
+        consecutive_absent_start: float | None = None
+        consecutive_absent_slept_s: float = 0.0
+        consecutive_errors = 0
+        polls = 0
+        abuse_signal: str | None = None
+        last_error: str | None = None
+
+        while True:
+            if should_stop_fn is not None and should_stop_fn():
+                return {
+                    "verified": False,
+                    "aborted_external": True,
+                    "runtime_id": rt_id,
+                    "reason": None,
+                    "found_then_deleted": False,
+                    "polls": polls,
+                    "abuse_signal": abuse_signal,
+                    "last_error": last_error,
+                }
+
+            polls += 1
+            found_vm = False
+            poll_had_error = False
+
+            try:
+                rt = self.get_runtime(rt_id, allow_404=False)
+                if rt is not None:
+                    found_vm = True
+            except PublicApiRuntimeGoneError:
+                # GET returned explicit 404; MUST also check `list_runtimes()`!
+                try:
+                    live = self.list_runtimes()
+                    still_listed = any(
+                        str(item.get("endpoint") or "").strip() == rt_id
+                        or str(item.get("name") or "").strip() == f"runtimes/{rt_id}"
+                        for item in live
+                    )
+                    if still_listed:
+                        found_vm = True
+                except Exception as exc:
+                    poll_had_error = True
+                    sig = detect_boot_abuse_signal(exc)
+                    err_s = str(
+                        redact_public_api_secrets(
+                            f"ambiguous_list_error:{type(exc).__name__}:{exc}",
+                            extra_secrets=secrets,
+                        )
+                    )
+                    last_error = err_s
+                    if sig:
+                        if not abuse_signal:
+                            abuse_signal = sig
+                        if on_abuse_fn is not None:
+                            on_abuse_fn(sig, err_s)
+            except Exception as exc:
+                poll_had_error = True
+                sig = detect_boot_abuse_signal(exc)
+                err_s = str(
+                    redact_public_api_secrets(
+                        f"ambiguous_get_error:{type(exc).__name__}:{exc}",
+                        extra_secrets=secrets,
+                    )
+                )
+                last_error = err_s
+                if sig:
+                    if not abuse_signal:
+                        abuse_signal = sig
+                    if on_abuse_fn is not None:
+                        on_abuse_fn(sig, err_s)
+
+            if found_vm:
+                consecutive_absent_start = None
+                consecutive_absent_slept_s = 0.0
+                consecutive_errors = 0
+                del_res = self.delete_runtime_verified(
+                    rt_id,
+                    max_attempts=DEFAULT_DELETE_VERIFY_MAX_ATTEMPTS,
+                    backoff_s=(0.0,) if eff_interval <= 0 else DEFAULT_DELETE_VERIFY_BACKOFF_S,
+                    check_list=True,
+                )
+                if del_res.get("abuse_signal"):
+                    sig_d = str(del_res["abuse_signal"])
+                    if not abuse_signal:
+                        abuse_signal = sig_d
+                    if on_abuse_fn is not None:
+                        on_abuse_fn(sig_d, str(del_res.get("last_error") or sig_d))
+                if del_res.get("verified"):
+                    return {
+                        "verified": True,
+                        "runtime_id": rt_id,
+                        "reason": "stopped",
+                        "found_then_deleted": True,
+                        "polls": polls,
+                        "abuse_signal": abuse_signal,
+                        "last_error": None,
+                    }
+                last_error = str(del_res.get("last_error") or "delete_unverified_after_late_appear")
+                consecutive_errors += 1
+            elif poll_had_error:
+                # Non-404 error breaks continuous absence confirmation! Attempt defensive DELETE
+                # (never marking verified without GET 404 + list absent!).
+                consecutive_absent_start = None
+                consecutive_absent_slept_s = 0.0
+                consecutive_errors += 1
+                try:
+                    self.delete_runtime(rt_id)
+                except Exception as del_exc:
+                    sig_e = detect_boot_abuse_signal(del_exc)
+                    if sig_e:
+                        if not abuse_signal:
+                            abuse_signal = sig_e
+                        if on_abuse_fn is not None:
+                            on_abuse_fn(sig_e, str(del_exc))
+            else:
+                consecutive_errors = 0
+                now_m = float(eff_mono())
+                if consecutive_absent_start is None:
+                    consecutive_absent_start = now_m
+                    consecutive_absent_slept_s = 0.0
+                absent_elapsed = max(max(0.0, now_m - consecutive_absent_start), consecutive_absent_slept_s)
+                if absent_elapsed >= eff_window:
+                    return {
+                        "verified": True,
+                        "runtime_id": rt_id,
+                        "reason": "confirmed_absent",
+                        "found_then_deleted": False,
+                        "absent_elapsed_s": round(absent_elapsed, 3),
+                        "polls": polls,
+                        "abuse_signal": abuse_signal,
+                        "last_error": None,
+                    }
+
+            if max_consecutive_errors is not None and consecutive_errors >= max(1, int(max_consecutive_errors)):
+                return {
+                    "verified": False,
+                    "runtime_id": rt_id,
+                    "reason": None,
+                    "found_then_deleted": False,
+                    "polls": polls,
+                    "abuse_signal": abuse_signal,
+                    "last_error": last_error or "ambiguous_reconcile_consecutive_errors",
+                }
+
+            if max_total_polls is not None and polls >= max(1, int(max_total_polls)):
+                return {
+                    "verified": False,
+                    "runtime_id": rt_id,
+                    "reason": None,
+                    "found_then_deleted": False,
+                    "polls": polls,
+                    "abuse_signal": abuse_signal,
+                    "last_error": last_error or "ambiguous_absence_unconfirmed",
+                }
+
+            if eff_interval > 0.0:
+                eff_sleep(eff_interval)
+                if consecutive_absent_start is not None:
+                    consecutive_absent_slept_s += eff_interval
+
+    def _verify_or_reject_assigned_runtime(
+        self,
+        rt: PublicApiRuntime,
+        *,
+        expected_variant: str,
+        expected_accelerator: str,
+        expected_shape: str,
+        reconcile_get_interval_s: float = DEFAULT_RECONCILE_GET_INTERVAL_S,
+    ) -> PublicApiRuntime:
+        """F5: Verify assigned runtime matches requested spec; if mismatch/missing, delete & raise."""
+        try:
+            verify_runtime_matches_spec(
+                rt,
+                expected_variant=expected_variant,
+                expected_accelerator=expected_accelerator,
+                expected_shape=expected_shape,
+            )
+            return rt
+        except PublicApiSpecMismatchError as mismatch_exc:
+            del_verified = False
+            try:
+                del_res = self.delete_runtime_verified(
+                    rt.endpoint,
+                    max_attempts=DEFAULT_DELETE_VERIFY_MAX_ATTEMPTS,
+                    backoff_s=(0.0,) if reconcile_get_interval_s <= 0 else DEFAULT_DELETE_VERIFY_BACKOFF_S,
+                    check_list=True,
+                )
+                del_verified = bool(del_res.get("verified"))
+            except Exception:
+                del_verified = False
+            err = PublicApiSpecMismatchError(
+                f"{mismatch_exc}:deleted_verified={del_verified}"
+            )
+            setattr(err, "deleted_verified", del_verified)
+            setattr(err, "runtime_id", rt.endpoint)
+            raise err from None
+
+    def _reconcile_same_runtime_after_ambiguous_post(
+        self,
+        runtime_id: str,
+        *,
+        reconcile_get_delay_s: float = 0.0,
+        reconcile_get_attempts: int = DEFAULT_RECONCILE_GET_ATTEMPTS,
+        reconcile_get_interval_s: float = DEFAULT_RECONCILE_GET_INTERVAL_S,
+        teardown_on_unresolved: bool = False,
+    ) -> tuple[PublicApiRuntime | None, str | None]:
+        """Poll `GET /v1beta/runtimes/{runtime_id}` on ambiguous POST to attach if already created."""
+        attempts = max(1, int(reconcile_get_attempts))
+        abuse_signal: str | None = None
+
+        if reconcile_get_delay_s > 0:
+            self._sleep_fn(float(reconcile_get_delay_s))
+
+        for idx in range(attempts):
+            try:
+                existing = self.get_runtime(runtime_id, allow_404=True)
+                if existing is not None:
+                    return existing, abuse_signal
+            except PublicApiHttpError as exc:
+                # Post-POST GET errors (401/403/429/5xx) MUST keep `post_rejected=False` and
+                # propagate to caller when `teardown_on_unresolved=False` (PR #915 CR r2 F1).
+                exc.post_rejected = False
+                if not teardown_on_unresolved:
+                    raise
+                sig = detect_boot_abuse_signal(exc)
+                if sig and not abuse_signal:
+                    abuse_signal = sig
+                break
+            except Exception as exc:
+                sig = detect_boot_abuse_signal(exc)
+                if sig and not abuse_signal:
+                    abuse_signal = sig
+                break
+            if idx + 1 < attempts and reconcile_get_interval_s > 0:
+                self._sleep_fn(float(reconcile_get_interval_s))
+
+        if teardown_on_unresolved:
+            try:
+                del_res = self.delete_runtime_verified(
+                    runtime_id,
+                    max_attempts=3,
+                    backoff_s=(0.0, 0.0, 0.0) if reconcile_get_interval_s <= 0 else (1.0, 2.0, 4.0),
+                    check_list=False,
+                )
+                if del_res.get("abuse_signal") and not abuse_signal:
+                    abuse_signal = str(del_res["abuse_signal"])
+            except Exception as exc:
+                sig = detect_boot_abuse_signal(exc)
+                if sig and not abuse_signal:
+                    abuse_signal = sig
+
+        return None, abuse_signal
+
     def create_runtime(
         self,
         *,
@@ -828,35 +1801,45 @@ class ColabPublicApiClient:
         accelerator: str = PUBLIC_API_ACCELERATOR_L4,
         variant: str = PUBLIC_API_VARIANT_L4,
         shape: str = PUBLIC_API_SHAPE_STANDARD,
+        allowed_specs: Collection[tuple[str, str, str]] | None = None,
+        allow_non_l4_spec: bool = False,
         lro_poll_interval_s: float = DEFAULT_LRO_POLL_INTERVAL_S,
         lro_timeout_s: float = DEFAULT_LRO_TIMEOUT_S,
         reconcile_get_delay_s: float = 0.0,
-        allow_non_l4_spec: bool = False,
+        reconcile_get_attempts: int = DEFAULT_RECONCILE_GET_ATTEMPTS,
+        reconcile_get_interval_s: float = DEFAULT_RECONCILE_GET_INTERVAL_S,
+        teardown_on_ambiguous_fail: bool = False,
     ) -> tuple[PublicApiRuntime, bool]:
-        """`POST /v1beta/runtimes?runtimeId=<id>&requestId=<uuid>`.
+        """`POST /v1beta/runtimes?runtimeId=<id>&requestId=<uuid>` with ZERO automatic POST retries.
 
         Returns `(runtime, recovered_via_get)`:
-        - By default (`allow_non_l4_spec=False`), enforces fixed L4 standard spec
-          (`VARIANT_GPU`, `L4`, `SHAPE_STANDARD`) for R33 monthly training.
-        - Shared callers (Card #942 / #943 / #860) may pass `allow_non_l4_spec=True` for
-          explicitly approved specs (e.g. A100, G4, TPU/CPU).
-        - On ambiguous response (timeout, connection error, 5xx, 408, 409 ALREADY_EXISTS, or LRO
-          timeout/error), checks `GET /v1beta/runtimes/{runtime_id}` FIRST! If present, attaches
-          to that EXACT same runtime (`recovered_via_get=True`, total VMs = 1).
-        - NEVER generates a new `runtime_id` or opens a second VM.
+        - Validates requested `(variant, accelerator, shape)` strictly against `allowed_specs`
+          (defaults to fixed L4 standard unless `allowed_specs` or `allow_non_l4_spec=True`).
+        - Sends `POST` AT MOST ONCE (`max_retries=0`).
+        - F5: Verifies assigned `(variant, accelerator, shape)` matches requested spec on BOTH
+          direct success AND `GET`-recovered paths; mismatches/missing fields immediately delete
+          the VM and raise `PublicApiSpecMismatchError`.
         """
-        clean_variant = str(variant).strip()
-        clean_accel = str(accelerator).strip().upper()
-        clean_shape = str(shape).strip()
-        if not allow_non_l4_spec and (
-            clean_variant != PUBLIC_API_VARIANT_L4
-            or clean_accel != PUBLIC_API_ACCELERATOR_L4
-            or clean_shape != PUBLIC_API_SHAPE_STANDARD
-        ):
-            raise ValueError(
-                f"disallowed_public_api_spec:variant={variant!r}:accelerator={accelerator!r}:shape={shape!r}"
-                ":fixed_L4_standard_required"
+        norm_variant = str(variant).strip().upper()
+        norm_accel = str(accelerator).strip().upper()
+        norm_shape = str(shape).strip().upper()
+        if allowed_specs is not None:
+            eff_allowed = frozenset(
+                (str(v).strip().upper(), str(a).strip().upper(), str(s).strip().upper())
+                for v, a, s in allowed_specs
             )
+            if (norm_variant, norm_accel, norm_shape) not in eff_allowed:
+                raise ValueError(
+                    f"disallowed_public_api_spec:variant={variant!r}:accelerator={accelerator!r}:"
+                    f"shape={shape!r}:allowed={sorted(eff_allowed)}"
+                )
+        elif not allow_non_l4_spec:
+            if (norm_variant, norm_accel, norm_shape) not in DEFAULT_L4_ONLY_PUBLIC_API_SPECS:
+                raise ValueError(
+                    f"disallowed_public_api_spec:variant={variant!r}:accelerator={accelerator!r}:"
+                    f"shape={shape!r}:allowed={sorted(DEFAULT_L4_ONLY_PUBLIC_API_SPECS)}"
+                )
+
         fixed_req_id = str(request_id or "").strip()
         if not fixed_req_id:
             raise ValueError("request_id_must_be_non_empty")
@@ -866,20 +1849,25 @@ class ColabPublicApiClient:
             "requestId": fixed_req_id,
             "runtimeId": fixed_rt_id,
         }
-        runtime_spec: dict[str, str] = {
-            "variant": clean_variant,
-            "shape": clean_shape,
+        payload = {
+            "runtimeSpec": {
+                "variant": norm_variant,
+                "accelerator": norm_accel,
+                "shape": norm_shape,
+            }
         }
-        if clean_accel:
-            runtime_spec["accelerator"] = clean_accel
-        payload = {"runtimeSpec": runtime_spec}
 
-        def _try_get_same_runtime() -> PublicApiRuntime | None:
-            if reconcile_get_delay_s > 0:
-                self._sleep_fn(float(reconcile_get_delay_s))
-            return self.get_runtime(fixed_rt_id, allow_404=True)
+        def _verify_rt(rt_obj: PublicApiRuntime) -> PublicApiRuntime:
+            return self._verify_or_reject_assigned_runtime(
+                rt_obj,
+                expected_variant=norm_variant,
+                expected_accelerator=norm_accel,
+                expected_shape=norm_shape,
+                reconcile_get_interval_s=reconcile_get_interval_s,
+            )
 
         data: dict[str, Any] | None = None
+        net_excs = _requests_network_exceptions()
         try:
             data = self._request_json(
                 "POST",
@@ -887,11 +1875,16 @@ class ColabPublicApiClient:
                 params=params,
                 json_body=payload,
             )
-        except _requests_network_exceptions():
-            # SPEC §3.1: Ambiguous boot response -> ALWAYS check GET with the exact same runtimeId FIRST!
-            existing = _try_get_same_runtime()
+        except net_excs:
+            existing, _sig = self._reconcile_same_runtime_after_ambiguous_post(
+                fixed_rt_id,
+                reconcile_get_delay_s=reconcile_get_delay_s,
+                reconcile_get_attempts=reconcile_get_attempts,
+                reconcile_get_interval_s=reconcile_get_interval_s,
+                teardown_on_unresolved=teardown_on_ambiguous_fail,
+            )
             if existing is not None:
-                return existing, True
+                return _verify_rt(existing), True
             raise
         except PublicApiHttpError as exc:
             is_already_exists = (
@@ -902,12 +1895,17 @@ class ColabPublicApiClient:
             is_request_timeout = exc.status_code == 408
             is_ambiguous_server = exc.status_code is not None and exc.status_code >= 500
             if is_already_exists or is_request_timeout or is_ambiguous_server:
-                existing = _try_get_same_runtime()
+                existing, _sig = self._reconcile_same_runtime_after_ambiguous_post(
+                    fixed_rt_id,
+                    reconcile_get_delay_s=reconcile_get_delay_s,
+                    reconcile_get_attempts=reconcile_get_attempts,
+                    reconcile_get_interval_s=reconcile_get_interval_s,
+                    teardown_on_unresolved=teardown_on_ambiguous_fail,
+                )
                 if existing is not None:
-                    return existing, True
+                    return _verify_rt(existing), True
                 raise
-            # CR r2 F1: ONLY direct HTTP 4xx from POST itself (excluding 408 and 409)
-            # may set `post_rejected = True`. NEVER set on `get_operation` or `_try_get_same_runtime`.
+            # ONLY direct HTTP 4xx from POST itself (excluding 408 and 409) sets `post_rejected = True`.
             if (
                 exc.status_code is not None
                 and (400 <= exc.status_code < 500)
@@ -932,9 +1930,15 @@ class ColabPublicApiClient:
                     raise PublicApiError("public_api_lro_missing_name")
                 elapsed = max(self._monotonic_fn() - start_mono, slept_total)
                 if elapsed >= float(lro_timeout_s):
-                    existing = _try_get_same_runtime()
+                    existing, _sig = self._reconcile_same_runtime_after_ambiguous_post(
+                        fixed_rt_id,
+                        reconcile_get_delay_s=reconcile_get_delay_s,
+                        reconcile_get_attempts=reconcile_get_attempts,
+                        reconcile_get_interval_s=reconcile_get_interval_s,
+                        teardown_on_unresolved=teardown_on_ambiguous_fail,
+                    )
                     if existing is not None:
-                        return existing, True
+                        return _verify_rt(existing), True
                     raise PublicApiHttpError(
                         f"public_api_lro_timeout:operation={op_name}",
                         status_code=504,
@@ -951,10 +1955,16 @@ class ColabPublicApiClient:
                         slept_total += step_sleep
                 try:
                     op = self.get_operation(op_name)
-                except _requests_network_exceptions():
-                    existing = _try_get_same_runtime()
+                except net_excs:
+                    existing, _sig = self._reconcile_same_runtime_after_ambiguous_post(
+                        fixed_rt_id,
+                        reconcile_get_delay_s=reconcile_get_delay_s,
+                        reconcile_get_attempts=reconcile_get_attempts,
+                        reconcile_get_interval_s=reconcile_get_interval_s,
+                        teardown_on_unresolved=teardown_on_ambiguous_fail,
+                    )
                     if existing is not None:
-                        return existing, True
+                        return _verify_rt(existing), True
                     raise
 
             if op.get("error"):
@@ -968,9 +1978,15 @@ class ColabPublicApiClient:
                     or (err_status or "").upper() == "ALREADY_EXISTS"
                     or any(r.upper() == "ALREADY_EXISTS" for r in reasons)
                 ):
-                    existing = _try_get_same_runtime()
+                    existing, _sig = self._reconcile_same_runtime_after_ambiguous_post(
+                        fixed_rt_id,
+                        reconcile_get_delay_s=reconcile_get_delay_s,
+                        reconcile_get_attempts=reconcile_get_attempts,
+                        reconcile_get_interval_s=reconcile_get_interval_s,
+                        teardown_on_unresolved=teardown_on_ambiguous_fail,
+                    )
                     if existing is not None:
-                        return existing, True
+                        return _verify_rt(existing), True
                 excerpt = _redact_and_excerpt(
                     str(err.get("message") or ""),
                     max_chars=300,
@@ -978,7 +1994,7 @@ class ColabPublicApiClient:
                     extra_secrets=secrets,
                 )
                 reason_str = reasons[0] if reasons else None
-                raise PublicApiHttpError(
+                lro_exc = PublicApiHttpError(
                     redact_public_api_secrets(
                         f"public_api_lro_error:grpc_code={grpc_code}:status={err_status}:"
                         f"reason={reason_str}:msg={excerpt}",
@@ -992,32 +2008,31 @@ class ColabPublicApiClient:
                     response_excerpt=excerpt,
                     operation_name=op_name or None,
                 )
+                sig = detect_boot_abuse_signal(lro_exc)
+                if sig is not None and self._on_abuse_block is not None:
+                    self._on_abuse_block(sig, str(lro_exc))
+                raise lro_exc
 
             resp_obj = op.get("response")
             if not isinstance(resp_obj, Mapping):
-                existing = _try_get_same_runtime()
+                existing, _sig = self._reconcile_same_runtime_after_ambiguous_post(
+                    fixed_rt_id,
+                    reconcile_get_delay_s=reconcile_get_delay_s,
+                    reconcile_get_attempts=reconcile_get_attempts,
+                    reconcile_get_interval_s=reconcile_get_interval_s,
+                    teardown_on_unresolved=teardown_on_ambiguous_fail,
+                )
                 if existing is not None:
-                    return existing, True
+                    return _verify_rt(existing), True
                 raise PublicApiError("public_api_lro_missing_response")
             data = dict(resp_obj)
 
-        return parse_runtime_dict(data), False
-
-    def delete_runtime(self, runtime_name_or_endpoint: str) -> None:
-        """`DELETE /v1beta/runtimes/{id}` (idempotent: HTTP 404 treated as already deleted)."""
-        target = str(runtime_name_or_endpoint or "").strip()
-        if not target:
-            raise ValueError("delete_runtime_target_empty")
-        path = (
-            f"/v1beta/{target.lstrip('/')}"
-            if target.startswith("runtimes/")
-            else f"/v1beta/runtimes/{target}"
-        )
-        self._request_json("DELETE", path, allow_404=True)
+        parsed_rt = parse_runtime_dict(data)
+        return _verify_rt(parsed_rt), False
 
 
 # ---------------------------------------------------------------------------
-# Bridge to `google-colab-cli 0.8.1` `sessions.json` (SPEC §3.2, §3.4, §3.5)
+# Bridge to `google-colab-cli 0.8.1` `sessions.json`
 # ---------------------------------------------------------------------------
 
 
@@ -1044,15 +2059,7 @@ def register_api_runtime_in_cli_store(
     sessions_store_path: Path = DEFAULT_COLAB_SESSIONS_PATH,
     preserve_kernel_state: bool = True,
 ) -> Path:
-    """Register or refresh a Public-API runtime in `google-colab-cli 0.8.1`'s `sessions.json` (0600).
-
-    Matches `colab_cli/state.py:25-38, 79-118, 144-186`:
-    - Acquires `filelock.ReadWriteLock(f"{path}.lock", is_singleton=False)`.
-    - Preserves all unrelated session entries untouched.
-    - When refreshing an existing entry with the same `endpoint` and `preserve_kernel_state=True`,
-      preserves `kernel_id`, `session_id`, `last_execution`, `running`.
-    - Enforces owner-only `0o600` file permissions.
-    """
+    """Register or refresh a Public-API runtime in `google-colab-cli 0.8.1`'s `sessions.json` (0600)."""
     store_path = Path(sessions_store_path)
     store_path.parent.mkdir(parents=True, exist_ok=True)
     token_expires_at = runtime.expire_time or (

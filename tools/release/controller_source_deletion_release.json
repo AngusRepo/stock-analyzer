@@ -1,6 +1,6 @@
 {
   "schema_version": "controller-source-deletion-release-v1",
-  "authorization": null,
+  "authorization": "wei-go-20261226-train-20261227-delete-retired-830",
   "deletions": [
     {
       "path": "ml-controller/routers/meta_learning.py",

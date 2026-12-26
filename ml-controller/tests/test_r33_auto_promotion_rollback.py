@@ -28,8 +28,10 @@ from test_r33_l4_equal7 import _calibration
 from test_r33_switch import (
     NOW,
     RUNTIME_KEY,
+    TEST_NR_THRESHOLDS,
     _inputs,
     _nonregression,
+    _nonregression_provenance,
     _oof_checks_report,
     _sanity,
 )
@@ -202,6 +204,9 @@ def _build_two_cohort_world(monkeypatch, *, cohort_b_models=MODELS):
     bundle_a = _bundle_for('c1', 'run-c1', 'a', models=MODELS)
     table_a = _calibration_for(MODELS)
     nr_a_raw, nr_a_sha = _nonregression(cohort_id='c1', bundle_sha256='d' * 64)
+    nr_a_prov = _nonregression_provenance(
+        series_sha256=nr_a_sha, new_cohort_id='c1', prev_cohort_id=old_ptr['cohort_id'], serving_models=MODELS
+    )
     inputs_a = {
         **base_inputs,
         'bundle': bundle_a,
@@ -213,6 +218,9 @@ def _build_two_cohort_world(monkeypatch, *, cohort_b_models=MODELS):
         'oof_checks_report': _oof_checks_report(),
         'nonregression_receipt': nr_a_raw,
         'nonregression_sha256': nr_a_sha,
+        'nonregression_thresholds': dict(TEST_NR_THRESHOLDS),
+        'nonregression_provenance': nr_a_prov,
+        'live_serving_models': list(MODELS),
     }
     packet_a = r33_switch.prepare(**inputs_a)
     for r in _registry_rows_for(packet_a):
@@ -321,6 +329,11 @@ def _build_two_cohort_world(monkeypatch, *, cohort_b_models=MODELS):
         now=clock['now'],
         nonregression_receipt=nr_b_raw,
         nonregression_sha256=nr_b_sha,
+        nonregression_thresholds=dict(TEST_NR_THRESHOLDS),
+        nonregression_provenance=_nonregression_provenance(
+            series_sha256=nr_b_sha, new_cohort_id='c2', prev_cohort_id='c1', serving_models=MODELS
+        ),
+        live_serving_models=list(MODELS),
     )
     for r in _registry_rows_for(packet_b):
         db.insert('model_artifact_registry', r)
@@ -1028,6 +1041,8 @@ def test_prepare_reverse_cutover_and_execute_fail_closed_on_invalid_inputs(monke
         r33_switch.prepare(**base_kw, config_changes={'schema_version': r33_switch.CONFIG_CHANGES_SCHEMA})
     with pytest.raises(RuntimeError, match='rollback_forbids_nonregression_receipt'):
         r33_switch.prepare(**base_kw, nonregression_sha256='0' * 64)
+    with pytest.raises(RuntimeError, match='rollback_forbids_nonregression_receipt'):
+        r33_switch.prepare(**base_kw, nonregression_provenance='{}')
     with pytest.raises(RuntimeError, match='rollback_target_already_live'):
         r33_switch.prepare(
             **{

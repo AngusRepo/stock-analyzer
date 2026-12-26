@@ -112,3 +112,24 @@ export function freshnessFromReusedCadenceReceipt(data: Record<string, any>, cad
   if (evaluateActive8OofFreshness(evidence).status !== 'fresh') throw new Error('active8_reused_cadence_receipt_stale')
   return evidence
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const ACTIVE8_OOF_FRESHNESS_UPSERT_PG_SQL = `
+INSERT INTO learning.active8_oof_freshness_sla (
+  decision_key, task, run_id, attempt_id, run_date, cadence,
+  status, reason, expected_max_date, effective_max_date,
+  cohort_id, prep_manifest_checksum, callback_status, observed_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, ${PG_NOW_UTC_EXPR})
+ON CONFLICT (decision_key) DO UPDATE SET
+  status = EXCLUDED.status,
+  reason = EXCLUDED.reason,
+  expected_max_date = EXCLUDED.expected_max_date,
+  effective_max_date = EXCLUDED.effective_max_date,
+  cohort_id = EXCLUDED.cohort_id,
+  prep_manifest_checksum = EXCLUDED.prep_manifest_checksum,
+  callback_status = EXCLUDED.callback_status,
+  observed_at = ${PG_NOW_UTC_EXPR}
+`.trim()

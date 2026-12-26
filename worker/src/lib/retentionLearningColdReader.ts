@@ -176,3 +176,53 @@ export async function findArchivedLearningRow(env: LearningColdEnv, learning: D1
   }
   return null
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+const RETENTION_LEARNING_BIGINT_IDENTITY_COLUMNS = new Set(['id', 'stock_id', 'horizon_days'])
+
+export function buildRetentionLearningHotIdentitiesPgSql(
+  dataset: string,
+  columns: readonly string[],
+): string {
+  const safeTable = identifier(dataset)
+  if (!columns.length) throw new Error('retention_learning_identity_columns_empty')
+  const selectCols = columns.map((column) => `t.${identifier(column)}`).join(', ')
+  const joinPredicates = columns.map((column) => {
+    const safeCol = identifier(column)
+    const rhs = RETENTION_LEARNING_BIGINT_IDENTITY_COLUMNS.has(column)
+      ? `(j.value->>'${column}')::bigint`
+      : `(j.value->>'${column}')`
+    return `t.${safeCol} IS NOT DISTINCT FROM ${rhs}`
+  }).join(' AND ')
+  return `SELECT ${selectCols} FROM learning.${safeTable} t JOIN jsonb_array_elements($1::jsonb) AS j(value) ON ${joinPredicates}`
+}
+
+export const RETENTION_LEARNING_COLD_MANIFESTS_PG_SQL = `
+SELECT a.artifact_id, a.domain, a.r2_key, a.checksum, a.row_count, a.byte_size,
+       a.schema_version, a.metadata_json,
+       (SELECT MAX(i.completed_at)
+          FROM ops.data_retention_run_items i
+         WHERE i.status = 'success'
+           AND i.deleted_rows = a.row_count
+           AND CASE WHEN sv_compat.json_valid(i.evidence_json) THEN CASE WHEN jsonb_typeof((i.evidence_json::jsonb)->'artifact_id') = 'string' THEN (i.evidence_json::jsonb)->>'artifact_id' END END = a.artifact_id
+           AND CASE WHEN sv_compat.json_valid(i.evidence_json) THEN sv_compat.json_extract(i.evidence_json, '$.checksum') END = a.checksum) AS release_verified_at
+  FROM ops.run_artifacts a
+ WHERE a.domain = $1
+   AND a.schema_version = $2
+   AND a.retention_class = 'ten_year_cold_archive'
+   AND a.status = 'ready'
+   AND a.checksum_verified_at IS NOT NULL
+   AND a.payload_deleted_at IS NULL
+   AND a.artifact_id > $3
+   AND COALESCE(CASE WHEN sv_compat.json_valid(a.metadata_json) THEN sv_compat.json_extract(a.metadata_json, '$.coverage_end') END, '9999-12-31') >= $4
+   AND COALESCE(CASE WHEN sv_compat.json_valid(a.metadata_json) THEN sv_compat.json_extract(a.metadata_json, '$.coverage_start') END, '0000-01-01') <= $5
+ ORDER BY a.artifact_id ASC
+ LIMIT 100
+`.trim()
+
+export const RETENTION_LEARNING_RELEASE_PROOF_PG_SQL = `
+SELECT checksum, dataset_id, row_count
+  FROM learning.learning_retention_releases_v1
+ WHERE artifact_id = $1
+`.trim()

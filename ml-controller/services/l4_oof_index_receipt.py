@@ -52,3 +52,23 @@ def seal_index(manifest, index, bucket, client):
             raise ValueError('l4_native_index_receipt_conflict')
     if reuse_index(manifest, bucket, client) != index:
         raise ValueError('l4_native_index_receipt_readback_failed')
+
+
+# ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+L4_OOF_INDEX_RECEIPT_COHORT_PG_SQL = """
+SELECT status, artifact_manifest_checksum, expected_models, expected_folds,
+       completed_folds, prediction_rows, prediction_dates
+  FROM learning.active8_oof_cohorts
+ WHERE cohort_id = $1
+""".strip()
+
+L4_OOF_INDEX_RECEIPT_FOLDS_PG_SQL = """
+SELECT fold_id, model_name, source_cohort_id, source_manifest_checksum,
+       artifact_path, artifact_checksum, artifact_rows, prediction_dates,
+       train_start, train_end, test_start, test_end,
+       target_semantic_version, score_semantic_version
+  FROM learning.active8_oof_fold_artifacts
+ WHERE cohort_id = $1
+ ORDER BY fold_id ASC, model_name ASC
+""".strip()

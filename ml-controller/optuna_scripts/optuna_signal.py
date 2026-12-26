@@ -336,3 +336,23 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+OPTUNA_SIGNAL_ORDERS_PG_SQL = """
+SELECT id, account_id, symbol, name, side, shares, price, commission, tax,
+       total_cost, source, signal, confidence, note, created_at
+  FROM paper.paper_orders
+ ORDER BY created_at DESC NULLS LAST, id ASC
+ LIMIT 500
+""".strip()
+
+OPTUNA_SIGNAL_PREDICTIONS_PG_SQL = """
+SELECT stock_id, generated_at, direction_accuracy AS confidence,
+       signal_raw, forecast_data
+  FROM learning.predictions
+ WHERE model_name = 'ensemble'
+ ORDER BY generated_at DESC NULLS LAST, id ASC
+ LIMIT 2000
+""".strip()

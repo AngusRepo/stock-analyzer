@@ -6146,3 +6146,1413 @@ export async function runStrategyLearningClosure(
     `policy_eligible=${policy ? policy.policy_state.evidence.eligible_strategy_count : 'n/a'}`,
   ].join(' ')
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+// SPEC concurrency locks (all shared writers enumerated per 12/26 CR rule #2):
+// 1. `learning:nav_adoption`: shared 64-bit advisory lock across:
+//    - strategyLearning.ts: STRATEGY_SPEC_REGISTRY_SEED_UPSERT_PG_SQL, STRATEGY_SPEC_REGISTRY_RETIRE_LEGACY_PG_SQL,
+//      buildRetireGeneratedDiscoveryStrategySpecsPgSql
+//    - strategyProductionPolicyStore.ts: STRATEGY_PRODUCTION_POLICY_INSERT_PG_SQL
+//    - Batch 1: strategyAtomicNavAdoption.ts, strategyRouteNavAdoption.ts, strategyRouteCalibration.ts
+export const STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const STRATEGY_LEARNING_LOCK_NAV_ADOPTION_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))"
+// 2. `learning:decision_log_released_floor`: shared 64-bit advisory lock across ALL daily stats,
+//    learning head, reward ledger, and released-floor writers:
+//    - strategyLearning.ts: buildStrategyDecisionDailyStatsResetPgSql, buildStrategyDecisionDailyStatsUpsertPgSql,
+//      STRATEGY_REWARD_DAILY_STATS_UPSERT_PG_SQL, STRATEGY_LEARNING_HEADS_UPSERT_PG_SQL,
+//      STRATEGY_REWARD_LEDGER_UPSERT_PG_SQL, STRATEGY_REWARD_LEDGER_RETIRE_STALE_PG_SQL,
+//      STRATEGY_DAILY_STATS_CLEAR_STALE_REWARDS_PG_SQL
+//    - retention drain writer on learning.learning_retention_releases_v1
+export const STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))"
+// 3. `learning:strategy_decision_grid_repair:<signal_date>`: shared 64-bit advisory lock across ALL
+//    per-date writers to learning.strategy_decision_log:
+//    - strategyLearning.ts: STRATEGY_DECISION_LOG_UPSERT_PG_SQL, strategyDecisionGridRepairUpsertPgSql,
+//      STRATEGY_V5_REBUILD_UPDATE_DECISION_LOG_PG_SQL
+export const STRATEGY_LEARNING_LOCK_GRID_REPAIR_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))"
+
+export function buildStrategyLearningSchemaObjectsPgSql(nameCount: number): string {
+  if (!Number.isInteger(nameCount) || nameCount < 1) {
+    throw new Error('strategy_learning_schema_object_count_invalid')
+  }
+  const placeholders = Array.from({ length: nameCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT c.relname AS name
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'learning'
+   AND c.relkind IN ('r', 'p', 'i', 'I')
+   AND c.relname IN (${placeholders})
+`.trim()
+}
+
+export const STRATEGY_SPEC_REGISTRY_SEED_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_spec_registry (
+  strategy_id, version, name, status, owner, alpha_bucket,
+  family_id, variant_id, owner_type, promotion_status,
+  supported_regimes_json, thesis, thresholds_json, candidate_policy_json, risk_notes_json,
+  source_refs_json, created_by, created_at, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+ON CONFLICT (strategy_id, version) DO UPDATE SET
+  name = EXCLUDED.name,
+  status = CASE
+    WHEN strategy_spec_registry.status = 'active' THEN 'active'
+    WHEN strategy_spec_registry.status = 'retired' THEN 'retired'
+    ELSE 'candidate'
+  END,
+  alpha_bucket = EXCLUDED.alpha_bucket,
+  family_id = EXCLUDED.family_id,
+  variant_id = EXCLUDED.variant_id,
+  owner_type = CASE
+    WHEN strategy_spec_registry.owner_type IN ('strategy', 'feature', 'observe', 'retired')
+    THEN strategy_spec_registry.owner_type
+    ELSE EXCLUDED.owner_type
+  END,
+  promotion_status = CASE
+    WHEN strategy_spec_registry.status = 'active' THEN 'production'
+    WHEN strategy_spec_registry.status = 'retired' THEN 'retired'
+    ELSE 'candidate'
+  END,
+  supported_regimes_json = EXCLUDED.supported_regimes_json,
+  thesis = EXCLUDED.thesis,
+  thresholds_json = EXCLUDED.thresholds_json,
+  candidate_policy_json = EXCLUDED.candidate_policy_json,
+  risk_notes_json = EXCLUDED.risk_notes_json,
+  source_refs_json = EXCLUDED.source_refs_json,
+  updated_at = EXCLUDED.updated_at
+WHERE strategy_spec_registry.name IS DISTINCT FROM EXCLUDED.name
+   OR strategy_spec_registry.status IS DISTINCT FROM (CASE
+     WHEN strategy_spec_registry.status = 'active' THEN 'active'
+     WHEN strategy_spec_registry.status = 'retired' THEN 'retired'
+     ELSE 'candidate'
+   END)
+   OR strategy_spec_registry.alpha_bucket IS DISTINCT FROM EXCLUDED.alpha_bucket
+   OR strategy_spec_registry.family_id IS DISTINCT FROM EXCLUDED.family_id
+   OR strategy_spec_registry.variant_id IS DISTINCT FROM EXCLUDED.variant_id
+   OR strategy_spec_registry.owner_type IS DISTINCT FROM (CASE
+     WHEN strategy_spec_registry.owner_type IN ('strategy', 'feature', 'observe', 'retired')
+     THEN strategy_spec_registry.owner_type
+     ELSE EXCLUDED.owner_type
+   END)
+   OR strategy_spec_registry.promotion_status IS DISTINCT FROM (CASE
+     WHEN strategy_spec_registry.status = 'active' THEN 'production'
+     WHEN strategy_spec_registry.status = 'retired' THEN 'retired'
+     ELSE 'candidate'
+   END)
+   OR strategy_spec_registry.supported_regimes_json IS DISTINCT FROM EXCLUDED.supported_regimes_json
+   OR strategy_spec_registry.thesis IS DISTINCT FROM EXCLUDED.thesis
+   OR strategy_spec_registry.thresholds_json IS DISTINCT FROM EXCLUDED.thresholds_json
+   OR strategy_spec_registry.candidate_policy_json IS DISTINCT FROM EXCLUDED.candidate_policy_json
+   OR strategy_spec_registry.risk_notes_json IS DISTINCT FROM EXCLUDED.risk_notes_json
+   OR strategy_spec_registry.source_refs_json IS DISTINCT FROM EXCLUDED.source_refs_json
+`.trim()
+
+export const STRATEGY_SPEC_REGISTRY_RETIRE_LEGACY_PG_SQL = `
+UPDATE learning.strategy_spec_registry
+   SET status = 'retired',
+       owner_type = 'retired',
+       promotion_status = 'retired',
+       updated_at = $1
+ WHERE strategy_id = $2
+   AND status <> 'retired'
+`.trim()
+
+export function buildRetireGeneratedDiscoveryStrategySpecsPgSql(approvedCount: number): string {
+  if (!Number.isInteger(approvedCount) || approvedCount < 0) {
+    throw new Error('strategy_learning_approved_count_invalid')
+  }
+  const placeholders = approvedCount > 0
+    ? Array.from({ length: approvedCount }, (_, i) => `$${i + 2}`).join(', ')
+    : "''"
+  return `
+UPDATE learning.strategy_spec_registry
+   SET status = 'retired',
+       owner_type = 'retired',
+       promotion_status = 'retired',
+       updated_at = $1
+ WHERE status <> 'retired'
+   AND strategy_id NOT IN (${placeholders})
+   AND (
+     strategy_id LIKE 'finlab_ai_skill_%'
+     OR created_by = 'finlab_ai_skill_discovery_v1'
+     OR source_refs_json LIKE '%finlab_ai_skill_discovery_v1%'
+     OR source_refs_json LIKE '%finlab_ai_skill%'
+   )
+`.trim()
+}
+
+export const STRATEGY_SPEC_REGISTRY_LIST_PG_SQL = `
+SELECT strategy_id, version, name, status, owner, alpha_bucket,
+       family_id, variant_id, owner_type, promotion_status,
+       supported_regimes_json, thesis, thresholds_json, candidate_policy_json, risk_notes_json,
+       source_refs_json, created_by, created_at, updated_at
+  FROM learning.strategy_spec_registry
+ WHERE status IN ('research', 'shadow', 'candidate', 'active', 'retired')
+ ORDER BY CASE status
+    WHEN 'active' THEN 0
+    WHEN 'candidate' THEN 1
+    WHEN 'shadow' THEN 2
+    WHEN 'research' THEN 3
+    ELSE 4
+  END ASC, strategy_id ASC
+`.trim()
+
+export const STRATEGY_LEARNING_CANDIDATES_SINGLE_DB_PG_SQL = `
+WITH canonical_reference AS (
+  SELECT r.signal_date, r.symbol, r.producer_run_id, r.name, r.sector,
+         r.market_segment, r.score_components
+    FROM learning.selection_reference_snapshots_v1 r
+   WHERE r.signal_date = $1
+     AND r.hard_gate_passed = 1
+     AND r.strategy_labeled = 1
+     AND r.strategy_matrix_status = 'ready'
+     AND r.symbol > $2
+     AND EXISTS (
+       SELECT 1
+         FROM ops.canonical_run_heads h
+        WHERE h.logical_run_key = 'screener:' || r.signal_date || ':TW:production:market_screener'
+          AND h.run_id = r.producer_run_id
+     )
+),
+funnel_candidates AS (
+  SELECT i.symbol, i.name, i.stage, i.evidence, i.score_after, i.rank,
+         ROW_NUMBER() OVER (
+           PARTITION BY i.symbol
+           ORDER BY
+             CASE i.stage
+               WHEN 'scoring' THEN 1
+               WHEN 'layer1_strategy_breadth_gate' THEN 2
+               WHEN 'l1_candidate_seed_after_overlay' THEN 3
+               WHEN 'final_selection' THEN 4
+               ELSE 4
+             END,
+             COALESCE(i.rank, 999999) ASC
+         ) AS row_rank
+    FROM ops.screener_funnel_items i
+    JOIN canonical_reference r
+      ON r.producer_run_id = i.run_id AND r.symbol = i.symbol
+)
+SELECT r.symbol,
+       COALESCE(dr.name, r.name, fc.name) AS name,
+       COALESCE(dr.sector, r.sector) AS sector,
+       r.market_segment,
+       dr.industry,
+       COALESCE(dr.score_components, r.score_components) AS score_components,
+       dr.current_price,
+       fc.evidence AS funnel_evidence,
+       fc.score_after AS funnel_score,
+       fc.rank AS funnel_rank
+  FROM canonical_reference r
+  LEFT JOIN funnel_candidates fc
+    ON fc.symbol = r.symbol AND fc.row_rank = 1
+  LEFT JOIN core.daily_recommendations dr
+    ON dr.date = $3
+   AND dr.symbol = r.symbol
+ ORDER BY r.symbol ASC
+ LIMIT $4
+`.trim()
+
+export const STRATEGY_LEARNING_CANDIDATES_REFERENCE_PAGE_PG_SQL = `
+SELECT symbol, name, sector, market_segment, score_components
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND hard_gate_passed = 1
+   AND strategy_labeled = 1
+   AND strategy_matrix_status = 'ready'
+   AND symbol > $3
+ ORDER BY symbol ASC
+ LIMIT $4
+`.trim()
+
+export function buildStrategyLearningFunnelPagePgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error('strategy_learning_funnel_symbol_count_invalid')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  return `
+WITH ranked AS (
+  SELECT i.symbol, i.name, i.evidence, i.score_after, i.rank,
+         ROW_NUMBER() OVER (
+           PARTITION BY i.symbol
+           ORDER BY
+             CASE i.stage
+               WHEN 'scoring' THEN 1
+               WHEN 'layer1_strategy_breadth_gate' THEN 2
+               WHEN 'l1_candidate_seed_after_overlay' THEN 3
+               WHEN 'final_selection' THEN 4
+               ELSE 4
+             END,
+             COALESCE(i.rank, 999999) ASC
+         ) AS row_rank
+    FROM ops.screener_funnel_items i
+   WHERE i.run_id = $1
+     AND i.symbol IN (${placeholders})
+)
+SELECT symbol, name, evidence, score_after, rank
+  FROM ranked
+ WHERE row_rank = 1
+`.trim()
+}
+
+export function buildStrategyLearningRecommendationsPagePgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error('strategy_learning_recommendation_symbol_count_invalid')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  return `
+SELECT symbol, name, sector, industry, score_components, current_price
+  FROM core.daily_recommendations
+ WHERE date = $1
+   AND symbol IN (${placeholders})
+`.trim()
+}
+
+export function buildHydrateCandidatePricesJoinedPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error('strategy_learning_hydrate_symbol_count_invalid')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+WITH ranked_prices AS (
+  SELECT s.symbol, sp.date, sp.open, sp.high, sp.low, sp.close, sp.volume,
+         ROW_NUMBER() OVER (PARTITION BY s.symbol ORDER BY sp.date DESC) AS price_rank
+    FROM market.stock_prices sp
+    JOIN core.stocks s ON s.id = sp.stock_id
+   WHERE s.symbol IN (${placeholders})
+     AND sp.date <= $${symbolCount + 1}
+)
+SELECT symbol, date, open, high, low, close, volume
+  FROM ranked_prices
+ WHERE price_rank <= 70
+ ORDER BY symbol ASC, date DESC
+`.trim()
+}
+
+export function buildHydrateCandidateStockIdsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error('strategy_learning_hydrate_symbol_count_invalid')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT id, symbol
+  FROM core.stocks
+ WHERE symbol IN (${placeholders})
+`.trim()
+}
+
+export function buildHydrateCandidatePricesByIdPgSql(idCount: number): string {
+  if (!Number.isInteger(idCount) || idCount < 1) {
+    throw new Error('strategy_learning_hydrate_id_count_invalid')
+  }
+  const placeholders = Array.from({ length: idCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+WITH ranked_prices AS (
+  SELECT stock_id, date, open, high, low, close, volume,
+         ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS price_rank
+    FROM market.stock_prices
+   WHERE stock_id IN (${placeholders})
+     AND date <= $${idCount + 1}
+)
+SELECT stock_id, date, open, high, low, close, volume
+  FROM ranked_prices
+ WHERE price_rank <= 70
+ ORDER BY stock_id ASC, date DESC
+`.trim()
+}
+
+export const STRATEGY_CANDIDATE_CONTEXTS_INSERT_PG_SQL = `
+INSERT INTO learning.strategy_candidate_contexts (
+  context_id, date, symbol, context_hash, raw_signals_json,
+  current_price, industry, artifact_id, r2_key, checksum, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT DO NOTHING
+`.trim()
+
+export const STRATEGY_DECISION_LOG_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_decision_log (
+  decision_id, date, symbol, name, strategy_id, strategy_version,
+  strategy_status, alpha_bucket, evaluable, evaluability_status, unavailable_reason, evaluation_contract_version,
+  matched, match_score, reason_code, context_json, evidence_json, created_at, context_id, evidence_artifact_id
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+ON CONFLICT (date, symbol, strategy_id, strategy_version) DO UPDATE SET
+  name = EXCLUDED.name,
+  strategy_status = EXCLUDED.strategy_status,
+  alpha_bucket = EXCLUDED.alpha_bucket,
+  evaluability_status = EXCLUDED.evaluability_status,
+  evaluable = EXCLUDED.evaluable,
+  unavailable_reason = EXCLUDED.unavailable_reason,
+  evaluation_contract_version = EXCLUDED.evaluation_contract_version,
+  matched = EXCLUDED.matched,
+  match_score = EXCLUDED.match_score,
+  reason_code = EXCLUDED.reason_code,
+  context_json = EXCLUDED.context_json,
+  evidence_json = EXCLUDED.evidence_json,
+  context_id = EXCLUDED.context_id,
+  evidence_artifact_id = EXCLUDED.evidence_artifact_id
+`.trim()
+
+export const STRATEGY_DECISION_DAILY_STATS_AGGREGATE_PG_SQL = `
+SELECT d.strategy_id,
+       d.strategy_version,
+       SUM(CASE
+         WHEN d.evaluability_status NOT IN ('NOT_APPLICABLE_PHASE', 'NOT_APPLICABLE_OWNER') THEN 1 ELSE 0
+       END)::bigint AS decisions,
+       SUM(CASE WHEN d.evaluability_status = 'EVALUABLE' AND d.evaluable = 1 THEN 1 ELSE 0 END)::bigint
+         AS evaluable_decisions,
+       SUM(CASE
+         WHEN d.evaluability_status NOT IN ('EVALUABLE', 'NOT_APPLICABLE_PHASE', 'NOT_APPLICABLE_OWNER')
+         THEN 1 ELSE 0
+       END)::bigint AS unavailable_decisions,
+       SUM(CASE WHEN d.evaluable = 1 AND (
+         ($1::text = '' AND d.matched = 1)
+         OR ($2::text <> '' AND EXISTS (
+           SELECT 1 FROM learning.strategy_label_matrix_v4 mm
+            JOIN learning.strategy_label_matrix_runs_v4 mmr
+              ON mmr.producer_run_id = mm.producer_run_id AND mmr.status = 'ready'
+           WHERE mm.signal_date = d.date AND mm.symbol = d.symbol
+             AND mm.strategy_id = d.strategy_id AND mm.strategy_version = d.strategy_version
+             AND mm.producer_run_id = $3::text AND mm.evaluable = 1 AND mm.strategy_hit = 1
+         ))
+       ) THEN 1 ELSE 0 END)::bigint AS matched
+  FROM learning.strategy_decision_log d
+ WHERE d.date = $4
+   AND d.evaluation_contract_version = 'strategy-evaluation-v2'
+   AND (
+     $5::text = ''
+     OR EXISTS (
+       SELECT 1 FROM learning.strategy_label_matrix_v4 m
+        JOIN learning.strategy_label_matrix_runs_v4 mr
+          ON mr.producer_run_id = m.producer_run_id AND mr.status = 'ready'
+       WHERE m.signal_date = d.date AND m.symbol = d.symbol
+         AND m.strategy_id = d.strategy_id AND m.strategy_version = d.strategy_version
+         AND m.producer_run_id = $6::text
+     )
+   )
+ GROUP BY d.strategy_id, d.strategy_version
+`.trim()
+
+function decisionLogDateHotPgSql(paramIndex: number): string {
+  return `NOT EXISTS (SELECT 1 FROM learning.learning_retention_releases_v1 WHERE dataset_id = 'strategy_decision_log:released_floor' AND artifact_id > ('released-floor:strategy_decision_log:' || $${paramIndex}::text))`
+}
+
+export function buildStrategyDecisionDailyStatsResetPgSql(withHotGuard = true): string {
+  const hotClause = withHotGuard ? ` AND ${decisionLogDateHotPgSql(3)}` : ''
+  return `
+UPDATE learning.strategy_learning_daily_stats
+   SET decisions = 0, evaluable_decisions = 0, unavailable_decisions = 0, matched = 0,
+       decision_contract_version = 'strategy-evaluation-v2',
+       projection_version = 'strategy-learning-daily-v2', updated_at = $1
+ WHERE date = $2 AND decision_contract_version = 'strategy-evaluation-v2'${hotClause}
+`.trim()
+}
+
+export function buildStrategyDecisionDailyStatsUpsertPgSql(withHotGuard = true): string {
+  const hotClause = withHotGuard ? ` AND ${decisionLogDateHotPgSql(11)}` : ''
+  return `
+INSERT INTO learning.strategy_learning_daily_stats (
+  date, strategy_id, strategy_version, decisions, evaluable_decisions, unavailable_decisions,
+  matched, decision_contract_version, projection_version, updated_at
+)
+SELECT $1::text, $2::text, $3::text, $4::bigint, $5::bigint, $6::bigint,
+       $7::bigint, $8::text, $9::text, $10::text
+ WHERE 1 = 1${hotClause}
+ON CONFLICT (date, strategy_id, strategy_version) DO UPDATE SET
+  decisions = EXCLUDED.decisions,
+  evaluable_decisions = EXCLUDED.evaluable_decisions,
+  unavailable_decisions = EXCLUDED.unavailable_decisions,
+  matched = EXCLUDED.matched,
+  decision_contract_version = EXCLUDED.decision_contract_version,
+  projection_version = EXCLUDED.projection_version,
+  updated_at = EXCLUDED.updated_at
+`.trim()
+}
+
+export const STRATEGY_REWARD_DAILY_STATS_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_learning_daily_stats (
+  date, strategy_id, strategy_version,
+  reward_samples, reward_hits, reward_sum, date_portfolio_return,
+  reward_refresh_run_id, reward_contract_version, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (date, strategy_id, strategy_version) DO UPDATE SET
+  reward_samples = EXCLUDED.reward_samples,
+  reward_hits = EXCLUDED.reward_hits,
+  reward_sum = EXCLUDED.reward_sum,
+  date_portfolio_return = EXCLUDED.date_portfolio_return,
+  reward_refresh_run_id = EXCLUDED.reward_refresh_run_id,
+  reward_contract_version = EXCLUDED.reward_contract_version,
+  updated_at = EXCLUDED.updated_at
+`.trim()
+
+export const STRATEGY_LEARNING_HEADS_AGGREGATE_PG_SQL = `
+SELECT strategy_id,
+       strategy_version,
+       SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN decisions ELSE 0 END)::bigint AS lifetime_decisions,
+       SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN evaluable_decisions ELSE 0 END)::bigint AS lifetime_evaluable_decisions,
+       SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN unavailable_decisions ELSE 0 END)::bigint AS lifetime_unavailable_decisions,
+       SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN matched ELSE 0 END)::bigint AS lifetime_matched,
+       COUNT(DISTINCT CASE WHEN decision_contract_version = 'strategy-evaluation-v2' AND decisions > 0 THEN date END)::bigint AS decision_dates,
+       SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_samples ELSE 0 END)::bigint AS lifetime_reward_samples,
+       SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_hits ELSE 0 END)::bigint AS lifetime_reward_hits,
+       SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_sum ELSE 0.0::double precision END)::double precision AS lifetime_reward_sum,
+       COUNT(DISTINCT CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' AND reward_samples > 0 THEN date END)::bigint AS reward_dates,
+       MAX(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' AND decisions > 0 THEN date END) AS latest_decision_date,
+       MAX(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' AND reward_samples > 0 THEN date END) AS latest_reward_date
+  FROM learning.strategy_learning_daily_stats
+ GROUP BY strategy_id, strategy_version
+`.trim()
+
+export const STRATEGY_LEARNING_HEADS_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_learning_head (
+  strategy_id, strategy_version,
+  lifetime_decisions, lifetime_evaluable_decisions, lifetime_unavailable_decisions, lifetime_matched, decision_dates,
+  lifetime_reward_samples, lifetime_reward_hits, lifetime_reward_sum,
+  reward_dates, latest_decision_date, latest_reward_date, projection_version, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+ON CONFLICT (strategy_id, strategy_version) DO UPDATE SET
+  lifetime_decisions = EXCLUDED.lifetime_decisions,
+  lifetime_evaluable_decisions = EXCLUDED.lifetime_evaluable_decisions,
+  lifetime_unavailable_decisions = EXCLUDED.lifetime_unavailable_decisions,
+  lifetime_matched = EXCLUDED.lifetime_matched,
+  decision_dates = EXCLUDED.decision_dates,
+  lifetime_reward_samples = EXCLUDED.lifetime_reward_samples,
+  lifetime_reward_hits = EXCLUDED.lifetime_reward_hits,
+  lifetime_reward_sum = EXCLUDED.lifetime_reward_sum,
+  reward_dates = EXCLUDED.reward_dates,
+  latest_decision_date = EXCLUDED.latest_decision_date,
+  latest_reward_date = EXCLUDED.latest_reward_date,
+  projection_version = EXCLUDED.projection_version,
+  updated_at = EXCLUDED.updated_at
+`.trim()
+
+export const STRATEGY_REWARD_SOURCE_READY_RUNS_PG_SQL = `
+SELECT DISTINCT producer_run_id
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE status = 'ready'
+   AND producer_run_id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb) AS j(value))
+`.trim()
+
+export function buildStrategyRewardSourceRowsPgSql(options: {
+  hasCanonicalRunIds: boolean
+  hasStartDate: boolean
+  hasEndDate: boolean
+  passDateMode: 'none' | 'single' | 'range'
+}): string {
+  let idx = 1
+  const refPlaceholders = SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS.map(() => `$${idx++}`).join(', ')
+  const labPlaceholders = STRATEGY_FORMAL_LABELER_VERSIONS.map(() => `$${idx++}`).join(', ')
+  const pCursorDate = `$${idx++}`
+  const pCursorStrat = `$${idx++}`
+  const pCursorSym = `$${idx++}`
+  const pCursorVer = `$${idx++}`
+  const clauses: string[] = [
+    'm.strategy_hit = 1',
+    'm.evaluable = 1',
+    `m.reference_contract_version IN (${refPlaceholders})`,
+    'm.reference_contract_version = r.feature_contract_version',
+    "l.label_schema_version = 'canonical-strategy-selection-label-v4'",
+    `m.labeler_version IN (${labPlaceholders})`,
+    'r.strategy_labeler_version = m.labeler_version',
+    "NOT EXISTS (SELECT 1 FROM learning.strategy_evidence_gap_dispositions_v1 d WHERE d.signal_date = m.signal_date AND d.status = 'excluded_missing_source')",
+    `EXISTS (
+      SELECT 1 FROM learning.strategy_label_matrix_runs_v4 mr
+       WHERE mr.producer_run_id = m.producer_run_id AND mr.status = 'ready'
+         AND mr.labeler_version = m.labeler_version
+    )`,
+    `(m.signal_date, m.strategy_id, m.symbol, m.strategy_version) > (${pCursorDate}, ${pCursorStrat}, ${pCursorSym}, ${pCursorVer})`,
+  ]
+  if (options.hasCanonicalRunIds) {
+    clauses.push(`EXISTS (SELECT 1 FROM jsonb_each_text($${idx++}::jsonb) AS h(key, value) WHERE h.key = m.signal_date AND h.value = m.producer_run_id)`)
+  } else {
+    clauses.push("EXISTS (SELECT 1 FROM ops.canonical_run_heads h WHERE h.logical_run_key = 'screener:' || m.signal_date || ':TW:production:market_screener' AND h.run_id = m.producer_run_id)")
+  }
+  if (options.hasStartDate) {
+    clauses.push(`m.signal_date >= $${idx++}`)
+  }
+  if (options.hasEndDate) {
+    clauses.push(`m.signal_date <= $${idx++}`, 'l.outcome_known_date IS NOT NULL', `l.outcome_known_date <= $${idx++}`)
+  }
+  if (options.passDateMode === 'single') {
+    clauses.push(`m.signal_date = $${idx++}`, `r.signal_date = $${idx++}`)
+  } else if (options.passDateMode === 'range') {
+    const pA = `$${idx++}`
+    const pB = `$${idx++}`
+    const pC = `$${idx++}`
+    const pD = `$${idx++}`
+    clauses.push(`m.signal_date BETWEEN ${pA} AND ${pB}`, `r.signal_date BETWEEN ${pC} AND ${pD}`)
+  }
+  const pLimit = `$${idx++}`
+  return `
+SELECT m.signal_date AS date,
+       m.symbol,
+       m.strategy_id,
+       m.strategy_version,
+       m.strategy_status,
+       m.alpha_bucket,
+       r.market_segment,
+       NULL::text AS alpha_context,
+       l.absolute_return_net,
+       l.residual_return_net,
+       l.cross_section_rank,
+       l.benchmark_scope
+  FROM learning.strategy_label_matrix_v4 m
+  JOIN learning.selection_reference_snapshots_v1 r
+    ON r.signal_date = m.signal_date
+   AND r.symbol = m.symbol
+   AND r.producer_run_id = m.producer_run_id
+  JOIN learning.canonical_selection_labels_v4 l
+    ON l.signal_date = m.signal_date
+   AND l.symbol = m.symbol
+   AND l.producer_run_id = m.producer_run_id
+ WHERE ${clauses.join(' AND ')}
+ ORDER BY m.signal_date ASC, m.strategy_id ASC, m.symbol ASC, m.strategy_version ASC
+ LIMIT ${pLimit}
+`.trim()
+}
+
+export const STRATEGY_REWARD_LEDGER_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_reward_ledger (
+  reward_id, strategy_id, strategy_version, strategy_status, alpha_bucket,
+  date_start, date_end, horizon_days, samples, hit_rate, avg_return_pct,
+  reward_sum, max_drawdown_pct, coverage, market_segment, regime,
+  selection_contract_version, evidence_json, refresh_run_id, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+ON CONFLICT (strategy_id, strategy_version, horizon_days, market_segment, regime) DO UPDATE SET
+  strategy_status = EXCLUDED.strategy_status,
+  alpha_bucket = EXCLUDED.alpha_bucket,
+  date_start = EXCLUDED.date_start,
+  date_end = EXCLUDED.date_end,
+  samples = EXCLUDED.samples,
+  hit_rate = EXCLUDED.hit_rate,
+  avg_return_pct = EXCLUDED.avg_return_pct,
+  reward_sum = EXCLUDED.reward_sum,
+  max_drawdown_pct = EXCLUDED.max_drawdown_pct,
+  coverage = EXCLUDED.coverage,
+  selection_contract_version = EXCLUDED.selection_contract_version,
+  evidence_json = EXCLUDED.evidence_json,
+  refresh_run_id = EXCLUDED.refresh_run_id,
+  updated_at = EXCLUDED.updated_at
+`.trim()
+
+export function buildCanonicalStrategyDecisionRowsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error('strategy_learning_canonical_symbol_count_invalid')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 3}`).join(', ')
+  return `
+SELECT symbol, strategy_id, strategy_version, strategy_status, alpha_bucket,
+       evaluable, evaluability_status, unavailable_reason,
+       strategy_hit, match_strength, labeler_version,
+       strategy_registry_checksum, reference_contract_version
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1 AND producer_run_id = $2
+   AND symbol IN (${placeholders})
+ ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC
+`.trim()
+}
+
+export const STRATEGY_DECISION_GRID_REPAIR_PLAN_PG_SQL = `
+SELECT COUNT(*)::bigint AS matrix_rows,
+       COALESCE(
+         json_agg(
+           DISTINCT (
+             CASE WHEN
+               pd.decision_id IS NULL
+               OR pd.strategy_status IS DISTINCT FROM pm.strategy_status
+               OR pd.alpha_bucket IS DISTINCT FROM pm.alpha_bucket
+               OR pd.evaluable IS DISTINCT FROM pm.evaluable
+               OR COALESCE(pd.evaluability_status, '') IS DISTINCT FROM COALESCE(pm.evaluability_status, '')
+               OR COALESCE(pd.unavailable_reason, '') IS DISTINCT FROM COALESCE(pm.unavailable_reason, '')
+               OR pd.matched IS DISTINCT FROM (CASE WHEN pm.evaluable = 1 AND pm.strategy_hit = 1 THEN 1 ELSE 0 END)
+               OR CASE
+                 WHEN pm.evaluable = 1 AND pm.strategy_hit = 1
+                   THEN pd.match_score IS NULL
+                     OR ABS(pd.match_score - LEAST(1.0::double precision, GREATEST(0.0::double precision, COALESCE(pm.match_strength, 0.0::double precision)))) > 0.000000001
+                 ELSE pd.match_score IS NOT NULL
+               END
+               OR pd.reason_code IS DISTINCT FROM (CASE
+                 WHEN pm.evaluable <> 1 THEN 'strategy_spec_unavailable:' || COALESCE(pm.unavailable_reason, pm.evaluability_status)
+                 WHEN pm.strategy_hit = 1 THEN 'strategy_spec_matched'
+                 ELSE 'strategy_spec_no_match'
+               END)
+               OR pd.evaluation_contract_version IS DISTINCT FROM 'strategy-evaluation-v2'
+             THEN pm.symbol END
+           )
+           ORDER BY (
+             CASE WHEN
+               pd.decision_id IS NULL
+               OR pd.strategy_status IS DISTINCT FROM pm.strategy_status
+               OR pd.alpha_bucket IS DISTINCT FROM pm.alpha_bucket
+               OR pd.evaluable IS DISTINCT FROM pm.evaluable
+               OR COALESCE(pd.evaluability_status, '') IS DISTINCT FROM COALESCE(pm.evaluability_status, '')
+               OR COALESCE(pd.unavailable_reason, '') IS DISTINCT FROM COALESCE(pm.unavailable_reason, '')
+               OR pd.matched IS DISTINCT FROM (CASE WHEN pm.evaluable = 1 AND pm.strategy_hit = 1 THEN 1 ELSE 0 END)
+               OR CASE
+                 WHEN pm.evaluable = 1 AND pm.strategy_hit = 1
+                   THEN pd.match_score IS NULL
+                     OR ABS(pd.match_score - LEAST(1.0::double precision, GREATEST(0.0::double precision, COALESCE(pm.match_strength, 0.0::double precision)))) > 0.000000001
+                 ELSE pd.match_score IS NOT NULL
+               END
+               OR pd.reason_code IS DISTINCT FROM (CASE
+                 WHEN pm.evaluable <> 1 THEN 'strategy_spec_unavailable:' || COALESCE(pm.unavailable_reason, pm.evaluability_status)
+                 WHEN pm.strategy_hit = 1 THEN 'strategy_spec_matched'
+                 ELSE 'strategy_spec_no_match'
+               END)
+               OR pd.evaluation_contract_version IS DISTINCT FROM 'strategy-evaluation-v2'
+             THEN pm.symbol END
+           ) ASC NULLS LAST
+         ),
+         '[]'::json
+       )::text AS mismatched_symbols_json
+  FROM learning.strategy_label_matrix_v4 pm
+  LEFT JOIN learning.strategy_decision_log pd
+    ON pd.date = pm.signal_date AND pd.symbol = pm.symbol
+   AND pd.strategy_id = pm.strategy_id AND pd.strategy_version = pm.strategy_version
+ WHERE pm.signal_date = $1 AND pm.producer_run_id = $2
+`.trim()
+
+function strategyDecisionGridRepairSymbolPredicatePg(
+  symbolFilter: StrategyDecisionGridRepairSymbolFilter,
+): string {
+  if (symbolFilter.kind === 'between') {
+    return 'm.symbol BETWEEN $3 AND $4'
+  }
+  if (
+    !Number.isInteger(symbolFilter.count)
+    || symbolFilter.count <= 0
+    || symbolFilter.count > STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT
+  ) {
+    throw new Error(`strategy_decision_grid_repair_invalid_symbol_count:${symbolFilter.count}`)
+  }
+  return `m.symbol IN (${Array.from({ length: symbolFilter.count }, (_, i) => `$${i + 3}`).join(', ')})`
+}
+
+export function strategyDecisionGridRepairUpsertSelectPgSql(
+  symbolFilter: StrategyDecisionGridRepairSymbolFilter,
+): string {
+  const symbolPredicate = strategyDecisionGridRepairSymbolPredicatePg(symbolFilter)
+  return `
+SELECT
+  'historical-matrix-projection:' || m.producer_run_id || ':' || m.symbol || ':' || m.strategy_id || ':' || m.strategy_version,
+  m.signal_date, m.symbol, r.name, m.strategy_id, m.strategy_version,
+  m.strategy_status, m.alpha_bucket, m.evaluable, m.evaluability_status,
+  m.unavailable_reason, 'strategy-evaluation-v2',
+  CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 THEN 1 ELSE 0 END,
+  CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1
+    THEN LEAST(1.0::double precision, GREATEST(0.0::double precision, COALESCE(m.match_strength, 0.0::double precision)))
+    ELSE NULL END,
+  CASE
+    WHEN m.evaluable <> 1 THEN 'strategy_spec_unavailable:' || COALESCE(m.unavailable_reason, m.evaluability_status)
+    WHEN m.strategy_hit = 1 THEN 'strategy_spec_matched'
+    ELSE 'strategy_spec_no_match'
+  END,
+  json_build_object(
+    'schema_version', 'strategy-context-historical-matrix-projection-v1',
+    'signal_date', m.signal_date,
+    'symbol', m.symbol,
+    'producer_run_id', m.producer_run_id,
+    'reference_contract_version', m.reference_contract_version
+  )::text,
+  json_build_object(
+    'schema_version', 'strategy-decision-historical-matrix-projection-v1',
+    'source', 'canonical_strategy_label_matrix_v4',
+    'producer_run_id', m.producer_run_id,
+    'labeler_version', m.labeler_version,
+    'strategy_registry_checksum', m.strategy_registry_checksum,
+    'reference_contract_version', m.reference_contract_version,
+    'no_lookahead', true
+  )::text,
+  ${PG_NOW_UTC_EXPR}, NULL::text, NULL::text
+  FROM learning.strategy_label_matrix_v4 m
+  JOIN learning.selection_reference_snapshots_v1 r
+    ON r.signal_date = m.signal_date AND r.symbol = m.symbol
+   AND r.producer_run_id = m.producer_run_id AND r.hard_gate_passed = 1
+ WHERE m.signal_date = $1 AND m.producer_run_id = $2
+   AND ${symbolPredicate}
+`.trim()
+}
+
+export function strategyDecisionGridRepairUpsertPgSql(
+  symbolFilter: StrategyDecisionGridRepairSymbolFilter,
+): string {
+  return `
+INSERT INTO learning.strategy_decision_log (
+  decision_id, date, symbol, name, strategy_id, strategy_version,
+  strategy_status, alpha_bucket, evaluable, evaluability_status,
+  unavailable_reason, evaluation_contract_version,
+  matched, match_score, reason_code, context_json, evidence_json, created_at,
+  context_id, evidence_artifact_id
+)
+${strategyDecisionGridRepairUpsertSelectPgSql(symbolFilter)}
+ON CONFLICT (date, symbol, strategy_id, strategy_version) DO UPDATE SET
+  decision_id = EXCLUDED.decision_id,
+  name = EXCLUDED.name,
+  strategy_status = EXCLUDED.strategy_status,
+  alpha_bucket = EXCLUDED.alpha_bucket,
+  evaluable = EXCLUDED.evaluable,
+  evaluability_status = EXCLUDED.evaluability_status,
+  unavailable_reason = EXCLUDED.unavailable_reason,
+  evaluation_contract_version = EXCLUDED.evaluation_contract_version,
+  matched = EXCLUDED.matched,
+  match_score = EXCLUDED.match_score,
+  reason_code = EXCLUDED.reason_code,
+  context_json = EXCLUDED.context_json,
+  evidence_json = EXCLUDED.evidence_json,
+  created_at = EXCLUDED.created_at,
+  context_id = NULL,
+  evidence_artifact_id = NULL
+WHERE NOT (
+  strategy_decision_log.decision_id IS NOT DISTINCT FROM EXCLUDED.decision_id
+  AND strategy_decision_log.name IS NOT DISTINCT FROM EXCLUDED.name
+  AND strategy_decision_log.strategy_status IS NOT DISTINCT FROM EXCLUDED.strategy_status
+  AND strategy_decision_log.alpha_bucket IS NOT DISTINCT FROM EXCLUDED.alpha_bucket
+  AND strategy_decision_log.evaluable IS NOT DISTINCT FROM EXCLUDED.evaluable
+  AND strategy_decision_log.evaluability_status IS NOT DISTINCT FROM EXCLUDED.evaluability_status
+  AND strategy_decision_log.unavailable_reason IS NOT DISTINCT FROM EXCLUDED.unavailable_reason
+  AND strategy_decision_log.evaluation_contract_version IS NOT DISTINCT FROM EXCLUDED.evaluation_contract_version
+  AND strategy_decision_log.matched IS NOT DISTINCT FROM EXCLUDED.matched
+  AND strategy_decision_log.match_score IS NOT DISTINCT FROM EXCLUDED.match_score
+  AND strategy_decision_log.reason_code IS NOT DISTINCT FROM EXCLUDED.reason_code
+  AND strategy_decision_log.context_json IS NOT DISTINCT FROM EXCLUDED.context_json
+  AND strategy_decision_log.evidence_json IS NOT DISTINCT FROM EXCLUDED.evidence_json
+  AND strategy_decision_log.context_id IS NOT DISTINCT FROM EXCLUDED.context_id
+  AND strategy_decision_log.evidence_artifact_id IS NOT DISTINCT FROM EXCLUDED.evidence_artifact_id
+)
+`.trim()
+}
+
+export const STRATEGY_DECISION_COUNT_CANONICAL_HARD_GATE_PG_SQL = `
+SELECT COUNT(*)::bigint AS count
+  FROM learning.strategy_decision_log d
+ WHERE d.date = $1
+   AND EXISTS (
+     SELECT 1 FROM learning.selection_reference_snapshots_v1 r
+      WHERE r.signal_date = d.date AND r.symbol = d.symbol
+        AND r.producer_run_id = $2 AND r.hard_gate_passed = 1
+   )
+`.trim()
+
+export const STRATEGY_REPAIR_MATRIX_RUN_SOURCE_PG_SQL = `
+SELECT reference_candidate_count, strategy_count, expected_cell_count
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE signal_date = $1 AND producer_run_id = $2 AND status = 'ready'
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_REPAIR_FULL_GRID_SYMBOLS_PG_SQL = `
+SELECT COALESCE(json_agg(symbol), '[]'::json)::text AS symbols_json
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1 AND producer_run_id = $2 AND hard_gate_passed = 1
+`.trim()
+
+export const STRATEGY_PARITY_EXPECTED_CELLS_PG_SQL = `
+SELECT expected_cell_count
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE signal_date = $1 AND producer_run_id = $2 AND status = 'ready'
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_PARITY_ASSERT_GRID_PG_SQL = `
+SELECT COUNT(*)::bigint AS matrix_rows,
+       SUM(CASE WHEN m.evaluable = 1 THEN 1 ELSE 0 END)::bigint AS matrix_evaluable_rows,
+       SUM(CASE WHEN d.decision_id IS NOT NULL THEN 1 ELSE 0 END)::bigint AS decision_rows,
+       SUM(CASE WHEN d.evaluable = 1 THEN 1 ELSE 0 END)::bigint AS decision_evaluable_rows,
+       SUM(CASE WHEN
+         d.decision_id IS NULL
+         OR d.strategy_status <> m.strategy_status
+         OR d.alpha_bucket <> m.alpha_bucket
+         OR d.evaluable <> m.evaluable
+         OR COALESCE(d.evaluability_status, '') <> COALESCE(m.evaluability_status, '')
+         OR COALESCE(d.unavailable_reason, '') <> COALESCE(m.unavailable_reason, '')
+         OR d.matched <> CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 THEN 1 ELSE 0 END
+         OR CASE
+           WHEN m.evaluable = 1 AND m.strategy_hit = 1
+             THEN d.match_score IS NULL
+               OR ABS(d.match_score - LEAST(1.0::double precision, GREATEST(0.0::double precision, COALESCE(m.match_strength, 0.0::double precision)))) > 0.000000001
+           ELSE d.match_score IS NOT NULL
+         END
+         OR d.reason_code <> CASE
+           WHEN m.evaluable <> 1 THEN 'strategy_spec_unavailable:' || COALESCE(m.unavailable_reason, m.evaluability_status)
+           WHEN m.strategy_hit = 1 THEN 'strategy_spec_matched'
+           ELSE 'strategy_spec_no_match'
+         END
+         OR d.evaluation_contract_version <> 'strategy-evaluation-v2'
+       THEN 1 ELSE 0 END)::bigint AS mismatch_rows
+  FROM learning.strategy_label_matrix_v4 m
+  LEFT JOIN learning.strategy_decision_log d
+    ON d.date = m.signal_date AND d.symbol = m.symbol
+   AND d.strategy_id = m.strategy_id AND d.strategy_version = m.strategy_version
+ WHERE m.signal_date = $1 AND m.producer_run_id = $2
+`.trim()
+
+export const STRATEGY_DECISION_EVIDENCE_HEALTH_LATEST_RUN_PG_SQL = `
+SELECT mr.producer_run_id, mr.signal_date, mr.expected_cell_count
+  FROM learning.strategy_label_matrix_runs_v4 mr
+ WHERE mr.status = 'ready' AND mr.signal_date <= $1
+ ORDER BY mr.signal_date DESC, mr.updated_at DESC, mr.legacy_rowid DESC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_REWARD_LEDGER_RETIRE_STALE_PG_SQL = `
+DELETE FROM learning.strategy_reward_ledger
+ WHERE (refresh_run_id IS NULL OR refresh_run_id <> $1::text)
+   AND ($2::text IS NULL OR date_end IS NULL OR sv_compat.sqlite_date(date_end) <= sv_compat.sqlite_date($3::text))
+`.trim()
+
+export const STRATEGY_DAILY_STATS_CLEAR_STALE_REWARDS_PG_SQL = `
+UPDATE learning.strategy_learning_daily_stats
+   SET reward_samples = 0,
+       reward_hits = 0,
+       reward_sum = 0,
+       date_portfolio_return = NULL,
+       reward_refresh_run_id = $1,
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE (reward_refresh_run_id IS NULL OR reward_refresh_run_id <> $2::text)
+   AND reward_samples > 0
+   AND ($3::text IS NULL OR sv_compat.sqlite_date(date) >= sv_compat.sqlite_date($4::text))
+   AND ($5::text IS NULL OR sv_compat.sqlite_date(date) <= sv_compat.sqlite_date($6::text))
+`.trim()
+
+export const STRATEGY_POLICY_STATE_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_policy_state (
+  policy_id, version, status, strategy_weights_json, threshold_deltas_json, evidence_json, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (policy_id) DO UPDATE SET
+  version = EXCLUDED.version,
+  status = EXCLUDED.status,
+  strategy_weights_json = EXCLUDED.strategy_weights_json,
+  threshold_deltas_json = EXCLUDED.threshold_deltas_json,
+  evidence_json = EXCLUDED.evidence_json,
+  updated_at = EXCLUDED.updated_at
+WHERE COALESCE(sv_compat.json_extract(strategy_policy_state.evidence_json, '$.date'), '')
+   <= sv_compat.json_extract(EXCLUDED.evidence_json, '$.date')
+`.trim()
+
+export const STRATEGY_ADAPTIVE_POLICY_HISTORY_INSERT_PG_SQL = `
+INSERT INTO learning.strategy_adaptive_policy_history_v2 (
+  policy_id, version, status, knowledge_cutoff_date,
+  strategy_weights_json, threshold_deltas_json, lifecycle_recommendations_json,
+  evidence_json, state_hash, created_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (policy_id, knowledge_cutoff_date, state_hash) DO NOTHING
+`.trim()
+
+export const STRATEGY_REPLACEMENT_LATEST_RUN_PG_SQL = `
+SELECT run_id,
+       as_of_date,
+       status,
+       strategy_count,
+       eligible_strategy_count,
+       sample_dates,
+       evidence_json,
+       created_at
+  FROM learning.strategy_marginal_edge_runs_v4
+ WHERE as_of_date <= $1
+   AND sv_compat.json_extract(evidence_json, '$.schema_version') = $2
+ ORDER BY as_of_date DESC, created_at DESC, legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_REPLACEMENT_CANDIDATE_PREFILTERS_PG_SQL = `
+SELECT edge.strategy_id,
+       edge.strategy_version,
+       edge.observation_dates,
+       edge.candidate_observations,
+       edge.marginal_edge_mean,
+       edge.marginal_edge_lcb90,
+       edge.absolute_hit_return_mean,
+       edge.production_eligible,
+       edge.production_weight_raw,
+       edge.evidence_json
+  FROM learning.strategy_marginal_edge_v4 edge
+ WHERE edge.run_id = $1
+   AND EXISTS (
+     SELECT 1
+       FROM jsonb_array_elements_text($2::jsonb) AS candidate_key(value)
+      WHERE candidate_key.value = edge.strategy_id || '|' || edge.strategy_version
+   )
+ ORDER BY edge.marginal_edge_lcb90 DESC NULLS LAST,
+          edge.strategy_id ASC,
+          edge.strategy_version ASC
+`.trim()
+
+export const STRATEGY_REPLACEMENT_DECISIONS_PG_SQL = `
+SELECT decision_id,
+       run_id,
+       as_of_date,
+       family_id,
+       candidate_strategy_id,
+       candidate_strategy_version,
+       replaced_strategy_id,
+       replaced_strategy_version,
+       status,
+       paired_dates,
+       paired_delta_mean,
+       paired_delta_lcb90,
+       candidate_absolute_mean,
+       candidate_max_drawdown,
+       replaced_max_drawdown,
+       candidate_turnover,
+       replaced_turnover,
+       return_correlation,
+       evidence_json
+  FROM learning.strategy_replacement_decisions_v5
+ WHERE run_id = $1
+ ORDER BY CASE status WHEN 'accepted' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END ASC,
+          paired_delta_lcb90 DESC NULLS LAST,
+          candidate_strategy_id ASC,
+          replaced_strategy_id ASC
+`.trim()
+
+export const STRATEGY_SUMMARY_LATEST_UNAVAILABLE_REASONS_PG_SQL = `
+SELECT strategy_id,
+       strategy_version,
+       COALESCE(NULLIF(TRIM(unavailable_reason), ''), evaluability_status) AS reason,
+       COUNT(*)::bigint AS reason_count
+  FROM learning.strategy_decision_log
+ WHERE date = $1
+   AND evaluation_contract_version = 'strategy-evaluation-v2'
+   AND evaluable <> 1
+ GROUP BY strategy_id, strategy_version,
+          COALESCE(NULLIF(TRIM(unavailable_reason), ''), evaluability_status)
+ ORDER BY strategy_id ASC, strategy_version ASC, reason_count DESC, reason ASC
+`.trim()
+
+export const STRATEGY_SUMMARY_PROJECTION_HEAD_MAX_DATE_PG_SQL = `
+SELECT MAX(latest_date) AS latest_date
+  FROM (
+    SELECT latest_decision_date AS latest_date FROM learning.strategy_learning_head
+     WHERE projection_version = 'strategy-learning-head-v2'
+    UNION ALL
+    SELECT latest_reward_date AS latest_date FROM learning.strategy_learning_head
+     WHERE projection_version = 'strategy-learning-head-v2'
+  ) latest_dates
+`.trim()
+
+export const STRATEGY_SUMMARY_HEAD_ROWS_PG_SQL = `
+SELECT strategy_id,
+       strategy_version,
+       lifetime_decisions,
+       lifetime_evaluable_decisions,
+       lifetime_unavailable_decisions,
+       lifetime_matched,
+       decision_dates,
+       lifetime_reward_samples,
+       lifetime_reward_hits,
+       lifetime_reward_sum,
+       reward_dates,
+       latest_decision_date,
+       latest_reward_date
+  FROM learning.strategy_learning_head
+ WHERE projection_version = 'strategy-learning-head-v2'
+`.trim()
+
+export const STRATEGY_SUMMARY_DAILY_STATS_LIFETIME_PG_SQL = `
+SELECT strategy_id,
+       strategy_version,
+       SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN decisions ELSE 0 END)::bigint AS lifetime_decisions,
+       SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN evaluable_decisions ELSE 0 END)::bigint AS lifetime_evaluable_decisions,
+       SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN unavailable_decisions ELSE 0 END)::bigint AS lifetime_unavailable_decisions,
+       SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN matched ELSE 0 END)::bigint AS lifetime_matched,
+       COUNT(DISTINCT CASE WHEN decision_contract_version = 'strategy-evaluation-v2' AND decisions > 0 THEN date END)::bigint AS decision_dates,
+       SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_samples ELSE 0 END)::bigint AS lifetime_reward_samples,
+       SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_hits ELSE 0 END)::bigint AS lifetime_reward_hits,
+       SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_sum ELSE 0.0::double precision END)::double precision AS lifetime_reward_sum,
+       COUNT(DISTINCT CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' AND reward_samples > 0 THEN date END)::bigint AS reward_dates,
+       MAX(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' AND decisions > 0 THEN date END) AS latest_decision_date,
+       MAX(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' AND reward_samples > 0 THEN date END) AS latest_reward_date
+  FROM learning.strategy_learning_daily_stats
+ WHERE date <= $1
+ GROUP BY strategy_id, strategy_version
+`.trim()
+
+export const STRATEGY_SUMMARY_MATURE_LABEL_MAX_DATE_PG_SQL = `
+SELECT MAX(signal_date) AS mature_label_max_date
+  FROM learning.canonical_selection_labels_v4
+ WHERE label_schema_version = $1
+   AND outcome_known_date <= $2
+`.trim()
+
+export const STRATEGY_SUMMARY_FIRST_EVIDENCE_DATES_PG_SQL = `
+SELECT strategy_id,
+       strategy_version,
+       MIN(CASE WHEN evaluable_decisions > 0 THEN date END) AS first_decision_date,
+       MIN(CASE WHEN matched > 0 THEN date END) AS first_matched_date
+  FROM learning.strategy_learning_daily_stats
+ WHERE date <= $1
+   AND decision_contract_version = 'strategy-evaluation-v2'
+ GROUP BY strategy_id, strategy_version
+`.trim()
+
+export const STRATEGY_SUMMARY_LIFETIME_MDD_PG_SQL = `
+SELECT strategy_id,
+       strategy_version,
+       MIN(max_drawdown_pct) AS max_drawdown_pct,
+       MAX(horizon_days) AS horizon_days
+  FROM learning.strategy_reward_ledger
+ WHERE selection_contract_version = 'selection-reference-snapshot-v3'
+   AND sv_compat.json_extract(evidence_json, '$.max_drawdown_semantic') = $1
+ GROUP BY strategy_id, strategy_version
+`.trim()
+
+export const STRATEGY_SUMMARY_WINDOW_DATES_PG_SQL = `
+SELECT DISTINCT date
+  FROM learning.strategy_learning_daily_stats
+ WHERE date <= $1
+   AND (
+     decision_contract_version = 'strategy-evaluation-v2'
+     OR reward_contract_version = 'selection-reference-snapshot-v3'
+   )
+ ORDER BY date DESC
+ LIMIT $2
+`.trim()
+
+export const STRATEGY_SUMMARY_DAILY_WINDOW_ROWS_PG_SQL = `
+SELECT date,
+       strategy_id,
+       strategy_version,
+       decisions,
+       evaluable_decisions,
+       unavailable_decisions,
+       matched,
+       decision_contract_version,
+       reward_samples,
+       reward_hits,
+       reward_sum,
+       date_portfolio_return,
+       reward_refresh_run_id,
+       reward_contract_version,
+       updated_at
+  FROM learning.strategy_learning_daily_stats
+ WHERE date >= $1
+   AND date <= $2
+ ORDER BY date ASC, strategy_id ASC, strategy_version ASC
+`.trim()
+
+export const STRATEGY_V5_PRIORITY_SOURCE_DATE_PG_SQL = `
+SELECT signal_date, reference_contract_version
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE signal_date = $1 AND producer_run_id = $2 AND status = 'ready'
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_V5_PRIORITY_REBUILD_LEDGER_PG_SQL = `
+SELECT status, evaluation_contract_version, labeler_version, blocker_reason,
+       producer_run_id, source_reference_contract_version,
+       production_policy_id, production_policy_knowledge_cutoff_date,
+       production_policy_checksum, production_policy_source_contract
+  FROM learning.strategy_evidence_rebuild_runs_v5
+ WHERE signal_date = $1
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_V5_PENDING_REBUILD_DATES_PG_SQL = (() => {
+  const summaryUsable = matrixRunSummaryUsableInline('mr', 'strategy-threshold-margin-affinity-v2')
+  return `
+WITH source_dates AS (
+  SELECT mr.signal_date AS date, mr.producer_run_id
+    FROM learning.strategy_label_matrix_runs_v4 mr
+   WHERE mr.signal_date >= $1 AND mr.signal_date <= $2
+     AND mr.status = 'ready'
+     AND EXISTS (
+       SELECT 1 FROM jsonb_each_text($3::jsonb) AS h(key, value)
+        WHERE h.key = mr.signal_date
+          AND h.value = mr.producer_run_id
+     )
+   GROUP BY mr.signal_date, mr.producer_run_id
+)
+SELECT d.date
+  FROM source_dates d
+  JOIN learning.strategy_label_matrix_runs_v4 mr ON mr.producer_run_id = d.producer_run_id
+  LEFT JOIN learning.strategy_evidence_rebuild_runs_v5 r ON r.signal_date = d.date
+ WHERE CASE
+   WHEN r.signal_date IS NULL
+     OR COALESCE(r.evaluation_contract_version, '') <> 'strategy-evaluation-v2'
+     OR COALESCE(r.labeler_version, '') <> '${STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION}'
+     OR r.status <> 'success'
+     OR COALESCE(r.producer_run_id, '') <> d.producer_run_id
+     OR COALESCE(r.production_policy_id, '') = ''
+     OR COALESCE(r.production_policy_knowledge_cutoff_date, '') >= d.date
+     OR length(COALESCE(r.production_policy_checksum, '')) <> 64
+     OR COALESCE(r.production_policy_source_contract, '') = ''
+   THEN 1
+   WHEN NOT (
+       mr.labeler_version IN (
+         '${STRATEGY_FORMAL_LABELER_VERSION}',
+         '${STRATEGY_FORMAL_LABELER_PRIOR_VERSION}',
+         '${STRATEGY_FORMAL_LABELER_LEGACY_VERSION}',
+         '${STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION}'
+       )
+       AND mr.reference_contract_version IN (
+         'selection-reference-snapshot-v4-regime-veto-evidence',
+         'selection-reference-snapshot-v3'
+       )
+       AND mr.expected_cell_count > 0
+       AND mr.persisted_cell_count = mr.expected_cell_count
+     )
+     OR COALESCE(r.source_reference_contract_version, '') <> mr.reference_contract_version
+   THEN 1
+   WHEN sv_compat.julianday(mr.updated_at) <= sv_compat.julianday(r.updated_at) THEN 0
+   WHEN (CASE WHEN ${summaryUsable} THEN mr.summary_challenger_projection_rows ELSE (
+       SELECT COUNT(*)::bigint
+         FROM learning.strategy_label_matrix_v4 m
+        WHERE m.signal_date = mr.signal_date
+          AND m.producer_run_id = mr.producer_run_id
+          AND m.labeler_version = mr.labeler_version
+          AND m.strategy_registry_checksum = mr.strategy_registry_checksum
+          AND m.reference_contract_version = mr.reference_contract_version
+          AND m.challenger_affinity_version = 'strategy-threshold-margin-affinity-v2'
+     ) END) = mr.expected_cell_count
+     AND (CASE WHEN ${summaryUsable} THEN mr.summary_threshold_evidence_rows ELSE (
+       SELECT COUNT(*)::bigint
+         FROM learning.strategy_label_matrix_v4 m
+        WHERE m.signal_date = mr.signal_date
+          AND m.producer_run_id = mr.producer_run_id
+          AND m.evaluable = 1 AND m.strategy_hit = 1 AND m.affinity_evidence_count > 0
+     ) END) = (CASE WHEN ${summaryUsable} THEN mr.summary_projected_threshold_rows ELSE (
+       SELECT COUNT(*)::bigint
+         FROM learning.strategy_label_matrix_v4 m
+        WHERE m.signal_date = mr.signal_date
+          AND m.producer_run_id = mr.producer_run_id
+          AND m.evaluable = 1 AND m.strategy_hit = 1 AND m.affinity_evidence_count > 0
+          AND m.challenger_affinity_version = 'strategy-threshold-margin-affinity-v2'
+     ) END)
+     AND (
+       SELECT COUNT(*)::bigint
+         FROM learning.selection_reference_snapshots_v1 sr
+        WHERE sr.signal_date = mr.signal_date
+          AND sr.producer_run_id = mr.producer_run_id
+          AND sr.strategy_labeler_version = mr.labeler_version
+          AND sr.strategy_registry_checksum = mr.strategy_registry_checksum
+          AND sr.feature_contract_version = mr.reference_contract_version
+          AND sr.strategy_challenger_affinity_version = 'strategy-threshold-margin-affinity-v2'
+     ) = mr.reference_candidate_count
+   THEN 0
+   ELSE 1
+ END = 1
+ ORDER BY d.date ASC
+ LIMIT $4
+`.trim()
+})()
+
+export const STRATEGY_V5_REBUILD_RUN_MARK_PENDING_PG_SQL = `
+INSERT INTO learning.strategy_evidence_rebuild_runs_v5 (
+  signal_date, status, labeler_version, evaluation_contract_version,
+  producer_run_id, updated_at
+)
+VALUES ($1, 'pending', $2, 'strategy-evaluation-v2', $3, ${PG_NOW_UTC_EXPR})
+ON CONFLICT (signal_date) DO UPDATE SET
+  status = 'pending',
+  labeler_version = EXCLUDED.labeler_version,
+  evaluation_contract_version = 'strategy-evaluation-v2',
+  producer_run_id = EXCLUDED.producer_run_id,
+  source_reference_contract_version = NULL,
+  production_policy_id = NULL,
+  production_policy_knowledge_cutoff_date = NULL,
+  production_policy_checksum = NULL,
+  production_policy_source_contract = NULL,
+  blocker_reason = NULL,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+
+export const STRATEGY_V5_REBUILD_REFERENCES_PG_SQL = `
+SELECT r.signal_date, r.symbol, r.producer_run_id, r.name, r.market_segment, r.sector,
+       r.strategy_selected, r.selection_stage, r.rejection_reason, r.score_v2,
+       r.score_components, r.feature_available, r.feature_rejection_reason,
+       r.strategy_labeler_version, r.strategy_affinity_version,
+       r.strategy_router_version, r.strategy_router_score,
+       r.strategy_challenger_affinity_version,
+       r.strategy_challenger_route_version, r.strategy_challenger_route_score,
+       r.strategy_registry_checksum, r.feature_contract_version, r.evidence_artifact_id
+  FROM learning.selection_reference_snapshots_v1 r
+ WHERE r.signal_date = $1
+   AND r.hard_gate_passed = 1
+   AND r.producer_run_id = $2
+ ORDER BY r.symbol ASC
+`.trim()
+
+export const STRATEGY_V5_REBUILD_SOURCE_MATRIX_RUN_PG_SQL = `
+SELECT status, labeler_version, strategy_registry_checksum, reference_contract_version,
+       reference_candidate_count, strategy_count, expected_cell_count, persisted_cell_count
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE producer_run_id = $1
+`.trim()
+
+export const STRATEGY_V5_REBUILD_LOAD_DECISION_GRID_PG_SQL = `
+SELECT d.date, d.symbol, d.name, d.strategy_id, d.strategy_version,
+       d.strategy_status, d.alpha_bucket, d.evaluable, d.evaluability_status,
+       d.evaluation_contract_version
+  FROM learning.strategy_decision_log d
+ WHERE d.date = $1
+   AND EXISTS (
+     SELECT 1 FROM learning.selection_reference_snapshots_v1 r
+      WHERE r.signal_date = d.date AND r.symbol = d.symbol
+        AND r.producer_run_id = $2
+        AND r.hard_gate_passed = 1
+   )
+ ORDER BY d.symbol ASC, d.strategy_id ASC, d.strategy_version ASC
+`.trim()
+
+export const STRATEGY_V5_REBUILD_PROJECTION_HEADER_PG_SQL = `
+SELECT mr.status, mr.reference_candidate_count, mr.strategy_count,
+       mr.expected_cell_count, mr.persisted_cell_count,
+       mr.labeler_version, mr.reference_contract_version,
+       ((mr.status = 'ready' AND mr.summary_version = $1 AND mr.summary_contract_rows = mr.summary_matrix_rows)::integer)::bigint AS summary_usable,
+       ${MATRIX_RUN_SUMMARY_SELECT},
+       (SELECT COUNT(*)::bigint FROM learning.selection_reference_snapshots_v1 sr
+         WHERE sr.signal_date = mr.signal_date AND sr.producer_run_id = mr.producer_run_id
+           AND sr.strategy_labeler_version = mr.labeler_version
+           AND sr.strategy_registry_checksum = mr.strategy_registry_checksum
+           AND sr.feature_contract_version = mr.reference_contract_version) AS reference_contract_rows
+  FROM learning.strategy_label_matrix_runs_v4 mr
+ WHERE mr.producer_run_id = $2 AND mr.signal_date = $3
+`.trim()
+
+export const STRATEGY_V5_REBUILD_PROJECTION_SOURCE_FALLBACK_PG_SQL = `
+SELECT mr.status, mr.reference_candidate_count, mr.strategy_count,
+       mr.expected_cell_count, mr.persisted_cell_count,
+       mr.labeler_version, mr.reference_contract_version,
+       COUNT(m.symbol)::bigint AS matrix_rows,
+       SUM(CASE
+         WHEN m.labeler_version = mr.labeler_version
+          AND m.strategy_registry_checksum = mr.strategy_registry_checksum
+          AND m.reference_contract_version = mr.reference_contract_version
+         THEN 1 ELSE 0 END)::bigint AS contract_rows,
+       (SELECT COUNT(*)::bigint FROM learning.selection_reference_snapshots_v1 sr
+         WHERE sr.signal_date = mr.signal_date AND sr.producer_run_id = mr.producer_run_id
+           AND sr.strategy_labeler_version = mr.labeler_version
+           AND sr.strategy_registry_checksum = mr.strategy_registry_checksum
+           AND sr.feature_contract_version = mr.reference_contract_version) AS reference_contract_rows,
+       SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 THEN 1 ELSE 0 END)::bigint AS matched_rows,
+       SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 AND m.affinity_evidence_count > 0 THEN 1 ELSE 0 END)::bigint AS threshold_evidence_rows
+  FROM learning.strategy_label_matrix_runs_v4 mr
+  LEFT JOIN learning.strategy_label_matrix_v4 m
+    ON m.signal_date = mr.signal_date AND m.producer_run_id = mr.producer_run_id
+ WHERE mr.signal_date = $1 AND mr.producer_run_id = $2
+ GROUP BY mr.producer_run_id
+`.trim()
+
+export const STRATEGY_V5_REBUILD_FROZEN_REFERENCE_COUNT_PG_SQL = `
+SELECT COUNT(*)::bigint AS reference_rows
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1 AND producer_run_id = $2 AND hard_gate_passed = 1
+   AND strategy_challenger_affinity_version = $3
+`.trim()
+
+export const STRATEGY_V5_REBUILD_FROZEN_PROJECTION_COUNTS_PG_SQL = `
+SELECT
+  (SELECT COUNT(*)::bigint FROM learning.strategy_label_matrix_v4
+    WHERE signal_date = $1 AND producer_run_id = $2 AND challenger_affinity_version = $3) AS matrix_rows,
+  (SELECT COUNT(*)::bigint FROM learning.selection_reference_snapshots_v1
+    WHERE signal_date = $4 AND producer_run_id = $5 AND hard_gate_passed = 1
+      AND strategy_challenger_affinity_version = $6) AS reference_rows
+`.trim()
+
+export const STRATEGY_V5_REBUILD_PROJECT_MATRIX_CELLS_PG_SQL = `
+UPDATE learning.strategy_label_matrix_v4
+   SET production_owner = $1,
+       challenger_affinity = CASE
+         WHEN evaluable = 1 AND strategy_hit = 1
+         THEN ROUND(LEAST(100.0::double precision, GREATEST(0.0::double precision, COALESCE(match_strength, 0.0::double precision) * $2::double precision))::numeric, 3)::double precision
+         ELSE 0.0::double precision
+       END,
+       challenger_affinity_version = $3
+ WHERE signal_date = $4 AND producer_run_id = $5
+   AND strategy_id = $6 AND strategy_version = $7
+`.trim()
+
+export const STRATEGY_V5_REBUILD_UPDATE_REFERENCE_CHALLENGER_PG_SQL = `
+UPDATE learning.selection_reference_snapshots_v1
+   SET strategy_challenger_affinity_version = $1
+ WHERE signal_date = $2 AND producer_run_id = $3
+`.trim()
+
+// PG requires DISTINCT ON (d.symbol) where SQLite accepted bare GROUP BY d.symbol with non-aggregated columns.
+export const STRATEGY_V5_REBUILD_LOAD_CONTEXTS_PG_SQL = `
+SELECT DISTINCT ON (d.symbol)
+       d.symbol, d.context_json,
+       c.raw_signals_json AS context_raw_signals_json,
+       c.current_price AS context_current_price,
+       c.industry AS context_industry
+  FROM learning.strategy_decision_log d
+  LEFT JOIN learning.strategy_candidate_contexts c ON c.context_id = d.context_id
+ WHERE d.date = $1
+   AND EXISTS (
+     SELECT 1 FROM learning.selection_reference_snapshots_v1 r
+      WHERE r.signal_date = d.date AND r.symbol = d.symbol
+        AND r.producer_run_id = $2
+        AND r.hard_gate_passed = 1
+   )
+ ORDER BY d.symbol ASC
+`.trim()
+
+export const STRATEGY_V5_REBUILD_UPDATE_DECISION_LOG_PG_SQL = `
+UPDATE learning.strategy_decision_log
+   SET evaluable = $1,
+       evaluability_status = $2,
+       unavailable_reason = $3,
+       evaluation_contract_version = 'strategy-evaluation-v2',
+       matched = $4,
+       match_score = $5,
+       reason_code = $6,
+       evidence_json = (CASE WHEN sv_compat.json_valid(evidence_json) THEN evidence_json::jsonb ELSE '{}'::jsonb END || $7::jsonb)::text
+ WHERE date = $8 AND symbol = $9 AND strategy_id = $10 AND strategy_version = $11
+`.trim()
+
+export const STRATEGY_V5_REBUILD_EXISTING_MATRIX_RUN_PG_SQL = `
+SELECT signal_date, status, reference_candidate_count, strategy_count, expected_cell_count,
+       persisted_cell_count, strategy_registry_checksum, labeler_version, reference_contract_version
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE producer_run_id = $1
+`.trim()
+
+export const STRATEGY_V5_REBUILD_EXISTING_MATRIX_COVERAGE_PG_SQL = `
+SELECT COUNT(*)::bigint AS count,
+       SUM(CASE WHEN labeler_version = $1 AND strategy_registry_checksum = $2 AND reference_contract_version = $3 THEN 1 ELSE 0 END)::bigint AS contract_rows,
+       SUM(CASE WHEN evaluable = 1 AND strategy_hit = 1 THEN 1 ELSE 0 END)::bigint AS matched_rows,
+       SUM(CASE WHEN evaluable = 1 AND strategy_hit = 1 AND affinity_evidence_count > 0 THEN 1 ELSE 0 END)::bigint AS threshold_evidence_rows,
+       SUM(CASE WHEN challenger_affinity_version = $4 THEN 1 ELSE 0 END)::bigint AS challenger_projection_rows,
+       SUM(CASE WHEN evaluable = 1 AND strategy_hit = 1 AND affinity_evidence_count > 0 AND challenger_affinity_version = $5 THEN 1 ELSE 0 END)::bigint AS projected_threshold_rows
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $6 AND producer_run_id = $7
+`.trim()
+
+export const STRATEGY_V5_REBUILD_MARGIN_COVERAGE_FALLBACK_PG_SQL = `
+SELECT SUM(CASE WHEN evaluable = 1 AND strategy_hit = 1 THEN 1 ELSE 0 END)::bigint AS matched_rows,
+       SUM(CASE WHEN evaluable = 1 AND strategy_hit = 1 AND affinity_evidence_count > 0 THEN 1 ELSE 0 END)::bigint AS threshold_evidence_rows,
+       SUM(CASE WHEN challenger_affinity_version = $1 THEN 1 ELSE 0 END)::bigint AS challenger_projection_rows,
+       SUM(CASE WHEN evaluable = 1 AND strategy_hit = 1 AND affinity_evidence_count > 0 AND challenger_affinity_version = $2 THEN 1 ELSE 0 END)::bigint AS projected_threshold_rows
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $3 AND producer_run_id = $4
+`.trim()
+
+export const STRATEGY_V5_REBUILD_RUN_MARK_SUCCESS_PG_SQL = `
+UPDATE learning.strategy_evidence_rebuild_runs_v5
+   SET status = 'success', candidate_count = $1, strategy_count = $2, decision_rows = $3,
+       evaluable_rows = $4, unavailable_rows = $5, matrix_rows = $6,
+       source_checksum = $7, labeler_version = $8, evaluation_contract_version = 'strategy-evaluation-v2',
+       producer_run_id = $9, source_reference_contract_version = $10,
+       production_policy_id = $11, production_policy_knowledge_cutoff_date = $12,
+       production_policy_checksum = $13, production_policy_source_contract = $14,
+       blocker_reason = NULL, updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE signal_date = $15
+`.trim()
+
+export const STRATEGY_V5_REBUILD_RUN_MARK_FAILED_PG_SQL = `
+UPDATE learning.strategy_evidence_rebuild_runs_v5
+   SET status = $1, labeler_version = $2, evaluation_contract_version = 'strategy-evaluation-v2',
+       blocker_reason = $3, updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE signal_date = $4
+`.trim()

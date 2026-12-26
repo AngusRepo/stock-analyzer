@@ -97,3 +97,59 @@ export function navPointerCompareAndSwapGuard(db: D1Database, proof: VerifiedNav
       proof.owner, previousArtifactId, context.dependencyArtifactId, context.dependencyArtifactId,
       originalNavComparisonContext(proof).baseline_checksum)
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+export const PAIRED_NAV_PROMOTION_L4_DEPENDENCY_PG_SQL = `
+SELECT p.champion_artifact_id
+  FROM learning.model_champion_pointers p
+  JOIN learning.model_artifact_registry r ON r.artifact_id = p.champion_artifact_id
+  JOIN learning.expected_return_artifact_payloads x ON x.artifact_id = p.champion_artifact_id
+ WHERE p.model_name = 'l4_alpha_ev'
+   AND r.model_name = p.model_name
+   AND r.state = 'production'
+   AND r.checksum = $1
+   AND x.source_artifact_checksum = r.checksum
+   AND x.serving_mode = 'alpha'
+`.trim()
+
+export const PAIRED_NAV_PROMOTION_FORMAL_BASELINE_PG_SQL = `
+SELECT p.singleton_id, p.artifact_id, p.cohort_id, p.payload_checksum,
+       p.base_artifact_set_checksum, p.promoted_at, p.promotion_reason,
+       p.promotion_evidence_json, a.validation_decision
+  FROM learning.active8_ensemble_pointer_v1 p
+  JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id
+ WHERE p.singleton_id = 1
+   AND a.cohort_id = p.cohort_id
+   AND a.payload_checksum = p.payload_checksum
+   AND a.base_artifact_set_checksum = p.base_artifact_set_checksum
+   AND a.state = 'production'
+   AND a.production_effect = 1
+`.trim()
+
+export function buildNavPointerCompareAndSwapGuardPgSql(
+  committedFence?: { pgSql: string; paramCount: number },
+): string {
+  const offset = committedFence ? committedFence.paramCount : 4
+  const baselineClause = committedFence
+    ? `(${committedFence.pgSql})`
+    : `EXISTS (SELECT 1 FROM learning.active8_ensemble_pointer_v1 p JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id
+      WHERE p.singleton_id = 1 AND p.artifact_id = $1 AND p.cohort_id = $2 AND p.payload_checksum = $3 AND p.base_artifact_set_checksum = $4
+        AND a.cohort_id = p.cohort_id AND a.payload_checksum = p.payload_checksum AND a.base_artifact_set_checksum = p.base_artifact_set_checksum
+        AND a.validation_decision = 'PASS' AND a.state = 'production' AND a.production_effect = 1)`
+  const pOwner = `$${offset + 1}`
+  const pPrev = `$${offset + 2}`
+  const pDepNull = `$${offset + 3}`
+  const pDepId = `$${offset + 4}`
+  const pBaseChecksum = `$${offset + 5}`
+  return `SELECT CASE WHEN
+    ${baselineClause}
+    AND (SELECT champion_artifact_id FROM learning.model_champion_pointers WHERE model_name = ${pOwner}) IS NOT DISTINCT FROM ${pPrev}::text
+    AND (${pDepNull}::text IS NULL OR EXISTS (SELECT 1 FROM learning.model_champion_pointers p
+      JOIN learning.model_artifact_registry r ON r.artifact_id = p.champion_artifact_id
+      JOIN learning.expected_return_artifact_payloads x ON x.artifact_id = p.champion_artifact_id
+      WHERE p.model_name = 'l4_alpha_ev' AND p.champion_artifact_id = ${pDepId}
+        AND r.model_name = p.model_name AND r.state = 'production' AND r.checksum = ${pBaseChecksum}
+        AND x.source_artifact_checksum = r.checksum AND x.serving_mode = 'alpha'))
+    THEN 1 ELSE CAST(('nav_promotion_serving_context_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END AS nav_context_stable`
+}

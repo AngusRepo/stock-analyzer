@@ -346,3 +346,26 @@ def pipeline_shadow_errors(collection):
             'historical_not_prospective', 'not_applicable_no_formal_ml_ensemble'}:
         return [*errors, 'paired_nav:setup_not_completed']
     return errors
+
+
+# ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+# Explicit column list avoids PG legacy_rowid mismatch against SQLite SELECT *.
+PAIRED_NAV_PIPELINE_LATE_ALLOCATION_PAIRS_PG_SQL = """
+SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
+       part_count, prospective, snapshot_kind, parent_snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE signal_date = $1
+   AND snapshot_kind = 'allocation_pair'
+ ORDER BY frozen_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 65
+""".strip()
+
+PAIRED_NAV_PIPELINE_EXECUTION_PAIR_EXISTS_PG_SQL = """
+SELECT snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE signal_date = $1
+   AND snapshot_kind = 'execution_pair'
+   AND source_run_id = $2
+ LIMIT 1
+""".strip()

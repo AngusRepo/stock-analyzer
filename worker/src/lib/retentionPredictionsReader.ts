@@ -472,3 +472,133 @@ export async function readStockLatestPredictions(env: ArchivedPredictionsEnv, st
     project: (row) => row,
   })
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+const PG_END_EXPR = `COALESCE(CASE WHEN sv_compat.json_valid(a.metadata_json) THEN sv_compat.json_extract(a.metadata_json, '$.coverage_end') END, '9999-12-31')`
+const PG_START_EXPR = `COALESCE(CASE WHEN sv_compat.json_valid(a.metadata_json) THEN sv_compat.json_extract(a.metadata_json, '$.coverage_start') END, '0000-01-01')`
+const PG_GEN_END_EXPR = `COALESCE(CASE WHEN sv_compat.json_valid(a.metadata_json) THEN sv_compat.json_extract(a.metadata_json, '$.generated_coverage_end') END, '9999-12-31')`
+const PG_GEN_START_EXPR = `COALESCE(CASE WHEN sv_compat.json_valid(a.metadata_json) THEN sv_compat.json_extract(a.metadata_json, '$.generated_coverage_start') END, '0000-01-01')`
+const PG_MANIFEST_COLUMNS = `a.artifact_id, a.domain, a.r2_key, a.checksum, a.row_count, a.byte_size, a.metadata_json,
+       (SELECT MAX(i.completed_at)
+          FROM ops.data_retention_run_items i
+         WHERE i.status = 'success'
+           AND i.deleted_rows = a.row_count
+           AND CASE WHEN sv_compat.json_valid(i.evidence_json) THEN CASE WHEN jsonb_typeof((i.evidence_json::jsonb)->'artifact_id') = 'string' THEN (i.evidence_json::jsonb)->>'artifact_id' END END = a.artifact_id
+           AND CASE WHEN sv_compat.json_valid(i.evidence_json) THEN sv_compat.json_extract(i.evidence_json, '$.checksum') END = a.checksum) AS release_verified_at`
+const PG_MANIFEST_SCOPE = `a.domain = $1 AND a.schema_version = $2 AND a.retention_class = 'ten_year_cold_archive'
+   AND a.status = 'ready' AND a.payload_deleted_at IS NULL`
+
+export function buildRetentionPredictionsManifestsByArtifactPgSql(
+  dateColumn: 'prediction_date' | 'generated_at' = 'prediction_date',
+): string {
+  const coverage = dateColumn === 'prediction_date' ? 'coverage' : 'generated_coverage'
+  return `
+SELECT ${PG_MANIFEST_COLUMNS}
+  FROM ops.run_artifacts a
+ WHERE ${PG_MANIFEST_SCOPE}
+   AND a.artifact_id > $3
+   AND COALESCE(CASE WHEN sv_compat.json_valid(a.metadata_json) THEN sv_compat.json_extract(a.metadata_json, '$.${coverage}_end') END, '9999-12-31') >= $4
+   AND COALESCE(CASE WHEN sv_compat.json_valid(a.metadata_json) THEN sv_compat.json_extract(a.metadata_json, '$.${coverage}_start') END, '0000-01-01') <= $5
+ ORDER BY a.artifact_id ASC
+ LIMIT 100
+`.trim()
+}
+
+export const RETENTION_PREDICTIONS_MANIFESTS_NEWEST_GENERATED_PG_SQL = `
+SELECT ${PG_MANIFEST_COLUMNS}, ${PG_GEN_END_EXPR} AS coverage_end_key
+  FROM ops.run_artifacts a
+ WHERE ${PG_MANIFEST_SCOPE}
+   AND ${PG_GEN_END_EXPR} >= $3
+   AND ${PG_GEN_START_EXPR} <= $4
+   AND (${PG_GEN_END_EXPR}, a.artifact_id) < ($5, $6)
+ ORDER BY ${PG_GEN_END_EXPR} DESC, a.artifact_id DESC
+ LIMIT 100
+`.trim()
+
+export const RETENTION_PREDICTIONS_MANIFESTS_NEWEST_PREDICTION_DATE_PG_SQL = `
+SELECT ${PG_MANIFEST_COLUMNS}, ${PG_END_EXPR} AS coverage_end_key, ${PG_START_EXPR} AS coverage_start_key
+  FROM ops.run_artifacts a
+ WHERE ${PG_MANIFEST_SCOPE}
+   AND ${PG_END_EXPR} >= $3
+   AND ${PG_START_EXPR} <= $4
+   AND (${PG_END_EXPR}, ${PG_START_EXPR}, a.artifact_id) < ($5, $6, $7)
+ ORDER BY ${PG_END_EXPR} DESC, ${PG_START_EXPR} DESC, a.artifact_id DESC
+ LIMIT 100
+`.trim()
+
+export const RETENTION_PREDICTIONS_HOT_IDS_PG_SQL = `
+SELECT id
+  FROM learning.predictions
+ WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb) AS j(value))
+`.trim()
+
+export const RETENTION_PREDICTIONS_RELEASE_PROOF_PG_SQL = `
+SELECT checksum, dataset_id, row_count
+  FROM learning.learning_retention_releases_v1
+ WHERE artifact_id = $1
+`.trim()
+
+export function buildDailyRecommendationEnsemblePredictionsPgSql(stockCount: number): string {
+  if (!Number.isInteger(stockCount) || stockCount < 1) {
+    throw new Error('retention_predictions_stock_count_invalid')
+  }
+  const placeholders = Array.from({ length: stockCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT stock_id, forecast_data, generated_at, id
+  FROM learning.predictions
+ WHERE stock_id IN (${placeholders})
+   AND model_name = 'ensemble'
+   AND prediction_date = $${stockCount + 1}
+ ORDER BY stock_id ASC, generated_at DESC NULLS LAST, id DESC
+`.trim()
+}
+
+export function buildDailyRecommendationPerModelPredictionsPgSql(stockCount: number): string {
+  if (!Number.isInteger(stockCount) || stockCount < 1) {
+    throw new Error('retention_predictions_stock_count_invalid')
+  }
+  const placeholders = Array.from({ length: stockCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data
+  FROM learning.predictions
+ WHERE stock_id IN (${placeholders})
+   AND model_name <> 'ensemble'
+   AND model_name NOT LIKE '%::challenger'
+   AND prediction_date = $${stockCount + 1}
+ ORDER BY stock_id ASC, model_name ASC
+`.trim()
+}
+
+export const RETENTION_PREDICTION_TRADE_HISTORY_PG_SQL = `
+SELECT ${TRADE_HISTORY_COLUMNS.join(', ')}
+  FROM learning.predictions
+ WHERE stock_id = $1
+   AND trade_pnl_pct IS NOT NULL
+ ORDER BY generated_at DESC NULLS LAST, id ASC
+ LIMIT $2
+`.trim()
+
+export const RETENTION_STOCK_MODEL_SIGNALS_PG_SQL = `
+SELECT prediction_date, generated_at, model_name, trade_signal, direction_accuracy
+  FROM learning.predictions
+ WHERE stock_id = $1
+   AND prediction_date IS NOT NULL
+ ORDER BY prediction_date DESC NULLS LAST, generated_at DESC NULLS LAST, id ASC
+ LIMIT $2
+`.trim()
+
+export const RETENTION_STOCK_LATEST_PREDICTIONS_PG_SQL = `
+SELECT id, stock_id, model_name, generated_at, prediction_date, horizon, rmse, mape,
+       direction_accuracy, best_model, forecast_data, entry_price, stop_loss, target1, target2,
+       trade_signal, predicted_direction, predicted_price, actual_direction, actual_price,
+       direction_correct, price_error_pct, verified_at, market_risk_level, market_risk_score,
+       feature_version, actual_return_pct, trade_outcome, trade_pnl_pct, trade_pnl_r,
+       max_favorable_pct, max_adverse_pct, verification_label_schema_version,
+       verification_label_entry_price, verification_label_end_date,
+       verification_label_known_date, created_at, signal_raw
+  FROM learning.predictions
+ WHERE stock_id = $1
+ ORDER BY generated_at DESC NULLS LAST, id ASC
+ LIMIT $2
+`.trim()

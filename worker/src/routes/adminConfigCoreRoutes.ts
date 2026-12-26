@@ -856,3 +856,11 @@ adminConfigCoreRoutes.post('/api/admin/risk/recompute',async c=>{
     return c.json(result,result.risk_config_unavailable?503:200)}
   catch{return c.json({error:'dated_market_risk_materialization_failed'},409)}
 })
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+export const ADMIN_CONFIG_EXISTING_CHAMPION_POINTER_PG_SQL = `
+SELECT champion_artifact_id
+  FROM learning.model_champion_pointers
+ WHERE model_name = $1
+`.trim()

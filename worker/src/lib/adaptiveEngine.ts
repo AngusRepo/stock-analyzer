@@ -409,3 +409,85 @@ export async function runAdaptiveUpdate(env: AdaptiveEngineEnv, options: { refre
   console.log(`[AdaptiveEngine] Controller: ${summary}`)
   return summary
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+export const MARKET_RISK_ON_OR_BEFORE_PG_SQL = `
+SELECT date, risk_score, risk_level
+  FROM core.market_risk
+ WHERE date <= $1
+ ORDER BY date DESC
+ LIMIT 1
+`.trim()
+
+export function buildAdaptiveGlobalAccuracy30dPgSql(modelCount: number): string {
+  if (!Number.isInteger(modelCount) || modelCount < 1) {
+    throw new Error('adaptive_engine_model_count_invalid')
+  }
+  const placeholders = Array.from({ length: modelCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT SUM(correct_count)::double precision / NULLIF(SUM(total_count), 0)::double precision AS avg_acc,
+       SUM(total_count)::bigint AS sample_count,
+       COUNT(DISTINCT model_name)::bigint AS model_count
+  FROM learning.model_accuracy
+ WHERE period = '30d'
+   AND total_count >= 3
+   AND model_name IN (${placeholders})
+`.trim()
+}
+
+export function buildAdaptiveModelAccuracy30dPgSql(modelCount: number): string {
+  if (!Number.isInteger(modelCount) || modelCount < 1) {
+    throw new Error('adaptive_engine_model_count_invalid')
+  }
+  const placeholders = Array.from({ length: modelCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT model_name,
+       SUM(total_count)::bigint AS total_count,
+       SUM(correct_count)::double precision / NULLIF(SUM(total_count), 0)::double precision AS accuracy,
+       CASE
+         WHEN SUM(total_count) > 0
+          AND SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0
+         THEN (
+           SUM(COALESCE(profit_factor, 0.0::double precision) * total_count::double precision)
+           / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END)::double precision
+         )::double precision
+         ELSE NULL
+       END AS profit_factor
+  FROM learning.model_accuracy
+ WHERE period = '30d'
+   AND model_name IN (${placeholders})
+ GROUP BY model_name
+`.trim()
+}
+
+export function buildAdaptiveModelAccuracy90dPgSql(modelCount: number): string {
+  if (!Number.isInteger(modelCount) || modelCount < 1) {
+    throw new Error('adaptive_engine_model_count_invalid')
+  }
+  const placeholders = Array.from({ length: modelCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT model_name,
+       SUM(total_count)::bigint AS total_count,
+       SUM(correct_count)::double precision / NULLIF(SUM(total_count), 0)::double precision AS accuracy,
+       CASE
+         WHEN SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0
+         THEN (
+           SUM(COALESCE(profit_factor, 0.0::double precision) * total_count::double precision)
+           / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END)::double precision
+         )::double precision
+         ELSE NULL
+       END AS profit_factor
+  FROM learning.model_accuracy
+ WHERE period = '90d'
+   AND model_name IN (${placeholders})
+ GROUP BY model_name
+`.trim()
+}
+
+export const ADAPTIVE_RECENT_SELL_ORDERS_PG_SQL = `
+SELECT price, shares, commission, tax, note
+  FROM paper.paper_orders
+ WHERE side = 'sell'
+   AND created_at >= $1
+`.trim()

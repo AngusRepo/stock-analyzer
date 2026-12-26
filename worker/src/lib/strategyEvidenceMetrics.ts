@@ -1347,3 +1347,247 @@ export async function backfillMissingStrategyEvidenceMetricSnapshots(
     summary: `strategy_evidence_metric_backfill processed=${processedDates.length} dates=${processedDates.join(',') || 'none'} rows=${materializedRows} ready=${readyRows}`,
   }
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+// SPEC concurrency lock: serializes strategy_evidence_metrics_v1 cross-table EXISTS guard
+// against concurrent snapshot run writes on the same snapshot_run_id.
+export const STRATEGY_EVIDENCE_METRICS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const STRATEGY_EVIDENCE_METRICS_LOCK_SNAPSHOT_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_evidence_metric_snapshot:' || $1::text, 0))"
+
+function numberPlaceholders(sqlFragment: string, startIndex: number): { sql: string; nextIndex: number } {
+  let idx = startIndex
+  const sql = sqlFragment.replace(/\?/g, () => `$${idx++}`)
+  return { sql, nextIndex: idx }
+}
+
+export function strategyEvidenceRegimeProjectionPgSql(alphaContextExpression: string): string {
+  const valid = `sv_compat.json_valid(${alphaContextExpression})`
+  const jb = `(${alphaContextExpression})::jsonb`
+  const pitExpr = `CASE WHEN NOT ${valid} THEN NULL WHEN jsonb_typeof(${jb} #> '{market_regime_context,point_in_time}') = 'boolean' THEN to_jsonb(CASE WHEN (${jb} #>> '{market_regime_context,point_in_time}')::boolean THEN 1 ELSE 0 END) ELSE (${jb} #> '{market_regime_context,point_in_time}') END`
+  const bucketExpr = `CASE WHEN ${valid} THEN (${jb} #> '{market_regime_context,regime_bucket}') ELSE NULL END`
+  const nestedSurfaceExpr = `CASE WHEN ${valid} THEN (${jb} #> '{market_regime_context,regime_surface}') ELSE NULL END`
+  const regimeExpr = `CASE WHEN ${valid} THEN (${jb} #> '{regime}') ELSE NULL END`
+  const topSurfaceExpr = `CASE WHEN ${valid} THEN (${jb} #> '{regime_surface}') ELSE NULL END`
+  return `json_build_object(
+    'market_regime_context', json_build_object(
+      'point_in_time', ${pitExpr},
+      'regime_bucket', ${bucketExpr},
+      'regime_surface', ${nestedSurfaceExpr}
+    ),
+    'regime', ${regimeExpr},
+    'regime_surface', ${topSurfaceExpr}
+  )::text`
+}
+
+export const STRATEGY_EVIDENCE_CANONICAL_SCREENER_HEADS_PG_SQL = `
+SELECT logical_run_key, run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key ~ sv_compat.glob_to_regex('screener:????-??-??:TW:production:market_screener')
+   AND substr(logical_run_key, 10, 10) <= $1
+ ORDER BY logical_run_key ASC
+`.trim()
+
+export const STRATEGY_EVIDENCE_REGIME_PROJECTIONS_PG_SQL = `
+SELECT snapshot_date, symbol, ${strategyEvidenceRegimeProjectionPgSql('alpha_context')} AS alpha_context
+  FROM (
+    SELECT snapshot_date, symbol, alpha_context,
+           ROW_NUMBER() OVER (
+             PARTITION BY snapshot_date, symbol ORDER BY generated_at DESC, legacy_rowid ASC
+           ) AS recency
+      FROM learning.allocator_ev_feature_snapshots
+     WHERE snapshot_date >= $1 AND snapshot_date <= $2
+  ) ranked
+ WHERE recency = 1
+`.trim()
+
+export const STRATEGY_EVIDENCE_OUTCOMES_PAGE_PG_SQL = `
+SELECT legacy_rowid AS source_row_id, signal_date, symbol, producer_run_id,
+       horizon_days, outcome_known_date, entry_date, exit_date,
+       absolute_return_net, benchmark_return_net, residual_return_net, cross_section_rank
+  FROM learning.canonical_selection_outcomes_v1
+ WHERE outcome_known_date <= $1
+   AND legacy_rowid > $2
+ ORDER BY legacy_rowid ASC
+ LIMIT 2000
+`.trim()
+
+export const STRATEGY_EVIDENCE_MATRIX_PAGE_PG_SQL = (() => {
+  const compat = numberPlaceholders(FORMAL_MATRIX_COMPATIBILITY.sql, 2)
+  return `
+SELECT m.legacy_rowid AS source_row_id, m.signal_date, m.symbol, m.producer_run_id,
+       m.strategy_id, m.strategy_version, m.strategy_status, m.alpha_bucket,
+       m.affinity, m.affinity_version, m.affinity_evidence_count,
+       m.challenger_affinity, m.challenger_affinity_version, m.position_weight, m.overlap
+  FROM learning.strategy_label_matrix_v4 m
+  JOIN learning.selection_reference_snapshots_v1 r
+    ON r.signal_date = m.signal_date AND r.symbol = m.symbol AND r.producer_run_id = m.producer_run_id
+  JOIN learning.strategy_label_matrix_runs_v4 mr
+    ON mr.producer_run_id = m.producer_run_id
+ WHERE m.strategy_hit = 1 AND m.evaluable = 1 AND m.legacy_rowid > $1
+   AND ${compat.sql}
+   AND r.feature_contract_version = m.reference_contract_version
+   AND r.strategy_matrix_status = 'ready'
+   AND r.strategy_labeler_version = m.labeler_version
+   AND r.strategy_registry_checksum = m.strategy_registry_checksum
+   AND mr.status = 'ready'
+   AND mr.expected_cell_count > 0
+   AND mr.persisted_cell_count = mr.expected_cell_count
+   AND mr.labeler_version = m.labeler_version
+   AND mr.strategy_registry_checksum = m.strategy_registry_checksum
+   AND mr.reference_contract_version = m.reference_contract_version
+ ORDER BY m.legacy_rowid ASC
+ LIMIT 2000
+`.trim()
+})()
+
+export function buildStrategyEvidenceObservationsPgSql(hasProfile = false): string {
+  let idx = 1
+  const profilePredicate = hasProfile
+    ? `AND m.strategy_id = $${idx++} AND m.strategy_version = $${idx++}`
+    : ''
+  const pOutcomeAsOf = `$${idx++}`
+  const compat = numberPlaceholders(FORMAL_MATRIX_COMPATIBILITY.sql, idx)
+  idx = compat.nextIndex
+  const pRowIdGe = `$${idx++}`
+  const pRowIdGt = `$${idx++}`
+  const pRowIdEq = `$${idx++}`
+  const pHorizonGt = `$${idx++}`
+  return `
+SELECT m.legacy_rowid AS matrix_row_id, m.signal_date, m.symbol, m.producer_run_id,
+       m.strategy_id, m.strategy_version, m.strategy_status, m.alpha_bucket,
+       m.affinity, m.affinity_version, m.affinity_evidence_count,
+       CASE
+         WHEN m.challenger_affinity_version = '${FORMAL_CONTINUOUS_AFFINITY_VERSION}'
+          AND m.affinity_evidence_count > 0
+         THEN m.challenger_affinity
+         ELSE NULL
+       END AS challenger_affinity,
+       CASE
+         WHEN m.challenger_affinity_version = '${FORMAL_CONTINUOUS_AFFINITY_VERSION}'
+          AND m.affinity_evidence_count > 0
+         THEN m.challenger_affinity_version
+         ELSE NULL
+       END AS challenger_affinity_version,
+       m.position_weight, m.overlap,
+       o.horizon_days, o.outcome_known_date, o.entry_date, o.exit_date,
+       o.absolute_return_net, o.benchmark_return_net, o.residual_return_net, o.cross_section_rank
+  FROM learning.strategy_label_matrix_v4 m
+  JOIN learning.canonical_selection_outcomes_v1 o
+    ON o.signal_date = m.signal_date AND o.symbol = m.symbol AND o.producer_run_id = m.producer_run_id
+ WHERE m.strategy_hit = 1 AND m.evaluable = 1
+   ${profilePredicate}
+   AND o.outcome_known_date <= ${pOutcomeAsOf}
+   AND EXISTS (
+     SELECT 1
+       FROM learning.selection_reference_snapshots_v1 r
+      WHERE r.signal_date = m.signal_date AND r.symbol = m.symbol AND r.producer_run_id = m.producer_run_id
+        AND r.strategy_matrix_status = 'ready'
+        AND EXISTS (
+          SELECT 1 FROM learning.strategy_label_matrix_runs_v4 mr
+           WHERE mr.producer_run_id = m.producer_run_id
+             AND ${compat.sql}
+             AND mr.status = 'ready'
+             AND mr.expected_cell_count > 0
+             AND mr.persisted_cell_count = mr.expected_cell_count
+             AND mr.labeler_version = r.strategy_labeler_version
+             AND mr.strategy_registry_checksum = r.strategy_registry_checksum
+             AND mr.reference_contract_version = r.feature_contract_version
+        )
+   )
+   AND m.legacy_rowid >= ${pRowIdGe}
+   AND (m.legacy_rowid > ${pRowIdGt} OR (m.legacy_rowid = ${pRowIdEq} AND o.horizon_days > ${pHorizonGt}))
+ ORDER BY m.legacy_rowid ASC, o.horizon_days ASC
+ LIMIT 5000
+`.trim()
+}
+
+export const STRATEGY_EVIDENCE_METRICS_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_evidence_metrics_v1 (
+  strategy_id, strategy_version, strategy_status, alpha_bucket,
+  primary_horizon_days, metric_name, metric_value, metric_status,
+  sample_count, mature_dates, date_start, date_end, outcome_as_of_date,
+  definition_version, evidence_json, updated_at
+)
+SELECT $1::text, $2::text, $3::text, $4::text, $5::bigint, $6::text,
+       $7::double precision, $8::text, $9::bigint, $10::bigint, $11::text,
+       $12::text, $13::text, $14::text, $15::text, ${PG_NOW_UTC_EXPR}
+ WHERE EXISTS (
+   SELECT 1 FROM learning.strategy_evidence_metric_snapshot_runs_v1
+    WHERE snapshot_run_id = $16 AND payload_checksum = $17
+ )
+ON CONFLICT (strategy_id, strategy_version, primary_horizon_days, metric_name, outcome_as_of_date) DO UPDATE SET
+  strategy_status = EXCLUDED.strategy_status,
+  alpha_bucket = EXCLUDED.alpha_bucket,
+  metric_value = EXCLUDED.metric_value,
+  metric_status = EXCLUDED.metric_status,
+  sample_count = EXCLUDED.sample_count,
+  mature_dates = EXCLUDED.mature_dates,
+  date_start = EXCLUDED.date_start,
+  date_end = EXCLUDED.date_end,
+  outcome_as_of_date = EXCLUDED.outcome_as_of_date,
+  definition_version = EXCLUDED.definition_version,
+  evidence_json = EXCLUDED.evidence_json,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+
+export function buildStrategyEvidenceMaePricesPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error('strategy_evidence_mae_symbol_count_invalid')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT stock_id AS symbol, date, adj_open, adj_low
+  FROM market.canonical_market_daily
+ WHERE stock_id IN (${placeholders})
+   AND source = 'finlab.price'
+   AND date >= $${symbolCount + 1}
+   AND date <= $${symbolCount + 2}
+ ORDER BY stock_id ASC, date ASC
+`.trim()
+}
+
+export function buildStrategyEvidenceRevenueRevisionsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error('strategy_evidence_revenue_symbol_count_invalid')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT stock_id, revenue_month, yoy, previous_comparison_pct,
+       knowledge_time, payload_checksum
+  FROM market.canonical_revenue_observations_v2
+ WHERE stock_id IN (${placeholders})
+   AND knowledge_time <= $${symbolCount + 1}
+ ORDER BY stock_id ASC, revenue_month ASC, knowledge_time ASC
+`.trim()
+}
+
+// PG forbids recursive CTE references inside correlated scalar subqueries (SQLite loose-index-scan trick);
+// direct DISTINCT scan over the (horizon_days, outcome_known_date) index is semantically identical.
+export const STRATEGY_EVIDENCE_BACKFILL_CANDIDATE_DATES_PG_SQL = `
+SELECT DISTINCT o.outcome_known_date
+  FROM learning.canonical_selection_outcomes_v1 o
+  JOIN learning.strategy_label_matrix_v4 m
+    ON m.signal_date = o.signal_date
+   AND m.symbol = o.symbol
+   AND m.producer_run_id = o.producer_run_id
+ WHERE o.horizon_days IN (${STRATEGY_EVIDENCE_HORIZON_DAYS.join(', ')})
+   AND $1::text IS NOT NULL
+   AND $2::text IS NOT NULL
+   AND o.outcome_known_date < LEAST($1::text, $2::text)
+   AND m.strategy_hit = 1
+   AND m.evaluable = 1
+   AND NOT EXISTS (
+     SELECT 1 FROM learning.strategy_evidence_metric_snapshot_runs_v2 r
+      WHERE r.outcome_as_of_date = o.outcome_known_date
+        AND r.status = 'ready'
+        AND r.definition_version = 'strategy-evidence-metrics-v4'
+        AND r.source_mode = $3
+        AND r.publication_scope LIKE $4
+   )
+ ORDER BY o.outcome_known_date ASC
+ LIMIT $5
+`.trim()

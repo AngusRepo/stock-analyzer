@@ -150,7 +150,7 @@ def test_mutated_modal_app_fails_closed(tmp_path: Path) -> None:
     base_src = MODAL_APP_PATH.read_text(encoding="utf-8")
     assert '"TORCH_FLOAT32_MATMUL_PRECISION": "high"' in base_src
     assert '"PYTHONHASHSEED": "42",' in base_src
-    assert 'im-TzzLE4tqxokGP5VGtiiDC8' in base_src
+    assert 'im-Nc0Ddhj9NuFkAkm3yiDpMa' in base_src
 
     # (a) Modified env value -> LockError
     mod_val = tmp_path / "modal_app_val.py"
@@ -200,14 +200,15 @@ def test_mutated_modal_app_fails_closed(tmp_path: Path) -> None:
     with pytest.raises(build_lock.LockError, match="modal_app_env_non_literal_value"):
         build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, mod_nonlit)
 
-    # (e) Mismatched Image.from_id -> LockError
-    mod_img = tmp_path / "modal_app_img.py"
-    mod_img.write_text(
-        base_src.replace("im-TzzLE4tqxokGP5VGtiiDC8", "im-MUTATED99999999999999", 1),
-        encoding="utf-8",
-    )
-    with pytest.raises(build_lock.LockError, match="modal_image_id_mismatch"):
-        build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, mod_img)
+    # (e) Mismatched Image.from_id (both arbitrary and previous #694 base id) -> LockError
+    for bad_id in ("im-MUTATED99999999999999", "im-TzzLE4tqxokGP5VGtiiDC8"):
+        mod_img = tmp_path / f"modal_app_img_{bad_id}.py"
+        mod_img.write_text(
+            base_src.replace("im-Nc0Ddhj9NuFkAkm3yiDpMa", bad_id, 1),
+            encoding="utf-8",
+        )
+        with pytest.raises(build_lock.LockError, match="modal_image_id_mismatch"):
+            build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, mod_img)
 
     # (f) #779 N1: Extra .env() chained on `image = (dependency_image ...)` -> LockError
     image_tail = '    .add_local_dir(str(_LOCAL_APP_DIR), remote_path="/root/app")  # must be last\n)'

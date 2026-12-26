@@ -99,20 +99,21 @@ def test_committed_lock_artifacts_match_modal_app_and_c3_runner_contract() -> No
     assert len(pkgs) == 188
     assert pkgs["torch"] == "2.14.0"
     assert pkgs["numpy"] == "1.26.4"
-    # Wei 2026-12-18 AQ: aligned to Modal image actual versions, not drifted requirements.txt
-    assert pkgs["aiohttp"] == "3.13.5"
-    assert pkgs["mako"] == "1.3.11"
+    # Wei 2026-12-22 AQ (#774): layered aiohttp==3.14.4, Mako==1.4.2 onto im-TzzLE4tqxokGP5VGtiiDC8
+    assert pkgs["aiohttp"] == "3.14.4"
+    assert pkgs["mako"] == "1.4.2"
+    assert pkgs["pyarrow"] == "25.0.1"
     nvidia_pkgs = [k for k in pkgs if k.startswith("nvidia-")]
     assert len(nvidia_pkgs) == 15
 
     res = build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, MODAL_APP_PATH)
     assert res["ok"] is True
-    assert res["image_id"] == "im-TzzLE4tqxokGP5VGtiiDC8"
-    assert res["lock_sha256"] == "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628"
+    assert res["image_id"] == "im-Nc0Ddhj9NuFkAkm3yiDpMa"
+    assert res["lock_sha256"] == "6bdc051a7d09180b7a1c93c5d446e202d6ca403e1bdf6c9f1c58fb785f32a42f"
 
     # C3 runner direct contract verification
-    assert load_lock_receipt_image_id(LOCK_RECEIPT_FILE) == "im-TzzLE4tqxokGP5VGtiiDC8"
-    assert verify_image_id_matches_lock(MODAL_APP_PATH.read_text(encoding="utf-8"), LOCK_RECEIPT_FILE) == "im-TzzLE4tqxokGP5VGtiiDC8"
+    assert load_lock_receipt_image_id(LOCK_RECEIPT_FILE) == "im-Nc0Ddhj9NuFkAkm3yiDpMa"
+    assert verify_image_id_matches_lock(MODAL_APP_PATH.read_text(encoding="utf-8"), LOCK_RECEIPT_FILE) == "im-Nc0Ddhj9NuFkAkm3yiDpMa"
     env_sha = compute_env_tree_sha256(REPO_ROOT / "scripts" / "r33_colab" / "env")
     assert len(env_sha) == 64
     assert env_sha != EMPTY_ENV_TREE_SHA256
@@ -150,8 +151,8 @@ def test_lock_sha256_verify_fails_closed_on_mutation_or_wrong_target(tmp_path: P
 
 def test_extract_modal_image_id_and_receipt_drift_fail_closed(tmp_path: Path) -> None:
     img_id, expr = build_lock.extract_modal_app_image_from_id(MODAL_APP_PATH.read_text(encoding="utf-8"))
-    assert img_id == "im-TzzLE4tqxokGP5VGtiiDC8"
-    assert expr == 'modal.Image.from_id("im-TzzLE4tqxokGP5VGtiiDC8")'
+    assert img_id == "im-Nc0Ddhj9NuFkAkm3yiDpMa"
+    assert expr == 'modal.Image.from_id("im-Nc0Ddhj9NuFkAkm3yiDpMa")'
 
     with pytest.raises(build_lock.LockError, match="modal_app_image_from_id_not_found"):
         build_lock.extract_modal_app_image_from_id("x = 1\n")
@@ -162,11 +163,12 @@ def test_extract_modal_image_id_and_receipt_drift_fail_closed(tmp_path: Path) ->
             'a = modal.Image.from_id("im-AAA")\nb = modal.Image.from_id("im-BBB")\n'
         )
 
-    # Mutated modal_app.py Image.from_id fails receipt check
-    bad_modal = tmp_path / "modal_app.py"
-    bad_modal.write_text('dependency_image = modal.Image.from_id("im-NEWRELEASE999")\n', encoding="utf-8")
-    with pytest.raises(build_lock.LockError, match="modal_image_id_mismatch"):
-        build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, bad_modal)
+    # Mutated modal_app.py Image.from_id (including accidentally leaving the old #694 id) fails receipt check
+    for bad_id in ("im-NEWRELEASE999", "im-TzzLE4tqxokGP5VGtiiDC8"):
+        bad_modal = tmp_path / f"modal_app_{bad_id}.py"
+        bad_modal.write_text(f'dependency_image = modal.Image.from_id("{bad_id}")\n', encoding="utf-8")
+        with pytest.raises(build_lock.LockError, match="modal_image_id_mismatch"):
+            build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, bad_modal)
 
 
 def test_non_runtime_whitelist_is_strictly_hardcoded_packaging_only() -> None:
@@ -456,6 +458,9 @@ def test_compare_two_session_probes_enforces_independence_and_parity() -> None:
 def test_committed_two_independent_colab_l4_probes_match_lock_and_receipt() -> None:
     receipt = json.loads(LOCK_RECEIPT_FILE.read_text(encoding="utf-8"))
     ver = receipt["colab_probe_verification"]
+    # Historical C1 probes belong to the previous base image (retained unmodified per board#774 SPEC §3)
+    assert ver["evidence_image_id"] == "im-TzzLE4tqxokGP5VGtiiDC8"
+    assert ver["evidence_lock_sha256"] == "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628"
     assert ver["sessions_verified"] == 2
     assert ver["cu_ledger"]["total_cu_spent"] <= 8.0
     assert ver["cu_ledger"]["active_assignments_after"] == 0
@@ -471,8 +476,15 @@ def test_committed_two_independent_colab_l4_probes_match_lock_and_receipt() -> N
 
     p1 = json.loads(p1_path.read_text(encoding="utf-8"))
     p2 = json.loads(p2_path.read_text(encoding="utf-8"))
+    assert p1["lock"]["image_id"] == "im-TzzLE4tqxokGP5VGtiiDC8"
+    assert p2["lock"]["image_id"] == "im-TzzLE4tqxokGP5VGtiiDC8"
 
-    # Re-validate BOTH real Colab L4 probe payloads against committed lock + receipt + modal_app.py
+    # Re-validate BOTH untouched historical probes against the #774 layered lock + receipt + modal_app.py:
+    # every runtime/GPU/env check must match, and freeze diff must be EXACTLY aiohttp + mako (2 packages).
+    expected_layered_diff = [
+        {"package": "aiohttp", "expected": "3.14.4", "actual": "3.13.5"},
+        {"package": "mako", "expected": "1.4.2", "actual": "1.3.11"},
+    ]
     for rep in (p1, p2):
         reval = probe.run_probe_and_validate(
             lock_path=LOCK_FILE,
@@ -483,8 +495,12 @@ def test_committed_two_independent_colab_l4_probes_match_lock_and_receipt() -> N
             require_gpu=True,
             require_env_vars=True,
         )
-        assert reval.ok is True, f"revalidation_failed:{reval.errors}"
+        assert reval.ok is False
+        assert reval.report["lock_diff"]["missing"] == []
+        assert reval.report["lock_diff"]["extra"] == []
         assert reval.report["lock_diff"]["whitelisted_diffs"] == []
+        assert reval.report["lock_diff"]["version_mismatch"] == expected_layered_diff
+        assert reval.errors == ("package_lock_mismatch:missing=0:extra=0:version_mismatch=2",)
         assert reval.report["probe"]["gpu"]["name"] == "NVIDIA L4"
         assert reval.report["probe"]["python"]["version"] == "3.12.10"
         assert reval.report["probe"]["torch"]["version"] == "2.14.0+cu130"

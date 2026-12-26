@@ -276,7 +276,7 @@ class FakeColabTransport(ColabTransport):
 def _make_mini_git_repo(
     tmp_path: Path,
     *,
-    image_id: str = "im-TzzLE4tqxokGP5VGtiiDC8",
+    image_id: str = "im-Nc0Ddhj9NuFkAkm3yiDpMa",
     include_old_shim: bool = False,
 ) -> tuple[Path, str]:
     repo = tmp_path / "mini_repo"
@@ -322,7 +322,7 @@ def _make_config_and_inputs(
     *,
     repo: Path,
     producer_sha: str,
-    lock_image_id: str = "im-TzzLE4tqxokGP5VGtiiDC8",
+    lock_image_id: str = "im-Nc0Ddhj9NuFkAkm3yiDpMa",
     run_mode: str = "oof",
     stage: str = "shadow_b",
     stage_cu_cap_override: float | None = None,

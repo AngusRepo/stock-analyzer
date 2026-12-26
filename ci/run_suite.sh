@@ -123,13 +123,11 @@ PY
     # needs CUDA, whose wheels add ~3 GB; torchvision (timm) from the same index, since PyPI's is a
     # CUDA build that cannot load next to CPU torch and breaks neuralforecast imports.
     # modal is the controller's pin, the client that deploys the app (1.6 dropped get_raw_f).
-    # pyarrow==25.0.1 aligns CI with frozen prod Modal image im-TzzLE4tqxokGP5VGtiiDC8
-    # (scripts/r33_colab/env/lock/modal_lock.txt:130; Arrow >=26 requires NumPy 2, which breaks
-    # ray.air / neuralforecast imports under numpy==1.26.4; kept CI-only pending board#774).
+    # pyarrow==25.0.1 is now pinned directly in ml-service/requirements.txt (board#774).
     { python -m pip install -q numpy==1.26.4 Cython==0.29.37 setuptools wheel &&
       python -m pip install -q --no-build-isolation scikit-learn-extra==0.3.0 numpy==1.26.4 'scipy<1.18' &&
       python -m pip install -q torch==2.14.0 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu &&
-      python -m pip install -q --prefer-binary -r ml-service/requirements.txt pyarrow==25.0.1 modal==1.4.0 \
+      python -m pip install -q --prefer-binary -r ml-service/requirements.txt modal==1.4.0 \
         pytest==9.0.3 pytest-timeout==2.4.0; } || { fail "service: dependency install"; exit 0; }
     cd ml-service
     # test_l4_tabpack_official imports upstream TabPack, which only tabpack_image's own uv venv has.
@@ -235,6 +233,16 @@ PY
     pwsh -NoProfile -File scripts/p12_secret_scan.ps1 -Root "$PWD" || fail "hygiene: P12 secret scan"
     hygiene_py="$(command -v python || command -v python3)" || { fail "hygiene: python not found"; exit 0; }
     "$hygiene_py" "$tools/test_check_repo_hygiene.py" || fail "hygiene: repo hygiene unit tests"
+    "$hygiene_py" "$tools/test_check_modal_requirements_lock.py" || fail "hygiene: modal requirements lock unit tests"
+    # Fail-closed guard: ml-service/requirements.txt must match scripts/r33_colab/env/lock/modal_lock.txt (board#774).
+    "$hygiene_py" "$tools/check_modal_requirements_lock.py" "$PWD/ml-service/requirements.txt" "$PWD/scripts/r33_colab/env/lock/modal_lock.txt" > "$RUNNER_TEMP/modal-req-lock.txt" || {
+      cat "$RUNNER_TEMP/modal-req-lock.txt"
+      if [ -s "$RUNNER_TEMP/modal-req-lock.txt" ]; then
+        sed 's/^/hygiene: /' "$RUNNER_TEMP/modal-req-lock.txt" >> "$out"
+      else
+        fail "hygiene: modal requirements lock drift"
+      fi
+    }
     # Fail-closed guard: no Python test file may be collected by two CI suites unless explicitly allowlisted.
     "$hygiene_py" "$tools/check_suite_overlap.py" --repo-root "$PWD" --run-suite "$tools/run_suite.sh" --shards "${CONTROLLER_SHARDS:-6}" > "$RUNNER_TEMP/suite-overlap.txt" || {
       cat "$RUNNER_TEMP/suite-overlap.txt"

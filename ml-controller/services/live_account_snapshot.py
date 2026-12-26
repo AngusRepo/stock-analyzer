@@ -198,21 +198,22 @@ def build_observation(*, scope: str, request_id: str, balance: Any,
         dates.add(day)
         pending.append({"date": day, "net_amount": _number(_field(item, "amount")),
                         "T": _field(item, "T")})
-    active_orders = _normalize_open_orders(open_orders)
     payload = {
         "schema_version": "live-account-observation-v1", "account_scope": scope,
         "request_id": request_id, "observed_at": observed_at,
         "sources": {"cash": "shioaji.account_balance", "positions": "shioaji.list_positions:Share",
-                    "settlements": "shioaji.settlements", "open_orders": "shioaji.list_trades"},
+                    "settlements": "shioaji.settlements"},
         "bank_balance": cash, "bank_balance_queried_at": balance_time,
         "positions": sorted(holdings, key=lambda row: row["position_id"]),
-        "open_orders": active_orders,
         "settlements": sorted(pending, key=lambda row: row["date"]),
         # Do not guess the same-day settlement boundary, corporate entitlements,
         # cash available for orders, or a date for StockPosition.last_price.
         "nav": None, "buying_power": None, "decision_ready": False,
         "valuation_missing": ["dated_marks", "settlement_reconciliation", "corporate_entitlements"],
     }
+    if open_orders is not None:  # an unread order list is left out, never written as []
+        payload["sources"]["open_orders"] = "shioaji.list_trades"
+        payload["open_orders"] = _normalize_open_orders(open_orders)
     return {**payload, "sha256": hashlib.sha256(_canonical(payload).encode()).hexdigest()}
 
 
@@ -279,20 +280,17 @@ def capture_observation(account: Any, *, expected_account_id: str, request_id: s
     settlements = api.settlements(api.stock_account)
     if positions is None or settlements is None:
         raise ValueError("live_account_source_incomplete")
-    list_trades_fn = getattr(api, "list_trades", None)
-    if callable(list_trades_fn):
-        update_status_fn = getattr(api, "update_status", None)
-        if callable(update_status_fn):
-            update_status_fn(api.stock_account, timeout=2000)
-        raw_trades = list_trades_fn()
+    # Only the start/resume readiness check needs open orders. The per-minute intake read
+    # (persist=True) must not fail, or wait 2s more, because of the order list: that would hold back exits.
+    open_orders: list[Any] | None = None
+    if not persist:
+        if not callable(getattr(api, "list_trades", None)):
+            raise ValueError("live_account_open_orders_unavailable")
+        api.update_status(api.stock_account, timeout=2000)
+        raw_trades = api.list_trades()
         if raw_trades is None:
             raise ValueError("live_account_source_incomplete")
         open_orders = list(raw_trades)
-    elif not persist:
-        # F1 + F2: read-only readiness check MUST NOT fabricate open_orders=[] if broker cannot report trades.
-        raise ValueError("live_account_open_orders_unavailable")
-    else:
-        open_orders = []
     if account_scope(api.stock_account, expected_account_id) != scope:
         raise ValueError("live_account_identity_changed_during_read")
     obs = build_observation(

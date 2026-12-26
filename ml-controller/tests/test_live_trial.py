@@ -1270,6 +1270,7 @@ def test_router_resume_trial_hmac_and_gateway_submission_state_hide_approval_val
     }
     now_ref = {"now": _tw(START_DAY, "09:30").astimezone(timezone.utc)}
     ctrl, db = _control_db(env, now_ref)
+    db.executescript((ROOT.parent / "worker/domain-migrations/execution/0009_live_intake_alert_state.sql").read_text())
     ctrl._broker_state_reader = lambda: {"holdings": {}, "open_orders": []}
     monkeypatch.setattr(finlab_router, "D1SubmissionControl", lambda env=None: ctrl)
 

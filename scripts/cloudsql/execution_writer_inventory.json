@@ -351,7 +351,7 @@
     },
     {
       "file": "ml-controller/services/execution_submission_control.py",
-      "line": 1337,
+      "line": 1335,
       "verb": "INSERT INTO",
       "table": "live_submission_control_v1",
       "context": "C1/C2",
@@ -372,7 +372,7 @@
     },
     {
       "file": "ml-controller/services/execution_submission_control.py",
-      "line": 1518,
+      "line": 1516,
       "verb": "INSERT INTO",
       "table": "live_intake_alert_state_v1",
       "context": "C1/C2",
@@ -395,7 +395,7 @@
     },
     {
       "file": "ml-controller/services/live_account_snapshot.py",
-      "line": 250,
+      "line": 251,
       "verb": "INSERT INTO",
       "table": "live_account_observations_v1",
       "context": "C1/C2",

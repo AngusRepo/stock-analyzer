@@ -953,8 +953,6 @@ class D1SubmissionControl:
         self._service = service
         self._broker_state_reader = broker_state_reader
         self._gateway_status_reader = gateway_status_reader
-        self._resume_nonce_lock = threading.Lock()
-        self._fallback_resume_nonces: set[str] = set()
 
     # ---- reads -------------------------------------------------------------
     def _chain(
@@ -1529,14 +1527,8 @@ class D1SubmissionControl:
                 5.0,
             )
         except Exception as exc:
-            # Allow minimal 0005-only unit test fixtures (which haven't migrated 0009) to fall back
-            # to instance-scoped memory while still failing closed on real DB errors!
-            if "no such table" in str(exc).lower():
-                with self._resume_nonce_lock:
-                    if clean_id in self._fallback_resume_nonces:
-                        raise SubmissionControlConflict("live_resume_request_id_replayed") from None
-                    self._fallback_resume_nonces.add(clean_id)
-                return
+            # CR r4 Suggestion #3: fail-closed even when live_intake_alert_state_v1 is absent;
+            # never fall back to process-local memory for HMAC replay protection.
             raise SubmissionControlConflict("live_resume_request_id_store_unavailable") from exc
 
         if not rows or str(rows[0].get("token") or "") != claim_token:

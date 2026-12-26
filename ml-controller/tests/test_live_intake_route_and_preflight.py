@@ -2745,3 +2745,378 @@ def test_pr913_child_refs_budget_dedupe_f4_close_unsent_alert_and_pr914_zh_label
             at=now,
         )
         assert label in json.dumps(payload, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# CR r4 F1 + Suggestions #1 & #3
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "trade_failure_mode",
+    [
+        "update_status_timeout",
+        "update_status_error",
+        "list_trades_raises",
+        "list_trades_none",
+        "missing_order_id",
+        "duplicate_order_id",
+        "unknown_side",
+    ],
+)
+def test_cr_r4_f1_persist_true_reads_holdings_despite_all_7_trade_list_failures(trade_failure_mode):
+    """CR r4 F1 (917r4.patch):
+    Per-minute intake read (persist=True) MUST NOT call update_status/list_trades, MUST NOT
+    fabricate open_orders=[], and MUST succeed in reading holdings under all 7 broker trade-list
+    failure modes so exits/stop-losses are NEVER blocked.
+    """
+    from types import SimpleNamespace
+    from services.live_account_snapshot import LiveAccountObservations, capture_observation
+
+    conn, query, execute = _make_exec_db()
+    repo = LiveAccountObservations(query=query, execute=execute)
+    calls = {"update_status": 0, "list_trades": 0}
+
+    def bad_update_status(account, timeout=2000):
+        calls["update_status"] += 1
+        if trade_failure_mode == "update_status_timeout":
+            raise TimeoutError("broker update_status timed out")
+        if trade_failure_mode == "update_status_error":
+            raise RuntimeError("broker update_status error")
+
+    def bad_list_trades():
+        calls["list_trades"] += 1
+        if trade_failure_mode == "list_trades_raises":
+            raise RuntimeError("broker list_trades unavailable")
+        if trade_failure_mode == "list_trades_none":
+            return None
+        if trade_failure_mode == "missing_order_id":
+            return [{"symbol": "2330", "side": "buy", "remaining_shares": 100, "status": "Submitted"}]
+        if trade_failure_mode == "duplicate_order_id":
+            return [
+                {"broker_order_id": "dup-1", "symbol": "2330", "side": "buy", "remaining_shares": 100},
+                {"broker_order_id": "dup-1", "symbol": "2330", "side": "buy", "remaining_shares": 200},
+            ]
+        if trade_failure_mode == "unknown_side":
+            return [{"broker_order_id": "unk-1", "symbol": "2330", "side": "mystery", "remaining_shares": 100}]
+        return []
+
+    fake_api = SimpleNamespace(
+        stock_account=SimpleNamespace(account_id="acct-r4", broker_id="brk-r4"),
+        account_balance=lambda account: {"acc_balance": 250_000, "date": "2027-01-15 09:05:00", "errmsg": ""},
+        list_positions=lambda account, unit: [
+            {"id": "pos-1", "code": "2330", "quantity": 500, "direction": "Buy", "cond": "Cash"}
+        ],
+        settlements=lambda account: [{"date": "2027-01-16", "amount": 10_000, "T": 1}],
+        update_status=bad_update_status,
+        list_trades=bad_list_trades,
+    )
+
+    obs = capture_observation(
+        SimpleNamespace(api=fake_api),
+        expected_account_id="acct-r4",
+        request_id=f"intake-r4-{trade_failure_mode}",
+        repository=repo,
+        share_unit="Share",
+        persist=True,
+    )
+    assert calls["update_status"] == 0, "persist=True must NEVER call update_status"
+    assert calls["list_trades"] == 0, "persist=True must NEVER call list_trades"
+    assert obs["positions"] == [
+        {"position_id": "pos-1", "symbol": "2330", "shares": 500, "direction": "Buy", "condition": "Cash"}
+    ]
+    assert "open_orders" not in obs, "unread open_orders must be omitted, NEVER written as []"
+    assert "open_orders" not in obs["sources"], "sources.open_orders must be omitted when unread"
+    assert conn.execute("SELECT COUNT(*) FROM live_account_observations_v1").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "failure_mode,expected_exc,expected_match",
+    [
+        ("no_list_trades", ValueError, "live_account_open_orders_unavailable"),
+        ("update_status_timeout", TimeoutError, "timed out"),
+        ("update_status_error", RuntimeError, "status error"),
+        ("list_trades_raises", RuntimeError, "trades unavailable"),
+        ("list_trades_none", ValueError, "live_account_source_incomplete"),
+        ("missing_order_id", ValueError, "live_account_open_order_invalid"),
+        ("duplicate_order_id", ValueError, "live_account_duplicate_open_order"),
+        ("unknown_side", ValueError, "live_account_open_order_invalid"),
+    ],
+)
+def test_cr_r4_f1_persist_false_readiness_still_fails_closed_on_open_order_failures(
+    failure_mode, expected_exc, expected_match
+):
+    """CR r4 F1 (917r4.patch):
+    Start/resume readiness read (persist=False) MUST still query update_status + list_trades
+    and fail-closed on missing list_trades, update_status failure, None trades, or malformed
+    active orders, writing 0 DB rows.
+    """
+    from types import SimpleNamespace
+    from services.live_account_snapshot import LiveAccountObservations, capture_observation
+
+    conn, query, execute = _make_exec_db()
+    repo = LiveAccountObservations(query=query, execute=execute)
+
+    def _update_status(account, timeout=2000):
+        assert timeout == 2000
+        if failure_mode == "update_status_timeout":
+            raise TimeoutError("broker update_status timed out")
+        if failure_mode == "update_status_error":
+            raise RuntimeError("broker status error")
+
+    def _list_trades():
+        if failure_mode == "list_trades_raises":
+            raise RuntimeError("broker trades unavailable")
+        if failure_mode == "list_trades_none":
+            return None
+        if failure_mode == "missing_order_id":
+            return [{"symbol": "2330", "side": "buy", "remaining_shares": 100, "status": "Submitted"}]
+        if failure_mode == "duplicate_order_id":
+            return [
+                {"broker_order_id": "dup-1", "symbol": "2330", "side": "buy", "remaining_shares": 100},
+                {"broker_order_id": "dup-1", "symbol": "2330", "side": "buy", "remaining_shares": 200},
+            ]
+        if failure_mode == "unknown_side":
+            return [{"broker_order_id": "unk-1", "symbol": "2330", "side": "mystery", "remaining_shares": 100}]
+        return []
+
+    api_attrs: dict[str, Any] = {
+        "stock_account": SimpleNamespace(account_id="acct-r4", broker_id="brk-r4"),
+        "account_balance": lambda account: {"acc_balance": 250_000, "date": "2027-01-15 09:05:00", "errmsg": ""},
+        "list_positions": lambda account, unit: [],
+        "settlements": lambda account: [],
+        "update_status": _update_status,
+    }
+    if failure_mode != "no_list_trades":
+        api_attrs["list_trades"] = _list_trades
+    fake_api = SimpleNamespace(**api_attrs)
+
+    with pytest.raises(expected_exc, match=expected_match):
+        capture_observation(
+            SimpleNamespace(api=fake_api),
+            expected_account_id="acct-r4",
+            request_id=f"readiness-r4-{failure_mode}",
+            repository=repo,
+            share_unit="Share",
+            persist=False,
+        )
+    assert conn.execute("SELECT COUNT(*) FROM live_account_observations_v1").fetchone()[0] == 0
+
+
+def test_cr_r4_suggestion_1_missing_open_orders_rejected_directly_in_readiness_and_default_reader(monkeypatch):
+    """CR r4 Suggestion #1 (mutation-killable):
+    Directly invoke BOTH `_default_read_broker_state` AND `check_trial_broker_readiness` with
+    observations missing `open_orders` (or containing None / non-list iterables like `{}` or `"bad"`).
+    Deleting either missing-open_orders guard MUST turn this test RED.
+    """
+    from types import SimpleNamespace
+    import services.execution_submission_control as ctrl_mod
+    from services.live_account_snapshot import account_scope, build_observation
+
+    now = datetime(2027, 1, 15, 1, 5, 0, tzinfo=timezone.utc)
+    scope = account_scope(SimpleNamespace(account_id="acct-s1", broker_id="brk-s1"), "acct-s1")
+    balance = {"acc_balance": 100_000, "date": "2027-01-15 09:05:00", "errmsg": ""}
+
+    # 1. Direct test on `_default_read_broker_state` with real `build_observation(..., open_orders=None)`
+    #    (which omits `open_orders` per 917r4.patch), plus malformed non-list `open_orders` payloads.
+    env = {
+        "EXECUTION_GATEWAY_URL": "https://gateway.example.test",
+        "EXECUTION_GATEWAY_SERVICE_TOKEN": "svc-tok",
+    }
+    monkeypatch.setattr(ctrl_mod, "_fetch_cloud_run_id_token", lambda audience, timeout=2.0: "fake-id-tok")
+
+    for variant in ("omitted", "none", "dict_iterable", "string_iterable"):
+        def _fake_post(url, *, headers=None, json=None, timeout=None, _variant=variant):
+            assert json["persist"] is False
+            obs = build_observation(
+                scope=scope,
+                request_id=json["request_id"],
+                balance=balance,
+                positions=[],
+                settlements=[],
+                open_orders=None,
+                observed_at=now.isoformat(),
+            )
+            if _variant != "omitted":
+                payload = {k: v for k, v in obs.items() if k != "sha256"}
+                payload["open_orders"] = (
+                    None if _variant == "none"
+                    else {} if _variant == "dict_iterable"
+                    else "invalid"
+                )
+                import hashlib as _hl
+                import json as _js
+                sha = _hl.sha256(
+                    _js.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                ).hexdigest()
+                obs = {**payload, "sha256": sha}
+            return SimpleNamespace(status_code=200, json=lambda _obs=obs: _obs)
+
+        monkeypatch.setattr(ctrl_mod, "httpx", SimpleNamespace(post=_fake_post))
+        with pytest.raises(RuntimeError, match="broker_open_orders_missing"):
+            ctrl_mod._default_read_broker_state(env, timeout=3.0)
+
+    # 2. Direct test on `check_trial_broker_readiness` via the real default reader (no custom reader!)
+    _, query, execute = _make_exec_db()
+    auth = _trial_auth()
+    ctrl_env = {
+        **env,
+        "LIVE_TRIAL_ENABLED": "1",
+        "LIVE_TRIAL_AUTHORIZATION_JSON": json.dumps(auth),
+        "STOCKVISION_SOURCE_SHA": CTRL_SHA,
+    }
+    def _post_omitted(url, *, headers=None, json=None, timeout=None):
+        obs = build_observation(
+            scope=scope,
+            request_id=json["request_id"],
+            balance=balance,
+            positions=[],
+            settlements=[],
+            open_orders=None,
+            observed_at=now.isoformat(),
+        )
+        assert "open_orders" not in obs
+        return SimpleNamespace(status_code=200, json=lambda: obs)
+
+    monkeypatch.setattr(ctrl_mod, "httpx", SimpleNamespace(post=_post_omitted))
+    ctrl_default = D1SubmissionControl(query=query, execute=execute, env=ctrl_env, now=lambda: now)
+    res_default = ctrl_default.check_trial_broker_readiness(ctrl_default._chain(), now=now)
+    assert res_default["ok"] is False
+    assert res_default["reason"] == "broker_open_orders_unreadable"
+    assert res_default["open_orders_count"] is None
+
+    # 3. Direct test on `check_trial_broker_readiness` for BOTH first_start and resume_after_pause
+    #    with omitted key, None, empty dict `{}` (non-list iterable!), and string `"bad"`.
+    #    Deleting the explicit check in `check_trial_broker_readiness` breaks `{}` (turns ok=True),
+    #    None (returns wrong reason), and omitted key (loses holdings_count=0).
+    for bad_state in (
+        {"holdings": {}},
+        {"holdings": {}, "open_orders": None},
+        {"holdings": {}, "open_orders": {}},
+        {"holdings": {}, "open_orders": "bad"},
+    ):
+        ctrl_direct = D1SubmissionControl(
+            query=query,
+            execute=execute,
+            env=ctrl_env,
+            now=lambda: now,
+            broker_state_reader=lambda _s=bad_state: _s,
+        )
+        res = ctrl_direct.check_trial_broker_readiness(ctrl_direct._chain(), now=now)
+        assert res["ok"] is False
+        assert res["reason"] == "broker_open_orders_unreadable"
+        assert res["holdings_count"] == 0
+        assert res["open_orders_count"] is None
+
+
+def test_cr_r4_suggestion_3_missing_alert_state_table_fails_closed_for_resume_replay_guard(monkeypatch):
+    """CR r4 Suggestion #3:
+    When `live_intake_alert_state_v1` is absent, HMAC replay-guard MUST fail-closed (409
+    `live_resume_request_id_store_unavailable`) rather than silently falling back to memory.
+    """
+    from fastapi import HTTPException
+    from routers import finlab as finlab_router
+    from services.execution_submission_control import SubmissionControlConflict
+    from services.live_trial import (
+        sign_formal_resume_worker_request,
+        sign_trial_resume_worker_request,
+        trial_authorization_confirmation_code,
+    )
+
+    # Create DB with ONLY 0005_live_submission_control.sql (NO 0009 live_intake_alert_state_v1!).
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        (REPO_ROOT / "worker/domain-migrations/execution/0005_live_submission_control.sql").read_text()
+    )
+    assert (
+        conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='live_intake_alert_state_v1'"
+        ).fetchone()
+        is None
+    )
+
+    def query(sql, params=None, timeout=5.0):
+        return [dict(r) for r in conn.execute(sql, params or []).fetchall()]
+
+    def execute(sql, params=None, timeout=5.0):
+        cur = conn.execute(sql, params or [])
+        conn.commit()
+        return {"changes": cur.rowcount}
+
+    rows_before = conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0]
+    now = datetime(2027, 1, 15, 1, 5, 0, tzinfo=timezone.utc)
+    auth = _trial_auth()
+    code = trial_authorization_confirmation_code(auth)
+    worker_secret = "dedicated-worker-secret-s3-test"
+    env = {
+        "LIVE_TRIAL_ENABLED": "1",
+        "LIVE_TRIAL_AUTHORIZATION_JSON": json.dumps(auth),
+        "STOCKVISION_SOURCE_SHA": CTRL_SHA,
+        "LIVE_TRIAL_RESUME_WORKER_SECRET": worker_secret,
+    }
+    ctrl = D1SubmissionControl(
+        query=query,
+        execute=execute,
+        env=env,
+        now=lambda: now,
+        broker_state_reader=lambda: {"holdings": {}, "open_orders": []},
+    )
+    monkeypatch.setattr(finlab_router, "D1SubmissionControl", lambda env=None: ctrl)
+
+    # 1. Direct claim_resume_request_id MUST fail-closed.
+    with pytest.raises(SubmissionControlConflict, match="live_resume_request_id_store_unavailable"):
+        ctrl.claim_resume_request_id("s3-direct-1", kind="trial")
+
+    # 2. Trial resume route MUST fail-closed with 409 and write 0 rows to control chain.
+    sig_trial = sign_trial_resume_worker_request(
+        secret=worker_secret,
+        request_id="s3-trial-1",
+        confirmation_code=code,
+        actor="admin:wei",
+        timestamp=int(now.timestamp()),
+    )
+    with pytest.raises(HTTPException) as exc_trial:
+        finlab_router.resume_trial_live(
+            json.dumps({
+                "request_id": "s3-trial-1",
+                "actor": "admin:wei",
+                "reason": "start trial",
+                "use_deployed_authorization": True,
+                "confirmation_code": code,
+            }).encode(),
+            headers=sig_trial,
+            env=env,
+            now=now,
+        )
+    assert exc_trial.value.status_code == 409
+    assert exc_trial.value.detail == "live_resume_request_id_store_unavailable"
+
+    # 3. Formal resume route MUST also fail-closed with 409 and write 0 rows.
+    receipt_sha = "a" * 64
+    sig_formal = sign_formal_resume_worker_request(
+        secret=worker_secret,
+        request_id="s3-formal-1",
+        gate_receipt_sha256=receipt_sha,
+        approval_scope="r4_formal_live",
+        approval_expires_at="2027-01-20T00:00:00+00:00",
+        actor="admin:wei",
+        timestamp=int(now.timestamp()),
+    )
+    with pytest.raises(HTTPException) as exc_formal:
+        finlab_router.resume_live(
+            json.dumps({
+                "request_id": "s3-formal-1",
+                "actor": "admin:wei",
+                "reason": "formal resume",
+                "approval_scope": "r4_formal_live",
+                "approval_expires_at": "2027-01-20T00:00:00+00:00",
+                "gate_receipt_sha256": receipt_sha,
+            }).encode(),
+            headers=sig_formal,
+            env=env,
+            now=now,
+        )
+    assert exc_formal.value.status_code == 409
+    assert exc_formal.value.detail == "live_resume_request_id_store_unavailable"
+    assert conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows_before

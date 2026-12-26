@@ -1,10 +1,13 @@
-"""Gate G-B6 checker: write-once upload idempotency and manifest-last ordering invariant.
+"""Gate G-B6 checker: write-once upload idempotency, Shadow-B 150 CU guard, and manifest-last ordering.
 
-Implements SPEC §5.2 G-B6 (board#888) and CR r1 fixes F6 & S4:
+Implements SPEC §5.2 G-B6 (board#888), CR r1 fixes F6 & S4, and Card #917 CR r1 F1:
 - `auto` mode REQUIRES real upload logs (`upload_run1.json` + `upload_run2.json`) and NEVER silently
   falls back to in-memory FakeBucket simulation (fail-closed if upload logs are missing).
-- `logs` mode verifies a real mid-upload interruption followed by an idempotent rerun:
+- `logs` mode verifies a real mid-upload interruption (Run 1 via `gb6_upload_wrapper --interrupt-after N`)
+  followed by an idempotent completion rerun (Run 2 via `gb6_upload_wrapper` without `--interrupt-after`):
     * BOTH Run 1 and Run 2 MUST be live uploads (`dry_run is False`)
+    * BOTH Run 1 and Run 2 MUST include `shadow_b_cu_check` with `within_cap is True` and
+      finite `0 <= total_cu <= 150.0` (fail-closed if either pass bypassed the 150 CU guard)
     * Run 1 MUST have uploaded >= 1 file AND MUST NOT have uploaded the commit object (`manifest.json`
       or `.terminal.json`) and MUST be partial (`len(uploaded1) < len(planned1)`)
     * Run 2 MUST skip all Run 1 uploaded objects as identical, upload the remaining objects, and
@@ -19,6 +22,7 @@ Implements SPEC §5.2 G-B6 (board#888) and CR r1 fixes F6 & S4:
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 import sys
 from typing import Any, Mapping, Sequence
@@ -43,6 +47,7 @@ from .common import (
     load_json_strict,
     write_gate_report,
 )
+from .shadow_b_cu_guard import SHADOW_B_MONTHLY_CU_CAP
 
 
 class _RecordingInterruptibleBucket:
@@ -166,6 +171,34 @@ def _check_gb6_logs(input_dir: Path) -> tuple[GateRow, dict[str, Any]]:
     if p2.get("dry_run") is not False or run2.get("dry_run") is True:
         failures.append("run2_must_be_live_upload_not_dry_run")
 
+    # Card #917 CR r1 F1: BOTH Run 1 and Run 2 MUST include verified `shadow_b_cu_check`
+    # (`within_cap is True` and finite `0 <= total_cu <= 150.0`), preventing pass-2 bypass!
+    cu_totals: dict[str, float | None] = {"run1": None, "run2": None}
+    for side_label, doc in (("run1", run1), ("run2", run2)):
+        cu_check = doc.get("shadow_b_cu_check")
+        if not isinstance(cu_check, Mapping):
+            failures.append(f"{side_label}_missing_shadow_b_cu_check")
+            continue
+        if cu_check.get("within_cap") is not True:
+            failures.append(f"{side_label}_shadow_b_cu_not_within_cap")
+        raw_total = cu_check.get("total_cu")
+        if raw_total is None or isinstance(raw_total, bool):
+            failures.append(f"{side_label}_shadow_b_cu_total_missing")
+            continue
+        try:
+            total_val = float(raw_total)
+        except (TypeError, ValueError):
+            failures.append(f"{side_label}_shadow_b_cu_total_invalid:{raw_total!r}")
+            continue
+        if not math.isfinite(total_val) or total_val < 0.0:
+            failures.append(f"{side_label}_shadow_b_cu_total_invalid:{total_val!r}")
+            continue
+        cu_totals[side_label] = round(total_val, 6)
+        if round(total_val, 6) > SHADOW_B_MONTHLY_CU_CAP:
+            failures.append(
+                f"{side_label}_shadow_b_cu_exceeds_cap:total={round(total_val, 6)}:cap={SHADOW_B_MONTHLY_CU_CAP}"
+            )
+
     # CR r4 F2: EVERY planned target in Run 1 & Run 2 MUST stay strictly under the rehearsal shadow prefix (`shadow/r33-`).
     bad_shadow_targets = [
         t for t in (*planned1, *planned2)
@@ -264,6 +297,9 @@ def _check_gb6_logs(input_dir: Path) -> tuple[GateRow, dict[str, Any]]:
             "run1_uploaded_count": len(uploaded1),
             "run2_uploaded_count": len(uploaded2),
             "run2_skipped_identical_count": len(skipped2),
+            "run1_shadow_b_total_cu": cu_totals["run1"],
+            "run2_shadow_b_total_cu": cu_totals["run2"],
+            "shadow_b_cu_cap": SHADOW_B_MONTHLY_CU_CAP,
             "manifest_uploaded_last": bool(uploaded2 and final_commit == uploaded2[-1]),
             "accepted_for_gb6": passed,
         },

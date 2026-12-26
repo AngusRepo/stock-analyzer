@@ -508,6 +508,114 @@ def _run_controller_metadata_blocker(
     return {"status": "not_applicable", "blocker_fn": None, "blocker": None, "reason": None}
 
 
+def _run_serving_artifact_block_reason(
+    *,
+    alias: str,
+    metadata: Mapping[str, Any],
+    artifact_filename: str | None = None,
+    artifact_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Call live `app.serving_resolver._artifact_block_reason` directly (Card #917 / PR #802 S1).
+
+    Never duplicates serving_resolver rules: populates the fixed valid `model_artifact_registry`
+    fields (`state="production"`, `offline_gate_decision="PASS"`, `live_gate_status="ok"`,
+    `candidate_type="oof_full_fit_release"`, valid checksum/paths/artifact_id) alongside the
+    actual model `metadata` and delegates strictly to `serving_resolver._artifact_block_reason`.
+
+    Fail-closed:
+    - If `serving_resolver._artifact_block_reason` is missing or `alias` is not yet present in
+      live `serving_resolver.SERVABLE_MODELS` (e.g., pre-merge tree), returns `status="unverified"`
+      so G-C2 cannot pass vacuously (because `_artifact_block_reason` skips the `SERVABLE_MODELS`
+      metadata block for models outside `SERVABLE_MODELS`).
+    """
+    _ensure_container_runtime_paths()
+    from app import serving_resolver  # noqa: PLC0415
+
+    clean_alias = str(alias or "").strip()
+    meta_dict = dict(metadata) if isinstance(metadata, Mapping) else {}
+    fn = getattr(serving_resolver, "_artifact_block_reason", None)
+    if fn is None:
+        return {
+            "status": "unverified",
+            "blocker_fn": "_artifact_block_reason",
+            "blocker": None,
+            "reason": "blocker_function_not_merged:_artifact_block_reason",
+        }
+
+    servable_models = getattr(serving_resolver, "SERVABLE_MODELS", frozenset())
+    if clean_alias not in servable_models:
+        return {
+            "status": "unverified",
+            "blocker_fn": "_artifact_block_reason",
+            "blocker": "model_not_in_servable_models",
+            "reason": f"model_not_in_serving_resolver_servable_models:{clean_alias}",
+        }
+
+    version = str(meta_dict.get("version") or "v-rehearsal-gc2").strip() or "v-rehearsal-gc2"
+    artifact_id = str(meta_dict.get("artifact_id") or f"rehearsal-{clean_alias}-{version}").strip()
+    folder = clean_alias.lower().replace("-", "_")
+
+    # Resolve valid sha256 checksum (prefer real loaded artifact digest, then metadata, else fixed valid digest).
+    raw_sha = str(
+        artifact_sha256
+        or meta_dict.get("checksum")
+        or meta_dict.get("artifact_checksum")
+        or ""
+    ).strip().lower().removeprefix("sha256:")
+    if len(raw_sha) == 64 and all(ch in "0123456789abcdef" for ch in raw_sha):
+        eff_checksum = f"sha256:{raw_sha}"
+    else:
+        eff_checksum = "sha256:" + ("0" * 64)
+
+    # Resolve artifact_path: when live `ALLOWED_ARTIFACT_EXTENSIONS` is present (C13 Stage 1+), pass the
+    # real artifact filename/path extension so invalid extensions are also caught; on pre-C13 trees where
+    # `ARTIFACT_EXTENSIONS` only declares `.joblib` for trees, use the fixed valid registry extension.
+    default_ext = str(getattr(serving_resolver, "ARTIFACT_EXTENSIONS", {}).get(clean_alias) or "joblib").strip().lower()
+    raw_art_hint = str(artifact_filename or meta_dict.get("artifact_path") or "").strip()
+    if hasattr(serving_resolver, "ALLOWED_ARTIFACT_EXTENSIONS") and raw_art_hint:
+        artifact_path = raw_art_hint if "/" in raw_art_hint else f"universal/{folder}/{raw_art_hint}"
+    else:
+        artifact_path = f"universal/{folder}/{version}.{default_ext}"
+
+    metadata_path = str(meta_dict.get("metadata_path") or f"universal/{folder}/metadata_{version}.json").strip()
+
+    registry_artifact: dict[str, Any] = {
+        "artifact_id": artifact_id,
+        "model_name": clean_alias,
+        "version": version,
+        "candidate_type": "oof_full_fit_release",
+        "state": "production",
+        "artifact_path": artifact_path,
+        "metadata_path": metadata_path,
+        "checksum": eff_checksum,
+        "offline_gate_decision": "PASS",
+        "live_gate_status": "ok",
+        "metadata": meta_dict,
+    }
+    try:
+        block_reason = fn(registry_artifact, model_name=clean_alias, artifact_role="direct_alpha")
+    except ImportError as exc:
+        return {
+            "status": "unverified",
+            "blocker_fn": "_artifact_block_reason",
+            "blocker": None,
+            "reason": f"blocker_dependency_not_merged:{exc}",
+        }
+    if block_reason is not None:
+        return {
+            "status": "blocked",
+            "blocker_fn": "_artifact_block_reason",
+            "blocker": str(block_reason),
+            "reason": f"serving_artifact_blocked:{block_reason}",
+        }
+    return {
+        "status": "passed",
+        "blocker_fn": "_artifact_block_reason",
+        "blocker": None,
+        "reason": None,
+    }
+
+
 def _verify_variant_challenger_receipt(
     *,
     alias: str,
@@ -672,6 +780,8 @@ def _extract_v3_invariants_from_loaded(
     history_sessions_loaded: int | None = None,
     base_family: str | None = None,
     rg_universe_complete_verified: bool | None = None,
+    artifact_filename: str | None = None,
+    artifact_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Extract V3 table invariants strictly from real loaded objects, real metadata contracts, and live serving."""
     invariants: dict[str, Any] = {}
@@ -773,6 +883,15 @@ def _extract_v3_invariants_from_loaded(
         metadata=metadata,
     )
     invariants["controller_metadata_check"] = controller_check
+
+    # Card #917 / PR #802 S1: Call live `app.serving_resolver._artifact_block_reason` directly (never duplicate rules!).
+    serving_check = _run_serving_artifact_block_reason(
+        alias=alias,
+        metadata=metadata,
+        artifact_filename=artifact_filename,
+        artifact_sha256=artifact_sha256,
+    )
+    invariants["serving_artifact_check"] = serving_check
 
     # MASTER metadata check (#13/#14): delegated strictly to controller blocker (NO naive 2-field check!).
     if eff_base == "MASTER" and controller_check["status"] == "passed":
@@ -1524,6 +1643,8 @@ def _load_serving_in_modal_container(
         history_sessions_loaded=history_sessions_loaded,
         base_family=base_family,
         rg_universe_complete_verified=rg_universe_complete_verified,
+        artifact_filename=artifact_filename,
+        artifact_sha256=actual_sha256,
     )
 
     elapsed_s = round(max(1e-6, time.monotonic() - started), 6)

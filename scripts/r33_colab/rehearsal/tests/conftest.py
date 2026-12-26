@@ -377,12 +377,18 @@ def make_forward_json_payload(seed: int = 0, n: int = 200, *, perturb: float = 0
 
 
 def all_controller_blockers_merged(aliases: Sequence[str]) -> bool:
-    """Return True iff every alias in `aliases` that requires a controller metadata blocker has its live blocker & roster entry merged."""
+    """Return True iff every alias in `aliases` has its live controller metadata blocker AND
+    `serving_resolver.SERVABLE_MODELS` entry merged.
+    """
+    from app import serving_resolver
     from services import active8_release_model_profiles as profiles
     from services import alpha_model_roster as roster
 
     challenger_base = getattr(roster, "R33_CHALLENGER_BASE", {})
+    servable_models = getattr(serving_resolver, "SERVABLE_MODELS", frozenset())
     for alias in aliases:
+        if alias not in servable_models:
+            return False
         spec = resolve_model_type_spec(alias)
         if not spec.requires_controller_metadata_blocker:
             continue
@@ -435,12 +441,22 @@ def build_real_model_metadata(
     pit_sha: str | None = None,
     pit_ver: str | None = None,
 ) -> dict[str, Any]:
-    """Build real model metadata using live ml-service metadata generators (`artifact_conditioner_metadata`,
-    `artifact_variant_metadata`, `arm_feature_names`, `master_channels`, `build_transform_config`) so every
-    merged controller `*_metadata_blocker` passes cleanly without hand-crafted incomplete stubs (CR r5 F4).
+    """Build real model metadata using live ml-service contracts & metadata generators
+    (`serving_resolver.LABEL_SCHEMA_VERSION`, `formal_feature_contract.FEATURES131`,
+    `timexer_contract`, `artifact_conditioner_metadata`, `artifact_variant_metadata`,
+    `arm_feature_names`, `master_channels`, `build_transform_config`) so BOTH live controller
+    `*_metadata_blocker` AND live `serving_resolver._artifact_block_reason` pass cleanly (CR r5 F4 + Card #917).
     """
+    from app import serving_resolver
+    from app.formal_feature_contract import FEATURE131_SEMANTIC, FEATURES131, R33_PROFILE
     from app.market_conditioner import arm_feature_names, load_contract
     from app.market_conditioner_release import artifact_conditioner_metadata
+    from app.timexer_contract import (
+        ARCHITECTURE as TIMEXER_ARCHITECTURE,
+        OFFICIAL_COMMIT as TIMEXER_OFFICIAL_COMMIT,
+        SCHEMA as TIMEXER_SCHEMA,
+        SCORE_SEMANTIC as TIMEXER_SCORE_SEMANTIC,
+    )
     from app.variant_challengers import artifact_variant_metadata
     from scripts.r33_colab.rehearsal.modal_container_worker import _PREMERGE_VARIANT_IDENTITY
     from services.active8_release_model_profiles import VARIANT_DATA_TRANSFORMS
@@ -448,17 +464,19 @@ def build_real_model_metadata(
 
     spec = resolve_model_type_spec(alias)
     slug = model_slug(alias)
-    eff_art_rel = art_rel or f"universal/{slug}/{version}.bin"
+    eff_art_rel = art_rel or f"universal/{slug}/{version}{spec.artifact_ext}"
     eff_meta_rel = meta_rel or f"universal/{slug}/metadata_{version}.json"
     eff_art_sha = art_sha or ("sha256:" + sha256_bytes(f"artifact:{alias}:{version}".encode("utf-8")))
 
     meta_doc: dict[str, Any] = {
         "model_name": alias,
         "version": version,
+        "artifact_id": f"rehearsal-{alias}-{version}",
         "artifact_path": eff_art_rel,
         "metadata_path": eff_meta_rel,
         "checksum": eff_art_sha,
         "artifact_checksum": eff_art_sha,
+        "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
     }
     if pit_sha is not None and pit_ver is not None:
         meta_doc.update({
@@ -466,6 +484,54 @@ def build_real_model_metadata(
             "pit_certification_sha256": pit_sha,
             "pit_contract_version": pit_ver,
         })
+
+    # Formal tabular feature models (`LightGBM`, `ExtraTrees`, `TabM`, `GNN`):
+    # real `formal131` contract matching `serving_resolver._artifact_block_reason` -> `metadata_feature_valid`.
+    if alias in serving_resolver.FORMAL_FEATURE_MODELS:
+        meta_doc.update({
+            "feature_semantic_version": FEATURE131_SEMANTIC,
+            "feature_names": list(FEATURES131),
+            "feature_count": len(FEATURES131),
+            "model_training_config_attestation": {
+                "model_profile_schema_version": R33_PROFILE,
+            },
+        })
+        if alias == "GNN":
+            meta_doc["graph_context"] = {
+                "semantic_version": serving_resolver.FORMAL_GNN_GRAPH_SEMANTIC_VERSION,
+                "top_k": 4,
+                "threshold": 0.1,
+            }
+        return meta_doc
+
+    # Sequence alpha models (`TimeXer`, `PatchTST`, `iTransformer`):
+    # real sequence contract matching `serving_resolver._sequence_artifact_contract`.
+    if alias == "TimeXer":
+        meta_doc.update({
+            "schema_version": f"{TIMEXER_SCHEMA}-metadata",
+            "raw_score_semantic_version": TIMEXER_SCORE_SEMANTIC,
+            "seq_len": int(TIMEXER_ARCHITECTURE["seq_len"]),
+            "pred_len": int(TIMEXER_ARCHITECTURE["pred_len"]),
+            "rank_ic_semantic_version": serving_resolver.FORMAL_RANK_IC_SEMANTIC_VERSION,
+            "timexer": {
+                "variant": "exo131",
+                "official_commit": TIMEXER_OFFICIAL_COMMIT,
+                "architecture": dict(TIMEXER_ARCHITECTURE),
+                "inference_device": "cuda",
+                "matmul_precision": "high",
+                "feature_history_schema": FEATURE131_SEMANTIC,
+                "max_exogenous_staleness_sessions": 1,
+            },
+        })
+        return meta_doc
+
+    if alias in ("PatchTST", "iTransformer"):
+        meta_doc.update({
+            "seq_len": 60,
+            "pred_len": 5,
+            "rank_ic_semantic_version": serving_resolver.FORMAL_RANK_IC_SEMANTIC_VERSION,
+        })
+        return meta_doc
 
     # 1. ALSTM metadata contract (`alstm_metadata_blocker`)
     if alias == "ALSTM":
@@ -653,7 +719,10 @@ def make_valid_v3_receipt_entry(
     cost_usd: float = 0.02,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from scripts.r33_colab.rehearsal.modal_container_worker import _run_controller_metadata_blocker
+    from scripts.r33_colab.rehearsal.modal_container_worker import (
+        _run_controller_metadata_blocker,
+        _run_serving_artifact_block_reason,
+    )
 
     spec = resolve_model_type_spec(alias)
     image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
@@ -663,8 +732,15 @@ def make_valid_v3_receipt_entry(
         base_family=spec.base_family,
         metadata=eff_meta,
     )
+    serving_check = _run_serving_artifact_block_reason(
+        alias=alias,
+        metadata=eff_meta,
+        artifact_filename=str(eff_meta.get("artifact_path") or "") or None,
+        artifact_sha256=str(eff_meta.get("checksum") or "") or None,
+    )
     invariants: dict[str, Any] = {
         "controller_metadata_check": controller_check,
+        "serving_artifact_check": serving_check,
     }
     weights_only = None
 
@@ -841,7 +917,11 @@ def build_gc2_d7_fixture(
         all_receipt_models = list(dict.fromkeys([*contract_models, *aliases]))
         for model_name in all_receipt_models:
             slug = model_slug(model_name)
-            art_rel = f"universal/{slug}/{version}.bin"
+            try:
+                m_ext = resolve_model_type_spec(model_name).artifact_ext
+            except Exception:
+                m_ext = ".joblib"
+            art_rel = f"universal/{slug}/{version}{m_ext}"
             meta_rel = f"universal/{slug}/metadata_{version}.json"
             art_bytes = f"artifact:{model_name}:{version}".encode("utf-8")
             art_sha = "sha256:" + sha256_bytes(art_bytes)
@@ -888,4 +968,66 @@ def build_gc2_d7_fixture(
         }
         (root / "release_receipts_bundle.json").write_text(json.dumps(bundle, sort_keys=True, indent=2), encoding="utf-8")
 
+    return root
+
+
+def build_shadow_b_runs_root(
+    runs_root: Path,
+    *,
+    runs: Sequence[dict[str, Any]],
+    year_month: str = "2026-12",
+) -> Path:
+    """Create a realistic runner-layout `runs_root/<run_key>/{run.json,session_state.json}` (with `monthly_cu`,
+    `active_session: null`, `pending_session: null`, optional `cu_ledger.jsonl`) for Shadow-B CU guard tests.
+    """
+    root = Path(runs_root)
+    root.mkdir(parents=True, exist_ok=True)
+    default_ts = f"{year_month}-23T08:00:00+08:00"
+    for idx, spec in enumerate(runs):
+        rk = str(spec.get("run_key") or f"r33-oof-shadow-b-{idx:02d}")
+        run_dir = root / rk
+        run_dir.mkdir(parents=True, exist_ok=True)
+        stage = spec.get("stage", "shadow_b")
+        run_ym = str(spec.get("year_month") or (str(spec.get("created_at") or default_ts)[:7]))
+        if spec.get("write_run_json", True):
+            run_doc: dict[str, Any] = {
+                "run_key": rk,
+                "cohort_id": str(spec.get("cohort_id") or DEFAULT_TEST_COHORT_ID),
+                "run_mode": str(spec.get("run_mode") or "oof"),
+                "created_at": str(spec.get("created_at") or default_ts),
+            }
+            if stage is not None:
+                run_doc["stage"] = stage
+            (run_dir / "run.json").write_text(json.dumps(run_doc, sort_keys=True), encoding="utf-8")
+        if spec.get("write_session_state", True):
+            if "raw_state" in spec:
+                state_doc = dict(spec["raw_state"])
+            else:
+                cum_val = spec["cumulative_cu"] if "cumulative_cu" in spec else 45.0
+                state_doc = {
+                    "run_key": rk,
+                    "used_grant_ids": list(spec.get("used_grant_ids") or [f"grant-{rk}-1"]),
+                    "active_session": spec.get("active_session", None),
+                    "pending_session": spec.get("pending_session", None),
+                    "updated_at": str(spec.get("updated_at") or default_ts),
+                    "cumulative_cu": cum_val,
+                }
+                if stage is not None:
+                    state_doc["stage"] = stage
+                if "monthly_cu" in spec:
+                    if spec["monthly_cu"] is not None:
+                        state_doc["monthly_cu"] = spec["monthly_cu"]
+                elif (
+                    isinstance(cum_val, (int, float))
+                    and not isinstance(cum_val, bool)
+                    and cum_val >= 0.0
+                    and not spec.get("omit_monthly_cu", False)
+                ):
+                    state_doc["monthly_cu"] = {run_ym: float(cum_val)}
+                if "status" in spec:
+                    state_doc["status"] = spec["status"]
+            (run_dir / "session_state.json").write_text(json.dumps(state_doc, sort_keys=True), encoding="utf-8")
+        if "cu_ledger_events" in spec and spec["cu_ledger_events"] is not None:
+            lines = [json.dumps(ev, sort_keys=True) for ev in spec["cu_ledger_events"]]
+            (run_dir / "cu_ledger.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return root

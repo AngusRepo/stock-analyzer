@@ -157,7 +157,8 @@ def test_a_d1_client_that_cannot_be_built_blocks_the_pass(monkeypatch, broken):
                                       control=None if broken == "D1SubmissionControl" else Control(),
                                       repository=None if broken == "D1IntakeRepository" else _repo()[0],
                                       market_factory=lambda **kw: FakeBroker())
-    assert out == {**EMPTY, "status": "blocked", "reason": "live_intake_d1_unavailable:RuntimeError"}
+    assert out["status"] == "blocked" and out["reason"] == "live_intake_d1_unavailable:RuntimeError"
+    assert len(out["warnings"]) == 1 and out["warnings"][0]["event"] == "live_intake_pass_blocked"
 
 
 def test_a_paused_control_sends_nothing():
@@ -233,7 +234,8 @@ def test_a_market_that_cannot_be_built_blocks_the_pass():
         raise LiveMarketUnavailable("live_config_mode_invalid")
     repo, _ = _repo()
     out, _ = _pass(repo, Reader([]), Gateway(repo), _tw(DAY, "10:01"), factory=factory)
-    assert out == {**EMPTY, "status": "blocked", "reason": "live_config_mode_invalid"}
+    assert out["status"] == "blocked" and out["reason"] == "live_config_mode_invalid"
+    assert len(out["warnings"]) == 1 and out["warnings"][0]["event"] == "live_intake_pass_blocked"
 
 
 def test_unreadable_paper_orders_block_the_pass():
@@ -242,7 +244,8 @@ def test_unreadable_paper_orders_block_the_pass():
             raise TimeoutError("d1")
     repo, _ = _repo()
     out, _ = _pass(repo, Broken([]), Gateway(repo), _tw(DAY, "10:01"))
-    assert out == {**EMPTY, "status": "blocked", "reason": "paper_orders_unavailable:TimeoutError"}
+    assert out["status"] == "blocked" and out["reason"] == "paper_orders_unavailable:TimeoutError"
+    assert len(out["warnings"]) == 1 and out["warnings"][0]["event"] == "live_intake_pass_blocked"
 
 
 def test_the_deadline_alert_reaches_the_callers_warn():

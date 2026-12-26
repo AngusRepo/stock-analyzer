@@ -78,6 +78,7 @@ def run_live_intake_pass(
     from services.live_intake import (
         D1IntakeRepository,
         LIVE_CONFIG_ALERT,
+        PASS_BLOCKED_ALERT,
         TRADING_CONFIG_ALERT,
         _emit_once,
         _log_warning,
@@ -139,14 +140,15 @@ def run_live_intake_pass(
             live_config=live_config, trading_config=trading_config, risk_config=risk_config,
             trading_day_confirmed=trading_day, env=env)
     except LiveMarketUnavailable as exc:
-        return _early("blocked", str(exc))
+        # CR r3 F5(3): early-return pass failure must emit a daily-once alert.
+        return _alert_config(PASS_BLOCKED_ALERT, PASS_BLOCKED_ALERT, str(exc))
     try:
         reader = reader or D1PaperReader()
         # The same control reaches the relay: its chain read keeps the order-path bound (R17).
         control = control or D1SubmissionControl(env=env, read_timeout=order_path_read_timeout(env))
         repository = repository or D1IntakeRepository()
     except Exception as exc:
-        return _early("blocked", f"live_intake_d1_unavailable:{type(exc).__name__}")
+        return _alert_config(PASS_BLOCKED_ALERT, PASS_BLOCKED_ALERT, f"live_intake_d1_unavailable:{type(exc).__name__}")
     try:
         repository.clear_alert(TRADING_CONFIG_ALERT)
     except Exception:
@@ -154,7 +156,7 @@ def run_live_intake_pass(
     try:
         paper_orders = reader.orders()
     except Exception as exc:
-        return _early("blocked", f"paper_orders_unavailable:{type(exc).__name__}")
+        return _alert_config(PASS_BLOCKED_ALERT, PASS_BLOCKED_ALERT, f"paper_orders_unavailable:{type(exc).__name__}")
 
     # CR r2 F2: intake's pre-submit control read MUST use PR #912's fast-fail (1 attempt, bounded timeout).
     def _fast_submission_state() -> Mapping[str, Any]:
@@ -170,10 +172,13 @@ def run_live_intake_pass(
         else None
     )
 
-    # CR r2 F5: system-owned sellable shares from live execution ledger (never broker personal holdings).
-    sellable_fn = getattr(execution_repository, "system_sellable_shares", None)
-    if not callable(sellable_fn):
-        sellable_fn = getattr(repository, "system_sellable_shares", None)
+    # Wei 12/26 AQ + CR r3 F2: wire shared execution ledger & batched alignment reader.
+    # If an explicit execution_repository is supplied (including legacy test stubs implementing
+    # only system_sellable_shares), read exclusively from it instead of bypassing to repository.
+    ledger_source = execution_repository if execution_repository is not None else repository
+    ledger_fn = getattr(ledger_source, "system_position_ledger", None)
+    all_ledgers_fn = getattr(ledger_source, "all_system_position_ledgers", None)
+    sellable_fn = getattr(ledger_source, "system_sellable_shares", None)
 
     return run_live_intake(
         paper_orders=paper_orders, live_config=live_config, trading_day_confirmed=trading_day,
@@ -183,6 +188,8 @@ def run_live_intake_pass(
         status=status or (lambda key: relay_execution_live_status(key, env=env)),
         fees=fees if isinstance(fees, Mapping) else None, risk_config=risk_config,
         paper_portfolio_value=reader.portfolio_value, now=now, clock=clock, warn=warn,
-        system_sellable_shares=sellable_fn,
+        system_sellable_shares=sellable_fn if not callable(ledger_fn) else None,
+        system_position_ledger=ledger_fn,
+        all_system_position_ledgers=all_ledgers_fn,
         notify_control_unreadable=notify_unreadable,
     )

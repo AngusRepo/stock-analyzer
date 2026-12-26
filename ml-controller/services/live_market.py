@@ -169,14 +169,15 @@ class GatewayLiveMarket:
             raise LiveMarketUnavailable("trading_day_not_confirmed")
         if not self._kill_switch_off:
             raise LiveMarketUnavailable("kill_switch_active_or_unknown")
-        generated = self._now().astimezone(timezone.utc)
-        if not in_continuous_session(self._config, generated.astimezone(TW)):
+        if not in_continuous_session(self._config, self._now().astimezone(TW)):
             raise LiveMarketUnavailable("market_session_closed")
         scope = str(self._env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
         secret = str(self._env.get("LIVE_EXECUTION_HMAC_SECRET") or "")
         if not scope or not secret:
             raise LiveMarketUnavailable("live_packet_config_incomplete")
         quote_limits = self._require_quote_max_age_ms()
+        # Latency optimization (Card #162 11:42 TW): complete Hub + broker-truth reads BEFORE
+        # stamping packet generated_at / expires_at so network I/O does not burn the 5s TTL.
         snapshots = {lot: {"schema_version": "authoritative_execution_snapshot_v1", "lot_type": lot,
                            "status": "ready", "selected_source": BOOK_SOURCE,
                            "max_age_ms": quote_limits["book"],
@@ -186,6 +187,9 @@ class GatewayLiveMarket:
         truth = self._gateway("/v1/broker-truth", {"symbol": str(intent.get("symbol") or "")})
         if truth.get("status") != "ready" or any(truth.get(key) is None for key in _TRUTH_KEYS):
             raise LiveMarketUnavailable("broker_truth_incomplete")
+        generated = self._now().astimezone(timezone.utc)
+        if not in_continuous_session(self._config, generated.astimezone(TW)):
+            raise LiveMarketUnavailable("market_session_closed")
         packet = {
             "schema_version": SCHEMA_VERSION, "idempotency_key": idempotency_key, "trade_date": trade_date,
             "generated_at": generated.isoformat(),

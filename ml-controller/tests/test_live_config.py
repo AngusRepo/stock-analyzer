@@ -210,7 +210,9 @@ _ALLOWED = {
         180000: "board#236 signal hard safety ceiling guardrail (ms)",
     },
     "services/finlab_live_submit_service.py": {
-        2: "traceback depth in the sanitized error", 3.0: "KV read timeout (seconds)",
+        2: "traceback depth in the sanitized error & 2-decimal ms rounding",
+        3.0: "KV read timeout (seconds) / 3 parallel KV reads",
+        1000.0: "ms per second for sign_to_submit_ms latency metric",
     },
     "services/finlab_execution_shadow_service.py": {3.0: "KV read timeout (seconds)"},
     "services/live_config.py": {
@@ -222,8 +224,9 @@ _ALLOWED = {
         1000: "TW board lot size (shares per lot)",
     },
     "services/live_intake.py": {
+        2: "bounded 1 same-pass re-sign on expired sell packet & 2-decimal ms rounding",
         100: "alert key length (execution 0009 CHECK)",
-        1000: "TW board lot size (shares per lot)", 5.0: "D1 request timeout (seconds)",
+        1000: "TW board lot size (shares per lot) & ms per second", 5.0: "D1 request timeout (seconds)",
         200: "gateway reason length kept in status_reason",
         300: "alert reason length (execution 0009 CHECK)",
     },

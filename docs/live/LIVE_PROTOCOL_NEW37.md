@@ -50,9 +50,17 @@
   - 實盤股數 ＝ floor(Paper 股數 × 比例)，再依券商可用現金與 `trading:risk_config.order.maxSingleOrderValue` 截斷。
   - 可用現金 ＝ min(銀行餘額, 銀行餘額＋未交割淨額) − 當天已承諾（含結果不明）的買單所需現金。
     - 這裡的未交割淨額包含「今天到期」的款項：盤中觀察到的銀行餘額可能還沒扣。NAV 照 R18 規則，不含今天到期的款項。
-- **賣出（3e，Wei 10/29 修正為按比例）**：
-  - 實盤股數 ＝ min(floor(Paper 賣出股數 ÷ Paper 賣出前持股 × 實盤持股), 實盤持股)。
-  - Paper 這筆把部位清空時，實盤把該檔持股全部賣出。
+- **賣出（3e，Wei 10/29 修正為按比例；Wei 12/26 AQ 專用帳戶修訂）**：
+  - 本實盤帳戶專供程式交易使用（不混用個人手動部位）；`pause` 後系統維持停止，Wei 可於券商端緊急手動平倉，恢復前須先對齊帳本。
+  - 系統對該檔**有買進紀錄**時，賣出上限採「券商實際持股 − 在途賣單（`max(0, broker_actual_shares - open_sell_shares)`）」，避免成交回報延遲或短暫寫入失敗導致帳本低估而擋下停損單。
+  - 系統對該檔**零買進紀錄**時，絕不賣出（記 `SKIPPED`、`system_never_bought_symbol`），同時擋下所有新買單並發告警。
+  - 系統帳本作為核對／對帳真相來源：若 `ledger_shares != broker_actual_shares`、單條 leg 成交量超過委託量（`ledger_untrustworthy`）或存在前一日未結清的 `SUBMITTING`/`UNKNOWN`/未對帳 leg，立即**擋下新買單並發每日一次告警**（寫明標的與股數差），停損賣出仍依券商實際持股放行。
+  - 共用對齊機制（`live_position_alignment.py` / `D1BrokerExecutionRepository.check_broker_ledger_alignment` + `align_ledger_with_broker`）：比對系統帳本持股／未結委託與券商實際持股／未結委託，未對齊前禁止 resume 後新買進，並供 PR #917（resume 檢查）與 PR #916（每日收盤帳本）共用。
+  - 成交量與均價（F1 + PR #916 R1）：每條 leg 的 `filled_shares` 與成交量加權 `average_fill_price`（`sum(qty * price) / sum(qty)`）一律從去重後的 `broker_execution_events` 重算（`max(event_sum, latest_reconcile_total)`），絕不做 `old + qty` 累加或以最後一筆價格覆寫均價；可信成交量上限為 `requested_shares`，超額標記帳本不可信並擋買告警。
+  - 盤後收尾對帳（F2）：gateway 盤後對當日所有未結 leg 執行 `reconcile_unclosed_legs_after_close`，寫入最終成交量、加權均價與終態；帳本僅釋放終態 leg 與已過期且未送券商的 `RESERVED` leg 餘額，前日未結 leg 發每日一次告警。
+  - 5 秒封包延遲與重試（Card #162 11:42 TW & F4/F5）：所有 D1／KV／控制鏈／行情讀取均於簽發 5 秒封包**之前**完成，每筆送單記錄 `sign_to_submit_ms`；封包未送出即過期或暫時性 pre-reserve 讀取失敗（控制鏈不可讀、gateway D1/KV 逾時、行情 Hub 逾時）發即時告警並**當日重試**（封包過期當輪有界重簽一次，絕不延到下一交易日）；收盤後執行統一未送賣單掃描（含無 live_intake 列之當日 Paper 賣單與 DEFERRED 賣單），且任何早退異常 pass（人工 `pause` 除外）均即時發每日一次告警。
+  - 實盤股數 ＝ min(floor(Paper 賣出股數 ÷ Paper 賣出前持股 × 實盤可用股數), 實盤可用股數)。
+  - Paper 這筆把部位清空時，實盤把該檔可用持股全部賣出。
   - Paper 賣出前持股只從 `paper_orders` 依序累加推得，不讀 `paper_positions`。賣出股數大於推得的持股時記 BLOCKED（`paper_position_inconsistent`）。
   - 賣單不用分母。
 - 換算結果、輸入和截斷原因寫進 `live_intake_orders_v1.conversion_json`，記錄 sha，之後不可修改。

@@ -121,6 +121,7 @@ class PersistentFinlabExecutionGateway:
         self._connected = False
         self._unhealthy_reason: str | None = None
         self._unverified_fill_order_ids: set[str] = set()
+        self._last_eod_reconcile_date: str | None = None
         self._stop = threading.Event()
         self._callback_overflow = 0
         size = max(100, int(self.env.get("LIVE_EXECUTION_CALLBACK_QUEUE_SIZE") or 2000))
@@ -234,11 +235,31 @@ class PersistentFinlabExecutionGateway:
                 event_type, payload, source = self._events.get(timeout=0.5)
             except queue.Empty:
                 continue
+            persisted = False
             try:
-                self.repository.record_broker_event(event_type, payload, source=source)
-            except Exception:
-                self._unhealthy_reason = "broker_event_persistence_failed"
-                logger.exception("[ExecutionGateway] callback persistence failed")
+                for attempt in range(3):
+                    try:
+                        self.repository.record_broker_event(event_type, payload, source=source)
+                        persisted = True
+                        break
+                    except Exception:
+                        if attempt < 2:
+                            logger.warning(
+                                "[ExecutionGateway] callback persistence failed (attempt %d/3), retrying",
+                                attempt + 1,
+                                exc_info=True,
+                            )
+                            self._stop.wait(0.05 * (attempt + 1))
+                        else:
+                            self._unhealthy_reason = "broker_event_persistence_failed"
+                            logger.exception("[ExecutionGateway] callback persistence failed after 3 attempts")
+                if not persisted and self._account is not None and not self._stop.is_set():
+                    # CR r3 F3: trigger idempotent reconcile so failed fill write never drops fills
+                    # and gateway recovers healthy once D1 write succeeds.
+                    try:
+                        self.reconcile_once()
+                    except Exception:
+                        logger.exception("[ExecutionGateway] post-persistence-failure reconcile failed")
             finally:
                 self._events.task_done()
 
@@ -248,9 +269,30 @@ class PersistentFinlabExecutionGateway:
             try:
                 if not self._connected or (self._unhealthy_reason or "").startswith("broker_connection:"):
                     self._recover_connection()
-                elif self.repository.recoverable_legs() or self._unhealthy_reason in {"broker_fill_lot_type_unrecognized", "broker_trade_cache_degraded"} or self._trade_cache_degraded():
-                    # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes.
+                elif (
+                    self.repository.recoverable_legs()
+                    or self._unhealthy_reason in {
+                        "broker_fill_lot_type_unrecognized",
+                        "broker_trade_cache_degraded",
+                        "broker_event_persistence_failed",
+                        "broker_reconciliation_failed",
+                    }
+                    or self._trade_cache_degraded()
+                ):
+                    # Callback-first. Poll ambiguous SUBMITTING/UNKNOWN or failed-persistence recovery.
                     self.reconcile_once()
+                # CR r3 F2: once per trading day after 13:35 TW close, finalize unclosed ROD legs.
+                now_tw = self._clock().astimezone(_TW)
+                today = now_tw.date().isoformat()
+                if (
+                    self._account is not None
+                    and self._connected
+                    and now_tw.weekday() < 5
+                    and now_tw.strftime("%H:%M") >= "13:35"
+                    and self._last_eod_reconcile_date != today
+                ):
+                    self.reconcile_unclosed_legs_after_close(trade_date=today)
+                    self._last_eod_reconcile_date = today
             except Exception:
                 self._unhealthy_reason = "broker_reconciliation_failed"
                 logger.exception("[ExecutionGateway] reconciliation failed")
@@ -692,12 +734,87 @@ class PersistentFinlabExecutionGateway:
             elif self._unhealthy_reason and (
                 self._unhealthy_reason.startswith("broker_connection:")
                 or self._unhealthy_reason == "broker_reconciliation_failed"
+                or self._unhealthy_reason == "broker_event_persistence_failed"
                 or self._unhealthy_reason == "broker_fill_lot_type_unrecognized"
                 or self._unhealthy_reason == "broker_trade_cache_degraded"
             ):
                 self._unhealthy_reason = None
             self._connected = True
             return {"status": "ok", "trade_count": len(trades)}
+
+    def reconcile_unclosed_legs_after_close(self, *, trade_date: str | None = None) -> dict[str, Any]:
+        """CR r3 F2: after market close, reconcile ALL unclosed legs for trade_date.
+
+        1. Runs `reconcile_once()` against the broker (when connected) to persist final
+           `filled_shares` and weighted `average_fill_price` from `api.list_trades()`.
+        2. Any remaining ACKNOWLEDGED / PARTIALLY_FILLED ROD leg for `trade_date` lapsed at
+           13:30 TW close -> records terminal `STATUS_RECONCILIATION` (`FILLED` if
+           filled >= requested else `CANCELLED`), releasing unfilled shares for next day.
+        3. Any leg STILL in `SUBMITTING` or `UNKNOWN` after broker sync is NOT silently
+           cancelled (never assumes 0 without broker proof); returned in `unresolved_legs`
+           so next-day checks alert loudly.
+        """
+        day = str(trade_date or self._clock().astimezone(_TW).date().isoformat())
+        with self._lock:
+            reconcile_summary = self.reconcile_once() if self._account is not None else {"status": "not_started", "trade_count": 0}
+            unclosed_reader = getattr(self.repository, "unclosed_legs_for_date", None)
+            if not callable(unclosed_reader):
+                return {
+                    "status": "ok",
+                    "trade_date": day,
+                    "reconcile": reconcile_summary,
+                    "finalized_legs": [],
+                    "unresolved_legs": [],
+                }
+            unclosed = list(unclosed_reader(day) or [])
+            finalized: list[dict[str, Any]] = []
+            unresolved: list[dict[str, Any]] = []
+            now_iso = self._now().astimezone(timezone.utc).isoformat()
+            for leg in unclosed:
+                status = str(leg.get("status") or "").upper()
+                leg_id = str(leg.get("leg_id") or "")
+                if status in {"SUBMITTING", "UNKNOWN"}:
+                    unresolved.append({
+                        "leg_id": leg_id,
+                        "symbol": leg.get("symbol"),
+                        "side": leg.get("side"),
+                        "status": status,
+                        "requested_shares": int(leg.get("requested_shares") or 0),
+                    })
+                    continue
+                if status not in {"ACKNOWLEDGED", "PARTIALLY_FILLED"}:
+                    continue
+                requested = int(leg.get("requested_shares") or 0)
+                filled = int(leg.get("filled_shares") or 0)
+                terminal_broker_status = "Filled" if (requested > 0 and filled >= requested) else "Cancelled"
+                payload = {
+                    "broker_order_id": str(leg.get("broker_order_id") or ""),
+                    "client_tag": str(leg.get("client_tag") or ""),
+                    "status": terminal_broker_status,
+                    "filled_shares": filled,
+                    "average_fill_price": leg.get("average_fill_price"),
+                    "event_time": now_iso,
+                    "exchange_sequence": f"eod-close:{day}:{leg_id}",
+                }
+                result = self.repository.record_broker_event(
+                    "STATUS_RECONCILIATION", payload, source="eod_close_reconcile"
+                )
+                updated_leg = result.get("leg") if isinstance(result, Mapping) else None
+                finalized.append({
+                    "leg_id": leg_id,
+                    "symbol": leg.get("symbol"),
+                    "side": leg.get("side"),
+                    "filled_shares": int((updated_leg or {}).get("filled_shares", filled) or 0),
+                    "average_fill_price": (updated_leg or {}).get("average_fill_price", leg.get("average_fill_price")),
+                    "status": str((updated_leg or {}).get("status") or terminal_broker_status.upper()),
+                })
+            return {
+                "status": "ok",
+                "trade_date": day,
+                "reconcile": reconcile_summary,
+                "finalized_legs": finalized,
+                "unresolved_legs": unresolved,
+            }
 
     def close(self) -> None:
         self._stop.set()

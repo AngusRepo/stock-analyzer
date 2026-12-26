@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
@@ -152,15 +153,34 @@ def _submit(
 
     repo = repository or D1BrokerExecutionRepository()
     try:
-        existing = repo.find_intent(str(packet.get("idempotency_key") or ""))
+        idem_key = str(packet.get("idempotency_key") or "")
         trade_date = str(packet.get("trade_date") or packet_intent.get("tradeDate") or "")
         side = str(packet_intent.get("side") or "").lower()
-        daily_count = repo.daily_side_order_count(trade_date, side)
-        if existing is not None:
-            daily_count = max(0, daily_count - 1)
-        risk_config = (risk_loader or _default_risk_loader)()
-        live_config = (live_config_loader or load_live_config)()
-        fees = (fees_loader or load_trading_fees)()
+        # Latency optimization (Card #162 11:42 TW): combine find_intent + daily_side_order_count
+        # into 1 D1 RTT when repo supports pre_submit_intent_stats (saves 240ms post-sign).
+        stats_fn = getattr(repo, "pre_submit_intent_stats", None)
+        if callable(stats_fn):
+            key_exists, daily_count = stats_fn(idem_key, trade_date, side)
+            if key_exists:
+                daily_count = max(0, daily_count - 1)
+        else:
+            existing = repo.find_intent(idem_key)
+            daily_count = repo.daily_side_order_count(trade_date, side)
+            if existing is not None:
+                daily_count = max(0, daily_count - 1)
+        # Parallelize the 3 independent default KV reads (risk/live/fees) to save 2 KV RTTs (~480ms).
+        if risk_loader is None and live_config_loader is None and fees_loader is None:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_risk = pool.submit(_default_risk_loader)
+                f_live = pool.submit(load_live_config)
+                f_fees = pool.submit(load_trading_fees)
+                risk_config = f_risk.result()
+                live_config = f_live.result()
+                fees = f_fees.result()
+        else:
+            risk_config = (risk_loader or _default_risk_loader)()
+            live_config = (live_config_loader or load_live_config)()
+            fees = (fees_loader or load_trading_fees)()
     except Exception as exc:
         return _blocked(packet, f"execution_control_plane_unavailable:{exc.__class__.__name__}", env_status=env_status)
 
@@ -215,20 +235,39 @@ def _submit(
         if side == "sell":
             exclude_key = str(packet.get("idempotency_key") or "")
             requested_shares = int(packet_intent.get("requestedShares") or 0)
-            # Under the submit lock, so two concurrent sells cannot both count the same
-            # shares: verify BOTH broker position (minus open sells) AND system execution
-            # ledger sellable shares (Wei 12/26 AQ: never sell manual personal holdings).
+            # Under the submit lock, so two concurrent sells cannot both count the same shares.
+            # Wei 2026-12-26 AQ:
+            # 1) Zero system buy record -> NEVER sell (system_ledger_no_buy_record_at_submit).
+            # 2) Sell cap uses broker actual holdings minus open sells (from the same shared
+            #    ledger function as intake), so an under-counted ledger (late buy fill / failed
+            #    fill write) never blocks a stop-loss!
             try:
-                open_sells = repo.open_sell_shares(str(packet.get("trade_date") or ""), symbol,
-                                                   exclude_key=exclude_key)
-                ledger_sellable = repo.system_sellable_shares(symbol, exclude_key=exclude_key)
+                now_utc = current_now()
+                ledger_fn = getattr(repo, "system_position_ledger", None)
+                if type(repo) is D1BrokerExecutionRepository:
+                    # Single D1 round-trip returning both has_system_buy and open_sell_shares.
+                    ledger = repo.system_position_ledger(
+                        symbol, exclude_key=exclude_key, today=trade_date, now=now_utc
+                    )
+                    open_sells = int(ledger["open_sell_shares"])
+                    has_system_buy = bool(ledger["has_system_buy"])
+                else:
+                    open_sells = int(repo.open_sell_shares(trade_date, symbol, exclude_key=exclude_key))
+                    if callable(ledger_fn):
+                        try:
+                            ledger = ledger_fn(symbol, exclude_key=exclude_key, today=trade_date, now=now_utc)
+                        except TypeError:
+                            ledger = ledger_fn(symbol, exclude_key=exclude_key)
+                        has_system_buy = bool(ledger.get("has_system_buy"))
+                    else:
+                        has_system_buy = int(repo.system_sellable_shares(symbol, exclude_key=exclude_key)) > 0
             except Exception as exc:
                 return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}",
                                 env_status=env_status)
+            if not has_system_buy:
+                return _blocked(packet, "system_ledger_no_buy_record_at_submit", env_status=env_status)
             if int(actual_broker_truth.get("position_shares") or 0) - int(open_sells) < requested_shares:
                 return _blocked(packet, "broker_position_insufficient_at_submit", env_status=env_status)
-            if int(ledger_sellable) < requested_shares:
-                return _blocked(packet, "system_ledger_position_insufficient_at_submit", env_status=env_status)
         try:
             reservation = repo.reserve_intent(packet)
         except Exception as exc:
@@ -239,6 +278,7 @@ def _submit(
                             before_reservation=False)  # this key already has an intent
 
         intent_id = str(reservation.get("intent_id") or "")
+        generated_at = parse_time(packet.get("generated_at"))
         source_legs = _leg_map(packet_intent)
         existing_legs = repo.list_legs(intent_id)
         if existing_legs and all(str(leg.get("status") or "") in NON_RETRYABLE_LEG_STATES for leg in existing_legs):
@@ -256,7 +296,7 @@ def _submit(
                 "env_status": env_status,
             }
 
-        for stored_leg in repo.list_legs(intent_id):
+        for stored_leg in existing_legs:
             leg_key = str(stored_leg.get("leg_key") or "")
             current_status = str(stored_leg.get("status") or "")
             if current_status in NON_RETRYABLE_LEG_STATES:
@@ -319,6 +359,12 @@ def _submit(
                 if now is not None:
                     submit_kwargs["now"] = current_now
                 order_id = execution_gateway.submit_leg(**submit_kwargs)
+                submitted_at = current_now()
+                leg_sign_to_submit_ms = (
+                    round(max(0.0, (submitted_at - generated_at).total_seconds() * 1000.0), 2)
+                    if generated_at is not None and generated_at.tzinfo is not None and submitted_at.tzinfo is not None
+                    else None
+                )
                 ack = repo.mark_submit_ack(
                     str(claimed.get("leg_id") or ""),
                     order_id,
@@ -327,6 +373,7 @@ def _submit(
                         "leg_id": claimed.get("leg_id"),
                         "leg_key": leg_key,
                         "lot_type": claimed.get("lot_type"),
+                        "sign_to_submit_ms": leg_sign_to_submit_ms,
                     },
                 )
                 submitted.append(
@@ -338,6 +385,7 @@ def _submit(
                         "odd_lot": odd_lot,
                         "broker_order_id": order_id,
                         "status": ack.get("status"),
+                        "sign_to_submit_ms": leg_sign_to_submit_ms,
                     }
                 )
             except BrokerOrderRejected as exc:
@@ -383,6 +431,7 @@ def _submit(
                     "trace_tail": _sanitize(traceback.format_exc(limit=2), values),
                 }
 
+        latencies = [float(item["sign_to_submit_ms"]) for item in submitted if item.get("sign_to_submit_ms") is not None]
         return {
             "schema_version": SCHEMA_VERSION,
             "status": "submitted",
@@ -393,6 +442,7 @@ def _submit(
             "intent_id": intent_id,
             "submitted_orders": submitted,
             "legs": repo.list_legs(intent_id),
+            "sign_to_submit_ms": max(latencies) if latencies else None,
             "can_submit_real_order": True,
             "live_submit_enabled": True,
             "env_status": env_status,

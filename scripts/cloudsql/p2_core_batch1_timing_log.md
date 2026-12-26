@@ -1,7 +1,7 @@
 # Card #955 (P2 `market+core` Phase 1 Batch 1) Timing Log & Parity Summary
 
 - **Card**: `AngusRepo/stockvision-board#955` (Phase 1 — PG SQL constants alongside untouched D1 SQL, NOT wired into live execution)
-- **Base Branch**: `gemini/card-953-p0-pg-native-cutover` (`427792b12`, PR #895 r3)
+- **Base Branch**: `gemini/card-953-p0-pg-native-cutover` (`db44d7d77`, PR #895 r8)
 - **Measurement Date**: 2026-12-25 (real wall-clock execution verified on local SQLite + PostgreSQL 16.16 `LC_COLLATE='C'`)
 - **Release Classification**: **`identity=reuse`** (100% reuse; 4 candidate files in Paper native-identity closure excluded cleanly before editing)
 

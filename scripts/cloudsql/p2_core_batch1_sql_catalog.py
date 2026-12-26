@@ -307,7 +307,7 @@ def _extract_inventory_d1_map(
         domain, _, _, _ = inv._extract_tables_and_domains(
             rel_path, norm_sql, tables_by_domain, domains_by_table
         )
-        if domain == "non_domain":
+        if domain in ("non_domain", "non_domain_allowlisted"):
             continue
         sig_base = (rel_path, fn_name, direction, norm_sql)
         idx = occ[sig_base]
@@ -580,7 +580,7 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
         ("market.finlab_taxonomy.audit_legacy_tags", "market:read:2e8a01ff9cde759b", "AUDIT_FINLAB_TAXONOMY_LEGACY_TAGS_PG_SQL"),
         ("market.finlab_taxonomy.audit_unexpected", "market:read:fb1612687802d865", "AUDIT_FINLAB_TAXONOMY_UNEXPECTED_PG_SQL"),
         ("market.finlab_taxonomy.load_primary_industries", "market:read:8a3c46ec1cddd3b5", "LOAD_PRIMARY_FINLAB_INDUSTRIES_PG_SQL"),
-        ("core.finlab_taxonomy.sync_stocks_list", "core:read:a84e7604a5f81f3c", "SYNC_CORE_STOCKS_SECTORS_PG_SQL"),
+        ("core.finlab_taxonomy.sync_stocks_list", "core:read:ede99012ec553a6c", "SYNC_CORE_STOCKS_SECTORS_PG_SQL"),
         ("core.finlab_taxonomy.sync_stocks_update", "core:write:66c632a512b8484b", "SYNC_CORE_STOCKS_UPDATE_SECTOR_PG_SQL"),
     ]
     for stmt_id, inv_key, pg_sym in ft_map:

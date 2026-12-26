@@ -36072,8 +36072,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "pg_advisory_xact_lock(hashtext('market:external_evidence_items:upsert'))",
-      "lock_rationale": "market.external_evidence_items has no UNIQUE(source_id, source_url, published_at); transaction must acquire UPSERT_EXTERNAL_LOCK_PG_SQL first under lock_timeout='5s' to prevent concurrent READ COMMITTED NOT EXISTS duplicate inserts."
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "market.external_evidence_items has no UNIQUE(source_id, source_url, published_at); transaction must acquire UPSERT_EXTERNAL_LOCK_PG_SQL with key 'market:external_evidence_items:upsert' first under lock_timeout='5s' to prevent concurrent READ COMMITTED NOT EXISTS duplicate inserts."
     },
     {
       "statement_key": "market:write:eea361939bf41671",
@@ -36380,8 +36380,8 @@
       "untranslatable_reason": "forbidden_identifier",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "pg_advisory_xact_lock(hashtext('market:finlab_taxonomy_owner:repair'))",
-      "lock_rationale": "Correlated EXISTS self-dedupe on market.sector_taxonomy_membership_snapshots_v1; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL first under lock_timeout='5s'."
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Correlated EXISTS self-dedupe on market.sector_taxonomy_membership_snapshots_v1; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL with key 'market:finlab_taxonomy_owner:repair' first under lock_timeout='5s'."
     },
     {
       "statement_key": "market:write:4b23f0893108eef7",
@@ -36447,8 +36447,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "pg_advisory_xact_lock(hashtext('market:finlab_taxonomy_owner:repair'))",
-      "lock_rationale": "Cross-table NOT EXISTS against sector_taxonomy_snapshot_runs_v1; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL first under lock_timeout='5s'."
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Cross-table NOT EXISTS against sector_taxonomy_snapshot_runs_v1; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL with key 'market:finlab_taxonomy_owner:repair' first under lock_timeout='5s'."
     },
     {
       "statement_key": "market:write:a80eba3f24a26198",
@@ -36672,8 +36672,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "pg_advisory_xact_lock(hashtext('market:finlab_taxonomy_owner:repair'))",
-      "lock_rationale": "Cross-table NOT EXISTS against sector_taxonomy_snapshot_runs_v1; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL first under lock_timeout='5s'."
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Cross-table NOT EXISTS against sector_taxonomy_snapshot_runs_v1; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL with key 'market:finlab_taxonomy_owner:repair' first under lock_timeout='5s'."
     },
     {
       "statement_key": "market:read:4b683474500b8561",
@@ -36760,8 +36760,8 @@
       "untranslatable_reason": "forbidden_identifier",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "pg_advisory_xact_lock(hashtext('market:finlab_taxonomy_owner:repair'))",
-      "lock_rationale": "Correlated EXISTS self-dedupe on market.finlab_taxonomy_tags; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL first under lock_timeout='5s'."
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Correlated EXISTS self-dedupe on market.finlab_taxonomy_tags; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL with key 'market:finlab_taxonomy_owner:repair' first under lock_timeout='5s'."
     },
     {
       "statement_key": "market:read:c51c6546f561b807",

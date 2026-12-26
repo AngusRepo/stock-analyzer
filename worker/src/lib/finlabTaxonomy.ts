@@ -235,7 +235,7 @@ export const LOAD_PRIMARY_FINLAB_INDUSTRIES_PG_SQL =
   "ORDER BY symbol ASC"
 
 export const SYNC_CORE_STOCKS_SECTORS_PG_SQL =
-  'SELECT symbol, sector FROM core.stocks ORDER BY symbol ASC'
+  'SELECT symbol, sector, listing_market, delisted_date FROM core.stocks ORDER BY symbol ASC'
 
 export const SYNC_CORE_STOCKS_UPDATE_SECTOR_PG_SQL =
   "UPDATE core.stocks SET sector = $1, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE symbol = $2"

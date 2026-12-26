@@ -5,7 +5,7 @@
     "core.ext_evidence.main_recommendations": "c1135eac6bd467c13d8cb4bd3423eb52747b7760c651074bf6a6d208bed98f2b",
     "core.ext_evidence.resolve_run_dates": "5eb6dda8002c0512e86e3afa086e2852fe6f5b572f2b7f412456621da85ea240",
     "core.finlab_canonical_apply.current_listing": "e4d1839b5ac86e5b72a8937a1d8046fa4a2fa111370bb4819b1316dda24d2271",
-    "core.finlab_taxonomy.sync_stocks_list": "16a4184b8ed3a828d8632a4b40d6d56c36379e9332bb934b429f4eb33f6c0a09",
+    "core.finlab_taxonomy.sync_stocks_list": "3818e82215cd43b7a82edd9dd39575f38b453db45f313f0deab47d50eae70230",
     "core.finlab_taxonomy.sync_stocks_update": "3efa7e20a3d9ad59d53c514138baff69f9d15b1ebc842f19429125f0801ed7a2",
     "core.fundamental.load_stock_symbol": "088e144d5ba3a84843f1c2f172bc6ec5996c7053ab0c7168d31cc8df0ed455d7",
     "core.hmm_inputs.latest_date": "775168c33d191111c8ee17d4d0504fd44b051ea8789f2cb302ce9b8a991f6785",

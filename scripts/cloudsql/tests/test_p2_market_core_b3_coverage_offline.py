@@ -49,6 +49,7 @@ from p2_market_core_b3_sql_catalog import (  # noqa: E402
     ALREADY_VERIFIED_P0_STATEMENTS,
     BATCH3_FILES,
     DESIGN_CHANGE_REQUIRED_STATEMENTS,
+    DESIGN_CHANGE_REQUIRED_VARIANTS,
     EXCLUDED_NEW_GRANT_FILES,
     Batch3SqlPair,
     load_all_batch3_sql_pairs,
@@ -146,6 +147,7 @@ def validate_batch3_sql_pair(spec: Batch3SqlPair, schemas: dict[str, Any]) -> li
         for (d_col, d_dir, _), (p_col, p_dir, _) in zip(d1_order, pg_order):
             if d_dir != p_dir:
                 errors.append(f"order_by_direction_mismatch: d1=({d_col} {d_dir}) vs pg=({p_col} {p_dir})")
+    if pg_order:
         ref_cols_nullable: dict[str, bool] = {}
         for dom in spec.domains:
             schema = schemas.get(dom)
@@ -231,9 +233,10 @@ class TestP2MarketCoreBatch3CoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(len(catalog_ids), 206)
 
         live_src = (TESTS_DIR / "test_p2_market_core_b3_parity_live.py").read_text(encoding="utf-8")
-        # Rule #7: zero hardcoded machine paths in test files
+        # Rule #7: zero hardcoded machine paths in test files & mandatory local-DSN safety guard
         self.assertNotIn("/Volumes/FireCuda", live_src)
         self.assertNotIn("/Users/", live_src)
+        self.assertIn("assert_safe_local_test_dsn(dsn)", live_src)
 
         dynamic_prefixes = (
             "market.dataset_snapshot.first_date.",
@@ -312,6 +315,50 @@ class TestP2MarketCoreBatch3CoverageAndGuardsOffline(unittest.TestCase):
             "NOT ILIKE",
             self.catalog["learning.audit_json.candidate.strategy_decision_log"].pg_sql,
         )
+        # CR r1 F1: strategy_decision_log_ref_v2 PG CAS MUST NOT mutate legacy_rowid;
+        # `moveRowid: true` MUST throw fail-closed and be tracked in DESIGN_CHANGE_REQUIRED_VARIANTS.
+        self.assertIn(
+            "learning.audit_json.cas.strategy_decision_log_ref_v2:moveRowid=true",
+            DESIGN_CHANGE_REQUIRED_VARIANTS,
+        )
+        self.assertNotIn(
+            "legacy_rowid =",
+            self.catalog["learning.audit_json.cas.strategy_decision_log_ref_v2"].pg_sql,
+        )
+        audit_src = (REPO_ROOT / "worker/src/lib/auditJsonArchive.ts").read_text(encoding="utf-8-sig")
+        self.assertIn("audit_json_pg_move_rowid_unsupported_use_in_place_cas", audit_src)
+
+        # CR r1 S1 & S2: exact D1 index tie-breaker ORDER BY clauses
+        for sid in (
+            "market.screener_mkt.canonical_chip_full",
+            "market.screener_mkt.canonical_chip_compat",
+            "market.backtest_engine.load_canonical_chips",
+        ):
+            self.assertIn(
+                "ORDER BY date DESC, market_segment ASC NULLS FIRST, stock_id ASC, legacy_rowid ASC",
+                self.catalog[sid].pg_sql,
+            )
+        self.assertIn(
+            "ORDER BY stock_id ASC, date ASC, source ASC",
+            self.catalog["market.screener_mkt.extra_canonical_chips_2x2"].pg_sql,
+        )
+        for sid in (
+            "market.screener_mkt.canonical_broker_rows",
+            "market.backtest_engine.load_canonical_broker_flow",
+        ):
+            self.assertIn(
+                "ORDER BY date DESC, market_segment ASC, legacy_rowid ASC",
+                self.catalog[sid].pg_sql,
+            )
+        self.assertIn(
+            "ORDER BY r.stock_id ASC, r.revenue_month ASC, r.source ASC",
+            self.catalog["market.screener.strategy_raw_revenue_monthly_2"].pg_sql,
+        )
+        self.assertIn(
+            "ORDER BY date DESC, classification DESC NULLS LAST, id DESC",
+            self.catalog["market.dashboard.sector_flow_by_sector"].pg_sql,
+        )
+
         # Rule #5: mature_strategy_oof_returns uses REAL compatibility fragment (never fake 1=1)
         mature_pg = self.catalog["learning.screener.mature_strategy_oof_returns"].pg_sql
         self.assertIn("mr.reference_contract_version=$5", mature_pg)

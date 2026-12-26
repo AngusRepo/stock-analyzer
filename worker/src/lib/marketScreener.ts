@@ -927,10 +927,16 @@ export function buildMatureStrategyOofReturnsSql(formalMatureCompatibility: { sq
 //   - core.daily_recommendations: marketScreener.ts, screenerSeedQuality.ts, auditJsonArchive.ts,
 //     ml-controller/services/recommendation_service.py, ml-controller/services/native_paper_state.py,
 //     ml-controller/services/screener_core_replay.py
+//     [Phase 2 cutover precondition (CR r1 S4): ALL shared writers above MUST also acquire
+//      `pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))`
+//      with `SET LOCAL lock_timeout = '5s'` before live PG cutover; currently only marketScreener.ts holds it.]
 //   - core.stocks: marketScreener.ts, screenerSeedQuality.ts, finlabTaxonomy.ts, worker/src/routes/stocks.ts,
 //     ml-controller/services/finlab_canonical_materializer.py, ml-controller/services/native_paper_state.py,
 //     ml-controller/services/screener_core_replay.py, tools/finlab_paper_benchmark_backfill.py,
 //     tools/finlab_v4_remote_backfill.py, tools/repair_finlab_taxonomy_owner.py
+//     [Phase 2 cutover precondition (CR r1 S4): ALL shared watchlist/stocks writers above MUST also acquire
+//      `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))`
+//      with `SET LOCAL lock_timeout = '5s'` before live PG cutover; currently only marketScreener.ts holds it.]
 //   - ops.pipeline_runs & ops.screener_funnel_runs: marketScreener.ts, artifactLifecycle.ts
 //   - ops.screener_funnel_items: marketScreener.ts, artifactLifecycle.ts, auditJsonArchive.ts,
 //     pitResidualFunnelEnrichment.ts, datasetSnapshots.ts, legacyHotDataRetirement.ts,
@@ -1228,7 +1234,8 @@ export function buildStrategyRawRevenueMonthlyPgSql(symbolCount: number): string
          FROM market.canonical_revenue_monthly r2
         WHERE r2.stock_id = r.stock_id
           AND r2.revenue_month <= $${pEnd2}
-     )`
+     )
+   ORDER BY r.stock_id ASC, r.revenue_month ASC, r.source ASC`
 }
 
 export const SCREENER_LATEST_MARKET_BREADTH_PG_SQL =

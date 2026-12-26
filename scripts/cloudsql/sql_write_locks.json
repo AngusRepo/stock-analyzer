@@ -177,7 +177,7 @@
         "PRUNE_SCREENER_SEED_SYMBOL_ROW_LOCK_PG_SQL",
         "FOR UPDATE"
       ],
-      "rationale": "Select-then-delete stale seed prune on core.daily_recommendations for a given date; per-date advisory xact lock with 5s lock_timeout + standalone ORDER BY id ASC FOR UPDATE row lock serialize concurrent screener seed writes/prunes."
+      "rationale": "Select-then-delete stale seed prune on core.daily_recommendations for a given date; per-date advisory xact lock with 5s lock_timeout + standalone ORDER BY id ASC FOR UPDATE row lock serialize concurrent screener seed writes/prunes. Phase 2 cutover precondition (CR r1 S4): all other shared core.daily_recommendations writers (screenerSeedQuality.ts, auditJsonArchive.ts, recommendation_service.py, native_paper_state.py, screener_core_replay.py) must acquire this same advisory lock before live PG wiring."
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
@@ -204,7 +204,7 @@
         "SCREENER_WATCHLIST_SYMBOL_ROW_LOCK_PG_SQL",
         "FOR UPDATE"
       ],
-      "rationale": "Select-then-write screener watchlist rotation on core.stocks; advisory xact lock with 5s lock_timeout + standalone ORDER BY id ASC FOR UPDATE row lock prevent overlapping screener runs from wiping each other's active watchlist."
+      "rationale": "Select-then-write screener watchlist rotation on core.stocks; advisory xact lock with 5s lock_timeout + standalone ORDER BY id ASC FOR UPDATE row lock prevent overlapping screener runs from wiping each other's active watchlist. Phase 2 cutover precondition (CR r1 S4): all other shared core.stocks watchlist writers listed in marketScreener.ts header must acquire this same advisory lock before live PG wiring."
     },
     {
       "file": "worker/src/lib/marketScreener.ts",

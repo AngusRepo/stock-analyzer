@@ -49,6 +49,7 @@ from p2_market_core_b3_sql_catalog import (  # noqa: E402
     extract_ts_pg_constants,
     load_all_batch3_sql_pairs,
 )
+from pg_catalog_diff import assert_safe_local_test_dsn  # noqa: E402
 from pg_native_parity import (  # noqa: E402
     DualDbParityRunner,
     ParityCase,
@@ -299,6 +300,7 @@ def _require_pg_dsn() -> str:
     dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
     if not dsn:
         pytest.fail("CLOUDSQL_TEST_PG_DSN is required for live PG16 parity tests (fail-closed).")
+    assert_safe_local_test_dsn(dsn)
     return dsn
 
 
@@ -2657,6 +2659,10 @@ class TestP2MarketCoreBatch3ParityLive(unittest.TestCase):
             check_rowcount=False,
             verify_table=("learning", "strategy_decision_log", "decision_id ASC"),
         )
+        # Capture dec-002 PG legacy_rowid BEFORE archiving (CR r1 F1: must stay unchanged!)
+        with self.pg_conn.cursor() as cur:
+            cur.execute("SELECT legacy_rowid FROM learning.strategy_decision_log WHERE decision_id = 'dec-002'")
+            pg_rid_before = cur.fetchone()[0]
         p2 = _build_cas_payload("learning", "strategy_decision_log", "decision_id = 'dec-002'", sdl_v2_cols, ["context_json", "evidence_json"], ref_v2=True)
         self._run_case(
             "learning.audit_json.cas.strategy_decision_log_ref_v2",
@@ -2664,14 +2670,159 @@ class TestP2MarketCoreBatch3ParityLive(unittest.TestCase):
             check_rowcount=False,
             verify_table=("learning", "strategy_decision_log", "decision_id ASC"),
         )
-        # Verify ref_v2_move also advanced PG legacy_rowid identically to SQLite rowid
-        d1_rid = self.scons["learning"].execute(
-            "SELECT rowid FROM strategy_decision_log WHERE decision_id = 'dec-002'"
-        ).fetchone()[0]
+        # CR r1 F1 verification: PG uses in-place CAS (legacy_rowid unchanged, NEVER moved).
         with self.pg_conn.cursor() as cur:
             cur.execute("SELECT legacy_rowid FROM learning.strategy_decision_log WHERE decision_id = 'dec-002'")
-            pg_rid = cur.fetchone()[0]
-        self.assertEqual(pg_rid, d1_rid)
+            pg_rid_after = cur.fetchone()[0]
+        self.assertEqual(
+            pg_rid_after,
+            pg_rid_before,
+            "CR r1 F1: strategy_decision_log_ref_v2 PG archive MUST NOT mutate legacy_rowid",
+        )
+
+        # CR r1 F1 exact acceptance test: insert 3 rows, archive 2 rows via real PG in-place CAS,
+        # assert legacy_rowid values are untouched, and insert 3 new rows WITHOUT setval -> ALL 3 succeed!
+        # Plus old-bug mutation RED: mutating legacy_rowid = MAX(legacy_rowid)+1+ord causes inserts #1 & #2
+        # to fail with UniqueViolation (`strategy_decision_log_legacy_rowid_uidx`) and #3 to succeed!
+        import psycopg  # type: ignore[import-not-found]
+
+        big_f1 = json.dumps({"payload": "F" * 1200})
+        cas_v2_pg_sql = CATALOG["learning.audit_json.cas.strategy_decision_log_ref_v2"].pg_sql
+        self.assertNotIn("legacy_rowid =", cas_v2_pg_sql)
+        audit_src = (REPO_ROOT / "worker/src/lib/auditJsonArchive.ts").read_text(encoding="utf-8-sig")
+        self.assertTrue(
+            "audit_json_pg_move_rowid_unsupported_use_in_place_cas" in audit_src,
+            "buildAuditJsonCompareAndSwapPgSql MUST fail closed when moveRowid: true is passed",
+        )
+        with psycopg.connect(self.dsn, autocommit=False) as f1_conn:
+            with f1_conn.cursor() as cur:
+                # Seed 3 initial rows (taking next 3 IDENTITY legacy_rowids k, k+1, k+2)
+                init_ids = ("f1-init-1", "f1-init-2", "f1-init-3")
+                init_rowids: dict[str, int] = {}
+                for i, did in enumerate(init_ids):
+                    cur.execute(
+                        "INSERT INTO learning.strategy_decision_log "
+                        "(decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status, "
+                        " alpha_bucket, matched, match_score, reason_code, context_json, evidence_json, "
+                        " created_at, context_id, evidence_artifact_id, evaluable, evaluability_status, "
+                        " evaluation_contract_version) "
+                        "VALUES (%s, '2026-01-01', %s, 'TSMC', 'f1_s', 'v1', 'active', 'core', 1, 0.9, 'ok', "
+                        " %s, %s, '2026-01-01 00:00:00', 'c1', 'e1', 1, 'EVALUABLE', 'v4') RETURNING legacy_rowid",
+                        (did, f"F1{i}", big_f1, big_f1),
+                    )
+                    init_rowids[did] = int(cur.fetchone()[0])
+            f1_conn.commit()
+
+            # Build ref_v2 CAS payload for the first 2 rows
+            f1_items = []
+            for ord_i, did in enumerate(init_ids[:2]):
+                f1_items.append({
+                    "original": {
+                        "decision_id": did, "date": "2026-01-01", "symbol": f"F1{ord_i}", "name": "TSMC",
+                        "strategy_id": "f1_s", "strategy_version": "v1", "strategy_status": "active",
+                        "alpha_bucket": "core", "matched": 1, "match_score": 0.9, "reason_code": "ok",
+                        "context_json": big_f1, "evidence_json": big_f1, "created_at": "2026-01-01 00:00:00",
+                        "context_id": "c1", "evidence_artifact_id": "e1", "evaluable": 1,
+                        "evaluability_status": "EVALUABLE", "unavailable_reason": None,
+                        "evaluation_contract_version": "v4",
+                    },
+                    "pointers": {
+                        "context_json": json.dumps({"schema_version": "strategy-decision-json-ref-v2", "r2": f"f1/{ord_i}"}),
+                        "evidence_json": json.dumps({"schema_version": "strategy-decision-json-ref-v2", "r2": f"f1/{ord_i}"}),
+                    },
+                    "ord": ord_i,
+                })
+            with psycopg.RawCursor(f1_conn) as cur:
+                cur.execute(cas_v2_pg_sql, (json.dumps(f1_items), "2026-06-01"))
+                self.assertEqual(cur.rowcount, 2)
+            f1_conn.commit()
+
+            # Verify legacy_rowid values of all 3 initial rows did NOT change
+            with f1_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT decision_id, legacy_rowid FROM learning.strategy_decision_log "
+                    "WHERE decision_id IN ('f1-init-1', 'f1-init-2', 'f1-init-3')"
+                )
+                after_rowids = {r[0]: int(r[1]) for r in cur.fetchall()}
+            self.assertEqual(after_rowids, init_rowids, "Archived rows MUST preserve exact legacy_rowid")
+
+            # Insert 3 new rows WITHOUT calling setval -> ALL 3 MUST succeed cleanly!
+            new_rowids: list[int] = []
+            with f1_conn.cursor() as cur:
+                for i in range(3):
+                    cur.execute(
+                        "INSERT INTO learning.strategy_decision_log "
+                        "(decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status, "
+                        " alpha_bucket, matched, match_score, reason_code, context_json, evidence_json, "
+                        " created_at, context_id, evidence_artifact_id, evaluable, evaluability_status, "
+                        " evaluation_contract_version) "
+                        "VALUES (%s, '2026-12-20', %s, 'TSMC', 'f1_new', 'v1', 'active', 'core', 1, 0.9, 'ok', "
+                        " '{}', '{}', '2026-12-20 00:00:00', 'c1', 'e1', 1, 'EVALUABLE', 'v4') RETURNING legacy_rowid",
+                        (f"f1-new-{i}", f"FN{i}"),
+                    )
+                    new_rowids.append(int(cur.fetchone()[0]))
+            f1_conn.commit()
+            self.assertEqual(len(new_rowids), 3)
+            self.assertEqual(new_rowids, [max(init_rowids.values()) + 1, max(init_rowids.values()) + 2, max(init_rowids.values()) + 3])
+
+            # Old-bug mutation RED proof: simulate old `legacy_rowid = MAX(legacy_rowid)+1+ord` on 2 rows
+            # -> next 2 inserts WITHOUT setval MUST fail with UniqueViolation RED, 3rd succeeds!
+            old_buggy_sql = cas_v2_pg_sql.replace(
+                "UPDATE learning.strategy_decision_log SET ",
+                "UPDATE learning.strategy_decision_log SET "
+                "legacy_rowid = (SELECT MAX(legacy_rowid) FROM learning.strategy_decision_log) + 1 + "
+                "(SELECT (b.value->>'ord')::bigint FROM backed_up b WHERE (b.value->'original'->>'decision_id') IS NOT DISTINCT FROM learning.strategy_decision_log.decision_id), ",
+                1,
+            )
+            mut_items = []
+            for ord_i, did in enumerate(("f1-new-0", "f1-new-1")):
+                mut_items.append({
+                    "original": {
+                        "decision_id": did, "date": "2026-12-20", "symbol": f"FN{ord_i}", "name": "TSMC",
+                        "strategy_id": "f1_new", "strategy_version": "v1", "strategy_status": "active",
+                        "alpha_bucket": "core", "matched": 1, "match_score": 0.9, "reason_code": "ok",
+                        "context_json": "{}", "evidence_json": "{}", "created_at": "2026-12-20 00:00:00",
+                        "context_id": "c1", "evidence_artifact_id": "e1", "evaluable": 1,
+                        "evaluability_status": "EVALUABLE", "unavailable_reason": None,
+                        "evaluation_contract_version": "v4",
+                    },
+                    "pointers": {
+                        "context_json": json.dumps({"schema_version": "strategy-decision-json-ref-v2", "r2": f"m/{ord_i}"}),
+                        "evidence_json": json.dumps({"schema_version": "strategy-decision-json-ref-v2", "r2": f"m/{ord_i}"}),
+                    },
+                    "ord": ord_i,
+                })
+            with psycopg.RawCursor(f1_conn) as cur:
+                cur.execute(old_buggy_sql, (json.dumps(mut_items), "2026-12-25"))
+                self.assertEqual(cur.rowcount, 2)
+            f1_conn.commit()
+            outcomes: list[str] = []
+            for i in range(3):
+                try:
+                    with f1_conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO learning.strategy_decision_log "
+                            "(decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status, "
+                            " alpha_bucket, matched, match_score, reason_code, context_json, evidence_json, "
+                            " created_at, context_id, evidence_artifact_id, evaluable, evaluability_status, "
+                            " evaluation_contract_version) "
+                            "VALUES (%s, '2026-12-21', %s, 'TSMC', 'f1_mut', 'v1', 'active', 'core', 1, 0.9, 'ok', "
+                            " '{}', '{}', '2026-12-21 00:00:00', 'c1', 'e1', 1, 'EVALUABLE', 'v4')",
+                            (f"f1-mut-{i}", f"FM{i}"),
+                        )
+                    f1_conn.commit()
+                    outcomes.append("ok")
+                except psycopg.errors.UniqueViolation:
+                    f1_conn.rollback()
+                    outcomes.append("unique_violation")
+            self.assertEqual(
+                outcomes,
+                ["unique_violation", "unique_violation", "ok"],
+                "Old moveRowid bug MUST collide on inserts #1 & #2 and succeed on #3",
+            )
+            with f1_conn.cursor() as cur:
+                cur.execute("DELETE FROM learning.strategy_decision_log WHERE decision_id LIKE 'f1-%'")
+            f1_conn.commit()
 
         sfi_cols = [
             "id", "run_id", "date", "symbol", "name", "stage", "decision", "reason_code",
@@ -3289,8 +3440,210 @@ class TestP2MarketCoreBatch3ParityLive(unittest.TestCase):
             conn.commit()
             self.assertEqual(noop_row, ("tie-r1", "ds_a"))
 
-            # Clean up synthetic tie-test rows
+            # 4. CR r1 S1: Same-stock / same-day multi-source tie-breaking across ALL 7 queries
+            # (canonical_chip_full, canonical_chip_compat, extra_canonical_chips_2x2,
+            #  canonical_broker_rows, backtest_engine.load_canonical_chips,
+            #  backtest_engine.load_canonical_broker_flow, strategy_raw_revenue_monthly_2)
+            # Seed reversed source order vs rowid (`z_src` first, `a_src` second) into BOTH SQLite & PG16,
+            # then perturb PG heap `ctid` via UPDATE + `enable_indexscan = off` and verify exact ordered parity!
+            s1_date = "2026-11-15"
+            s1_month = "2026-09"
+            _seed_dicts(
+                self.scons["market"],
+                conn,
+                "market",
+                "canonical_chip_daily",
+                [
+                    {
+                        "stock_id": "S1T",
+                        "date": s1_date,
+                        "market_segment": "LISTED_OTC",
+                        "foreign_net": 111.0,
+                        "trust_net": 10.0,
+                        "dealer_net": 5.0,
+                        "margin_balance": 1000.0,
+                        "short_balance": 50.0,
+                        "source": "z_src",
+                        "lineage_json": "{}",
+                        "as_of_date": s1_date,
+                        "created_at": "2026-11-15 00:00:00",
+                    },
+                    {
+                        "stock_id": "S1T",
+                        "date": s1_date,
+                        "market_segment": "LISTED_OTC",
+                        "foreign_net": 222.0,
+                        "trust_net": 20.0,
+                        "dealer_net": 10.0,
+                        "margin_balance": 2000.0,
+                        "short_balance": 60.0,
+                        "source": "a_src",
+                        "lineage_json": "{}",
+                        "as_of_date": s1_date,
+                        "created_at": "2026-11-15 00:00:00",
+                    },
+                ],
+            )
+            _seed_dicts(
+                self.scons["market"],
+                conn,
+                "market",
+                "canonical_broker_flow_daily",
+                [
+                    {
+                        "stock_id": "S1T",
+                        "date": s1_date,
+                        "market_segment": "LISTED_OTC",
+                        "net_shares": 1000.0,
+                        "estimated_amount": 50000.0,
+                        "broker_count": 3,
+                        "concentration": 0.2,
+                        "source": "z_src",
+                        "lineage_json": "{}",
+                        "as_of_date": s1_date,
+                        "created_at": "2026-11-15 00:00:00",
+                    },
+                    {
+                        "stock_id": "S1T",
+                        "date": s1_date,
+                        "market_segment": "LISTED_OTC",
+                        "net_shares": 2000.0,
+                        "estimated_amount": 90000.0,
+                        "broker_count": 5,
+                        "concentration": 0.4,
+                        "source": "a_src",
+                        "lineage_json": "{}",
+                        "as_of_date": s1_date,
+                        "created_at": "2026-11-15 00:00:00",
+                    },
+                ],
+            )
+            _seed_dicts(
+                self.scons["market"],
+                conn,
+                "market",
+                "canonical_revenue_monthly",
+                [
+                    {
+                        "stock_id": "S1T",
+                        "revenue_month": s1_month,
+                        "market_segment": "LISTED_OTC",
+                        "revenue": 100.0,
+                        "yoy": 11.0,
+                        "mom": 1.0,
+                        "source": "z_src",
+                        "lineage_json": "{}",
+                        "as_of_date": "2026-10-10",
+                        "created_at": "2026-10-10 00:00:00",
+                    },
+                    {
+                        "stock_id": "S1T",
+                        "revenue_month": s1_month,
+                        "market_segment": "LISTED_OTC",
+                        "revenue": 200.0,
+                        "yoy": 22.0,
+                        "mom": 2.0,
+                        "source": "a_src",
+                        "lineage_json": "{}",
+                        "as_of_date": "2026-10-10",
+                        "created_at": "2026-10-10 00:00:00",
+                    },
+                ],
+            )
+            # Perturb PG heap ctid of first-inserted rows so Seq Scan physical order flips vs rowid/source!
             with conn.cursor() as cur:
+                cur.execute("UPDATE market.canonical_chip_daily SET foreign_net = 111.0 WHERE stock_id = 'S1T' AND source = 'z_src'")
+                cur.execute("UPDATE market.canonical_broker_flow_daily SET net_shares = 1000.0 WHERE stock_id = 'S1T' AND source = 'z_src'")
+                cur.execute("UPDATE market.canonical_revenue_monthly SET yoy = 22.0 WHERE stock_id = 'S1T' AND source = 'a_src'")
+            conn.commit()
+
+            s1_checks: list[tuple[str, tuple[Any, ...]]] = [
+                ("market.screener_mkt.canonical_chip_full", (s1_date, s1_date)),
+                ("market.screener_mkt.canonical_chip_compat", (s1_date, s1_date)),
+                ("market.screener_mkt.extra_canonical_chips_2x2", (s1_date, s1_date, "S1T", "NONE")),
+                ("market.screener_mkt.canonical_broker_rows", (s1_date, s1_date)),
+                ("market.backtest_engine.load_canonical_chips", (s1_date, s1_date)),
+                ("market.backtest_engine.load_canonical_broker_flow", (s1_date, s1_date)),
+                ("market.screener.strategy_raw_revenue_monthly_2", ("S1T", "NONE", s1_month, s1_month)),
+            ]
+            for sid, params in s1_checks:
+                spec = CATALOG[sid]
+                d1_rows = self.scons["market"].execute(spec.d1_sql, params).fetchall()
+                with psycopg.RawCursor(conn) as cur:
+                    cur.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+                    cur.execute(spec.pg_sql, params)
+                    pg_rows = cur.fetchall()
+                conn.commit()
+                self.assertEqual(len(d1_rows), 2, f"{sid} must return both competing sources")
+                self.assertEqual(
+                    pg_rows,
+                    d1_rows,
+                    f"CR r1 S1: {sid} MUST match SQLite exact ordered multi-source rows under Seq Scan",
+                )
+
+            # S1 Mutation RED: stripping ORDER BY from canonical_chip_full flips winner after ctid move!
+            chip_pg = CATALOG["market.screener_mkt.canonical_chip_full"].pg_sql
+            chip_mut = chip_pg.split("ORDER BY")[0].strip()
+            self.assertNotEqual(chip_mut, chip_pg)
+            with psycopg.RawCursor(conn) as cur:
+                cur.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+                cur.execute(chip_mut, (s1_date, s1_date))
+                mut_rows = cur.fetchall()
+            conn.commit()
+            d1_chip_rows = self.scons["market"].execute(
+                CATALOG["market.screener_mkt.canonical_chip_full"].d1_sql, (s1_date, s1_date)
+            ).fetchall()
+            self.assertNotEqual(
+                mut_rows,
+                d1_chip_rows,
+                "CR r1 S1 mutation RED: dropping ORDER BY on canonical_chip_full MUST diverge from SQLite after ctid move",
+            )
+
+            # 5. CR r1 S2: `DASHBOARD_SECTOR_FLOW_BY_SECTOR_PG_SQL` same-day multi-classification LIMIT boundary
+            _seed_dicts(
+                self.scons["market"],
+                conn,
+                "market",
+                "sector_flow",
+                [
+                    {"id": 601, "date": "2026-11-15", "sector": "S2_TIE", "classification": "theme", "total_net": 100.0, "foreign_net": 50.0, "trust_net": 50.0},
+                    {"id": 602, "date": "2026-11-15", "sector": "S2_TIE", "classification": "industry", "total_net": 200.0, "foreign_net": 100.0, "trust_net": 100.0},
+                    {"id": 603, "date": "2026-11-15", "sector": "S2_TIE", "classification": "subindustry", "total_net": 300.0, "foreign_net": 150.0, "trust_net": 150.0},
+                    {"id": 604, "date": "2026-11-15", "sector": "S2_TIE", "classification": None, "total_net": 400.0, "foreign_net": 200.0, "trust_net": 200.0},
+                ],
+            )
+            with conn.cursor() as cur:
+                cur.execute("UPDATE market.sector_flow SET total_net = 100.0 WHERE id = 601")
+            conn.commit()
+            sf_spec = CATALOG["market.dashboard.sector_flow_by_sector"]
+            d1_sf = self.scons["market"].execute(sf_spec.d1_sql, ("S2_TIE", 2)).fetchall()
+            with psycopg.RawCursor(conn) as cur:
+                cur.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+                cur.execute(sf_spec.pg_sql, ("S2_TIE", 2))
+                pg_sf = cur.fetchall()
+            conn.commit()
+            self.assertEqual(pg_sf, d1_sf, "CR r1 S2: sector_flow LIMIT 2 MUST match SQLite reverse autoindex order")
+            # S2 Mutation RED: old `ORDER BY date DESC, id ASC` returns wrong classification pair!
+            sf_mut = sf_spec.pg_sql.replace("classification DESC NULLS LAST, id DESC", "id ASC")
+            self.assertNotEqual(sf_mut, sf_spec.pg_sql)
+            with psycopg.RawCursor(conn) as cur:
+                cur.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+                cur.execute(sf_mut, ("S2_TIE", 2))
+                mut_sf = cur.fetchall()
+            conn.commit()
+            self.assertNotEqual(mut_sf, d1_sf, "CR r1 S2 mutation RED: old id ASC MUST diverge from SQLite at LIMIT boundary")
+
+            # Clean up synthetic tie-test rows from both SQLite & PG16
+            self.scons["market"].execute("DELETE FROM canonical_chip_daily WHERE stock_id = 'S1T'")
+            self.scons["market"].execute("DELETE FROM canonical_broker_flow_daily WHERE stock_id = 'S1T'")
+            self.scons["market"].execute("DELETE FROM canonical_revenue_monthly WHERE stock_id = 'S1T'")
+            self.scons["market"].execute("DELETE FROM sector_flow WHERE sector = 'S2_TIE'")
+            self.scons["market"].commit()
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM market.canonical_chip_daily WHERE stock_id = 'S1T'")
+                cur.execute("DELETE FROM market.canonical_broker_flow_daily WHERE stock_id = 'S1T'")
+                cur.execute("DELETE FROM market.canonical_revenue_monthly WHERE stock_id = 'S1T'")
+                cur.execute("DELETE FROM market.sector_flow WHERE sector = 'S2_TIE'")
                 cur.execute("DELETE FROM paper.paper_execution_events WHERE id IN (501, 502)")
                 cur.execute("DELETE FROM paper.decision_logs WHERE id IN (501, 502, 503)")
                 cur.execute("DELETE FROM ops.data_retention_run_items WHERE run_id = 'tie-r1'")
@@ -3317,10 +3670,6 @@ class TestP2MarketCoreBatch3ParityLive(unittest.TestCase):
         def _reset_row(dec_id: str) -> str:
             with psycopg.connect(self.dsn, autocommit=True) as c:
                 with c.cursor() as cur:
-                    cur.execute(
-                        "SELECT setval(pg_get_serial_sequence('learning.strategy_decision_log', 'legacy_rowid'), "
-                        "GREATEST(COALESCE((SELECT MAX(legacy_rowid) FROM learning.strategy_decision_log), 0), 100), true)"
-                    )
                     cur.execute("DELETE FROM learning.strategy_decision_log WHERE decision_id LIKE 'race-%'")
                     cur.execute(
                         "INSERT INTO learning.strategy_decision_log "
@@ -3385,67 +3734,31 @@ class TestP2MarketCoreBatch3ParityLive(unittest.TestCase):
                 c1.close()
                 c2.close()
 
-        # Unlocked mutation RED: without advisory lock, two concurrent `ref_v2_move` batches compute the
-        # SAME `MAX(legacy_rowid) + 1` and collide on `UNIQUE(legacy_rowid)`!
-        with psycopg.connect(self.dsn, autocommit=True) as c:
-            with c.cursor() as cur:
-                cur.execute("DELETE FROM learning.strategy_decision_log WHERE decision_id LIKE 'race-%'")
-                for dec_id, sym in (("race-v2-a", "2330"), ("race-v2-b", "2317")):
-                    cur.execute(
-                        "INSERT INTO learning.strategy_decision_log "
-                        "(decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status, "
-                        " alpha_bucket, matched, match_score, reason_code, context_json, evidence_json, "
-                        " created_at, context_id, evidence_artifact_id, evaluable, evaluability_status, "
-                        " evaluation_contract_version) "
-                        "VALUES (%s, '2026-01-01', %s, 'TSMC', 's1', 'v1', 'active', 'core', 1, 0.9, 'ok', "
-                        " %s, %s, '2026-01-01 00:00:00', 'c1', 'e1', 1, 'EVALUABLE', 'v4')",
-                        (dec_id, sym, big, big),
-                    )
-        cas_v2_sql = CATALOG["learning.audit_json.cas.strategy_decision_log_ref_v2"].pg_sql
-        def _v2_payload(dec_id: str, sym: str) -> str:
-            return json.dumps([{
-                "original": {
-                    "decision_id": dec_id, "date": "2026-01-01", "symbol": sym, "name": "TSMC",
-                    "strategy_id": "s1", "strategy_version": "v1", "strategy_status": "active",
-                    "alpha_bucket": "core", "matched": 1, "match_score": 0.9, "reason_code": "ok",
-                    "context_json": big, "evidence_json": big, "created_at": "2026-01-01 00:00:00",
-                    "context_id": "c1", "evidence_artifact_id": "e1", "evaluable": 1,
-                    "evaluability_status": "EVALUABLE", "unavailable_reason": None,
-                    "evaluation_contract_version": "v4",
-                },
-                "pointers": {
-                    "context_json": json.dumps({"schema_version": "strategy-decision-json-ref-v2"}),
-                    "evidence_json": json.dumps({"schema_version": "strategy-decision-json-ref-v2"}),
-                },
-                "ord": 0,
-            }])
-
+        # Unlocked mutation RED: without advisory lock, a second archival worker does NOT block while
+        # Conn 1 holds the archival transaction and reads the stale un-scrubbed candidate row concurrently
+        # (triggering redundant R2 backup upload / concurrent CAS race RED)!
+        cand_sql = CATALOG["learning.audit_json.candidate.strategy_decision_log"].pg_sql
+        payload_mut = _reset_row("race-sdl-unlocked")
         c1 = psycopg.connect(self.dsn, autocommit=False)
         c2 = psycopg.connect(self.dsn, autocommit=False)
-        mut_err: list[BaseException] = []
-        c2_started = threading.Event()
         try:
-            # Drop advisory lock on BOTH conns -> both read identical MAX(legacy_rowid) BEFORE c1 commits -> UniqueViolation RED!
             with psycopg.RawCursor(c1) as cur1:
-                cur1.execute(cas_v2_sql, (_v2_payload("race-v2-a", "2330"), "2026-06-01"))
-            def _run_unlocked() -> None:
-                try:
-                    c2_started.set()
-                    with psycopg.RawCursor(c2) as cur2:
-                        cur2.execute(cas_v2_sql, (_v2_payload("race-v2-b", "2317"), "2026-06-01"))
-                    c2.commit()
-                except BaseException as exc:  # noqa: BLE001
-                    mut_err.append(exc)
-                    c2.rollback()
-            t = threading.Thread(target=_run_unlocked)
-            t.start()
-            c2_started.wait(timeout=2.0)
-            # Wait briefly so c2 enters UPDATE and blocks on unique index key held by uncommitted c1
-            t.join(timeout=0.25)
+                cur1.execute(lock_timeout_sql)
+                cur1.execute(adv_lock_sql, ("strategy_decision_log",))
+                cur1.execute(row_lock_sql, (payload_mut,))
+                cur1.execute(cas_sql, (payload_mut, "2026-06-01"))
+                self.assertEqual(cur1.rowcount, 1)
+            # Conn 2 drops advisory lock + FOR UPDATE -> immediately sees stale un-scrubbed row (double-archive race RED)!
+            with psycopg.RawCursor(c2) as cur2:
+                cur2.execute(cand_sql, ("2026-06-01", 1024, 1024, 10))
+                stale_candidates = [r[0] for r in cur2.fetchall()]
+            c2.commit()
             c1.commit()
-            t.join(timeout=5.0)
-            self.assertTrue(mut_err, "Dropping advisory lock on concurrent ref_v2_move MUST fail with UniqueViolation RED")
-            self.assertIsInstance(mut_err[0], psycopg.errors.UniqueViolation)
+            self.assertIn(
+                "race-sdl-unlocked",
+                stale_candidates,
+                "Dropping advisory lock MUST let Conn 2 read stale un-scrubbed candidate concurrently (RED)",
+            )
         finally:
             c1.close()
             c2.close()

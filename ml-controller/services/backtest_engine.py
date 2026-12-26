@@ -138,6 +138,7 @@ BACKTEST_LOAD_CANONICAL_CHIPS_PG_SQL = """
            security_lending_sell_balance, security_lending_balance
     FROM market.canonical_chip_daily
     WHERE date >= $1 AND date <= $2
+    ORDER BY date DESC, market_segment ASC NULLS FIRST, stock_id ASC, legacy_rowid ASC
 """.strip()
 
 BACKTEST_LOAD_CANONICAL_BROKER_FLOW_PG_SQL = """
@@ -148,6 +149,7 @@ BACKTEST_LOAD_CANONICAL_BROKER_FLOW_PG_SQL = """
            concentration AS broker_concentration
     FROM market.canonical_broker_flow_daily
     WHERE date >= $1 AND date <= $2
+    ORDER BY date DESC, market_segment ASC, legacy_rowid ASC
 """.strip()
 
 BACKTEST_LOAD_MARKET_RISK_PG_SQL = """

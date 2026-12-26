@@ -116,6 +116,29 @@ DESIGN_CHANGE_REQUIRED_STATEMENTS: dict[str, dict[str, str]] = {
 }
 
 
+# Non-1:1-PG target-mode variants on shared templates (CR r1 F1):
+# `multi_domain:write:a84cbf82f76842d1` (`buildAuditJsonCompareAndSwap`) is 1:1 in-place CAS for all
+# 6 standard tables, while its `moveRowid=true` (`strategy_decision_log_ref_v2`) SQLite B-tree
+# compaction branch is NOT 1:1 on PG16: PG throws `audit_json_pg_move_rowid_unsupported_use_in_place_cas`
+# when `moveRowid: true` is passed and uses in-place CAS + VACUUM instead.
+DESIGN_CHANGE_REQUIRED_VARIANTS: dict[str, dict[str, str]] = {
+    "learning.audit_json.cas.strategy_decision_log_ref_v2:moveRowid=true": {
+        "inventory_key": "multi_domain:write:a84cbf82f76842d1",
+        "file": "worker/src/lib/auditJsonArchive.ts",
+        "function": "buildAuditJsonCompareAndSwapPgSql",
+        "status": "design_change_required",
+        "owner_card": "Card #955 Phase 2 wiring (CR r1 F1)",
+        "reason": (
+            "SQLite-only `rowid = (SELECT MAX(rowid) FROM strategy_decision_log) + 1 + ord` B-tree "
+            "compaction (`moveRowid: true`) collides with PG16's `legacy_rowid` IDENTITY unique index "
+            "on subsequent inserts. PG16 rejects `moveRowid: true` fail-closed "
+            "(`audit_json_pg_move_rowid_unsupported_use_in_place_cas`) and scrubs `strategy_decision_log_ref_v2` "
+            "using in-place CAS (`legacy_rowid` untouched) + PostgreSQL VACUUM."
+        ),
+    },
+}
+
+
 @dataclass(frozen=True)
 class Batch3SqlPair:
     statement_id: str
@@ -908,13 +931,9 @@ def _render_audit_json_d1_and_pg(
         pg_same = " AND ".join(
             f"{_pg_col_expr('b', c)} IS NOT DISTINCT FROM {qualified}.{c}" for c in sel_cols
         )
-        pg_rowid = (
-            f"legacy_rowid = (SELECT MAX(legacy_rowid) FROM {qualified}) + 1 + "
-            f"(SELECT (b.value->>'ord')::bigint FROM backed_up b WHERE {pg_key_match}), "
-            if move_rowid
-            else ""
-        )
-        pg_assign = pg_rowid + ", ".join(
+        # CR r1 F1: PG NEVER mutates `legacy_rowid` (moveRowid=true throws fail-closed in
+        # `buildAuditJsonCompareAndSwapPgSql`; PG uses in-place CAS + VACUUM for ref_v2).
+        pg_assign = ", ".join(
             f"{c} = (SELECT b.value->'pointers'->>'{c}' FROM backed_up b WHERE {pg_key_match})"
             for c in blob_cols
         )
@@ -1374,8 +1393,10 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
         d1_s,
         pg_s,
     )
-    # Compare-and-swap writes: in-place CAS across all 6 tables + ref_v2_move legacy_rowid move
-    for tid, mv in (
+    # Compare-and-swap writes: in-place CAS across all 7 targets (CR r1 F1: PG NEVER moves
+    # `legacy_rowid`; `strategy_decision_log_ref_v2` with `moveRowid: true` is rejected fail-closed
+    # and tracked in `DESIGN_CHANGE_REQUIRED_VARIANTS`, while PG scrubs it in-place with moveRowid=false).
+    for tid, d1_mv in (
         ("strategy_decision_log", False),
         ("strategy_decision_log_ref_v2", True),
         ("screener_funnel_items", False),
@@ -1386,14 +1407,14 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
     ):
         t = audit_targets[tid]
         dom = t["domain"]
-        d1_s, pg_s = _render_audit_json_d1_and_pg(t, "cas", move_rowid=mv, repo_root=repo_root)
+        d1_s, pg_s = _render_audit_json_d1_and_pg(t, "cas", move_rowid=d1_mv, repo_root=repo_root)
         add(
             f"{dom}.audit_json.cas.{tid}",
             "multi_domain:write:a84cbf82f76842d1",
             dom,
             (dom,),
             rel,
-            f"buildAuditJsonCompareAndSwapPgSql({tid!r}, {{moveRowid:{str(mv).lower()}}})",
+            f"buildAuditJsonCompareAndSwapPgSql({tid!r}, {{moveRowid:false}})",
             "write",
             d1_s,
             pg_s,
@@ -1515,6 +1536,10 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
         ("market.local_maint.drift_check_indicators", "market:read:168a5030fc6f1d26", "market", "read", "DRIFT_CHECK_INDICATORS_PG_SQL"),
         ("market.local_maint.drift_check_chips", "market:read:0ab5cc7d9724535b", "market", "read", "DRIFT_CHECK_CHIPS_PG_SQL"),
         ("ops.local_maint.ticket_terminal_45d_delete", "ops:write:20db1a89a0bb6dbd", "ops", "write", "O4_TICKET_TERMINAL_45D_PG_SQL"),
+        # CR r1 S3 note: `noop_items_select` (ORDER BY completed_at ASC, run_id ASC, dataset_id ASC)
+        # and `noop_runs_select` (ORDER BY legacy_rowid ASC) may select a different subset on ties at
+        # the same-second / LIMIT batch boundary vs D1's unspecified tie order; weekly cleanup drains
+        # all remaining eligible rows on subsequent batches, so SQL is intentionally unchanged.
         ("ops.local_maint.noop_items_select", "ops:read:f7cf8eb0143cd89d", "ops", "read", "O4_NOOP_ITEMS_SELECT_PG_SQL"),
         ("ops.local_maint.noop_item_delete", "ops:write:dd020c734823eae3", "ops", "write", "O4_NOOP_ITEM_DELETE_PG_SQL"),
         ("ops.local_maint.noop_runs_select", "ops:read:e1affd32249efee3", "ops", "read", "O4_NOOP_RUNS_SELECT_PG_SQL"),

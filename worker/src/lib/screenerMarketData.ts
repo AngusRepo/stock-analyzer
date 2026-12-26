@@ -546,12 +546,14 @@ export const SCREENER_CANONICAL_CHIP_FULL_PG_SQL = `SELECT stock_id, date, marke
        security_lending_sell, security_lending_sell_return, security_lending_sell_balance, security_lending_sell_limit,
        source, as_of_date
   FROM market.canonical_chip_daily
- WHERE date >= $1 AND date <= $2`
+ WHERE date >= $1 AND date <= $2
+ ORDER BY date DESC, market_segment ASC NULLS FIRST, stock_id ASC, legacy_rowid ASC`
 
 export const SCREENER_CANONICAL_CHIP_COMPAT_PG_SQL = `SELECT stock_id, date, market_segment, foreign_net, trust_net, dealer_net,
        margin_balance, short_balance, source, as_of_date
   FROM market.canonical_chip_daily
- WHERE date >= $1 AND date <= $2`
+ WHERE date >= $1 AND date <= $2
+ ORDER BY date DESC, market_segment ASC NULLS FIRST, stock_id ASC, legacy_rowid ASC`
 
 export const SCREENER_CANONICAL_BROKER_DATES_PG_SQL =
   `SELECT DISTINCT date FROM market.canonical_broker_flow_daily WHERE date >= $1 AND date <= $2 ORDER BY date DESC LIMIT $3`
@@ -559,7 +561,8 @@ export const SCREENER_CANONICAL_BROKER_DATES_PG_SQL =
 export const SCREENER_CANONICAL_BROKER_ROWS_PG_SQL = `SELECT stock_id, date, market_segment, net_shares, estimated_amount,
        broker_count, concentration, source, as_of_date
   FROM market.canonical_broker_flow_daily
- WHERE date >= $1 AND date <= $2`
+ WHERE date >= $1 AND date <= $2
+ ORDER BY date DESC, market_segment ASC, legacy_rowid ASC`
 
 export const SCREENER_PRICE_DATE_PAGE_PG_SQL = `SELECT stock_id, date, open, high, low, close, volume, avg_price
   FROM market.stock_prices
@@ -599,7 +602,8 @@ export function buildScreenerExtraCanonicalChipsPgSql(dateCount: number, symbolC
   return `SELECT stock_id, date, market_segment, foreign_net, trust_net, dealer_net,
                  margin_balance, short_balance, source, as_of_date
             FROM market.canonical_chip_daily
-           WHERE date IN (${datePlaceholders}) AND stock_id IN (${symPlaceholders})`
+           WHERE date IN (${datePlaceholders}) AND stock_id IN (${symPlaceholders})
+           ORDER BY stock_id ASC, date ASC, source ASC`
 }
 
 export function buildScreenerExtraLegacyChipsPgSql(dateCount: number, symbolCount: number): string {

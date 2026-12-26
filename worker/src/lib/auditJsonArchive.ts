@@ -1420,8 +1420,11 @@ export function isAuditJsonArchiveTarget(value: string): value is AuditJsonArchi
 //     ml-controller/services/recommendation_service.py, ml-controller/services/native_paper_state.py,
 //     ml-controller/services/screener_core_replay.py
 // SQLite-only `sqlite_sequence` compaction (`rewrite_move_seq` UPDATE/SELECT in `scrubArchivedRows`)
-// is NOT translated to PG (PG MVCC reclaims space via VACUUM without mutating PK `id`; tracked in
-// `DESIGN_CHANGE_REQUIRED_STATEMENTS`).
+// and SQLite-only `ref_v2_move` `rowid = MAX(rowid)+1+ord` (`moveRowid: true`) are NOT translated to PG:
+// PG MVCC reclaims space via VACUUM without mutating PK `id` or `legacy_rowid` (mutating `legacy_rowid`
+// ahead of PG's IDENTITY sequence causes `UniqueViolation` on subsequent inserts; tracked in
+// `DESIGN_CHANGE_REQUIRED_STATEMENTS` / `DESIGN_CHANGE_REQUIRED_VARIANTS`). PG uses in-place CAS for
+// `strategy_decision_log_ref_v2` and throws fail-closed if `moveRowid: true` or `moveAutoincrementSeqOffset` is passed.
 export const AUDIT_JSON_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const AUDIT_JSON_ARCHIVE_ADVISORY_LOCK_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('audit_json_archive:' || $1::text, 0))"
@@ -1692,17 +1695,16 @@ export function buildAuditJsonCompareAndSwapPgSql(
   if (options.moveAutoincrementSeqOffset != null) {
     throw new Error('audit_json_pg_rewrite_move_seq_unsupported_use_in_place_cas')
   }
+  if (options.moveRowid === true) {
+    throw new Error('audit_json_pg_move_rowid_unsupported_use_in_place_cas')
+  }
   const qualified = auditJsonPgQualifiedTable(target.table)
   const updatePrefix = AUDIT_JSON_PG_UPDATE_PREFIX_BY_TABLE[target.table]
   const keyMatch = `${auditJsonPgColumnExpr(target.table, 'b', target.keyColumn)} IS NOT DISTINCT FROM ${qualified}.${target.keyColumn}`
   const same = target.selectedColumns
     .map((column) => `${auditJsonPgColumnExpr(target.table, 'b', column)} IS NOT DISTINCT FROM ${qualified}.${column}`)
     .join(' AND ')
-  const moveRowid = options.moveRowid === true
-  const rowidAssignment = moveRowid
-    ? `legacy_rowid = (SELECT MAX(legacy_rowid) FROM ${qualified}) + 1 + (SELECT (b.value->>'ord')::bigint FROM backed_up b WHERE ${keyMatch}), `
-    : ''
-  const assignments = rowidAssignment + target.blobColumns
+  const assignments = target.blobColumns
     .map((column) => `${column} = (SELECT b.value->'pointers'->>'${column}' FROM backed_up b WHERE ${keyMatch})`)
     .join(', ')
   const keyCast = AUDIT_JSON_PG_COL_CAST_BY_TABLE[target.table]?.[target.keyColumn]

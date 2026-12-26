@@ -105,7 +105,7 @@ export const DASHBOARD_SECTOR_FLOW_BY_SECTOR_PG_SQL = `
   SELECT date, sector, classification, total_net, foreign_net, trust_net
   FROM market.sector_flow
   WHERE sector = $1
-  ORDER BY date DESC, id ASC
+  ORDER BY date DESC, classification DESC NULLS LAST, id DESC
   LIMIT $2
 `
 

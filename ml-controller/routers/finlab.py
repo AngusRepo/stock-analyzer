@@ -1198,21 +1198,55 @@ def return_to_paper_route(req: FinLabPaperReturnRequest) -> dict:
 async def resume_live_route(request: Request) -> dict:
     """R17 resume (Wei D-8). The raw body is parsed in resume_live, not by FastAPI, whose
     422 body echoes what was submitted (the approval values)."""
-    return await run_in_threadpool(resume_live, await request.body())
+    return await run_in_threadpool(resume_live, await request.body(), headers=request.headers)
 
 
-def resume_live(body: Any) -> dict:
-    """Wei scope, expiry and R4-gate receipt must match the deployed values."""
+def resume_live(
+    body: Any,
+    *,
+    headers: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    now: Any = None,
+) -> dict:
+    """Wei scope, expiry and R4-gate receipt must match deployed values AND carry a valid
+    one-time Worker HMAC signature binding Wei's actor identity (CR r3 F3 + SA 12/26 ruling).
+    """
+    from services.live_trial import verify_formal_resume_worker_signature
+
     try:
         req = FinLabLiveResumeRequest.model_validate(json.loads(body) if isinstance(body, (bytes, str)) else body)
     except ValueError:  # malformed JSON or a ValidationError
         raise HTTPException(422, "live_resume_request_invalid") from None
-    control = D1SubmissionControl()
+
+    verified_actor, sig_err = verify_formal_resume_worker_signature(
+        env=env,
+        headers=headers,
+        request_id=req.request_id,
+        approval_scope=req.approval_scope,
+        approval_expires_at=req.approval_expires_at,
+        gate_receipt_sha256=req.gate_receipt_sha256,
+        actor=req.actor,
+        now=now,
+    )
+    if sig_err is not None or not verified_actor:
+        raise HTTPException(422, sig_err or "live_trial_worker_signature_invalid")
+
+    control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+    claim_fn = getattr(control, "claim_resume_request_id", None)
+    if callable(claim_fn):
+        try:
+            claim_fn(req.request_id, kind="formal")
+        except SubmissionControlConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
     try:
-        return control.resume(request_id=req.request_id, actor=req.actor, reason=req.reason,
-                              approval_scope=req.approval_scope,
-                              approval_expires_at=req.approval_expires_at,
-                              gate_receipt_sha256=req.gate_receipt_sha256)
+        return control.resume(
+            request_id=req.request_id,
+            actor=verified_actor,
+            reason=req.reason,
+            approval_scope=req.approval_scope,
+            approval_expires_at=req.approval_expires_at,
+            gate_receipt_sha256=req.gate_receipt_sha256,
+        )
     except SubmissionControlConflict as exc:
         raise HTTPException(409, str(exc)) from exc
     except Exception:
@@ -1221,7 +1255,7 @@ def resume_live(body: Any) -> dict:
 
 @router.post("/execution/resume-trial")
 async def resume_trial_live_route(request: Request) -> dict:
-    """Card #926 (832-TR) + Card #964 F5 trial resume. Parsed outside FastAPI so 422 never echoes authorization values."""
+    """Card #926 (832-TR) + Card #964 F5/F3 trial resume. Parsed outside FastAPI so 422 never echoes authorization values."""
     return await run_in_threadpool(resume_trial_live, await request.body(), headers=request.headers)
 
 
@@ -1234,9 +1268,10 @@ def resume_trial_live(
 ) -> dict:
     """Open trial submission using the separate Trial Authorization (never formal R4 receipt).
 
-    R1 + SA Ruling #1: The HTTP route accepts ONLY confirmation_code + Worker HMAC signature
-    signed with LIVE_TRIAL_RESUME_WORKER_SECRET. Passing trial_authorization_sha256 or omitting
-    confirmation_code / Worker HMAC returns 422 with 0 control rows written.
+    CR r3 F3 + SA Ruling #1: Accepts ONLY confirmation_code + Worker HMAC signature binding
+    Wei's actor + one-time request_id (signed with LIVE_TRIAL_RESUME_WORKER_SECRET).
+    Passing trial_authorization_sha256 or bad/missing/tampered-actor HMAC returns 422;
+    replaying any previously seen request_id (including rejected attempts) returns 409.
     """
     from services.live_trial import verify_trial_resume_worker_signature
 
@@ -1252,21 +1287,28 @@ def resume_trial_live(
     if not req.confirmation_code.strip():
         raise HTTPException(422, "live_trial_confirmation_code_required")
 
-    sig_err = verify_trial_resume_worker_signature(
+    verified_actor, sig_err = verify_trial_resume_worker_signature(
         env=env,
         headers=headers,
         request_id=req.request_id,
         confirmation_code=req.confirmation_code,
+        actor=req.actor,
         now=now,
     )
-    if sig_err is not None:
-        raise HTTPException(422, sig_err)
+    if sig_err is not None or not verified_actor:
+        raise HTTPException(422, sig_err or "live_trial_worker_signature_invalid")
 
     control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+    claim_fn = getattr(control, "claim_resume_request_id", None)
+    if callable(claim_fn):
+        try:
+            claim_fn(req.request_id, kind="trial")
+        except SubmissionControlConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
     try:
         return control.resume_trial_deployed(
             request_id=req.request_id,
-            actor=req.actor,
+            actor=verified_actor,
             reason=req.reason,
             confirmation_code=req.confirmation_code,
         )
@@ -1276,6 +1318,30 @@ def resume_trial_live(
         raise HTTPException(409, str(exc)) from exc
     except Exception:
         return {**control.state(), "resume_confirmed": False}
+
+
+@router.get("/execution/trial-broker-check")
+async def trial_broker_check_route() -> dict:
+    """CR r3 F2: On-demand read-only, ZERO-DB-WRITE broker holdings/open-orders readiness check."""
+    return await run_in_threadpool(trial_broker_check_live)
+
+
+def trial_broker_check_live(*, env: Mapping[str, str] | None = None) -> dict:
+    control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+    return control.trial_broker_check()
+
+
+@router.get("/execution/trial-preflight-status")
+async def trial_preflight_status_route() -> dict:
+    """CR r3 F4: Read-only preflight status (gateway trial status + broker readiness, zero secrets/DB writes)."""
+    return await run_in_threadpool(trial_preflight_status_live)
+
+
+def trial_preflight_status_live(*, env: Mapping[str, str] | None = None) -> dict:
+    control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+    return control.trial_preflight_status()
+
+
 @router.get("/execution/submission-state")
 def submission_state_route() -> dict:
     control = D1SubmissionControl()

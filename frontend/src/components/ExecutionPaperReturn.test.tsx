@@ -11,6 +11,7 @@ import {
   STOP_CONFIRMED_NOTICE,
   STOP_UNCONFIRMED_NOTICE,
   TRIAL_AUTH_CHANGED_NOTICE,
+  TRIAL_BROKER_UNREADABLE_NOTICE,
   hasTrialAuthorizationChanged,
   nextNoticeAfterStateReload,
   reconcileTrialConfirmationOnPoll,
@@ -407,7 +408,7 @@ test('SA #2: start-trial button is disabled with clear explanation when broker h
   )
   const startBtnUnread = htmlUnread.match(/<button[^>]*data-testid="execution-start-trial-button"[^>]*>/)
   assert.ok(startBtnUnread && hasDisabledAttr(startBtnUnread[0]), 'start-trial button must be disabled when broker unreadable')
-  assert.ok(htmlUnread.includes('無法讀取券商既有持股狀態'), 'must render clear broker-unreadable explanation')
+  assert.ok(htmlUnread.includes('券商讀不到'), 'must render clear broker-unreadable explanation (券商讀不到)')
 })
 
 test('SA #4: open confirmation modal showing 20,000 closes immediately with warning when 20s poll returns 200,000', () => {
@@ -486,4 +487,102 @@ test('SA #4: open confirmation modal showing 20,000 closes immediately with warn
   assert.equal(hasTrialAuthorizationChanged(openSnapshot, sameCodeLimitChanged), true)
   // 4. Notice is preserved across subsequent polls (not wiped by nextNoticeAfterStateReload)
   assert.equal(nextNoticeAfterStateReload(TRIAL_AUTH_CHANGED_NOTICE), TRIAL_AUTH_CHANGED_NOTICE)
+})
+
+test('CR r3 F2: poll error/timeout NEVER closes modal blaming 授權內容已變更; broker failure shows 券商讀不到 & disables confirm', () => {
+  const openSnapshot: TrialConfirmationSnapshot = {
+    confirmation_code: VALID_TRIAL_PAUSED.trial_authorization!.confirmation_code!,
+    summary: { ...VALID_TRIAL_PAUSED.trial_authorization!.summary! },
+  }
+
+  // Poll timeout/error (isError=true) keeps modal open and NEVER emits TRIAL_AUTH_CHANGED_NOTICE!
+  const onPollErr = reconcileTrialConfirmationOnPoll(openSnapshot, VALID_TRIAL_PAUSED, true)
+  assert.deepEqual(onPollErr.snapshot, openSnapshot, 'poll error MUST NOT auto-close confirmation modal')
+  assert.equal(onPollErr.notice, null, 'poll error MUST NOT claim 授權內容已變更')
+
+  // On-demand broker check failure displays 券商讀不到 + retry button and disables 確認開始試單
+  const htmlBrokerErr = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={VALID_TRIAL_PAUSED}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+      confirmingTrial={true}
+      confirmSnapshot={openSnapshot}
+      brokerCheckState={{
+        status: 'error',
+        ok: false,
+        reason: 'broker_holdings_unreadable',
+        message: TRIAL_BROKER_UNREADABLE_NOTICE,
+      }}
+      onRetryBrokerCheck={() => {}}
+    />,
+  )
+  assert.ok(htmlBrokerErr.includes('execution-trial-confirm-panel'), 'modal stays open on broker check failure')
+  assert.ok(htmlBrokerErr.includes('券商讀不到'), 'must display 券商讀不到')
+  assert.ok(!htmlBrokerErr.includes(TRIAL_AUTH_CHANGED_NOTICE), 'must NEVER falsely claim 授權內容已變更')
+  assert.ok(htmlBrokerErr.includes('重新檢查券商'), 'must show broker retry button')
+  const confirmBtnErr = htmlBrokerErr.match(/<button[^>]*data-testid="execution-trial-confirm-button"[^>]*>/)
+  assert.ok(confirmBtnErr && hasDisabledAttr(confirmBtnErr[0]), 'confirm button must be disabled when broker check failed')
+
+  // On-demand broker alignment mismatch cites tools/live/live_position_align.py
+  const htmlAlignErr = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={VALID_TRIAL_PAUSED}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+      confirmingTrial={true}
+      confirmSnapshot={openSnapshot}
+      brokerCheckState={{
+        status: 'blocked',
+        ok: false,
+        reason: 'broker_ledger_alignment_required_before_resume',
+        alignment_tool: 'tools/live/live_position_align.py',
+      }}
+      onRetryBrokerCheck={() => {}}
+    />,
+  )
+  assert.ok(htmlAlignErr.includes('tools/live/live_position_align.py'), 'mismatch guidance must cite alignment tool')
+})
+
+test('PR #914 r5 F1/F2 sync: status label reflects conflict, not_started_sell_only, and degraded_sell_only', () => {
+  const cases: Array<[ExecutionSubmissionState, string]> = [
+    [
+      { status: 'live_submission_paused', reason: 'live_trial_conflicts_with_formal_mode', durable_pause: false },
+      '試單與正式模式衝突',
+    ],
+    [
+      { status: 'live_submission_open', authorization_kind: 'trial', trial_phase: 'not_started_sell_only', reason: 'trial_authorization_not_started' },
+      '未到開始日：買停、賣照送',
+    ],
+    [
+      { status: 'live_submission_open', authorization_kind: 'trial', trial_phase: 'degraded_sell_only', reason: 'live_trial_disabled' },
+      '降級只賣：試單開關關閉',
+    ],
+    [
+      { status: 'live_submission_open', authorization_kind: 'trial', trial_phase: 'degraded_sell_only', reason: 'trial_authorization_changed_since_resume' },
+      '降級只賣：授權已變更尚未重開',
+    ],
+  ]
+  for (const [st, expectedText] of cases) {
+    const html = renderToStaticMarkup(
+      <ExecutionPaperReturnBody
+        data={st}
+        isError={false}
+        dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+        isSubmitting={false}
+        notice=""
+        onStop={() => {}}
+        onRefresh={() => {}}
+      />,
+    )
+    assert.ok(html.includes(expectedText), `expected status label to contain "${expectedText}", got: ${html}`)
+  }
 })

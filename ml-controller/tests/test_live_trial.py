@@ -1241,7 +1241,7 @@ def test_router_resume_trial_hmac_and_gateway_submission_state_hide_approval_val
     """PR #917 re-introduces POST /finlab/execution/resume-trial accepting ONLY Worker HMAC
     (rejecting forged/raw SHA with 422); gateway submission_state hides approval values."""
     import execution_gateway_app as gw_app
-    from fastapi import FastAPI
+    from fastapi import FastAPI, HTTPException
     from fastapi.testclient import TestClient
     from routers import finlab as finlab_router
 
@@ -1298,6 +1298,7 @@ def test_router_resume_trial_hmac_and_gateway_submission_state_hide_approval_val
         secret=worker_secret,
         request_id="router-trial-1",
         confirmation_code=code,
+        actor="admin:wei",
         timestamp=int(now_ref["now"].timestamp()),
     )
     opened = finlab_router.resume_trial_live(

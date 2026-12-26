@@ -726,9 +726,16 @@ class PersistentFinlabExecutionGateway:
                 untraded.add(code)
         return marks, untraded - {code for code, mark in marks.items() if mark["date"] == today}
 
-    def capture_account_observation(self, *, request_id: str, repository: Any = None) -> dict[str, Any]:
+    def capture_account_observation(
+        self,
+        *,
+        request_id: str,
+        repository: Any = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
         # Read admission is independent of order admission. A return to Paper
         # must retain broker reconciliation without granting submission rights.
+        # When persist=False (CR r3 F2), performs a read-only broker check with ZERO DB writes.
         if not _truthy(self.env.get("LIVE_EXECUTION_SHADOW_BROKER_READ_ENABLED")):
             raise RuntimeError("live_account_broker_read_disabled")
         if not request_id.strip() or len(request_id) > 128:
@@ -740,10 +747,15 @@ class PersistentFinlabExecutionGateway:
         with self._lock:
             if self._account is None:
                 raise RuntimeError("execution_gateway_not_started")
-            return capture_observation(self._account,
+            target_repo = None if not persist else (repository if repository is not None else LiveAccountObservations())
+            return capture_observation(
+                self._account,
                 expected_account_id=str(self.env.get("SHIOAJI_ACCOUNT_ID") or ""),
-                request_id=request_id, repository=repository if repository is not None else LiveAccountObservations(),
-                share_unit=sj.Unit.Share)
+                request_id=request_id,
+                repository=target_repo,
+                share_unit=sj.Unit.Share,
+                persist=persist,
+            )
 
     def reconcile_once(self) -> dict[str, Any]:
         if self._account is None:

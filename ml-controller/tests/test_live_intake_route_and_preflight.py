@@ -648,7 +648,7 @@ def test_w4_trial_authorization_ui_status_and_deployed_resume():
         execute=execute,
         env=env,
         now=lambda: now,
-        broker_state_reader=lambda: {"holdings": {}},
+        broker_state_reader=lambda: {"holdings": {}, "open_orders": []},
     )
     ui_status = ctrl.trial_authorization_ui_status()
     assert ui_status["valid"] is True
@@ -730,9 +730,11 @@ def _green_preflight_snapshot(*, holdings_positions: list[dict[str, Any]] | None
             "position": {"executionQuoteMaxAgeMs": {"book": 1500, "l5Board": 5000, "l5OddLot": 10000, "signal": 60000}},
         },
         "execution_tables": list(preflight_mod.REQUIRED_EXECUTION_TABLES),
+        "execution_indexes": list(preflight_mod.REQUIRED_EXECUTION_INDEXES),
         "scheduler_states": {"live-intake": "ENABLED", "live-intake-close": "ENABLED"},
         "control_chain": chain,
         "broker_positions": [] if holdings_positions is None else holdings_positions,
+        "broker_open_orders_count": 0,
     }
 
 
@@ -1173,7 +1175,7 @@ def test_f5_resume_trial_requires_worker_hmac_and_matching_confirmation_code(mon
             execute=execute,
             env=env if env is not None else active_env,
             now=lambda: now,
-            broker_state_reader=lambda: {"holdings": {}},
+            broker_state_reader=lambda: {"holdings": {}, "open_orders": []},
         ),
     )
 
@@ -1199,7 +1201,7 @@ def test_f5_resume_trial_requires_worker_hmac_and_matching_confirmation_code(mon
 
     # 3. LIVE_TRIAL_RESUME_WORKER_SECRET unset on controller -> fail-closed 422
     env_no_secret = {k: v for k, v in active_env.items() if k != "LIVE_TRIAL_RESUME_WORKER_SECRET"}
-    sig_headers = sign_trial_resume_worker_request(secret=worker_secret, request_id="req-3", confirmation_code=code_v1, timestamp=int(now.timestamp()))
+    sig_headers = sign_trial_resume_worker_request(secret=worker_secret, request_id="req-3", confirmation_code=code_v1, actor="admin:1", timestamp=int(now.timestamp()))
     with pytest.raises(HTTPException) as exc3:
         finlab_router.resume_trial_live(
             {"request_id": "req-3", "actor": "admin:1", "reason": "ui", "use_deployed_authorization": True, "confirmation_code": code_v1},
@@ -1210,7 +1212,7 @@ def test_f5_resume_trial_requires_worker_hmac_and_matching_confirmation_code(mon
     assert exc3.value.status_code == 422
 
     # 4. Expired timestamp (>300s skew) -> 422
-    stale_headers = sign_trial_resume_worker_request(secret=worker_secret, request_id="req-4", confirmation_code=code_v1, timestamp=int(now.timestamp()) - 600)
+    stale_headers = sign_trial_resume_worker_request(secret=worker_secret, request_id="req-4", confirmation_code=code_v1, actor="admin:1", timestamp=int(now.timestamp()) - 600)
     with pytest.raises(HTTPException) as exc4:
         finlab_router.resume_trial_live(
             {"request_id": "req-4", "actor": "admin:1", "reason": "ui", "use_deployed_authorization": True, "confirmation_code": code_v1},
@@ -1222,7 +1224,7 @@ def test_f5_resume_trial_requires_worker_hmac_and_matching_confirmation_code(mon
 
     # 5. Authorization swapped between UI view (v1) and submit (v2 deployed) -> 409 rejected!
     env_swapped = {**active_env, "LIVE_TRIAL_AUTHORIZATION_JSON": json.dumps(auth_v2)}
-    sig_v1 = sign_trial_resume_worker_request(secret=worker_secret, request_id="req-5", confirmation_code=code_v1, timestamp=int(now.timestamp()))
+    sig_v1 = sign_trial_resume_worker_request(secret=worker_secret, request_id="req-5", confirmation_code=code_v1, actor="admin:1", timestamp=int(now.timestamp()))
     with pytest.raises(HTTPException) as exc5:
         finlab_router.resume_trial_live(
             {"request_id": "req-5", "actor": "admin:1", "reason": "ui", "use_deployed_authorization": True, "confirmation_code": code_v1},
@@ -1233,8 +1235,8 @@ def test_f5_resume_trial_requires_worker_hmac_and_matching_confirmation_code(mon
     assert exc5.value.status_code == 409
     assert exc5.value.detail == "trial_authorization_confirmation_code_mismatch"
 
-    # 6. Full valid flow (matching confirmation_code + valid Worker HMAC within skew) -> succeeds!
-    sig_ok = sign_trial_resume_worker_request(secret=worker_secret, request_id="req-6", confirmation_code=code_v1, timestamp=int(now.timestamp()))
+    # 6. Full valid flow (matching confirmation_code + valid Worker HMAC binding actor within skew) -> succeeds!
+    sig_ok = sign_trial_resume_worker_request(secret=worker_secret, request_id="req-6", confirmation_code=code_v1, actor="admin:1", timestamp=int(now.timestamp()))
     ok_res = finlab_router.resume_trial_live(
         {"request_id": "req-6", "actor": "admin:1", "reason": "admin_ui_start_trial", "use_deployed_authorization": True, "confirmation_code": code_v1},
         headers=sig_ok,
@@ -1395,7 +1397,7 @@ def test_r1_sa1_raw_trial_authorization_sha256_http_entry_removed_returns_422_ze
         "D1SubmissionControl",
         lambda env=None: D1SubmissionControl(
             query=query, execute=execute, env=env if env is not None else {},
-            now=lambda: now, broker_state_reader=lambda: {"holdings": {}},
+            now=lambda: now, broker_state_reader=lambda: {"holdings": {}, "open_orders": []},
         ),
     )
     rows_before = conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0]
@@ -1412,7 +1414,7 @@ def test_r1_sa1_raw_trial_authorization_sha256_http_entry_removed_returns_422_ze
     assert conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows_before
 
     # Case B: raw SHA PLUS valid confirmation_code PLUS valid Worker HMAC -> STILL 422 (extra field forbidden!), 0 rows!
-    sig = sign_trial_resume_worker_request(secret=worker_secret, request_id="r1-raw-2", confirmation_code=code, timestamp=int(now.timestamp()))
+    sig = sign_trial_resume_worker_request(secret=worker_secret, request_id="r1-raw-2", confirmation_code=code, actor="admin:wei", timestamp=int(now.timestamp()))
     with pytest.raises(HTTPException) as exc_b:
         finlab_router.resume_trial_live(
             {
@@ -1810,14 +1812,17 @@ def test_sa2_sa3_first_start_requires_zero_holdings_and_resume_after_pause_requi
         ),
     )
 
-    # SA #2a: First trial start with holdings > 0 -> UI status invalid + resume-trial 409 (0 new rows)
+    # SA #2a + CR r3 F2: submission-state stays fast & broker-free; dedicated trial-broker-check reports holdings > 0,
+    # and resume-trial returns 409 (0 new rows).
     rows_before = conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0]
     ui_held = finlab_router.submission_state_route()
-    assert ui_held["trial_authorization"]["valid"] is False
-    assert ui_held["trial_authorization"]["reason"] == "first_trial_start_requires_zero_broker_holdings"
-    assert ui_held["trial_authorization"]["broker_readiness"]["holdings_count"] == 1
+    assert ui_held["trial_authorization"]["valid"] is True
+    broker_held = finlab_router.trial_broker_check_live()
+    assert broker_held["ok"] is False
+    assert broker_held["reason"] == "first_trial_start_requires_zero_broker_holdings"
+    assert broker_held["holdings_count"] == 1
 
-    sig1 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa2-held", confirmation_code=code_v1, timestamp=int(now_v1.timestamp()))
+    sig1 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa2-held", confirmation_code=code_v1, actor="admin:wei", timestamp=int(now_v1.timestamp()))
     with pytest.raises(HTTPException) as exc_held:
         finlab_router.resume_trial_live(
             {"request_id": "sa2-held", "actor": "admin:wei", "reason": "start", "use_deployed_authorization": True, "confirmation_code": code_v1},
@@ -1830,13 +1835,13 @@ def test_sa2_sa3_first_start_requires_zero_holdings_and_resume_after_pause_requi
     assert exc_held.value.detail["broker_holdings_count"] == 1
     assert conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows_before
 
-    # SA #2b: First trial start with unreadable broker -> UI disabled + resume-trial 409
+    # SA #2b: First trial start with unreadable broker -> trial-broker-check fails + resume-trial 409
     broker_state["val"] = None
-    ui_unreadable = finlab_router.submission_state_route()
-    assert ui_unreadable["trial_authorization"]["valid"] is False
-    assert ui_unreadable["trial_authorization"]["reason"] == "broker_holdings_unreadable"
+    broker_unreadable = finlab_router.trial_broker_check_live()
+    assert broker_unreadable["ok"] is False
+    assert broker_unreadable["reason"] == "broker_holdings_unreadable"
 
-    sig2 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa2-unreadable", confirmation_code=code_v1, timestamp=int(now_v1.timestamp()))
+    sig2 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa2-unreadable", confirmation_code=code_v1, actor="admin:wei", timestamp=int(now_v1.timestamp()))
     with pytest.raises(HTTPException) as exc_unread:
         finlab_router.resume_trial_live(
             {"request_id": "sa2-unreadable", "actor": "admin:wei", "reason": "start", "use_deployed_authorization": True, "confirmation_code": code_v1},
@@ -1847,10 +1852,11 @@ def test_sa2_sa3_first_start_requires_zero_holdings_and_resume_after_pause_requi
     assert exc_unread.value.status_code == 409
     assert exc_unread.value.detail["reason"] == "broker_holdings_unreadable"
 
-    # First trial start with 0 holdings -> SUCCEEDS!
+    # First trial start with 0 holdings AND 0 open_orders -> SUCCEEDS!
     broker_state.pop("val")
     broker_state["holdings"] = {}
-    sig3 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa2-open-ok", confirmation_code=code_v1, timestamp=int(now_v1.timestamp()))
+    broker_state["open_orders"] = []
+    sig3 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa2-open-ok", confirmation_code=code_v1, actor="admin:wei", timestamp=int(now_v1.timestamp()))
     opened = finlab_router.resume_trial_live(
         {"request_id": "sa2-open-ok", "actor": "admin:wei", "reason": "start", "use_deployed_authorization": True, "confirmation_code": code_v1},
         headers=sig3,
@@ -1889,7 +1895,7 @@ def test_sa2_sa3_first_start_requires_zero_holdings_and_resume_after_pause_requi
     broker_state["holdings"] = {"2330": 600}
     broker_state["open_orders"] = [{"broker_order_id": "manual-99", "symbol": "2330", "side": "sell", "remaining_shares": 200}]
     rows_pre_resume = conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0]
-    sig4 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa3-unaligned", confirmation_code=code_v2, timestamp=int(now_v2.timestamp()))
+    sig4 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa3-unaligned", confirmation_code=code_v2, actor="admin:wei", timestamp=int(now_v2.timestamp()))
     with pytest.raises(HTTPException) as exc_align:
         finlab_router.resume_trial_live(
             {"request_id": "sa3-unaligned", "actor": "admin:wei", "reason": "resume", "use_deployed_authorization": True, "confirmation_code": code_v2},
@@ -1912,7 +1918,7 @@ def test_sa2_sa3_first_start_requires_zero_holdings_and_resume_after_pause_requi
         query, execute, {"2330": 600}, actor="admin:wei", reason="align manual partial sell", request_id="align-sa3-1", now=now_v2,
     )
     assert aligned_res["aligned"] is True
-    sig5 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa3-aligned-ok", confirmation_code=code_v2, timestamp=int(now_v2.timestamp()))
+    sig5 = sign_trial_resume_worker_request(secret=worker_secret, request_id="sa3-aligned-ok", confirmation_code=code_v2, actor="admin:wei", timestamp=int(now_v2.timestamp()))
     resumed_v2 = finlab_router.resume_trial_live(
         {"request_id": "sa3-aligned-ok", "actor": "admin:wei", "reason": "resume", "use_deployed_authorization": True, "confirmation_code": code_v2},
         headers=sig5,
@@ -2008,3 +2014,734 @@ def test_non_blocking_sell_prioritized_before_buy_and_single_d1_read_on_submissi
     resp = finlab_router.submission_state_route()
     assert resp["trial_authorization"]["valid"] is True
     assert control_queries == 1, f"expected exactly 1 D1 control-chain query, got {control_queries}"
+
+
+# ─── CR r3 Mandatory Fixes F1–F4 + SA 12/26 Formal Resume HMAC + PR #913/#914 Sync ───
+
+
+def test_cr_r3_f1_real_build_observation_open_orders_all_four_reject_and_exact_match_allows(monkeypatch):
+    """CR r3 F1: Using REAL build_observation output:
+    1. Broker missing 1 open order -> REJECTED
+    2. Broker extra 1 open order -> REJECTED
+    3. Remaining shares mismatch -> REJECTED
+    4. open_orders key absent / None -> REJECTED (NEVER defaults to []!)
+    5. Exact match -> ALLOWED
+    6. First trial start with holdings == [] AND open_orders != [] -> REJECTED!
+    """
+    from types import SimpleNamespace
+    from services.live_account_snapshot import LiveAccountObservations, build_observation, capture_observation
+
+    conn, query, execute = _make_exec_db()
+    now_v1 = datetime(2027, 1, 15, 1, 5, 0, tzinfo=timezone.utc)
+    auth_v1 = _trial_auth(wei_approved_at="2027-01-14T20:00:00+08:00")
+    env = {
+        "LIVE_TRIAL_ENABLED": "1",
+        "LIVE_TRIAL_AUTHORIZATION_JSON": json.dumps(auth_v1),
+        "STOCKVISION_SOURCE_SHA": CTRL_SHA,
+    }
+    scope = "live:sinopac:" + "a" * 64
+    balance = {"acc_balance": 500_000, "date": "2027-01-15 09:05:00", "errmsg": ""}
+
+    # Verify real build_observation includes open_orders with zero secrets/accounts
+    real_obs_with_order = build_observation(
+        scope=scope,
+        request_id="obs-f1-1",
+        balance=balance,
+        positions=[],
+        settlements=[],
+        open_orders=[
+            SimpleNamespace(
+                status=SimpleNamespace(id="brk-open-1", status="Submitted", deal_quantity=0, deals=[], cancel_quantity=0),
+                order=SimpleNamespace(id="brk-open-1", action="Buy", quantity=1, order_lot="Common", custom_field="tag-open-1"),
+                contract=SimpleNamespace(code="2330"),
+            )
+        ],
+        observed_at=now_v1.isoformat(),
+    )
+    assert real_obs_with_order["open_orders"] == [{
+        "broker_order_id": "brk-open-1",
+        "symbol": "2330",
+        "side": "buy",
+        "remaining_shares": 1000,
+        "client_tag": "tag-open-1",
+    }]
+
+    # First trial start: holdings == [] but open_orders != [] -> REJECTED!
+    ctrl_first = D1SubmissionControl(
+        query=query, execute=execute, env=env, now=lambda: now_v1,
+        broker_state_reader=lambda: {"holdings": real_obs_with_order, "open_orders": real_obs_with_order["open_orders"]},
+    )
+    rows_first = ctrl_first._chain()
+    first_res = ctrl_first.check_trial_broker_readiness(rows_first, now=now_v1)
+    assert first_res["ok"] is False
+    assert first_res["reason"] == "first_trial_start_requires_zero_broker_open_orders"
+    assert first_res["open_orders_count"] == 1
+
+    # Open trial cleanly, then pause, and insert 1 open buy leg (brk-open-1, 1000 shares) in ledger!
+    ctrl_first._broker_state_reader = lambda: {"holdings": {}, "open_orders": []}
+    ctrl_first.resume_trial(
+        request_id="f1-open-1", actor="admin:wei", reason="open",
+        trial_authorization_sha256=trial_authorization_sha256(auth_v1),
+    )
+    execute(
+        "INSERT INTO broker_execution_intents (intent_id,idempotency_key,account_id,trade_date,symbol,side,status,"
+        "packet_hash,approval_scope,requested_shares,limit_price,intent_json,packet_json) "
+        "VALUES ('int-open-1','key-open-1',1,'2027-01-15','2330','buy','ACKNOWLEDGED',?,'scope',1000,100.0,'{}','{}')",
+        ["c" * 64],
+    )
+    execute(
+        "INSERT INTO broker_execution_legs (leg_id,intent_id,leg_key,client_tag,lot_type,requested_shares,"
+        "broker_quantity,status,broker_order_id,filled_shares) "
+        "VALUES ('leg-open-1','int-open-1','L1','tag-open-1','board_lot',1000,1,'ACKNOWLEDGED','brk-open-1',0)",
+        [],
+    )
+    ctrl_first.pause(request_id="f1-pause-1", actor="admin:wei", reason="pause")
+    rows_paused = ctrl_first._chain()
+
+    def _obs_reader(obs_dict: dict[str, Any]):
+        return lambda: ({"holdings": obs_dict, "open_orders": obs_dict["open_orders"]} if "open_orders" in obs_dict else {"holdings": obs_dict})
+
+    # Case 1: Broker missing 1 open order (broker open_orders=[]) -> REJECTED!
+    obs_missing = build_observation(
+        scope=scope, request_id="obs-f1-miss", balance=balance, positions=[], settlements=[],
+        open_orders=[], observed_at=now_v1.isoformat(),
+    )
+    ctrl_first._broker_state_reader = _obs_reader(obs_missing)
+    r_miss = ctrl_first.check_trial_broker_readiness(rows_paused, now=now_v1)
+    assert r_miss["ok"] is False and r_miss["reason"] == "broker_ledger_alignment_required_before_resume"
+    assert any(m["kind"] == "missing_at_broker" for m in r_miss["open_order_mismatches"])
+
+    # Case 2: Broker extra 1 open order -> REJECTED!
+    obs_extra = build_observation(
+        scope=scope, request_id="obs-f1-extra", balance=balance, positions=[], settlements=[],
+        open_orders=[
+            {"broker_order_id": "brk-open-1", "symbol": "2330", "side": "buy", "remaining_shares": 1000},
+            {"broker_order_id": "brk-extra-2", "symbol": "2317", "side": "buy", "remaining_shares": 500},
+        ],
+        observed_at=now_v1.isoformat(),
+    )
+    ctrl_first._broker_state_reader = _obs_reader(obs_extra)
+    r_extra = ctrl_first.check_trial_broker_readiness(rows_paused, now=now_v1)
+    assert r_extra["ok"] is False and r_extra["reason"] == "broker_ledger_alignment_required_before_resume"
+    assert any(m["kind"] == "unexpected_at_broker" for m in r_extra["open_order_mismatches"])
+
+    # Case 3: Remaining shares mismatch (broker 600 vs ledger 1000) -> REJECTED!
+    obs_rem = build_observation(
+        scope=scope, request_id="obs-f1-rem", balance=balance, positions=[], settlements=[],
+        open_orders=[{"broker_order_id": "brk-open-1", "symbol": "2330", "side": "buy", "remaining_shares": 600}],
+        observed_at=now_v1.isoformat(),
+    )
+    ctrl_first._broker_state_reader = _obs_reader(obs_rem)
+    r_rem = ctrl_first.check_trial_broker_readiness(rows_paused, now=now_v1)
+    assert r_rem["ok"] is False and r_rem["reason"] == "broker_ledger_alignment_required_before_resume"
+    assert any(m["kind"] == "remaining_shares_mismatch" for m in r_rem["open_order_mismatches"])
+
+    # Case 4: open_orders key absent (simulating old gateway or broken payload) -> FAIL-CLOSED REJECTED!
+    obs_absent = dict(obs_missing)
+    obs_absent.pop("open_orders")
+    ctrl_first._broker_state_reader = _obs_reader(obs_absent)
+    r_absent = ctrl_first.check_trial_broker_readiness(rows_paused, now=now_v1)
+    assert r_absent["ok"] is False and r_absent["reason"] == "broker_open_orders_unreadable"
+
+    # Also test preflight fails closed when broker_open_orders_count is absent!
+    snap_absent = _green_preflight_snapshot()
+    snap_absent.pop("broker_open_orders_count")
+    rep_absent = preflight_mod.evaluate_trial_preflight(snap_absent, now=now_v1)
+    assert rep_absent["all_green"] is False
+    assert next(c for c in rep_absent["checks"] if c["id"] == "broker_holdings_count")["reason"] == "broker_open_orders_unreadable"
+
+    # Case 5: Exact match with real build_observation output -> ALLOWED!
+    ctrl_first._broker_state_reader = _obs_reader(real_obs_with_order)
+    r_exact = ctrl_first.check_trial_broker_readiness(rows_paused, now=now_v1)
+    assert r_exact["ok"] is True and r_exact["aligned"] is True and r_exact["open_orders_count"] == 1
+
+    # Verify capture_observation(persist=False) writes ZERO rows to live_account_observations_v1!
+    obs_repo = LiveAccountObservations(query=query, execute=execute)
+    fake_api = SimpleNamespace(
+        stock_account=SimpleNamespace(account_id="acct-1", broker_id="brk-1"),
+        account_balance=lambda account: balance,
+        list_positions=lambda account, unit: [],
+        settlements=lambda account: [],
+        update_status=lambda account, timeout=2000: None,
+        list_trades=lambda: [],
+    )
+    obs_ro = capture_observation(
+        SimpleNamespace(api=fake_api),
+        expected_account_id="acct-1",
+        request_id="ro-f1-1",
+        repository=obs_repo,
+        share_unit="Share",
+        persist=False,
+    )
+    assert obs_ro["open_orders"] == []
+    assert conn.execute("SELECT COUNT(*) FROM live_account_observations_v1").fetchone()[0] == 0
+
+
+def test_cr_r3_f2_submission_state_never_polls_broker_and_trial_broker_check_zero_db_writes(monkeypatch):
+    """CR r3 F2:
+    1. Even if broker/gateway stalls 9 seconds, GET /finlab/execution/submission-state returns < 1s with intact control state.
+    2. 60 consecutive status polls execute 0 broker calls and insert 0 rows into live_account_observations_v1.
+    3. Dedicated GET /finlab/execution/trial-broker-check calls gateway with persist=False -> 0 observation DB rows.
+    """
+    import time as time_mod
+    from types import SimpleNamespace
+    from routers import finlab as finlab_router
+    from services.live_account_snapshot import LiveAccountObservations, capture_observation
+
+    conn, query, execute = _make_exec_db()
+    now = datetime(2027, 1, 15, 1, 5, 0, tzinfo=timezone.utc)
+    auth = _trial_auth()
+    env = {
+        "LIVE_TRIAL_ENABLED": "1",
+        "LIVE_TRIAL_AUTHORIZATION_JSON": json.dumps(auth),
+        "STOCKVISION_SOURCE_SHA": CTRL_SHA,
+    }
+    broker_calls = {"count": 0}
+
+    def _stalling_broker():
+        broker_calls["count"] += 1
+        time_mod.sleep(9.0)
+        return {"holdings": {}, "open_orders": []}
+
+    ctrl = D1SubmissionControl(
+        query=query, execute=execute, env=env, now=lambda: now,
+        broker_state_reader=_stalling_broker,
+    )
+    monkeypatch.setattr(finlab_router, "D1SubmissionControl", lambda env=None: ctrl)
+
+    # 60 consecutive polls of submission-state -> < 1s total, 0 broker calls, 0 observation rows!
+    t0 = time_mod.monotonic()
+    for _ in range(60):
+        out = finlab_router.submission_state_route()
+        assert out["status"] == "live_submission_paused"
+        assert out["durable_pause"] is True
+        assert out["trial_authorization"]["valid"] is True
+    elapsed = time_mod.monotonic() - t0
+    assert elapsed < 1.0, f"60 submission-state polls must finish well under 1s (took {elapsed:.3f}s)"
+    assert broker_calls["count"] == 0, "submission-state MUST NEVER call broker!"
+    assert conn.execute("SELECT COUNT(*) FROM live_account_observations_v1").fetchone()[0] == 0
+
+    # Dedicated trial-broker-check invokes broker once with persist=False -> 0 observation rows written!
+    obs_repo = LiveAccountObservations(query=query, execute=execute)
+    fake_api = SimpleNamespace(
+        stock_account=SimpleNamespace(account_id="acct-f2", broker_id="brk-f2"),
+        account_balance=lambda account: {"acc_balance": 100_000, "date": "2027-01-15 09:05:00", "errmsg": ""},
+        list_positions=lambda account, unit: [],
+        settlements=lambda account: [],
+        update_status=lambda account, timeout=2000: None,
+        list_trades=lambda: [],
+    )
+    ctrl._broker_state_reader = lambda: capture_observation(
+        SimpleNamespace(api=fake_api),
+        expected_account_id="acct-f2",
+        request_id="ro-f2-check",
+        repository=obs_repo,
+        share_unit="Share",
+        persist=False,
+    )
+    # _broker_state_reader returns observation containing positions + open_orders
+    obs_sample = ctrl._broker_state_reader()
+    ctrl._broker_state_reader = lambda: {"holdings": obs_sample, "open_orders": obs_sample["open_orders"]}
+    chk = finlab_router.trial_broker_check_live()
+    assert chk["status"] == "ok" and chk["ok"] is True
+    assert chk["holdings_count"] == 0 and chk["open_orders_count"] == 0
+    assert chk["alignment_tool"] == "tools/live/live_position_align.py"
+    assert conn.execute("SELECT COUNT(*) FROM live_account_observations_v1").fetchone()[0] == 0
+
+
+def test_cr_r3_f3_all_seven_scenarios_for_both_trial_and_formal_resume(monkeypatch):
+    """CR r3 F3 + SA 12/26 Mandatory Expansion:
+    Verify ALL 7 security scenarios on BOTH POST /finlab/execution/resume-trial AND POST /finlab/execution/resume:
+      1. Only controller token (no HMAC) -> 422
+      2. Only hash (with/without bad sig) -> 422
+      3. Expired or future timestamp -> 422
+      4. Signed with controller token / swapped request_id / swapped code or approval -> 422
+      5. Same signature replayed 2nd time -> 409 (0 new control rows!)
+      6. Same signature with actor changed to agent:someone-else -> 422 (0 new control rows!)
+      7. 1st attempt rejected (holdings > 0 on trial; approval mismatch on formal) replayed within 5 min -> 409!
+    """
+    from fastapi import HTTPException
+    from routers import finlab as finlab_router
+    from services.live_trial import (
+        sign_formal_resume_worker_request,
+        sign_trial_resume_worker_request,
+        trial_authorization_confirmation_code,
+    )
+
+    now = datetime(2027, 1, 15, 1, 5, 0, tzinfo=timezone.utc)
+    worker_secret = "f3-dedicated-worker-hmac-secret"
+    ctrl_token = "f3-controller-service-token"
+    wei_actor = "admin:wei"
+
+    # ── Part A: Trial Resume (POST /finlab/execution/resume-trial) ──
+    conn_t, qt, xt = _make_exec_db()
+    auth = _trial_auth()
+    auth_sha = trial_authorization_sha256(auth)
+    code = trial_authorization_confirmation_code(auth)
+    env_t = {
+        "LIVE_TRIAL_ENABLED": "1",
+        "LIVE_TRIAL_AUTHORIZATION_JSON": json.dumps(auth),
+        "STOCKVISION_SOURCE_SHA": CTRL_SHA,
+        "ML_CONTROLLER_SECRET": ctrl_token,
+        "LIVE_TRIAL_RESUME_WORKER_SECRET": worker_secret,
+    }
+    broker_t = {"holdings": {}, "open_orders": []}
+    ctrl_t = D1SubmissionControl(
+        query=qt, execute=xt, env=env_t, now=lambda: now,
+        broker_state_reader=lambda: broker_t,
+    )
+    monkeypatch.setattr(finlab_router, "D1SubmissionControl", lambda env=None: ctrl_t)
+    rows0_t = conn_t.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0]
+
+    # T1: Only controller token (no HMAC headers) -> 422
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_trial_live(
+            {"request_id": "t-1", "actor": wei_actor, "reason": "go", "use_deployed_authorization": True, "confirmation_code": code},
+            headers={}, env=env_t, now=now,
+        )
+    assert e.value.status_code == 422
+
+    # T2: Only hash (with and without bad sig) -> 422
+    for hdrs in ({}, {"X-Trial-Resume-Timestamp": str(int(now.timestamp())), "X-Trial-Resume-Signature": "0" * 64, "X-Trial-Resume-Actor": wei_actor}):
+        with pytest.raises(HTTPException) as e:
+            finlab_router.resume_trial_live(
+                {"request_id": "t-2", "actor": wei_actor, "reason": "go", "trial_authorization_sha256": auth_sha},
+                headers=hdrs, env=env_t, now=now,
+            )
+        assert e.value.status_code == 422
+
+    # T3: Expired (-600s) and future (+600s) timestamp -> 422
+    for offset in (-600, 600):
+        hdrs = sign_trial_resume_worker_request(secret=worker_secret, request_id="t-3", confirmation_code=code, actor=wei_actor, timestamp=int(now.timestamp()) + offset)
+        with pytest.raises(HTTPException) as e:
+            finlab_router.resume_trial_live(
+                {"request_id": "t-3", "actor": wei_actor, "reason": "go", "use_deployed_authorization": True, "confirmation_code": code},
+                headers=hdrs, env=env_t, now=now,
+            )
+        assert e.value.status_code == 422
+
+    # T4: Signed with controller token / swapped request_id / swapped confirmation_code -> 422
+    bad_key_hdrs = sign_trial_resume_worker_request(secret=ctrl_token, request_id="t-4a", confirmation_code=code, actor=wei_actor, timestamp=int(now.timestamp()))
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_trial_live(
+            {"request_id": "t-4a", "actor": wei_actor, "reason": "go", "use_deployed_authorization": True, "confirmation_code": code},
+            headers=bad_key_hdrs, env=env_t, now=now,
+        )
+    assert e.value.status_code == 422
+    swap_req_hdrs = sign_trial_resume_worker_request(secret=worker_secret, request_id="t-4b-orig", confirmation_code=code, actor=wei_actor, timestamp=int(now.timestamp()))
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_trial_live(
+            {"request_id": "t-4b-swapped", "actor": wei_actor, "reason": "go", "use_deployed_authorization": True, "confirmation_code": code},
+            headers=swap_req_hdrs, env=env_t, now=now,
+        )
+    assert e.value.status_code == 422
+    swap_code_hdrs = sign_trial_resume_worker_request(secret=worker_secret, request_id="t-4c", confirmation_code="trial-confirm-" + "0" * 24, actor=wei_actor, timestamp=int(now.timestamp()))
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_trial_live(
+            {"request_id": "t-4c", "actor": wei_actor, "reason": "go", "use_deployed_authorization": True, "confirmation_code": code},
+            headers=swap_code_hdrs, env=env_t, now=now,
+        )
+    assert e.value.status_code == 422
+    assert conn_t.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows0_t
+
+    # T6: Same valid signature with actor changed to agent:someone-else -> 422 (0 new rows!)
+    sig_t6 = sign_trial_resume_worker_request(secret=worker_secret, request_id="t-6", confirmation_code=code, actor=wei_actor, timestamp=int(now.timestamp()))
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_trial_live(
+            {"request_id": "t-6", "actor": "agent:someone-else", "reason": "spoof", "use_deployed_authorization": True, "confirmation_code": code},
+            headers=sig_t6, env=env_t, now=now,
+        )
+    assert e.value.status_code == 422
+    # Even if attacker also alters X-Trial-Resume-Actor header -> HMAC fails -> 422!
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_trial_live(
+            {"request_id": "t-6", "actor": "agent:someone-else", "reason": "spoof", "use_deployed_authorization": True, "confirmation_code": code},
+            headers={**sig_t6, "X-Trial-Resume-Actor": "agent:someone-else"}, env=env_t, now=now,
+        )
+    assert e.value.status_code == 422
+    assert conn_t.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows0_t
+
+    # T7: 1st attempt rejected (holdings > 0) replayed within 5 min after holdings cleared -> 409!
+    broker_t["holdings"] = {"2330": 1000}
+    sig_t7 = sign_trial_resume_worker_request(secret=worker_secret, request_id="t-7", confirmation_code=code, actor=wei_actor, timestamp=int(now.timestamp()))
+    body_t7 = {"request_id": "t-7", "actor": wei_actor, "reason": "go", "use_deployed_authorization": True, "confirmation_code": code}
+    with pytest.raises(HTTPException) as e_first:
+        finlab_router.resume_trial_live(body_t7, headers=sig_t7, env=env_t, now=now)
+    assert e_first.value.status_code == 409
+    broker_t["holdings"] = {}  # Clear holdings within 5 min, replay SAME signature -> MUST STILL BE 409!
+    with pytest.raises(HTTPException) as e_replay_rej:
+        finlab_router.resume_trial_live(body_t7, headers=sig_t7, env=env_t, now=now + timedelta(seconds=30))
+    assert e_replay_rej.value.status_code == 409
+    assert e_replay_rej.value.detail == "live_resume_request_id_replayed"
+    assert conn_t.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows0_t
+
+    # T5: Valid open succeeds once, then replaying SAME signature 2nd time -> 409 (0 new rows!)
+    sig_t5 = sign_trial_resume_worker_request(secret=worker_secret, request_id="t-5", confirmation_code=code, actor=wei_actor, timestamp=int(now.timestamp()))
+    body_t5 = {"request_id": "t-5", "actor": wei_actor, "reason": "go", "use_deployed_authorization": True, "confirmation_code": code}
+    opened_t = finlab_router.resume_trial_live(body_t5, headers=sig_t5, env=env_t, now=now)
+    assert opened_t["status"] == "live_submission_open" and opened_t["resume_receipt"]["actor"] == wei_actor
+    rows_after_open_t = conn_t.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0]
+    assert rows_after_open_t == rows0_t + 1
+    with pytest.raises(HTTPException) as e_rep:
+        finlab_router.resume_trial_live(body_t5, headers=sig_t5, env=env_t, now=now + timedelta(seconds=5))
+    assert e_rep.value.status_code == 409
+    assert e_rep.value.detail == "live_resume_request_id_replayed"
+    assert conn_t.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows_after_open_t
+
+    # ── Part B: Formal Resume (POST /finlab/execution/resume — SA 12/26 Mandatory Expansion) ──
+    conn_f, qf, xf = _make_exec_db()
+    formal_scope = "wei-formal-r4-scope"
+    formal_exp = "2027-02-01T23:59:59+08:00"
+    formal_sha = "d" * 64
+    env_f = {
+        "LIVE_TRADING_APPROVAL_SCOPE": formal_scope,
+        "LIVE_TRADING_APPROVAL_EXPIRES_AT": formal_exp,
+        "LIVE_GATE_RECEIPT_SHA256": formal_sha,
+        "ML_CONTROLLER_SECRET": ctrl_token,
+        "LIVE_TRIAL_RESUME_WORKER_SECRET": worker_secret,
+    }
+    ctrl_f = D1SubmissionControl(query=qf, execute=xf, env=env_f, now=lambda: now)
+    monkeypatch.setattr(finlab_router, "D1SubmissionControl", lambda env=None: ctrl_f)
+    rows0_f = conn_f.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0]
+
+    def _fbody(req_id: str, actor: str = wei_actor, scope_v: str = formal_scope, exp_v: str = formal_exp, sha_v: str = formal_sha):
+        return {
+            "request_id": req_id, "actor": actor, "reason": "formal go",
+            "approval_scope": scope_v, "approval_expires_at": exp_v, "gate_receipt_sha256": sha_v,
+        }
+
+    # F1: Only controller token (no HMAC) -> 422
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_live(_fbody("f-1"), headers={}, env=env_f, now=now)
+    assert e.value.status_code == 422
+
+    # F2: Only 3 approval values + bad sig -> 422
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_live(
+            _fbody("f-2"),
+            headers={"X-Trial-Resume-Timestamp": str(int(now.timestamp())), "X-Trial-Resume-Signature": "0" * 64, "X-Trial-Resume-Actor": wei_actor},
+            env=env_f, now=now,
+        )
+    assert e.value.status_code == 422
+
+    # F3: Expired (-600s) and future (+600s) timestamp -> 422
+    for offset in (-600, 600):
+        hdrs = sign_formal_resume_worker_request(
+            secret=worker_secret, request_id="f-3", approval_scope=formal_scope,
+            approval_expires_at=formal_exp, gate_receipt_sha256=formal_sha,
+            actor=wei_actor, timestamp=int(now.timestamp()) + offset,
+        )
+        with pytest.raises(HTTPException) as e:
+            finlab_router.resume_live(_fbody("f-3"), headers=hdrs, env=env_f, now=now)
+        assert e.value.status_code == 422
+
+    # F4: Signed with controller token / swapped request_id / swapped approval_scope -> 422
+    bad_key_f = sign_formal_resume_worker_request(
+        secret=ctrl_token, request_id="f-4a", approval_scope=formal_scope,
+        approval_expires_at=formal_exp, gate_receipt_sha256=formal_sha,
+        actor=wei_actor, timestamp=int(now.timestamp()),
+    )
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_live(_fbody("f-4a"), headers=bad_key_f, env=env_f, now=now)
+    assert e.value.status_code == 422
+    swap_req_f = sign_formal_resume_worker_request(
+        secret=worker_secret, request_id="f-4b-orig", approval_scope=formal_scope,
+        approval_expires_at=formal_exp, gate_receipt_sha256=formal_sha,
+        actor=wei_actor, timestamp=int(now.timestamp()),
+    )
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_live(_fbody("f-4b-swapped"), headers=swap_req_f, env=env_f, now=now)
+    assert e.value.status_code == 422
+    swap_scope_f = sign_formal_resume_worker_request(
+        secret=worker_secret, request_id="f-4c", approval_scope="other-scope",
+        approval_expires_at=formal_exp, gate_receipt_sha256=formal_sha,
+        actor=wei_actor, timestamp=int(now.timestamp()),
+    )
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_live(_fbody("f-4c"), headers=swap_scope_f, env=env_f, now=now)
+    assert e.value.status_code == 422
+    assert conn_f.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows0_f
+
+    # F6: Same valid signature with actor changed to agent:someone-else -> 422 (0 new rows!)
+    sig_f6 = sign_formal_resume_worker_request(
+        secret=worker_secret, request_id="f-6", approval_scope=formal_scope,
+        approval_expires_at=formal_exp, gate_receipt_sha256=formal_sha,
+        actor=wei_actor, timestamp=int(now.timestamp()),
+    )
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_live(_fbody("f-6", actor="agent:someone-else"), headers=sig_f6, env=env_f, now=now)
+    assert e.value.status_code == 422
+    with pytest.raises(HTTPException) as e:
+        finlab_router.resume_live(
+            _fbody("f-6", actor="agent:someone-else"),
+            headers={**sig_f6, "X-Trial-Resume-Actor": "agent:someone-else"}, env=env_f, now=now,
+        )
+    assert e.value.status_code == 422
+    assert conn_f.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows0_f
+
+    # F7: 1st attempt rejected (approval mismatch while env wrong) replayed within 5 min after env fixed -> 409!
+    sig_f7 = sign_formal_resume_worker_request(
+        secret=worker_secret, request_id="f-7", approval_scope=formal_scope,
+        approval_expires_at=formal_exp, gate_receipt_sha256=formal_sha,
+        actor=wei_actor, timestamp=int(now.timestamp()),
+    )
+    env_f_bad = {**env_f, "LIVE_TRADING_APPROVAL_SCOPE": "different-deployed-scope"}
+    ctrl_f._env = env_f_bad
+    with pytest.raises(HTTPException) as e_f7_1:
+        finlab_router.resume_live(_fbody("f-7"), headers=sig_f7, env=env_f_bad, now=now)
+    assert e_f7_1.value.status_code == 409
+    ctrl_f._env = env_f  # Fix env within 5 min and replay SAME request_id -> MUST STILL BE 409!
+    with pytest.raises(HTTPException) as e_f7_2:
+        finlab_router.resume_live(_fbody("f-7"), headers=sig_f7, env=env_f, now=now + timedelta(seconds=30))
+    assert e_f7_2.value.status_code == 409
+    assert e_f7_2.value.detail == "live_resume_request_id_replayed"
+    assert conn_f.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows0_f
+
+    # F5: Valid formal open succeeds once, then replaying SAME signature 2nd time -> 409 (0 new rows!)
+    sig_f5 = sign_formal_resume_worker_request(
+        secret=worker_secret, request_id="f-5", approval_scope=formal_scope,
+        approval_expires_at=formal_exp, gate_receipt_sha256=formal_sha,
+        actor=wei_actor, timestamp=int(now.timestamp()),
+    )
+    opened_f = finlab_router.resume_live(_fbody("f-5"), headers=sig_f5, env=env_f, now=now)
+    assert opened_f["status"] == "live_submission_open" and opened_f["resume_receipt"]["actor"] == wei_actor
+    rows_after_open_f = conn_f.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0]
+    assert rows_after_open_f == rows0_f + 1
+    with pytest.raises(HTTPException) as e_f5_rep:
+        finlab_router.resume_live(_fbody("f-5"), headers=sig_f5, env=env_f, now=now + timedelta(seconds=5))
+    assert e_f5_rep.value.status_code == 409
+    assert e_f5_rep.value.detail == "live_resume_request_id_replayed"
+    assert conn_f.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows_after_open_f
+
+
+def test_cr_r3_f4_mac_preflight_without_metadata_server_uses_controller_endpoint_and_gcloud_all_10_green(monkeypatch):
+    """CR r3 F4: Simulate Mac environment (metadata.google.internal raises ConnectionError, gcloud available).
+    Controller GET /finlab/execution/trial-preflight-status + gcloud identity token fallback -> ALL 10 checks PASS!
+    """
+    import subprocess
+    from types import SimpleNamespace
+    from routers import finlab as finlab_router
+    from services import execution_gateway_shadow_relay as shadow_relay
+    from services.live_trial import trial_authorization_confirmation_code
+
+    conn, query, execute = _make_exec_db()
+    now = datetime(2027, 1, 15, 1, 5, 0, tzinfo=timezone.utc)
+    auth = _trial_auth()
+    code = trial_authorization_confirmation_code(auth)
+    ctrl_env = {
+        "LIVE_INTAKE_ENABLED": "1",
+        "LIVE_TRIAL_ENABLED": "1",
+        "EXECUTION_GATEWAY_LIVE_RELAY_ENABLED": "1",
+        "LIVE_TRIAL_RESUME_WORKER_SECRET": "worker-hmac-secret",
+        "LIVE_TRIAL_AUTHORIZATION_JSON": json.dumps(auth),
+        "STOCKVISION_SOURCE_SHA": CTRL_SHA,
+    }
+    ctrl = D1SubmissionControl(
+        query=query, execute=execute, env=ctrl_env, now=lambda: now,
+        broker_state_reader=lambda: {"holdings": {}, "open_orders": []},
+        gateway_status_reader=lambda: {
+            "trial_enabled": True,
+            "valid": True,
+            "reason": None,
+            "release_sha_match": True,
+            "confirmation_code": code,
+            "finlab_live_submit_enabled": True,
+            "live_trial_enabled": True,
+        },
+    )
+    monkeypatch.setattr(finlab_router, "D1SubmissionControl", lambda env=None: ctrl)
+
+    # Verify controller endpoint returns zero secrets/auth text/hashes and 0 DB writes
+    preflight_payload = finlab_router.trial_preflight_status_live()
+    serialized = json.dumps(preflight_payload, ensure_ascii=False)
+    assert auth["wei_approval_text"] not in serialized
+    assert trial_authorization_sha256(auth) not in serialized
+    assert "worker-hmac-secret" not in serialized
+    assert conn.execute("SELECT COUNT(*) FROM live_account_observations_v1").fetchone()[0] == 0
+
+    # Simulate Mac: metadata.google.internal ALWAYS raises, gcloud succeeds!
+    monkeypatch.setattr(
+        shadow_relay,
+        "fetch_google_identity_token",
+        lambda audience: (_ for _ in ()).throw(ConnectionError("metadata.google.internal unreachable on Mac")),
+    )
+
+    def _fake_subprocess_run(cmd, **kwargs):
+        if cmd[:3] == ["gcloud", "auth", "print-identity-token"]:
+            return SimpleNamespace(returncode=0, stdout="mac-gcloud-id-token\n", stderr="")
+        if cmd[:4] == ["gcloud", "run", "services", "describe"]:
+            svc = cmd[4]
+            if svc == "stockvision-execution-gateway":
+                return SimpleNamespace(returncode=0, stdout=json.dumps({
+                    "status": {"url": "https://gw.run.app"},
+                    "spec": {"template": {
+                        "metadata": {"annotations": {"autoscaling.knative.dev/minScale": "1", "autoscaling.knative.dev/maxScale": "1"}},
+                        "spec": {"containers": [{"env": [
+                            {"name": "LIVE_TRIAL_ENABLED", "value": "1"},
+                            {"name": "FINLAB_LIVE_SUBMIT_ENABLED", "value": "1"},
+                            {"name": "STOCKVISION_SOURCE_SHA", "value": GW_SHA},
+                        ]}]},
+                    }},
+                }), stderr="")
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "status": {"url": "https://ctrl.run.app"},
+                "spec": {"template": {"spec": {"containers": [{"env": [
+                    {"name": "LIVE_INTAKE_ENABLED", "value": "1"},
+                    {"name": "LIVE_TRIAL_ENABLED", "value": "1"},
+                    {"name": "EXECUTION_GATEWAY_LIVE_RELAY_ENABLED", "value": "1"},
+                    {"name": "STOCKVISION_SOURCE_SHA", "value": CTRL_SHA},
+                    {"name": "LIVE_TRIAL_AUTHORIZATION_JSON", "valueFrom": {"secretKeyRef": {"name": "s1"}}},
+                    {"name": "LIVE_TRIAL_RESUME_WORKER_SECRET", "valueFrom": {"secretKeyRef": {"name": "s2"}}},
+                ]}]}}},
+            }), stderr="")
+        if cmd[:4] == ["gcloud", "scheduler", "jobs", "describe"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"state": "ENABLED"}), stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="unknown")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+    monkeypatch.setenv("ML_CONTROLLER_SECRET", "mac-ctrl-token")
+
+    import httpx
+
+    seen_urls: list[str] = []
+
+    def _fake_httpx_get(url, headers=None, timeout=None):
+        seen_urls.append(url)
+        assert headers and headers.get("Authorization") == "Bearer mac-gcloud-id-token"
+        assert headers.get("X-Controller-Token") == "mac-ctrl-token"
+        return SimpleNamespace(status_code=200, json=lambda: preflight_payload)
+
+    monkeypatch.setattr(httpx, "get", _fake_httpx_get)
+
+    from services import kv_client
+    from services import d1_domain_client
+
+    monkeypatch.setattr(
+        kv_client,
+        "get_json",
+        lambda key, **kw: _live_config("paper") if key == "trading:live_config" else {
+            "fees": _fees(),
+            "position": {"executionQuoteMaxAgeMs": {"book": 1500, "l5Board": 5000, "l5OddLot": 10000, "signal": 60000}},
+        },
+    )
+
+    class _FakeExecClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def query(self, sql, params=None, timeout=5.0):
+            return query(sql, params, timeout)
+
+    monkeypatch.setattr(d1_domain_client, "DomainD1Client", _FakeExecClient)
+
+    snap = preflight_mod.collect_live_readonly_snapshot()
+    assert any(u.endswith("/finlab/execution/trial-preflight-status") for u in seen_urls)
+    report = preflight_mod.evaluate_trial_preflight(snap, now=now)
+    assert report["all_green"] is True, f"Expected all 10 green on Mac without metadata server, got: {report['checks']}"
+    assert report["pass_count"] == 10 and report["total_count"] == 10
+
+
+def test_pr913_child_refs_budget_dedupe_f4_close_unsent_alert_and_pr914_zh_labels():
+    """PR #913 r5 + PR #914 r5 sync:
+    1. Child refs (:sdr:N, :rem:N, :fill:N) in 45s budget do NOT double-count remaining_unsent_count.
+    2. F4 sell waiting on in-flight buy is treated as unsent + alerted at 13:35 close pass.
+    3. PR #914 F1/F2 Chinese labels render cleanly in Discord alerts.
+    """
+    from services.live_intake_alerts import reason_zh_label
+
+    # 1. Child refs budget dedupe (parent + :sdr:1 + :rem:1 + :fill:1 all belong to paper_orders:50 -> counted as 1!)
+    _, query, execute = _make_exec_db()
+    now = datetime(2027, 1, 15, 2, 0, 0, tzinfo=timezone.utc)
+    repo = D1IntakeRepository(query=query, execute=execute, now=lambda: now)
+    conv = {"schema_version": "live-intake-conversion-v1", "inputs": {"paper_price": 100.0}, "limit_price": 100.0}
+    for ref, idx in (("paper_orders:50:sdr:1", 1), ("paper_orders:50:rem:1", 2), ("paper_orders:50:fill:1", 3)):
+        repo.insert({
+            "paper_order_ref": ref, "trade_date": "2027-01-15", "symbol": "2330", "side": "sell",
+            "paper_shares": 1000, "live_shares": 100, "idempotency_key": None,
+            "conversion_json": json.dumps(conv), "conversion_sha256": f"{idx}" * 64,
+            "status": "DEFERRED",
+            "status_reason": json.dumps({"reason": "reconciled_post_reserve_rejected_same_day_retry", "same_day_retry": True}),
+            "sent_on": "2027-01-15",
+        })
+    mono = [50.0]  # Already >= 45s budget!
+    out_budget = run_live_intake(
+        paper_orders=[],
+        live_config=_live_config("live"),
+        trading_day_confirmed=True,
+        submission_state=_open_control,
+        market=_FakeMarket(holdings={"2330": 1000}),
+        repository=repo,
+        relay=lambda p, s: {"status": "submitted"},
+        status=lambda k: {"status": "unknown"},
+        fees=_fees(),
+        risk_config=_risk_config(),
+        paper_portfolio_value=lambda o: 1_000_000.0,
+        now=now,
+        clock=lambda: now,
+        pass_deadline_seconds=45.0,
+        pass_started_monotonic=0.0,
+        monotonic_clock=lambda: mono[0],
+    )
+    assert out_budget["status"] == "timeout"
+    assert out_budget["remaining_unsent_count"] == 1, "child refs of same paper order must NOT double-count!"
+
+    # 2. F4 waiting on in-flight buy -> treated as unsent + alerted at 13:35 close pass!
+    _, q2, x2 = _make_exec_db()
+    t_close = datetime(2027, 1, 15, 5, 35, 0, tzinfo=timezone.utc)  # 13:35 TW
+    repo2 = D1IntakeRepository(query=q2, execute=x2, now=lambda: t_close)
+    # Seed open in-flight buy leg for 2330 (broker has 0 shares yet)
+    x2(
+        "INSERT INTO broker_execution_intents (intent_id,idempotency_key,account_id,trade_date,symbol,side,status,"
+        "packet_hash,approval_scope,requested_shares,limit_price,intent_json,packet_json) "
+        "VALUES ('int-f4','key-f4',1,'2027-01-15','2330','buy','ACKNOWLEDGED',?,'scope',1000,100.0,'{}','{}')",
+        ["e" * 64],
+    )
+    x2(
+        "INSERT INTO broker_execution_legs (leg_id,intent_id,leg_key,client_tag,lot_type,requested_shares,"
+        "broker_quantity,status,broker_order_id,filled_shares) "
+        "VALUES ('leg-f4','int-f4','L1','tag-f4','board_lot',1000,1,'ACKNOWLEDGED','brk-f4',0)",
+        [],
+    )
+    close_warns: list[tuple[str, dict[str, Any]]] = []
+    out_close = run_live_intake(
+        paper_orders=[
+            _paper_order(1, side="buy", symbol="2330", shares=1000, created_at="2027-01-15T09:10:00+08:00"),
+            _paper_order(2, side="sell", symbol="2330", shares=1000, created_at="2027-01-15T13:20:00+08:00"),
+        ],
+        live_config=_live_config("live"),
+        trading_day_confirmed=True,
+        submission_state=_open_control,
+        market=_FakeMarket(holdings={}),
+        repository=repo2,
+        relay=lambda p, s: {"status": "submitted"},
+        status=lambda k: {"status": "unknown"},
+        fees=_fees(),
+        risk_config=_risk_config(),
+        paper_portfolio_value=lambda o: 1_000_000.0,
+        now=t_close,
+        clock=lambda: t_close,
+        close_pass=True,
+        warn=lambda ev, d: close_warns.append((ev, dict(d))),
+    )
+    assert out_close["status"] == "ok" and out_close["mode"] == "close"
+    sell_row = repo2.get("paper_orders:2")
+    assert sell_row is not None and sell_row["status"] == "DEFERRED"
+    assert sell_row["status_reason"] == "exit_waits_for_open_buy_at_close"
+    assert any(ev == "live_intake_sell_unsent" and d.get("reason") == "exit_waits_for_open_buy_at_close" for ev, d in close_warns)
+
+    # 3. PR #914 F1/F2 Chinese labels present in Discord embed
+    for code_name in (
+        "live_trial_conflicts_with_formal_mode",
+        "trial_authorization_not_started",
+        "live_trial_disabled",
+        "trial_authorization_changed_since_resume",
+        "exit_waits_for_open_buy_at_close",
+    ):
+        label = reason_zh_label(code_name)
+        assert label and len(label) >= 4
+        payload = build_intake_warning_discord_payload(
+            {"event": "live_intake_warning", "reason": code_name, "symbol": "2330", "shares": 100},
+            trading_date="2027-01-15",
+            at=now,
+        )
+        assert label in json.dumps(payload, ensure_ascii=False)

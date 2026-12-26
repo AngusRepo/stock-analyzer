@@ -32,7 +32,7 @@ class FakeControl:
 
 
 def _use(monkeypatch, control):
-    monkeypatch.setattr(finlab, "D1SubmissionControl", lambda: control)
+    monkeypatch.setattr(finlab, "D1SubmissionControl", lambda env=None: control)
 
 
 def test_pause_route_needs_no_approval_and_lost_write_is_unconfirmed(monkeypatch):
@@ -50,18 +50,38 @@ def test_pause_route_needs_no_approval_and_lost_write_is_unconfirmed(monkeypatch
 
 
 def test_resume_route_maps_conflicts_to_409_and_forwards_every_approval_field(monkeypatch):
+    from datetime import datetime, timezone
+    from services.live_trial import sign_formal_resume_worker_request
+
+    now = datetime(2026, 12, 26, 10, 0, 0, tzinfo=timezone.utc)
+    worker_secret = "formal-resume-worker-secret-test"
+    env = {"ML_CONTROLLER_SECRET": "svc-tok", "LIVE_TRIAL_RESUME_WORKER_SECRET": worker_secret}
     req = {"request_id": "r2", "actor": "admin:1", "reason": "gate", "approval_scope": "s",
            "approval_expires_at": "2026-12-31T00:00:00+00:00", "gate_receipt_sha256": "a" * 64}
+    headers = sign_formal_resume_worker_request(
+        secret=worker_secret,
+        request_id=req["request_id"],
+        approval_scope=req["approval_scope"],
+        approval_expires_at=req["approval_expires_at"],
+        gate_receipt_sha256=req["gate_receipt_sha256"],
+        actor=req["actor"],
+        timestamp=int(now.timestamp()),
+    )
     control = FakeControl()
     _use(monkeypatch, control)
-    assert finlab.resume_live(req)["status"] == "live_submission_open"
+    # Unsigned call MUST return 422 (SA 12/26 ruling).
+    with pytest.raises(HTTPException) as unsigned_exc:
+        finlab.resume_live(req, headers={}, env=env, now=now)
+    assert unsigned_exc.value.status_code == 422
+    assert finlab.resume_live(req, headers=headers, env=env, now=now)["status"] == "live_submission_open"
     assert control.calls[0][1]["gate_receipt_sha256"] == "a" * 64
+    assert control.calls[0][1]["actor"] == "admin:1"
     _use(monkeypatch, FakeControl(fail=SubmissionControlConflict("live_resume_approval_mismatch")))
     with pytest.raises(HTTPException) as exc:
-        finlab.resume_live(req)
+        finlab.resume_live(req, headers=headers, env=env, now=now)
     assert exc.value.status_code == 409
     _use(monkeypatch, FakeControl(fail=RuntimeError("d1")))
-    assert finlab.resume_live(req)["resume_confirmed"] is False
+    assert finlab.resume_live(req, headers=headers, env=env, now=now)["resume_confirmed"] is False
 
 
 def test_resume_request_requires_full_sha():

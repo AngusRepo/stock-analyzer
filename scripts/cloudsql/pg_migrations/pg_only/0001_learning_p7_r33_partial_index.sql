@@ -23,16 +23,23 @@
 --
 -- Execution policy (M1-c via Auth Proxy as table owner / admin):
 --   - Fresh loads / reloads of `learning` AUTOMATICALLY install this index via
---     `build_pg_ddl.py` (`20_indexes.sql`) and verify `indisvalid = true` via
+--     `build_pg_ddl.py` (`20_indexes.sql`) and verify its full definition
+--     (columns, sort direction, INCLUDE, WHERE predicate, and `indisvalid`) via
 --     `pg_catalog_diff.py` (`PG_ONLY_INDEXES["learning"]`).
 --   - For zero-downtime online application on an already-loaded Cloud SQL
---     instance, run this file OUTSIDE a transaction block (`autocommit=True` /
---     `psql` without `-1`) because `CREATE INDEX CONCURRENTLY` cannot run in a
---     transaction.
+--     instance, run ONLY via:
+--       psql -v ON_ERROR_STOP=1 -f scripts/cloudsql/pg_migrations/pg_only/0001_learning_p7_r33_partial_index.sql
+--     (Do NOT pass `-1` / `--single-transaction` and do NOT submit the entire
+--     multi-statement file in one client call, because PostgreSQL wraps
+--     multi-statement batches in an implicit transaction where
+--     `CREATE INDEX CONCURRENTLY` cannot execute.)
 --   - Step 1 checks `pg_index.indisvalid` and drops any leftover INVALID index
 --     from a previously interrupted `CREATE INDEX CONCURRENTLY` attempt so
---     `IF NOT EXISTS` never silently skips a broken index (CR r1 suggestion #2).
---   - Step 3 verifies `indisvalid = true` after creation (fails closed if invalid).
+--     `IF NOT EXISTS` never silently skips a broken index.
+--   - Step 3 readback-verifies `indisvalid = true`, table, non-unique, exact key
+--     columns + ASC/DESC/NULLS direction (`indoption`), exact `INCLUDE` columns,
+--     and exact `WHERE` predicate (`indpred`) — failing closed if a same-named
+--     index has the wrong definition (CR r2 F3).
 --   - Contains zero project IDs, SA emails, or host identifiers.
 -- ============================================================================
 
@@ -71,19 +78,75 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pred_p7_r33_valid_pg
     AND position('r33-roster-isotonic-v1' in forecast_data) > 0
     AND forecast_data IS JSON OBJECT;
 
--- Step 3: Readback verify `indisvalid = true` (fail closed if build left an invalid index).
+-- Step 3: Readback verify `indisvalid = true` AND full index definition (CR r2 F3).
 DO $$
 DECLARE
+  v_table text;
+  v_unique boolean;
   v_valid boolean;
+  v_key_cols text[];
+  v_key_opts int2[];
+  v_inc_cols text[];
+  v_pred text;
+  v_expected_pred constant text :=
+    '((model_name = ''ensemble''::text) AND (POSITION((''r33-roster-isotonic-v1''::text) IN (forecast_data)) > 0) AND (forecast_data IS JSON OBJECT))';
 BEGIN
-  SELECT i.indisvalid
-    INTO v_valid
-    FROM pg_catalog.pg_index i
-    JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
-    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-   WHERE n.nspname = 'learning'
-     AND c.relname = 'idx_pred_p7_r33_valid_pg';
+  SELECT
+    tc.relname,
+    i.indisunique,
+    i.indisvalid,
+    ARRAY(
+      SELECT a.attname::text
+      FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+      LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+      WHERE k.ord <= i.indnkeyatts
+      ORDER BY k.ord
+    ),
+    ARRAY(
+      SELECT o.opt
+      FROM unnest(i.indoption::int2[]) WITH ORDINALITY AS o(opt, ord)
+      WHERE o.ord <= i.indnkeyatts
+      ORDER BY o.ord
+    ),
+    ARRAY(
+      SELECT a.attname::text
+      FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+      LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+      WHERE k.ord > i.indnkeyatts
+      ORDER BY k.ord
+    ),
+    pg_catalog.pg_get_expr(i.indpred, i.indrelid)
+  INTO v_table, v_unique, v_valid, v_key_cols, v_key_opts, v_inc_cols, v_pred
+  FROM pg_catalog.pg_index i
+  JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+  JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = ic.relnamespace
+  WHERE n.nspname = 'learning'
+    AND ic.relname = 'idx_pred_p7_r33_valid_pg';
+
   IF v_valid IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'idx_pred_p7_r33_valid_pg missing or indisvalid=%', v_valid;
+  END IF;
+  IF v_table IS DISTINCT FROM 'predictions' OR v_unique IS DISTINCT FROM false THEN
+    RAISE EXCEPTION 'idx_pred_p7_r33_valid_pg wrong table=% or unique=%', v_table, v_unique;
+  END IF;
+  IF v_key_cols IS DISTINCT FROM ARRAY['prediction_date', 'stock_id', 'generated_at', 'id']::text[] THEN
+    RAISE EXCEPTION 'idx_pred_p7_r33_valid_pg key_cols mismatch: got %', v_key_cols;
+  END IF;
+  -- PG indoption bitmasks: 3=DESC NULLS FIRST, 0=ASC NULLS LAST, 1=DESC NULLS LAST
+  IF v_key_opts IS DISTINCT FROM ARRAY[3, 0, 1, 3]::int2[] THEN
+    RAISE EXCEPTION 'idx_pred_p7_r33_valid_pg sort/nulls direction mismatch: got %', v_key_opts;
+  END IF;
+  IF v_inc_cols IS DISTINCT FROM ARRAY[
+    'verified_at',
+    'actual_return_pct',
+    'verification_label_known_date',
+    'verification_label_end_date',
+    'verification_label_schema_version'
+  ]::text[] THEN
+    RAISE EXCEPTION 'idx_pred_p7_r33_valid_pg INCLUDE cols mismatch: got %', v_inc_cols;
+  END IF;
+  IF v_pred IS DISTINCT FROM v_expected_pred THEN
+    RAISE EXCEPTION 'idx_pred_p7_r33_valid_pg WHERE predicate mismatch: got %', v_pred;
   END IF;
 END $$;

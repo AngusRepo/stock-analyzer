@@ -275,6 +275,7 @@ PRESTART_AVAILABLE_PG_SQL = (
 )
 PRESTART_SCHEMA_TRIGGERS_PG_SQL = (
     "SELECT t.tgname::text AS name, t.tgenabled::text AS tgenabled, t.tgtype::integer AS tgtype, "
+    "(t.tgqual IS NULL) AS no_when, (COALESCE(array_length(t.tgattr::int2[], 1), 0) = 0) AS no_col_filter, "
     "pg_catalog.pg_get_functiondef(t.tgfoid)::text AS fn_def "
     "FROM pg_catalog.pg_trigger t "
     "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
@@ -298,6 +299,8 @@ def validate_prestart_schema_pg(query):
         enabled = str(trg.get('tgenabled') or '')
         fn_def_lower = str(trg.get('fn_def') or '').lower()
         if (enabled not in ('O', 'A')
+                or not bool(trg.get('no_when'))
+                or not bool(trg.get('no_col_filter'))
                 or (tgtype & 1) == 0
                 or (tgtype & 2) == 0
                 or (tgtype & event_bit) == 0

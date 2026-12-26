@@ -24,6 +24,8 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import re
+import shutil
+import subprocess
 import json
 import math
 import os
@@ -222,14 +224,15 @@ class TestP1LearningNgParityLive(unittest.TestCase):
         # Apply sv_compat 0001 precision fix
         cls.pg_conn.execute(SV_COMPAT_0001.read_text(encoding="utf-8"))
         cls.pg_conn.commit()
-        # Apply Card #979 P7 partial index migration statement-by-statement with autocommit
-        # (PG wraps multi-statement execute() in an implicit transaction, forbidding CREATE INDEX CONCURRENTLY)
-        with psycopg.connect(cls.dsn, autocommit=True) as ac_conn:
-            raw_mig = P7_PARTIAL_INDEX_SQL.read_text(encoding="utf-8")
-            for chunk in re.split(r"(?=^-- Step \d+:)", raw_mig, flags=re.MULTILINE):
-                sql_part = "\n".join(ln for ln in chunk.splitlines() if not ln.lstrip().startswith("--")).strip()
-                if sql_part:
-                    ac_conn.execute(sql_part)
+        # Apply Card #979 P7 partial index migration via REAL `psql -v ON_ERROR_STOP=1 -f` (CR r2 F3)
+        psql_bin = shutil.which("psql") or "/opt/homebrew/opt/postgresql@16/bin/psql"
+        res = subprocess.run(
+            [psql_bin, cls.dsn, "-v", "ON_ERROR_STOP=1", "-f", str(P7_PARTIAL_INDEX_SQL)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"psql -v ON_ERROR_STOP=1 -f failed: stdout={res.stdout} stderr={res.stderr}")
         cls.exercised_keys: set[str] = set()
         cls._seed_core_fixtures()
 
@@ -840,6 +843,25 @@ class TestP1LearningNgParityLive(unittest.TestCase):
                 validate_lifecycle_pg(q)
             conn.rollback()
 
+            # 3b. CR r2 Suggestion #1: WHEN (false) and UPDATE OF payload_json triggers -> MUST fail!
+            conn.execute("DROP TRIGGER paired_nav_lifecycle_no_update_v1 ON learning.paired_nav_lifecycle_closures_v1")
+            conn.execute(
+                "CREATE TRIGGER paired_nav_lifecycle_no_update_v1 BEFORE UPDATE ON learning.paired_nav_lifecycle_closures_v1 "
+                "FOR EACH ROW WHEN (false) EXECUTE FUNCTION learning.trgfn_paired_nav_lifecycle_no_update_v1()"
+            )
+            with self.assertRaisesRegex(RuntimeError, "paired_nav_lifecycle_immutability_missing"):
+                validate_lifecycle_pg(q)
+            conn.rollback()
+
+            conn.execute("DROP TRIGGER paired_nav_lifecycle_no_update_v1 ON learning.paired_nav_lifecycle_closures_v1")
+            conn.execute(
+                "CREATE TRIGGER paired_nav_lifecycle_no_update_v1 BEFORE UPDATE OF payload_json ON learning.paired_nav_lifecycle_closures_v1 "
+                "FOR EACH ROW EXECUTE FUNCTION learning.trgfn_paired_nav_lifecycle_no_update_v1()"
+            )
+            with self.assertRaisesRegex(RuntimeError, "paired_nav_lifecycle_immutability_missing"):
+                validate_lifecycle_pg(q)
+            conn.rollback()
+
             # 4. Drop & disable EACH of the 3 prestart triggers -> MUST raise paired_native_prestart_immutability_missing
             for trg in (
                 "paired_native_prestart_no_update_v1",
@@ -860,6 +882,25 @@ class TestP1LearningNgParityLive(unittest.TestCase):
             conn.execute(
                 "CREATE OR REPLACE FUNCTION learning.trgfn_paired_native_prestart_no_delete_v1() "
                 "RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'wrong_code'; RETURN OLD; END; $$"
+            )
+            with self.assertRaisesRegex(RuntimeError, "paired_native_prestart_immutability_missing"):
+                validate_prestart_pg(q)
+            conn.rollback()
+
+            # 5b. CR r2 Suggestion #1: WHEN (false) and UPDATE OF payload_json triggers -> MUST fail!
+            conn.execute("DROP TRIGGER paired_native_prestart_no_update_v1 ON learning.paired_native_prestart_successions_v1")
+            conn.execute(
+                "CREATE TRIGGER paired_native_prestart_no_update_v1 BEFORE UPDATE ON learning.paired_native_prestart_successions_v1 "
+                "FOR EACH ROW WHEN (false) EXECUTE FUNCTION learning.trgfn_paired_native_prestart_no_update_v1()"
+            )
+            with self.assertRaisesRegex(RuntimeError, "paired_native_prestart_immutability_missing"):
+                validate_prestart_pg(q)
+            conn.rollback()
+
+            conn.execute("DROP TRIGGER paired_native_prestart_no_update_v1 ON learning.paired_native_prestart_successions_v1")
+            conn.execute(
+                "CREATE TRIGGER paired_native_prestart_no_update_v1 BEFORE UPDATE OF payload_json ON learning.paired_native_prestart_successions_v1 "
+                "FOR EACH ROW EXECUTE FUNCTION learning.trgfn_paired_native_prestart_no_update_v1()"
             )
             with self.assertRaisesRegex(RuntimeError, "paired_native_prestart_immutability_missing"):
                 validate_prestart_pg(q)
@@ -1624,6 +1665,101 @@ class TestP1LearningNgParityLive(unittest.TestCase):
             write_parity_sha_lockfile(LOCKFILE_PATH, entries)
         errs = verify_parity_sha_lockfile(LOCKFILE_PATH, entries)
         self.assertEqual(errs, [], f"SHA lockfile mismatch: {errs}")
+
+    def test_08_f3_p7_partial_index_psql_and_catalog_diff_red_proofs(self) -> None:
+        """CR r2 F3: real `psql -v ON_ERROR_STOP=1 -f` + `pg_catalog_diff.py` reject missing/invalid/wrong-definition index."""
+        import pg_catalog_diff as pcd
+        import schema_logical as sl
+        import build_pg_ddl as bpd
+
+        psql_bin = shutil.which("psql") or "/opt/homebrew/opt/postgresql@16/bin/psql"
+        logical = sl.extract_logical_from_repo("learning", rev="HEAD", repo_root=REPO_ROOT)
+        excl = bpd.load_exclusions(None)
+
+        def run_psql_mig() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [psql_bin, self.dsn, "-v", "ON_ERROR_STOP=1", "-f", str(P7_PARTIAL_INDEX_SQL)],
+                capture_output=True,
+                text=True,
+            )
+
+        def diff_kinds() -> list[str]:
+            with psycopg.connect(self.dsn) as c:
+                pg_cat = pcd.inspect_pg_domain_catalog(c, "learning")
+            rep = pcd.diff_pg_catalog_against_logical(pg_cat, logical, exclusions=excl, check_triggers=False)
+            return [d["kind"] for d in rep["diffs"]]
+
+        try:
+            # 1. Baseline intact index -> BOTH psql -f (idempotent) and pg_catalog_diff GREEN!
+            self.assertEqual(run_psql_mig().returncode, 0)
+            self.assertEqual(diff_kinds(), [])
+
+            # 2. Missing index -> pg_catalog_diff RED (`missing_pg_only_index_in_pg`); psql -f recreates cleanly!
+            with psycopg.connect(self.dsn, autocommit=True) as ac:
+                ac.execute("DROP INDEX learning.idx_pred_p7_r33_valid_pg")
+            self.assertIn("missing_pg_only_index_in_pg", diff_kinds())
+            recreated = run_psql_mig()
+            self.assertEqual(recreated.returncode, 0, f"Recreate via psql -f failed: {recreated.stderr}")
+            self.assertEqual(diff_kinds(), [])
+
+            # 3. Same-named index with WRONG definitions -> BOTH pg_catalog_diff AND psql -f Step 3 MUST turn RED!
+            bad_defs = [
+                (
+                    "wrong_cols_id_only",
+                    "CREATE INDEX idx_pred_p7_r33_valid_pg ON learning.predictions (id)",
+                    "index_cols_or_order_mismatch",
+                ),
+                (
+                    "wrong_direction_asc",
+                    "CREATE INDEX idx_pred_p7_r33_valid_pg ON learning.predictions "
+                    "(prediction_date ASC, stock_id, generated_at DESC NULLS LAST, id DESC) "
+                    "INCLUDE (verified_at, actual_return_pct, verification_label_known_date, "
+                    "verification_label_end_date, verification_label_schema_version) "
+                    "WHERE model_name = 'ensemble' AND position('r33-roster-isotonic-v1' in forecast_data) > 0 "
+                    "AND forecast_data IS JSON OBJECT",
+                    "index_cols_or_order_mismatch",
+                ),
+                (
+                    "wrong_include_missing_cols",
+                    "CREATE INDEX idx_pred_p7_r33_valid_pg ON learning.predictions "
+                    "(prediction_date DESC, stock_id, generated_at DESC NULLS LAST, id DESC) "
+                    "INCLUDE (verified_at) "
+                    "WHERE model_name = 'ensemble' AND position('r33-roster-isotonic-v1' in forecast_data) > 0 "
+                    "AND forecast_data IS JSON OBJECT",
+                    "index_include_mismatch",
+                ),
+                (
+                    "wrong_where_missing_is_json",
+                    "CREATE INDEX idx_pred_p7_r33_valid_pg ON learning.predictions "
+                    "(prediction_date DESC, stock_id, generated_at DESC NULLS LAST, id DESC) "
+                    "INCLUDE (verified_at, actual_return_pct, verification_label_known_date, "
+                    "verification_label_end_date, verification_label_schema_version) "
+                    "WHERE model_name = 'ensemble' AND position('r33-roster-isotonic-v1' in forecast_data) > 0",
+                    "index_where_mismatch",
+                ),
+            ]
+            for label, bad_ddl, expected_diff_kind in bad_defs:
+                with psycopg.connect(self.dsn, autocommit=True) as ac:
+                    ac.execute("DROP INDEX IF EXISTS learning.idx_pred_p7_r33_valid_pg")
+                    ac.execute(bad_ddl)
+                kinds = diff_kinds()
+                self.assertIn(expected_diff_kind, kinds, f"{label}: expected {expected_diff_kind}, got {kinds}")
+                bad_run = run_psql_mig()
+                self.assertNotEqual(bad_run.returncode, 0, f"{label}: psql -v ON_ERROR_STOP=1 -f MUST fail Step 3!")
+
+            # 4. Invalid index (`indisvalid = false`) -> pg_catalog_diff RED (`invalid_index_in_pg`)
+            with psycopg.connect(self.dsn) as c:
+                pg_cat_invalid = pcd.inspect_pg_domain_catalog(c, "learning")
+            pg_cat_invalid["indexes"]["idx_pred_p7_r33_valid_pg"]["indisvalid"] = False
+            inv_rep = pcd.diff_pg_catalog_against_logical(pg_cat_invalid, logical, exclusions=excl, check_triggers=False)
+            inv_kinds = [d["kind"] for d in inv_rep["diffs"]]
+            self.assertIn("invalid_index_in_pg", inv_kinds)
+        finally:
+            # Always restore valid production partial index
+            with psycopg.connect(self.dsn, autocommit=True) as ac:
+                ac.execute("DROP INDEX IF EXISTS learning.idx_pred_p7_r33_valid_pg")
+            self.assertEqual(run_psql_mig().returncode, 0)
+            self.assertEqual(diff_kinds(), [])
 
 
 if __name__ == "__main__":

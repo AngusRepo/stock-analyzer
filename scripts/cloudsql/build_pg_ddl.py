@@ -94,11 +94,31 @@ REDUNDANT_INDEXES_17: dict[str, frozenset[str]] = {
 # and verified (incl. `indisvalid = true`) by `pg_catalog_diff.py` so M1-c loads/reloads
 # always install and readback-verify them without manual steps or `extra_index_in_pg` drift.
 # NOTE: D1 schema stays 100% untouched per Card #979 SPEC.
-PG_ONLY_INDEXES: dict[str, tuple[dict[str, str], ...]] = {
+PG_ONLY_INDEXES: dict[str, tuple[dict[str, Any], ...]] = {
     "learning": (
         {
             "name": "idx_pred_p7_r33_valid_pg",
             "table": "predictions",
+            "unique": False,
+            # (col_name, is_desc, is_nulls_first) matching PG indoption bits (&1=DESC, &2=NULLS FIRST)
+            "key_cols": (
+                ("prediction_date", True, True),
+                ("stock_id", False, False),
+                ("generated_at", True, False),
+                ("id", True, True),
+            ),
+            "include_cols": (
+                "verified_at",
+                "actual_return_pct",
+                "verification_label_known_date",
+                "verification_label_end_date",
+                "verification_label_schema_version",
+            ),
+            "where_pg": (
+                "((model_name = 'ensemble'::text) "
+                "AND (POSITION(('r33-roster-isotonic-v1'::text) IN (forecast_data)) > 0) "
+                "AND (forecast_data IS JSON OBJECT))"
+            ),
             "ddl": (
                 'CREATE INDEX IF NOT EXISTS "idx_pred_p7_r33_valid_pg" ON "learning"."predictions" '
                 '("prediction_date" DESC, "stock_id", "generated_at" DESC NULLS LAST, "id" DESC) '

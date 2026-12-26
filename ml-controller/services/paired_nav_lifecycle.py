@@ -207,11 +207,13 @@ _LIFECYCLE_CLOSURE_PG_COLUMNS = (
     "transition_signal_date, final_session_date, payload_json, payload_checksum, recorded_at"
 )
 LIFECYCLE_VALIDATE_SCHEMA_PG_SQL = (
-    "SELECT 'table'::text AS kind, tablename::text AS name, ''::text AS tgenabled, 0::integer AS tgtype, ''::text AS fn_def "
+    "SELECT 'table'::text AS kind, tablename::text AS name, ''::text AS tgenabled, 0::integer AS tgtype, "
+    "true AS no_when, true AS no_col_filter, ''::text AS fn_def "
     "FROM pg_catalog.pg_tables "
     "WHERE schemaname = 'learning' AND tablename = $1 "
     "UNION ALL "
     "SELECT 'trigger'::text AS kind, t.tgname::text AS name, t.tgenabled::text AS tgenabled, t.tgtype::integer AS tgtype, "
+    "(t.tgqual IS NULL) AS no_when, (COALESCE(array_length(t.tgattr::int2[], 1), 0) = 0) AS no_col_filter, "
     "pg_catalog.pg_get_functiondef(t.tgfoid)::text AS fn_def "
     "FROM pg_catalog.pg_trigger t "
     "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
@@ -237,6 +239,8 @@ def validate_schema_pg(query):
         enabled = str(trg.get('tgenabled') or '')
         fn_def_lower = str(trg.get('fn_def') or '').lower()
         if (enabled not in ('O', 'A')
+                or not bool(trg.get('no_when'))
+                or not bool(trg.get('no_col_filter'))
                 or (tgtype & 1) == 0
                 or (tgtype & 2) == 0
                 or (tgtype & event_bit) == 0

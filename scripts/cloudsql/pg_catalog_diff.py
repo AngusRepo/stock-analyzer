@@ -343,6 +343,19 @@ def inspect_pg_domain_catalog(conn: Any, domain: str) -> dict[str, Any]:
             WHERE o.ord <= i.indnkeyatts
             ORDER BY o.ord
           ) AS key_descs,
+          ARRAY(
+            SELECT ((o.opt & 2) = 2)
+            FROM unnest(i.indoption::int2[]) WITH ORDINALITY AS o(opt, ord)
+            WHERE o.ord <= i.indnkeyatts
+            ORDER BY o.ord
+          ) AS key_nulls_first,
+          ARRAY(
+            SELECT a.attname
+            FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+            LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+            WHERE k.ord > i.indnkeyatts
+            ORDER BY k.ord
+          ) AS include_cols,
           pg_get_expr(i.indpred, i.indrelid) AS indpred,
           pg_get_expr(i.indexprs, i.indrelid) AS indexprs,
           pg_get_indexdef(i.indexrelid) AS indexdef
@@ -366,11 +379,13 @@ def inspect_pg_domain_catalog(conn: Any, domain: str) -> dict[str, Any]:
             "indnkeyatts": int(nkeyatts),
             "key_cols": list(key_cols or []),
             "key_descs": [bool(x) for x in (key_descs or [])],
+            "key_nulls_first": [bool(x) for x in (key_nulls_first or [])],
+            "include_cols": list(include_cols or []),
             "indpred": indpred,
             "indexprs": indexprs,
             "def": idef,
         }
-        for iname, tname, is_u, is_valid, nkeyatts, key_cols, key_descs, indpred, indexprs, idef in idx_rows
+        for iname, tname, is_u, is_valid, nkeyatts, key_cols, key_descs, key_nulls_first, include_cols, indpred, indexprs, idef in idx_rows
     }
 
     # Triggers (non-internal)
@@ -580,7 +595,8 @@ def diff_pg_catalog_against_logical(
         else:
             pg_idxs.pop(lr_idx)
 
-    # Card #979: Verify PG-only indexes registered in build_pg_ddl.PG_ONLY_INDEXES
+    # Card #979 CR r2 F3: Verify PG-only indexes registered in build_pg_ddl.PG_ONLY_INDEXES
+    # (table, unique, key columns + direction + NULLS order, INCLUDE columns, WHERE predicate, and indisvalid)
     for pg_only_idx in builder.PG_ONLY_INDEXES.get(domain, ()):
         if pg_only_idx["table"] not in exp_tbl_map:
             continue
@@ -598,6 +614,67 @@ def diff_pg_catalog_against_logical(
                         "actual": pi["table"],
                     }
                 )
+            if bool(pg_only_idx.get("unique", False)) != bool(pi["unique"]):
+                diffs.append(
+                    {
+                        "kind": "index_unique_mismatch",
+                        "index": pname,
+                        "expected": bool(pg_only_idx.get("unique", False)),
+                        "actual": bool(pi["unique"]),
+                    }
+                )
+            exp_keys_full = [tuple(x) for x in pg_only_idx.get("key_cols", ())]
+            pg_nulls_first = pi.get("key_nulls_first")
+            if pg_nulls_first is None or len(pg_nulls_first) != len(pi["key_cols"]):
+                # Backwards compat for synthetic offline catalogs omitting key_nulls_first
+                pg_keys_cmp = list(zip(pi["key_cols"], pi["key_descs"]))
+                exp_keys_cmp = [(c, d) for c, d, _ in exp_keys_full]
+            else:
+                pg_keys_cmp = list(zip(pi["key_cols"], pi["key_descs"], pg_nulls_first))
+                exp_keys_cmp = exp_keys_full
+            if exp_keys_cmp and exp_keys_cmp != pg_keys_cmp:
+                diffs.append(
+                    {
+                        "kind": "index_cols_or_order_mismatch",
+                        "index": pname,
+                        "expected": exp_keys_cmp,
+                        "actual": pg_keys_cmp,
+                    }
+                )
+            exp_inc = list(pg_only_idx.get("include_cols", ()))
+            pg_inc = list(pi.get("include_cols") or [])
+            if exp_inc != pg_inc:
+                diffs.append(
+                    {
+                        "kind": "index_include_mismatch",
+                        "index": pname,
+                        "expected": exp_inc,
+                        "actual": pg_inc,
+                    }
+                )
+            exp_where_pg = pg_only_idx.get("where_pg")
+            pg_indpred = pi.get("indpred")
+            if bool(exp_where_pg) != bool(pg_indpred):
+                diffs.append(
+                    {
+                        "kind": "index_partial_mismatch",
+                        "index": pname,
+                        "expected_has_where": bool(exp_where_pg),
+                        "actual_has_where": bool(pg_indpred),
+                    }
+                )
+            elif exp_where_pg and pg_indpred:
+                exp_sig = _norm_where_signature(exp_where_pg)
+                pg_sig = _norm_where_signature(pg_indpred)
+                if exp_sig != pg_sig:
+                    diffs.append(
+                        {
+                            "kind": "index_where_mismatch",
+                            "index": pname,
+                            "expected": exp_sig,
+                            "actual": pg_sig,
+                        }
+                    )
 
     for iname in sorted(set(exp_idxs) - set(pg_idxs)):
         diffs.append({"kind": "missing_index_in_pg", "index": iname, "table": exp_idxs[iname]["table"]})

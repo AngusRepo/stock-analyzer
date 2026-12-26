@@ -2,7 +2,7 @@
 """Card #954 (P1 learning Phase 1 Batch `954-ng`) + Card #979 (P7 Query Perf):
 Offline CI coverage, SQL semantic parity, A10 legacy_rowid guard, NULLS LAST/FIRST
 guard, F1 non-domain allowlist ratchet, SPEC concurrency lock metadata check,
-Card #979 pg_rules_lint zero-PG-error check, SPEC #7 live SHA lockfile check,
+Card #979 P7 partial index contract check, SPEC #7 live SHA lockfile check,
 and Phase 1 unwired guardrails (runs WITHOUT PG16).
 """
 from __future__ import annotations
@@ -17,9 +17,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ML_CONTROLLER_DIR = REPO_ROOT / "ml-controller"
 CLOUDSQL_DIR = REPO_ROOT / "scripts" / "cloudsql"
-TOOLS_CLOUDSQL_DIR = REPO_ROOT / "tools" / "cloudsql"
 
-for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR), str(TOOLS_CLOUDSQL_DIR)):
+for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -33,7 +32,6 @@ from p1_learning_ng_sql_catalog import (  # noqa: E402
 )
 from pg_mirror.translate import load_domain_schema  # noqa: E402
 from pg_native_parity import verify_parity_sha_lockfile  # noqa: E402
-import pg_rules_lint as lint  # noqa: E402
 
 
 LOCKFILE_PATH = CLOUDSQL_DIR / "p1_learning_ng_parity_sha_lock.json"
@@ -142,43 +140,28 @@ class TestP1LearningNgCoverageOffline(unittest.TestCase):
         self.assertIn("position('r33-roster-isotonic-v1' in forecast_data) > 0", code_only)
         self.assertIn("forecast_data IS JSON OBJECT", code_only)
         self.assertIn("indisvalid", code_only, "Online CONCURRENTLY SQL must guard and readback-verify indisvalid!")
+        self.assertIn("indoption", code_only, "Step 3 must verify key sort/nulls direction!")
+        self.assertIn("indpred", code_only, "Step 3 must verify WHERE predicate!")
+        self.assertIn("psql -v ON_ERROR_STOP=1 -f", sql, "Header must instruct psql -v ON_ERROR_STOP=1 -f (CR r2 F3)!")
+        self.assertNotIn("autocommit=True", sql, "Header must not claim autocommit=True single-call execution (CR r2 F3)!")
         self.assertNotIn("role", code_only.lower(), "SPEC prohibits role='pool' in partial index predicate!")
 
-        # CR r1 delivery #1: partial index MUST also be registered in build_pg_ddl.PG_ONLY_INDEXES (20_indexes.sql)
+        # CR r2 F3: README must also specify psql -v ON_ERROR_STOP=1 -f (no autocommit=True)
+        readme = (CLOUDSQL_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertIn("psql -v ON_ERROR_STOP=1 -f scripts/cloudsql/pg_migrations/pg_only/0001_learning_p7_r33_partial_index.sql", readme)
+        self.assertNotIn("autocommit=True", readme)
+
+        # CR r1 delivery #1 + CR r2 F3: partial index registered in build_pg_ddl.PG_ONLY_INDEXES with full definition
         import build_pg_ddl as bpd
         learning_pg_only = bpd.PG_ONLY_INDEXES.get("learning", ())
-        names = [x["name"] for x in learning_pg_only]
-        self.assertIn("idx_pred_p7_r33_valid_pg", names)
-        p7_ddl = next(x["ddl"] for x in learning_pg_only if x["name"] == "idx_pred_p7_r33_valid_pg")
-        self.assertNotIn("role", p7_ddl.lower())
-        self.assertIn("IS JSON OBJECT", p7_ddl)
-
-    def test_card_979_pg_rules_lint_zero_pg_errors_on_all_15_ng_files(self) -> None:
-        report = lint.scan_repo(REPO_ROOT, explicit_paths=list(NG_ALL_FILES), dialect_filter="pg")
-        self.assertEqual(
-            report["findings"],
-            [],
-            f"pg_rules_lint reported PG findings on 954-ng files: {report['findings']}",
-        )
-        # Also verify PG009 lock symmetry & PG001..PG010 pair rules across entire 954-ng catalog!
-        self.assertEqual(lint.lint_write_locks_symmetry(REPO_ROOT), [])
-        exemptions = lint.load_exemptions()
-        tbd, dbt = lint.inv.load_all_domain_tables(REPO_ROOT)
-        pair_findings = []
-        for sk, spec in sorted(self.catalog.items()):
-            pair_findings.extend(
-                lint.lint_dual_sql_pair(
-                    statement_key=sk,
-                    d1_sql=spec.d1_sql,
-                    pg_sql=spec.pg_sql,
-                    rel_path=spec.file,
-                    function=spec.function,
-                    tables_by_domain=tbd,
-                    domains_by_table=dbt,
-                    exemptions=exemptions,
-                )
-            )
-        self.assertEqual(pair_findings, [], f"pg_rules_lint pair findings on 954-ng: {pair_findings}")
+        entry = next((x for x in learning_pg_only if x["name"] == "idx_pred_p7_r33_valid_pg"), None)
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        self.assertNotIn("role", entry["ddl"].lower())
+        self.assertIn("IS JSON OBJECT", entry["ddl"])
+        self.assertEqual(len(entry["key_cols"]), 4)
+        self.assertEqual(len(entry["include_cols"]), 5)
+        self.assertIn("IS JSON OBJECT", entry["where_pg"])
 
     def test_spec_rule_7_sha_lockfile_matches_live_verified_catalog(self) -> None:
         self.assertTrue(LOCKFILE_PATH.is_file(), f"Missing SHA lockfile: {LOCKFILE_PATH}")

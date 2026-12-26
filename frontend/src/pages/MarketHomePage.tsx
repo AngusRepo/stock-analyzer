@@ -1679,16 +1679,33 @@ function HomeLiveDrawdownPauseBadge() {
       return apiGet<ExecutionSubmissionState>('/admin/execution/submission-state')
     },
   })
-  if (state.isError || state.data?.drawdown_pause?.buy_paused !== true) return null
-  const reason = state.data.drawdown_pause.reason ?? 'live_pause_buy_blocked'
-  return (
-    <StatusBadge
-      tone="fail"
-      title="實盤回撤／帳本檢查已暫停新買單；賣單與停損照常"
-    >
-      實盤停買中（{reason}）
-    </StatusBadge>
-  )
+  if (state.isError) return null
+  const dp = state.data?.drawdown_pause
+  if (dp?.buy_paused === true) {
+    const reason = dp.reason ?? 'live_pause_buy_blocked'
+    return (
+      <StatusBadge
+        tone="fail"
+        title="實盤回撤／帳本檢查已暫停新買單；賣單與停損照常"
+      >
+        實盤停買中（{reason}）
+      </StatusBadge>
+    )
+  }
+  const unreadable = dp?.status === 'unreadable'
+    || dp?.status === 'unknown'
+    || (Boolean(dp?.reason) && dp?.enabled === false)
+  if (unreadable) {
+    return (
+      <StatusBadge
+        tone="warn"
+        title={`無法讀取實盤回撤停買設定（${dp?.reason ?? 'live_ledger_status_unavailable'}）`}
+      >
+        實盤停買狀態：讀不到
+      </StatusBadge>
+    )
+  }
+  return null
 }
 
 export default function MarketHomePage() {

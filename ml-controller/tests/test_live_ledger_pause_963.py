@@ -19,8 +19,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import sqlite3
 import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -100,9 +103,14 @@ def _mark(day: str, price: float, source: str = "shioaji_snapshot_last_trade") -
 
 
 def _sqlite_env():
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    for mig in ("0007_live_ledger.sql", "0008_live_intake_orders.sql", "0009_live_intake_alert_state.sql"):
+    for mig in (
+        "0001_execution_baseline.sql",
+        "0007_live_ledger.sql",
+        "0008_live_intake_orders.sql",
+        "0009_live_intake_alert_state.sql",
+    ):
         conn.executescript((ROOT / "worker/domain-migrations/execution" / mig).read_text())
 
     def query(sql: str, params: list[Any], timeout: float) -> list[dict[str, Any]]:
@@ -116,7 +124,14 @@ def _sqlite_env():
     return ll.LiveLedger(query=query, execute=execute), D1IntakeRepository(query=query, execute=execute), conn
 
 
-def _kv_reader(live_cfg: dict[str, Any], fees: dict[str, Any] = FEES):
+def _kv_reader(
+    live_cfg: dict[str, Any],
+    fees: dict[str, Any] = FEES,
+    *,
+    corporate_actions_by_day: dict[str, list[dict[str, Any]]] | None = None,
+    corporate_actions_error: Exception | None = None,
+    corporate_actions_missing: bool = False,
+):
     def _read(key: str) -> Any:
         if key == "trading:live_config":
             return live_cfg
@@ -124,6 +139,18 @@ def _kv_reader(live_cfg: dict[str, Any], fees: dict[str, Any] = FEES):
             return {"fees": fees}
         if key == "trading:risk_config":
             return RISK_CONFIG
+        if key.startswith("market:corporate_actions:v1:"):
+            if corporate_actions_error is not None:
+                raise corporate_actions_error
+            if corporate_actions_missing:
+                return None
+            day = key.split("market:corporate_actions:v1:", 1)[1]
+            actions = (corporate_actions_by_day or {}).get(day, [])
+            return {
+                "schema_version": "paper-corporate-source-v1",
+                "session_date": day,
+                "actions": actions,
+            }
         return None
     return _read
 
@@ -319,6 +346,7 @@ def test_scenario_2_unrecorded_cashflow_blocks_close_and_alerts():
         has_live_orders=lambda: True,
         observation=_obs("2026-12-14", 100_000),
         marks={},
+        fills_loader=lambda _d: [],
         alert_store=alert_store,
         alert_sender=lambda p: alerts.append(p) or True,
     )
@@ -511,6 +539,7 @@ def test_scenario_3_intraday_data_rejected_using_live_config_session():
         has_live_orders=lambda: True,
         observation=_obs("2026-12-14", 100_000, observed_at="2026-12-14T12:01:00+08:00"),
         marks={},
+        fills_loader=lambda _d: [],
         alert_store=alert_store,
     )
     assert r_custom["status"] == "ok"
@@ -656,6 +685,7 @@ def test_scenario_5_breach_blocks_buy_allows_sell_and_stop_loss_at_intake_relay_
         paper_portfolio_value=lambda _o: 100_000.0,
         now=now,
         clock=lambda: now,
+        system_sellable_shares=lambda _s: 100,
         live_ledger=ledger,
         is_holiday=lambda _d: False,
     )
@@ -792,6 +822,7 @@ def test_scenario_7_mutation_kills_for_w1_w3_w4_checks(monkeypatch):
         has_live_orders=lambda: True,
         observation=intraday_obs,
         marks={},
+        fills_loader=lambda _d: [],
         alert_store=alert_store,
     )
     assert mutated_intraday["status"] == "ok", "mutating away session close check must flip rejection to ok"
@@ -849,3 +880,720 @@ def test_w4_status_readout_exposes_reason_code_without_secrets():
     assert status["reason"] == "live_pause_daily_loss_breached"
     assert status["latest_business_date"] == "2026-12-15"
     assert SCOPE not in json.dumps(status)
+
+    unreadable = runner.get_live_ledger_status(
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=TW),
+        kv_json=lambda _k: None,
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+    )
+    assert unreadable["status"] == "unreadable"
+    assert unreadable["reason"] == "live_config_unavailable"
+
+
+# ---------------------------------------------------------------------------
+# CR r1 F2: Missing 1 or 2 close days with fills still closes cleanly
+# ---------------------------------------------------------------------------
+
+def _insert_fill(
+    conn: sqlite3.Connection,
+    *,
+    intent_id: str,
+    leg_id: str,
+    trade_date: str,
+    symbol: str,
+    side: str,
+    lot_type: str,
+    filled_shares: int,
+    price: float,
+    is_day_trade: bool = False,
+) -> None:
+    intent_json = json.dumps({"symbol": symbol, "side": side, "is_day_trade": is_day_trade})
+    conn.execute(
+        "INSERT INTO broker_execution_intents "
+        "(intent_id,idempotency_key,account_id,trade_date,symbol,side,status,packet_hash,approval_scope,"
+        "requested_shares,limit_price,intent_json,packet_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (intent_id, f"idem-{intent_id}", 1, trade_date, symbol, side, "FILLED", "h" * 64, "scope-1",
+         filled_shares, price, intent_json, "{}"),
+    )
+    conn.execute(
+        "INSERT INTO broker_execution_legs "
+        "(leg_id,intent_id,leg_key,client_tag,lot_type,requested_shares,broker_quantity,status,"
+        "filled_shares,average_fill_price) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (leg_id, intent_id, "leg-1", f"tag-{leg_id}", lot_type, filled_shares, filled_shares,
+         "FILLED", filled_shares, price),
+    )
+    conn.commit()
+
+
+def test_f2_missing_one_and_two_close_days_with_fills_closes_cleanly():
+    ledger, alert_store, conn = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+
+    def query(sql: str, params: list[Any], timeout: float) -> list[dict[str, Any]]:
+        return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+    fills_loader = lambda day, after=None: runner._default_day_fills(day, query_fn=query, after_date=after)
+
+    # Day 0 (2026-12-14 Mon): closed with 100,000 cash, 0 positions.
+    d0 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0),
+        marks={},
+        fills_loader=fills_loader,
+        alert_store=alert_store,
+    )
+    assert d0["status"] == "ok"
+
+    # 2026-12-15 Tue: Buy 100 shares @ 100 (odd_lot, min comm 1, raw comm 14.25 -> 14, net -10,014).
+    # Miss closing on 12/15 (quote unavailable).
+    _insert_fill(
+        conn, intent_id="i-1215", leg_id="l-1215", trade_date="2026-12-15",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=100.0,
+    )
+
+    # 2026-12-16 Wed (T+1 for 12/15): bank still 100,000; unsettled = -10,014 (settles 12/17).
+    # Must close cleanly by reading fills over (2026-12-14, 2026-12-16]!
+    d2 = runner.run_live_daily_snapshot(
+        business_date="2026-12-16",
+        now=datetime(2026, 12, 16, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-16", 100_000.0, [("2330", 100)], [("2026-12-17", -10_014.0)]),
+        marks={"2330": _mark("2026-12-16", 102.0)},
+        fills_loader=fills_loader,
+        alert_store=alert_store,
+    )
+    assert d2["status"] == "ok"
+    assert d2["reconciliation"]["matched"] is True
+
+    # Now miss TWO days with fills (2026-12-17 Thu & 2026-12-18 Fri), close on 2026-12-21 Mon!
+    # 12/17 buy 100 @ 100 (-10,014, settles 12/21 -> already debited from bank on 12/21)
+    # 12/18 buy 100 @ 100 (-10,014, settles 12/22 -> still in unsettled on 12/21)
+    # Plus 12/15 settled on 12/17 (-10,014 debited from bank).
+    _insert_fill(
+        conn, intent_id="i-1217", leg_id="l-1217", trade_date="2026-12-17",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=100.0,
+    )
+    _insert_fill(
+        conn, intent_id="i-1218", leg_id="l-1218", trade_date="2026-12-18",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=100.0,
+    )
+    # On 12/21: bank = 100,000 - 10,014 (12/15) - 10,014 (12/17) = 79,972; unsettled = -10,014 (12/18).
+    d5 = runner.run_live_daily_snapshot(
+        business_date="2026-12-21",
+        now=datetime(2026, 12, 21, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-21", 79_972.0, [("2330", 300)], [("2026-12-22", -10_014.0)]),
+        marks={"2330": _mark("2026-12-21", 105.0)},
+        fills_loader=fills_loader,
+        alert_store=alert_store,
+    )
+    assert d5["status"] == "ok"
+    assert d5["reconciliation"]["filled_leg_count"] == 2
+
+    # Non-blocking: _default_day_fills extracts is_day_trade from intent_json.
+    _insert_fill(
+        conn, intent_id="i-dt", leg_id="l-dt", trade_date="2026-12-22",
+        symbol="2330", side="sell", lot_type="board_lot", filled_shares=1000, price=100.0, is_day_trade=True,
+    )
+    dt_fills = runner._default_day_fills("2026-12-22", query_fn=query, after_date="2026-12-21")
+    assert len(dt_fills) == 1 and dt_fills[0]["is_day_trade"] is True
+    dt_math = ll.compute_fills_cash_impact_and_rounding_tolerance(dt_fills, FEES)
+    assert dt_math["tax_twd"] == 150  # 100,000 * 0.0015 dayTradeTax (not 300 normal tax)
+
+
+# ---------------------------------------------------------------------------
+# CR r1 F3: Real corporate actions source, cash_dividend reconciliation & TWR
+# ---------------------------------------------------------------------------
+
+def test_f3_dividend_event_unrecorded_blocks_then_cash_dividend_closes_with_twr_return_and_zero_external_flow():
+    ledger, alert_store, _ = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    alerts: list[dict[str, Any]] = []
+
+    # Day 1: 100,000 cash + 100 shares 2330 @ 1000 = 200,000 NAV.
+    d1 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-14", 1000.0)},
+        fills_loader=lambda _d, _a=None: [],
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d1["status"] == "ok"
+
+    # Day 2: 2330 pays NT$2,500 cash dividend into bank (bank=102,500).
+    # Canonical KV market:corporate_actions:v1:2026-12-15 reports cash payable_date=2026-12-15.
+    ca_kv = _kv_reader(
+        live_cfg,
+        corporate_actions_by_day={
+            "2026-12-15": [
+                {
+                    "action_id": "div-2330-2026",
+                    "symbol": "2330",
+                    "kind": "cash",
+                    "ex_date": "2026-11-15",
+                    "payable_date": "2026-12-15",
+                    "cash_per_share": 25.0,
+                    "stock_per_share": 0.0,
+                }
+            ]
+        },
+    )
+
+    # 1. Before recording cash_dividend -> does NOT close; reason is dividend event (NOT generic mismatch).
+    d2_before = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=ca_kv,
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 102_500.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-15", 1000.0)},
+        fills_loader=lambda _d, _a=None: [],
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2_before["status"] == "reconciliation_failed"
+    assert d2_before["reason"] == "live_ledger_cash_reconciliation_dividend_event"
+    assert ledger.snapshot_for_date(SCOPE, "2026-12-15") is None
+
+    # 2. Record cash_dividend via W2 CLI (dry-run then --apply).
+    code_dry, out_dry = cash_flow_cli.run_cli([
+        "--flow-id", "div-2330-1215", "--account-scope", SCOPE, "--flow-date", "2026-12-15",
+        "--kind", "cash_dividend", "--amount", "2500", "--source", "broker_statement",
+        "--evidence-sha256", EVIDENCE,
+    ], ledger=ledger)
+    assert code_dry == 0 and out_dry["applied"] is False
+
+    code_apply, out_apply = cash_flow_cli.run_cli([
+        "--flow-id", "div-2330-1215", "--account-scope", SCOPE, "--flow-date", "2026-12-15",
+        "--kind", "cash_dividend", "--amount", "2500", "--source", "broker_statement",
+        "--evidence-sha256", EVIDENCE, "--apply",
+    ], ledger=ledger)
+    assert code_apply == 0 and out_apply["applied"] is True
+    assert ledger.net_flow(SCOPE, "2026-12-15", after="2026-12-14") == 0.0
+    assert ledger.cash_dividends_total(SCOPE, "2026-12-15", after="2026-12-14") == 2_500.0
+
+    # 3. Retry closes cleanly; net_external_flow == 0; return_index includes dividend (+1.25% = 202,500/200,000)!
+    d2_after = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 30, tzinfo=TW),
+        env={},
+        kv_json=ca_kv,
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 102_500.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-15", 1000.0)},
+        fills_loader=lambda _d, _a=None: [],
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2_after["status"] == "ok"
+    assert d2_after["net_external_flow"] == 0.0
+    assert d2_after["return_index"] == pytest.approx(202_500.0 / 200_000.0)
+    assert d2_after["reconciliation"]["reason"] == "live_ledger_cash_reconciliation_dividend_event_reconciled"
+    assert len(d2_after["reconciliation"]["corporate_action_events"]) == 1
+
+
+def test_f3_corporate_actions_unreadable_never_treated_as_empty():
+    ledger, alert_store, _ = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    _seed_snapshot(ledger, "2026-12-14", 100_000.0, prev=None, flow=100_000.0)
+
+    # Missing KV key -> corporate_actions_unavailable (never silently [])
+    r_missing = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg, corporate_actions_missing=True),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_000.0),
+        marks={},
+        fills_loader=lambda _d, _a=None: [],
+        alert_store=alert_store,
+    )
+    assert r_missing["status"] != "ok"
+    assert r_missing["reason"].startswith("live_ledger_corporate_actions_unavailable")
+    assert ledger.snapshot_for_date(SCOPE, "2026-12-15") is None
+
+    # KV read exception -> corporate_actions_unavailable
+    r_err = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg, corporate_actions_error=TimeoutError("kv_timeout")),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_000.0),
+        marks={},
+        fills_loader=lambda _d, _a=None: [],
+        alert_store=alert_store,
+    )
+    assert r_err["status"] != "ok"
+    assert r_err["reason"].startswith("live_ledger_corporate_actions_unavailable")
+
+
+# ---------------------------------------------------------------------------
+# CR r1 F4: Default persistent dedup (16 passes -> 1 alert), rollback on failure, error log when unset
+# ---------------------------------------------------------------------------
+
+def test_f4_alert_dedup_16_passes_retry_after_send_failure_and_unset_webhook_logs_error(monkeypatch, caplog):
+    ledger, alert_store, _ = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    _seed_snapshot(ledger, "2026-12-14", 100_000.0, prev=None, flow=100_000.0)
+
+    # Wire _default_alert_store to our SQLite alert_store (verifies production route uses default store).
+    monkeypatch.setattr(runner, "_default_alert_store", lambda: alert_store)
+
+    # Part A: 16 passes in 1 day (14:00..21:30 every 30m) emit ONLY 1 alert!
+    sent_alerts: list[dict[str, Any]] = []
+    for i in range(16):
+        ts = datetime(2026, 12, 15, 14, 0, tzinfo=TW) + timedelta(minutes=30 * i)
+        res = runner.run_live_daily_snapshot(
+            business_date="2026-12-15",
+            now=ts,
+            env={},
+            kv_json=_kv_reader(live_cfg),
+            read_holiday=lambda _k: None,
+            ledger=ledger,
+            has_live_orders=lambda: True,
+            observation=_obs("2026-12-15", 150_000.0),  # unrecorded +50k mismatch
+            marks={},
+            fills_loader=lambda _d, _a=None: [],
+            alert_sender=lambda p: sent_alerts.append(p) or True,
+        )
+        assert res["status"] == "reconciliation_failed"
+    assert len(sent_alerts) == 1
+
+    # Part B: First send fails -> dedup rolled back -> 2nd pass retries and succeeds -> 3rd pass deduped!
+    _, alert_store2, _ = _sqlite_env()
+    monkeypatch.setattr(runner, "_default_alert_store", lambda: alert_store2)
+    attempts = {"n": 0}
+
+    def flaky_sender(_payload: dict[str, Any]) -> bool:
+        attempts["n"] += 1
+        return attempts["n"] >= 2
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        r1 = runner.run_live_daily_snapshot(
+            business_date="2026-12-15",
+            now=datetime(2026, 12, 15, 14, 0, tzinfo=TW),
+            env={},
+            kv_json=_kv_reader(live_cfg),
+            read_holiday=lambda _k: None,
+            ledger=ledger,
+            has_live_orders=lambda: True,
+            observation=_obs("2026-12-15", 150_000.0),
+            marks={},
+            fills_loader=lambda _d, _a=None: [],
+            alert_sender=flaky_sender,
+        )
+        r2 = runner.run_live_daily_snapshot(
+            business_date="2026-12-15",
+            now=datetime(2026, 12, 15, 14, 30, tzinfo=TW),
+            env={},
+            kv_json=_kv_reader(live_cfg),
+            read_holiday=lambda _k: None,
+            ledger=ledger,
+            has_live_orders=lambda: True,
+            observation=_obs("2026-12-15", 150_000.0),
+            marks={},
+            fills_loader=lambda _d, _a=None: [],
+            alert_sender=flaky_sender,
+        )
+        r3 = runner.run_live_daily_snapshot(
+            business_date="2026-12-15",
+            now=datetime(2026, 12, 15, 15, 0, tzinfo=TW),
+            env={},
+            kv_json=_kv_reader(live_cfg),
+            read_holiday=lambda _k: None,
+            ledger=ledger,
+            has_live_orders=lambda: True,
+            observation=_obs("2026-12-15", 150_000.0),
+            marks={},
+            fills_loader=lambda _d, _a=None: [],
+            alert_sender=flaky_sender,
+        )
+    assert r1["alerted"] is False and r2["alerted"] is True and r3["alerted"] is False
+    assert attempts["n"] == 2
+
+    # Part C: Unset DISCORD_WEBHOOK_URL writes logger.error with date + reason (zero secrets/accounts/amounts).
+    _, alert_store3, _ = _sqlite_env()
+    monkeypatch.setattr(runner, "_default_alert_store", lambda: alert_store3)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        r_unset = runner.run_live_daily_snapshot(
+            business_date="2026-12-15",
+            now=datetime(2026, 12, 15, 14, 0, tzinfo=TW),
+            env={},  # DISCORD_WEBHOOK_URL unset!
+            kv_json=_kv_reader(live_cfg),
+            read_holiday=lambda _k: None,
+            ledger=ledger,
+            has_live_orders=lambda: True,
+            observation=_obs("2026-12-15", 150_000.0),
+            marks={},
+            fills_loader=lambda _d, _a=None: [],
+        )
+    assert r_unset["alerted"] is False
+    error_messages = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert any("2026-12-15" in m and "live_ledger_cash_reconciliation_mismatch" in m for m in error_messages)
+    assert all(SCOPE not in m and "150000" not in m for m in error_messages)
+
+
+# ---------------------------------------------------------------------------
+# CR r1 F5: Hung drawdown pause DB check NEVER stalls concurrent stop-loss sells!
+# ---------------------------------------------------------------------------
+
+def test_f5_gateway_and_controller_hung_pause_db_never_stalls_concurrent_sell(monkeypatch, tmp_path):
+    import services.finlab_live_submit_service as submit_mod
+
+    live_cfg = _live_config(mode="live", pause_enabled=True, daily_loss_pct=-0.03, cumulative_drawdown_pct=-0.10)
+    hmac_secret = "s" * 32
+    now = datetime(2026, 12, 16, 10, 0, 0, tzinfo=TW)
+    cert_path = tmp_path / "fake.pfx"
+    cert_path.write_bytes(b"fake-cert")
+    env = {
+        "FINLAB_LIVE_SUBMIT_ENABLED": "1",
+        "EXECUTION_GATEWAY_SERVICE_ROLE": "dedicated_execution_gateway",
+        "LIVE_EXECUTION_HMAC_SECRET": hmac_secret,
+        "LIVE_TRADING_APPROVAL_SCOPE": "wei-scope-1",
+        "LIVE_TRADING_APPROVAL_EXPIRES_AT": "2026-12-31T00:00:00+00:00",
+        "SHIOAJI_API_KEY": "k", "SHIOAJI_SECRET_KEY": "s", "SHIOAJI_ACCOUNT_ID": "acc",
+        "SHIOAJI_CERT_PATH": str(cert_path), "SHIOAJI_CERT_PASSWORD": "pw", "SHIOAJI_CERT_PERSON_ID": "A123456789",
+    }
+
+    ledger_entered = threading.Event()
+    release_ledger = threading.Event()
+
+    class HangingLedger:
+        def latest_account_scope(self, *, before_date: str | None = None):
+            ledger_entered.set()
+            release_ledger.wait(timeout=5.0)
+            return SCOPE
+
+        def latest_two_snapshots(self, account_scope: str, *, before_date: str | None = None):
+            return []
+
+    class FakeGateway:
+        def __init__(self):
+            self.submitted_sides: list[str] = []
+
+        def assert_live_submission_allowed(self, side=None, trading_date=None):
+            return None
+
+        def revalidate_broker_truth(self, symbol: str):
+            return {"account_match": True, "available_cash": 100_000.0, "position_shares": 100, "held_symbols": ["2330"]}
+
+        def submit_leg(self, **kwargs):
+            self.submitted_sides.append(str(kwargs.get("side") or ""))
+            return "ord-sell-1"
+
+        def health(self):
+            return {"ok": True}
+
+    class FakeRepo:
+        def __init__(self):
+            self.submitted = 0
+            self.legs = [{"leg_id": "l-sell", "leg_key": "0:odd_lot", "lot_type": "odd_lot",
+                          "requested_shares": 100, "client_tag": "tag-1", "status": "RESERVED"}]
+
+        def find_intent(self, key: str):
+            return None
+
+        def daily_side_order_count(self, td: str, side: str):
+            return 0
+
+        def open_sell_shares(self, trade_date: str, symbol: str, *, exclude_key: str = ""):
+            return 0
+
+        def system_sellable_shares(self, symbol: str, *, exclude_key: str = ""):
+            return 100
+
+        def reserve_intent(self, packet):
+            return {"status": "reserved", "intent_id": "i-sell"}
+
+        def list_legs(self, intent_id: str):
+            return list(self.legs)
+
+        def claim_leg(self, intent_id: str, leg_key: str):
+            return dict(self.legs[0])
+
+        def mark_submit_ack(self, leg_id: str, order_id: str, meta: dict[str, Any]):
+            self.submitted += 1
+            self.legs[0]["status"] = "ACKNOWLEDGED"
+            return {"status": "ACKNOWLEDGED", "broker_order_id": order_id}
+
+        def refresh_intent_status(self, intent_id: str):
+            return "ACKNOWLEDGED"
+
+    def _pkt(key: str, side: str, symbol: str, price: float):
+        return {
+            "schema_version": PACKET_SCHEMA,
+            "idempotency_key": f"live-intake:{key}",
+            "trade_date": "2026-12-16",
+            "generated_at": now.astimezone(timezone.utc).isoformat(),
+            "expires_at": (now + timedelta(seconds=5)).astimezone(timezone.utc).isoformat(),
+            "approval": {"approved_by": "Wei", "scope": "wei-scope-1"},
+            "controls": {
+                "risk_checks_passed": True, "kill_switch_active": False, "market_session_open": True,
+                "trading_day_confirmed": True, "market_phase": "continuous", "broker_truth_ready": True,
+            },
+            "execution_quote_max_age_ms": {"book": 1500, "l5_board": 5000, "l5_odd_lot": 5000, "signal": 15000},
+            "intent": {
+                "schemaVersion": "stockvision-order-intent-v1", "tradeDate": "2026-12-16",
+                "symbol": symbol, "side": side, "liveSubmitRequested": False,
+                "requestedShares": 100, "limitPrice": price, "minPrice": price, "maxPrice": price,
+                "orderLegs": [{"lotType": "odd_lot", "shares": 100, "finlabQuantity": 100, "oddLot": True}],
+            },
+            "execution_snapshots": {
+                "odd_lot": {
+                    "schema_version": "authoritative_execution_snapshot_v1", "lot_type": "odd_lot",
+                    "status": "ready", "selected_source": "shioaji_proxy_orderbook",
+                    "max_age_ms": 1500,
+                    "bid": price if side == "sell" else price - 0.5,
+                    "ask": price + 0.5 if side == "sell" else price,
+                    "age_ms": 100,
+                }
+            },
+            "broker_truth": {
+                "status": "ready", "observed_at": now.astimezone(timezone.utc).isoformat(),
+                "exchange": "TSE", "reference_price": price, "limit_up": price * 1.1, "limit_down": price * 0.9,
+                "available_cash": 100_000.0, "position_shares": 100 if side == "sell" else 0,
+            },
+        }
+
+    # Shorten timeout to 0.6s in test so test runs fast while still proving concurrent sell doesn't wait!
+    monkeypatch.setattr(submit_mod, "PAUSE_CHECK_TIMEOUT_SECONDS", 0.6)
+    buy_pkt = _pkt("f5-buy", "buy", "2454", 100.0)
+    sell_pkt = _pkt("f5-sell", "sell", "2330", 350.0)
+    repo = FakeRepo()
+    gw = FakeGateway()
+    buy_out: dict[str, Any] = {}
+
+    def _run_buy():
+        buy_out["res"] = run_finlab_live_submit(
+            packet=buy_pkt,
+            signature=sign_packet(buy_pkt, hmac_secret),
+            allow_live_submit=True,
+            env=env,
+            repository=repo,
+            gateway=gw,
+            risk_loader=lambda: RISK_CONFIG,
+            live_config_loader=lambda: live_cfg,
+            fees_loader=lambda: FEES,
+            snapshot_revalidator=lambda _p: {"errors": [], "observations": {}},
+            now=now.astimezone(timezone.utc),
+            live_ledger=HangingLedger(),
+            is_holiday=lambda _d: False,
+        )
+
+    t_buy = threading.Thread(target=_run_buy)
+    t_buy.start()
+    assert ledger_entered.wait(timeout=1.0), "buy thread must enter hanging ledger read"
+
+    # While buy thread is blocked inside HangingLedger, submit concurrent SELL!
+    t0 = time.monotonic()
+    sell_res = run_finlab_live_submit(
+        packet=sell_pkt,
+        signature=sign_packet(sell_pkt, hmac_secret),
+        allow_live_submit=True,
+        env=env,
+        repository=repo,
+        gateway=gw,
+        risk_loader=lambda: RISK_CONFIG,
+        live_config_loader=lambda: live_cfg,
+        fees_loader=lambda: FEES,
+        snapshot_revalidator=lambda _p: {"errors": [], "observations": {}},
+        now=now.astimezone(timezone.utc),
+        live_ledger=HangingLedger(),
+        is_holiday=lambda _d: False,
+    )
+    sell_elapsed = time.monotonic() - t0
+    assert sell_elapsed < 0.35, f"sell stalled for {sell_elapsed:.3f}s behind hung buy ledger check!"
+    assert sell_res["status"] != "blocked" and repo.submitted == 1 and gw.submitted_sides == ["sell"]
+
+    t_buy.join(timeout=2.0)
+    release_ledger.set()
+    assert buy_out["res"]["status"] == "blocked"
+    assert "live_pause_ledger_timeout" in str(buy_out["res"])
+
+    # Controller per-pass check: 3 buys + 1 sell in one pass -> reads ledger ONCE and sell still relays!
+    import services.live_intake as intake_mod
+
+    monkeypatch.setattr(intake_mod, "PAUSE_CHECK_TIMEOUT_SECONDS", 0.3)
+    _, repo_intake, _ = _sqlite_env()
+    ledger_calls = {"n": 0}
+
+    class CountingSlowLedger:
+        def latest_account_scope(self, *, before_date: str | None = None):
+            ledger_calls["n"] += 1
+            time.sleep(0.5)  # exceeds 0.3s cap -> times out cleanly
+            return SCOPE
+
+        def latest_two_snapshots(self, account_scope: str, *, before_date: str | None = None):
+            ledger_calls["n"] += 1
+            time.sleep(0.5)  # exceeds 0.3s cap -> times out cleanly
+            return []
+
+    class FakeMarketF5:
+        def account(self, day: str):
+            return (
+                _obs(day, 80_000.0, [("2330", 100)], observed_at=f"{day}T10:00:00+08:00"),
+                {"2330": _mark(day, 350.0)},
+            )
+
+        def deferred_sell_price(self, symbol: str):
+            return 350.0
+
+        def signed_packet(self, intent, key, trade_date):
+            return {"idempotency_key": key, "trade_date": trade_date, "intent": intent,
+                    "expires_at": (now + timedelta(seconds=5)).isoformat()}, "sig"
+
+    relayed_refs: list[str] = []
+    paper_orders = [
+        {"id": 1, "symbol": "2330", "side": "buy", "shares": 100, "price": 350.0, "created_at": "2026-12-15 02:00:00"},
+        {"id": 2, "symbol": "2454", "side": "buy", "shares": 100, "price": 100.0, "created_at": "2026-12-16 01:30:00"},
+        {"id": 3, "symbol": "2317", "side": "buy", "shares": 100, "price": 100.0, "created_at": "2026-12-16 01:31:00"},
+        {"id": 4, "symbol": "2308", "side": "buy", "shares": 100, "price": 100.0, "created_at": "2026-12-16 01:32:00"},
+        {"id": 5, "symbol": "2330", "side": "sell", "shares": 100, "price": 345.0, "created_at": "2026-12-16 01:33:00", "note": "stop_loss"},
+    ]
+    summary = run_live_intake(
+        paper_orders=paper_orders,
+        live_config=live_cfg,
+        trading_day_confirmed=True,
+        submission_state=lambda: {"status": "live_submission_open", "durable_pause": False,
+                                  "last_pause_at": "2026-12-10T00:00:00+00:00", "authorization_kind": "formal"},
+        market=FakeMarketF5(),
+        repository=repo_intake,
+        relay=lambda pkt, _sig: relayed_refs.append(pkt["intent"]["paperOrderRef"]) or {"status": "submitted"},
+        status=lambda _k: {"status": "unknown"},
+        fees=FEES,
+        risk_config=RISK_CONFIG,
+        paper_portfolio_value=lambda _o: 100_000.0,
+        now=now,
+        clock=lambda: now,
+        system_sellable_shares=lambda _s: 100,
+        live_ledger=CountingSlowLedger(),
+        is_holiday=lambda _d: False,
+    )
+    assert ledger_calls["n"] == 1, f"expected 1 ledger read per pass across 3 buys, got {ledger_calls['n']}"
+    assert relayed_refs == ["paper_orders:5"]
+    assert all(f"paper_orders:{i}" in summary["blocked"] for i in (2, 3, 4))
+
+
+# ---------------------------------------------------------------------------
+# CR r1 F6: Day-1 unsettled reconciliation (never closes until broker unsettled reflects Day-1 fills)
+# ---------------------------------------------------------------------------
+
+def test_f6_day_one_reconciles_fills_against_broker_unsettled_then_closes_day1_and_day2():
+    ledger, alert_store, _ = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    day1_fills = [{"symbol": "2330", "side": "buy", "lot_type": "odd_lot", "filled_shares": 100, "average_fill_price": 100.0}]
+
+    # Pass 1 (14:00 TW): Day 1 has buy fill (-10,014), but broker unsettled list is still EMPTY -> MUST NOT close!
+    p1 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 0, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0, [("2330", 100)], settlements=[]),
+        marks={"2330": _mark("2026-12-14", 100.0)},
+        fills_loader=lambda _d, _a=None: day1_fills,
+        alert_store=alert_store,
+    )
+    assert p1["status"] == "reconciliation_failed"
+    assert p1["reason"] == "live_ledger_day1_unsettled_mismatch"
+    assert ledger.snapshot_for_date(SCOPE, "2026-12-14") is None
+
+    # Pass 2 (14:30 TW): Broker unsettled now lists -10,014 (settles 12/16) -> Day 1 closes cleanly!
+    p2 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 30, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0, [("2330", 100)], settlements=[("2026-12-16", -10_014.0)]),
+        marks={"2330": _mark("2026-12-14", 100.0)},
+        fills_loader=lambda _d, _a=None: day1_fills,
+        alert_store=alert_store,
+    )
+    assert p2["status"] == "ok"
+    assert p2["reconciliation"]["day_one"] is True and p2["reconciliation"]["matched"] is True
+
+    # Day 2 (2026-12-15): No new fills, T+1 unsettled still -10,014 -> Day 2 closes cleanly!
+    d2 = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_000.0, [("2330", 100)], settlements=[("2026-12-16", -10_014.0)]),
+        marks={"2330": _mark("2026-12-15", 105.0)},
+        fills_loader=lambda _d, _a=None: [],
+        alert_store=alert_store,
+    )
+    assert d2["status"] == "ok"
+
+
+# ---------------------------------------------------------------------------
+# Non-blocking: live_cash_flow.py requires explicit --target d1|pg
+# ---------------------------------------------------------------------------
+
+def test_live_cash_flow_cli_requires_explicit_target_and_never_implicitly_switches_to_pg(monkeypatch):
+    monkeypatch.setenv("CLOUDSQL_EXECUTION_PG_DSN", "postgresql://should-not-auto-connect/db")
+
+    # Missing --target and no --sqlite-path -> fails closed!
+    code_missing, out_missing = cash_flow_cli.run_cli([
+        "--flow-id", "dep-no-target", "--account-scope", SCOPE, "--flow-date", "2026-12-15",
+        "--kind", "deposit", "--amount", "10000", "--source", "wei_manual",
+        "--evidence-sha256", EVIDENCE,
+    ])
+    assert code_missing == 1 and out_missing["reason"] == "live_cash_flow_target_required"
+
+    # Explicit --target d1 MUST instantiate LiveLedger (D1) even though CLOUDSQL_EXECUTION_PG_DSN is set!
+    called = {"d1": 0, "pg": 0}
+    ledger_mem, _, _ = _sqlite_env()
+    monkeypatch.setattr(cash_flow_cli, "LiveLedger", lambda *a, **kw: called.__setitem__("d1", called["d1"] + 1) or ledger_mem)
+    monkeypatch.setattr(cash_flow_cli, "PgLiveLedger", lambda *a, **kw: called.__setitem__("pg", called["pg"] + 1) or ledger_mem)
+    code_d1, out_d1 = cash_flow_cli.run_cli([
+        "--target", "d1",
+        "--flow-id", "dep-d1-explicit", "--account-scope", SCOPE, "--flow-date", "2026-12-15",
+        "--kind", "deposit", "--amount", "10000", "--source", "wei_manual",
+        "--evidence-sha256", EVIDENCE,
+    ])
+    assert code_d1 == 0 and out_d1["ok"] is True
+    assert called == {"d1": 1, "pg": 0}

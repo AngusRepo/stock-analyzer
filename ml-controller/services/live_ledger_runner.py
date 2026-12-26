@@ -15,6 +15,8 @@ Orchestrates:
 
 from __future__ import annotations
 
+import inspect
+import json
 import logging
 import os
 import re
@@ -34,6 +36,7 @@ from services.live_ledger import (
     build_daily_snapshot,
     evaluate_live_drawdown_pause,
     reconcile_live_cash,
+    reconcile_live_day_one,
     verify_observation_sha256,
     verify_snapshot_row,
 )
@@ -45,6 +48,11 @@ ALERT_DEADLINE_TW = time(21, 0)
 ALERT_HTTP_TIMEOUT_SECONDS = 3.0
 DAILY_SNAPSHOT_ALERT_KEY = "live_daily_snapshot_failed"
 CASH_RECONCILIATION_ALERT_KEY = "live_cash_reconciliation_failed"
+_DEFAULT_ALERT_STORE_SENTINEL = object()
+
+
+class CorporateActionsUnavailable(RuntimeError):
+    """Raised when the canonical corporate actions data source cannot be read or validated."""
 
 
 def _default_kv_json(key: str) -> Any:
@@ -95,21 +103,152 @@ def _default_has_live_orders(query_fn: Callable | None = None) -> bool:
     return bool(intake)
 
 
-def _default_day_fills(business_date: str, query_fn: Callable | None = None) -> list[dict[str, Any]]:
+def _extract_day_trade_flag(row: Mapping[str, Any]) -> bool:
+    if "is_day_trade" in row and row["is_day_trade"] is not None:
+        return bool(row["is_day_trade"])
+    raw_intent = row.get("intent_json")
+    if isinstance(raw_intent, str) and raw_intent.strip():
+        try:
+            parsed = json.loads(raw_intent)
+            if isinstance(parsed, Mapping):
+                for key in ("is_day_trade", "isDayTrade", "day_trade", "dayTrade"):
+                    if key in parsed and parsed[key] is not None:
+                        return bool(parsed[key])
+        except Exception:
+            pass
+    return False
+
+
+def _default_day_fills(
+    business_date: str,
+    query_fn: Callable | None = None,
+    *,
+    after_date: str | None = None,
+) -> list[dict[str, Any]]:
+    """Load filled broker legs across (after_date, business_date] (or <= business_date on Day 1).
+
+    Matches the exact window used for external cash flows and cash dividends (CR r1 F2) so
+    missing 1 or more close days never deadlocks future cash reconciliation.
+    """
     if query_fn is None:
         from services.d1_domain_client import D1DataDomain, DomainD1Client
 
         query_fn = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True).query
-    rows = query_fn(
-        "SELECT i.symbol, i.side, l.lot_type, l.filled_shares, l.average_fill_price "
-        "FROM broker_execution_legs l "
-        "JOIN broker_execution_intents i ON i.intent_id = l.intent_id "
-        "WHERE i.trade_date = ? AND COALESCE(l.filled_shares, 0) > 0 "
-        "ORDER BY l.leg_id",
-        [business_date],
-        5.0,
-    )
-    return [dict(r) for r in rows]
+    if after_date is not None:
+        rows = query_fn(
+            "SELECT i.symbol, i.side, i.trade_date, i.intent_json, l.lot_type, l.filled_shares, l.average_fill_price "
+            "FROM broker_execution_legs l "
+            "JOIN broker_execution_intents i ON i.intent_id = l.intent_id "
+            "WHERE i.trade_date > ? AND i.trade_date <= ? AND COALESCE(l.filled_shares, 0) > 0 "
+            "ORDER BY i.trade_date, l.leg_id",
+            [after_date, business_date],
+            5.0,
+        )
+    else:
+        rows = query_fn(
+            "SELECT i.symbol, i.side, i.trade_date, i.intent_json, l.lot_type, l.filled_shares, l.average_fill_price "
+            "FROM broker_execution_legs l "
+            "JOIN broker_execution_intents i ON i.intent_id = l.intent_id "
+            "WHERE i.trade_date <= ? AND COALESCE(l.filled_shares, 0) > 0 "
+            "ORDER BY i.trade_date, l.leg_id",
+            [business_date],
+            5.0,
+        )
+    out: list[dict[str, Any]] = []
+    for raw in rows:
+        item = dict(raw)
+        item["is_day_trade"] = _extract_day_trade_flag(item)
+        out.append(item)
+    return out
+
+
+def _default_corporate_actions_loader(
+    business_date: str,
+    held_symbols: Iterable[str],
+    *,
+    kv_json: Callable[[str], Any] = _default_kv_json,
+    after_date: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read canonical corporate actions from market:corporate_actions:v1:<business_date> (CR r1 F3).
+
+    Raises CorporateActionsUnavailable if the KV key is missing, unreadable, or malformed;
+    NEVER silently treats read failure as an empty event list.
+    """
+    key = f"market:corporate_actions:v1:{business_date}"
+    try:
+        snapshot = kv_json(key)
+    except Exception as exc:
+        raise CorporateActionsUnavailable(f"live_ledger_corporate_actions_unavailable:{type(exc).__name__}") from exc
+    if not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("actions"), list):
+        raise CorporateActionsUnavailable("live_ledger_corporate_actions_unavailable")
+
+    held_set = {str(s).strip() for s in held_symbols if str(s).strip()}
+    if not held_set:
+        return []
+
+    def _in_window(raw_day: Any) -> str | None:
+        day_str = str(raw_day or "").strip()
+        if not day_str:
+            return None
+        if after_date is not None:
+            return day_str if (after_date < day_str <= business_date) else None
+        return day_str if day_str == business_date else None
+
+    events: list[dict[str, Any]] = []
+    for action in snapshot.get("actions") or []:
+        if not isinstance(action, Mapping):
+            continue
+        symbol = str(action.get("symbol") or "").strip()
+        if symbol not in held_set:
+            continue
+        kind = str(action.get("kind") or "").strip().lower()
+        ex_hit = _in_window(action.get("ex_date"))
+        pay_hit = _in_window(action.get("payable_date"))
+        if kind == "cash":
+            if pay_hit:
+                events.append({"symbol": symbol, "event_type": "cash_dividend", "date": pay_hit})
+            if ex_hit and ex_hit != pay_hit:
+                events.append({"symbol": symbol, "event_type": "ex_dividend", "date": ex_hit})
+        elif kind == "stock":
+            hit = pay_hit or ex_hit
+            if hit:
+                events.append({"symbol": symbol, "event_type": "stock_dividend", "date": hit})
+        elif kind == "subscription":
+            hit = ex_hit or pay_hit
+            if hit:
+                events.append({"symbol": symbol, "event_type": "rights_issue", "date": hit})
+        elif kind == "exchange":
+            hit = ex_hit or pay_hit
+            if hit:
+                events.append({"symbol": symbol, "event_type": "ex_rights", "date": hit})
+        elif kind:
+            hit = pay_hit or ex_hit
+            if hit:
+                events.append({"symbol": symbol, "event_type": kind, "date": hit})
+    return events
+
+
+def _invoke_fills_loader(
+    loader: Callable[..., Iterable[Mapping[str, Any]]],
+    business_date: str,
+    after_date: str | None,
+) -> list[dict[str, Any]]:
+    try:
+        sig = inspect.signature(loader)
+    except (TypeError, ValueError):
+        return [dict(r) for r in loader(business_date)]
+    params = sig.parameters
+    if "after_date" in params:
+        return [dict(r) for r in loader(business_date, after_date=after_date)]
+    if "after" in params:
+        return [dict(r) for r in loader(business_date, after=after_date)]
+    positional = [
+        p for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(positional) >= 2:
+        return [dict(r) for r in loader(business_date, after_date)]
+    return [dict(r) for r in loader(business_date)]
 
 
 def _default_alert_store():
@@ -169,17 +308,56 @@ def build_live_ledger_alert_payload(
     }
 
 
-def _send_discord_webhook(payload: dict[str, Any], *, env: Mapping[str, str] | None = None) -> bool:
+def _send_discord_webhook(
+    payload: dict[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+    business_date: str = "",
+    reason: str = "",
+) -> bool:
     values = env if env is not None else os.environ
+    safe_day = re.sub(r"[^0-9-]", "", str(business_date or ""))[:10]
+    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "live_ledger_error"))[:140]
     webhook_url = str(values.get("DISCORD_WEBHOOK_URL") or "").strip()
     if not webhook_url or httpx is None:
+        logger.error(
+            "[LiveLedgerRunner] Discord alert not sent: webhook unavailable (business_date=%s, reason=%s)",
+            safe_day,
+            safe_reason,
+        )
         return False
     try:
         resp = httpx.post(webhook_url, json=payload, timeout=ALERT_HTTP_TIMEOUT_SECONDS)
-        return 200 <= int(resp.status_code) < 300
-    except Exception as exc:
-        logger.warning("[LiveLedgerRunner] Discord alert send failed: %s", exc.__class__.__name__)
+        if 200 <= int(resp.status_code) < 300:
+            return True
+        logger.error(
+            "[LiveLedgerRunner] Discord alert send failed (business_date=%s, reason=%s, status=%s)",
+            safe_day,
+            safe_reason,
+            int(resp.status_code),
+        )
         return False
+    except Exception as exc:
+        logger.error(
+            "[LiveLedgerRunner] Discord alert send failed (business_date=%s, reason=%s, error=%s)",
+            safe_day,
+            safe_reason,
+            exc.__class__.__name__,
+        )
+        return False
+
+
+def _rollback_alert_dedup(alert_store: Any, alert_key: str, business_date: str, reason: str) -> None:
+    if alert_store is None:
+        return
+    try:
+        clear_reason = getattr(alert_store, "clear_alert_reason", None)
+        if callable(clear_reason):
+            clear_reason(alert_key[:100], business_date, reason[:300])
+        else:
+            alert_store.clear_alert(alert_key[:100])
+    except Exception:
+        pass
 
 
 def _emit_deduped_alert(
@@ -192,22 +370,49 @@ def _emit_deduped_alert(
     alert_sender: Callable[[dict[str, Any]], Any] | None,
     env: Mapping[str, str],
 ) -> bool:
+    safe_day = re.sub(r"[^0-9-]", "", str(business_date or ""))[:10]
+    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "live_ledger_error"))[:140]
     fresh = True
+    registered = False
     if alert_store is not None:
         try:
             fresh = bool(alert_store.raise_alert(alert_key[:100], business_date, reason[:300]))
-        except Exception:
+            registered = fresh
+        except Exception as exc:
+            logger.error(
+                "[LiveLedgerRunner] alert_store.raise_alert failed (business_date=%s, reason=%s, error=%s)",
+                safe_day,
+                safe_reason,
+                exc.__class__.__name__,
+            )
             fresh = True
     if not fresh:
         return False
+    sent = False
     try:
         if alert_sender is not None:
             result = alert_sender(payload)
-            return True if result is None else bool(result)
-        return _send_discord_webhook(payload, env=env)
+            sent = True if result is None else bool(result)
+            if not sent:
+                logger.error(
+                    "[LiveLedgerRunner] alert_sender returned false (business_date=%s, reason=%s)",
+                    safe_day,
+                    safe_reason,
+                )
+        else:
+            sent = _send_discord_webhook(payload, env=env, business_date=safe_day, reason=safe_reason)
     except Exception as exc:
-        logger.warning("[LiveLedgerRunner] alert_sender failed: %s", exc.__class__.__name__)
-        return False
+        logger.error(
+            "[LiveLedgerRunner] alert_sender raised error (business_date=%s, reason=%s, error=%s)",
+            safe_day,
+            safe_reason,
+            exc.__class__.__name__,
+        )
+        sent = False
+    if not sent and registered:
+        # CR r1 F4: rollback dedup registration on send failure so the next 30m pass retries.
+        _rollback_alert_dedup(alert_store, alert_key, business_date, reason)
+    return sent
 
 
 def _clear_alert(alert_store: Any, alert_key: str) -> None:
@@ -259,9 +464,9 @@ def run_live_daily_snapshot(
     market: Any = None,
     observation: Mapping[str, Any] | None = None,
     marks: Mapping[str, Mapping[str, Any]] | None = None,
-    fills_loader: Callable[[str], Iterable[Mapping[str, Any]]] | None = None,
+    fills_loader: Callable[..., Iterable[Mapping[str, Any]]] | None = None,
     corporate_actions_loader: Callable[[str, Iterable[str]], Iterable[Mapping[str, Any]]] | None = None,
-    alert_store: Any = None,
+    alert_store: Any = _DEFAULT_ALERT_STORE_SENTINEL,
     alert_sender: Callable[[dict[str, Any]], Any] | None = None,
     skip_if_closed: bool | None = None,
     alert_deadline_tw: time = ALERT_DEADLINE_TW,
@@ -274,6 +479,19 @@ def run_live_daily_snapshot(
         current = current.replace(tzinfo=timezone.utc)
     now_tw = current.astimezone(TW)
     day = business_date or now_tw.date().isoformat()
+
+    # CR r1 F4: production route defaults to persistent _default_alert_store() for daily dedup.
+    resolved_alert_store = alert_store
+    if resolved_alert_store is _DEFAULT_ALERT_STORE_SENTINEL:
+        try:
+            resolved_alert_store = _default_alert_store()
+        except Exception as exc:
+            logger.error(
+                "[LiveLedgerRunner] default alert_store init failed (business_date=%s, error=%s)",
+                day,
+                exc.__class__.__name__,
+            )
+            resolved_alert_store = None
 
     is_holiday = _is_holiday_from_reader(read_holiday)
     past_deadline = force_alert or (now_tw.date().isoformat() > day) or (now_tw.time() >= alert_deadline_tw)
@@ -300,7 +518,7 @@ def run_live_daily_snapshot(
             )
             key = CASH_RECONCILIATION_ALERT_KEY if kind == "reconciliation" else DAILY_SNAPSHOT_ALERT_KEY
             alerted = _emit_deduped_alert(
-                alert_store=alert_store,
+                alert_store=resolved_alert_store,
                 alert_key=key,
                 business_date=day,
                 reason=reason,
@@ -464,42 +682,75 @@ def run_live_daily_snapshot(
         previous = active_ledger.previous_snapshot(account_scope, day)
         prev_date = str(previous["business_date"]) if previous is not None else None
         net_flow = active_ledger.net_flow(account_scope, day, after=prev_date)
+        div_fn = getattr(active_ledger, "cash_dividends_total", None)
+        cash_dividends = float(div_fn(account_scope, day, after=prev_date)) if callable(div_fn) else 0.0
     except Exception as exc:
         return _fail(f"live_ledger_read_failed:{type(exc).__name__}")
 
-    # 8. W3 Cash Reconciliation (whenever a previous snapshot exists).
+    # 8. W3 + CR r1 F2/F3/F6 Cash & Day-1 Reconciliation.
     recon_result: dict[str, Any] | None = None
-    if previous is not None:
-        try:
-            today_fills = list(fills_loader(day)) if fills_loader is not None else _default_day_fills(day)
-            held_symbols = sorted(
-                {str(p.get("symbol") or "").strip() for p in observation.get("positions") or [] if int(p.get("shares") or 0) > 0}
-                | {str(f.get("symbol") or "").strip() for f in today_fills if str(f.get("symbol") or "").strip()}
+    try:
+        today_fills = (
+            _invoke_fills_loader(fills_loader, day, prev_date)
+            if fills_loader is not None
+            else _default_day_fills(day, after_date=prev_date)
+        )
+    except Exception as exc:
+        return _fail(f"live_ledger_fills_read_failed:{type(exc).__name__}")
+
+    held_symbols = sorted(
+        {str(p.get("symbol") or "").strip() for p in observation.get("positions") or [] if int(p.get("shares") or 0) > 0}
+        | {str(f.get("symbol") or "").strip() for f in today_fills if str(f.get("symbol") or "").strip()}
+    )
+    try:
+        if corporate_actions_loader is not None:
+            corp_actions = list(corporate_actions_loader(day, held_symbols))
+        else:
+            corp_actions = _default_corporate_actions_loader(
+                day,
+                held_symbols,
+                kv_json=kv_json,
+                after_date=prev_date,
             )
-            corp_actions = (
-                list(corporate_actions_loader(day, held_symbols))
-                if corporate_actions_loader is not None
-                else []
-            )
+    except CorporateActionsUnavailable as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        return _fail(f"live_ledger_corporate_actions_unavailable:{type(exc).__name__}")
+
+    try:
+        if previous is not None:
             recon_result = reconcile_live_cash(
                 previous_snapshot=previous,
                 observation=observation,
                 business_date=day,
                 recorded_cashflows=net_flow,
+                recorded_cash_dividends=cash_dividends,
                 today_fills=today_fills,
                 fees=fees,
                 corporate_actions=corp_actions,
             )
-        except Exception as exc:
-            return _fail(f"live_ledger_reconciliation_error:{exc}")
-        if not recon_result["matched"]:
-            return _fail(
-                str(recon_result["reason"] or "live_ledger_cash_reconciliation_mismatch"),
-                kind="reconciliation",
-                corporate_actions=recon_result.get("corporate_action_events") or (),
-                extra={"reconciliation": recon_result},
-                immediate_alert=True,
+        else:
+            recon_result = reconcile_live_day_one(
+                observation=observation,
+                business_date=day,
+                today_fills=today_fills,
+                fees=fees,
+                corporate_actions=corp_actions,
             )
+    except Exception as exc:
+        return _fail(f"live_ledger_reconciliation_error:{exc}")
+
+    if not recon_result["matched"]:
+        # Day-1 unsettled pending waits for broker settlement list updates (30m retry until 21:00 TW);
+        # Day 2+ reconciliation mismatch or corporate action alerts immediately (deduped once/day).
+        immediate = (previous is not None) or bool(recon_result.get("corporate_action_events"))
+        return _fail(
+            str(recon_result["reason"] or "live_ledger_cash_reconciliation_mismatch"),
+            kind="reconciliation",
+            corporate_actions=recon_result.get("corporate_action_events") or (),
+            extra={"reconciliation": recon_result},
+            immediate_alert=immediate,
+        )
 
     # 9. Build & append immutable daily snapshot (idempotent on exact payload_sha256; errors on mismatch).
     try:
@@ -516,8 +767,8 @@ def run_live_daily_snapshot(
         reason = str(exc) or f"live_snapshot_write_failed:{type(exc).__name__}"
         return _fail(reason, immediate_alert=(reason == "live_snapshot_conflict"))
 
-    _clear_alert(alert_store, DAILY_SNAPSHOT_ALERT_KEY)
-    _clear_alert(alert_store, CASH_RECONCILIATION_ALERT_KEY)
+    _clear_alert(resolved_alert_store, DAILY_SNAPSHOT_ALERT_KEY)
+    _clear_alert(resolved_alert_store, CASH_RECONCILIATION_ALERT_KEY)
 
     return {
         "status": "ok",
@@ -551,6 +802,7 @@ def get_live_ledger_status(
         raw_cfg = kv_json("trading:live_config")
         if raw_cfg is None:
             return {
+                "status": "unreadable",
                 "enabled": False,
                 "buy_paused": False,
                 "reason": "live_config_unavailable",
@@ -562,6 +814,7 @@ def get_live_ledger_status(
         live_config = validate_live_config(raw_cfg)
     except Exception as exc:
         return {
+            "status": "unreadable",
             "enabled": False,
             "buy_paused": False,
             "reason": str(exc) if isinstance(exc, LiveConfigInvalid) else "live_config_unavailable",
@@ -593,6 +846,7 @@ def get_live_ledger_status(
             except Exception:
                 pass
         return {
+            "status": "ok",
             "enabled": False,
             "buy_paused": False,
             "reason": None,
@@ -610,6 +864,7 @@ def get_live_ledger_status(
         is_holiday=is_holiday,
     )
     return {
+        "status": "ok",
         "enabled": True,
         "buy_paused": bool(eval_result["buy_paused"]),
         "reason": eval_result["reason"],

@@ -19,7 +19,7 @@ from services.execution_submission_control import (
     unreadable_control_reason,
 )
 from services.execution_gateway_shadow_relay import _safe_gateway_url, _truthy, fetch_google_identity_token
-from services.live_ledger import TW, evaluate_live_drawdown_pause
+from services.live_ledger import PAUSE_CHECK_TIMEOUT_SECONDS, TW, evaluate_live_drawdown_pause
 from services.live_trial import (
     DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
@@ -211,6 +211,7 @@ def relay_execution_live_submit(
             today=pause_day,
             side="buy",
             is_holiday=is_holiday or (lambda _day: False),
+            total_timeout_seconds=PAUSE_CHECK_TIMEOUT_SECONDS,
         )
         if not pause_eval["allowed"]:
             return _not_sent(str(pause_eval["reason"] or "live_pause_buy_blocked"))

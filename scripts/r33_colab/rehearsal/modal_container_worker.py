@@ -1288,11 +1288,24 @@ def _run_torch_serving_forward(
             or fixture_payload.get("alstm_payloads")
         )
         if isinstance(alstm_payloads, list) and alstm_payloads:
+            raw_expected_sessions = scoped.get("expected_sessions")
+            if raw_expected_sessions is None:
+                raw_expected_sessions = fixture_payload.get("expected_sessions")
+            if (
+                not isinstance(raw_expected_sessions, list)
+                or not raw_expected_sessions
+                or any(not isinstance(d, str) or not d.strip() for d in raw_expected_sessions)
+            ):
+                raise RuntimeError(
+                    f"alstm_serving_fixture_expected_sessions_missing:{alias}:"
+                    "fixture must supply non-empty expected_sessions from full-market price_session_dates(close.parquet)"
+                )
             results, _receipt = fam.predict_payloads(
                 model,
                 dict(norm),
                 alstm_payloads,
                 signal_date=dates[0],
+                expected_sessions=list(raw_expected_sessions),
                 device=device,
             )
             by_sym = {str(r.get("symbol") or ""): r for r in results}

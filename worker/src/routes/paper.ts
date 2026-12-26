@@ -112,6 +112,342 @@ const paper = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
 const ACCOUNT_ID = 1
 
+// Card #957 (P4 paper Batch 2): PG-native SQL constants, builders, and concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4):
+// ALL 11 Paper route writes (POST /buy, POST /sell, POST /reset) touch `paper_orders`,
+// `paper_positions`, `paper_settlements`, `paper_accounts`, or `paper_daily_snapshots`.
+// Every PG transaction executing ANY of these writes MUST first run
+// `PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL` and `PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL` as standalone
+// first statements so manual orders and resets serialize cleanly with L4 plan swaps,
+// pending-buy registration, and intraday exit writers.
+export const PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export function buildPaperPendingBuyChipDataPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  return ({
+    pgSql: `
+      WITH latest_chip AS (
+        SELECT symbol, MAX(date) AS date
+          FROM market.chip_data
+         WHERE date <= $1
+           AND symbol IN (${placeholders})
+         GROUP BY symbol
+      )
+      SELECT c.symbol, c.date,
+             c.foreign_buy, c.foreign_sell, c.foreign_net,
+             c.trust_buy, c.trust_sell, c.trust_net,
+             c.dealer_buy, c.dealer_sell, c.dealer_net
+        FROM market.chip_data c
+        JOIN latest_chip l
+          ON l.symbol = c.symbol
+         AND l.date = c.date`,
+  }).pgSql
+}
+
+export const PAPER_PENDING_BUY_BROKER_RANK_TABLE_EXISTS_PG_SQL = ({
+  pgSql: `
+    SELECT table_name AS name
+      FROM information_schema.tables
+     WHERE table_schema = 'market'
+       AND table_name = 'canonical_broker_rank_daily'
+     LIMIT 1`,
+}).pgSql
+
+export function buildPaperPendingBuyBrokerRankPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  return ({
+    pgSql: `
+      WITH latest_rank AS (
+        SELECT stock_id, MAX(date) AS date
+          FROM market.canonical_broker_rank_daily
+         WHERE date <= $1
+           AND stock_id IN (${placeholders})
+         GROUP BY stock_id
+      )
+      SELECT r.stock_id, r.date, r.market_segment, r.rank_side, r.rank_no,
+             r.broker_code, r.broker_name, r.buy_lots, r.sell_lots, r.net_lots, r.source
+        FROM market.canonical_broker_rank_daily r
+        JOIN latest_rank l
+          ON l.stock_id = r.stock_id
+         AND l.date = r.date
+       WHERE r.rank_side IN ('buy', 'sell')
+       ORDER BY r.stock_id ASC, r.rank_side ASC, r.rank_no ASC`,
+  }).pgSql
+}
+
+export function buildPaperPendingBuyBrokerFlowPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  return ({
+    pgSql: `
+      WITH latest_broker_flow AS (
+        SELECT stock_id, MAX(date) AS date
+          FROM market.canonical_broker_flow_daily
+         WHERE date <= $1
+           AND stock_id IN (${placeholders})
+         GROUP BY stock_id
+      )
+      SELECT f.stock_id, f.date, f.market_segment, f.buy_shares, f.sell_shares, f.net_shares,
+             f.dominant_net_shares, f.gross_imbalance_shares, f.estimated_amount,
+             f.broker_count, f.concentration, f.source
+        FROM market.canonical_broker_flow_daily f
+        JOIN latest_broker_flow l
+          ON l.stock_id = f.stock_id
+         AND l.date = f.date`,
+  }).pgSql
+}
+
+export function buildPaperPendingBuyRecommendationsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  return ({
+    pgSql: `
+      WITH ranked AS (
+        SELECT dr.symbol,
+               dr.date AS recommendation_date,
+               dr.score_components,
+               dr.ml_vote_summary,
+               dr.alpha_context,
+               dr.alpha_allocation,
+               dr.market_segment,
+               dr.recommendation_lane,
+               s.id AS stock_id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY dr.symbol
+                 ORDER BY dr.date DESC, dr.rank ASC
+               ) AS rn
+          FROM core.daily_recommendations dr
+          LEFT JOIN core.stocks s ON s.symbol = dr.symbol
+         WHERE dr.date <= $1
+           AND dr.symbol IN (${placeholders})
+      )
+      SELECT *
+        FROM ranked
+       WHERE rn = 1`,
+  }).pgSql
+}
+
+export function buildPaperPendingBuyEnsembleForecastPgSql(keyCount: number): string {
+  if (!Number.isInteger(keyCount) || keyCount <= 0) {
+    throw new Error('keyCount must be a positive integer')
+  }
+  const keyPlaceholders = Array.from(
+    { length: keyCount },
+    (_, i) => `($${i * 2 + 1}::text, $${i * 2 + 2}::bigint)`,
+  ).join(', ')
+  return ({
+    pgSql: `
+      WITH keys(prediction_date, stock_id) AS (VALUES ${keyPlaceholders})
+      SELECT keys.stock_id, keys.prediction_date,
+             (SELECT p.forecast_data
+                FROM learning.predictions p
+               WHERE p.prediction_date = keys.prediction_date
+                 AND p.stock_id = keys.stock_id
+                 AND p.model_name = 'ensemble'
+               ORDER BY p.generated_at DESC, p.id DESC
+               LIMIT 1) AS forecast_data
+        FROM keys`,
+  }).pgSql
+}
+
+export function buildPaperPendingBuyPerModelPredictionsPgSql(keyCount: number): string {
+  if (!Number.isInteger(keyCount) || keyCount <= 0) {
+    throw new Error('keyCount must be a positive integer')
+  }
+  const keyPlaceholders = Array.from(
+    { length: keyCount },
+    (_, i) => `($${i * 2 + 1}::text, $${i * 2 + 2}::bigint)`,
+  ).join(', ')
+  return ({
+    pgSql: `
+      WITH keys(prediction_date, stock_id) AS (VALUES ${keyPlaceholders}),
+           ranked AS (
+             SELECT p.stock_id, p.prediction_date, p.model_name, p.signal_raw, p.direction_accuracy, p.forecast_data,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY p.prediction_date, p.stock_id, p.model_name
+                      ORDER BY
+                        p.generated_at DESC,
+                        p.id DESC
+                    ) AS rn
+               FROM learning.predictions p
+               JOIN keys
+                 ON p.prediction_date = keys.prediction_date
+                AND p.stock_id = keys.stock_id
+              WHERE p.model_name != 'ensemble'
+                AND p.model_name NOT LIKE '%::challenger'
+           )
+      SELECT stock_id, prediction_date, model_name, signal_raw, direction_accuracy, forecast_data
+        FROM ranked
+       WHERE rn = 1
+       ORDER BY stock_id ASC, model_name ASC`,
+  }).pgSql
+}
+
+export const PAPER_RESOLVE_SOURCE_RECO_DATE_PG_SQL = `
+  SELECT date
+    FROM core.daily_recommendations
+   WHERE date < $1
+     AND signal IS NOT NULL
+     AND confidence IS NOT NULL
+     AND score_components ILIKE '%score_v2%'
+   ORDER BY date DESC
+   LIMIT 1`
+
+export const PAPER_GET_ACCOUNT_PG_SQL =
+  'SELECT * FROM paper.paper_accounts WHERE id = $1'
+
+export const PAPER_GET_ACCOUNT_CASH_INITIAL_PG_SQL =
+  'SELECT cash, initial_cash FROM paper.paper_accounts WHERE id = $1'
+
+export const PAPER_GET_OPEN_POSITIONS_PG_SQL =
+  'SELECT * FROM paper.paper_positions WHERE account_id = $1 AND shares > 0 ORDER BY symbol ASC'
+
+export function buildPaperPositionsBuyOrdersPgSql(symbolCount: number, orderLimit?: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const limit = orderLimit ?? Math.min(200, Math.max(80, symbolCount * 8))
+  if (!Number.isInteger(limit) || limit <= 0) {
+    throw new Error('orderLimit must be a positive integer')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  return ({
+    pgSql: `
+      SELECT symbol, note, created_at
+        FROM paper.paper_orders
+       WHERE account_id = $1
+         AND symbol IN (${placeholders})
+         AND side = 'buy'
+       ORDER BY id DESC
+       LIMIT ${limit}`,
+  }).pgSql
+}
+
+export const PAPER_GET_PNL_SNAPSHOTS_PG_SQL =
+  'SELECT date, total_value, pnl, pnl_pct, benchmark_value, twii_value, max_drawdown_to_date, sharpe_30d, sortino_30d, calmar, cagr ' +
+  'FROM paper.paper_daily_snapshots WHERE account_id = $1 ORDER BY date ASC'
+
+export const PAPER_GET_ROTATION_AUDIT_PG_SQL = `
+  WITH latest AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY as_of_date DESC) AS rn
+      FROM paper.paper_rotation_outcomes_v1
+     WHERE account_id = $1
+  )
+  SELECT payload_json
+    FROM latest
+   WHERE rn = 1
+   ORDER BY order_id DESC
+   LIMIT 20`
+
+export const PAPER_GET_ORDERS_COUNT_PG_SQL =
+  'SELECT COUNT(*)::bigint AS total FROM paper.paper_orders WHERE account_id = $1'
+
+export const PAPER_GET_ORDERS_PAGE_PG_SQL =
+  'SELECT * FROM paper.paper_orders WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3'
+
+export const PAPER_GET_REALIZED_SELLS_PG_SQL =
+  'SELECT id, symbol, price, shares, commission, tax, note, created_at ' +
+  'FROM paper.paper_orders WHERE account_id = $1 AND side = $2 ORDER BY created_at ASC, id ASC'
+
+export const PAPER_GET_JOURNAL_ORDERS_PG_SQL =
+  'SELECT symbol, side, price, shares, commission, tax, note, created_at ' +
+  'FROM paper.paper_orders WHERE account_id = $1 ORDER BY created_at ASC'
+
+export const PAPER_GET_EXECUTION_EVENTS_PG_SQL =
+  'SELECT * FROM paper.paper_execution_events WHERE account_id = $1 ORDER BY created_at DESC LIMIT $2'
+
+export const PAPER_GET_HELD_SYMBOLS_PG_SQL =
+  'SELECT symbol FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export const PAPER_GET_PORTFOLIO_RISK_POSITIONS_PG_SQL =
+  'SELECT symbol, shares FROM paper.paper_positions WHERE account_id = $1 AND shares > 0 ORDER BY symbol ASC'
+
+export const PAPER_GET_ACCOUNT_CASH_PG_SQL =
+  'SELECT cash FROM paper.paper_accounts WHERE id = $1'
+
+export const PAPER_GET_TODAY_BUY_TOTAL_PG_SQL =
+  "SELECT COALESCE(SUM(total_cost), 0)::double precision AS total, COUNT(*)::bigint AS order_count " +
+  "FROM paper.paper_orders WHERE account_id = $1 AND side = 'buy' AND created_at >= $2"
+
+export const PAPER_GET_POSITION_SHARES_COST_PG_SQL =
+  'SELECT shares, avg_cost FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_INSERT_BUY_ORDER_PG_SQL = `
+  INSERT INTO paper.paper_orders
+    (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
+  VALUES ($1, $2, $3, 'buy', $4, $5, $6, 0, $7, $8, $9, $10, $11)`
+
+export const PAPER_UPSERT_BUY_POSITION_PG_SQL = `
+  INSERT INTO paper.paper_positions (account_id, symbol, name, shares, avg_cost, updated_at,
+    entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry,
+    stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares)
+  VALUES ($1, $2, $3, $4, $5, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+    $6, $7, $8, $9, $10, $11, $12, $13, 0, $14)
+  ON CONFLICT (account_id, symbol) DO UPDATE SET
+    shares = EXCLUDED.shares,
+    avg_cost = EXCLUDED.avg_cost,
+    name = EXCLUDED.name,
+    updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`
+
+export const PAPER_GET_LAST_BUY_ORDER_ID_PG_SQL =
+  "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'buy' ORDER BY id DESC LIMIT 1"
+
+export const PAPER_INSERT_BUY_SETTLEMENT_PG_SQL = `
+  INSERT INTO paper.paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
+  VALUES ($1, $2, $3, 'buy', $4, $5, $6)`
+
+export const PAPER_GET_POSITION_BY_SYMBOL_PG_SQL =
+  'SELECT * FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_INSERT_SELL_ORDER_PG_SQL = `
+  INSERT INTO paper.paper_orders
+    (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
+  VALUES ($1, $2, $3, 'sell', $4, $5, $6, $7, $8, $9, $10, $11, $12)`
+
+export const PAPER_UPDATE_SELL_POSITION_PG_SQL =
+  "UPDATE paper.paper_positions SET shares = $1, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE account_id = $2 AND symbol = $3"
+
+export const PAPER_DELETE_SELL_POSITION_PG_SQL =
+  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_GET_LAST_SELL_ORDER_ID_PG_SQL =
+  "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'sell' ORDER BY id DESC LIMIT 1"
+
+export const PAPER_INSERT_SELL_SETTLEMENT_PG_SQL = `
+  INSERT INTO paper.paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
+  VALUES ($1, $2, $3, 'sell', $4, $5, $6)`
+
+export const PAPER_GET_SNAPSHOT_BY_DATE_PG_SQL =
+  'SELECT date, total_value, pnl, pnl_pct, benchmark_value, twii_value, ' +
+  'max_drawdown_to_date, sharpe_30d, sortino_30d, calmar, cagr ' +
+  'FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date = $2'
+
+export const PAPER_RESET_ACCOUNT_PG_SQL =
+  "UPDATE paper.paper_accounts SET cash = 1000000.0, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE id = $1"
+
+export const PAPER_RESET_DELETE_POSITIONS_PG_SQL =
+  'DELETE FROM paper.paper_positions WHERE account_id = $1'
+
+export const PAPER_RESET_DELETE_ORDERS_PG_SQL =
+  'DELETE FROM paper.paper_orders WHERE account_id = $1'
+
+export const PAPER_RESET_DELETE_SNAPSHOTS_PG_SQL =
+  'DELETE FROM paper.paper_daily_snapshots WHERE account_id = $1'
+
 function finiteNumber(value: unknown): number | null {
   const n = typeof value === 'number' ? value : Number(value)
   return Number.isFinite(n) ? n : null

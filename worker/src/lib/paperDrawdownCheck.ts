@@ -102,6 +102,68 @@ export const HORIZON_LABELS_BY_DATE_SQL = `
     FROM price_horizon_labels_v1
    WHERE price_date = ?`
 
+// Card #957 (P4 paper Batch 2): PG-native SQL constants (additive only; D1 runtime untouched).
+export const DRAWDOWN_SNAPSHOTS_PG_SQL = `
+  SELECT date, total_value, sharpe_30d
+    FROM paper.paper_daily_snapshots
+   WHERE account_id = $1
+   ORDER BY date ASC`
+
+export const ENTRY_BUYS_PG_SQL = `
+  SELECT id, symbol, shares, price, created_at,
+         CASE WHEN sv_compat.json_valid(note) THEN sv_compat.json_extract(note, '$.l4_plan_id') END AS plan_id
+    FROM paper.paper_orders
+   WHERE account_id = $1 AND side = 'buy'
+   ORDER BY id DESC
+   LIMIT $2`
+
+export const ENTRY_PLAN_SLICES_PG_SQL = `
+  SELECT p.plan_id, p.signal_date,
+         sv_compat.json_extract(p.payload_json, '$.signal_date') AS payload_signal_date,
+         CASE WHEN (p.payload_json::jsonb) ? 'r33_projection'
+              THEN sv_compat.json_type(((p.payload_json::jsonb) -> 'r33_projection')::text)
+              ELSE NULL END AS r33,
+         (j.value ->> 1) AS symbol,
+         CASE WHEN jsonb_typeof((p.payload_json::jsonb) -> 'targets') = 'object'
+               AND ((p.payload_json::jsonb) -> 'targets') ? (j.value ->> 1)
+              THEN (((p.payload_json::jsonb) -> 'targets') -> (j.value ->> 1))::text
+              ELSE NULL END AS target
+    FROM jsonb_array_elements($1::jsonb) AS j(value)
+    JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = (j.value ->> 0)
+   WHERE p.account_id = $2 AND p.activated = 1`
+
+export const PLAN_POOL_PG_SQL = `
+  SELECT j.key AS symbol,
+         CASE WHEN (j.value #>> '{r33,score}') IS NOT NULL
+               AND (j.value #>> '{r33,expected_excess}') IS NOT NULL
+              THEN 1::bigint ELSE 0::bigint END AS scored
+    FROM paper.l4_portfolio_plans_v1 p
+    CROSS JOIN LATERAL jsonb_each(
+      CASE WHEN jsonb_typeof((p.payload_json::jsonb) -> 'targets') = 'object'
+           THEN (p.payload_json::jsonb) -> 'targets'
+           ELSE '{}'::jsonb END
+    ) AS j(key, value)
+   WHERE p.plan_id = $1 AND p.account_id = $2
+     AND (j.value #>> '{r33,role}') = 'pool'`
+
+export const STOCK_IDS_PG_SQL = `
+  SELECT id, symbol
+    FROM core.stocks
+   WHERE symbol IN (SELECT value FROM jsonb_array_elements_text($1::jsonb) AS j(value))`
+
+export const HORIZON_LABELS_PG_SQL = `
+  SELECT stock_id, entry_date, entry_raw_open, entry_adjustment_factor,
+         exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date
+    FROM learning.price_horizon_labels_v1
+   WHERE price_date = $1
+     AND stock_id IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::jsonb) AS j(value))`
+
+export const HORIZON_LABELS_BY_DATE_PG_SQL = `
+  SELECT stock_id, entry_date, entry_raw_open, entry_adjustment_factor,
+         exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date
+    FROM learning.price_horizon_labels_v1
+   WHERE price_date = $1`
+
 export const ENTRY_BUYS_LIMIT = 200
 /** Below this many matured trades the panel lists the pairs and draws no conclusion. */
 export const CALIBRATION_MIN_SAMPLE = 20

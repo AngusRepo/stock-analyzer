@@ -148,6 +148,43 @@ WEEKLY_AUDIT_LATEST_PBO_SQL = DualSql(
     pg_sql="SELECT pbo, go_live_verdict FROM research.pbo_results ORDER BY run_date DESC LIMIT 1",
 )
 
+# Card #957 (P4 paper Batch 2): PG-native SQL constants (additive only; D1 runtime untouched).
+PG_WEEKLY_AUDIT_SNAPSHOTS_SQL = (
+    "SELECT date, total_value, pnl_pct, max_drawdown_to_date, "
+    "sharpe_30d, sortino_30d, calmar, cagr "
+    "FROM paper.paper_daily_snapshots "
+    "WHERE account_id = 1 AND date >= $1 "
+    "ORDER BY date ASC"
+)
+
+PG_WEEKLY_AUDIT_ORDERS_SQL = (
+    "SELECT side, symbol, price, shares, note, created_at "
+    "FROM paper.paper_orders "
+    "WHERE account_id = 1 AND created_at >= $1 "
+    "ORDER BY created_at ASC"
+)
+
+PG_WEEKLY_AUDIT_DECISIONS_SQL = (
+    "SELECT symbol, action, score_components, chip_score, tech_score, ml_score, total_score, "
+    "chip_pct, tech_pct, ml_pct, ml_signal, ml_confidence "
+    "FROM paper.decision_logs "
+    "WHERE date >= $1 "
+    "ORDER BY date ASC"
+)
+
+PG_WEEKLY_AUDIT_UPSERT_REPORT_SQL = (
+    "INSERT INTO ops.weekly_audit_reports "
+    "(report_date, report_text, l1_json, l2_json, l3_json, risk_json) "
+    "VALUES ($1, $2, $3, $4, $5, $6) "
+    "ON CONFLICT (report_date) DO UPDATE SET "
+    "report_text = EXCLUDED.report_text, "
+    "l1_json = EXCLUDED.l1_json, "
+    "l2_json = EXCLUDED.l2_json, "
+    "l3_json = EXCLUDED.l3_json, "
+    "risk_json = EXCLUDED.risk_json, "
+    "created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+)
+
 
 async def generate_weekly_audit() -> dict:
     """

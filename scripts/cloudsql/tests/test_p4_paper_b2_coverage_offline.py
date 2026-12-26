@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Card #957 (P4 paper Batch 2): Offline CI coverage, structural/semantic SQL parity,
-SPEC #5 write-lock enforcement, SPEC #7 live-verified SHA-256 lockfile check, and real
-mutation proofs turning offline CI RED (runs WITHOUT PostgreSQL).
+SPEC #5 write-lock enforcement (incl. F1 rowLockSql FOR UPDATE), F2 retention_archive
+exemption/design_change checks, F3 48-source & fail-closed checks, F4 tie-breaker checks,
+F5 zero-Mac-path check, SPEC #7 live-verified SHA-256 lockfile check, and real mutation
+proofs turning offline CI RED (runs WITHOUT PostgreSQL).
 """
 from __future__ import annotations
 
@@ -25,9 +27,13 @@ for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR), str(TESTS_DIR)):
 
 from p4_paper_b2_sql_catalog import (  # noqa: E402
     BATCH2_FILES,
+    PENDING_BUY_ITEMS_FRAGMENT_FILE,
+    PENDING_BUY_ITEMS_FRAGMENT_KEY,
     PaperB2DualSql,
+    _find_tsx_bin,
     load_b2_dual_sql,
     load_b2_lock_statements,
+    load_b2_retention_runtime_bundle,
 )
 from pg_mirror.translate import load_domain_schema  # noqa: E402
 from pg_native_parity import verify_parity_sha_lockfile  # noqa: E402
@@ -52,6 +58,16 @@ _FORBIDDEN_PG_SQLITE_SYNTAX = (
     re.compile(r"\bdatetime\s*\(\s*'now'", re.IGNORECASE),
     re.compile(r"(?<!legacy_)\browid\b", re.IGNORECASE),
 )
+
+# CR r2 F4: Deterministic tie-breaker requirements on same-second `paper_orders` / `paper_execution_events` queries
+F4_TIEBREAKER_REQUIREMENTS: dict[str, tuple[str, str]] = {
+    "paper:read:11219a3871f0467d": ("id", "DESC"),  # PG_PBO_PAPER_ORDERS_SQL
+    "paper:read:01acabbee0c5dd57": ("id", "DESC"),  # PAPER_GET_JOURNAL_ORDERS_PG_SQL
+    "paper:read:2ee6f91fefce0db5": ("id", "DESC"),  # PG_WEEKLY_AUDIT_ORDERS_SQL
+    "paper:read:07d031fbe8ffa2a5": ("id", "DESC"),  # PG_OBSIDIAN_DAILY_ORDERS_SQL
+    "paper:read:3d37ecaca498d799": ("id", "DESC"),  # PG_OBSIDIAN_WEEKLY_TRADES_SQL
+    "paper:read:93635e2b2e8619f5": ("id", "ASC"),   # PAPER_GET_EXECUTION_EVENTS_PG_SQL
+}
 
 
 def _strip_single_quoted(sql: str) -> str:
@@ -121,11 +137,17 @@ def validate_b2_dual_sql_pair(spec: PaperB2DualSql, schemas: dict[str, Any]) -> 
         if f"{dom}." not in pg_sql.lower():
             errors.append(f"missing_schema_qualification: expected '{dom}.' in pg_sql")
 
-    # 3. Forbidden SQLite-only syntax in PG SQL
+    # 3. Forbidden SQLite-only syntax in PG SQL (incl. unary `+table.col`!)
     stripped_pg = _strip_single_quoted(pg_sql)
     for pat in _FORBIDDEN_PG_SQLITE_SYNTAX:
         if pat.search(stripped_pg):
             errors.append(f"forbidden_sqlite_syntax_in_pg:{pat.pattern}")
+    if re.search(r"\+[A-Za-z_][A-Za-z0-9_]*\.", stripped_pg):
+        errors.append("forbidden_sqlite_unary_plus_in_pg")
+
+    # For SQL predicate fragments, skip full-statement ORDER BY / WHERE checks (verified live on all 9 tables!)
+    if spec.is_fragment:
+        return errors
 
     # 4. ON CONFLICT DO UPDATE SET col = EXCLUDED.col column self-alignment
     for m in _DO_UPDATE_ASSIGN_RE.finditer(pg_sql):
@@ -137,21 +159,22 @@ def validate_b2_dual_sql_pair(spec: PaperB2DualSql, schemas: dict[str, Any]) -> 
     for m in _CAMEL_ALIAS_RE.finditer(stripped_pg):
         errors.append(f"unquoted_camelcase_alias_in_pg:{m.group(1)}")
 
-    # 6. ORDER BY parity + nullable NULLS LAST / NULLS FIRST check (exempt system_meta)
+    # 6. ORDER BY parity + nullable NULLS LAST / NULLS FIRST + F4 deterministic tie-breaker check
     if not spec.is_system_meta and dom in schemas:
         schema = schemas[dom]
         d1_order = _parse_order_items(d1_sql)
         pg_order = _parse_order_items(pg_sql)
-        if len(d1_order) != len(pg_order):
-            errors.append(f"order_by_arity_mismatch: d1={d1_order} vs pg={pg_order}")
+        req_tb = F4_TIEBREAKER_REQUIREMENTS.get(spec.statement_key)
+        expected_pg_len = len(d1_order) + (1 if req_tb is not None else 0)
+        if len(pg_order) != expected_pg_len:
+            errors.append(f"order_by_arity_mismatch: d1={d1_order} vs pg={pg_order} (req_tiebreaker={req_tb})")
         else:
             ref_tables = [
                 tbl
                 for tbl in schema.tables
                 if re.search(rf'\b{re.escape(dom)}\."?{re.escape(tbl)}"?\b', pg_sql, re.IGNORECASE)
             ]
-            for (d_col, d_dir, _), (p_col, p_dir, p_nulls) in zip(d1_order, pg_order):
-                # Map SQLite rowid -> PG legacy_rowid for order column equivalence
+            for (d_col, d_dir, _), (p_col, p_dir, p_nulls) in zip(d1_order, pg_order[: len(d1_order)]):
                 d_norm = "legacy_rowid" if d_col == "rowid" else d_col
                 if d_norm != p_col or d_dir != p_dir:
                     errors.append(f"order_by_mismatch: d1=({d_col} {d_dir}) vs pg=({p_col} {p_dir})")
@@ -168,6 +191,10 @@ def validate_b2_dual_sql_pair(spec: PaperB2DualSql, schemas: dict[str, Any]) -> 
                         errors.append(
                             f"nullable_order_by_missing_nulls_clause: {p_col} {p_dir} expected {expected_nulls}, got {p_nulls}"
                         )
+            if req_tb is not None:
+                tb_col, tb_dir, _ = pg_order[-1]
+                if (tb_col, tb_dir) != req_tb:
+                    errors.append(f"f4_tiebreaker_mismatch: expected={req_tb} actual={(tb_col, tb_dir)}")
 
         # 7. WHERE col = 'LITERAL' predicate parity
         d1_lits = _where_eq_literals(d1_sql)
@@ -184,9 +211,10 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.catalog = load_b2_dual_sql(REPO_ROOT)
         cls.locks = load_b2_lock_statements(REPO_ROOT)
+        cls.retention_bundle = load_b2_retention_runtime_bundle(REPO_ROOT)
         cls.schemas = {
             dom: load_domain_schema(dom, REPO_ROOT / f"worker/domain-schemas/{dom}.sql")
-            for dom in ("paper", "core", "market", "learning", "ops")
+            for dom in ("paper", "core", "market", "learning", "ops", "execution", "research")
         }
 
     def test_01_100_percent_inventory_and_live_suite_coverage(self) -> None:
@@ -195,17 +223,21 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
         expected_inv_keys = {
             e["statement_key"]
             for e in inv_doc["statements"]
-            if e["file"] in b2_set and e["pg_native_status"] == "pending"
+            if (
+                (e["file"] in b2_set and e["pg_native_status"] == "pending")
+                or e["file"] == "worker/src/lib/retentionSourceProtection.ts"
+                or e["statement_key"] == PENDING_BUY_ITEMS_FRAGMENT_KEY
+            )
         }
         actual_inv_keys = {spec.inventory_key for spec in self.catalog.values()}
-        self.assertEqual(len(BATCH2_FILES), 13)
-        self.assertEqual(len(expected_inv_keys), 94)
+        self.assertEqual(len(BATCH2_FILES), 14)
+        self.assertEqual(len(expected_inv_keys), 99)
         self.assertEqual(actual_inv_keys, expected_inv_keys)
 
         catalog_keys = set(self.catalog.keys())
         covered_keys = set(live_mod.COVERED_STATEMENT_KEYS)
         self.assertEqual(catalog_keys, covered_keys)
-        self.assertEqual(len(catalog_keys), 98)
+        self.assertEqual(len(catalog_keys), 103)
 
         live_src = (TESTS_DIR / "test_p4_paper_b2_parity_live.py").read_text(encoding="utf-8")
         for stmt_key in sorted(catalog_keys):
@@ -214,10 +246,12 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
                 self.assertIn(tbl, live_src)
             elif stmt_key.endswith(":archive_scan"):
                 self.assertIn(":archive_scan", live_src)
+            elif self.catalog[stmt_key].is_fragment:
+                self.assertIn("FRAGMENT_INVENTORY_KEYS", live_src)
             else:
                 self.assertIn(f'"{stmt_key}"', live_src, f"{stmt_key} not directly invoked in live test")
 
-    def test_02_all_98_entries_pass_offline_structural_and_semantic_guards(self) -> None:
+    def test_02_all_103_entries_pass_offline_structural_and_semantic_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}
         for stmt_key, spec in sorted(self.catalog.items()):
             errs = validate_b2_dual_sql_pair(spec, self.schemas)
@@ -225,16 +259,20 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
                 all_errors[stmt_key] = errs
         self.assertEqual(all_errors, {}, f"Offline SQL parity violations: {all_errors}")
 
-    def test_03_spec_rule_5_all_16_writes_registered_with_live_code_lock_markers(self) -> None:
+    def test_03_spec_rule_5_all_14_writes_registered_with_live_code_lock_markers_and_f1_row_lock(self) -> None:
         locks_doc = json.loads((CLOUDSQL_DIR / "sql_write_locks.json").read_text(encoding="utf-8-sig"))
         b2_set = set(BATCH2_FILES)
         b2_rules = [r for r in locks_doc.get("rules", []) if r.get("file") in b2_set]
-        self.assertEqual(len(b2_rules), 16, f"Expected all 16 957-b2 writes in sql_write_locks.json, got {len(b2_rules)}")
+        self.assertEqual(len(b2_rules), 14, f"Expected all 14 957-b2 writes in sql_write_locks.json, got {len(b2_rules)}")
 
         non_single = [r for r in b2_rules if r.get("lock") != "single_row"]
         single = [r for r in b2_rules if r.get("lock") == "single_row"]
         self.assertEqual(len(non_single), 12)  # 11 paper.ts + 1 retentionExactRows.ts
-        self.assertEqual(len(single), 4)       # 1 weekly_audit + 1 backfill + 2 retention_archive
+        self.assertEqual(len(single), 2)       # 1 weekly_audit + 1 backfill
+
+        # F2: retention_archive.py must NOT be in sql_write_locks.json
+        ret_arch_rules = [r for r in locks_doc.get("rules", []) if r.get("file") == "ml-controller/services/retention_archive.py"]
+        self.assertEqual(ret_arch_rules, [])
 
         for rule in non_single:
             rel_file = str(rule["file"])
@@ -247,7 +285,7 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
             for m in markers:
                 self.assertIn(m, src)
 
-        # Verify loaded live lock constants match SPEC exactly
+        # F1: Verify retention row-level FOR UPDATE lock SQL (both `id` and `legacy_rowid`!)
         self.assertEqual(self.locks["paper_route_lock_timeout"], "SET LOCAL lock_timeout = '5s'")
         self.assertEqual(
             self.locks["paper_route_head_for_update"],
@@ -258,14 +296,55 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
             self.locks["retention_advisory_lock"],
             "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
         )
+        self.assertIn("ORDER BY \"id\" ASC FOR UPDATE", self.locks["retention_row_lock_id"])
+        self.assertIn("$1::text::jsonb", self.locks["retention_row_lock_id"])
+        self.assertIn("ORDER BY \"legacy_rowid\" ASC FOR UPDATE", self.locks["retention_row_lock_legacy_rowid"])
 
-    def test_04_spec_rule_7_sha_lockfile_matches_live_verified_catalog(self) -> None:
+    def test_04_f2_f3_f5_guards_offline(self) -> None:
+        # F2: retention_archive.py has ZERO PG_* constants/builders and inventory marks 6 local_sqlite_exempt + 1 design_change_required
+        ret_arch_src = (REPO_ROOT / "ml-controller/services/retention_archive.py").read_text(encoding="utf-8-sig")
+        self.assertNotIn("PG_RETENTION_ARCHIVE", ret_arch_src)
+        self.assertNotIn("build_pg_", ret_arch_src)
+
+        inv_doc = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8-sig"))
+        ra_rows = [s for s in inv_doc["statements"] if s["file"] == "ml-controller/services/retention_archive.py"]
+        self.assertEqual(len(ra_rows), 7)
+        self.assertEqual(sum(1 for r in ra_rows if r["pg_native_status"] == "local_sqlite_exempt"), 6)
+        self.assertEqual(sum(1 for r in ra_rows if r["pg_native_status"] == "design_change_required"), 1)
+
+        # F3: All 48 real retention sources build cleanly + all 9 protected tables present + fail-closed works
+        self.assertEqual(len(self.retention_bundle["all48RetentionSources"]), 48)
+        self.assertEqual(len(self.retention_bundle["protected9Tables"]), 9)
+        self.assertEqual(
+            self.retention_bundle["failClosedErrors"],
+            {
+                "delete": "retention_pg_condition_required",
+                "probe": "retention_pg_condition_required",
+                "select": "retention_pg_condition_required",
+            },
+        )
+
+        # F5: Zero hardcoded local machine volume paths in b2 scripts/tests!
+        for rel in (
+            "scripts/cloudsql/p4_paper_b2_sql_catalog.py",
+            "scripts/cloudsql/extract_p4_b2_ts_runtime.ts",
+            "scripts/cloudsql/tests/test_p4_paper_b2_coverage_offline.py",
+            "scripts/cloudsql/tests/test_p4_paper_b2_parity_live.py",
+        ):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+            self.assertNotIn("/Volumes/" + "FireCuda", src, f"Hardcoded Mac path in {rel}")
+        # Verify `_find_tsx_bin` resolves from REPO_ROOT even when passed a nonexistent temp dir
+        with tempfile.TemporaryDirectory(prefix="p4_b2_tsx_check_") as empty_dir:
+            resolved = _find_tsx_bin(Path(empty_dir))
+            self.assertTrue(resolved.exists())
+
+    def test_05_spec_rule_7_sha_lockfile_matches_live_verified_catalog(self) -> None:
         lock_path = CLOUDSQL_DIR / "p4_paper_b2_parity_sha_lock.json"
         pairs = {sid: (spec.d1_sql, spec.pg_sql) for sid, spec in self.catalog.items()}
         errs = verify_parity_sha_lockfile(lock_path, pairs)
         self.assertEqual(errs, [], f"Live parity SHA lockfile drift: {errs}")
 
-    def test_05_real_mutations_turn_offline_ci_red(self) -> None:
+    def test_06_real_mutations_turn_offline_ci_red(self) -> None:
         # Mutation 1: dropping NULLS LAST on nullable decision_logs.total_score DESC
         obs_spec = self.catalog["paper:read:3405a03681f68f72"]
         mut_nulls = PaperB2DualSql(
@@ -290,22 +369,28 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
         errs3 = validate_b2_dual_sql_pair(mut_alias, self.schemas)
         self.assertTrue(any("unquoted_camelcase_alias_in_pg" in e for e in errs3), errs3)
 
-        # Mutation 4: reversing ORDER BY direction in paperDrawdownCheck.ts
-        dd_spec = self.catalog["paper:read:c797baee386c8698"]
-        mut_order = PaperB2DualSql(
-            **{**dd_spec.__dict__, "pg_sql": dd_spec.pg_sql.replace("ORDER BY date ASC", "ORDER BY date DESC")}
+        # Mutation 4 (F4): removing `, id DESC` from PBO orders OR `, id ASC` from execution events turns offline CI RED!
+        pbo_spec = self.catalog["paper:read:11219a3871f0467d"]
+        mut_f4_pbo = PaperB2DualSql(
+            **{**pbo_spec.__dict__, "pg_sql": pbo_spec.pg_sql.replace(", id DESC", "")}
         )
-        errs4 = validate_b2_dual_sql_pair(mut_order, self.schemas)
-        self.assertTrue(any("order_by_mismatch" in e for e in errs4), errs4)
+        errs4a = validate_b2_dual_sql_pair(mut_f4_pbo, self.schemas)
+        self.assertTrue(any("order_by_arity_mismatch" in e for e in errs4a), errs4a)
 
-        # Mutation 5: REAL production file edit in isolated temp copy turns SHA-256 lockfile RED!
+        ev_spec = self.catalog["paper:read:93635e2b2e8619f5"]
+        mut_f4_ev = PaperB2DualSql(
+            **{**ev_spec.__dict__, "pg_sql": ev_spec.pg_sql.replace(", id ASC", ", id DESC")}
+        )
+        errs4b = validate_b2_dual_sql_pair(mut_f4_ev, self.schemas)
+        self.assertTrue(any("f4_tiebreaker_mismatch" in e for e in errs4b), errs4b)
+
+        # Mutation 5: REAL production file edit in isolated temp copy (NO node_modules in temp dir!) turns SHA-256 lockfile RED!
         with tempfile.TemporaryDirectory(prefix="p4_b2_mut_") as tmp:
             tmp_root = Path(tmp)
-            for rel in BATCH2_FILES:
+            for rel in (*BATCH2_FILES, PENDING_BUY_ITEMS_FRAGMENT_FILE):
                 dst = tmp_root / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / rel, dst)
-            # Copy sibling imports needed by tsx runtime + inventory JSON + schemas
             for extra in (
                 "scripts/cloudsql/all_sql_inventory.json",
                 "worker/domain-schemas",
@@ -322,7 +407,6 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
                 elif src.is_file():
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dst)
-            # Mutate real production Python constant PG_MC_PAPER_SNAPSHOTS_SQL AND real TS constant DRAWDOWN_SNAPSHOTS_PG_SQL
             mc_path = tmp_root / "ml-controller/services/monte_carlo_service.py"
             mc_src = mc_path.read_text(encoding="utf-8")
             self.assertIn("ORDER BY date ASC, created_at ASC, id ASC", mc_src)

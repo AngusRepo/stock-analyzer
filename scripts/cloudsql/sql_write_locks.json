@@ -46,29 +46,21 @@
       "rationale": "Single-row PK-idempotent ON CONFLICT(snapshot_id) DO NOTHING insert into paper.allocation_context_manifests_v1; does not inspect other rows or tables."
     },
     {
-      "file": "ml-controller/services/retention_archive.py",
-      "sql_contains": "INSERT INTO {EXPR} (rowid,{EXPR}) VALUES ({EXPR})",
-      "lock": "single_row",
-      "rationale": "Direct single-row archive restore insert into an isolated archive restore target; does not inspect other rows or tables."
-    },
-    {
-      "file": "ml-controller/services/retention_archive.py",
-      "sql_contains": "INSERT INTO {EXPR} ({projection}) VALUES ({EXPR})",
-      "lock": "single_row",
-      "rationale": "Direct single-row history projection insert into an isolated projection target; does not inspect other rows or tables."
-    },
-    {
       "file": "worker/src/lib/retentionExactRows.ts",
       "sql_contains": "WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)), matched AS MATERIALIZED (",
       "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "row_lock": "SELECT <id|legacy_rowid> FROM <domain>.<table> WHERE <key> IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY <key> ASC FOR UPDATE",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
         "RETENTION_EXACT_DELETE_LOCK_TIMEOUT_PG_SQL",
         "RETENTION_EXACT_DELETE_ADVISORY_LOCK_PG_SQL",
+        "buildExactRetentionDeleteRowLockPg",
+        "rowLockSql",
+        "FOR UPDATE",
         "buildExactRetentionDeletePg"
       ],
-      "rationale": "Multi-row CAS retention delete inspects COUNT(*) across matched/expected CTEs and cross-row eligibilitySql anchors; serialized per (domain, table) via standalone pg_advisory_xact_lock with 5s lock_timeout."
+      "rationale": "Multi-row CAS retention delete inspects COUNT(*) across matched/expected CTEs and cross-row eligibilitySql anchors; serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout) AND standalone row-level SELECT <id|legacy_rowid> ... ORDER BY <key> ASC FOR UPDATE (rowLockSql) before DELETE so PG READ COMMITTED EvalPlanQual cannot delete rows updated concurrently by non-retention writers."
     },
     {
       "file": "worker/src/routes/paper.ts",

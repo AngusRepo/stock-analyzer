@@ -251,7 +251,7 @@ PG_PBO_PAPER_ORDERS_SQL = (
     "FROM paper.paper_orders "
     "WHERE account_id = 1 "
     "AND ($1::text IS NULL OR substr(created_at, 1, 10) <= $2::text) "
-    "ORDER BY created_at ASC"
+    "ORDER BY created_at ASC, id DESC"
 )
 
 

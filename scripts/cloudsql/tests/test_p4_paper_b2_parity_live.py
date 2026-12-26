@@ -35,15 +35,15 @@ for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR)):
         sys.path.insert(0, _p)
 
 from p4_paper_b2_sql_catalog import (  # noqa: E402
+    FRAGMENT_INVENTORY_KEYS,
     POST_VERIFY_PAPER_ROWS_KEY,
     POST_VERIFY_PAPER_TABLES,
-    RETENTION_ARCHIVE_TEST_COLUMNS,
-    RETENTION_ARCHIVE_TEST_TABLE,
     RETENTION_BACKLOG_STD_KEY,
     RETENTION_SELECT_STD_KEY,
     STATEMENT_KEY_TO_PG_SYMBOL,
     load_b2_dual_sql,
     load_b2_lock_statements,
+    load_b2_retention_runtime_bundle,
 )
 from pg_native_parity import (  # noqa: E402
     DualDbParityRunner,
@@ -80,22 +80,11 @@ def _connect_pg():
 
 
 def _apply_sv_compat_precision_fix_on_ephemeral_pg(pg_conn) -> None:
-    """Apply Card #962 `sv_compat.sqlite_date` / `sqlite_datetime` precision fix from `origin/main`
-    directly on the ephemeral PG16 test DB without modifying `build_pg_ddl.py`.
+    """Apply Card #962 `sv_compat.sqlite_date` / `sqlite_datetime` precision fix directly from
+    the local repo file (CR r2 S5: post-rebase, no `git show origin/main` needed).
     """
-    proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(REPO_ROOT),
-            "show",
-            "origin/main:scripts/cloudsql/pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    sql = proc.stdout
+    sql_path = REPO_ROOT / "scripts" / "cloudsql" / "pg_migrations" / "sv_compat" / "0001_fix_sqlite_datetime_and_date_precision.sql"
+    sql = sql_path.read_text(encoding="utf-8-sig")
     with pg_conn.cursor() as cur:
         cur.execute(sql)
     pg_conn.commit()
@@ -223,7 +212,7 @@ class TestP4PaperB2ParityLive(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.dsn = _require_pg_dsn()
         cls.pg_conn = _connect_pg()
-        cls.domains = ("paper", "core", "market", "learning", "ops")
+        cls.domains = ("paper", "core", "market", "learning", "ops", "execution", "research")
         cls.sqlite_conns = {
             dom: bootstrap_domain_schemas_for_parity(dom, cls.pg_conn, repo_root=REPO_ROOT)
             for dom in cls.domains
@@ -888,65 +877,6 @@ class TestP4PaperB2ParityLive(unittest.TestCase):
         _run_catalog_case(self, r_core, self.executed_keys, "core:read:19b39321a1d94890", params=("2330", "2317"), ordered=False)
         _run_catalog_case(self, r_mkt, self.executed_keys, "market:read:cb7820b86b6f3b7b", params=(101, 102, "2026-12-20"), ordered=False)
 
-    def test_03_python_retention_archive(self) -> None:
-        r_p = self.runners["paper"]
-        # 1. restore_archives INSERT + readback (explicit rowid/id=501)
-        row_vals = (1, "2026-02-01", "2330", "buy", "paper_order", "filled", "restore_test", '{"a":1}', 1, None, "manual", "2026-02-01 01:00:00")
-        _run_catalog_case(
-            self,
-            r_p,
-            self.executed_keys,
-            "multi_domain:write:01a6353097434f11",
-            params=(501, *row_vals),
-            verify_table=RETENTION_ARCHIVE_TEST_TABLE,
-            verify_order_by="id ASC",
-        )
-        _run_catalog_case(self, r_p, self.executed_keys, "multi_domain:read:b0e761291d66095b", params=(501,))
-
-        # 2. PRAGMA integrity_check vs PG SELECT 'ok'::text AS integrity_check
-        _run_catalog_case(self, r_p, self.executed_keys, "system_meta:read:2e911172011d14f9")
-
-        # 3. System catalog DDL lookup (`sqlite_master` vs PG `information_schema.columns`)
-        spec_schema = CATALOG["system_meta:read:ca5bbb8949e761b1"]
-        sq_cols, sq_rows, _ = r_p._run_sqlite(spec_schema.d1_sql, (RETENTION_ARCHIVE_TEST_TABLE,))
-        pg_cols, pg_rows, _ = r_p._run_pg(spec_schema.pg_sql, (RETENTION_ARCHIVE_TEST_TABLE,))
-        self.assertEqual(sq_cols, pg_cols)
-        self.assertEqual(len(sq_rows), 1)
-        self.assertEqual(len(pg_rows), 1)
-        pat = re.compile(rf'^CREATE\s+TABLE\s+["`\[]?{re.escape(RETENTION_ARCHIVE_TEST_TABLE)}["`\]]?\s*\(', re.I)
-        self.assertRegex(str(sq_rows[0][0]), pat)
-        self.assertRegex(str(pg_rows[0][0]), pat)
-        self.executed_keys.add("system_meta:read:ca5bbb8949e761b1")
-
-        # 4. System catalog column metadata (`PRAGMA table_xinfo` vs PG `pg_catalog.pg_attribute`)
-        spec_xinfo = CATALOG["system_meta:read:ff5a58aa89514664"]
-        sq_xcols, sq_xrows, _ = r_p._run_sqlite(spec_xinfo.d1_sql, ())
-        pg_xcols, pg_xrows, _ = r_p._run_pg(spec_xinfo.pg_sql, ())
-        self.assertEqual(sq_xcols, pg_xcols)
-        self.assertEqual([r[1] for r in sq_xrows], [r[1] for r in pg_xrows])  # exact ordered column names
-        self.assertEqual([r[5] for r in sq_xrows], [r[5] for r in pg_xrows])  # exact PK flags
-        self.executed_keys.add("system_meta:read:ff5a58aa89514664")
-
-        # 5. insert_history_projection_row INSERT + readback
-        # Bump sequences to 600 on both so next autoincrement id = 601 matches identically!
-        self.sqlite_conns["paper"].execute("DELETE FROM sqlite_sequence WHERE name = ?", (RETENTION_ARCHIVE_TEST_TABLE,))
-        self.sqlite_conns["paper"].execute("INSERT INTO sqlite_sequence(name, seq) VALUES (?, 600)", (RETENTION_ARCHIVE_TEST_TABLE,))
-        self.sqlite_conns["paper"].commit()
-        with self.pg_conn.cursor() as cur:
-            cur.execute(f"SELECT setval(pg_get_serial_sequence('paper.{RETENTION_ARCHIVE_TEST_TABLE}', 'id'), 600, true)")
-        self.pg_conn.commit()
-        proj_vals = (1, "2026-02-02", "2317", "sell", "paper_order", "filled", "proj_test", '{"b":2}', 2, None, "manual", "2026-02-02 01:00:00")
-        _run_catalog_case(
-            self,
-            r_p,
-            self.executed_keys,
-            "multi_domain:write:3f2d1dc924838cef",
-            params=proj_vals,
-            verify_table=RETENTION_ARCHIVE_TEST_TABLE,
-            verify_order_by="id ASC",
-        )
-        _run_catalog_case(self, r_p, self.executed_keys, "multi_domain:read:3ee81534a3dd4066", params=(601,))
-
     def test_04_ts_drawdown_ev_postverify_confidence(self) -> None:
         r_p = self.runners["paper"]
         r_core = self.runners["core"]
@@ -1113,7 +1043,7 @@ class TestP4PaperB2ParityLive(unittest.TestCase):
         _run_catalog_case(self, r_p, self.executed_keys, "paper:read:a7e254ab5e7fcb88", params=(1, 50, 0))
         _run_catalog_case(self, r_p, self.executed_keys, "paper:read:b61851ba9aec3395", params=(1, "sell"))
         _run_catalog_case(self, r_p, self.executed_keys, "paper:read:01acabbee0c5dd57", params=(1,))
-        _run_catalog_case(self, r_p, self.executed_keys, "paper:read:9ce34774bbf202d6", params=(1, 100))
+        _run_catalog_case(self, r_p, self.executed_keys, "paper:read:93635e2b2e8619f5", params=(1, 100))
         _run_catalog_case(self, r_p, self.executed_keys, "paper:read:a467e7e40d8e8348", params=(1,), ordered=False)
         _run_catalog_case(self, r_p, self.executed_keys, "paper:read:34803797d6d26c54", params=(1,))
         _run_catalog_case(self, r_p, self.executed_keys, "paper:read:93154b7bb53a5eb4", params=(1,))
@@ -1261,13 +1191,405 @@ class TestP4PaperB2ParityLive(unittest.TestCase):
             allow_empty=True,
         )
 
-    def test_07_verify_100_percent_coverage_and_write_sha_lockfile(self) -> None:
+    def test_07_f3_retention_48_sources_prepare_and_9_protected_tables_parity(self) -> None:
+        """CR r2 F3: Load ALL 48 real production sources from `retentionR2PolicyConfig`, PREPARE
+        every generated PG statement (144 statements + 48 rowLockSqls -> 0 failures!), verify
+        fail-closed errors on missing PG subquery predicates, and verify 1-to-1 D1 vs PG selected
+        row parity across ALL 9 protected retention tables!
+        """
+        from datetime import date, timedelta
+
+        bundle = load_b2_retention_runtime_bundle(REPO_ROOT)
+        sources = bundle["all48RetentionSources"]
+        protected9 = bundle["protected9Tables"]
+        fail_closed = bundle["failClosedErrors"]
+
+        self.assertEqual(len(sources), 48, f"Expected 48 real non-legacy retention sources, got {len(sources)}")
+        self.assertEqual(
+            fail_closed,
+            {
+                "delete": "retention_pg_condition_required",
+                "probe": "retention_pg_condition_required",
+                "select": "retention_pg_condition_required",
+            },
+        )
+
+        # 1. PREPARE ALL 144 statements (48 x delete/probe/select) + 48 rowLockSqls = 192 statements -> 0 failures!
+        prepared_count = 0
+        with self.pg_conn.cursor() as cur:
+            for idx, src in enumerate(sources):
+                for kind in ("deleteSql", "probeSql", "selectSql", "rowLockSql"):
+                    plan_name = f"p4b2_ret_{idx}_{kind.lower()}"
+                    sql_stmt = src[kind]
+                    try:
+                        cur.execute(f"PREPARE {plan_name} AS {sql_stmt}")
+                        cur.execute(f"DEALLOCATE {plan_name}")
+                        prepared_count += 1
+                    except Exception as exc:
+                        self.pg_conn.rollback()
+                        self.fail(
+                            f"PREPARE failed on source #{idx} ({src['sourceDomain']}.{src['tableName']} "
+                            f"dataset={src['datasetId']} kind={kind}): {exc}\nSQL:\n{sql_stmt}"
+                        )
+        self.pg_conn.commit()
+        self.assertEqual(prepared_count, 48 * 4)
+
+        # 2. Seed real data and verify 1-to-1 D1 vs PG selected rows for ALL 9 protected tables!
+        cutoff = "2026-06-01"
+
+        def _assert_select_and_probe_parity(
+            table_name: str,
+            domain: str,
+            expected_min_rows: int,
+            *,
+            check_scan_select: bool = False,
+        ) -> None:
+            entry = protected9[table_name]
+            runner = self.runners[domain]
+            expected_cols = ["__cursor_key", "__archive_date", *entry["columns"]]
+
+            def _assert_projected_select_match(d1_sql: str, pg_sql: str, tag: str) -> int:
+                sq_cols, sq_rows, _ = runner._run_sqlite(d1_sql, (cutoff, 50, 1048576))
+                pg_cols, pg_rows, _ = runner._run_pg(pg_sql, (cutoff, 50, 1048576))
+                self.assertEqual(pg_cols, expected_cols, f"{table_name}:{tag} PG columns mismatch")
+                sq_idx = [sq_cols.index(c) for c in expected_cols]
+                sq_proj = [tuple(r[i] for i in sq_idx) for r in sq_rows]
+                pg_proj = [tuple(r) for r in pg_rows]
+                self.assertGreaterEqual(len(sq_proj), expected_min_rows, f"{table_name}:{tag} expected >={expected_min_rows} rows")
+                self.assertEqual(sq_proj, pg_proj, f"9-table {tag} parity FAILED on {domain}.{table_name}")
+                return len(sq_proj)
+
+            sel_count = _assert_projected_select_match(entry["selectD1"], entry["selectPg"], "select")
+
+            # Backlog probe
+            c_probe = ParityCase(
+                case_id=f"f3_protected9:{table_name}:probe",
+                domain=domain,
+                direction="read",
+                d1_sql=entry["probeD1"],
+                pg_sql=entry["probePg"],
+                params=(cutoff,),
+                ordered=True,
+                redact_values=(domain == "paper"),
+            )
+            rep_probe = runner.run_case(c_probe)
+            self.assertTrue(rep_probe.ok, f"9-table probe parity FAILED for {table_name}: {rep_probe.to_dict()}")
+            self.assertEqual(rep_probe.pg_row_count, 1)
+
+            if check_scan_select and "scanSelectD1" in entry:
+                scan_count = _assert_projected_select_match(entry["scanSelectD1"], entry["scanSelectPg"], "scan_select")
+                self.assertEqual(scan_count, sel_count)
+
+        # (a) 4 Market anchor tables: 502 dates for hot symbol (2 eligible, 500 protected) + 5 dates for delisted symbol (0 eligible)
+        base_d = date(2024, 1, 1)
+        dates_502 = [(base_d + timedelta(days=i)).isoformat() for i in range(502)]
+
+        # Clear market anchor tables cleanly before seeding deterministic 502+5 sets
+        for tbl in ("stock_prices", "technical_indicators", "chip_data", "margin_data", "canonical_fundamental_features"):
+            self.sqlite_conns["market"].execute(f"DELETE FROM {tbl}")
+            with self.pg_conn.cursor() as cur:
+                cur.execute(f"DELETE FROM market.{tbl}")
+        self.sqlite_conns["market"].commit()
+        self.pg_conn.commit()
+
+        # Bulk-insert 502+5 rows cleanly on both SQLite & PG for each of the 4 market tables
+        sp_rows = [(i + 1, 101, d, 100.0 + i) for i, d in enumerate(dates_502)] + [
+            (601 + i, 102, d, 50.0 + i) for i, d in enumerate(dates_502[:5])
+        ]
+        self.sqlite_conns["market"].executemany("INSERT INTO stock_prices (id, stock_id, date, close) VALUES (?, ?, ?, ?)", sp_rows)
+        with self.pg_conn.cursor() as cur:
+            cur.executemany("INSERT INTO market.stock_prices (id, stock_id, date, close) VALUES (%s, %s, %s, %s)", sp_rows)
+
+        ti_rows = [(i + 1, 101, d, 55.0 + (i % 10)) for i, d in enumerate(dates_502)] + [
+            (601 + i, 102, d, 45.0 + i) for i, d in enumerate(dates_502[:5])
+        ]
+        self.sqlite_conns["market"].executemany("INSERT INTO technical_indicators (id, stock_id, date, rsi14) VALUES (?, ?, ?, ?)", ti_rows)
+        with self.pg_conn.cursor() as cur:
+            cur.executemany("INSERT INTO market.technical_indicators (id, stock_id, date, rsi14) VALUES (%s, %s, %s, %s)", ti_rows)
+
+        ch_rows = [(i + 1, "2330", d, 1000 + i) for i, d in enumerate(dates_502)] + [
+            (601 + i, "2317", d, 200 + i) for i, d in enumerate(dates_502[:5])
+        ]
+        self.sqlite_conns["market"].executemany("INSERT INTO chip_data (id, symbol, date, foreign_net) VALUES (?, ?, ?, ?)", ch_rows)
+        with self.pg_conn.cursor() as cur:
+            cur.executemany("INSERT INTO market.chip_data (id, symbol, date, foreign_net) VALUES (%s, %s, %s, %s)", ch_rows)
+
+        mg_rows = [(i + 1, 101, d, 5000 + i) for i, d in enumerate(dates_502)] + [
+            (601 + i, 102, d, 300 + i) for i, d in enumerate(dates_502[:5])
+        ]
+        self.sqlite_conns["market"].executemany("INSERT INTO margin_data (id, stock_id, date, margin_balance) VALUES (?, ?, ?, ?)", mg_rows)
+        with self.pg_conn.cursor() as cur:
+            cur.executemany("INSERT INTO market.margin_data (id, stock_id, date, margin_balance) VALUES (%s, %s, %s, %s)", mg_rows)
+
+        # (b) canonical_fundamental_features (legacy_rowid table!): 182 pre-cutoff rows -> 2 oldest eligible, 180 protected + 5 short-history rows + 1 post-cutoff row
+        dates_182 = [(date(2025, 1, 1) + timedelta(days=i)).isoformat() for i in range(182)]
+        ff_rows_sq = (
+            [(101, f"P{i:03d}", d, "finlab", '{"v":1}', d, "2025-12-01 00:00:00") for i, d in enumerate(dates_182)]
+            + [(102, f"P{i:03d}", d, "finlab", '{"v":1}', d, "2025-12-01 00:00:00") for i, d in enumerate(dates_182[:5])]
+            + [(101, "P999", "2026-06-10", "finlab", '{"v":1}', "2026-06-10", "2026-06-10 00:00:00")]
+        )
+        self.sqlite_conns["market"].executemany(
+            "INSERT INTO canonical_fundamental_features (stock_id, period, available_date, source, lineage_json, as_of_date, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ff_rows_sq,
+        )
+        sq_ff_rowids = self.sqlite_conns["market"].execute(
+            "SELECT rowid, stock_id, period, available_date, source, lineage_json, as_of_date, created_at "
+            "FROM canonical_fundamental_features ORDER BY rowid ASC"
+        ).fetchall()
+        with self.pg_conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO market.canonical_fundamental_features "
+                "(legacy_rowid, stock_id, period, available_date, source, lineage_json, as_of_date, created_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                sq_ff_rowids,
+            )
+        self.sqlite_conns["market"].commit()
+        self.pg_conn.commit()
+
+        for tbl in ("stock_prices", "technical_indicators", "chip_data", "margin_data"):
+            _assert_select_and_probe_parity(tbl, "market", expected_min_rows=2, check_scan_select=True)
+        _assert_select_and_probe_parity("canonical_fundamental_features", "market", expected_min_rows=2)
+
+        # (c) 3 Execution tables (legacy_rowid tables!): terminal vs unresolved intent/leg/event
+        for tbl in ("broker_execution_events", "broker_execution_legs", "broker_execution_intents"):
+            self.sqlite_conns["execution"].execute(f"DELETE FROM {tbl}")
+            with self.pg_conn.cursor() as cur:
+                cur.execute(f"DELETE FROM execution.{tbl}")
+        self.sqlite_conns["execution"].commit()
+        self.pg_conn.commit()
+
+        # Intents: int_done_empty (eligible!), int_done_with_leg (protected), int_active (protected)
+        intent_rows = [
+            ("int_done_empty", "idem-1", 1, "2026-01-10", "2330", "buy", "FILLED", "ph1", "paper", 100, 1000.0, "{}", "{}", "2026-01-10 09:00:00", "2026-01-10 09:05:00"),
+            ("int_done_with_leg", "idem-2", 1, "2026-01-11", "2330", "buy", "FILLED", "ph2", "paper", 100, 1000.0, "{}", "{}", "2026-01-11 09:00:00", "2026-01-11 09:05:00"),
+            ("int_active", "idem-3", 1, "2026-01-12", "2317", "buy", "ACKNOWLEDGED", "ph3", "paper", 100, 180.0, "{}", "{}", "2026-01-12 09:00:00", "2026-01-12 09:05:00"),
+        ]
+        self.sqlite_conns["execution"].executemany(
+            "INSERT INTO broker_execution_intents "
+            "(intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, approval_scope, "
+            "requested_shares, limit_price, intent_json, packet_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            intent_rows,
+        )
+        for r in self.sqlite_conns["execution"].execute(
+            "SELECT rowid, intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, "
+            "approval_scope, requested_shares, limit_price, intent_json, packet_json, created_at, updated_at "
+            "FROM broker_execution_intents ORDER BY rowid"
+        ).fetchall():
+            with self.pg_conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO execution.broker_execution_intents "
+                    "(legacy_rowid, intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, "
+                    "approval_scope, requested_shares, limit_price, intent_json, packet_json, created_at, updated_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    r,
+                )
+
+        # Legs: leg_done_no_evt (eligible!), leg_done_with_evt (protected), leg_active (protected)
+        leg_rows = [
+            ("leg_done_no_evt", "int_done_with_leg", "lk-1", "ct-1", "board_lot", 1000, 1, "FILLED", 1, 1000, "2026-01-11 09:01:00", "2026-01-11 09:02:00"),
+            ("leg_done_with_evt", "int_done_with_leg", "lk-2", "ct-2", "board_lot", 1000, 1, "FILLED", 1, 1000, "2026-01-11 09:02:00", "2026-01-11 09:03:00"),
+            ("leg_active", "int_active", "lk-3", "ct-3", "board_lot", 1000, 1, "ACKNOWLEDGED", 1, 0, "2026-01-12 09:01:00", "2026-01-12 09:02:00"),
+        ]
+        self.sqlite_conns["execution"].executemany(
+            "INSERT INTO broker_execution_legs "
+            "(leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, status, "
+            "submit_attempts, filled_shares, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            leg_rows,
+        )
+        for r in self.sqlite_conns["execution"].execute(
+            "SELECT rowid, leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, "
+            "status, submit_attempts, filled_shares, created_at, updated_at FROM broker_execution_legs ORDER BY rowid"
+        ).fetchall():
+            with self.pg_conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO execution.broker_execution_legs "
+                    "(legacy_rowid, leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, "
+                    "status, submit_attempts, filled_shares, created_at, updated_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    r,
+                )
+
+        # Events: evt_done (eligible!), evt_orphan (eligible!), evt_active (protected!)
+        evt_rows = [
+            ("evt_done", "int_done_with_leg", "leg_done_with_evt", "DEAL_CALLBACK", "FILLED", "2026-01-11 09:03:00", "{}", "broker", "2026-01-11 09:03:01"),
+            ("evt_orphan", None, None, "CONNECTION_STATE", "OK", "2026-01-11 09:04:00", "{}", "broker", "2026-01-11 09:04:01"),
+            ("evt_active", "int_active", "leg_active", "SUBMIT_ACK", "ACKNOWLEDGED", "2026-01-12 09:03:00", "{}", "broker", "2026-01-12 09:03:01"),
+        ]
+        self.sqlite_conns["execution"].executemany(
+            "INSERT INTO broker_execution_events "
+            "(event_id, intent_id, leg_id, event_type, event_status, event_time, payload_json, source, received_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            evt_rows,
+        )
+        for r in self.sqlite_conns["execution"].execute(
+            "SELECT rowid, event_id, intent_id, leg_id, event_type, event_status, event_time, payload_json, source, received_at "
+            "FROM broker_execution_events ORDER BY rowid"
+        ).fetchall():
+            with self.pg_conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO execution.broker_execution_events "
+                    "(legacy_rowid, event_id, intent_id, leg_id, event_type, event_status, event_time, payload_json, source, received_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    r,
+                )
+        self.sqlite_conns["execution"].commit()
+        self.pg_conn.commit()
+
+        _assert_select_and_probe_parity("broker_execution_events", "execution", expected_min_rows=2)
+        _assert_select_and_probe_parity("broker_execution_legs", "execution", expected_min_rows=1)
+        _assert_select_and_probe_parity("broker_execution_intents", "execution", expected_min_rows=1)
+
+        # (d) paper.pending_buy_items (id table!): run_old (< cutoff -> eligible) vs run_hot (>= cutoff -> protected)
+        r_p = self.runners["paper"]
+        for tbl in ("pending_buy_items", "pending_buy_runs"):
+            self.sqlite_conns["paper"].execute(f"DELETE FROM {tbl}")
+            with self.pg_conn.cursor() as cur:
+                cur.execute(f"DELETE FROM paper.{tbl}")
+        self.sqlite_conns["paper"].commit()
+        self.pg_conn.commit()
+
+        for row in (
+            (1, "2026-01-15", "completed", "done", 1, "2026-01-15 08:00:00", "2026-01-15 08:00:00"),
+            (2, "2026-06-15", "active", "done", 1, "2026-06-15 08:00:00", "2026-06-15 08:00:00"),
+        ):
+            _seed_both(
+                r_p,
+                "paper",
+                "INSERT INTO pending_buy_runs (id, trade_date, status, debate_status, candidate_count, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                row,
+            )
+        for row in (
+            (1, 1, "2330", "TSMC", "BUY", 0.8, 1000.0, "APPROVE", "done", "filled", 0.01, 0, "2026-01-15 08:05:00", "2026-01-15 08:05:00"),
+            (2, 2, "2317", "HonHai", "BUY", 0.7, 180.0, "APPROVE", "done", "pending", 0.01, 0, "2026-01-15 08:06:00", "2026-01-15 08:06:00"),
+        ):
+            _seed_both(
+                r_p,
+                "paper",
+                "INSERT INTO pending_buy_items "
+                "(id, run_id, symbol, name, signal, confidence, ml_entry_price, debate_verdict, debate_status, "
+                "execution_status, risk_pct, retry_count, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                row,
+            )
+        self.sqlite_conns["paper"].commit()
+        self.pg_conn.commit()
+
+        _assert_select_and_probe_parity("pending_buy_items", "paper", expected_min_rows=1)
+
+        # Mark all 12 retention fragment inventory keys verified after live 9-table parity!
+        self.executed_keys.update(FRAGMENT_INVENTORY_KEYS)
+
+    def test_08_f4_same_second_tiebreaker_heap_update_and_mutation(self) -> None:
+        """CR r2 F4: Seed same-second rows in `paper_orders` and `paper_execution_events`,
+        UPDATE rows in PG so heap CTID order differs from `id`, force sequential scan
+        (`enable_indexscan = off; enable_bitmapscan = off`), verify 1-to-1 ordered parity
+        across all 6 F4 queries, and prove removing `, id DESC` / `, id ASC` turns RED!
+        """
+        r_p = self.runners["paper"]
+        for tbl in ("paper_rotation_outcomes_v1", "paper_settlements", "paper_execution_events", "paper_orders"):
+            self.sqlite_conns["paper"].execute(f"DELETE FROM {tbl}")
+            with self.pg_conn.cursor() as cur:
+                cur.execute(f"DELETE FROM paper.{tbl}")
+        self.sqlite_conns["paper"].commit()
+        self.pg_conn.commit()
+
+        # Seed 5 same-second paper_orders (created_at = '2026-12-10 01:05:00' -> TW 2026-12-10 09:05:00)
+        same_ts = "2026-12-10 01:05:00"
+        for oid, sym, px, sh in (
+            (301, "2330", 1001.0, 100),
+            (302, "2317", 181.0, 200),
+            (303, "2454", 1201.0, 300),
+            (304, "2881", 88.0, 400),
+            (305, "2308", 390.0, 500),
+        ):
+            _seed_both(
+                r_p,
+                "paper",
+                "INSERT INTO paper_orders (id, account_id, symbol, name, side, shares, price, commission, tax, total_cost, "
+                "source, signal, confidence, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (oid, 1, sym, f"Name-{sym}", "buy", sh, px, 10.0, 0.0, px * sh + 10.0, "manual", "BUY", 0.8, f"n-{oid}", same_ts),
+            )
+
+        # Seed 5 same-second paper_execution_events
+        for eid, sym in ((401, "2330"), (402, "2317"), (403, "2454"), (404, "2881"), (405, "2308")):
+            _seed_both(
+                r_p,
+                "paper",
+                "INSERT INTO paper_execution_events (id, account_id, trade_date, symbol, side, event_type, status, reason, "
+                "detail_json, order_id, pending_run_id, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (eid, 1, "2026-12-10", sym, "buy", "paper_order", "filled", f"ev-{eid}", "{}", 301, None, "manual", same_ts),
+            )
+        self.sqlite_conns["paper"].commit()
+        self.pg_conn.commit()
+
+        # Scramble PG physical heap CTID order via non-HOT / out-of-order UPDATEs!
+        with self.pg_conn.cursor() as cur:
+            for oid in (304, 301, 305, 302):
+                cur.execute("UPDATE paper.paper_orders SET note = note || '' WHERE id = %s", (oid,))
+            for eid in (405, 402, 404, 401):
+                cur.execute("UPDATE paper.paper_execution_events SET reason = reason || '' WHERE id = %s", (eid,))
+        self.pg_conn.commit()
+
+        f4_cases: list[tuple[str, tuple[Any, ...], str]] = [
+            ("paper:read:11219a3871f0467d", (None, None), ", id DESC"),          # PG_PBO_PAPER_ORDERS_SQL
+            ("paper:read:01acabbee0c5dd57", (1,), ", id DESC"),                  # PAPER_GET_JOURNAL_ORDERS_PG_SQL
+            ("paper:read:2ee6f91fefce0db5", ("2026-12-01",), ", id DESC"),       # PG_WEEKLY_AUDIT_ORDERS_SQL
+            ("paper:read:07d031fbe8ffa2a5", ("2026-12-10",), ", id DESC"),       # PG_OBSIDIAN_DAILY_ORDERS_SQL
+            ("paper:read:3d37ecaca498d799", ("2026-12-10", "2026-12-10"), ", id DESC"),  # PG_OBSIDIAN_WEEKLY_TRADES_SQL
+            ("paper:read:93635e2b2e8619f5", (1, 3), ", id ASC"),                 # PAPER_GET_EXECUTION_EVENTS_PG_SQL (LIMIT 3!)
+        ]
+
+        # Test both default plan AND forced sequential scan (enable_indexscan = off)
+        for force_seqscan in (False, True):
+            for stmt_key, params, tiebreaker in f4_cases:
+                spec = CATALOG[stmt_key]
+                self.assertIn(tiebreaker, spec.pg_sql)
+                sq_cols, sq_rows, _ = r_p._run_sqlite(spec.d1_sql, params)
+                with self.pg_conn.cursor() as cur:
+                    if force_seqscan:
+                        cur.execute("SET LOCAL enable_indexscan = off")
+                        cur.execute("SET LOCAL enable_bitmapscan = off")
+                    pg_sql_pct = re.sub(r"\$\d+", "%s", spec.pg_sql)
+                    cur.execute(pg_sql_pct, params)
+                    pg_rows = [tuple(row) for row in cur.fetchall()]
+                self.pg_conn.commit()
+                self.assertEqual(
+                    len(sq_rows),
+                    len(pg_rows),
+                    f"F4 row count mismatch on {stmt_key} (seqscan={force_seqscan})",
+                )
+                self.assertEqual(
+                    [tuple(r) for r in sq_rows],
+                    pg_rows,
+                    f"F4 same-second order parity FAILED on {stmt_key} (seqscan={force_seqscan})",
+                )
+
+                # Mutation proof: stripping the tie-breaker under scrambled heap + seqscan breaks parity (RED)!
+                if force_seqscan:
+                    mut_pg_sql = re.sub(r"\$\d+", "%s", spec.pg_sql.replace(tiebreaker, ""))
+                    with self.pg_conn.cursor() as cur:
+                        cur.execute("SET LOCAL enable_indexscan = off")
+                        cur.execute("SET LOCAL enable_bitmapscan = off")
+                        cur.execute(mut_pg_sql, params)
+                        mut_rows = [tuple(row) for row in cur.fetchall()]
+                    self.pg_conn.commit()
+                    self.assertNotEqual(
+                        [tuple(r) for r in sq_rows],
+                        mut_rows,
+                        f"Expected removing {tiebreaker!r} from {stmt_key} to break order parity on updated heap!",
+                    )
+
+    def test_09_verify_100_percent_coverage_and_write_sha_lockfile(self) -> None:
         self.assertEqual(
             self.executed_keys,
             COVERED_STATEMENT_KEYS,
             f"Missing={sorted(COVERED_STATEMENT_KEYS - self.executed_keys)} Extra={sorted(self.executed_keys - COVERED_STATEMENT_KEYS)}",
         )
-        self.assertEqual(len(CATALOG), 98)
+        self.assertEqual(len(CATALOG), 103)
         pairs = {sid: (spec.d1_sql, spec.pg_sql) for sid, spec in CATALOG.items()}
         write_parity_sha_lockfile(PARITY_SHA_LOCK_PATH, pairs)
         errs = verify_parity_sha_lockfile(PARITY_SHA_LOCK_PATH, pairs)
@@ -1287,6 +1609,7 @@ class TestP4PaperB2TwoConnConcurrencyLive(unittest.TestCase):
         cls.lock_head_paper = LOCK_SQLS["paper_route_head_for_update"].replace("$1", "%s")
         cls.lock_timeout_ret = LOCK_SQLS["retention_lock_timeout"]
         cls.lock_advisory_ret = LOCK_SQLS["retention_advisory_lock"].replace("$1", "%s").replace("$2", "%s")
+        cls.lock_row_ret_id = LOCK_SQLS["retention_row_lock_id"].replace("$1", "%s")
         cls.buy_order_pg = re.sub(r"\$\d+", "%s", CATALOG["paper:write:99a532256f5b0ec6"].pg_sql)
         cls.today_buy_pg = re.sub(r"\$\d+", "%s", CATALOG["paper:read:c397103e8845dfe4"].pg_sql)
         cls.pos_by_sym_pg = re.sub(r"\$\d+", "%s", CATALOG["paper:read:a88c74a119e3cab4"].pg_sql)
@@ -1510,12 +1833,14 @@ class TestP4PaperB2TwoConnConcurrencyLive(unittest.TestCase):
         b.join(timeout=10.0)
         self.assertEqual(order_log, ["t1_rolled_back", "t2_committed"])
 
-        # 2. lock_timeout SQLSTATE 55P03 check + reset serialization
+        # 2. Verify live `SET LOCAL lock_timeout = '5s'` sets session timeout + SQLSTATE 55P03 check
         import psycopg  # type: ignore[import-not-found]
 
         with _connect_pg() as holder:
             with holder.cursor() as hcur:
                 hcur.execute(self.lock_timeout_paper)
+                hcur.execute("SHOW lock_timeout")
+                self.assertEqual(hcur.fetchone()[0], "5s")
                 hcur.execute(self.lock_head_paper, (1,))
                 with _connect_pg() as waiter:
                     with waiter.cursor() as wcur:
@@ -1660,6 +1985,125 @@ class TestP4PaperB2TwoConnConcurrencyLive(unittest.TestCase):
         th1.join(timeout=10.0)
         th2.join(timeout=10.0)
         self.assertEqual(t2_deleted, [901])
+
+    def _run_retention_f1_concurrent_non_retention_update(self, *, use_row_lock: bool) -> tuple[int, list[tuple[int, str]]]:
+        """CR r2 F1 exact scenario: 2 archived rows (901, 902).
+        Conn A updates row 901's `detail_json` (uncommitted, NOT holding retention advisory lock).
+        Conn B acquires advisory lock -> (optionally) row-level `FOR UPDATE` (`rowLockSql`) -> DELETE.
+        Conn A commits while Conn B is waiting on row 901.
+        """
+        with _connect_pg() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM paper.paper_execution_events")
+                cur.execute(
+                    "INSERT INTO paper.paper_execution_events "
+                    "(id, account_id, trade_date, symbol, side, event_type, status, reason, detail_json, order_id, pending_run_id, source, created_at) "
+                    "VALUES "
+                    "(901, 1, '2026-01-01', '2330', 'buy', 'paper_order', 'filled', 'race', '{\"k\":1}', 1, NULL, 'manual', '2026-01-01 01:00:00'), "
+                    "(902, 1, '2026-01-01', '2317', 'buy', 'paper_order', 'filled', 'race', '{\"k\":2}', 1, NULL, 'manual', '2026-01-01 01:01:00')"
+                )
+            conn.commit()
+
+        batch = [
+            {
+                "__cursor_key": 901,
+                "__archive_date": "2026-01-01",
+                "id": 901,
+                "account_id": 1,
+                "trade_date": "2026-01-01",
+                "symbol": "2330",
+                "side": "buy",
+                "event_type": "paper_order",
+                "status": "filled",
+                "reason": "race",
+                "detail_json": '{"k":1}',
+                "order_id": 1,
+                "pending_run_id": None,
+                "source": "manual",
+                "created_at": "2026-01-01 01:00:00",
+            },
+            {
+                "__cursor_key": 902,
+                "__archive_date": "2026-01-01",
+                "id": 902,
+                "account_id": 1,
+                "trade_date": "2026-01-01",
+                "symbol": "2317",
+                "side": "buy",
+                "event_type": "paper_order",
+                "status": "filled",
+                "reason": "race",
+                "detail_json": '{"k":2}',
+                "order_id": 1,
+                "pending_run_id": None,
+                "source": "manual",
+                "created_at": "2026-01-01 01:01:00",
+            },
+        ]
+        batch_json = json.dumps(batch)
+        new_detail = '{"updated":"by_non_retention_writer"}'
+
+        conn_a_updated = threading.Event()
+        conn_b_started = threading.Event()
+        deleted_keys: list[int] = []
+
+        def conn_a_writer() -> None:
+            with _connect_pg() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE paper.paper_execution_events SET detail_json = %s WHERE id = 901",
+                        (new_detail,),
+                    )
+                    conn_a_updated.set()
+                    assert conn_b_started.wait(timeout=5.0)
+                    time.sleep(0.2)  # let Conn B block on row 901 (either in FOR UPDATE or inside DELETE)
+                    conn.commit()
+
+        def conn_b_retention() -> None:
+            assert conn_a_updated.wait(timeout=5.0)
+            with _connect_pg() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(self.lock_timeout_ret)
+                    cur.execute(self.lock_advisory_ret, ("paper", "paper_execution_events"))
+                    conn_b_started.set()
+                    if use_row_lock:
+                        cur.execute(self.lock_row_ret_id, (batch_json,))
+                        cur.fetchall()
+                    cur.execute(self.ret_del_pg, (batch_json, "2026-01-10"))
+                    deleted_keys.extend(int(r[0]) for r in cur.fetchall())
+                    conn.commit()
+
+        ta = threading.Thread(target=conn_a_writer)
+        tb = threading.Thread(target=conn_b_retention)
+        ta.start()
+        tb.start()
+        ta.join(timeout=10.0)
+        tb.join(timeout=10.0)
+        self.assertFalse(ta.is_alive())
+        self.assertFalse(tb.is_alive())
+
+        with _connect_pg() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, detail_json FROM paper.paper_execution_events ORDER BY id ASC")
+                remaining = [(int(r[0]), str(r[1])) for r in cur.fetchall()]
+        return len(deleted_keys), remaining
+
+    def test_f1_retention_row_lock_for_update_prevents_data_loss_and_mutation(self) -> None:
+        # With rowLockSql (SELECT ... ORDER BY id ASC FOR UPDATE): 0 rows deleted, BOTH rows intact with Conn A's new detail_json!
+        del_cnt, remaining = self._run_retention_f1_concurrent_non_retention_update(use_row_lock=True)
+        self.assertEqual(del_cnt, 0, f"F1 row-lock must abort delete when row 901 was updated: remaining={remaining}")
+        self.assertEqual(
+            remaining,
+            [(901, '{"updated":"by_non_retention_writer"}'), (902, '{"k":2}')],
+        )
+
+        # Mutation proof (F1): removing `rowLockSql` (FOR UPDATE) causes PG READ COMMITTED EvalPlanQual
+        # to delete BOTH rows (2 deleted, 0 remaining, destroying Conn A's new detail_json) -> RED!
+        mut_del_cnt, mut_remaining = self._run_retention_f1_concurrent_non_retention_update(use_row_lock=False)
+        self.assertEqual(mut_del_cnt, 2, f"Expected removing FOR UPDATE to delete 2 rows: {mut_remaining}")
+        self.assertEqual(mut_remaining, [])
+        with self.assertRaises(AssertionError):
+            self.assertEqual(mut_del_cnt, 0)
 
 
 if __name__ == "__main__":

@@ -289,7 +289,7 @@ PG_OBSIDIAN_DAILY_ORDERS_SQL = (
     "SELECT * FROM paper.paper_orders "
     "WHERE account_id = 1 "
     "AND substr(sv_compat.sqlite_datetime(created_at, '+8 hours'), 1, 10) = $1 "
-    "ORDER BY created_at ASC"
+    "ORDER BY created_at ASC, id DESC"
 )
 PG_OBSIDIAN_POSITIONS_SQL = (
     "SELECT symbol, name, shares, avg_cost, entry_price "
@@ -311,7 +311,7 @@ PG_OBSIDIAN_WEEKLY_TRADES_SQL = (
     "WHERE account_id = 1 "
     "AND substr(sv_compat.sqlite_datetime(created_at, '+8 hours'), 1, 10) >= $1 "
     "AND substr(sv_compat.sqlite_datetime(created_at, '+8 hours'), 1, 10) <= $2 "
-    "ORDER BY created_at ASC"
+    "ORDER BY created_at ASC, id DESC"
 )
 
 class ObsidianWriter:

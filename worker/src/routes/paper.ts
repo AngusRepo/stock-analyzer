@@ -114,13 +114,19 @@ const ACCOUNT_ID = 1
 
 // Card #957 (P4 paper Batch 2): PG-native SQL constants, builders, and concurrency lock contract
 // (additive only; D1 runtime untouched).
-// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4):
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
 // ALL 11 Paper route writes (POST /buy, POST /sell, POST /reset) touch `paper_orders`,
 // `paper_positions`, `paper_settlements`, `paper_accounts`, or `paper_daily_snapshots`.
-// Every PG transaction executing ANY of these writes MUST first run
-// `PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL` and `PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL` as standalone
-// first statements so manual orders and resets serialize cleanly with L4 plan swaps,
-// pending-buy registration, and intraday exit writers.
+// Every PG transaction executing ANY of these writes MUST:
+//   1. First run `PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL` and `PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL`
+//      as standalone first statements inside the same PG transaction so manual orders and
+//      resets serialize cleanly with L4 plan swaps, pending-buy registration, and intraday exits.
+//   2. Fail closed and abort the transaction if `PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL` returns 0 rows.
+//   3. Re-read available cash (`PAPER_GET_ACCOUNT_CASH_PG_SQL`), daily buy total/order count
+//      (`PAPER_GET_TODAY_BUY_TOTAL_PG_SQL`), and current holdings (`PAPER_GET_POSITION_SHARES_COST_PG_SQL`
+//      / `PAPER_GET_POSITION_BY_SYMBOL_PG_SQL`) INSIDE the locked transaction AFTER acquiring
+//      `FOR UPDATE`, and compute new shares/avg_cost/remaining cash from those locked reads
+//      (never reuse pre-lock reads or batch writes with stale values).
 export const PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
 export const PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL =
@@ -288,7 +294,7 @@ export function buildPaperPendingBuyPerModelPredictionsPgSql(keyCount: number): 
                  ON p.prediction_date = keys.prediction_date
                 AND p.stock_id = keys.stock_id
               WHERE p.model_name != 'ensemble'
-                AND p.model_name NOT LIKE '%::challenger'
+                AND p.model_name NOT ILIKE '%::challenger'
            )
       SELECT stock_id, prediction_date, model_name, signal_raw, direction_accuracy, forecast_data
         FROM ranked
@@ -365,10 +371,10 @@ export const PAPER_GET_REALIZED_SELLS_PG_SQL =
 
 export const PAPER_GET_JOURNAL_ORDERS_PG_SQL =
   'SELECT symbol, side, price, shares, commission, tax, note, created_at ' +
-  'FROM paper.paper_orders WHERE account_id = $1 ORDER BY created_at ASC'
+  'FROM paper.paper_orders WHERE account_id = $1 ORDER BY created_at ASC, id DESC'
 
 export const PAPER_GET_EXECUTION_EVENTS_PG_SQL =
-  'SELECT * FROM paper.paper_execution_events WHERE account_id = $1 ORDER BY created_at DESC LIMIT $2'
+  'SELECT * FROM paper.paper_execution_events WHERE account_id = $1 ORDER BY created_at DESC, id ASC LIMIT $2'
 
 export const PAPER_GET_HELD_SYMBOLS_PG_SQL =
   'SELECT symbol FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'

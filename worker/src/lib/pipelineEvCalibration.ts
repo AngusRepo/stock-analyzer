@@ -332,13 +332,13 @@ export const EV_CALIBRATION_PLANS_PG_SQL = `
 export const EV_CALIBRATION_R33_PLANS_PG_SQL = `
   SELECT plan_id
     FROM paper.l4_portfolio_plans_v1
-   WHERE plan_id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb) AS j(value))
+   WHERE plan_id IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS j(value))
      AND substr(sv_compat.json_extract(payload_json, '$.strategy_mode'), 1, ${R33_STRATEGY_MODE_PREFIX.length}) = $2`
 
 export const EV_CALIBRATION_MATURITY_PG_SQL = `
   SELECT signal_date, entry_date, exit_date, status
     FROM ops.price_horizon_projection_status
-   WHERE signal_date IN (SELECT value FROM jsonb_array_elements_text($1::jsonb) AS j(value))`
+   WHERE signal_date IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS j(value))`
 
 export const EV_CALIBRATION_TARGETS_PG_SQL = `
   SELECT p.plan_id, t.key AS symbol,
@@ -355,21 +355,21 @@ export const EV_CALIBRATION_TARGETS_PG_SQL = `
            THEN (p.payload_json::jsonb) -> 'targets'
            ELSE '{}'::jsonb END
     ) AS t(key, value)
-   WHERE p.plan_id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb) AS j(value))
+   WHERE p.plan_id IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS j(value))
      AND substr(sv_compat.json_extract(p.payload_json, '$.strategy_mode'), 1, ${R33_STRATEGY_MODE_PREFIX.length}) = $2
      AND (t.value #>> '{r33,role}') = 'pool'`
 
 export const EV_CALIBRATION_STOCK_IDS_PG_SQL = `
   SELECT id, symbol
     FROM core.stocks
-   WHERE symbol IN (SELECT value FROM jsonb_array_elements_text($1::jsonb) AS j(value))`
+   WHERE symbol IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS j(value))`
 
 export const EV_CALIBRATION_LABELS_PG_SQL = `
   SELECT stock_id,
          ((exit_raw_close * exit_adjustment_factor) / (entry_raw_open * entry_adjustment_factor) - 1.0::double precision)::double precision AS gross_return
     FROM learning.price_horizon_labels_v1
    WHERE price_date = $1
-     AND stock_id IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::jsonb) AS j(value))`
+     AND stock_id IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::text::jsonb) AS j(value))`
 
 type PlanRow = { plan_id: string; signal_date: string; created_at: string }
 

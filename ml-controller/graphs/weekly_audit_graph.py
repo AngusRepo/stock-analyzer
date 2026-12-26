@@ -161,7 +161,7 @@ PG_WEEKLY_AUDIT_ORDERS_SQL = (
     "SELECT side, symbol, price, shares, note, created_at "
     "FROM paper.paper_orders "
     "WHERE account_id = 1 AND created_at >= $1 "
-    "ORDER BY created_at ASC"
+    "ORDER BY created_at ASC, id DESC"
 )
 
 PG_WEEKLY_AUDIT_DECISIONS_SQL = (

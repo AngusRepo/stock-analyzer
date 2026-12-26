@@ -1,5 +1,28 @@
 /** Compare archived values and delete the entire batch in one SQLite statement. */
 import type { RetentionArchiveSource } from './retentionArchiveOnly'
+import {
+  recentMarketRowsArchiveDateBound,
+  recentMarketRowsArchiveDateBoundPg,
+  recentMarketRowsArchiveScan,
+  recentMarketRowsArchiveScanPg,
+  recentMarketRowsScan,
+  recentMarketRowsScanPg,
+} from './retentionMarketScan'
+import {
+  EXECUTION_EVENT_ELIGIBILITY,
+  EXECUTION_EVENT_ELIGIBILITY_PG,
+  EXECUTION_INTENT_ELIGIBILITY,
+  EXECUTION_INTENT_ELIGIBILITY_PG,
+  EXECUTION_LEG_ELIGIBILITY,
+  EXECUTION_LEG_ELIGIBILITY_PG,
+  fundamentalAnchorEligibility,
+  fundamentalAnchorEligibilityPg,
+  fundamentalAnchorScanEligibility,
+  fundamentalAnchorScanEligibilityPg,
+  pendingBuyItemsEligibilityPg,
+  recentMarketRows,
+  recentMarketRowsPg,
+} from './retentionSourceProtection'
 
 function identifier(value: string): string {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) throw new Error('retention_identifier_invalid')
@@ -141,18 +164,92 @@ export function buildBoundedRetentionSelect(source: RetentionArchiveSource, colu
 }
 
 // Card #957 (P4 paper Batch 2): PG-native SQL lock contract & builders (additive only; D1 runtime untouched).
-// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4):
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + CR r2 F1):
 // PG transactions executing `buildExactRetentionDeletePg` inspect multi-row counts (`COUNT(*)`)
-// and cross-row eligibility anchors (`eligibilitySql`). They MUST first execute
-// `RETENTION_EXACT_DELETE_LOCK_TIMEOUT_PG_SQL` and `RETENTION_EXACT_DELETE_ADVISORY_LOCK_PG_SQL`
-// (parameterized on `(sourceDomain, deleteTable)`) as standalone first statements inside the
-// same PG transaction so concurrent retention drains on the same `(domain, table)` serialize cleanly.
+// and cross-row eligibility anchors (`eligibilitySql`). Under PG READ COMMITTED EvalPlanQual,
+// an advisory lock alone does NOT stop non-retention writers (e.g. `paperExitTasks.ts`,
+// `verify_service.py`) from concurrently updating a row's content between `matched` evaluation
+// and `DELETE`. Therefore every PG transaction executing `buildExactRetentionDeletePg` MUST run:
+//   1. `RETENTION_EXACT_DELETE_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)
+//   2. `RETENTION_EXACT_DELETE_ADVISORY_LOCK_PG_SQL` (parameterized on `(sourceDomain, deleteTable)`)
+//   3. `rowLockSql` (`buildExactRetentionDeleteRowLockPg(...)`: `SELECT <id|legacy_rowid> FROM <domain>.<table>
+//      WHERE <key> IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value))
+//      ORDER BY <key> ASC FOR UPDATE`)
+// as standalone statements inside the SAME PG transaction BEFORE executing `sql` (`DELETE`).
 export const RETENTION_EXACT_DELETE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
 export const RETENTION_EXACT_DELETE_ADVISORY_LOCK_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
 
 const PG_ALLOWED_DOMAINS = new Set(['core', 'market', 'learning', 'ops', 'execution', 'paper', 'research'])
+
+// Exact PG row-key column (`id` for INTEGER PRIMARY KEY / rowid-alias tables, `legacy_rowid` otherwise)
+// for all 48 non-legacy production retention sources in `retentionR2PolicyConfig`.
+export const PG_RETENTION_KEY_COLUMN_BY_TABLE: Readonly<Record<string, 'id' | 'legacy_rowid'>> = {
+  // market
+  stock_prices: 'id',
+  technical_indicators: 'id',
+  chip_data: 'id',
+  margin_data: 'id',
+  sector_flow: 'id',
+  sector_flow_stocks: 'id',
+  stock_theme_features: 'id',
+  theme_signals: 'id',
+  canonical_broker_rank_daily: 'legacy_rowid',
+  canonical_fundamental_features: 'legacy_rowid',
+  canonical_futures_daily: 'legacy_rowid',
+  canonical_institutional_amount_daily: 'legacy_rowid',
+  canonical_regime_context_daily: 'legacy_rowid',
+  market_trading_sessions: 'legacy_rowid',
+  // learning
+  predictions: 'id',
+  s12_replay_trade_outcomes: 'id',
+  s12_structure_snapshots: 'id',
+  canonical_selection_labels_v4: 'legacy_rowid',
+  canonical_selection_outcomes_v1: 'legacy_rowid',
+  dataset_snapshots: 'legacy_rowid',
+  meta_shadow_decisions: 'legacy_rowid',
+  persona_opinions: 'legacy_rowid',
+  pit_factor_shadow_daily_v1: 'legacy_rowid',
+  price_horizon_label_rejections_v1: 'legacy_rowid',
+  price_horizon_labels_v1: 'legacy_rowid',
+  price_horizon_labels_v2: 'legacy_rowid',
+  selection_reference_snapshots_v1: 'legacy_rowid',
+  strategy_candidate_contexts: 'legacy_rowid',
+  strategy_decision_log: 'legacy_rowid',
+  strategy_label_matrix_v4: 'legacy_rowid',
+  // ops
+  screener_funnel_items: 'id',
+  price_horizon_projection_runs: 'legacy_rowid',
+  // execution
+  broker_execution_events: 'legacy_rowid',
+  broker_execution_legs: 'legacy_rowid',
+  broker_execution_intents: 'legacy_rowid',
+  // paper
+  exit_shadow_log: 'id',
+  paper_decision_attribution: 'id',
+  paper_execution_events: 'id',
+  pending_buy_filter_audit: 'id',
+  pending_buy_items: 'id',
+  pending_buy_runs: 'id',
+  // research
+  backtest_results: 'id',
+  monte_carlo_results: 'id',
+  pbo_results: 'id',
+  analysis_runs: 'legacy_rowid',
+  pbo_attempt_receipts: 'legacy_rowid',
+  strategy_mining_runs: 'legacy_rowid',
+}
+
+const MARKET_ANCHOR_KEY_BY_TABLE: Readonly<Record<string, 'stock_id' | 'symbol'>> = {
+  stock_prices: 'stock_id',
+  technical_indicators: 'stock_id',
+  chip_data: 'symbol',
+  margin_data: 'stock_id',
+}
+
+const NON_TRIVIAL_D1_PREDICATE_RE = /\b(?:SELECT|EXISTS|FROM|JOIN|WITH|INDEXED\s+BY)\b|(?<!legacy_)\browid\b|\+[A-Za-z_][A-Za-z0-9_]*\./i
+const FORBIDDEN_PG_PREDICATE_RE = /\bINDEXED\s+BY\b|(?<!legacy_)\browid\b|\+[A-Za-z_][A-Za-z0-9_]*\./i
 
 export interface PgRetentionSourceOptions {
   /** PG schema name matching `source.sourceDomain`. */
@@ -179,8 +276,15 @@ function resolvePgDomain(source: RetentionArchiveSource, opts?: PgRetentionSourc
   return dom
 }
 
-function resolvePgKeyColumn(opts?: PgRetentionSourceOptions): 'id' | 'legacy_rowid' {
-  const col = opts?.pgKeyColumn ?? 'id'
+function resolveSourceTableName(source: RetentionArchiveSource): string | undefined {
+  if (source.deleteTable) return source.deleteTable
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(source.fromSql) ? source.fromSql : undefined
+}
+
+function resolvePgKeyColumn(source: RetentionArchiveSource, opts?: PgRetentionSourceOptions): 'id' | 'legacy_rowid' {
+  const tableName = resolveSourceTableName(source)
+  const inferred = tableName ? PG_RETENTION_KEY_COLUMN_BY_TABLE[tableName] : undefined
+  const col = opts?.pgKeyColumn ?? inferred
   if (col !== 'id' && col !== 'legacy_rowid') throw new Error('retention_pg_key_column_invalid')
   return col
 }
@@ -195,37 +299,175 @@ function qualifySimpleTableRef(expr: string, tableName: string, domain: string):
     .replace(new RegExp(`^${quoted}$`), qualified)
 }
 
+function parseRecentMarketCount(sql: string): number {
+  const m = sql.match(/\bOFFSET\s+(\d+)\b/i)
+  return m ? Number(m[1]) + 1 : 500
+}
+
+function resolveKnownPgEligibility(
+  source: RetentionArchiveSource,
+  domain: string,
+  tableName: string | undefined,
+  rawPredicate: string,
+  kind: 'eligibility' | 'scan',
+): string | null {
+  if (domain === 'market' && tableName && tableName in MARKET_ANCHOR_KEY_BY_TABLE) {
+    const key = MARKET_ANCHOR_KEY_BY_TABLE[tableName]
+    const count = parseRecentMarketCount(rawPredicate)
+    if (kind === 'eligibility' && rawPredicate === recentMarketRows(tableName, key, count)) {
+      return recentMarketRowsPg(tableName, key, count)
+    }
+    if (kind === 'scan' && rawPredicate === recentMarketRowsScan(tableName, key, count)) {
+      return recentMarketRowsScanPg(tableName, key, count)
+    }
+  }
+  if (domain === 'market' && tableName === 'canonical_fundamental_features') {
+    const m = rawPredicate.match(/^canonical_fundamental_features\.as_of_date\s*<\s*'(\d{4}-\d{2}-\d{2})'/)
+    if (m) {
+      const cutoff = m[1]
+      if (kind === 'eligibility' && rawPredicate === fundamentalAnchorEligibility(cutoff)) {
+        return fundamentalAnchorEligibilityPg(cutoff)
+      }
+      if (kind === 'scan' && rawPredicate === fundamentalAnchorScanEligibility(cutoff)) {
+        return fundamentalAnchorScanEligibilityPg(cutoff)
+      }
+    }
+  }
+  if (domain === 'execution' && tableName === 'broker_execution_events' && rawPredicate === EXECUTION_EVENT_ELIGIBILITY) {
+    return EXECUTION_EVENT_ELIGIBILITY_PG
+  }
+  if (domain === 'execution' && tableName === 'broker_execution_legs' && rawPredicate === EXECUTION_LEG_ELIGIBILITY) {
+    return EXECUTION_LEG_ELIGIBILITY_PG
+  }
+  if (domain === 'execution' && tableName === 'broker_execution_intents' && rawPredicate === EXECUTION_INTENT_ELIGIBILITY) {
+    return EXECUTION_INTENT_ELIGIBILITY_PG
+  }
+  if (domain === 'paper' && tableName === 'pending_buy_items') {
+    const m = rawPredicate.match(
+      /^EXISTS \(SELECT 1 FROM pending_buy_runs r WHERE r\.id = pending_buy_items\.run_id AND r\.trade_date < '(\d{4}-\d{2}-\d{2})'\)$/,
+    )
+    if (m) {
+      return pendingBuyItemsEligibilityPg(m[1])
+    }
+  }
+  return null
+}
+
+function resolveKnownPgArchiveScan(
+  domain: string,
+  tableName: string | undefined,
+  archiveScan: { eligibilitySql: string; dateBoundSql: string },
+): { eligibilitySql: string; dateBoundSql: string } | null {
+  if (domain === 'market' && tableName && tableName in MARKET_ANCHOR_KEY_BY_TABLE) {
+    const key = MARKET_ANCHOR_KEY_BY_TABLE[tableName]
+    const count = parseRecentMarketCount(archiveScan.eligibilitySql)
+    if (
+      archiveScan.eligibilitySql === recentMarketRowsArchiveScan(tableName, key, count)
+      && archiveScan.dateBoundSql === recentMarketRowsArchiveDateBound(tableName, key, count)
+    ) {
+      return {
+        eligibilitySql: recentMarketRowsArchiveScanPg(tableName, key, count),
+        dateBoundSql: recentMarketRowsArchiveDateBoundPg(tableName, key, count),
+      }
+    }
+  }
+  return null
+}
+
+function resolvePgEligibilityPredicate(
+  source: RetentionArchiveSource,
+  domain: string,
+  tableName: string | undefined,
+  explicitPg: string | undefined,
+  rawD1: string,
+  kind: 'eligibility' | 'scan',
+): string {
+  if (explicitPg !== undefined) {
+    if (FORBIDDEN_PG_PREDICATE_RE.test(explicitPg)) throw new Error('retention_pg_condition_invalid')
+    return explicitPg
+  }
+  const known = resolveKnownPgEligibility(source, domain, tableName, rawD1, kind)
+  if (known !== null) return known
+  if (NON_TRIVIAL_D1_PREDICATE_RE.test(rawD1)) {
+    throw new Error('retention_pg_condition_required')
+  }
+  return tableName ? qualifySimpleTableRef(rawD1, tableName, domain) : rawD1
+}
+
 function resolvePgCandidateScan(
   source: RetentionArchiveSource,
   domain: string,
   opts?: PgRetentionSourceOptions,
 ): { eligibilitySql: string; upperBound: string } {
-  const archiveScan = opts?.pgArchiveScan ?? source.archiveScan
-  if (archiveScan) {
+  const tableName = resolveSourceTableName(source)
+  if (opts?.pgArchiveScan || source.archiveScan) {
+    let archiveScan = opts?.pgArchiveScan ?? null
+    if (!archiveScan && source.archiveScan) {
+      archiveScan = resolveKnownPgArchiveScan(domain, tableName, source.archiveScan)
+      if (!archiveScan) {
+        throw new Error('retention_pg_condition_required')
+      }
+    }
+    if (
+      FORBIDDEN_PG_PREDICATE_RE.test(archiveScan!.eligibilitySql)
+      || FORBIDDEN_PG_PREDICATE_RE.test(archiveScan!.dateBoundSql)
+    ) {
+      throw new Error('retention_pg_condition_invalid')
+    }
     // SQLite min(?, bound) propagates NULL (if bound is NULL, nothing is archivable).
     // PostgreSQL LEAST() ignores NULLs, so explicit NULL-propagation preserves exact parity.
     return {
-      eligibilitySql: archiveScan.eligibilitySql,
-      upperBound: `CASE WHEN $1::text IS NULL OR (${archiveScan.dateBoundSql}) IS NULL THEN NULL ELSE LEAST($1::text, (${archiveScan.dateBoundSql})) END`,
+      eligibilitySql: archiveScan!.eligibilitySql,
+      upperBound: `CASE WHEN $1::text IS NULL OR (${archiveScan!.dateBoundSql}) IS NULL THEN NULL ELSE LEAST($1::text, (${archiveScan!.dateBoundSql})) END`,
     }
   }
-  const rawElig = opts?.pgScanEligibilitySql ?? opts?.pgEligibilitySql ?? source.scanEligibilitySql ?? source.eligibilitySql
-  const elig = source.deleteTable && !opts?.pgScanEligibilitySql && !opts?.pgEligibilitySql
-    ? qualifySimpleTableRef(rawElig, source.deleteTable, domain)
-    : rawElig
+  if (opts?.pgScanEligibilitySql !== undefined) {
+    if (FORBIDDEN_PG_PREDICATE_RE.test(opts.pgScanEligibilitySql)) throw new Error('retention_pg_condition_invalid')
+    return { eligibilitySql: opts.pgScanEligibilitySql, upperBound: '$1' }
+  }
+  if (opts?.pgEligibilitySql !== undefined) {
+    if (FORBIDDEN_PG_PREDICATE_RE.test(opts.pgEligibilitySql)) throw new Error('retention_pg_condition_invalid')
+    return { eligibilitySql: opts.pgEligibilitySql, upperBound: '$1' }
+  }
+  if (source.scanEligibilitySql !== undefined) {
+    const elig = resolvePgEligibilityPredicate(source, domain, tableName, undefined, source.scanEligibilitySql, 'scan')
+    return { eligibilitySql: elig, upperBound: '$1' }
+  }
+  const elig = resolvePgEligibilityPredicate(source, domain, tableName, undefined, source.eligibilitySql, 'eligibility')
   return { eligibilitySql: elig, upperBound: '$1' }
+}
+
+export function buildExactRetentionDeleteRowLockPg(
+  domain: string,
+  deleteTable: string,
+  keyCol: 'id' | 'legacy_rowid',
+): string {
+  if (!PG_ALLOWED_DOMAINS.has(domain)) throw new Error('retention_pg_domain_invalid')
+  if (keyCol !== 'id' && keyCol !== 'legacy_rowid') throw new Error('retention_pg_key_column_invalid')
+  const keyIdent = identifier(keyCol)
+  const qualifiedTable = `${domain}.${identifier(deleteTable)}`
+  return ({
+    pgSql: `SELECT ${keyIdent} FROM ${qualifiedTable} WHERE ${keyIdent} IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY ${keyIdent} ASC FOR UPDATE`,
+  }).pgSql
 }
 
 export function buildExactRetentionDeletePg(
   source: RetentionArchiveSource,
   rows: Record<string, unknown>[],
   opts?: PgRetentionSourceOptions,
-): { sql: string; rowsJson: string; lockTimeoutSql: string; advisoryLockSql: string; lockParams: [string, string] } {
+): {
+  sql: string
+  rowsJson: string
+  lockTimeoutSql: string
+  advisoryLockSql: string
+  rowLockSql: string
+  lockParams: [string, string]
+} {
   if (!source.deleteTable || source.deleteKeyColumn !== 'rowid' || !rows.length || rows.length > 250) {
     throw new Error('retention_exact_delete_contract_invalid')
   }
   const domain = resolvePgDomain(source, opts)
-  const keyCol = resolvePgKeyColumn(opts)
+  const keyCol = resolvePgKeyColumn(source, opts)
   const keyIdent = identifier(keyCol)
   const qualifiedTable = `${domain}.${identifier(source.deleteTable)}`
   const columns = Object.keys(rows[0]).filter((key) => key !== '__cursor_key' && key !== '__archive_date').sort()
@@ -248,12 +490,20 @@ export function buildExactRetentionDeletePg(
     }
   }
   const pgDateExpr = opts?.pgDateExpression ?? qualifySimpleTableRef(source.dateExpression, source.deleteTable, domain)
-  const pgEligibility = opts?.pgEligibilitySql ?? qualifySimpleTableRef(source.eligibilitySql, source.deleteTable, domain)
+  const pgEligibility = resolvePgEligibilityPredicate(
+    source,
+    domain,
+    source.deleteTable,
+    opts?.pgEligibilitySql,
+    source.eligibilitySql,
+    'eligibility',
+  )
   const matches = columns
     .map((column) => `COALESCE(to_jsonb(${qualifiedTable}.${identifier(column)}), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> '${column}', 'null'::jsonb)`)
     .join(' AND ')
+  const rowLockSql = buildExactRetentionDeleteRowLockPg(domain, source.deleteTable, keyCol)
   const sql = ({
-    pgSql: `WITH expected AS MATERIALIZED (SELECT value FROM jsonb_array_elements($1::jsonb) AS j(value)),
+    pgSql: `WITH expected AS MATERIALIZED (SELECT value FROM jsonb_array_elements($1::text::jsonb) AS j(value)),
     matched AS MATERIALIZED (
       SELECT ${qualifiedTable}.${keyIdent} AS row_key FROM ${qualifiedTable} JOIN expected
         ON ${qualifiedTable}.${keyIdent} = (expected.value ->> '__cursor_key')::bigint
@@ -273,6 +523,7 @@ export function buildExactRetentionDeletePg(
     rowsJson,
     lockTimeoutSql: RETENTION_EXACT_DELETE_LOCK_TIMEOUT_PG_SQL,
     advisoryLockSql: RETENTION_EXACT_DELETE_ADVISORY_LOCK_PG_SQL,
+    rowLockSql,
     lockParams: [domain, source.deleteTable],
   }
 }
@@ -283,20 +534,21 @@ export function buildRetentionBacklogProbePg(
   opts?: PgRetentionSourceOptions,
 ): string {
   const domain = resolvePgDomain(source, opts)
-  const keyCol = resolvePgKeyColumn(opts)
+  const keyCol = resolvePgKeyColumn(source, opts)
+  const tableName = resolveSourceTableName(source)
   const scan = resolvePgCandidateScan(source, domain, opts)
-  const pgFromSql = opts?.pgFromSql ?? (source.deleteTable ? qualifySimpleTableRef(source.fromSql, source.deleteTable, domain) : `${domain}.${source.fromSql}`)
-  const pgDateExpr = opts?.pgDateExpression ?? (source.deleteTable ? qualifySimpleTableRef(source.dateExpression, source.deleteTable, domain) : source.dateExpression)
+  const pgFromSql = opts?.pgFromSql ?? (tableName ? qualifySimpleTableRef(source.fromSql, tableName, domain) : `${domain}.${source.fromSql}`)
+  const pgDateExpr = opts?.pgDateExpression ?? (tableName ? qualifySimpleTableRef(source.dateExpression, tableName, domain) : source.dateExpression)
   const pgKeyExpr = opts?.pgKeyExpression ?? (
-    source.deleteTable
-      ? `${domain}.${identifier(source.deleteTable)}.${identifier(keyCol)}`
+    tableName
+      ? `${domain}.${identifier(tableName)}.${identifier(keyCol)}`
       : source.keyExpression.replace(/\.rowid\b/g, `.${identifier(keyCol)}`)
   )
   if (source.candidateDayOrder?.length && afterCursor) {
     return ({
       pgSql: `SELECT 1 AS "1" FROM ${pgFromSql} WHERE (${scan.eligibilitySql})
     AND ${pgDateExpr} < ${scan.upperBound}
-    AND ${pgKeyExpr} NOT IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::jsonb) AS j(value)) LIMIT 1`,
+    AND ${pgKeyExpr} NOT IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::text::jsonb) AS j(value)) LIMIT 1`,
     }).pgSql
   }
   const after = afterCursor
@@ -317,7 +569,7 @@ export function buildBoundedRetentionSelectPg(
     throw new Error('retention_bounded_select_contract_invalid')
   }
   const domain = resolvePgDomain(source, opts)
-  const keyCol = resolvePgKeyColumn(opts)
+  const keyCol = resolvePgKeyColumn(source, opts)
   const keyIdent = identifier(keyCol)
   const qualifiedTable = `${domain}.${identifier(source.deleteTable)}`
   const scan = resolvePgCandidateScan(source, domain, opts)

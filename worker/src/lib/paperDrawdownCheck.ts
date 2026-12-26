@@ -128,7 +128,7 @@ export const ENTRY_PLAN_SLICES_PG_SQL = `
                AND ((p.payload_json::jsonb) -> 'targets') ? (j.value ->> 1)
               THEN (((p.payload_json::jsonb) -> 'targets') -> (j.value ->> 1))::text
               ELSE NULL END AS target
-    FROM jsonb_array_elements($1::jsonb) AS j(value)
+    FROM jsonb_array_elements($1::text::jsonb) AS j(value)
     JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = (j.value ->> 0)
    WHERE p.account_id = $2 AND p.activated = 1`
 
@@ -149,14 +149,14 @@ export const PLAN_POOL_PG_SQL = `
 export const STOCK_IDS_PG_SQL = `
   SELECT id, symbol
     FROM core.stocks
-   WHERE symbol IN (SELECT value FROM jsonb_array_elements_text($1::jsonb) AS j(value))`
+   WHERE symbol IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS j(value))`
 
 export const HORIZON_LABELS_PG_SQL = `
   SELECT stock_id, entry_date, entry_raw_open, entry_adjustment_factor,
          exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date
     FROM learning.price_horizon_labels_v1
    WHERE price_date = $1
-     AND stock_id IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::jsonb) AS j(value))`
+     AND stock_id IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::text::jsonb) AS j(value))`
 
 export const HORIZON_LABELS_BY_DATE_PG_SQL = `
   SELECT stock_id, entry_date, entry_raw_open, entry_adjustment_factor,

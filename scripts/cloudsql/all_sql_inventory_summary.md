@@ -2,10 +2,10 @@
 
 - Schema version: `stockvision-cloudsql-p0-all-sql-inventory-v2`
 - Spec: `output/cloudsql-pg-native-cutover-20261225/SPEC.md`
-- Total statements (deduplicated per statement, line-number-independent): **3377** (Reads: **2405**, Writes: **972**, Files: **563**)
-- Machine-translatable (`yes`): **2383** (70.6%)
-- Manual PG rewrite (`no`): **994**
-- PG-native migrated & parity-verified (catalog-matched): **80** (offline tool exempt: **1**, pending: **3296**)
+- Total statements (deduplicated per statement, line-number-independent): **3389** (Reads: **2418**, Writes: **971**, Files: **565**)
+- Machine-translatable (`yes`): **2383** (70.3%)
+- Manual PG rewrite (`no`): **1006**
+- PG-native migrated & parity-verified (catalog-matched): **84** (offline tool exempt: **1**, local sqlite exempt: **6**, design change required: **1**, pending: **3297**)
 - Allowlisted non-domain SQL (explicit rationale): **33**
 - Unclassified: **0**
 
@@ -14,20 +14,20 @@
 | Domain | Reads | Writes | Total | Files | Auto-Draft (`yes`) | Manual (`no`) | Auto % | PG Verified | PG Pending | Writes Needing Lock |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `learning` | 821 | 302 | 1123 | 255 | 807 | 316 | 71.9% | 0 | 1123 | 54 |
-| `market` | 462 | 107 | 569 | 148 | 388 | 181 | 68.2% | 0 | 569 | 15 |
+| `market` | 470 | 106 | 576 | 150 | 388 | 188 | 67.4% | 0 | 576 | 14 |
 | `ops` | 410 | 326 | 736 | 182 | 571 | 165 | 77.6% | 0 | 736 | 48 |
 | `core` | 189 | 51 | 240 | 104 | 160 | 80 | 66.7% | 0 | 240 | 2 |
-| `paper` | 319 | 131 | 450 | 114 | 388 | 62 | 86.2% | 0 | 450 | 25 |
+| `paper` | 320 | 131 | 451 | 115 | 388 | 63 | 86.0% | 0 | 451 | 25 |
 | `research` | 32 | 19 | 51 | 15 | 41 | 10 | 80.4% | 50 | 0 | 2 |
-| `execution` | 14 | 15 | 29 | 5 | 28 | 1 | 96.6% | 29 | 0 | 2 |
-| `multi_domain` | 73 | 19 | 92 | 37 | 0 | 92 | 0.0% | 0 | 92 | 4 |
-| `system_meta` | 85 | 2 | 87 | 52 | 0 | 87 | 0.0% | 1 | 86 | 0 |
+| `execution` | 18 | 15 | 33 | 6 | 28 | 5 | 84.8% | 33 | 0 | 2 |
+| `multi_domain` | 73 | 19 | 92 | 37 | 0 | 92 | 0.0% | 0 | 88 | 4 |
+| `system_meta` | 85 | 2 | 87 | 52 | 0 | 87 | 0.0% | 1 | 83 | 0 |
 
 ## Top Manual-Rewrite Reasons
 
 | Reason | Count |
 |---|---:|
-| `dynamic_sql_template` | 733 |
+| `dynamic_sql_template` | 745 |
 | `sqlite_system_meta` | 65 |
 | `table_valued_function_manual_rewrite:json_each` | 31 |
 | `function_not_whitelisted` | 23 |
@@ -81,6 +81,10 @@
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `write` | `UPDATE` | `broker_execution_events` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `worker/src/lib/dailyExecutionPaperLineage.ts` | `<module>` | `read` | `SELECT` | `broker_execution_intents` | `yes` | `migrated_verified` | `-` | `-` |
 | `worker/src/lib/dailyExecutionPaperLineage.ts` | `<module>` | `read` | `SELECT` | `broker_execution_events` | `yes` | `migrated_verified` | `-` | `-` |
+| `worker/src/lib/retentionSourceProtection.ts` | `resolvedIntent` | `read` | `SQL_FRAGMENT` | `broker_execution_intents, broker_execution_legs` | `no` | `migrated_verified` | `-` | `dynamic_sql_template` |
+| `worker/src/lib/retentionSourceProtection.ts` | `resolvedIntent` | `read` | `SQL_FRAGMENT` | `broker_execution_events, broker_execution_legs` | `no` | `migrated_verified` | `-` | `dynamic_sql_template` |
+| `worker/src/lib/retentionSourceProtection.ts` | `resolvedIntent` | `read` | `SQL_FRAGMENT` | `broker_execution_legs` | `no` | `migrated_verified` | `-` | `dynamic_sql_template` |
+| `worker/src/lib/retentionSourceProtection.ts` | `resolvedIntent` | `read` | `SQL_FRAGMENT` | `broker_execution_events` | `no` | `migrated_verified` | `-` | `dynamic_sql_template` |
 | `worker/src/lib/riskAudit.ts` | `sendDailyDedupedDiscordAlert` | `write` | `INSERT INTO` | `risk_audit_log` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `worker/src/lib/riskAudit.ts` | `sendDailyDedupedDiscordAlert` | `write` | `DELETE FROM` | `risk_audit_log` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `worker/src/lib/riskAudit.ts` | `sendDailyDedupedDiscordAlert` | `write` | `INSERT INTO` | `risk_audit_log` | `no` | `migrated_verified` | `pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))` | `insert_select_missing_identity` |

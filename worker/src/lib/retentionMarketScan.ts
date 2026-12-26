@@ -91,3 +91,76 @@ export function recentMarketRowsArchiveScan(table: string, key: string, count = 
        AND protected.date < (SELECT date FROM retention_market_dates WHERE n = ${count})
   )`
 }
+
+// Card #957 (P4 paper Batch 2, CR r2 F3): PG-native market scan predicates (additive only; D1 runtime untouched).
+// PostgreSQL forbids recursive CTE references inside subqueries and uses `.id` instead of SQLite `.rowid`.
+export function recentMarketRowsScanPg(table: string, key: string, count = 500): string {
+  recentMarketRows(table, key, count)
+  return ({
+    pgSql: `market.${table}.date < (
+    WITH retention_market_anchors AS MATERIALIZED (
+      SELECT symbols.${key}, (
+        SELECT newer.date FROM market.${table} newer
+         WHERE newer.${key} = symbols.${key}
+         ORDER BY newer.date DESC NULLS LAST LIMIT 1 OFFSET ${count - 1}
+      ) AS oldest_protected_date
+      FROM (SELECT DISTINCT ${key} FROM market.${table}) symbols
+    )
+    SELECT oldest_protected_date FROM retention_market_anchors
+     WHERE retention_market_anchors.${key} = market.${table}.${key}
+  )`,
+  }).pgSql
+}
+
+export function recentMarketRowsArchiveDateBoundPg(table: string, key: string, count = 500): string {
+  recentMarketRows(table, key, count)
+  return ({
+    pgSql: `(
+    SELECT d.date
+      FROM (
+        SELECT DISTINCT date FROM market.${table}
+         WHERE date IS NOT NULL
+         ORDER BY date DESC
+         LIMIT 1 OFFSET ${count - 1}
+      ) d
+  )`,
+  }).pgSql
+}
+
+export function recentMarketRowsArchiveScanPg(table: string, key: string, count = 500): string {
+  recentMarketRows(table, key, count)
+  return ({
+    pgSql: `market.${table}.${key} IS NOT NULL AND market.${table}.id NOT IN (
+    WITH retention_market_bound AS MATERIALIZED (
+      SELECT d.date AS bound_date
+        FROM (
+          SELECT DISTINCT date FROM market.${table}
+           WHERE date IS NOT NULL
+           ORDER BY date DESC
+           LIMIT 1 OFFSET ${count - 1}
+        ) d
+    ), retention_market_anchors AS MATERIALIZED (
+      SELECT symbols.${key}, (
+        SELECT newer.date FROM market.${table} newer
+         WHERE newer.${key} = symbols.${key}
+         ORDER BY newer.date DESC NULLS LAST LIMIT 1 OFFSET ${count - 1}
+      ) AS oldest_protected_date
+      FROM (SELECT DISTINCT ${key} FROM market.${table} WHERE ${key} IS NOT NULL) symbols
+    )
+    SELECT protected.id
+      FROM retention_market_anchors
+      JOIN market.${table} protected
+        ON protected.${key} = retention_market_anchors.${key}
+     WHERE retention_market_anchors.oldest_protected_date IS NOT NULL
+       AND protected.date >= retention_market_anchors.oldest_protected_date
+       AND protected.date < (SELECT bound_date FROM retention_market_bound)
+    UNION ALL
+    SELECT protected.id
+      FROM retention_market_anchors
+      JOIN market.${table} protected
+        ON protected.${key} = retention_market_anchors.${key}
+     WHERE retention_market_anchors.oldest_protected_date IS NULL
+       AND protected.date < (SELECT bound_date FROM retention_market_bound)
+  )`,
+  }).pgSql
+}

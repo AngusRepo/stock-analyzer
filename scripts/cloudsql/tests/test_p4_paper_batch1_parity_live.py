@@ -380,7 +380,7 @@ def _read_dual_head_and_intents(pg_conn: Any) -> tuple[str | None, tuple[str, st
 
 @pytest.mark.live_pg
 class TestP4PaperBatch1ParityLive(unittest.TestCase):
-    def test_all_95_batch1_statements_sqlite_vs_pg16_parity(self) -> None:
+    def test_all_91_batch1_statements_sqlite_vs_pg16_parity(self) -> None:
         executed: set[str] = set()
         pg_conn = _connect_pg()
         scon_paper = None
@@ -759,19 +759,8 @@ class TestP4PaperBatch1ParityLive(unittest.TestCase):
             _run_catalog_case(self, paper_runner, executed, "paper:read:3e8ed2134bbafd10", params=(1, "2026-12-24"))
             _run_catalog_case(self, paper_runner, executed, "paper:read:ba247d7c8877e6c1", params=(1, "2026-12-24"), ordered=False)
 
-            # 11. paperCorporateSource.ts (2)
-            _run_catalog_case(self, paper_runner, executed, "paper:read:b96602bd68a23677", ordered=False)
-            _run_catalog_case(self, paper_runner, executed, "paper:read:002b6cd8ae55e166", ordered=False)
-
-            # 12. paperGateCalibration.ts (2)
-            _run_catalog_case(self, paper_runner, executed, "paper:read:5d90121adf177d1d", params=("2026-12-24", "2026-12-24", 1))
-            _run_catalog_case(
-                self, paper_runner, executed, "paper:read:c13c787073210291",
-                params=(1, "2026-12-23", "2026-12-25", "2026-12-23 16:00:00", "2026-12-24 16:00:00"),
-                ordered=False,
-            )
-
-            # 13. paperMorningRecovery.ts (2)
+            # 11. paperMorningRecovery.ts (2)
+            # (`paperGateCalibration.ts` retired by Card #948; `paperCorporateSource.ts` deferred to native-identity batch after Card #208)
             _run_catalog_case(self, paper_runner, executed, "paper:read:6bb8a494e35ed9ae", params=("2026-12-24",))
             _run_catalog_case(self, paper_runner, executed, "paper:read:2d49791a46904052", params=("2026-12-24",))
 
@@ -786,9 +775,9 @@ class TestP4PaperBatch1ParityLive(unittest.TestCase):
                 aggregate_float_columns=("average_price",),
             )
 
-            # 16. pendingBuyExecutionPreview.ts (1)
+            # 15. pendingBuyExecutionPreview.ts (1)
             _run_catalog_case(
-                self, paper_runner, executed, "paper:read:f5bcd48d94881e18",
+                self, paper_runner, executed, "paper:read:9cca251c7e7bcbe2",
                 params=(1, "2026-12-24", "2330", "2317", 1, "2026-12-24", "2330", "2317"),
             )
 
@@ -989,7 +978,7 @@ class TestP4PaperBatch1ParityLive(unittest.TestCase):
             )
 
             self.assertEqual(executed, set(CATALOG.keys()))
-            self.assertEqual(len(executed), 95)
+            self.assertEqual(len(executed), 91)
 
             # SPEC #7: Write or verify live-tested SHA-256 lockfile
             pairs = {k: (spec.d1_sql, spec.pg_sql) for k, spec in CATALOG.items()}
@@ -1268,7 +1257,8 @@ class TestP4PaperBatch1ParityLive(unittest.TestCase):
     def test_f3_exact_minute_and_midnight_boundaries_with_card962_fix(self) -> None:
         """CR r1 F3: Verify 0-diff parity across ALL 1,440 minutes of a full 24-hour trading day
         (including exact TW midnight 16:00:00Z, 09:00:00 open = 01:00:00Z, 12:00:00 = 04:00:00Z,
-        13:30:00 close = 05:30:00Z) on `accountRiskState.ts:191` and `paperGateCalibration.ts:128/148`.
+        13:30:00 close = 05:30:00Z) on `accountRiskState.ts:191` and direct `sv_compat.sqlite_datetime`
+        / `sqlite_date` exact-minute conversions (`paperGateCalibration.ts` retired by Card #948).
 
         NOTE: Applies Card #962 (PR #911) `sv_compat.sqlite_date` / `sqlite_datetime` precision fix
         into this ephemeral test DB only (PR #911 is the single owner of `build_pg_ddl.py` and a
@@ -1346,24 +1336,28 @@ class TestP4PaperBatch1ParityLive(unittest.TestCase):
             )
             self.assertEqual(rep_fresh.sqlite_row_count, 1)
 
-            # 2. paperGateCalibration.ts:128 — ALL 1,440 minutes across before / 18 buckets (09:00, 12:00) / after
-            rep_checks = _run_catalog_case(
-                self, runner, dummy_exec, "paper:read:5d90121adf177d1d",
-                case_suffix=":f3_1440min_checks",
-                params=("2026-12-24", "2026-12-24", 1),
-                ordered=False,
+            # 2. Direct 1,440-minute precision check on `sv_compat.sqlite_date` & `sv_compat.sqlite_datetime`
+            #    across EVERY exact minute boundary (00:00..23:59 TW, incl. 09:00:00, 12:00:00, 13:30:00).
+            rep_dt = runner.run_case(
+                ParityCase(
+                    case_id="f3:1440min_sqlite_datetime_and_date_precision",
+                    domain="paper",
+                    direction="read",
+                    d1_sql=(
+                        "SELECT id, date(created_at, '+8 hours') AS tw_date, "
+                        "datetime(created_at, '+8 hours') AS tw_dt "
+                        "FROM paper_orders ORDER BY id ASC"
+                    ),
+                    pg_sql=(
+                        "SELECT id, sv_compat.sqlite_date(sv_compat.sqlite_datetime(created_at, '+8 hours')) AS tw_date, "
+                        "sv_compat.sqlite_datetime(created_at, '+8 hours') AS tw_dt "
+                        "FROM paper.paper_orders ORDER BY id ASC"
+                    ),
+                    redact_values=True,
+                )
             )
-            # 20 distinct slots: 'before', '0'..'17', 'after'
-            self.assertEqual(rep_checks.sqlite_row_count, 20)
-
-            # 3. paperGateCalibration.ts:148 — ALL 1,440 filled orders across exact 09:00/12:00/13:30 boundaries
-            rep_filled = _run_catalog_case(
-                self, runner, dummy_exec, "paper:read:c13c787073210291",
-                case_suffix=":f3_1440min_filled",
-                params=(1, "2026-12-23", "2026-12-25", "2026-12-23 16:00:00", "2026-12-24 16:00:00"),
-                ordered=False,
-            )
-            self.assertEqual(rep_filled.sqlite_row_count, 20)
+            self.assertTrue(rep_dt.ok, f"F3 1440-min precision mismatch: {rep_dt.to_dict()}")
+            self.assertEqual(rep_dt.sqlite_row_count, 1441)
         finally:
             if scon is not None:
                 scon.close()

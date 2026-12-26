@@ -203,8 +203,8 @@ class TestP4PaperBatch1CoverageAndGuardsOffline(unittest.TestCase):
         inv_keys = {s["statement_key"] for s in inv["statements"] if s["file"] in set(BATCH1_FILES)}
         catalog_inv_keys = {v.inventory_key for v in self.catalog.values()}
         self.assertEqual(inv_keys, catalog_inv_keys, "Catalog inventory keys mismatch all_sql_inventory.json")
-        self.assertEqual(len(inv_keys), 93)
-        self.assertEqual(len(self.catalog), 95)
+        self.assertEqual(len(inv_keys), 89)
+        self.assertEqual(len(self.catalog), 91)
 
         covered = set(live_mod.COVERED_STATEMENT_KEYS)
         self.assertEqual(set(self.catalog.keys()), covered)
@@ -241,7 +241,7 @@ class TestP4PaperBatch1CoverageAndGuardsOffline(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, BATCH1_FILES)
 
-    def test_all_95_statements_pass_offline_structural_and_semantic_guards(self) -> None:
+    def test_all_91_statements_pass_offline_structural_and_semantic_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}
         for stmt_key, spec in sorted(self.catalog.items()):
             errs = validate_batch1_dual_sql_pair(spec, self.schemas)
@@ -275,16 +275,16 @@ class TestP4PaperBatch1CoverageAndGuardsOffline(unittest.TestCase):
                 "paper:read:eabd06efbe60a1dc",
             ),
             (
-                "2_paperGateCalibration_sqlSlotExpr_close_boundary",
-                "paperGateCalibration.ts",
-                lambda s: s.replace("const INTRADAY_SESSION_END_MINUTE = 13 * 60 + 30", "const INTRADAY_SESSION_END_MINUTE = 13 * 60 + 45"),
-                "paper:read:5d90121adf177d1d",
+                "2_pendingBuyExecutionPreview_not_in_reason",
+                "pendingBuyExecutionPreview.ts",
+                lambda s: s.replace("'swing_second_breakout_waiting'", "'swing_second_breakout_mutated'", 1),
+                "paper:read:9cca251c7e7bcbe2",
             ),
             (
-                "3_paperGateCalibration_COMPANION_ID_WINDOW",
-                "paperGateCalibration.ts",
-                lambda s: s.replace("const COMPANION_ID_WINDOW = 5", "const COMPANION_ID_WINDOW = 9"),
-                "paper:read:5d90121adf177d1d",
+                "3_premarketInfraHaltRebuild_cas_predicate",
+                "premarketInfraHaltRebuild.ts",
+                lambda s: s.replace("AND plan_id = $2", "AND plan_id <> $2", 1),
+                "paper:write:8b4df942fcd801d9",
             ),
             (
                 "4_paperBarHealth_source_name",
@@ -319,12 +319,24 @@ class TestP4PaperBatch1CoverageAndGuardsOffline(unittest.TestCase):
                     )
 
     def test_structural_mutation_guards_fail_red(self) -> None:
-        gate_spec = self.catalog["paper:read:5d90121adf177d1d"]
+        sltp_spec = self.catalog["paper:read:8be2e606824532f3"]
+        # Synthetic nullable-column ORDER BY (`note` is nullable in paper_orders) without NULLS LAST MUST fail RED
         mut_nulls = PaperBatch1DualSql(
-            **{**gate_spec.__dict__, "pg_sql": gate_spec.pg_sql.replace("last_seen DESC NULLS LAST", "last_seen DESC")}
+            **{
+                **sltp_spec.__dict__,
+                "d1_sql": sltp_spec.d1_sql.replace("ORDER BY created_at ASC", "ORDER BY note DESC"),
+                "pg_sql": sltp_spec.pg_sql.replace("ORDER BY created_at ASC NULLS FIRST", "ORDER BY note DESC"),
+            }
         )
         errs1 = validate_batch1_dual_sql_pair(mut_nulls, self.schemas)
         self.assertTrue(any("nullable_order_by_missing_nulls_clause" in e for e in errs1), errs1)
+
+        # Reversed ORDER BY direction MUST fail RED
+        mut_dir = PaperBatch1DualSql(
+            **{**sltp_spec.__dict__, "pg_sql": sltp_spec.pg_sql.replace("created_at ASC NULLS FIRST", "created_at DESC NULLS LAST")}
+        )
+        errs_dir = validate_batch1_dual_sql_pair(mut_dir, self.schemas)
+        self.assertTrue(any("order_by_mismatch" in e for e in errs_dir), errs_dir)
 
         cron_spec = self.catalog["paper:read:8034e4181737e499"]
         mut_where = PaperBatch1DualSql(

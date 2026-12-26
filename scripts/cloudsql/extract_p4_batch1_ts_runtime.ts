@@ -4,8 +4,8 @@
  *
  * Imports the LIVE production TypeScript modules under `<repoRoot>` (argv[2]) and
  * evaluates all exported `*_PG_SQL` constants, `build*PgSql(n)` builders, exported
- * dynamic D1 SQL constants (`BAR_HEALTH_SQL`, `PAPER_GATE_CHECKS_SQL`, `PAPER_GATE_FILLED_SQL`),
- * and dynamic D1 query functions (`positionEhat.ts`) directly — ZERO hand-copied SQL fragments.
+ * dynamic D1 SQL constants (`BAR_HEALTH_SQL`, `OR_RANGE_SUBSCRIBED_SQL`), and
+ * dynamic D1 query functions (`positionEhat.ts`) directly — ZERO hand-copied SQL fragments.
  */
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -17,8 +17,6 @@ const TS_FILES = [
   'worker/src/lib/cronOrchestrator.ts',
   'worker/src/lib/p5Recovery.ts',
   'worker/src/lib/paperBarHealth.ts',
-  'worker/src/lib/paperCorporateSource.ts',
-  'worker/src/lib/paperGateCalibration.ts',
   'worker/src/lib/paperMorningRecovery.ts',
   'worker/src/lib/paperRescoreTasks.ts',
   'worker/src/lib/pendingBuyDisplayContext.ts',
@@ -61,10 +59,6 @@ async function main() {
   const barMod = modules['worker/src/lib/paperBarHealth.ts']
   runtimeD1ByKey['paper:read:3e8ed2134bbafd10'] = String(barMod.BAR_HEALTH_SQL)
   runtimeD1ByKey['paper:read:ba247d7c8877e6c1'] = String(barMod.OR_RANGE_SUBSCRIBED_SQL)
-
-  const gateMod = modules['worker/src/lib/paperGateCalibration.ts']
-  runtimeD1ByKey['paper:read:5d90121adf177d1d'] = String(gateMod.PAPER_GATE_CHECKS_SQL)
-  runtimeD1ByKey['paper:read:c13c787073210291'] = String(gateMod.PAPER_GATE_FILLED_SQL)
 
   // Live runtime D1 SQL from positionEhat.ts query functions via capturing D1Like stub
   const ehatMod = modules['worker/src/lib/positionEhat.ts'] as {

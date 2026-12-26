@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Card #957 (P4 paper Phase 1 Batch 1, r2): Single-source catalog loader for ALL 93
-`all_sql_inventory.json` statements (expanded into 95 concrete SQL pairs because
+"""Card #957 (P4 paper Phase 1 Batch 1, r2+rebase): Single-source catalog loader for ALL 89
+`all_sql_inventory.json` statements (expanded into 91 concrete SQL pairs because
 `same_plan_paper_comparison.py`'s dynamic 3-table allowlist query covers 3 tables)
-across 23 `identity=reuse` Batch 1 files.
+across 21 `identity=reuse` Batch 1 files (`paperGateCalibration.ts` retired by Card #948;
+`paperCorporateSource.ts` deferred to native-identity batch after Card #208 added it to `native_identity_inputs`).
 
 ZERO copy-pasted SQL or hand-copied TS fragments (CR r1 F4):
   - All TypeScript `*_PG_SQL` constants, `build*PgSql(n)` builders, dynamic D1 SQL
-    exports (`BAR_HEALTH_SQL`, `PAPER_GATE_CHECKS_SQL`, `PAPER_GATE_FILLED_SQL`), and
+    exports (`BAR_HEALTH_SQL`, `OR_RANGE_SUBSCRIBED_SQL`), and
     `positionEhat.ts` D1 builders (`SLICE_COLUMNS`) are evaluated directly at runtime
     by executing the live production TypeScript modules via `tsx`
     (`scripts/cloudsql/extract_p4_batch1_ts_runtime.ts`).
@@ -51,7 +52,7 @@ class PaperBatch1DualSql:
 
 
 BATCH1_FILES: tuple[str, ...] = (
-    # 17 pure paper identity=reuse files (36 inventory statements -> 38 concrete pairs)
+    # 15 pure paper identity=reuse files (32 inventory statements -> 34 concrete pairs)
     "ml-controller/services/corporate_opening_history.py",
     "ml-controller/services/l4_replan.py",
     "ml-controller/services/premarket_publication.py",
@@ -62,8 +63,6 @@ BATCH1_FILES: tuple[str, ...] = (
     "worker/src/lib/cronOrchestrator.ts",
     "worker/src/lib/p5Recovery.ts",
     "worker/src/lib/paperBarHealth.ts",
-    "worker/src/lib/paperCorporateSource.ts",
-    "worker/src/lib/paperGateCalibration.ts",
     "worker/src/lib/paperMorningRecovery.ts",
     "worker/src/lib/paperRescoreTasks.ts",
     "worker/src/lib/pendingBuyDisplayContext.ts",
@@ -190,24 +189,6 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperBarHealth.ts",
         "PAPER_OR_RANGE_SUBSCRIBED_PG_SQL",
     ),
-    # worker/src/lib/paperCorporateSource.ts (2)
-    "paper:read:b96602bd68a23677": (
-        "worker/src/lib/paperCorporateSource.ts",
-        "PAPER_CORPORATE_SOURCE_HELD_SYMBOLS_PG_SQL",
-    ),
-    "paper:read:002b6cd8ae55e166": (
-        "worker/src/lib/paperCorporateSource.ts",
-        "PAPER_CORPORATE_SOURCE_UNSETTLED_ENTITLEMENTS_PG_SQL",
-    ),
-    # worker/src/lib/paperGateCalibration.ts (2)
-    "paper:read:5d90121adf177d1d": (
-        "worker/src/lib/paperGateCalibration.ts",
-        "PAPER_GATE_CHECKS_PG_SQL",
-    ),
-    "paper:read:c13c787073210291": (
-        "worker/src/lib/paperGateCalibration.ts",
-        "PAPER_GATE_FILLED_PG_SQL",
-    ),
     # worker/src/lib/paperMorningRecovery.ts (2)
     "paper:read:6bb8a494e35ed9ae": (
         "worker/src/lib/paperMorningRecovery.ts",
@@ -228,7 +209,7 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "buildPaperPendingBuyDisplayFillsPgSql(2)",
     ),
     # worker/src/lib/pendingBuyExecutionPreview.ts (1)
-    "paper:read:f5bcd48d94881e18": (
+    "paper:read:9cca251c7e7bcbe2": (
         "worker/src/lib/pendingBuyExecutionPreview.ts",
         "buildPaperPendingBuyExecutionPreviewsPgSql(2)",
     ),

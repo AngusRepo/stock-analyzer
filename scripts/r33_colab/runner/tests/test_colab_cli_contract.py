@@ -292,16 +292,35 @@ class TestRealColabCliArgvContract:
         # `ignore_not_found=True` tolerates already-gone VM (subsequent verify_sessions_empty still enforces empty).
         transport.stop_session("sv-r33-1", ignore_not_found=True)
 
-    def test_live_installed_colab_cli_help_matches_contract_if_present(self) -> None:
-        """Read-only `--help` smoke against local installed `colab` CLI (0 CU, no network)."""
-        colab_path = shutil.which("colab")
-        if not colab_path:
-            pytest.skip("colab CLI binary not installed on this runner")
-        proc = subprocess.run([colab_path, "new", "--help"], capture_output=True, text=True, timeout=10)
+    def test_colab_cli_help_contract_via_isolated_fake_binary_never_invokes_system_colab(
+        self, tmp_path: Path
+    ) -> None:
+        """Offline contract check (CR r4.1 F5): verify `new --help` / `availability --help` CLI contract
+        against a test-local fake `colab` binary — NEVER invokes real host `colab` CLI!
+        """
+        fake_colab = tmp_path / "fake_colab"
+        fake_colab.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "new" ] && [ "$2" = "--help" ]; then\n'
+            '  echo "Usage: colab new [OPTIONS]"\n'
+            '  echo "  -s, --session TEXT  Session name"\n'
+            '  echo "  --gpu TEXT          Accelerator type"\n'
+            "  exit 0\n"
+            "fi\n"
+            'if [ "$1" = "availability" ]; then\n'
+            '  echo "Error: No such command availability." >&2\n'
+            "  exit 2\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fake_colab.chmod(0o755)
+        transport = ColabTransport(colab_bin=str(fake_colab))
+        proc = transport._cli(["new", "--help"], timeout=10)
         assert proc.returncode == 0
         assert "--session" in proc.stdout and "-s" in proc.stdout
         assert "--gpu" in proc.stdout
         assert "--name" not in proc.stdout
 
-        avail = subprocess.run([colab_path, "availability", "--help"], capture_output=True, text=True, timeout=10)
+        avail = transport._cli(["availability", "--help"], timeout=10)
         assert avail.returncode != 0

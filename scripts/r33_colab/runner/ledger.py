@@ -1009,6 +1009,7 @@ class CuCheckResult:
     limiting_source: str  # "wall_clock" | "colab_usage" | "tied" | "wall_clock_foreign_vm_active"
     sibling_prior_cu: float = 0.0
     combined_effective_cu: float | None = None
+    session_cu_cap: float | None = None
 
     def __post_init__(self) -> None:
         if self.combined_effective_cu is None:
@@ -1024,7 +1025,7 @@ class CuCheckResult:
             if self.combined_effective_cu is not None
             else round(float(self.total_effective_cu) + float(self.sibling_prior_cu), 6)
         )
-        return {
+        out: dict[str, Any] = {
             "wall_s": round(self.wall_s, 3),
             "wall_cu": self.wall_cu,
             "usage_delta_cu": self.usage_delta_cu,
@@ -1037,6 +1038,9 @@ class CuCheckResult:
             "exceeded": self.exceeded,
             "limiting_source": self.limiting_source,
         }
+        if self.session_cu_cap is not None:
+            out["session_cu_cap"] = float(self.session_cu_cap)
+        return out
 
 
 class DualCuMeter:
@@ -1062,6 +1066,7 @@ class DualCuMeter:
         sibling_prior_cu: float = 0.0,
         rate_cu_per_hour: float = L4_CU_PER_HOUR,
         foreign_sessions_present: bool = False,
+        session_cu_cap: float | None = None,
     ) -> None:
         cap = float(stage_cu_cap)
         if not math.isfinite(cap) or cap <= 0.0:
@@ -1072,7 +1077,13 @@ class DualCuMeter:
         sib_prior = float(sibling_prior_cu)
         if not math.isfinite(sib_prior) or sib_prior < 0.0:
             raise ValueError(f"invalid_sibling_prior_cu:{sibling_prior_cu!r}")
+        sess_cap: float | None = None
+        if session_cu_cap is not None:
+            sess_cap = float(session_cu_cap)
+            if not math.isfinite(sess_cap) or sess_cap <= 0.0:
+                raise ValueError(f"invalid_session_cu_cap:{session_cu_cap!r}")
         self.stage_cu_cap = cap
+        self.session_cu_cap = sess_cap
         self.usage_start = usage_start
         self.cumulative_prior_cu = prior
         self.sibling_prior_cu = sib_prior
@@ -1112,6 +1123,9 @@ class DualCuMeter:
 
         total_eff = round(self.cumulative_prior_cu + session_eff, 6)
         combined_eff = round(self.cumulative_prior_cu + self.sibling_prior_cu + session_eff, 6)
+        session_cap_hit = (
+            self.session_cu_cap is not None and round(session_eff, 6) >= self.session_cu_cap
+        )
         res = CuCheckResult(
             wall_s=max(0.0, float(wall_s)),
             wall_cu=wall_cu,
@@ -1120,10 +1134,11 @@ class DualCuMeter:
             cumulative_prior_cu=round(self.cumulative_prior_cu, 6),
             total_effective_cu=total_eff,
             stage_cu_cap=self.stage_cu_cap,
-            exceeded=combined_eff >= self.stage_cu_cap,
+            exceeded=(combined_eff >= self.stage_cu_cap) or session_cap_hit,
             limiting_source=source,
             sibling_prior_cu=round(self.sibling_prior_cu, 6),
             combined_effective_cu=combined_eff,
+            session_cu_cap=self.session_cu_cap,
         )
         self.last_check = res
         return res

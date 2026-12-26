@@ -1967,11 +1967,12 @@ def cmd_kill(
     release_ref: str,
     reason: str = "operator_kill_switch",
     ledger: FileStateLedger | None = None,
-    pg_dsn: str | None = None,
+    pg_dsn: PgTarget | None = None,
+    pg_target_resolver: Callable[[], PgTarget | None] | None = None,
     require_pg_record: bool = True,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Flip `db:routing:v1:learning` to `d1_only`, record `__kill_switch__` in PG (F4b), and verify readback."""
+    """Flip `db:routing:v1:learning` to `d1_only` FIRST, then resolve PG & record `__kill_switch__` (CR r1 F2 / F4b)."""
     sha = validate_release_ref(release_ref)
     now_iso = utc_now_iso(now_fn)
     new_val = {
@@ -1979,7 +1980,8 @@ def cmd_kill(
         "updated_at": now_iso,
         "release_ref": sha,
     }
-    # Step 1: Flip KV to d1_only FIRST so emergency stop takes effect even if PG recording subsequently fails!
+    # Step 1 (CR r1 F2): Flip KV to d1_only and read back FIRST so emergency stop takes effect EVEN IF
+    # formal login/gcloud/PG_DSN conflict/proxy fails afterwards!
     kv.put_json(ROUTING_KV_KEY, new_val)
 
     rb = parse_routing_value(kv.get_json(ROUTING_KV_KEY))
@@ -1996,14 +1998,41 @@ def cmd_kill(
             }
         )
 
-    # Step 2 (F4b): Record __kill_switch__ in PG sv_mirror.parity_runs_v1; fail closed if required & unavailable!
+    # Step 2 (CR r1 F2 + F4b): Resolve PG target & record __kill_switch__ in sv_mirror.parity_runs_v1.
+    # If anything fails here, KV is ALREADY d1_only; emit explicit "KV 已關、PG 未記錄" and exit non-zero!
+    resolved_pg: PgTarget | None = pg_dsn
+    if resolved_pg is None and pg_target_resolver is not None:
+        try:
+            resolved_pg = pg_target_resolver()
+        except Exception as exc:
+            safe_reason = fpc.sanitize_error_text(str(exc))
+            raise ActivateError(
+                f"KILL_PG_RECORD_FAIL: KV 已關、PG 未記錄 "
+                f"(KV {ROUTING_KV_KEY}=d1_only readback OK; formal/PG login failed: {safe_reason})"
+            ) from None
+
     recorded_pg = False
-    if pg_dsn:
-        recorded_pg = _pg_record_kill_event(pg_dsn, killed_at=now_iso, release_ref=sha, reason=reason)
+    if resolved_pg:
+        try:
+            recorded_pg = _pg_record_kill_event(resolved_pg, killed_at=now_iso, release_ref=sha, reason=reason)
+        except ActivateError as exc:
+            msg = str(exc)
+            if "KV 已關、PG 未記錄" not in msg:
+                msg = f"KILL_PG_RECORD_FAIL: KV 已關、PG 未記錄 ({msg})"
+            raise ActivateError(msg) from None
+        except Exception as exc:
+            dsn_s = resolved_pg if isinstance(resolved_pg, str) else resolved_pg.dsn
+            secs = resolved_pg.secrets if isinstance(resolved_pg, fpc.PgConnSpec) else ()
+            safe_err = fpc.format_safe_pg_error(exc, dsn=dsn_s, secrets=secs)
+            raise ActivateError(
+                f"KILL_PG_RECORD_FAIL: KV 已關、PG 未記錄 "
+                f"(KV {ROUTING_KV_KEY}=d1_only readback OK; PG error: {safe_err})"
+            ) from None
     elif require_pg_record:
         raise ActivateError(
-            f"KILL_PG_RECORD_FAIL: KV {ROUTING_KV_KEY} flipped to d1_only, but PG_DSN / CLOUDSQL_TEST_PG_DSN "
-            f"is unset so {MIRROR_SCHEMA}.parity_runs_v1 __kill_switch__ was NOT recorded (F4b)"
+            f"KILL_PG_RECORD_FAIL: KV 已關、PG 未記錄 — KV {ROUTING_KV_KEY} flipped to d1_only, "
+            f"but PG_DSN / CLOUDSQL_TEST_PG_DSN / --formal-target is unset so "
+            f"{MIRROR_SCHEMA}.parity_runs_v1 __kill_switch__ was NOT recorded (F4b)"
         )
 
     return {
@@ -2428,19 +2457,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     pg_dsn_str = ""
     pg_target: PgTarget | None = None
-    secret_values: tuple[str, ...] = ()
-    try:
+    secret_list: list[str] = []
+
+    def _resolve_pg_target_now() -> PgTarget | None:
+        nonlocal pg_dsn_str
         if fpc.has_any_formal_flag(args):
             pg_spec = fpc.resolve_cli_pg_target(args, require_connection=True)
             assert pg_spec is not None
-            pg_target = pg_spec
-            secret_values = pg_spec.secrets
-        else:
-            pg_dsn_str = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
-            pg_target = pg_dsn_str or None
-    except RuntimeError as exc:
-        sys.stderr.write(f"ACTIVATE_FAILED: {fpc.sanitize_error_text(str(exc), dsn=pg_dsn_str, secrets=secret_values)}\n")
-        return EXIT_REFUSED
+            secret_list.extend(pg_spec.secrets)
+            return pg_spec
+        pg_dsn_str = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
+        if pg_dsn_str:
+            secret_list.append(pg_dsn_str)
+        return pg_dsn_str or None
+
+    # CR r1 F2: `kill` MUST defer PG/formal resolution until AFTER KV is flipped to d1_only and read back!
+    if args.command != "kill":
+        try:
+            pg_target = _resolve_pg_target_now()
+        except RuntimeError as exc:
+            sys.stderr.write(f"ACTIVATE_FAILED: {fpc.sanitize_error_text(str(exc), dsn=pg_dsn_str, secrets=secret_list)}\n")
+            return EXIT_REFUSED
 
     try:
         if args.command == "enable":
@@ -2494,7 +2531,8 @@ def main(argv: list[str] | None = None) -> int:
                 release_ref=args.release_ref,
                 reason=args.reason,
                 ledger=ledger,
-                pg_dsn=pg_target,  # type: ignore[arg-type]
+                pg_dsn=None,
+                pg_target_resolver=_resolve_pg_target_now,
                 require_pg_record=(is_live or not args.allow_no_pg_for_local_test),
             )
         elif args.command == "drain":
@@ -2571,15 +2609,15 @@ def main(argv: list[str] | None = None) -> int:
         else:  # pragma: no cover
             raise ActivateError(f"Unknown command {args.command!r}")
     except (ActivateError, grl.GapReloadError) as exc:
-        sys.stderr.write(f"ACTIVATE_FAILED: {fpc.sanitize_error_text(str(exc), pg_dsn_str, secret_values)}\n")
+        sys.stderr.write(f"ACTIVATE_FAILED: {fpc.sanitize_error_text(str(exc), pg_dsn_str, secret_list)}\n")
         return exc.exit_code
     except Exception as exc:
-        sys.stderr.write(f"ACTIVATE_FAILED: {fpc.format_safe_pg_error(exc, dsn=pg_dsn_str, secrets=secret_values)}\n")
+        sys.stderr.write(f"ACTIVATE_FAILED: {fpc.format_safe_pg_error(exc, dsn=pg_dsn_str, secrets=secret_list)}\n")
         return EXIT_ERROR
     finally:
         pg_target = None
 
-    print(json.dumps(fpc.redact_json_obj(res, dsn=pg_dsn_str, secrets=secret_values), indent=2, ensure_ascii=False))
+    print(json.dumps(fpc.redact_json_obj(res, dsn=pg_dsn_str, secrets=secret_list), indent=2, ensure_ascii=False))
     return EXIT_OK
 
 

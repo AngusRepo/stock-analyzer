@@ -51,7 +51,9 @@ EXIT_ERROR = 1
 EXIT_REFUSED = 2
 
 # PG16 forbids `pg_*` user schema names (SQLSTATE 42939 ReservedName); aligned with `sv_mirror` / `sv_compat`.
-DEFAULT_E2E_SCHEMA = "sv_mirror_e2e"
+# Hardcoded (no --schema CLI override) so a typo can NEVER DROP SCHEMA ... CASCADE a real schema (CR r1 F4).
+E2E_SCHEMA = "sv_mirror_e2e"
+DEFAULT_E2E_SCHEMA = E2E_SCHEMA
 FORBIDDEN_E2E_SCHEMAS: frozenset[str] = frozenset(
     {
         "learning",
@@ -169,8 +171,54 @@ def _drop_and_verify_zero_residue(pg_spec: fpc.PgConnSpec, schema_name: str) -> 
             pass
 
 
-def _setup_e2e_schema(pg_spec: fpc.PgConnSpec, schema_name: str) -> None:
-    """Create isolated E2E schema + synthetic probe table + mirror control tables, granting DML-only to sv_controller."""
+def _check_current_user_set_role(cur: Any, target_role: str = "sv_controller") -> tuple[bool, bool]:
+    """Return `(is_superuser, has_set_option)` for CURRENT_USER on `target_role` via pg_auth_members (CR r1 F1)."""
+    cur.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+    srow = cur.fetchone()
+    is_super = bool(srow[0]) if srow else False
+    cur.execute(
+        """
+        SELECT COALESCE(bool_or(m.set_option), false)
+          FROM pg_auth_members m
+          JOIN pg_roles r ON r.oid = m.roleid
+          JOIN pg_roles mem ON mem.oid = m.member
+         WHERE r.rolname = %s
+           AND mem.rolname = current_user
+        """,
+        (target_role,),
+    )
+    mrow = cur.fetchone()
+    has_set = bool(mrow[0]) if mrow else False
+    return is_super, has_set
+
+
+def _revoke_temp_set_role_and_verify(pg_spec: fpc.PgConnSpec, target_role: str = "sv_controller") -> bool:
+    """Revoke temporary self-granted SET option and read back pg_auth_members confirming set_option=false (CR r1 F1)."""
+    conn = pg_spec.open_connection(autocommit=True)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f'REVOKE "{target_role}" FROM CURRENT_USER GRANTED BY CURRENT_USER')
+            _, has_set_after = _check_current_user_set_role(cur, target_role=target_role)
+            return not has_set_after
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _setup_e2e_schema(
+    pg_spec: fpc.PgConnSpec,
+    schema_name: str,
+    *,
+    allow_temp_set_role_grant: bool = True,
+) -> bool:
+    """Create isolated E2E schema + synthetic probe table + mirror control tables, granting DML-only to sv_controller.
+
+    Returns `True` iff this setup temporarily executed `GRANT sv_controller TO CURRENT_USER WITH INHERIT FALSE, SET TRUE`
+    for a non-superuser admin (Cloud SQL `postgres` / `cloudsqlsuperuser`, CR r1 F1) so `finally` knows to revoke it.
+    """
+    granted_temp_set_role = False
     conn = pg_spec.open_connection(autocommit=False)
     try:
         with conn.cursor() as cur:
@@ -180,6 +228,13 @@ def _setup_e2e_schema(pg_spec: fpc.PgConnSpec, schema_name: str) -> None:
                     "REFUSED: role sv_controller does not exist (apply roles.sql & grants_stage1.sql first)",
                     exit_code=EXIT_REFUSED,
                 )
+            # CR r1 F1: On PG16+ Cloud SQL, `postgres` is non-superuser (CREATEROLE+CREATEDB); creating
+            # sv_controller leaves set_option=false. Temporarily grant SET TRUE (INHERIT FALSE) iff not already set.
+            is_super, has_set = _check_current_user_set_role(cur, target_role="sv_controller")
+            if (not is_super) and (not has_set) and allow_temp_set_role_grant:
+                cur.execute("GRANT sv_controller TO CURRENT_USER WITH INHERIT FALSE, SET TRUE")
+                granted_temp_set_role = True
+
             cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
             cur.execute(f'CREATE SCHEMA "{schema_name}"')
             cur.execute(
@@ -225,6 +280,7 @@ def _setup_e2e_schema(pg_spec: fpc.PgConnSpec, schema_name: str) -> None:
                 f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{schema_name}" TO sv_controller'
             )
         conn.commit()
+        return granted_temp_set_role
     except Exception:
         try:
             conn.rollback()
@@ -249,12 +305,12 @@ def _load_real_pg_mirror() -> tuple[Any, Any]:
 def run_e2e_probe(
     pg_spec: fpc.PgConnSpec,
     *,
-    schema_name: str = DEFAULT_E2E_SCHEMA,
     iterations: int = 10,
     on_before_cleanup: Callable[[], None] | None = None,
+    allow_temp_set_role_grant: bool = True,
 ) -> dict[str, Any]:
     """Execute full E2E mirror write test using real pg_mirror.apply.apply_flush under SET ROLE sv_controller."""
-    e2e_schema = _validate_e2e_schema(schema_name)
+    e2e_schema = _validate_e2e_schema(E2E_SCHEMA)
     if iterations < 1 or iterations > 200:
         raise E2EMirrorError(
             f"REFUSED: --iterations must be between 1 and 200 (got {iterations})",
@@ -310,10 +366,17 @@ def run_e2e_probe(
     run_tag = uuid.uuid4().hex[:8]
     latencies_ms: list[float] = []
     cleanup_remaining: int | None = None
+    granted_temp_set_role = False
+    temp_set_role_revoked = False
     probe_error: Exception | None = None
+    cleanup_errors: list[str] = []
 
     try:
-        _setup_e2e_schema(pg_spec, e2e_schema)
+        granted_temp_set_role = _setup_e2e_schema(
+            pg_spec,
+            e2e_schema,
+            allow_temp_set_role_grant=allow_temp_set_role_grant,
+        )
         pg_apply.MIRROR_SCHEMA = e2e_schema
         breaker = pg_apply.MirrorCircuitBreaker(failure_threshold=20, cooldown_seconds=60.0)
 
@@ -445,20 +508,41 @@ def run_e2e_probe(
 
     except Exception as exc:
         probe_error = exc
-        raise
     finally:
         pg_apply.MIRROR_SCHEMA = orig_mirror_schema
         try:
             cleanup_remaining = _drop_and_verify_zero_residue(pg_spec, e2e_schema)
+            if cleanup_remaining != 0:
+                cleanup_errors.append(
+                    f"E2E_CLEANUP_RESIDUE: schema {e2e_schema!r} still present in information_schema.schemata ({cleanup_remaining})"
+                )
         except Exception as cleanup_exc:
-            if probe_error is None:
-                safe_ce = fpc.format_safe_pg_error(cleanup_exc, dsn=pg_spec.dsn, secrets=pg_spec.secrets)
-                raise E2EMirrorError(f"E2E_CLEANUP_FAILED: {safe_ce}") from None
+            safe_ce = fpc.format_safe_pg_error(cleanup_exc, dsn=pg_spec.dsn, secrets=pg_spec.secrets)
+            cleanup_errors.append(f"E2E_CLEANUP_FAILED: {safe_ce}")
 
-    if cleanup_remaining != 0:
+        if granted_temp_set_role:
+            try:
+                revoked_ok = _revoke_temp_set_role_and_verify(pg_spec, target_role="sv_controller")
+                temp_set_role_revoked = revoked_ok
+                if not revoked_ok:
+                    cleanup_errors.append(
+                        "E2E_TEMP_SET_ROLE_REVOKE_FAILED: pg_auth_members.set_option still true after REVOKE"
+                    )
+            except Exception as rev_exc:
+                safe_re = fpc.format_safe_pg_error(rev_exc, dsn=pg_spec.dsn, secrets=pg_spec.secrets)
+                cleanup_errors.append(f"E2E_TEMP_SET_ROLE_REVOKE_FAILED: {safe_re}")
+
+    # CR r1 F5: NEVER hide cleanup failure or residual sv_mirror_e2e behind a primary mid-run error!
+    if probe_error is not None and cleanup_errors:
+        primary_msg = fpc.format_safe_pg_error(probe_error, dsn=pg_spec.dsn, secrets=pg_spec.secrets)
         raise E2EMirrorError(
-            f"E2E_CLEANUP_RESIDUE: schema {e2e_schema!r} still present in information_schema.schemata ({cleanup_remaining})"
-        )
+            f"primary_error={primary_msg} | cleanup_errors={'; '.join(cleanup_errors)}",
+            exit_code=EXIT_ERROR,
+        ) from None
+    if probe_error is not None:
+        raise probe_error
+    if cleanup_errors:
+        raise E2EMirrorError("; ".join(cleanup_errors), exit_code=EXIT_ERROR)
 
     # Snapshot learning & sv_mirror row counts AFTER cleanup and verify 0 changes!
     admin_after = pg_spec.open_connection(autocommit=True)
@@ -508,6 +592,8 @@ def run_e2e_probe(
         "cleanup": {
             "schema_dropped": True,
             "schemata_readback_count": cleanup_remaining,
+            "temp_set_role_granted": granted_temp_set_role,
+            "temp_set_role_revoked": temp_set_role_revoked if granted_temp_set_role else None,
         },
         "isolation": {
             "learning_tables_checked": len(learning_before),
@@ -520,14 +606,9 @@ def run_e2e_probe(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Card #972: Formal Cloud SQL Stage 1 mirror write E2E test (isolated sv_mirror_e2e schema)."
+        description="Card #972: Formal Cloud SQL Stage 1 mirror write E2E test (hardcoded isolated sv_mirror_e2e schema)."
     )
     fpc.add_formal_target_args(parser)
-    parser.add_argument(
-        "--schema",
-        default=DEFAULT_E2E_SCHEMA,
-        help=f"Isolated temporary E2E schema name (default: {DEFAULT_E2E_SCHEMA}; pg_* and domain schemas refused).",
-    )
     parser.add_argument("--iterations", type=int, default=10, help="Number of synthetic write batches for p50/p95 (default: 10).")
     parser.add_argument("--execute", action="store_true", help="Required to run E2E writes against --formal-target.")
     parser.add_argument("--out", type=Path, default=None, help="Optional output path for JSON receipt.")
@@ -563,7 +644,6 @@ def main(argv: list[str] | None = None) -> int:
 
         receipt = run_e2e_probe(
             pg_spec,
-            schema_name=args.schema,
             iterations=args.iterations,
         )
     except E2EMirrorError as exc:

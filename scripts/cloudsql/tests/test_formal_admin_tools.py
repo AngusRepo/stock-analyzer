@@ -323,6 +323,101 @@ class TestApplyFormalSqlOffline(unittest.TestCase):
                 with self.assertRaisesRegex(efm.E2EMirrorError, "REFUSED"):
                     efm._validate_e2e_schema(bad_schema)
 
+    def test_f4_e2e_cli_rejects_removed_schema_flag_before_connecting(self) -> None:
+        """CR r1 F4: --schema CLI flag is removed so a typo can never DROP a real schema."""
+        gc = _FakeGcloud()
+        so, se = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, _clean_env(), clear=True), \
+                mock.patch.object(fpc.subprocess, "run", gc), \
+                contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+            with self.assertRaises(SystemExit) as sysex:
+                efm.main(["--schema", "important_x", *FORMAL_ARGS, "--execute"])
+        self.assertEqual(sysex.exception.code, 2)
+        self.assertIn("unrecognized arguments", se.getvalue())
+        self.assertEqual(gc.calls, [])
+
+    def test_s1_reapply_rejects_non_repeatable_files(self) -> None:
+        """CR r1 S1: --reapply accepts ONLY repeatable files (grants_stage1.sql, roles.sql)."""
+        env = {**_clean_env(), "PG_DSN": "host=127.0.0.1 port=55467 dbname=sv_test"}
+        for bad in (
+            "pg_migrations/learning/0086_l4_opb_arm_replay_v2_signal_date_index.sql",
+            "pg_mirror_schema.sql",
+            "alter_triggers_search_path_stage1.sql",
+        ):
+            with self.subTest(bad=bad):
+                so, se = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                    rc = afs.main(["check", "--reapply", bad])
+                self.assertEqual(rc, afs.EXIT_REFUSED)
+                self.assertIn("repeatable", se.getvalue())
+
+    def test_f2_kill_flips_kv_to_d1_only_first_even_when_formal_login_or_proxy_fails(self) -> None:
+        """CR r1 F2: kill --formal-* MUST flip KV to d1_only FIRST on (a) gcloud fail, (b) residual PG_DSN, (c) proxy closed."""
+        initial_kv = {
+            pma.ROUTING_KV_KEY: {
+                "mode": pma.MODE_DUAL_WRITE,
+                "updated_at": "2026-12-26T00:00:00Z",
+                "release_ref": "abcdef12",
+            }
+        }
+
+        def _failing_gcloud(argv: list[str], **kwargs: Any) -> Any:
+            return types.SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr=f"ERROR project={CANARY_PROJECT} host={CANARY_HOST} pw={CANARY_PASS}",
+            )
+
+        def _closed_proxy_connect(*a: Any, **k: Any) -> Any:
+            raise OSError(f"connection refused host={CANARY_HOST} password={CANARY_PASS}")
+
+        fake_closed_pg = types.ModuleType("psycopg")
+        fake_closed_pg.connect = _closed_proxy_connect  # type: ignore[attr-defined]
+
+        cases = (
+            ("gcloud_fails", _clean_env(), _failing_gcloud, None),
+            ("residual_pg_dsn", {**_clean_env(), "PG_DSN": f"{PG_SCHEME}://u:{CANARY_PASS}@127.0.0.1:5432/sv_test"}, _FakeGcloud(), None),
+            ("proxy_closed", _clean_env(), _FakeGcloud(password=CANARY_PASS), fake_closed_pg),
+        )
+        for label, env, gc_fn, fake_pg in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                kv_path = Path(td) / "kv.json"
+                kv_path.write_text(json.dumps(initial_kv), encoding="utf-8")
+                so, se = io.StringIO(), io.StringIO()
+                patches = [
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(fpc.subprocess, "run", gc_fn),
+                ]
+                if fake_pg is not None:
+                    patches.append(mock.patch.dict(sys.modules, {"psycopg": fake_pg}))
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    stack.enter_context(contextlib.redirect_stdout(so))
+                    stack.enter_context(contextlib.redirect_stderr(se))
+                    rc = pma.main(
+                        [
+                            "kill",
+                            "--kv-file",
+                            str(kv_path),
+                            "--release-ref",
+                            "abcdef12",
+                            "--reason",
+                            f"drill_{label}",
+                            *FORMAL_ARGS,
+                        ]
+                    )
+                self.assertNotEqual(rc, 0, f"case={label} must exit non-zero when PG record fails")
+                self.assertIn("KV 已關、PG 未記錄", se.getvalue())
+                # Verify KV WAS flipped to d1_only despite formal login / PG failure!
+                kv_after = json.loads(kv_path.read_text(encoding="utf-8"))
+                self.assertEqual(kv_after[pma.ROUTING_KV_KEY]["mode"], pma.MODE_D1_ONLY)
+                # Verify ZERO canary secret leakage
+                blob = so.getvalue() + se.getvalue()
+                for needle in _canary_needles():
+                    self.assertNotIn(needle, blob)
+
 
 class TestCanarySecretRedactionAcrossAllTools(unittest.TestCase):
     """SPEC §4: Inject unique canary password/SA/host/DSN; verify 0 occurrences on normal & error paths."""

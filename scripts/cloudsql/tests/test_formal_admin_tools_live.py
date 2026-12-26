@@ -229,12 +229,13 @@ class TestFormalAdminToolsLivePG16(unittest.TestCase):
                 ).fetchone()
             )
 
-        # 2. First `apply` -> commits all 6 files + ledger
+        # 2. First `apply` -> commits all 6 files + ledger; CR r1 S4: includes next_required=["reindex"]
         rc, out, err = _run_afs(["apply", "--execute", "--expected-sha", self.head_sha], self.dsn)
         self.assertEqual(rc, 0, err)
         app1 = json.loads(out)
         self.assertEqual(app1["status"], "APPLY_OK")
         self.assertEqual([r["action"] for r in app1["results"]], ["applied"] * len(afs.DEFAULT_APPLY_ORDER))
+        self.assertEqual(app1["next_required"], ["reindex"])
 
         # Verify ledger rows & sv_controller SELECT-only enforcement (live INSERT MUST fail 42501!)
         with self.psycopg.connect(self.dsn, autocommit=False) as conn:
@@ -248,11 +249,12 @@ class TestFormalAdminToolsLivePG16(unittest.TestCase):
                 )
             conn.rollback()
 
-        # 3. Idempotent re-run -> ALL 6 files skipped
+        # 3. Idempotent re-run -> ALL 6 files skipped; CR r1 S4: next_required=[] when 0001 skipped
         rc, out, err = _run_afs(["apply", "--execute", "--expected-sha", self.head_sha], self.dsn)
         self.assertEqual(rc, 0, err)
         app2 = json.loads(out)
         self.assertEqual([r["action"] for r in app2["results"]], ["skipped"] * len(afs.DEFAULT_APPLY_ORDER))
+        self.assertEqual(app2["next_required"], [])
 
         # 4a. Modified SHA on non-repeatable migration -> REJECTED fail-closed!
         non_rep = "pg_migrations/learning/0086_l4_opb_arm_replay_v2_signal_date_index.sql"
@@ -411,6 +413,143 @@ class TestFormalAdminToolsLivePG16(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(json.loads(out)["status"], "READBACK_OK")
 
+        # 9. CR r1 S1: `--reapply grants_stage1.sql` repairs permission drift without manual SQL
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("GRANT TRUNCATE ON learning.l4_opb_arm_replay_v2 TO sv_controller")
+        rc_drift, _, _ = _run_afs(["readback"], self.dsn)
+        self.assertNotEqual(rc_drift, 0)
+        rc_rep, out_rep, err_rep = _run_afs(
+            ["apply", "--execute", "--expected-sha", self.head_sha, "--reapply", "grants_stage1.sql"],
+            self.dsn,
+        )
+        self.assertEqual(rc_rep, 0, err_rep)
+        rep_doc = json.loads(out_rep)
+        by_name_rep = {r["filename"]: r for r in rep_doc["results"]}
+        self.assertEqual(by_name_rep["grants_stage1.sql"]["action"], "reapplied")
+        self.assertEqual(by_name_rep["grants_stage1.sql"]["reason"], "forced_reapply")
+        rc_fixed, out_fixed, err_fixed = _run_afs(["readback"], self.dsn)
+        self.assertEqual(rc_fixed, 0, err_fixed)
+        self.assertEqual(json.loads(out_fixed)["status"], "READBACK_OK")
+
+        # 10. CR r1 S2: Strengthened readback catches SA in sv_trade, SA direct grant on market, bad search_path
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute(f'GRANT sv_trade TO "{CTRL_SA_CANARY}"')
+        try:
+            rc_s2a, out_s2a, err_s2a = _run_afs(["readback"], self.dsn)
+            self.assertNotEqual(rc_s2a, 0)
+            self._assert_no_canary(out_s2a + err_s2a)
+            self.assertIn("service_account_sv_trade_membership:controller", json.loads(out_s2a)["failures"])
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(f'REVOKE sv_trade FROM "{CTRL_SA_CANARY}"')
+
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute(f'GRANT USAGE ON SCHEMA market TO "{CTRL_SA_CANARY}"')
+        try:
+            rc_s2b, out_s2b, err_s2b = _run_afs(["readback"], self.dsn)
+            self.assertNotEqual(rc_s2b, 0)
+            self._assert_no_canary(out_s2b + err_s2b)
+            self.assertIn("service_account_other_schema_priv:controller:market", json.loads(out_s2b)["failures"])
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(f'REVOKE ALL ON SCHEMA market FROM "{CTRL_SA_CANARY}"')
+
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("ALTER ROLE sv_controller RESET search_path")
+        try:
+            rc_s2c, out_s2c, _ = _run_afs(["readback"], self.dsn)
+            self.assertNotEqual(rc_s2c, 0)
+            self.assertIn("sv_controller_search_path_mismatch", json.loads(out_s2c)["failures"])
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("ALTER ROLE sv_controller SET search_path = learning, sv_mirror")
+
+        # 11. CR r1 F3 + S3: Structural mismatches fail at check (with --out receipt!), apply, and readback
+        # (a) Missing column on sv_mirror.applied_flush_v1
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("ALTER TABLE sv_mirror.applied_flush_v1 DROP COLUMN mismatch_count")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                chk_out = Path(td) / "check_fail.json"
+                rc_f3a, out_f3a, err_f3a = _run_afs(["check", "--out", str(chk_out)], self.dsn)
+                self.assertNotEqual(rc_f3a, 0)
+                self.assertIn("STRUCTURE_CHECK_FAILED", err_f3a)
+                self.assertTrue(chk_out.is_file(), "S3: check MUST write --out JSON even on failure")
+                chk_doc = json.loads(chk_out.read_text(encoding="utf-8"))
+                self.assertEqual(chk_doc["status"], "CHECK_FAIL")
+                self.assertEqual(len(chk_doc["results"]), len(afs.DEFAULT_APPLY_ORDER))
+            rc_rb_f3a, out_rb_f3a, _ = _run_afs(["readback"], self.dsn)
+            self.assertNotEqual(rc_rb_f3a, 0)
+            self.assertTrue(any("mismatch_count" in f for f in json.loads(out_rb_f3a)["failures"]))
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(
+                    "ALTER TABLE sv_mirror.applied_flush_v1 ADD COLUMN mismatch_count INTEGER NOT NULL DEFAULT 0 CHECK (mismatch_count >= 0)"
+                )
+
+        # (b) Missing primary key on sv_mirror.applied_flush_v1
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("ALTER TABLE sv_mirror.applied_flush_v1 DROP CONSTRAINT applied_flush_v1_pkey")
+        try:
+            rc_f3b, _, err_f3b = _run_afs(["check"], self.dsn)
+            self.assertNotEqual(rc_f3b, 0)
+            self.assertIn("structure_pk_mismatch:sv_mirror.applied_flush_v1", err_f3b)
+            rc_rb_f3b, out_rb_f3b, _ = _run_afs(["readback"], self.dsn)
+            self.assertNotEqual(rc_rb_f3b, 0)
+            self.assertTrue(any("structure_pk_mismatch:sv_mirror.applied_flush_v1" in f for f in json.loads(out_rb_f3b)["failures"]))
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("ALTER TABLE sv_mirror.applied_flush_v1 ADD PRIMARY KEY (flush_id)")
+
+        # (c) Wrong column order on 0086 index
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("DROP INDEX learning.idx_l4_opb_arm_replay_v2_signal_date")
+            conn.execute(
+                'CREATE INDEX "idx_l4_opb_arm_replay_v2_signal_date" ON "learning"."l4_opb_arm_replay_v2" ("context_identity", "signal_date")'
+            )
+        try:
+            rc_f3c, _, err_f3c = _run_afs(["check"], self.dsn)
+            self.assertNotEqual(rc_f3c, 0)
+            self.assertIn("structure_index_columns_mismatch:learning.idx_l4_opb_arm_replay_v2_signal_date", err_f3c)
+            rc_rb_f3c, out_rb_f3c, _ = _run_afs(["readback"], self.dsn)
+            self.assertNotEqual(rc_rb_f3c, 0)
+            self.assertTrue(
+                any("idx_l4_opb_arm_replay_v2_signal_date" in f for f in json.loads(out_rb_f3c)["failures"])
+            )
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("DROP INDEX learning.idx_l4_opb_arm_replay_v2_signal_date")
+                conn.execute(
+                    'CREATE INDEX "idx_l4_opb_arm_replay_v2_signal_date" ON "learning"."l4_opb_arm_replay_v2" ("signal_date", "context_identity")'
+                )
+
+        # (d) Wrong column order on 0088 index
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("DROP INDEX learning.idx_l4_opb_arm_replay_runs_v1_context_finished")
+            conn.execute(
+                'CREATE INDEX "idx_l4_opb_arm_replay_runs_v1_context_finished" '
+                'ON "learning"."l4_opb_arm_replay_runs_v1" ("finished_at", "context_identity", "business_date")'
+            )
+        try:
+            rc_f3d, _, err_f3d = _run_afs(["check"], self.dsn)
+            self.assertNotEqual(rc_f3d, 0)
+            self.assertIn(
+                "structure_index_columns_mismatch:learning.idx_l4_opb_arm_replay_runs_v1_context_finished",
+                err_f3d,
+            )
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("DROP INDEX learning.idx_l4_opb_arm_replay_runs_v1_context_finished")
+                conn.execute(
+                    'CREATE INDEX "idx_l4_opb_arm_replay_runs_v1_context_finished" '
+                    'ON "learning"."l4_opb_arm_replay_runs_v1" ("business_date", "context_identity", "finished_at")'
+                )
+
+        # Confirm green again after F3 restorations
+        rc_end, out_end, err_end = _run_afs(["readback"], self.dsn)
+        self.assertEqual(rc_end, 0, err_end)
+        self.assertEqual(json.loads(out_end)["status"], "READBACK_OK")
+
     def test_02_e2e_formal_mirror_live_pg16_normal_and_crash_cleanup(self) -> None:
         # Normal E2E run via CLI
         with tempfile.TemporaryDirectory() as td:
@@ -447,6 +586,217 @@ class TestFormalAdminToolsLivePG16(unittest.TestCase):
                 (efm.DEFAULT_E2E_SCHEMA,),
             ).fetchone()[0]
             self.assertEqual(rem, 0, "finally block MUST drop sv_mirror_e2e even after mid-run failure")
+
+        # CR r1 F5: Mid-run error + cleanup failure MUST report BOTH errors AND readback turns RED while sv_mirror_e2e remains!
+        def _primary_boom() -> None:
+            raise RuntimeError("primary_mid_run_boom")
+
+        def _cleanup_boom(*a: object, **k: object) -> int:
+            raise RuntimeError("cleanup_drop_blocked")
+
+        try:
+            with mock.patch.object(efm, "_drop_and_verify_zero_residue", _cleanup_boom):
+                with self.assertRaises(efm.E2EMirrorError) as ctx_f5:
+                    efm.run_e2e_probe(spec, iterations=2, on_before_cleanup=_primary_boom)
+            err_text = str(ctx_f5.exception)
+            self.assertIn("primary_mid_run_boom", err_text)
+            self.assertIn("E2E_CLEANUP_FAILED", err_text)
+
+            # Because cleanup failed, sv_mirror_e2e is still present -> readback MUST turn RED!
+            rc_rb_e2e, out_rb_e2e, _ = _run_afs(["readback"], self.dsn)
+            self.assertNotEqual(rc_rb_e2e, 0)
+            rb_e2e_doc = json.loads(out_rb_e2e)
+            self.assertTrue(rb_e2e_doc["checks"]["residual_e2e_schema_exists"])
+            self.assertIn("residual_e2e_schema_present:sv_mirror_e2e", rb_e2e_doc["failures"])
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(f'DROP SCHEMA IF EXISTS "{efm.E2E_SCHEMA}" CASCADE')
+
+        rc_rb_clean, out_rb_clean, err_rb_clean = _run_afs(["readback"], self.dsn)
+        self.assertEqual(rc_rb_clean, 0, err_rb_clean)
+        self.assertFalse(json.loads(out_rb_clean)["checks"]["residual_e2e_schema_exists"])
+
+    def test_03_f1_non_superuser_cloudsql_admin_end_to_end_and_mutation(self) -> None:
+        """CR r1 F1: Simulate Cloud SQL non-superuser admin (CREATEROLE+CREATEDB, NOSUPERUSER).
+
+        Runs roles.sql -> apply -> grant-logins -> readback -> e2e_formal_mirror.py as non-superuser:
+          - Mutation (`allow_temp_set_role_grant=False`): fails RED with 42501 (cannot SET ROLE sv_controller).
+          - Normal run (`allow_temp_set_role_grant=True`): 100% PASS, set_option restored to false,
+            SET ROLE sv_controller rejected again afterward, SA memberships untouched, readback GREEN!
+        """
+        admin_role = "sv_cloudsql_nonsuper_972"
+        ctrl_sa = "stockvision-ml-controller@nonsuper-972.iam"
+        pipe_sa = "stockvision-pipeline@nonsuper-972.iam"
+        nonsuper_db = "stockvision_card972_nonsuper_test"
+
+        # Parse host/port from CLOUDSQL_TEST_PG_DSN for the isolated non-superuser DB
+        with self.psycopg.connect(self.dsn, autocommit=True) as sconn:
+            sconn.execute(f'DROP DATABASE IF EXISTS "{nonsuper_db}"')
+            # Clean up any leftover roles from a previous run of this test
+            for r in (ctrl_sa, pipe_sa, admin_role):
+                sconn.execute(
+                    f"""
+                    DO $$
+                    BEGIN
+                      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{r}') THEN
+                        EXECUTE 'REVOKE ALL ON DATABASE postgres FROM "{r}"';
+                      END IF;
+                    END $$;
+                    """
+                )
+            # Create non-superuser Cloud SQL equivalent admin role (CREATEROLE + CREATEDB + NOSUPERUSER)
+            sconn.execute(
+                f"""
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{admin_role}') THEN
+                    CREATE ROLE "{admin_role}" LOGIN CREATEROLE CREATEDB NOSUPERUSER;
+                  ELSE
+                    ALTER ROLE "{admin_role}" LOGIN CREATEROLE CREATEDB NOSUPERUSER NOBYPASSRLS;
+                  END IF;
+                END $$;
+                """
+            )
+            # Drop the 4 sv_* roles so the non-superuser admin creates them fresh via roles.sql (just like Cloud SQL!)
+            # First revoke memberships from our test01 roles & drop test01 DB objects owned by sv_* if any
+            sconn.execute(
+                f"""
+                CREATE DATABASE "{nonsuper_db}"
+                  WITH OWNER "{admin_role}" ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0
+                """
+            )
+
+        # Build DSN connecting directly as the non-superuser admin role (NOT postgres superuser!)
+        parts = self.dsn.split()
+        nonsuper_parts = []
+        for p in parts:
+            if p.startswith("user="):
+                nonsuper_parts.append(f"user={admin_role}")
+            elif p.startswith("dbname="):
+                nonsuper_parts.append(f"dbname={nonsuper_db}")
+            else:
+                nonsuper_parts.append(p)
+        nonsuper_dsn = " ".join(nonsuper_parts)
+
+        # Ensure `public` schema in the fresh DB is owned by the non-superuser admin (matching Cloud SQL `postgres`)
+        su_nonsuper_dsn = " ".join(
+            f"dbname={nonsuper_db}" if p.startswith("dbname=") else p for p in parts
+        )
+        with self.psycopg.connect(su_nonsuper_dsn, autocommit=True) as sconn:
+            sconn.execute(f'ALTER SCHEMA public OWNER TO "{admin_role}"')
+            # Grant admin_option ONLY (set_option=false, inherit_option=false) on sv_controller to admin_role,
+            # mirroring PG16 Cloud SQL where postgres creates sv_controller via CREATEROLE (admin=t, inherit=f, set=f)!
+            sconn.execute(
+                f'REVOKE sv_controller FROM "{admin_role}"'
+            )
+            sconn.execute(
+                f'GRANT sv_controller TO "{admin_role}" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE'
+            )
+            for sa in (ctrl_sa, pipe_sa):
+                sconn.execute(
+                    f"""
+                    DO $$
+                    BEGIN
+                      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{sa}') THEN
+                        CREATE ROLE "{sa}" LOGIN INHERIT;
+                      ELSE
+                        ALTER ROLE "{sa}" LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+                      END IF;
+                    END $$;
+                    """
+                )
+                sconn.execute(f'REVOKE sv_controller FROM "{sa}"')
+
+        try:
+            # Bootstrap Stage-0 learning + other 6 schemas as the non-superuser admin
+            with self.psycopg.connect(nonsuper_dsn, autocommit=True) as aconn:
+                self.assertFalse(
+                    aconn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0],
+                    "Test admin MUST be non-superuser!",
+                )
+                aconn.execute("CREATE SCHEMA sv_compat")
+                aconn.execute(
+                    """
+                    CREATE SCHEMA learning;
+                    CREATE TABLE learning.l4_opb_arm_replay_v2 (
+                      id BIGINT PRIMARY KEY,
+                      signal_date TEXT NOT NULL,
+                      context_identity TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE TABLE learning.l4_opb_arm_replay_runs_v1 (
+                      id BIGINT PRIMARY KEY,
+                      business_date TEXT NOT NULL,
+                      finished_at TEXT
+                    );
+                    """
+                )
+                for dom in afs.OTHER_DOMAIN_SCHEMAS:
+                    aconn.execute(f'CREATE SCHEMA "{dom}"')
+                    aconn.execute(f'CREATE TABLE "{dom}".sample_tbl (id BIGINT PRIMARY KEY)')
+
+            # 1. Run apply -> grant-logins -> readback AS non-superuser admin
+            rc_app, out_app, err_app = _run_afs(
+                ["apply", "--execute", "--expected-sha", self.head_sha], nonsuper_dsn
+            )
+            self.assertEqual(rc_app, 0, f"stdout={out_app}\nstderr={err_app}")
+
+            rc_gl, out_gl, err_gl = _run_afs(
+                ["grant-logins", "--execute", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
+                nonsuper_dsn,
+            )
+            self.assertEqual(rc_gl, 0, f"stdout={out_gl}\nstderr={err_gl}")
+
+            rc_rb1, out_rb1, err_rb1 = _run_afs(
+                ["readback", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
+                nonsuper_dsn,
+            )
+            self.assertEqual(rc_rb1, 0, f"stdout={out_rb1}\nstderr={err_rb1}")
+
+            # Confirm non-superuser currently has set_option=false and CANNOT SET ROLE sv_controller directly
+            with self.psycopg.connect(nonsuper_dsn, autocommit=True) as aconn:
+                with aconn.cursor() as cur:
+                    is_sup, has_set_before = efm._check_current_user_set_role(cur)
+                    self.assertFalse(is_sup)
+                    self.assertFalse(has_set_before)
+                with self.assertRaises(self.psycopg.errors.InsufficientPrivilege):
+                    aconn.execute("SET ROLE sv_controller")
+
+            # 2. MUTATION TEST (CR r1 F1): Without temp GRANT, e2e_formal_mirror MUST fail with pg_42501!
+            nonsuper_spec = fpc.PgConnSpec(mode="dsn", dsn=nonsuper_dsn)
+            with self.assertRaises(efm.E2EMirrorError) as ctx_mut:
+                efm.run_e2e_probe(nonsuper_spec, iterations=2, allow_temp_set_role_grant=False)
+            self.assertIn("pg_42501", str(ctx_mut.exception))
+
+            # 3. REAL RUN AS non-superuser admin via CLI -> MUST 100% PASS!
+            rc_e2e, out_e2e, err_e2e = _run_efm(["--iterations", "3"], nonsuper_dsn)
+            self.assertEqual(rc_e2e, 0, f"stdout={out_e2e}\nstderr={err_e2e}")
+            e2e_doc = json.loads(out_e2e)
+            self.assertEqual(e2e_doc["status"], "E2E_OK")
+            self.assertTrue(e2e_doc["cleanup"]["temp_set_role_granted"])
+            self.assertTrue(e2e_doc["cleanup"]["temp_set_role_revoked"])
+
+            # 4. Post-E2E readback: set_option MUST be back to False, SET ROLE rejected again, SA grants intact, readback GREEN!
+            with self.psycopg.connect(nonsuper_dsn, autocommit=True) as aconn:
+                with aconn.cursor() as cur:
+                    _, has_set_after = efm._check_current_user_set_role(cur)
+                    self.assertFalse(has_set_after, "set_option MUST be restored to false after E2E")
+                with self.assertRaises(self.psycopg.errors.InsufficientPrivilege):
+                    aconn.execute("SET ROLE sv_controller")
+
+            rc_rb2, out_rb2, err_rb2 = _run_afs(
+                ["readback", "--controller-login", ctrl_sa, "--pipeline-login", pipe_sa],
+                nonsuper_dsn,
+            )
+            self.assertEqual(rc_rb2, 0, f"stdout={out_rb2}\nstderr={err_rb2}")
+            self.assertEqual(json.loads(out_rb2)["status"], "READBACK_OK")
+        finally:
+            with self.psycopg.connect(self.dsn, autocommit=True) as sconn:
+                sconn.execute(f'DROP DATABASE IF EXISTS "{nonsuper_db}"')
+                for sa in (ctrl_sa, pipe_sa):
+                    sconn.execute(f'REVOKE sv_controller FROM "{sa}"')
+                    sconn.execute(f'DROP ROLE IF EXISTS "{sa}"')
+                sconn.execute(f'REVOKE sv_controller FROM "{admin_role}"')
+                sconn.execute(f'DROP ROLE IF EXISTS "{admin_role}"')
 
 
 if __name__ == "__main__":

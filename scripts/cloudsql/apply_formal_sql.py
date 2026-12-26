@@ -134,9 +134,16 @@ SV_COMPAT_DATE_SAMPLES: tuple[tuple[str, str, str | None, str], ...] = (
 class ApplySqlError(RuntimeError):
     """Fail-closed error for apply_formal_sql operations."""
 
-    def __init__(self, message: str, *, exit_code: int = EXIT_REFUSED) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: int = EXIT_REFUSED,
+        receipt: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.exit_code = exit_code
+        self.receipt = receipt
 
 
 def _utc_now_iso() -> str:
@@ -502,6 +509,312 @@ def cmd_plan(
     }
 
 
+# ---------------------------------------------------------------------------
+# CR r1 F3: Shared Structural Verification (runs inside check/apply tx AND readback)
+# ---------------------------------------------------------------------------
+_EXPECTED_TABLE_STRUCTURES: dict[tuple[str, str], dict[str, Any]] = {
+    (LEDGER_SCHEMA, "applied_flush_v1"): {
+        "columns": {
+            "flush_id": ("text", False),
+            "source": ("text", False),
+            "entry_count": ("integer", False),
+            "d1_changes": ("integer", False),
+            "pg_changes": ("integer", False),
+            "mismatch_count": ("integer", False),
+            "applied_at": ("text", False),
+        },
+        "pk": ("flush_id",),
+        "check_tokens": (
+            ("entry_count", ">= 0"),
+            ("d1_changes", ">= 0"),
+            ("pg_changes", ">= 0"),
+            ("mismatch_count", ">= 0"),
+        ),
+    },
+    (LEDGER_SCHEMA, "reconcile_queue_v1"): {
+        "columns": {
+            "id": ("bigint", False),
+            "table_name": ("text", False),
+            "key_json": ("text", True),
+            "reason": ("text", False),
+            "enqueued_at": ("text", False),
+            "state": ("text", False),
+        },
+        "pk": ("id",),
+        "check_tokens": (
+            ("state", "pending", "reconciled", "ignored", "needs_weekend_reload"),
+        ),
+    },
+    (LEDGER_SCHEMA, "parity_runs_v1"): {
+        "columns": {
+            "run_id": ("text", False),
+            "run_date": ("text", False),
+            "table_name": ("text", False),
+            "level": ("text", False),
+            "metrics_json": ("text", False),
+            "diff_count": ("integer", False),
+            "status": ("text", False),
+        },
+        "pk": ("run_id", "table_name", "level"),
+        "check_tokens": (
+            ("level", "L0", "L1", "L2", "weekly"),
+            ("diff_count", ">= 0"),
+            ("status", "ok", "diff", "error", "skipped"),
+        ),
+    },
+    (LEDGER_SCHEMA, LEDGER_TABLE): {
+        "columns": {
+            "filename": ("text", False),
+            "sha256": ("text", False),
+            "applied_at": ("text", False),
+        },
+        "pk": ("filename",),
+        "check_tokens": (),
+    },
+}
+
+_EXPECTED_INDEX_STRUCTURES: dict[tuple[str, str], dict[str, Any]] = {
+    ("learning", "idx_l4_opb_arm_replay_v2_signal_date"): {
+        "table": "l4_opb_arm_replay_v2",
+        "columns": ["signal_date", "context_identity"],
+        "group": "0086",
+    },
+    ("learning", "idx_l4_opb_arm_replay_runs_v1_context_finished"): {
+        "table": "l4_opb_arm_replay_runs_v1",
+        "columns": ["business_date", "context_identity", "finished_at"],
+        "group": "0088",
+    },
+    (LEDGER_SCHEMA, "idx_sv_mirror_applied_flush_v1_applied_at"): {
+        "table": "applied_flush_v1",
+        "columns": ["applied_at"],
+        "group": "mirror",
+    },
+    (LEDGER_SCHEMA, "idx_sv_mirror_reconcile_queue_v1_state_enqueued"): {
+        "table": "reconcile_queue_v1",
+        "columns": ["state", "enqueued_at"],
+        "group": "mirror",
+    },
+    (LEDGER_SCHEMA, "idx_sv_mirror_parity_runs_v1_date"): {
+        "table": "parity_runs_v1",
+        "columns": ["run_date", "table_name"],
+        "group": "mirror",
+    },
+}
+
+SV_COMPAT_0001_FILENAME = "pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql"
+LEARNING_0086_FILENAME = "pg_migrations/learning/0086_l4_opb_arm_replay_v2_signal_date_index.sql"
+LEARNING_0088_FILENAME = "pg_migrations/learning/0088_l4_opb_arm_replay_runs_context_identity.sql"
+E2E_TEMP_SCHEMA_NAME = "sv_mirror_e2e"
+
+
+def verify_stage1_schema_structure(
+    cur: Any,
+    *,
+    check_mirror: bool = True,
+    check_0086: bool = True,
+    check_0088: bool = True,
+) -> tuple[dict[str, Any], list[str]]:
+    """Verify exact columns, types, NOT NULL, PK, CHECKs, defaults, and ordered valid indexes (CR r1 F3)."""
+    failures: list[str] = []
+    report: dict[str, Any] = {"tables": {}, "columns": {}, "indexes": {}}
+
+    if check_mirror:
+        for (sch, tbl), spec in _EXPECTED_TABLE_STRUCTURES.items():
+            cur.execute(
+                """
+                SELECT column_name, data_type, is_nullable, column_default
+                  FROM information_schema.columns
+                 WHERE table_schema = %s AND table_name = %s
+                 ORDER BY ordinal_position
+                """,
+                (sch, tbl),
+            )
+            actual_cols = {
+                str(cname): (str(dtype).lower(), str(isnull).upper() == "YES", cdef)
+                for cname, dtype, isnull, cdef in cur.fetchall()
+            }
+            tkey = f"{sch}.{tbl}"
+            if not actual_cols:
+                failures.append(f"structure_table_missing:{tkey}")
+                report["tables"][tkey] = {"exists": False}
+                continue
+
+            missing_cols = sorted(set(spec["columns"]) - set(actual_cols))
+            extra_cols = sorted(set(actual_cols) - set(spec["columns"]))
+            col_mismatches: list[str] = []
+            for cname, (exp_type, exp_nullable) in spec["columns"].items():
+                if cname not in actual_cols:
+                    continue
+                act_type, act_nullable, _ = actual_cols[cname]
+                if act_type != exp_type:
+                    col_mismatches.append(f"{cname}:type={act_type}!={exp_type}")
+                if act_nullable != exp_nullable:
+                    col_mismatches.append(f"{cname}:nullable={act_nullable}!={exp_nullable}")
+            if missing_cols:
+                failures.append(f"structure_columns_missing:{tkey}:{','.join(missing_cols)}")
+            if extra_cols:
+                failures.append(f"structure_columns_extra:{tkey}:{','.join(extra_cols)}")
+            for cm in col_mismatches:
+                failures.append(f"structure_column_mismatch:{tkey}:{cm}")
+
+            # Ordered primary key check
+            cur.execute(
+                """
+                SELECT ARRAY(
+                         SELECT a.attname
+                           FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                           JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                          ORDER BY k.ord
+                       )
+                  FROM pg_constraint con
+                  JOIN pg_class c ON c.oid = con.conrelid
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = %s AND c.relname = %s AND con.contype = 'p'
+                """,
+                (sch, tbl),
+            )
+            pk_row = cur.fetchone()
+            actual_pk = tuple(str(x) for x in pk_row[0]) if (pk_row and pk_row[0]) else ()
+            if actual_pk != spec["pk"]:
+                failures.append(f"structure_pk_mismatch:{tkey}:actual={list(actual_pk)}:expected={list(spec['pk'])}")
+
+            # CHECK constraint definitions
+            cur.execute(
+                """
+                SELECT pg_get_constraintdef(con.oid)
+                  FROM pg_constraint con
+                  JOIN pg_class c ON c.oid = con.conrelid
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = %s AND c.relname = %s AND con.contype = 'c'
+                 ORDER BY con.conname
+                """,
+                (sch, tbl),
+            )
+            check_defs = [str(r[0]) for r in cur.fetchall()]
+            missing_checks: list[str] = []
+            for req_tokens in spec["check_tokens"]:
+                if not any(all(tok in cdef for tok in req_tokens) for cdef in check_defs):
+                    missing_checks.append("+".join(req_tokens))
+                    failures.append(f"structure_check_missing:{tkey}:{'+'.join(req_tokens)}")
+
+            report["tables"][tkey] = {
+                "exists": True,
+                "pk": list(actual_pk),
+                "missing_columns": missing_cols,
+                "extra_columns": extra_cols,
+                "column_mismatches": col_mismatches,
+                "missing_checks": missing_checks,
+            }
+
+    # 0088 column check: learning.l4_opb_arm_replay_runs_v1.context_identity (TEXT NOT NULL DEFAULT '')
+    if check_0088:
+        cur.execute(
+            """
+            SELECT data_type, is_nullable, column_default
+              FROM information_schema.columns
+             WHERE table_schema = 'learning'
+               AND table_name = 'l4_opb_arm_replay_runs_v1'
+               AND column_name = 'context_identity'
+            """
+        )
+        crow = cur.fetchone()
+        ckey = "learning.l4_opb_arm_replay_runs_v1.context_identity"
+        if crow is None:
+            failures.append(f"structure_column_missing:{ckey}")
+            report["columns"][ckey] = {"exists": False}
+        else:
+            c_dtype = str(crow[0]).lower()
+            c_nullable = str(crow[1]).upper() == "YES"
+            c_default = "" if crow[2] is None else str(crow[2]).strip()
+            default_ok = c_default in ("''::text", "''")
+            if c_dtype != "text":
+                failures.append(f"structure_column_mismatch:{ckey}:type={c_dtype}!=text")
+            if c_nullable:
+                failures.append(f"structure_column_mismatch:{ckey}:nullable=true!=false")
+            if not default_ok:
+                failures.append(f"structure_column_mismatch:{ckey}:default={c_default!r}!='''::text'")
+            report["columns"][ckey] = {
+                "exists": True,
+                "data_type": c_dtype,
+                "is_nullable": c_nullable,
+                "column_default": c_default,
+                "default_ok": default_ok,
+            }
+
+    # Ordered index & indisvalid checks for 0086, 0088, and sv_mirror
+    enabled_groups: set[str] = set()
+    if check_mirror:
+        enabled_groups.add("mirror")
+    if check_0086:
+        enabled_groups.add("0086")
+    if check_0088:
+        enabled_groups.add("0088")
+
+    for (sch, idx_name), ispec in _EXPECTED_INDEX_STRUCTURES.items():
+        if ispec["group"] not in enabled_groups:
+            continue
+        ikey = f"{sch}.{idx_name}"
+        cur.execute(
+            """
+            SELECT t.relname,
+                   i.indisvalid,
+                   ARRAY(
+                     SELECT a.attname
+                       FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                       LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                      ORDER BY k.ord
+                   )
+              FROM pg_index i
+              JOIN pg_class c ON c.oid = i.indexrelid
+              JOIN pg_class t ON t.oid = i.indrelid
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = %s AND c.relname = %s
+            """,
+            (sch, idx_name),
+        )
+        irow = cur.fetchone()
+        if irow is None:
+            failures.append(f"structure_index_missing:{ikey}")
+            report["indexes"][ikey] = {"exists": False}
+            continue
+        act_tbl = str(irow[0])
+        act_valid = bool(irow[1])
+        act_cols = [str(x) for x in (irow[2] or [])]
+        if act_tbl != ispec["table"]:
+            failures.append(f"structure_index_table_mismatch:{ikey}:{act_tbl}!={ispec['table']}")
+        if not act_valid:
+            failures.append(f"structure_index_invalid:{ikey}")
+        if act_cols != ispec["columns"]:
+            failures.append(f"structure_index_columns_mismatch:{ikey}:actual={act_cols}:expected={ispec['columns']}")
+        report["indexes"][ikey] = {
+            "exists": True,
+            "table": act_tbl,
+            "indisvalid": act_valid,
+            "columns": act_cols,
+        }
+
+    return report, failures
+
+
+def _validate_reapply_files(reapply_files: Sequence[str] | None) -> frozenset[str]:
+    """CR r1 S1: Validate --reapply entries strictly belong to REPEATABLE_FILES (grants_stage1.sql, roles.sql)."""
+    if not reapply_files:
+        return frozenset()
+    out: set[str] = set()
+    for raw in reapply_files:
+        for part in str(raw).split(","):
+            norm = part.strip().replace("\\", "/")
+            if not norm:
+                continue
+            if norm not in REPEATABLE_FILES:
+                raise ApplySqlError(
+                    f"REFUSED: --reapply only permits repeatable files {sorted(REPEATABLE_FILES)}, got {norm!r}",
+                    exit_code=EXIT_REFUSED,
+                )
+            out.add(norm)
+    return frozenset(out)
+
+
 def _execute_batch(
     pg_spec: fpc.PgConnSpec,
     *,
@@ -509,11 +822,36 @@ def _execute_batch(
     files: Sequence[dict[str, Any]],
     commit: bool,
     git_info: dict[str, Any],
+    reapply_files: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Execute the entire SQL batch inside ONE transaction; commit iff commit=True, else ALWAYS ROLLBACK."""
     cmd_name = "apply" if commit else "check"
     per_file: list[dict[str, Any]] = []
     now_iso = _utc_now_iso()
+    file_names = {item["filename"] for item in files}
+    structure_report: dict[str, Any] = {}
+
+    def _build_receipt(*, ok: bool, error_msg: str | None = None) -> dict[str, Any]:
+        applied_0001 = any(
+            r.get("filename") == SV_COMPAT_0001_FILENAME
+            and r.get("action") in ("applied", "reapplied", "would_apply", "would_reapply")
+            for r in per_file
+        )
+        rec: dict[str, Any] = {
+            "command": cmd_name,
+            "status": ("APPLY_OK" if commit else "CHECK_OK") if ok else ("APPLY_FAIL" if commit else "CHECK_FAIL"),
+            "committed": commit and ok,
+            "rolled_back": (not commit) or (not ok),
+            "target_mode": pg_spec.mode,
+            "git": git_info,
+            "ledger_table": f"{LEDGER_SCHEMA}.{LEDGER_TABLE}",
+            "results": per_file,
+            "structure_check": structure_report,
+            "next_required": ["reindex"] if (ok and applied_0001) else [],
+        }
+        if error_msg is not None:
+            rec["error"] = error_msg
+        return rec
 
     conn = pg_spec.open_connection(autocommit=False)
     try:
@@ -526,9 +864,10 @@ def _execute_batch(
                 sha = item["sha256"]
                 repeatable = bool(item["repeatable"])
                 prev = existing.get(fname)
+                forced_reapply = fname in reapply_files
 
                 if prev is not None:
-                    if prev["sha256"] == sha:
+                    if prev["sha256"] == sha and not forced_reapply:
                         per_file.append(
                             {
                                 "filename": fname,
@@ -539,7 +878,7 @@ def _execute_batch(
                             }
                         )
                         continue
-                    if not repeatable:
+                    if prev["sha256"] != sha and not repeatable:
                         per_file.append(
                             {
                                 "filename": fname,
@@ -550,10 +889,14 @@ def _execute_batch(
                                 "reason": "non_repeatable_file_sha_changed",
                             }
                         )
-                        raise ApplySqlError(
+                        err_msg = (
                             f"REFUSED: {fname!r} was already applied with a different SHA-256 "
-                            "(non-repeatable SQL file modification rejected)",
+                            "(non-repeatable SQL file modification rejected)"
+                        )
+                        raise ApplySqlError(
+                            err_msg,
                             exit_code=EXIT_REFUSED,
+                            receipt=_build_receipt(ok=False, error_msg=err_msg),
                         )
                     action_label = "reapplied" if commit else "would_reapply"
                 else:
@@ -573,21 +916,46 @@ def _execute_batch(
                             "error": safe_err,
                         }
                     )
-                    raise ApplySqlError(f"SQL execution failed on {fname!r}: {safe_err}", exit_code=EXIT_ERROR) from None
+                    err_msg = f"SQL execution failed on {fname!r}: {safe_err}"
+                    raise ApplySqlError(
+                        err_msg,
+                        exit_code=EXIT_ERROR,
+                        receipt=_build_receipt(ok=False, error_msg=err_msg),
+                    ) from None
 
                 to_record.append((fname, sha))
-                per_file.append(
-                    {
-                        "filename": fname,
-                        "sha256": sha,
-                        "status": "ok",
-                        "action": action_label,
-                    }
-                )
+                entry_out: dict[str, Any] = {
+                    "filename": fname,
+                    "sha256": sha,
+                    "status": "ok",
+                    "action": action_label,
+                }
+                if forced_reapply and prev is not None and prev["sha256"] == sha:
+                    entry_out["reason"] = "forced_reapply"
+                per_file.append(entry_out)
 
             _ensure_ledger_and_select_only_grant(cur)
             for fname, sha in to_record:
                 _upsert_ledger_row(cur, filename=fname, sha256=sha, applied_at=now_iso)
+
+            # CR r1 F3: Structural verification INSIDE the same tx before COMMIT/ROLLBACK!
+            check_mirror = "pg_mirror_schema.sql" in file_names
+            check_0086 = LEARNING_0086_FILENAME in file_names
+            check_0088 = LEARNING_0088_FILENAME in file_names
+            if check_mirror or check_0086 or check_0088:
+                structure_report, struct_failures = verify_stage1_schema_structure(
+                    cur,
+                    check_mirror=check_mirror,
+                    check_0086=check_0086,
+                    check_0088=check_0088,
+                )
+                if struct_failures:
+                    err_msg = f"STRUCTURE_CHECK_FAILED: {'; '.join(struct_failures)}"
+                    raise ApplySqlError(
+                        err_msg,
+                        exit_code=EXIT_ERROR,
+                        receipt=_build_receipt(ok=False, error_msg=err_msg),
+                    )
 
         if commit:
             conn.commit()
@@ -610,16 +978,7 @@ def _execute_batch(
         except Exception:
             pass
 
-    return {
-        "command": cmd_name,
-        "status": "APPLY_OK" if commit else "CHECK_OK",
-        "committed": commit,
-        "rolled_back": not commit,
-        "target_mode": pg_spec.mode,
-        "git": git_info,
-        "ledger_table": f"{LEDGER_SCHEMA}.{LEDGER_TABLE}",
-        "results": per_file,
-    }
+    return _build_receipt(ok=True)
 
 
 def cmd_check(
@@ -629,7 +988,11 @@ def cmd_check(
     include_roles: bool = False,
     explicit_files: Sequence[str] | None = None,
     expected_sha: str | None = None,
+    reapply_files: Sequence[str] | None = None,
 ) -> dict[str, Any]:
+    reapply_set = _validate_reapply_files(reapply_files)
+    if "roles.sql" in reapply_set and explicit_files is None:
+        include_roles = True
     files = resolve_target_files(
         repo_root=repo_root,
         include_roles=include_roles,
@@ -642,7 +1005,14 @@ def cmd_check(
         require_expected_sha=False,
         enforce_clean=True,
     )
-    return _execute_batch(pg_spec, repo_root=repo_root, files=files, commit=False, git_info=git_info)
+    return _execute_batch(
+        pg_spec,
+        repo_root=repo_root,
+        files=files,
+        commit=False,
+        git_info=git_info,
+        reapply_files=reapply_set,
+    )
 
 
 def cmd_apply(
@@ -653,11 +1023,15 @@ def cmd_apply(
     expected_sha: str | None,
     include_roles: bool = False,
     explicit_files: Sequence[str] | None = None,
+    reapply_files: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     if not execute:
         raise ApplySqlError("REFUSED: apply requires --execute", exit_code=EXIT_REFUSED)
     if not (expected_sha or "").strip():
         raise ApplySqlError("REFUSED: apply requires --expected-sha <main sha>", exit_code=EXIT_REFUSED)
+    reapply_set = _validate_reapply_files(reapply_files)
+    if "roles.sql" in reapply_set and explicit_files is None:
+        include_roles = True
     files = resolve_target_files(
         repo_root=repo_root,
         include_roles=include_roles,
@@ -670,7 +1044,14 @@ def cmd_apply(
         require_expected_sha=True,
         enforce_clean=True,
     )
-    return _execute_batch(pg_spec, repo_root=repo_root, files=files, commit=True, git_info=git_info)
+    return _execute_batch(
+        pg_spec,
+        repo_root=repo_root,
+        files=files,
+        commit=True,
+        git_info=git_info,
+        reapply_files=reapply_set,
+    )
 
 
 def cmd_reindex(
@@ -1217,7 +1598,109 @@ def cmd_readback(
                         failures.append(f"service_account_admin_membership:{label}")
                         break
 
+                # CR r1 S2: SA logins must NOT be members of sv_trade
+                cur.execute("SELECT pg_has_role(%s, 'sv_trade', 'MEMBER')", (login,))
+                if bool((cur.fetchone() or [False])[0]):
+                    label_ok = False
+                    failures.append(f"service_account_sv_trade_membership:{label}")
+
+                # CR r1 S2: Direct grants on SA logins to non-learning / non-sv_mirror schemas MUST be 0
+                for dom in OTHER_DOMAIN_SCHEMAS:
+                    cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (dom,))
+                    if cur.fetchone() is None:
+                        continue
+                    cur.execute(
+                        """
+                        SELECT has_schema_privilege(%s, %s, 'USAGE'),
+                               has_schema_privilege(%s, %s, 'CREATE')
+                        """,
+                        (login, dom, login, dom),
+                    )
+                    sa_use, sa_crt = cur.fetchone()
+                    if bool(sa_use) or bool(sa_crt):
+                        label_ok = False
+                        failures.append(f"service_account_other_schema_priv:{label}:{dom}")
+                    cur.execute(
+                        """
+                        SELECT c.relname
+                          FROM pg_class c
+                          JOIN pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname = %s AND c.relkind IN ('r', 'p')
+                           AND (
+                             has_table_privilege(%s, c.oid, 'SELECT')
+                             OR has_table_privilege(%s, c.oid, 'INSERT')
+                             OR has_table_privilege(%s, c.oid, 'UPDATE')
+                             OR has_table_privilege(%s, c.oid, 'DELETE')
+                             OR has_table_privilege(%s, c.oid, 'TRUNCATE')
+                           )
+                         ORDER BY c.relname
+                        """,
+                        (dom, login, login, login, login, login),
+                    )
+                    for (bad_tbl,) in cur.fetchall():
+                        label_ok = False
+                        failures.append(f"service_account_other_table_priv:{label}:{dom}.{bad_tbl}")
+
                 sa_status[label] = "ok" if label_ok else "fail"
+
+            # CR r1 S2: Verify sv_controller search_path & ALTER DEFAULT PRIVILEGES on learning/sv_mirror
+            ctrl_cfg = (roles_out.get("sv_controller") or {}).get("rolconfig") or []
+            ctrl_search_path_ok = any(
+                c.replace(" ", "") == "search_path=learning,sv_mirror" for c in ctrl_cfg
+            )
+            if not ctrl_search_path_ok:
+                failures.append("sv_controller_search_path_mismatch")
+
+            default_privs_out: dict[str, dict[str, Any]] = {}
+            for sch in ("learning", "sv_mirror"):
+                cur.execute(
+                    """
+                    SELECT d.defaclacl::text[]
+                      FROM pg_default_acl d
+                      JOIN pg_namespace n ON n.oid = d.defaclnamespace
+                     WHERE n.nspname = %s AND d.defaclobjtype = 'r'
+                    """,
+                    (sch,),
+                )
+                acl_entries = [str(item) for row in cur.fetchall() for item in (row[0] or [])]
+                has_ctrl_dml = False
+                has_bad_ctrl = False
+                has_public_acl = False
+                for acl in acl_entries:
+                    if acl.startswith("="):
+                        has_public_acl = True
+                    elif acl.startswith("sv_controller="):
+                        priv_chars = acl.split("=", 1)[1].split("/", 1)[0]
+                        if set(priv_chars) == {"a", "r", "w", "d"}:
+                            has_ctrl_dml = True
+                        else:
+                            has_bad_ctrl = True
+                if not has_ctrl_dml or has_bad_ctrl or has_public_acl:
+                    failures.append(
+                        f"default_privileges_violation:{sch}:ctrl_dml={has_ctrl_dml}:bad_ctrl={has_bad_ctrl}:public={has_public_acl}"
+                    )
+                default_privs_out[sch] = {
+                    "sv_controller_dml_only": has_ctrl_dml and not has_bad_ctrl,
+                    "public_absent": not has_public_acl,
+                }
+
+            # CR r1 F3: Structural verification of sv_mirror tables, 0088 column/default, 0086/0088 ordered valid indexes
+            structure_out, struct_failures = verify_stage1_schema_structure(
+                cur,
+                check_mirror=True,
+                check_0086=True,
+                check_0088=True,
+            )
+            failures.extend(struct_failures)
+
+            # CR r1 F5: Verify temporary E2E schema sv_mirror_e2e does NOT exist
+            cur.execute(
+                "SELECT 1 FROM information_schema.schemata WHERE schema_name = %s",
+                (E2E_TEMP_SCHEMA_NAME,),
+            )
+            residual_e2e_exists = cur.fetchone() is not None
+            if residual_e2e_exists:
+                failures.append(f"residual_e2e_schema_present:{E2E_TEMP_SCHEMA_NAME}")
 
             # ---------------------------------------------------------------
             # Check 4: sv_compat.sqlite_datetime & sv_compat.sqlite_date (3 samples each + 0 julianday)
@@ -1309,11 +1792,15 @@ def cmd_readback(
                 "owned_tables_count": owned_tables_count,
                 "owned_schemas_count": owned_schemas_count,
                 "can_truncate_any_table": any_can_truncate,
+                "search_path_ok": ctrl_search_path_ok,
+                "default_privileges": default_privs_out,
                 "revoke_invariants": revoke_checks,
                 "table_privileges": table_privs,
                 "other_domain_schemas": other_schemas_out,
             },
             "service_accounts": sa_status,
+            "schema_structure": structure_out,
+            "residual_e2e_schema_exists": residual_e2e_exists,
             "sv_compat": {
                 "julianday_positions": fn_defs,
                 "sqlite_datetime_samples": dt_samples_out,
@@ -1363,11 +1850,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_check = sub.add_parser("check", help="Execute batch in ONE transaction and ROLLBACK.")
     _add_common(p_check)
     _add_batch_opts(p_check)
+    p_check.add_argument(
+        "--reapply",
+        action="append",
+        default=None,
+        help=f"Force re-apply of repeatable allowlisted file(s) only ({sorted(REPEATABLE_FILES)}).",
+    )
 
     p_apply = sub.add_parser("apply", help="Execute batch in ONE transaction and COMMIT (requires --execute & --expected-sha).")
     _add_common(p_apply)
     _add_batch_opts(p_apply)
     p_apply.add_argument("--execute", action="store_true", help="Required to commit SQL changes.")
+    p_apply.add_argument(
+        "--reapply",
+        action="append",
+        default=None,
+        help=f"Force re-apply of repeatable allowlisted file(s) only ({sorted(REPEATABLE_FILES)}).",
+    )
 
     p_reindex = sub.add_parser("reindex", help="Run REINDEX INDEX CONCURRENTLY on allowlisted index outside tx.")
     _add_common(p_reindex)
@@ -1455,6 +1954,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_roles=args.include_roles,
                 explicit_files=explicit_files,
                 expected_sha=args.expected_sha,
+                reapply_files=args.reapply,
             )
         elif args.command == "apply":
             assert pg_spec is not None
@@ -1465,6 +1965,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_sha=args.expected_sha,
                 include_roles=args.include_roles,
                 explicit_files=explicit_files,
+                reapply_files=args.reapply,
             )
         elif args.command == "reindex":
             assert pg_spec is not None or args.dry_run
@@ -1504,6 +2005,12 @@ def main(argv: list[str] | None = None) -> int:
 
     except ApplySqlError as exc:
         msg = fpc.sanitize_error_text(str(exc), dsn=dsn_for_redact, secrets=secrets)
+        # CR r1 S3: On check/apply failure, preserve earlier succeeded files & write --out JSON receipt!
+        if exc.receipt is not None:
+            redacted_fail = fpc.redact_json_obj(exc.receipt, dsn=dsn_for_redact, secrets=secrets)
+            if getattr(args, "out", None) is not None:
+                _atomic_write_json(args.out, redacted_fail)
+            print(json.dumps(redacted_fail, indent=2, ensure_ascii=False))
         sys.stderr.write(f"APPLY_FORMAL_SQL_FAILED: {msg}\n")
         return exc.exit_code
     except RuntimeError as exc:

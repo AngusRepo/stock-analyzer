@@ -235,6 +235,10 @@ PY
     pwsh -NoProfile -File scripts/p12_secret_scan.ps1 -Root "$PWD" || fail "hygiene: P12 secret scan"
     hygiene_py="$(command -v python || command -v python3)" || { fail "hygiene: python not found"; exit 0; }
     "$hygiene_py" "$tools/test_check_repo_hygiene.py" || fail "hygiene: repo hygiene unit tests"
+    # PG rules lint unit & mutation tests (Card #984); guarded so base checkouts predating Card #984 stay green.
+    if [ -f tools/cloudsql/tests/test_pg_rules_lint.py ]; then
+      "$hygiene_py" tools/cloudsql/tests/test_pg_rules_lint.py || fail "hygiene: pg rules lint unit tests"
+    fi
     # Fail-closed guard: no Python test file may be collected by two CI suites unless explicitly allowlisted.
     "$hygiene_py" "$tools/check_suite_overlap.py" --repo-root "$PWD" --run-suite "$tools/run_suite.sh" --shards "${CONTROLLER_SHARDS:-6}" > "$RUNNER_TEMP/suite-overlap.txt" || {
       cat "$RUNNER_TEMP/suite-overlap.txt"
@@ -261,6 +265,24 @@ PY
         cat "$RUNNER_TEMP/repo-hygiene.txt"
         sed 's/^/hygiene: /' "$RUNNER_TEMP/repo-hygiene.txt" >> "$out"
       }
+      # Card #984: PG rules lint diff gate — block ONLY NEW violations vs merge_base; list pre-existing watchlist on stderr.
+      if [ -f tools/cloudsql/pg_rules_lint.py ]; then
+        "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --ci-base-ref "$merge_base" > "$RUNNER_TEMP/pg-rules-lint.txt" || {
+          cat "$RUNNER_TEMP/pg-rules-lint.txt"
+          if [ -s "$RUNNER_TEMP/pg-rules-lint.txt" ]; then
+            sed 's/^/hygiene: /' "$RUNNER_TEMP/pg-rules-lint.txt" >> "$out"
+          else
+            fail "hygiene: pg rules lint failed"
+          fi
+        }
+      fi
+    elif [ -f tools/cloudsql/pg_rules_lint.py ]; then
+      # Non-PR / base side: validate exemption registry fail-closed and list existing watchlist without blocking.
+      pg_rc=0
+      "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --dialect pg --catalog all --check-locks --allow-unused-exemptions > /dev/null || pg_rc=$?
+      if [ "$pg_rc" -eq 2 ]; then
+        fail "hygiene: pg rules lint invalid exemption registry"
+      fi
     fi
     # Grafana dashboard generator tests + JSON drift check (board#834).
     if ! command -v node >/dev/null 2>&1; then

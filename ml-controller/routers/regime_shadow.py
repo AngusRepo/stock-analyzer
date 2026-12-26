@@ -70,7 +70,7 @@ def _assert_shadow_path(path: str) -> str:
 def _get_gcs_bucket():
     from google.cloud import storage
 
-    return storage.Client().bucket(os.environ.get("GCS_BUCKET_NAME", "stockvision-models"))
+    return storage.Client().bucket(os.environ["GCS_BUCKET_NAME"])
 
 
 def _read_gcs_json(bucket: Any, path: str) -> dict[str, Any] | None:

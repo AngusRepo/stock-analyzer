@@ -186,7 +186,7 @@ def _build_two_cohort_world(monkeypatch, *, cohort_b_models=MODELS):
         'base_artifact_set_checksum': old_ptr['base_artifact_set_checksum'],
         'validation_decision': 'PASS',
         'validation_json': '{}',
-        'archive_uri': 'gs://stockvision-models/old',
+        'archive_uri': 'gs://test-bucket/old',
         'state': 'production',
         'production_effect': 1,
     })
@@ -213,7 +213,7 @@ def _build_two_cohort_world(monkeypatch, *, cohort_b_models=MODELS):
         'bundle_path': 'r33/monthly_candidates/c1/bundle.json',
         'bundle_sha256': 'd' * 64,
         'serving_table': table_a,
-        'archive_uri': 'gs://stockvision-models/r33/monthly_candidates/c1/bundle.json',
+        'archive_uri': 'gs://test-bucket/r33/monthly_candidates/c1/bundle.json',
         'serving_sanity': _sanity(table_a, base_inputs['merged_config']['fees']),
         'oof_checks_report': _oof_checks_report(),
         'nonregression_receipt': nr_a_raw,
@@ -323,7 +323,7 @@ def _build_two_cohort_world(monkeypatch, *, cohort_b_models=MODELS):
         approved_at='2026-11-10T02:00:00Z',
         runtime_key=RUNTIME_KEY,
         runtime_before=kv_read(RUNTIME_KEY),
-        archive_uri='gs://stockvision-models/r33/monthly_candidates/c2/bundle.json',
+        archive_uri='gs://test-bucket/r33/monthly_candidates/c2/bundle.json',
         serving_sanity=_sanity(table_b, load_merged()['fees']),
         oof_checks_report=_oof_checks_report(),
         now=clock['now'],
@@ -389,7 +389,7 @@ def _build_two_cohort_world(monkeypatch, *, cohort_b_models=MODELS):
             approved_at=approved_at,
             runtime_key=RUNTIME_KEY,
             runtime_before=kv_read(RUNTIME_KEY),
-            archive_uri='gs://stockvision-models/r33/monthly_candidates/c1/bundle.json',
+            archive_uri='gs://test-bucket/r33/monthly_candidates/c1/bundle.json',
             serving_sanity=_sanity(table_a, load_merged()['fees']),
             oof_checks_report=_oof_checks_report(),
             now=now or clock['now'],
@@ -1031,7 +1031,7 @@ def test_prepare_reverse_cutover_and_execute_fail_closed_on_invalid_inputs(monke
         approved_at='2026-11-10T06:00:00Z',
         runtime_key=RUNTIME_KEY,
         runtime_before=w['kv_read'](RUNTIME_KEY),
-        archive_uri='gs://stockvision-models/r33/monthly_candidates/c1/bundle.json',
+        archive_uri='gs://test-bucket/r33/monthly_candidates/c1/bundle.json',
         serving_sanity=_sanity(w['table_a'], w['load_merged']()['fees']),
         oof_checks_report=_oof_checks_report(),
         now=w['clock']['now'],
@@ -1052,7 +1052,7 @@ def test_prepare_reverse_cutover_and_execute_fail_closed_on_invalid_inputs(monke
                 'bundle_sha256': 'e' * 64,
                 'serving_table': w['table_b'],
                 'serving_sanity': _sanity(w['table_b'], w['load_merged']()['fees']),
-                'archive_uri': 'gs://stockvision-models/r33/monthly_candidates/c2/bundle.json',
+                'archive_uri': 'gs://test-bucket/r33/monthly_candidates/c2/bundle.json',
             }
         )
 

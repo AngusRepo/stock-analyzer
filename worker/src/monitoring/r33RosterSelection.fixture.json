@@ -96,6 +96,7 @@
    "TabM_MKT16": "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
   }
  },
+ "completeness": {},
  "rule": {
   "rule": "absolute-per-model-gate-then-dedup-then-bidirectional-stepwise-v3",
   "selection_mode": "dedup",
@@ -162,10 +163,16 @@
   "gates": [
    "block_precheck",
    "no_oof",
+   "completeness",
    "leakage",
    "signal",
    "tail_guard"
-  ]
+  ],
+  "completeness": {
+   "require_all_declared_fold_dates": true,
+   "min_pool_coverage": 0.95,
+   "non_finite_as_missing": true
+  }
  },
  "folds": [
   "w0",
@@ -192,6 +199,20 @@
    "block_precheck": {
     "passed": true,
     "reason": null
+   },
+   "completeness": {
+    "passed": true,
+    "reason": null,
+    "expected_dates": 80,
+    "observed_dates": 80,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": 1.0,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
    },
    "leakage": {
     "passed": true,
@@ -287,6 +308,20 @@
     "passed": true,
     "reason": null
    },
+   "completeness": {
+    "passed": true,
+    "reason": null,
+    "expected_dates": 80,
+    "observed_dates": 80,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": 1.0,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
+   },
    "leakage": {
     "passed": true,
     "folds": [
@@ -379,6 +414,20 @@
    "block_precheck": {
     "passed": true,
     "reason": null
+   },
+   "completeness": {
+    "passed": true,
+    "reason": null,
+    "expected_dates": 80,
+    "observed_dates": 80,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": 1.0,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
    },
    "leakage": {
     "passed": false,
@@ -473,6 +522,20 @@
     "passed": true,
     "reason": null
    },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
+   },
    "leakage": {
     "passed": null,
     "folds": [
@@ -565,6 +628,20 @@
    "block_precheck": {
     "passed": true,
     "reason": null
+   },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
    },
    "leakage": {
     "passed": null,
@@ -659,6 +736,20 @@
     "passed": true,
     "reason": null
    },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
+   },
    "leakage": {
     "passed": null,
     "folds": [
@@ -751,6 +842,20 @@
    "block_precheck": {
     "passed": true,
     "reason": null
+   },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
    },
    "leakage": {
     "passed": null,
@@ -845,6 +950,20 @@
     "passed": true,
     "reason": null
    },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
+   },
    "leakage": {
     "passed": null,
     "folds": [
@@ -938,6 +1057,20 @@
     "passed": true,
     "reason": null
    },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
+   },
    "leakage": {
     "passed": null,
     "folds": [
@@ -1028,6 +1161,20 @@
    "block_precheck": {
     "passed": true,
     "reason": null
+   },
+   "completeness": {
+    "passed": true,
+    "reason": null,
+    "expected_dates": 80,
+    "observed_dates": 80,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": 1.0,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
    },
    "leakage": {
     "passed": true,
@@ -1122,6 +1269,20 @@
     "passed": true,
     "reason": null
    },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
+   },
    "leakage": {
     "passed": null,
     "folds": [
@@ -1214,6 +1375,20 @@
    "block_precheck": {
     "passed": true,
     "reason": null
+   },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
    },
    "leakage": {
     "passed": null,
@@ -1308,6 +1483,20 @@
     "passed": true,
     "reason": null
    },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
+   },
    "leakage": {
     "passed": null,
     "folds": [
@@ -1400,6 +1589,20 @@
    "block_precheck": {
     "passed": true,
     "reason": null
+   },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
    },
    "leakage": {
     "passed": null,
@@ -1494,6 +1697,20 @@
     "passed": true,
     "reason": null
    },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
+   },
    "leakage": {
     "passed": null,
     "folds": [
@@ -1587,6 +1804,20 @@
     "passed": true,
     "reason": null
    },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
+   },
    "leakage": {
     "passed": null,
     "folds": [
@@ -1679,6 +1910,20 @@
    "block_precheck": {
     "passed": false,
     "reason": "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
+   },
+   "completeness": {
+    "passed": null,
+    "reason": "not_evaluated_block_precheck",
+    "expected_dates": 80,
+    "observed_dates": 0,
+    "missing_dates_count": 0,
+    "missing_folds": [],
+    "missing_dates_by_fold": {},
+    "min_pool_coverage": null,
+    "min_pool_coverage_threshold": 0.95,
+    "low_coverage_days_count": 0,
+    "low_coverage_days": [],
+    "non_finite_rows": 0
    },
    "leakage": {
     "passed": null,

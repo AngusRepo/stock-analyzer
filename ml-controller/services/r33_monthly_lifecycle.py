@@ -1034,6 +1034,36 @@ def _send_incumbent_health_alert(context: str, message: str) -> bool:
     return sent
 
 
+def declared_fold_dates(manifest: dict, prices=None) -> dict[str, list[str]]:
+    """Declared test session dates per fold from cohort manifest windows + sealed price capture.
+
+    - If a window carries an explicit non-empty `test_dates` list, those ISO dates are used directly.
+    - Otherwise, each window's `test_range = [test_start, test_end]` is intersected with the sealed
+      price capture's trading calendar (`prices["date"]`).
+    """
+    from services.r33_roster_selection import _iso
+
+    cal_dates: list[str] = []
+    if prices is not None and hasattr(prices, "columns") and "date" in prices.columns and prices.height > 0:
+        cal_dates = sorted({str(d)[:10] for d in prices["date"].to_list() if str(d or "").strip()})
+
+    out: dict[str, list[str]] = {}
+    for window in manifest.get("windows") or []:
+        fold_id = f"w{window['window_id']}"
+        explicit = window.get("test_dates")
+        if isinstance(explicit, (list, tuple)) and explicit:
+            out[fold_id] = sorted({str(d)[:10] for d in explicit if str(d or "").strip()})
+            continue
+        test_range = window.get("test_range") or []
+        if len(test_range) == 2:
+            t_start, t_end = str(test_range[0])[:10], str(test_range[1])[:10]
+            if _iso(t_start) and _iso(t_end):
+                out[fold_id] = [d for d in cal_dates if t_start <= d <= t_end]
+                continue
+        out[fold_id] = []
+    return out
+
+
 def _materialize_incumbent_health(
     *,
     bucket,
@@ -1057,16 +1087,29 @@ def _materialize_incumbent_health(
     """
     from services import r33_roster_selection
 
+    serving = selection.get("serving_at_selection")
+    serving_models = serving.get("model_order") if isinstance(serving, dict) else None
+    receipt_comp_failures = r33_roster_selection.incumbent_completeness_failures_from_selection(
+        selection, serving_models
+    )
     health_blob = bucket.blob(prefix + "/incumbent_health.json")
     try:
         if health_blob.exists():
             health, health_checksum = _read(health_blob)
+            comp_failures = list(health.get("completeness_failures") or receipt_comp_failures)
+            if comp_failures:
+                logger.warning(
+                    "[r33_incumbent_health] incumbent completeness failed cohort=%s (cached): %s",
+                    cohort_id,
+                    [(c.get("model_name"), c.get("reason")) for c in comp_failures],
+                )
             return {
                 "path": health_blob.name,
                 "checksum": health_checksum,
                 "status": health.get("status"),
                 "incumbent_healthy": health.get("incumbent_healthy"),
                 "reason": health.get("reason"),
+                "completeness_failures": comp_failures,
                 "alert_triggered": bool(health.get("alert_triggered")),
                 "alert_sent": bool(health.get("alert_sent")),
                 "report_only": True,
@@ -1080,13 +1123,12 @@ def _materialize_incumbent_health(
             "status": "unavailable",
             "incumbent_healthy": None,
             "reason": f"read_failed:{type(exc).__name__}:{str(exc)[:200]}",
+            "completeness_failures": receipt_comp_failures,
             "alert_triggered": False,
             "alert_sent": False,
             "report_only": True,
         }
 
-    serving = selection.get("serving_at_selection")
-    serving_models = serving.get("model_order") if isinstance(serving, dict) else None
     if not isinstance(serving_models, list) or not serving_models:
         health = r33_roster_selection.unavailable_incumbent_health(
             reason="serving_roster_missing",
@@ -1097,6 +1139,7 @@ def _materialize_incumbent_health(
             selection_receipt_checksum=selection_checksum,
             selection_status=selection.get("status"),
             new_models=selection.get("selected"),
+            completeness_failures=receipt_comp_failures,
         )
     else:
         try:
@@ -1120,7 +1163,15 @@ def _materialize_incumbent_health(
                 selection_receipt_checksum=selection_checksum,
                 max_seconds=INCUMBENT_HEALTH_MAX_SECONDS,
                 monotonic_fn=INCUMBENT_HEALTH_MONOTONIC_FN,
+                expected_fold_dates=data.get("expected_fold_dates"),
             )
+            comp_failures = list(health.get("completeness_failures") or ())
+            if comp_failures:
+                logger.warning(
+                    "[r33_incumbent_health] incumbent completeness failed cohort=%s: %s",
+                    cohort_id,
+                    [(c.get("model_name"), c.get("reason")) for c in comp_failures],
+                )
             if health.get("status") == "new_blocked_incumbent_failing":
                 alert_fn = INCUMBENT_HEALTH_ALERT_FN or _send_incumbent_health_alert
                 msg = (
@@ -1156,6 +1207,7 @@ def _materialize_incumbent_health(
                 incumbent_models=serving_models,
                 new_models=selection.get("selected"),
                 elapsed_seconds=exc.elapsed_seconds,
+                completeness_failures=receipt_comp_failures,
             )
             return {
                 "path": health_blob.name,
@@ -1165,6 +1217,7 @@ def _materialize_incumbent_health(
                 "incumbent_healthy": None,
                 "reason": health.get("reason"),
                 "elapsed_seconds": health.get("elapsed_seconds"),
+                "completeness_failures": list(health.get("completeness_failures") or ()),
                 "alert_triggered": False,
                 "alert_sent": False,
                 "report_only": True,
@@ -1187,6 +1240,7 @@ def _materialize_incumbent_health(
                 selection_status=selection.get("status"),
                 incumbent_models=serving_models,
                 new_models=selection.get("selected"),
+                completeness_failures=receipt_comp_failures,
             )
             return {
                 "path": health_blob.name,
@@ -1195,6 +1249,7 @@ def _materialize_incumbent_health(
                 "status": health.get("status"),
                 "incumbent_healthy": None,
                 "reason": health.get("reason"),
+                "completeness_failures": list(health.get("completeness_failures") or ()),
                 "alert_triggered": False,
                 "alert_sent": False,
                 "report_only": True,
@@ -1211,6 +1266,7 @@ def _materialize_incumbent_health(
             "status": "unavailable",
             "incumbent_healthy": None,
             "reason": f"write_failed:{type(exc).__name__}:{str(exc)[:200]}",
+            "completeness_failures": list(health.get("completeness_failures") or receipt_comp_failures),
             "alert_triggered": bool(health.get("alert_triggered")),
             "alert_sent": bool(health.get("alert_sent")),
             "report_only": True,
@@ -1222,6 +1278,7 @@ def _materialize_incumbent_health(
         "status": health.get("status"),
         "incumbent_healthy": health.get("incumbent_healthy"),
         "reason": health.get("reason"),
+        "completeness_failures": list(health.get("completeness_failures") or ()),
         "alert_triggered": bool(health.get("alert_triggered")),
         "alert_sent": bool(health.get("alert_sent")),
         "report_only": True,
@@ -1262,20 +1319,37 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         if "oof" not in loaded:
             manifest = state["manifest"]
             dates = sorted({row["prediction_date"] for row in predictions()})
-            prices, price_receipt = load_raw_open_close(bucket, manifest["sequence_gcs_prefix"], start=dates[0])
+            window_starts = [
+                str((w.get("test_range") or [None])[0])[:10]
+                for w in (manifest.get("windows") or [])
+                if (w.get("test_range") or [None])[0]
+            ]
+            window_ends = [
+                str((w.get("test_range") or [None, None])[1])[:10]
+                for w in (manifest.get("windows") or [])
+                if len(w.get("test_range") or ()) >= 2 and (w.get("test_range") or [None, None])[1]
+            ]
+            start_candidates = [d for d in [*window_starts, *dates[:1]] if r33_roster_selection._iso(d)]
+            end_candidates = [d for d in [*window_ends, *dates[-1:]] if r33_roster_selection._iso(d)]
+            price_start = min(start_candidates) if start_candidates else dates[0]
+            pool_start = price_start
+            pool_end = max(end_candidates) if end_candidates else dates[-1]
+            prices, price_receipt = load_raw_open_close(bucket, manifest["sequence_gcs_prefix"], start=price_start)
             if ops_query is None:
                 from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
                 query = client_proxy_for_domain(D1DataDomain.OPS).query
             else:
                 query = ops_query
-            pool, pool_receipt = r33_calibration_job.load_l2_pool(query, start=dates[0], end=dates[-1])
+            pool, pool_receipt = r33_calibration_job.load_l2_pool(query, start=pool_start, end=pool_end)
             family = oof_frame(predictions(), r33_oof_checks.entry_limit_up_rows(prices))
             # Every candidate's OOF: the families' and the challengers' (GCS-only, checksum-verified).
             oof, challenger_attest, challenger_rows = r33_roster_selection.candidate_oof(
                 manifest, bucket=bucket, family=family)
             attestations = {**r33_roster_selection.family_attestations(manifest, bucket), **challenger_attest}
+            expected_fold_dates = declared_fold_dates(manifest, prices)
             loaded.update(challenger_rows=challenger_rows, pool=pool, pool_receipt=pool_receipt,
-                          price_receipt=price_receipt, attestations=attestations, oof=oof)
+                          price_receipt=price_receipt, attestations=attestations, oof=oof,
+                          expected_fold_dates=expected_fold_dates)
         return loaded
 
     def _phase1_prepare_and_read_selection() -> dict | None:
@@ -1373,15 +1447,25 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                 )
             excluded_set = set(excluded)
             effective_candidates = tuple(m for m in all_candidates if m not in excluded_set)
-            receipt = r33_roster_selection.select_roster(
-                oof=data["oof"], pool_by_date=data["pool"], attestations=data["attestations"],
-                # The cohort's own families (its model_set) and the allow-listed challengers,
-                # minus any comparator-only incumbents excluded via R33_SELECTION_EXCLUDED.
-                candidates=effective_candidates, round_trip_cost=gate_cost["round_trip_cost"],
-                seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
-                serving=serving,
-                block_precheck=_effective_block_precheck_refusals(precheck["results"]),
-                selection_excluded=excluded)
+            try:
+                receipt = r33_roster_selection.select_roster(
+                    oof=data["oof"], pool_by_date=data["pool"], attestations=data["attestations"],
+                    # The cohort's own families (its model_set) and the allow-listed challengers,
+                    # minus any comparator-only incumbents excluded via R33_SELECTION_EXCLUDED.
+                    candidates=effective_candidates, round_trip_cost=gate_cost["round_trip_cost"],
+                    seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
+                    serving=serving,
+                    block_precheck=_effective_block_precheck_refusals(precheck["results"]),
+                    selection_excluded=excluded,
+                    expected_fold_dates=data.get("expected_fold_dates"))
+            except r33_roster_selection.CohortDatesIncompleteError as exc:
+                logger.error("[r33_monthly_lifecycle] cohort=%s %s", cohort_id, exc)
+                return {**base, "status": "failed", "reason": exc.reason,
+                        "missing_declared_dates": exc.missing_by_fold,
+                        "empty_declared_folds": exc.empty_folds,
+                        "missing_declared_dates_detail": str(exc),
+                        "full_fit_dispatch": {"status": "not_dispatched", "reason": exc.reason},
+                        "training_dispatched": False}
             receipt.update(block_precheck_receipt=precheck, receipt_schema_version=SELECTION_RECEIPT_SCHEMA, cohort_id=cohort_id,
                            manifest_checksum=manifest["manifest_checksum"], knowledge_cutoff_date=as_of,
                            inputs=r33_roster_selection.receipt_inputs(

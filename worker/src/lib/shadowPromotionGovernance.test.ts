@@ -24,7 +24,6 @@ assert.throws(() => assertAutomaticPromotionAllowed('execution_parity', 'paper_p
 const weekly = fs.readFileSync('src/lib/durableSchedulerTask.ts', 'utf8')
 const postMarket = fs.readFileSync('src/lib/postMarketChain.ts', 'utf8')
 const active8 = fs.readFileSync('../ml-controller/services/model_artifact_registry.py', 'utf8')
-const meta = fs.readFileSync('src/lib/adaptiveMetaPolicyController.ts', 'utf8')
 const stateSpace = fs.readFileSync('../ml-service/app/state_space_universal.py', 'utf8')
 const rfs = fs.readFileSync('../ml-controller/tests/test_allocator_direction_authority.py', 'utf8')
 
@@ -32,7 +31,5 @@ assert.match(weekly, /assertAutomaticPromotionAllowed\('paper_kelly', 'paper_pos
 assert.match(postMarket, /assertAutomaticPromotionAllowed\('multi_horizon_evidence', 'decision_artifact'\)/)
 assert.match(active8, /active8-ensemble-atomic-promotion-evidence-v1/)
 assert.match(active8, /active8_ensemble_pointer_v1/)
-assert.match(meta, /CANARY_CAP/)
-assert.match(meta, /ownsServingPolicy ?\? 'rollback' : 'reject'/)
 assert.match(stateSpace, /do not enter alpha IC, challenger shadow, or promotion lifecycle/)
 assert.match(rfs, /production_effect.*is False/)

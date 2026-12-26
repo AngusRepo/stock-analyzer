@@ -26,11 +26,6 @@ const HIGH_WRITE_PRODUCER_TASKS = new Set([
   'finlab-v4-backfill',
   's12-research-recovery',
   's12-replay-backfill',
-  'adaptive-meta-policy-replay',
-  'linucb-multiplier-replay',
-  'neural-ucb-shadow',
-  'neural-ts-shadow',
-  'neucb-shadow',
 ])
 
 const CRITICAL_BLOCKED_TASKS = new Set([
@@ -61,11 +56,6 @@ const LEARNING_OWNER_CAPACITY_TASKS = new Set([
   'legacy-strategy-evidence-migration',
   's12-research-recovery',
   's12-replay-backfill',
-  'adaptive-meta-policy-replay',
-  'linucb-multiplier-replay',
-  'neural-ucb-shadow',
-  'neural-ts-shadow',
-  'neucb-shadow',
   'strategy-learning',
   'strategy-learning-finalize',
   'active8-oof-lifecycle',

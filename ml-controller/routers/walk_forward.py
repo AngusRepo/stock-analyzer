@@ -2820,7 +2820,6 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
         forward_shadow_coverage = None
         serving_forward_guard = None
         candidate_forward_evaluation = None
-        ipo_shadow_maturity = None
         paired_nav_maturity = None
         if req.persist_forward_shadow_coverage:
             paired_nav_maturity = _materialize_nav_with_reviews(
@@ -3221,7 +3220,6 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
             "shadow_evaluation_packets": shadow_evaluation_packets,
             "serving_forward_guard": serving_forward_guard,
             "candidate_forward_evaluation": candidate_forward_evaluation,
-            "ipo_shadow_maturity": ipo_shadow_maturity,
             "paired_nav_maturity": paired_nav_maturity,
             "candidate_forward_promotion_response": candidate_forward_promotion_response,
             "candidate_forward_promotion_error": candidate_forward_promotion_error,

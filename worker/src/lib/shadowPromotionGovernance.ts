@@ -1,7 +1,6 @@
 export type ShadowPromotionMechanism =
   | 'strategy_v5'
   | 'active8_serving_bundle'
-  | 'adaptive_meta_policy'
   | 'multi_horizon_evidence'
   | 'paper_kelly'
   | 's12_profit_continuation'
@@ -15,7 +14,6 @@ export type ShadowPromotionMechanism =
 export type ShadowPromotionTarget =
   | 'strategy_policy'
   | 'ml_serving_bundle'
-  | 'bounded_meta_policy'
   | 'decision_artifact'
   | 'paper_position_cap'
   | 'paper_exit_policy'
@@ -39,10 +37,6 @@ export const SHADOW_PROMOTION_GOVERNANCE: Readonly<Record<ShadowPromotionMechani
   },
   active8_serving_bundle: {
     mechanism: 'active8_serving_bundle', target: 'ml_serving_bundle', mode: 'automatic_evidence_gated',
-    canAutoPromote: true, realOrderEffect: false, realtimeMutation: false, rollbackRequired: true,
-  },
-  adaptive_meta_policy: {
-    mechanism: 'adaptive_meta_policy', target: 'bounded_meta_policy', mode: 'automatic_evidence_gated',
     canAutoPromote: true, realOrderEffect: false, realtimeMutation: false, rollbackRequired: true,
   },
   multi_horizon_evidence: {

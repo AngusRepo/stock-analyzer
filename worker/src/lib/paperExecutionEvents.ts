@@ -89,6 +89,7 @@ export async function recordPaperExecutionEvent(
         pending_run_id: event.pendingRunId,
         reason: event.reason,
       },
+      ...(event.detail.kv_outage_snapshot ? { kv_outage_snapshot: event.detail.kv_outage_snapshot } : {}),
     }
   }
   try {

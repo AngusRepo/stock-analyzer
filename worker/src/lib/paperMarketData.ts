@@ -104,11 +104,22 @@ export async function isDayTradeAllowed(
 ): Promise<{ allowed: boolean; reason: string }> {
   if (shares % 1000 !== 0) return { allowed: false, reason: 'board_lot_required_for_day_trade_exit' }
 
+  const {
+    emitDaytradeEligibleCorruptAlert,
+    getActiveKvOutageSnapshot,
+    getAlertEnvFromKv,
+  } = await import('./paperKvOutageSnapshot')
+  const activeSnapshot = getActiveKvOutageSnapshot(kv)
+  if (activeSnapshot?.daytradeEligibleBroken) {
+    await emitDaytradeEligibleCorruptAlert(getAlertEnvFromKv(kv), activeSnapshot.tradeDate, symbol)
+    return { allowed: false, reason: 'snapshot_daytrade_eligible_corrupt' }
+  }
+
   const raw = await kv.get('market:daytrade_eligible')
   if (!raw) return { allowed: false, reason: 'daytrade_eligibility_registry_missing' }
   try {
     const eligible = JSON.parse(raw) as string[]
-    if (!eligible.includes(symbol)) return { allowed: false, reason: `${symbol}_not_daytrade_eligible` }
+    if (!Array.isArray(eligible) || !eligible.includes(symbol)) return { allowed: false, reason: `${symbol}_not_daytrade_eligible` }
   } catch {
     return { allowed: false, reason: 'daytrade_eligibility_registry_invalid' }
   }

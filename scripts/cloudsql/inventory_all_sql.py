@@ -522,6 +522,20 @@ def load_all_domain_tables(repo_root: Path) -> tuple[dict[str, set[str]], dict[s
             }
         finally:
             con.close()
+        # Also discover Cloud SQL-only tables defined in scripts/cloudsql/pg_migrations/<dom>/*.sql
+        pg_mig_dir = repo_root / "scripts" / "cloudsql" / "pg_migrations" / dom
+        if pg_mig_dir.is_dir():
+            for mig_file in sorted(pg_mig_dir.glob("*.sql")):
+                mig_txt = mig_file.read_text(encoding="utf-8-sig")
+                for m in re.finditer(
+                    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?\.)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)[\"`]?",
+                    mig_txt,
+                    re.IGNORECASE,
+                ):
+                    sch = (m.group(1) or dom).lower()
+                    tbl = m.group(2).lower()
+                    if sch == dom:
+                        tbls.add(tbl)
         tables_by_domain[dom] = tbls
         for t in sorted(tbls):
             domains_by_table[t].append(dom)

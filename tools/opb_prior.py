@@ -25,10 +25,21 @@ SPEC §4.1 + §8 #1-#3 + §11 #2-#4 / CR r1 F5 / CR r3 F1:
   `equivalent_sessions`, and `live_bleed_guard_k` match the prior for `tools/activate_l4_policy.py prepare-opb --prior-evidence`.
 - Requires `--live-bleed-guard-k` in `(0, 10]` on initial `build` (SPEC §15 suggested value: 2.5;
   zero hardcoded runtime default; preserved on `--append`).
-- Applies the shared overlap-aware SE floor (`overlap_floored_live_se`, SPEC §13 #1/#2) with equal
-  weights and `H = holding_window`, plus the session-share floor
+- Applies the shared overlap-aware SE floor (`overlap_floored_live_se`, SPEC §13 #1/#2) by default
+  (`--se-method overlap_floor`) with equal weights and `H = holding_window`, plus the session-share floor
   `new_se >= old_se * sqrt(old_sessions / new_sessions)` on `--append` so short appended windows
   never outweigh their session share.
+- Opt-in non-overlapping prior SE methods (SPEC §20 + §20.1 #6, explicit only; `--append` and live
+  daily new-data floor are NEVER relaxed):
+  - `--se-method account_daily_bootstrap`: `max(HAC(lag), circular_block_bootstrap(L=22, B=5000, seed=870))`,
+    no overlap floor; requires non-overlapping `return_basis="account_daily"` input (rejects overlapping data).
+  - `--se-method execution_blocks`: 40 equal-weight disjoint execution blocks `std(block_means, ddof=1) / sqrt(40)`,
+    no overlap floor.
+  - `--se-method account_and_execution_blocks`: combines account-version `account_daily_bootstrap` SE with
+    execution-version 40-block SE (`--execution-blocks`), taking `mean` and `residual_std` from execution
+    blocks and `standard_error = max(account_se, exec_se)` with no overlap floor.
+- Records `se_method` and `se_method_params` in canonical evidence bytes (`--evidence-out`) and report
+  (`--report-out`), verified against prereg by `tools/activate_l4_policy.py prepare-opb`.
 - Derives Bartlett HAC `lag` strictly from the reward's holding window (NO default 4):
   - `exposure_normalized_market_neutral_daily_v1`: H = 5 -> lag = 4
   - `execution_aware_exposure_normalized_market_neutral_daily_v1`: H = exit_window (e.g. 20) -> lag = H - 1 (19)
@@ -95,6 +106,162 @@ from services.l4_opb_selection import (
 )
 
 BASE_DEFINITION_DIGEST = digest({})
+
+SE_METHOD_OVERLAP_FLOOR = 'overlap_floor'
+SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP = 'account_daily_bootstrap'
+SE_METHOD_EXECUTION_BLOCKS = 'execution_blocks'
+SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS = 'account_and_execution_blocks'
+PRIOR_SE_METHODS = frozenset({
+    SE_METHOD_OVERLAP_FLOOR,
+    SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP,
+    SE_METHOD_EXECUTION_BLOCKS,
+    SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS,
+})
+DEFAULT_BOOTSTRAP_BLOCK_LENGTH = 22
+DEFAULT_BOOTSTRAP_REPLICATES = 5000
+DEFAULT_BOOTSTRAP_SEED = 870
+DEFAULT_EXECUTION_BLOCK_COUNT = 40
+RETURN_BASIS_ACCOUNT_DAILY = 'account_daily'
+RETURN_BASIS_EXECUTION_BLOCKS = 'execution_blocks'
+RETURN_BASIS_SIGNAL_DAY_OVERLAPPING = 'signal_day_overlapping'
+
+
+def _validate_se_method(se_method: Any) -> str:
+    if not isinstance(se_method, str) or se_method not in PRIOR_SE_METHODS:
+        raise ValueError('opb_prior_se_method_invalid')
+    return se_method
+
+
+def _validate_bootstrap_params(*, block_length: Any, replicates: Any, seed: Any) -> tuple[int, int, int]:
+    if type(block_length) is not int or block_length < 1:
+        raise ValueError('opb_prior_bootstrap_block_length_invalid')
+    if type(replicates) is not int or replicates < 2:
+        raise ValueError('opb_prior_bootstrap_replicates_invalid')
+    if type(seed) is not int or seed < 0:
+        raise ValueError('opb_prior_bootstrap_seed_invalid')
+    return block_length, replicates, seed
+
+
+def _validate_execution_block_count(block_count: Any) -> int:
+    if type(block_count) is not int or block_count < 2:
+        raise ValueError('opb_prior_execution_block_count_invalid')
+    return block_count
+
+
+def _draw_circular_block_starts(
+    n_calendar: int,
+    *,
+    block_length: int,
+    replicates: int,
+    seed: int,
+) -> np.ndarray:
+    """Draw deterministic circular block start indices using `np.random.default_rng(seed)` (prereg §tests.bootstrap)."""
+    if type(n_calendar) is not int or n_calendar < 1:
+        raise ValueError('opb_prior_calendar_empty')
+    block_length, replicates, seed = _validate_bootstrap_params(
+        block_length=block_length, replicates=replicates, seed=seed,
+    )
+    n_blocks = (n_calendar + block_length - 1) // block_length
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, n_calendar, size=(replicates, n_blocks))
+
+
+def circular_block_bootstrap_intercept_se(
+    deltas: list[float],
+    market: list[float],
+    dates: list[str] | None = None,
+    *,
+    calendar_dates: list[str] | None = None,
+    block_length: int = DEFAULT_BOOTSTRAP_BLOCK_LENGTH,
+    replicates: int = DEFAULT_BOOTSTRAP_REPLICATES,
+    seed: int = DEFAULT_BOOTSTRAP_SEED,
+    _starts: np.ndarray | None = None,
+) -> float:
+    """Circular block bootstrap SE of the equal-weight market-neutral OLS intercept `alpha*`.
+
+    SPEC §20 / prereg `opb_ten_year_870.json` (`prior_in_simulation.standard_error` & `tests.bootstrap`):
+    - Draws circular blocks of length `block_length` (default 22 trading days) on the full trading
+      calendar using `np.random.default_rng(seed)` (default seed 870, 5,000 replicates).
+    - Excluded `(arm, date)` entries on the calendar are treated as missing in every replicate.
+    - Recomputes the equal-weight OLS intercept of `d_t` on `[1, market_t]` per replicate and returns
+      the sample standard deviation (`ddof=1`) of `alpha*`.
+    """
+    block_length, replicates, seed = _validate_bootstrap_params(
+        block_length=block_length, replicates=replicates, seed=seed,
+    )
+    if len(deltas) != len(market):
+        raise ValueError('opb_prior_series_length_mismatch')
+    n = len(deltas)
+    if n < REGRESSION_PARAMETERS + 1:
+        raise ValueError('opb_prior_bootstrap_insufficient_valid_days')
+    d_arr = np.asarray(deltas, dtype=float)
+    m_arr = np.asarray(market, dtype=float)
+    if not (np.isfinite(d_arr).all() and np.isfinite(m_arr).all()):
+        raise ValueError('opb_prior_series_nonfinite')
+
+    if calendar_dates is not None:
+        if dates is None or len(dates) != n:
+            raise ValueError('opb_prior_dates_required')
+        clean_cal = _validate_strictly_increasing_dates(list(calendar_dates))
+        clean_dates = _validate_strictly_increasing_dates(list(dates))
+        pos_map = {dt: idx for idx, dt in enumerate(clean_cal)}
+        t_len = len(clean_cal)
+        valid_mask = np.zeros(t_len, dtype=bool)
+        d_cal = np.zeros(t_len, dtype=float)
+        m_cal = np.zeros(t_len, dtype=float)
+        for i, dt in enumerate(clean_dates):
+            pos = pos_map.get(dt)
+            if pos is None:
+                raise ValueError('opb_prior_arm_date_not_in_calendar')
+            valid_mask[pos] = True
+            d_cal[pos] = d_arr[i]
+            m_cal[pos] = m_arr[i]
+    else:
+        if dates is not None:
+            if len(dates) != n:
+                raise ValueError('opb_prior_series_length_mismatch')
+            _validate_strictly_increasing_dates(list(dates))
+        t_len = n
+        valid_mask = np.ones(t_len, dtype=bool)
+        d_cal = d_arr
+        m_cal = m_arr
+
+    starts = (
+        _starts if _starts is not None
+        else _draw_circular_block_starts(t_len, block_length=block_length, replicates=replicates, seed=seed)
+    )
+    if starts.shape[0] != replicates:
+        raise ValueError('opb_prior_bootstrap_replicates_invalid')
+
+    offsets = np.arange(block_length, dtype=np.int64)
+    alpha_star = np.empty(replicates, dtype=float)
+    chunk_size = 250
+    for lo in range(0, replicates, chunk_size):
+        hi = min(replicates, lo + chunk_size)
+        block_starts = starts[lo:hi]
+        idx = (block_starts[:, :, None] + offsets[None, None, :]) % t_len
+        idx = idx.reshape(hi - lo, -1)[:, :t_len]
+        w = valid_mask[idx].astype(float)
+        sw = w.sum(axis=-1)
+        if (sw < 1.0).any():
+            raise ValueError('opb_prior_bootstrap_insufficient_valid_days')
+        d_b = d_cal[idx]
+        m_b = m_cal[idx]
+        sw_col = sw[:, None]
+        mx = (w * m_b).sum(axis=-1, keepdims=True) / sw_col
+        my = (w * d_b).sum(axis=-1, keepdims=True) / sw_col
+        dx = m_b - mx
+        sxx = (w * dx * dx).sum(axis=-1, keepdims=True)
+        slope = np.where(
+            sxx > 0.0,
+            (w * dx * (d_b - my)).sum(axis=-1, keepdims=True) / np.where(sxx > 0.0, sxx, 1.0),
+            0.0,
+        )
+        alpha_star[lo:hi] = (my - slope * mx)[:, 0]
+
+    if not np.isfinite(alpha_star).all():
+        raise ValueError('opb_prior_series_nonfinite')
+    return float(np.std(alpha_star, ddof=1))
 
 
 def _canonical_json(value: Any) -> str:
@@ -178,8 +345,24 @@ def estimate_arm_prior(
     *,
     lag: int,
     overlap_sessions: int = 1,
-) -> dict[str, Any] | None:
-    """Uniform-weight market-neutral intercept + overlap-floored Bartlett HAC SE + residual std."""
+    se_method: str = SE_METHOD_OVERLAP_FLOOR,
+    dates: list[str] | None = None,
+    calendar_dates: list[str] | None = None,
+    bootstrap_block_length: int = DEFAULT_BOOTSTRAP_BLOCK_LENGTH,
+    bootstrap_replicates: int = DEFAULT_BOOTSTRAP_REPLICATES,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    _bootstrap_starts: np.ndarray | None = None,
+    return_breakdown: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], dict[str, Any]] | None:
+    """Uniform-weight market-neutral intercept + prior SE + residual std.
+
+    Supported `se_method` values here:
+    - `overlap_floor` (default): `overlap_floored_live_se(hac_se, resid_std, shares, overlap_sessions)`.
+    - `account_daily_bootstrap` (SPEC §20): `max(hac_se, circular_block_bootstrap_se)` with NO overlap floor.
+    """
+    method = _validate_se_method(se_method)
+    if method not in (SE_METHOD_OVERLAP_FLOOR, SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP):
+        raise ValueError('opb_prior_se_method_invalid')
     if type(lag) is not int or lag < 0:
         raise ValueError('opb_prior_lag_invalid')
     if type(overlap_sessions) is not int or overlap_sessions < 1:
@@ -189,6 +372,8 @@ def estimate_arm_prior(
     n = len(deltas)
     if n <= lag + REGRESSION_PARAMETERS:
         return None
+    if any(isinstance(x, bool) for x in deltas) or any(isinstance(x, bool) for x in market):
+        raise ValueError('opb_prior_series_nonfinite')
     d_arr = np.asarray(deltas, dtype=float)
     m_arr = np.asarray(market, dtype=float)
     if not (np.isfinite(d_arr).all() and np.isfinite(m_arr).all()):
@@ -196,20 +381,220 @@ def estimate_arm_prior(
     shares = np.full(n, 1.0 / n, dtype=float)
     alpha, _, se = _intercept_statistics(d_arr, m_arr, shares, lag)
     resid_std = _live_residual_std(d_arr, m_arr, shares)
-    se_val = float(se)
-    if not math.isfinite(se_val) or se_val <= 0:
-        return None
-    se_val = overlap_floored_live_se(se_val, resid_std, shares, overlap_sessions)
-    if not math.isfinite(se_val) or se_val <= 0:
+    hac_se = float(se)
+    if not math.isfinite(hac_se) or hac_se <= 0:
         return None
     if not math.isfinite(resid_std) or resid_std <= 0:
         return None
-    return {
+    if method == SE_METHOD_OVERLAP_FLOOR:
+        se_val = overlap_floored_live_se(hac_se, resid_std, shares, overlap_sessions)
+        breakdown: dict[str, Any] = {
+            'se_method': method,
+            'hac_se': hac_se,
+            'overlap_floored_se': float(se_val),
+        }
+    else:
+        boot_se = circular_block_bootstrap_intercept_se(
+            deltas,
+            market,
+            dates,
+            calendar_dates=calendar_dates,
+            block_length=bootstrap_block_length,
+            replicates=bootstrap_replicates,
+            seed=bootstrap_seed,
+            _starts=_bootstrap_starts,
+        )
+        if not math.isfinite(boot_se) or boot_se <= 0:
+            return None
+        se_val = max(hac_se, boot_se)
+        breakdown = {
+            'se_method': method,
+            'hac_se': hac_se,
+            'bootstrap_se': boot_se,
+            'account_se': float(se_val),
+            'selected_account_se_source': 'bootstrap' if boot_se > hac_se else 'hac',
+        }
+    if not math.isfinite(se_val) or se_val <= 0:
+        return None
+    est = {
         'mean': float(alpha),
-        'standard_error': se_val,
+        'standard_error': float(se_val),
         'sessions': int(n),
         'residual_std': float(resid_std),
     }
+    return (est, breakdown) if return_breakdown else est
+
+
+def _validate_execution_blocks_for_arm(
+    blocks: Any,
+    *,
+    expected_block_count: int = DEFAULT_EXECUTION_BLOCK_COUNT,
+    cutoff_date: str | None = None,
+) -> list[dict[str, Any]]:
+    """Validate and deterministically sort one arm's disjoint execution blocks."""
+    expected_block_count = _validate_execution_block_count(expected_block_count)
+    if not isinstance(blocks, list):
+        raise ValueError('opb_prior_execution_blocks_invalid')
+    if len(blocks) != expected_block_count:
+        raise ValueError(
+            f'opb_prior_execution_block_count_mismatch:got={len(blocks)},expected={expected_block_count}'
+        )
+    if cutoff_date is not None:
+        _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
+
+    cleaned: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for blk in blocks:
+        if not isinstance(blk, dict):
+            raise ValueError('opb_prior_execution_blocks_invalid')
+        bid = blk.get('block_id')
+        if not isinstance(bid, str) or not bid.strip():
+            raise ValueError('opb_prior_execution_block_id_invalid')
+        if bid in seen_ids:
+            raise ValueError('opb_prior_execution_block_duplicate_id')
+        seen_ids.add(bid)
+
+        raw_deltas = blk.get('deltas')
+        raw_market = blk.get('market')
+        raw_dates = blk.get('dates')
+        if not isinstance(raw_deltas, list) or not raw_deltas:
+            raise ValueError('opb_prior_execution_block_empty')
+        if not isinstance(raw_market, list) or not isinstance(raw_dates, list):
+            raise ValueError('opb_prior_execution_blocks_invalid')
+        if not (len(raw_deltas) == len(raw_market) == len(raw_dates)):
+            raise ValueError('opb_prior_series_length_mismatch')
+        if any(isinstance(x, bool) for x in raw_deltas) or any(isinstance(x, bool) for x in raw_market):
+            raise ValueError('opb_prior_series_nonfinite')
+        try:
+            d_list = [float(x) for x in raw_deltas]
+            m_list = [float(x) for x in raw_market]
+        except (TypeError, ValueError):
+            raise ValueError('opb_prior_series_nonfinite') from None
+        if not (all(math.isfinite(x) for x in d_list) and all(math.isfinite(x) for x in m_list)):
+            raise ValueError('opb_prior_series_nonfinite')
+        clean_dates = _validate_strictly_increasing_dates(list(raw_dates), cutoff_date=cutoff_date)
+        cleaned.append({
+            'block_id': bid,
+            'deltas': d_list,
+            'market': m_list,
+            'dates': clean_dates,
+        })
+
+    cleaned.sort(key=lambda b: (b['dates'][0], b['block_id']))
+    for i in range(1, len(cleaned)):
+        if cleaned[i]['dates'][0] <= cleaned[i - 1]['dates'][-1]:
+            raise ValueError('opb_prior_execution_blocks_overlap')
+    return cleaned
+
+
+def estimate_execution_block_prior(
+    blocks: list[dict[str, Any]],
+    *,
+    expected_block_count: int = DEFAULT_EXECUTION_BLOCK_COUNT,
+    cutoff_date: str | None = None,
+    return_breakdown: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], dict[str, Any]] | None:
+    """SPEC §20.1 #6 / prereg `bridge_to_live` execution-version 40-block prior estimator.
+
+    - Each block `b in 1..K` (default `K = 40`) is weighted equally (`1/K`), regardless of small
+      per-block session count differences.
+    - `block_means[b] = mean(deltas_b)`
+    - `mean = mean(block_means)` (equal-weight mean across the K blocks)
+    - `standard_error = std(block_means, ddof=1) / sqrt(K)` — NO overlap floor!
+    - `residual_std = _live_residual_std(all_deltas, all_market, block_equal_shares)` where every
+      day in block `b` receives weight `1 / (K * len(deltas_b))`.
+    """
+    cleaned = _validate_execution_blocks_for_arm(
+        blocks, expected_block_count=expected_block_count, cutoff_date=cutoff_date,
+    )
+    k = len(cleaned)
+    block_means = np.asarray([float(np.mean(np.asarray(b['deltas'], dtype=float))) for b in cleaned], dtype=float)
+    all_deltas = np.concatenate([np.asarray(b['deltas'], dtype=float) for b in cleaned])
+    all_market = np.concatenate([np.asarray(b['market'], dtype=float) for b in cleaned])
+    shares = np.concatenate([
+        np.full(len(b['deltas']), 1.0 / (float(k) * float(len(b['deltas']))), dtype=float)
+        for b in cleaned
+    ])
+    if not (np.isfinite(block_means).all() and np.isfinite(all_deltas).all() and np.isfinite(all_market).all()):
+        raise ValueError('opb_prior_series_nonfinite')
+
+    exec_mean = float(np.mean(block_means))
+    exec_se = float(np.std(block_means, ddof=1) / math.sqrt(float(k)))
+    resid_std = _live_residual_std(all_deltas, all_market, shares)
+    mn_alpha, _, _ = _intercept_statistics(all_deltas, all_market, shares, 0)
+    if not math.isfinite(exec_mean) or not math.isfinite(exec_se) or exec_se <= 0:
+        return None
+    if not math.isfinite(resid_std) or resid_std <= 0:
+        return None
+
+    est = {
+        'mean': exec_mean,
+        'standard_error': exec_se,
+        'sessions': int(all_deltas.size),
+        'residual_std': float(resid_std),
+    }
+    breakdown = {
+        'se_method': SE_METHOD_EXECUTION_BLOCKS,
+        'execution_mean': exec_mean,
+        'execution_market_neutral_mean': float(mn_alpha),
+        'execution_se': exec_se,
+        'execution_residual_std': float(resid_std),
+        'execution_block_count': int(k),
+        'execution_sessions': int(all_deltas.size),
+        'first_date': cleaned[0]['dates'][0],
+        'last_date': cleaned[-1]['dates'][-1],
+        'execution_blocks_sha256': _sha256_canonical(cleaned),
+    }
+    return (est, breakdown) if return_breakdown else est
+
+
+def parse_execution_blocks_input(
+    raw: Any,
+    *,
+    reward: str,
+    cutoff_date: str,
+    arm_reference_exposure_cap: float | None = None,
+    expected_block_count: int = DEFAULT_EXECUTION_BLOCK_COUNT,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    """Parse `{reward, return_basis: "execution_blocks", arms: {<digest>: {blocks: [...]}}}`."""
+    _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
+    expected_block_count = _validate_execution_block_count(expected_block_count)
+    if not isinstance(raw, dict) or not isinstance(raw.get('arms'), dict):
+        raise ValueError('opb_prior_execution_blocks_invalid')
+    if raw.get('overlapping') is True:
+        raise ValueError('opb_prior_overlapping_data_forbidden_for_se_method')
+    raw_basis = raw.get('return_basis')
+    if raw_basis != RETURN_BASIS_EXECUTION_BLOCKS:
+        raise ValueError('opb_prior_execution_blocks_return_basis_invalid')
+    raw_reward = raw.get('reward')
+    if not isinstance(raw_reward, str) or not raw_reward.strip():
+        raise ValueError('opb_prior_input_reward_required')
+    if raw_reward != reward:
+        raise ValueError('opb_prior_input_reward_mismatch')
+    raw_eref = None
+    if 'arm_reference_exposure_cap' in raw:
+        raw_eref = _validate_arm_reference_exposure_cap(raw['arm_reference_exposure_cap'])
+        if arm_reference_exposure_cap is not None and raw_eref != float(arm_reference_exposure_cap):
+            raise ValueError('opb_prior_input_arm_reference_exposure_cap_mismatch')
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for arm_digest, payload in sorted(raw['arms'].items()):
+        if not isinstance(payload, dict) or 'blocks' not in payload:
+            raise ValueError('opb_prior_execution_blocks_invalid')
+        out[arm_digest] = _validate_execution_blocks_for_arm(
+            payload['blocks'],
+            expected_block_count=expected_block_count,
+            cutoff_date=cutoff_date,
+        )
+    if not out:
+        raise ValueError('opb_prior_no_evidence')
+    meta = {
+        'return_basis': RETURN_BASIS_EXECUTION_BLOCKS,
+        'max_exit_window': raw.get('exit_window'),
+        'arm_reference_exposure_cap': raw_eref,
+        'execution_block_count': expected_block_count,
+    }
+    return out, meta
 
 
 def series_from_ledger_rows(
@@ -302,6 +687,10 @@ def series_from_ledger_rows(
         'warm_start_rows_excluded': warm_excluded,
         'max_exit_window': counted.get('max_exit_window'),
         'rows_counted': counted,
+        'input_kind': 'ledger_rows',
+        'return_basis': RETURN_BASIS_SIGNAL_DAY_OVERLAPPING,
+        'overlapping': True,
+        'calendar_dates': None,
     }
     return out, meta
 
@@ -363,12 +752,27 @@ def parse_series_input(
                 raise ValueError('opb_prior_append_date_overlap')
             if filtered:
                 out[arm_digest] = ([x[0] for x in filtered], [x[1] for x in filtered], [x[2] for x in filtered])
+        raw_calendar = raw.get('calendar_dates')
+        clean_calendar: list[str] | None = None
+        if raw_calendar is not None:
+            if not isinstance(raw_calendar, list) or not raw_calendar:
+                raise ValueError('opb_prior_calendar_invalid')
+            clean_calendar = [
+                dt for dt in _validate_strictly_increasing_dates(list(raw_calendar))
+                if dt <= cutoff_date
+            ]
+            if not clean_calendar:
+                raise ValueError('opb_prior_calendar_empty')
         meta = {
             'context_identity': raw.get('context_identity'),
             'warm_start_rows_excluded': 0,
             'max_exit_window': raw.get('exit_window'),
             'arm_reference_exposure_cap': raw_eref,
             'rows_counted': None,
+            'input_kind': 'arms_series',
+            'return_basis': raw.get('return_basis'),
+            'overlapping': bool(raw.get('overlapping', False)),
+            'calendar_dates': clean_calendar,
         }
         return out, meta
     raise ValueError('opb_prior_input_format_invalid')
@@ -376,7 +780,7 @@ def parse_series_input(
 
 def build_prior(
     *,
-    arm_series: dict[str, tuple[list[float], list[float], list[str]]],
+    arm_series: dict[str, tuple[list[float], list[float], list[str]]] | None = None,
     reward: str,
     arm_reference_exposure_cap: float,
     allocator_note: str,
@@ -387,18 +791,82 @@ def build_prior(
     exit_window: int | None = None,
     base_digest: str | None = None,
     return_evidence: bool = False,
+    se_method: str = SE_METHOD_OVERLAP_FLOOR,
+    return_basis: str | None = None,
+    overlapping: bool = False,
+    calendar_dates: list[str] | None = None,
+    bootstrap_block_length: int = DEFAULT_BOOTSTRAP_BLOCK_LENGTH,
+    bootstrap_replicates: int = DEFAULT_BOOTSTRAP_REPLICATES,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    execution_blocks: dict[str, list[dict[str, Any]]] | None = None,
+    execution_block_count: int = DEFAULT_EXECUTION_BLOCK_COUNT,
 ) -> dict[str, Any] | tuple[dict[str, Any], bytes]:
-    """Build a new validated l4-opb-prior-v1 payload from per-arm daily series."""
+    """Build a new validated l4-opb-prior-v1 payload from per-arm daily series and/or execution blocks."""
     _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
     eref = _validate_arm_reference_exposure_cap(arm_reference_exposure_cap)
     if type(equivalent_sessions) is not int or not 1 <= equivalent_sessions <= 10_000:
         raise ValueError('opb_prior_equivalent_sessions_invalid')
     guard_k = _validate_live_bleed_guard_k(live_bleed_guard_k)
+    method = _validate_se_method(se_method)
+
+    # Guard non-overlapping / execution-block prerequisites fail-closed (SPEC §20 + §20.1 #6).
+    if method in (SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP, SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS):
+        if overlapping or return_basis != RETURN_BASIS_ACCOUNT_DAILY:
+            raise ValueError('opb_prior_overlapping_data_forbidden_for_se_method')
+        bootstrap_block_length, bootstrap_replicates, bootstrap_seed = _validate_bootstrap_params(
+            block_length=bootstrap_block_length,
+            replicates=bootstrap_replicates,
+            seed=bootstrap_seed,
+        )
+    if method in (SE_METHOD_OVERLAP_FLOOR, SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP) and execution_blocks is not None:
+        raise ValueError('opb_prior_execution_blocks_requires_execution_se_method')
+    if method in (SE_METHOD_EXECUTION_BLOCKS, SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS):
+        if execution_blocks is None:
+            raise ValueError('opb_prior_execution_blocks_required')
+        execution_block_count = _validate_execution_block_count(execution_block_count)
+
     derived_lag, holding_window = derive_hac_lag(reward=reward, exit_window=exit_window)
     if lag is not None and lag != derived_lag:
         raise ValueError('opb_prior_lag_mismatch_holding_window')
     use_lag = derived_lag
     min_sessions = use_lag + REGRESSION_PARAMETERS + 1
+
+    if method == SE_METHOD_OVERLAP_FLOOR:
+        se_method_params: dict[str, Any] = {
+            'holding_window': holding_window,
+            'hac_lag': use_lag,
+            'overlap_floor': True,
+        }
+    elif method == SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP:
+        se_method_params = {
+            'hac_lag': use_lag,
+            'bootstrap_block_length': bootstrap_block_length,
+            'bootstrap_replicates': bootstrap_replicates,
+            'bootstrap_seed': bootstrap_seed,
+            'return_basis': RETURN_BASIS_ACCOUNT_DAILY,
+            'overlap_floor': False,
+        }
+    elif method == SE_METHOD_EXECUTION_BLOCKS:
+        se_method_params = {
+            'execution_block_count': execution_block_count,
+            'execution_ddof': 1,
+            'equal_block_weight': True,
+            'overlap_floor': False,
+        }
+    else:
+        se_method_params = {
+            'hac_lag': use_lag,
+            'bootstrap_block_length': bootstrap_block_length,
+            'bootstrap_replicates': bootstrap_replicates,
+            'bootstrap_seed': bootstrap_seed,
+            'return_basis': RETURN_BASIS_ACCOUNT_DAILY,
+            'execution_block_count': execution_block_count,
+            'execution_ddof': 1,
+            'equal_block_weight': True,
+            'overlap_floor': False,
+            'combine': 'max_se_exec_mean_and_residual_std',
+        }
+
     arms_out: dict[str, dict[str, Any]] = {}
     short_arms: list[str] = []
     zero_diff_arms: list[str] = []
@@ -411,33 +879,190 @@ def build_prior(
         'live_bleed_guard_k': guard_k,
         'lag': use_lag,
         'cutoff_date': cutoff_date,
+        'se_method': method,
+        'se_method_params': se_method_params,
         'arms': {},
     }
     latest_date: str | None = None
-    for arm_digest, (deltas, market, dates) in sorted(arm_series.items()):
-        if base_digest is not None and arm_digest == base_digest:
-            continue
-        clean_dates = _validate_strictly_increasing_dates(dates, cutoff_date=cutoff_date)
-        if not clean_dates:
-            continue
-        est = estimate_arm_prior(deltas, market, lag=use_lag, overlap_sessions=holding_window)
-        if est is None:
-            if len(deltas) < min_sessions:
-                short_arms.append(f'{arm_digest}(n={len(deltas)},min_sessions={min_sessions})')
-            elif all(float(d) == 0.0 for d in deltas):
-                zero_diff_arms.append(f'{arm_digest}(n={len(deltas)},all_zero_deltas)')
+
+    if method == SE_METHOD_EXECUTION_BLOCKS:
+        assert execution_blocks is not None
+        for arm_digest, raw_blocks in sorted(execution_blocks.items()):
+            if base_digest is not None and arm_digest == base_digest:
+                continue
+            cleaned_blocks = _validate_execution_blocks_for_arm(
+                raw_blocks, expected_block_count=execution_block_count, cutoff_date=cutoff_date,
+            )
+            res = estimate_execution_block_prior(
+                cleaned_blocks,
+                expected_block_count=execution_block_count,
+                cutoff_date=cutoff_date,
+                return_breakdown=True,
+            )
+            if res is None:
+                all_d = [x for b in cleaned_blocks for x in b['deltas']]
+                if all(float(d) == 0.0 for d in all_d):
+                    zero_diff_arms.append(f'{arm_digest}(n={len(all_d)},all_zero_deltas)')
+                else:
+                    zero_se_arms.append(f'{arm_digest}(n={len(all_d)},non_positive_exec_block_se)')
+                continue
+            est, breakdown = res
+            arms_out[arm_digest] = est
+            last_dt = breakdown['last_date']
+            if latest_date is None or last_dt > latest_date:
+                latest_date = last_dt
+            evidence_input['arms'][arm_digest] = {
+                'sessions': est['sessions'],
+                'first_date': breakdown['first_date'],
+                'last_date': last_dt,
+                'execution_mean': breakdown['execution_mean'],
+                'execution_market_neutral_mean': breakdown['execution_market_neutral_mean'],
+                'execution_se': breakdown['execution_se'],
+                'execution_residual_std': breakdown['execution_residual_std'],
+                'execution_block_count': breakdown['execution_block_count'],
+                'execution_sessions': breakdown['execution_sessions'],
+                'execution_blocks_sha256': breakdown['execution_blocks_sha256'],
+            }
+    else:
+        if not isinstance(arm_series, dict) or not arm_series:
+            raise ValueError('opb_prior_no_evidence')
+        filtered_series: dict[str, tuple[list[float], list[float], list[str]]] = {}
+        for arm_digest, (deltas, market, dates) in sorted(arm_series.items()):
+            if base_digest is not None and arm_digest == base_digest:
+                continue
+            clean_dates = _validate_strictly_increasing_dates(dates, cutoff_date=cutoff_date)
+            if not clean_dates:
+                continue
+            filtered_series[arm_digest] = (deltas, market, clean_dates)
+
+        exec_map: dict[str, list[dict[str, Any]]] | None = None
+        if method == SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS:
+            assert execution_blocks is not None
+            exec_map = {
+                k: v for k, v in sorted(execution_blocks.items())
+                if base_digest is None or k != base_digest
+            }
+            if set(filtered_series) != set(exec_map):
+                raise ValueError('opb_prior_execution_blocks_arm_set_mismatch')
+
+        shared_calendar: list[str] | None = None
+        shared_starts: np.ndarray | None = None
+        if method in (SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP, SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS) and filtered_series:
+            if calendar_dates is not None:
+                shared_calendar = _validate_strictly_increasing_dates(list(calendar_dates), cutoff_date=cutoff_date)
             else:
-                zero_se_arms.append(f'{arm_digest}(n={len(deltas)},non_positive_hac_se)')
-            continue
-        arms_out[arm_digest] = est
-        if clean_dates and (latest_date is None or clean_dates[-1] > latest_date):
-            latest_date = clean_dates[-1]
-        evidence_input['arms'][arm_digest] = {
-            'sessions': len(deltas),
-            'first_date': clean_dates[0],
-            'last_date': clean_dates[-1],
-            'series_sha256': _sha256_canonical({'deltas': deltas, 'market': market, 'dates': clean_dates}),
-        }
+                shared_calendar = sorted({dt for _, _, dts in filtered_series.values() for dt in dts})
+            shared_starts = _draw_circular_block_starts(
+                len(shared_calendar),
+                block_length=bootstrap_block_length,
+                replicates=bootstrap_replicates,
+                seed=bootstrap_seed,
+            )
+
+        account_method = (
+            SE_METHOD_OVERLAP_FLOOR if method == SE_METHOD_OVERLAP_FLOOR
+            else SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP
+        )
+        for arm_digest, (deltas, market, clean_dates) in sorted(filtered_series.items()):
+            res = estimate_arm_prior(
+                deltas,
+                market,
+                lag=use_lag,
+                overlap_sessions=holding_window,
+                se_method=account_method,
+                dates=clean_dates,
+                calendar_dates=shared_calendar,
+                bootstrap_block_length=bootstrap_block_length,
+                bootstrap_replicates=bootstrap_replicates,
+                bootstrap_seed=bootstrap_seed,
+                _bootstrap_starts=shared_starts,
+                return_breakdown=True,
+            )
+            if res is None:
+                if len(deltas) < min_sessions:
+                    short_arms.append(f'{arm_digest}(n={len(deltas)},min_sessions={min_sessions})')
+                elif all(float(d) == 0.0 for d in deltas):
+                    zero_diff_arms.append(f'{arm_digest}(n={len(deltas)},all_zero_deltas)')
+                else:
+                    zero_se_arms.append(f'{arm_digest}(n={len(deltas)},non_positive_hac_se)')
+                continue
+            acc_est, acc_breakdown = res
+
+            if method == SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS:
+                assert exec_map is not None
+                cleaned_blocks = _validate_execution_blocks_for_arm(
+                    exec_map[arm_digest],
+                    expected_block_count=execution_block_count,
+                    cutoff_date=cutoff_date,
+                )
+                exec_res = estimate_execution_block_prior(
+                    cleaned_blocks,
+                    expected_block_count=execution_block_count,
+                    cutoff_date=cutoff_date,
+                    return_breakdown=True,
+                )
+                if exec_res is None:
+                    all_d = [x for b in cleaned_blocks for x in b['deltas']]
+                    if all(float(d) == 0.0 for d in all_d):
+                        zero_diff_arms.append(f'{arm_digest}(n={len(all_d)},all_zero_deltas)')
+                    else:
+                        zero_se_arms.append(f'{arm_digest}(n={len(all_d)},non_positive_exec_block_se)')
+                    continue
+                exec_est, exec_breakdown = exec_res
+                acc_se = float(acc_est['standard_error'])
+                ex_se = float(exec_est['standard_error'])
+                final_est = {
+                    'mean': float(exec_est['mean']),
+                    'standard_error': max(acc_se, ex_se),
+                    'sessions': int(acc_est['sessions']),
+                    'residual_std': float(exec_est['residual_std']),
+                }
+                arms_out[arm_digest] = final_est
+                arm_last_date = max(clean_dates[-1], exec_breakdown['last_date'])
+                if latest_date is None or arm_last_date > latest_date:
+                    latest_date = arm_last_date
+                evidence_input['arms'][arm_digest] = {
+                    'sessions': len(deltas),
+                    'first_date': clean_dates[0],
+                    'last_date': clean_dates[-1],
+                    'series_sha256': _sha256_canonical({'deltas': deltas, 'market': market, 'dates': clean_dates}),
+                    'account_mean': float(acc_est['mean']),
+                    'account_hac_se': acc_breakdown['hac_se'],
+                    'account_bootstrap_se': acc_breakdown['bootstrap_se'],
+                    'account_se': acc_se,
+                    'account_residual_std': float(acc_est['residual_std']),
+                    'account_sessions': int(acc_est['sessions']),
+                    'execution_mean': exec_breakdown['execution_mean'],
+                    'execution_market_neutral_mean': exec_breakdown['execution_market_neutral_mean'],
+                    'execution_se': ex_se,
+                    'execution_residual_std': exec_breakdown['execution_residual_std'],
+                    'execution_block_count': exec_breakdown['execution_block_count'],
+                    'execution_sessions': exec_breakdown['execution_sessions'],
+                    'execution_first_date': exec_breakdown['first_date'],
+                    'execution_last_date': exec_breakdown['last_date'],
+                    'execution_blocks_sha256': exec_breakdown['execution_blocks_sha256'],
+                    'selected_se_source': 'execution' if ex_se > acc_se else 'account',
+                }
+            else:
+                arms_out[arm_digest] = acc_est
+                if clean_dates and (latest_date is None or clean_dates[-1] > latest_date):
+                    latest_date = clean_dates[-1]
+                arm_ev: dict[str, Any] = {
+                    'sessions': len(deltas),
+                    'first_date': clean_dates[0],
+                    'last_date': clean_dates[-1],
+                    'series_sha256': _sha256_canonical({'deltas': deltas, 'market': market, 'dates': clean_dates}),
+                }
+                if method == SE_METHOD_OVERLAP_FLOOR:
+                    arm_ev['hac_se'] = acc_breakdown['hac_se']
+                    arm_ev['overlap_floored_se'] = acc_breakdown['overlap_floored_se']
+                else:
+                    arm_ev['hac_se'] = acc_breakdown['hac_se']
+                    arm_ev['bootstrap_se'] = acc_breakdown['bootstrap_se']
+                    arm_ev['account_se'] = acc_breakdown['account_se']
+                    arm_ev['selected_account_se_source'] = acc_breakdown['selected_account_se_source']
+                evidence_input['arms'][arm_digest] = arm_ev
+
     if short_arms:
         raise ValueError('opb_prior_build_insufficient_arm_sessions:' + ','.join(short_arms))
     if zero_diff_arms:
@@ -453,6 +1078,8 @@ def build_prior(
         'arm_reference_exposure_cap': eref,
         'equivalent_sessions': equivalent_sessions,
         'live_bleed_guard_k': guard_k,
+        'se_method': method,
+        'se_method_params': se_method_params,
         'arms': arms_out,
     }
     evidence_bytes = _canonical_json(evidence_payload).encode('utf-8')
@@ -483,6 +1110,7 @@ def append_to_prior(
     live_bleed_guard_k: float | None = None,
     base_digest: str | None = None,
     return_evidence: bool = False,
+    se_method: str = SE_METHOD_OVERLAP_FLOOR,
 ) -> dict[str, Any] | tuple[dict[str, Any], bytes]:
     """Precision-weight merge newly matured previous-context sessions into an existing prior.
 
@@ -498,6 +1126,8 @@ def append_to_prior(
     - Rejects an empty append (no arms with sufficient new sessions) so repeated runs fail closed.
     """
     prev = validate_prior(existing_prior)
+    if _validate_se_method(se_method) != SE_METHOD_OVERLAP_FLOOR:
+        raise ValueError('opb_prior_append_requires_overlap_floor')
     _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
     prev_eref = float(prev['arm_reference_exposure_cap'])
     if arm_reference_exposure_cap is not None:
@@ -581,6 +1211,12 @@ def append_to_prior(
     if not appended_meta or latest_date is None:
         raise ValueError('opb_prior_append_empty')
 
+    append_se_params = {
+        'holding_window': holding_window,
+        'hac_lag': use_lag,
+        'overlap_floor': True,
+        'session_share_floor': True,
+    }
     evidence_payload = {
         'mode': 'append',
         'previous_evidence_sha256': prev['evidence_sha256'],
@@ -592,6 +1228,8 @@ def append_to_prior(
         'equivalent_sessions': eff_eq_sessions,
         'live_bleed_guard_k': eff_guard_k,
         'lag': use_lag,
+        'se_method': SE_METHOD_OVERLAP_FLOOR,
+        'se_method_params': append_se_params,
         'appended': appended_meta,
         'arms': merged_arms,
     }
@@ -629,10 +1267,51 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument('--min-exposure-ratio', type=float, default=None, help='Thin-exposure filter ratio matching live _v3_series (read from --policy or required for ledger rows; NO default)')
     p_build.add_argument('--include-inert-counterfactual', action='store_true', help='Admit counterfactual_inert rows matching live inert_counterfactual.enabled')
     p_build.add_argument('--base-digest', default=None, help='Optional base arm definition_digest to exclude (defaults to digest({}))')
+    p_build.add_argument(
+        '--se-method',
+        default=SE_METHOD_OVERLAP_FLOOR,
+        choices=sorted(PRIOR_SE_METHODS),
+        help=(
+            'Prior SE estimator (SPEC §20 + §20.1 #6): default overlap_floor (unchanged); '
+            'account_daily_bootstrap = max(HAC(lag), 22d circular block bootstrap) for non-overlapping account daily returns; '
+            'execution_blocks = 40 equal-weight block means std / sqrt(40) without overlap floor; '
+            'account_and_execution_blocks = max(account_daily_bootstrap, execution_blocks) with execution mean & residual_std.'
+        ),
+    )
+    p_build.add_argument(
+        '--execution-blocks',
+        default=None,
+        help='JSON file of per-arm execution blocks ({reward, return_basis: "execution_blocks", arms: {<digest>: {blocks: [...]}}}) for execution_blocks or account_and_execution_blocks',
+    )
+    p_build.add_argument(
+        '--execution-block-count',
+        type=int,
+        default=DEFAULT_EXECUTION_BLOCK_COUNT,
+        help=f'Required number of disjoint execution blocks per arm (default {DEFAULT_EXECUTION_BLOCK_COUNT}, SPEC §20.1 #6)',
+    )
+    p_build.add_argument(
+        '--bootstrap-block-length',
+        type=int,
+        default=DEFAULT_BOOTSTRAP_BLOCK_LENGTH,
+        help=f'Circular block bootstrap length in trading days for account_daily_bootstrap (default {DEFAULT_BOOTSTRAP_BLOCK_LENGTH})',
+    )
+    p_build.add_argument(
+        '--bootstrap-replicates',
+        type=int,
+        default=DEFAULT_BOOTSTRAP_REPLICATES,
+        help=f'Circular block bootstrap replicate count for account_daily_bootstrap (default {DEFAULT_BOOTSTRAP_REPLICATES})',
+    )
+    p_build.add_argument(
+        '--bootstrap-seed',
+        type=int,
+        default=DEFAULT_BOOTSTRAP_SEED,
+        help=f'Circular block bootstrap RNG seed for np.random.default_rng (default {DEFAULT_BOOTSTRAP_SEED})',
+    )
     p_build.add_argument('--out', default=None, help='Write output prior JSON to this path (stdout if omitted)')
     p_build.add_argument('--evidence-out', default=None, help='Write canonical evidence JSON bytes (sha256 == evidence_sha256) for prepare-opb --prior-evidence')
-    p_build.add_argument('--report-out', default=None, help='Optional path to write build/append report JSON (includes derived_hac_lag)')
+    p_build.add_argument('--report-out', default=None, help='Optional path to write build/append report JSON (includes derived_hac_lag and se_method)')
     args = parser.parse_args(argv)
+    se_method = _validate_se_method(args.se_method)
 
     eff_reward: str | None = args.reward
     eff_eref: float | None = (_validate_arm_reference_exposure_cap(args.arm_reference_exposure_cap)
@@ -660,6 +1339,10 @@ def main(argv: list[str] | None = None) -> int:
 
     raw_input = json.loads(Path(args.input).read_text(encoding='utf-8'))
     if args.append:
+        if se_method != SE_METHOD_OVERLAP_FLOOR:
+            raise ValueError('opb_prior_append_requires_overlap_floor')
+        if args.execution_blocks is not None:
+            raise ValueError('opb_prior_append_requires_overlap_floor')
         existing = validate_prior(json.loads(Path(args.append).read_text(encoding='utf-8')))
         if eff_reward is not None and eff_reward != existing['reward']:
             raise ValueError('opb_prior_append_reward_mismatch')
@@ -689,6 +1372,7 @@ def main(argv: list[str] | None = None) -> int:
             live_bleed_guard_k=args.live_bleed_guard_k,
             base_digest=args.base_digest,
             return_evidence=True,
+            se_method=se_method,
         )
         mode = 'append'
     else:
@@ -699,13 +1383,45 @@ def main(argv: list[str] | None = None) -> int:
                 '--allocator-note, --equivalent-sessions, and --live-bleed-guard-k'
             )
         reward = eff_reward
-        series, meta = parse_series_input(
-            raw_input, reward=reward, cutoff_date=args.cutoff_date, context=args.context,
-            min_exposure_ratio=eff_min_exposure,
-            arm_reference_exposure_cap=eff_eref,
-            include_inert_counterfactual=args.include_inert_counterfactual,
-            base_digest=args.base_digest,
-        )
+        exec_blocks_map: dict[str, list[dict[str, Any]]] | None = None
+        if se_method == SE_METHOD_EXECUTION_BLOCKS:
+            raw_exec = (
+                json.loads(Path(args.execution_blocks).read_text(encoding='utf-8'))
+                if args.execution_blocks is not None else raw_input
+            )
+            exec_blocks_map, meta = parse_execution_blocks_input(
+                raw_exec,
+                reward=reward,
+                cutoff_date=args.cutoff_date,
+                arm_reference_exposure_cap=eff_eref,
+                expected_block_count=args.execution_block_count,
+            )
+            series = None
+        else:
+            if se_method in (SE_METHOD_OVERLAP_FLOOR, SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP) and args.execution_blocks is not None:
+                raise ValueError('opb_prior_execution_blocks_requires_execution_se_method')
+            if se_method in (SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP, SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS) and isinstance(raw_input, list):
+                raise ValueError('opb_prior_overlapping_data_forbidden_for_se_method')
+            series, meta = parse_series_input(
+                raw_input, reward=reward, cutoff_date=args.cutoff_date, context=args.context,
+                min_exposure_ratio=eff_min_exposure,
+                arm_reference_exposure_cap=eff_eref,
+                include_inert_counterfactual=args.include_inert_counterfactual,
+                base_digest=args.base_digest,
+            )
+            if se_method == SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS:
+                if args.execution_blocks is None:
+                    raise ValueError('opb_prior_execution_blocks_required')
+                raw_exec = json.loads(Path(args.execution_blocks).read_text(encoding='utf-8'))
+                exec_blocks_map, exec_meta = parse_execution_blocks_input(
+                    raw_exec,
+                    reward=reward,
+                    cutoff_date=args.cutoff_date,
+                    arm_reference_exposure_cap=eff_eref,
+                    expected_block_count=args.execution_block_count,
+                )
+                if meta.get('max_exit_window') is None and exec_meta.get('max_exit_window') is not None:
+                    meta['max_exit_window'] = exec_meta['max_exit_window']
         eff_exit_window = args.exit_window if args.exit_window is not None else meta.get('max_exit_window')
         if eff_exit_window is not None and meta.get('max_exit_window') is not None and meta['max_exit_window'] > eff_exit_window:
             raise ValueError('opb_prior_exit_window_below_ledger_max')
@@ -722,18 +1438,30 @@ def main(argv: list[str] | None = None) -> int:
             exit_window=eff_exit_window,
             base_digest=args.base_digest,
             return_evidence=True,
+            se_method=se_method,
+            return_basis=meta.get('return_basis'),
+            overlapping=bool(meta.get('overlapping', False)),
+            calendar_dates=meta.get('calendar_dates'),
+            bootstrap_block_length=args.bootstrap_block_length,
+            bootstrap_replicates=args.bootstrap_replicates,
+            bootstrap_seed=args.bootstrap_seed,
+            execution_blocks=exec_blocks_map,
+            execution_block_count=args.execution_block_count,
         )
         mode = 'build'
 
     if args.evidence_out:
         Path(args.evidence_out).write_bytes(evidence_bytes)
 
+    ev_doc = json.loads(evidence_bytes.decode('utf-8'))
     report = {
         'mode': mode,
         'reward': reward,
         'arm_reference_exposure_cap': result['arm_reference_exposure_cap'],
         'equivalent_sessions': result['equivalent_sessions'],
         'live_bleed_guard_k': result['live_bleed_guard_k'],
+        'se_method': ev_doc['se_method'],
+        'se_method_params': ev_doc['se_method_params'],
         'min_exposure_ratio': eff_min_exposure,
         'holding_window': holding_window,
         'derived_hac_lag': derived_lag,

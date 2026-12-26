@@ -333,8 +333,77 @@ def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_r
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
 
 
-def _verify_prior_evidence_bytes(prior, prior_evidence_bytes):
-    """Verify attached prior evidence file sha256 AND contents match opb.prior (SPEC §11 #4 + CR r4)."""
+PRIOR_SE_METHODS = frozenset({
+    'overlap_floor',
+    'account_daily_bootstrap',
+    'execution_blocks',
+    'account_and_execution_blocks',
+})
+
+
+def expected_prior_se_spec_from_prereg(prereg_doc, *, mode='build'):
+    """Derive expected `(se_method, required_params)` for `prepare-opb` from a prereg JSON (SPEC §20 + §20.1 #6)."""
+    if not isinstance(prereg_doc, dict):
+        raise ValueError('l4_policy_opb_prior_prereg_invalid')
+    if mode == 'append':
+        # SPEC §20 + §20.1 #6: live daily new-data SE floor is NOT relaxed on --append.
+        return {'se_method': 'overlap_floor', 'params': {'overlap_floor': True}}
+    if 'prior_se' in prereg_doc:
+        spec = prereg_doc['prior_se']
+        if not isinstance(spec, dict) or spec.get('method') not in PRIOR_SE_METHODS:
+            raise ValueError('l4_policy_opb_prior_prereg_invalid')
+        params = {k: v for k, v in spec.items() if k != 'method'}
+        return {'se_method': spec['method'], 'params': params}
+    if 'prior_se_method' in prereg_doc:
+        method = prereg_doc['prior_se_method']
+        if method not in PRIOR_SE_METHODS:
+            raise ValueError('l4_policy_opb_prior_prereg_invalid')
+        return {'se_method': method, 'params': {}}
+    if prereg_doc.get('schema') == 'opb-ten-year-prereg-870-v4':
+        fixed = prereg_doc.get('fixed')
+        prior_sim = prereg_doc.get('prior_in_simulation')
+        reward_cfg = prereg_doc.get('reward')
+        if (not isinstance(fixed, dict) or type(fixed.get('hac_lag')) is not int
+                or not isinstance(prior_sim, dict) or not isinstance(prior_sim.get('standard_error'), str)
+                or not isinstance(reward_cfg, dict)):
+            raise ValueError('l4_policy_opb_prior_prereg_invalid')
+        has_bridge = isinstance(reward_cfg.get('bridge_to_live'), str) and bool(reward_cfg['bridge_to_live'].strip())
+        if has_bridge:
+            return {
+                'se_method': 'account_and_execution_blocks',
+                'params': {
+                    'hac_lag': int(fixed['hac_lag']),
+                    'bootstrap_block_length': 22,
+                    'bootstrap_replicates': 5000,
+                    'bootstrap_seed': 870,
+                    'execution_block_count': 40,
+                    'execution_ddof': 1,
+                    'equal_block_weight': True,
+                    'overlap_floor': False,
+                },
+            }
+        return {
+            'se_method': 'account_daily_bootstrap',
+            'params': {
+                'hac_lag': int(fixed['hac_lag']),
+                'bootstrap_block_length': 22,
+                'bootstrap_replicates': 5000,
+                'bootstrap_seed': 870,
+                'overlap_floor': False,
+            },
+        }
+    raise ValueError('l4_policy_opb_prior_prereg_invalid')
+
+
+def _verify_prior_evidence_bytes_with_meta(
+    prior,
+    prior_evidence_bytes,
+    *,
+    prereg_bytes=None,
+    prereg_doc=None,
+    expected_prior_se_method=None,
+):
+    """Verify attached prior evidence file sha256, contents, and prereg SE-method consistency (SPEC §11 #4 + §20 + §20.1 #6)."""
     import hashlib
     import json
     import math
@@ -405,6 +474,58 @@ def _verify_prior_evidence_bytes(prior, prior_evidence_bytes):
                 or not math.isfinite(n_k) or float(n_k) != float(prior['live_bleed_guard_k'])):
             raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:live_bleed_guard_k')
 
+    # SPEC §20 + §20.1 #6: evidence receipt MUST declare `se_method` and match prereg.
+    ev_se_method = ev_doc.get('se_method')
+    if not isinstance(ev_se_method, str) or ev_se_method not in PRIOR_SE_METHODS:
+        raise ValueError('l4_policy_opb_prior_evidence_se_method_invalid')
+    if 'se_method' in nested_ev and nested_ev['se_method'] != ev_se_method:
+        raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:se_method')
+    ev_se_params = ev_doc.get('se_method_params')
+    if ev_se_params is not None and not isinstance(ev_se_params, dict):
+        raise ValueError('l4_policy_opb_prior_evidence_se_method_invalid')
+    if 'se_method_params' in nested_ev and nested_ev['se_method_params'] != ev_se_params:
+        raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:se_method_params')
+
+    ev_mode = ev_doc.get('mode') or nested_ev.get('mode') or 'build'
+    prereg_sha = None
+    parsed_prereg = prereg_doc
+    if prereg_bytes is not None:
+        if parsed_prereg is not None:
+            raise ValueError('l4_policy_opb_prior_prereg_invalid')
+        if not isinstance(prereg_bytes, (bytes, bytearray)) or not prereg_bytes:
+            raise ValueError('l4_policy_opb_prior_prereg_invalid')
+        prereg_sha = hashlib.sha256(prereg_bytes).hexdigest()
+        try:
+            parsed_prereg = json.loads(
+                bytes(prereg_bytes).decode('utf-8'),
+                object_pairs_hook=_no_dup_pairs,
+                parse_constant=_no_nonfinite,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ValueError('l4_policy_opb_prior_prereg_invalid') from exc
+
+    if expected_prior_se_method is not None:
+        if not isinstance(expected_prior_se_method, str) or expected_prior_se_method not in PRIOR_SE_METHODS:
+            raise ValueError('l4_policy_opb_prior_se_method_mismatch')
+        if ev_se_method != expected_prior_se_method:
+            raise ValueError('l4_policy_opb_prior_se_method_mismatch')
+
+    if parsed_prereg is not None:
+        expected_spec = expected_prior_se_spec_from_prereg(parsed_prereg, mode=ev_mode)
+        if expected_prior_se_method is not None and expected_prior_se_method != expected_spec['se_method']:
+            raise ValueError('l4_policy_opb_prior_se_method_prereg_mismatch')
+        if ev_se_method != expected_spec['se_method']:
+            raise ValueError('l4_policy_opb_prior_se_method_prereg_mismatch')
+        if expected_spec['params']:
+            if not isinstance(ev_se_params, dict):
+                raise ValueError('l4_policy_opb_prior_se_method_prereg_mismatch:se_method_params')
+            for pk, pv in expected_spec['params'].items():
+                if ev_se_params.get(pk) != pv:
+                    raise ValueError(f'l4_policy_opb_prior_se_method_prereg_mismatch:{pk}')
+    elif ev_se_method != 'overlap_floor' and expected_prior_se_method is None:
+        # Non-default (non-overlap) prior SE methods MUST be explicitly checked against prereg (SPEC §20).
+        raise ValueError('l4_policy_opb_prior_prereg_required')
+
     ev_arms = ev_doc.get('arms')
     pr_arms = prior['arms']
     if not isinstance(ev_arms, dict) or set(ev_arms) != set(pr_arms):
@@ -427,11 +548,31 @@ def _verify_prior_evidence_bytes(prior, prior_evidence_bytes):
                     or (fkey in ('standard_error', 'residual_std') and (float(ev_val) <= 0.0 or float(pr_val) <= 0.0))
                     or float(ev_val) != float(pr_val)):
                 raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
+    return actual_sha, ev_se_method, prereg_sha
+
+
+def _verify_prior_evidence_bytes(
+    prior,
+    prior_evidence_bytes,
+    *,
+    prereg_bytes=None,
+    prereg_doc=None,
+    expected_prior_se_method=None,
+):
+    """Verify attached prior evidence file sha256 AND contents match opb.prior (SPEC §11 #4 + §20 + CR r4)."""
+    actual_sha, _, _ = _verify_prior_evidence_bytes_with_meta(
+        prior,
+        prior_evidence_bytes,
+        prereg_bytes=prereg_bytes,
+        prereg_doc=prereg_doc,
+        expected_prior_se_method=expected_prior_se_method,
+    )
     return actual_sha
 
 
 def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,engineering_receipt,source_reference,
-                              ensemble=None,score_weighting_calibrations_receipt=None,prior_evidence_bytes=None):
+                              ensemble=None,score_weighting_calibrations_receipt=None,prior_evidence_bytes=None,
+                              prereg_bytes=None,prereg_doc=None,expected_prior_se_method=None):
     """A link that replaces the v2 relative-arms (or v3) OPB block with the explicit v3 block `opb`.
 
     Only trading:config is written; risk_config and every other policy field stay. The first
@@ -446,13 +587,24 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
     activation,next_merged=opb_change_document(merged_config,opb=opb,
         engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference,
         ensemble=ensemble)
-    # SPEC §11 #4 + CR r4: when opb.prior is present, verify both the attached evidence file's sha256
-    # AND that its contents (arms, evidence_through, reward, arm_reference_exposure_cap) match opb.prior.
+    # SPEC §11 #4 + §20 + §20.1 #6 + CR r4: when opb.prior is present, verify both the attached evidence
+    # file's sha256 AND contents (arms, evidence_through, reward, arm_reference_exposure_cap, se_method,
+    # and prereg consistency).
     verified_prior_sha = None
+    verified_prior_se_method = None
+    verified_prereg_sha = None
     if 'prior' in opb:
-        verified_prior_sha = _verify_prior_evidence_bytes(opb['prior'], prior_evidence_bytes)
+        verified_prior_sha, verified_prior_se_method, verified_prereg_sha = _verify_prior_evidence_bytes_with_meta(
+            opb['prior'],
+            prior_evidence_bytes,
+            prereg_bytes=prereg_bytes,
+            prereg_doc=prereg_doc,
+            expected_prior_se_method=expected_prior_se_method,
+        )
     elif prior_evidence_bytes is not None:
         raise ValueError('l4_policy_opb_prior_evidence_unexpected')
+    elif prereg_bytes is not None or prereg_doc is not None or expected_prior_se_method is not None:
+        raise ValueError('l4_policy_opb_prior_prereg_unexpected')
     # Enforce trading:risk_config.position.maxPerSectorRange at prepare-opb time when any arm declares max_per_sector.
     pos_risk = (risk_config or {}).get('position') if isinstance(risk_config, dict) else None
     if any(isinstance(arm, dict) and 'max_per_sector' in arm for arm in (opb.get('arms') or [])):
@@ -478,6 +630,9 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
         packet['score_weighting_calibrations_receipt'] = deepcopy(score_weighting_calibrations_receipt)
     if verified_prior_sha is not None:
         packet['prior_evidence_sha256'] = verified_prior_sha
+        packet['prior_se_method'] = verified_prior_se_method
+    if verified_prereg_sha is not None:
+        packet['prior_prereg_sha256'] = verified_prereg_sha
     return packet
 
 

@@ -505,6 +505,11 @@ def main():
                         help='prepare-opb: GCS bucket for --r33-bundle (default stockvision-models)')
     parser.add_argument('--prior-evidence', type=Path, default=None, metavar='EVIDENCE_FILE',
                         help='prepare-opb: evidence file whose sha256 must match opb.prior.evidence_sha256 (required when opb.prior is present, SPEC §11 #4)')
+    parser.add_argument('--prereg', type=Path, default=None, metavar='PREREG_JSON',
+                        help='prepare-opb: frozen prereg JSON (e.g. opb_ten_year_870.json) used to verify prior evidence se_method consistency (SPEC §20 + §20.1 #6)')
+    parser.add_argument('--expected-prior-se-method', default=None,
+                        choices=('overlap_floor', 'account_daily_bootstrap', 'execution_blocks', 'account_and_execution_blocks'),
+                        help='prepare-opb: explicit expected prior SE method to verify against prior evidence and prereg (SPEC §20 + §20.1 #6)')
     parser.add_argument('--to', help='source, or the 1-based grant index to step to')
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--continue-from', type=Path, metavar='POLICY_CHAIN_JSON',
@@ -532,6 +537,10 @@ def main():
         raise SystemExit('--r33-bundle goes with prepare-opb only')
     if args.prior_evidence is not None and args.command != 'prepare-opb':
         raise SystemExit('--prior-evidence goes with prepare-opb only')
+    if args.prereg is not None and args.command != 'prepare-opb':
+        raise SystemExit('--prereg goes with prepare-opb only')
+    if args.expected_prior_se_method is not None and args.command != 'prepare-opb':
+        raise SystemExit('--expected-prior-se-method goes with prepare-opb only')
     if args.command in ('grant', 'activate'):
         if not args.admission_dir:
             raise SystemExit(args.command + ' needs --admission-dir (sets NATIVE_PAPER_RUNNER to the release bundle)')
@@ -855,19 +864,28 @@ def main():
                 opb['score_weighting_calibrations'] = fitted_cals
             save(out, 'score-weighting-receipt.json', sw_receipt)
         prior_evidence_bytes = None
+        prereg_bytes = None
         if 'prior' in opb:
             if args.prior_evidence is None:
                 raise ValueError('l4_policy_opb_prior_evidence_required')
             if not args.prior_evidence.is_file():
                 raise ValueError('l4_policy_opb_prior_evidence_missing')
             prior_evidence_bytes = args.prior_evidence.read_bytes()
+            if args.prereg is not None:
+                if not args.prereg.is_file():
+                    raise ValueError('l4_policy_opb_prior_prereg_missing')
+                prereg_bytes = args.prereg.read_bytes()
         elif args.prior_evidence is not None:
             raise SystemExit('--prior-evidence requires opb.prior in --opb-file')
+        elif args.prereg is not None or args.expected_prior_se_method is not None:
+            raise SystemExit('--prereg / --expected-prior-se-method require opb.prior in --opb-file')
         packet = prepare_policy_opb_packet(
             raw_config=base_raw, merged_config=base_merged, risk_config=base_risk, opb=opb,
             engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference,
             ensemble=sw_ensemble, score_weighting_calibrations_receipt=sw_receipt,
-            prior_evidence_bytes=prior_evidence_bytes)
+            prior_evidence_bytes=prior_evidence_bytes,
+            prereg_bytes=prereg_bytes,
+            expected_prior_se_method=args.expected_prior_se_method)
         if previous is None and (read('trading:config') != raw or read('trading:risk_config') != risk):
             raise RuntimeError('configuration_changed_during_prepare')
         packet['controller_source_sha'] = release['source_sha']
@@ -880,7 +898,9 @@ def main():
                           'opb_schema_version': opb['schema_version'],
                           'next_policy_identity': packet['approved_policy_identity'],
                           **({'score_weighting_calibrations_receipt': sw_receipt} if sw_receipt is not None else {}),
-                          **({'prior_evidence_sha256': packet['prior_evidence_sha256']} if 'prior_evidence_sha256' in packet else {})}))
+                          **({'prior_evidence_sha256': packet['prior_evidence_sha256']} if 'prior_evidence_sha256' in packet else {}),
+                          **({'prior_se_method': packet['prior_se_method']} if 'prior_se_method' in packet else {}),
+                          **({'prior_prereg_sha256': packet['prior_prereg_sha256']} if 'prior_prereg_sha256' in packet else {})}))
         return
     if args.command == 'prepare-allocation':
         from services.l4_release_packet import prepare_policy_allocation_packet

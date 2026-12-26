@@ -281,3 +281,70 @@ def build_oof_retention_plan(query_fn, *, reference_query_fn=None) -> list[dict[
         )
         plan.append({**row, **decision})
     return plan
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Single-row PK upsert on `learning.active8_oof_date_eligibility`
+# (`(cohort_id, prediction_date, evidence_scope)`). Shared writer with
+# `ml-controller/services/oof_hot_archive.py` (954-b4).
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+OOF_DATE_ELIGIBILITY_UPSERT_PG_SQL = f"""
+INSERT INTO learning.active8_oof_date_eligibility (
+  cohort_id, prediction_date, evidence_scope, eligibility_status,
+  reason_code, evidence_schema_version, source_manifest_checksum,
+  evidence_artifact_path, evidence_artifact_checksum,
+  assessed_knowledge_cutoff
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (cohort_id, prediction_date, evidence_scope) DO UPDATE SET
+  eligibility_status = EXCLUDED.eligibility_status,
+  reason_code = EXCLUDED.reason_code,
+  evidence_schema_version = EXCLUDED.evidence_schema_version,
+  source_manifest_checksum = EXCLUDED.source_manifest_checksum,
+  evidence_artifact_path = EXCLUDED.evidence_artifact_path,
+  evidence_artifact_checksum = EXCLUDED.evidence_artifact_checksum,
+  assessed_knowledge_cutoff = EXCLUDED.assessed_knowledge_cutoff,
+  assessed_at = {_PG_NOW_UTC_EXPR}
+""".strip()
+
+OOF_RETENTION_PLAN_COHORTS_PG_SQL = """
+SELECT
+  c.cohort_id,
+  c.status AS cohort_status,
+  SUM(CASE WHEN e.eligibility_status = 'legal' THEN 1 ELSE 0 END) AS legal_dates,
+  SUM(CASE WHEN e.eligibility_status = 'illegal' THEN 1 ELSE 0 END) AS illegal_dates,
+  SUM(CASE WHEN e.eligibility_status = 'pending' THEN 1 ELSE 0 END) AS pending_dates,
+  (SELECT COUNT(*) FROM learning.active8_oof_predictions p WHERE p.cohort_id = c.cohort_id) AS d1_prediction_rows,
+  (SELECT COUNT(*) FROM learning.allocator_ev_oof_snapshots s WHERE s.cohort_id = c.cohort_id) AS d1_snapshot_rows,
+  (SELECT COUNT(*) FROM learning.l4_oof_predictions l WHERE l.cohort_id = c.cohort_id) AS d1_l4_rows,
+  rl.archive_verified_at,
+  rl.archive_checksum
+FROM learning.active8_oof_cohorts c
+LEFT JOIN learning.active8_oof_date_eligibility e
+  ON e.cohort_id = c.cohort_id
+ AND e.evidence_scope = 'active8_oof'
+LEFT JOIN learning.active8_oof_retention_ledger rl ON rl.cohort_id = c.cohort_id
+GROUP BY c.cohort_id, c.status, rl.archive_verified_at, rl.archive_checksum
+ORDER BY c.cohort_id ASC
+""".strip()
+
+OOF_RETENTION_PLAN_ARTIFACTS_PG_SQL = """
+SELECT artifact_id, substr(training_run_id, 13) AS cohort_id
+  FROM learning.model_artifact_registry
+ WHERE training_run_id IN (
+   SELECT 'active8_oof:' || t.value
+     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+ )
+""".strip()
+
+OOF_RETENTION_PLAN_HARD_REFS_PG_SQL = """
+SELECT artifact_id, COUNT(*) AS n
+  FROM ops.artifact_hard_references
+ WHERE active = 1
+   AND artifact_id IN (
+     SELECT t.value
+       FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+   )
+ GROUP BY artifact_id
+""".strip()

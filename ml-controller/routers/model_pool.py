@@ -1172,3 +1172,141 @@ def _model_pool_workbench_snapshot():
 @router.get('/workbench')
 async def workbench():
     return await _read_in_threadpool(_model_pool_workbench_snapshot, verify_sources=True)
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Read-only module (7 SELECT statements, 0 writes). All `SELECT *` on legacy_rowid
+# tables (`model_artifact_registry`, `active8_ensemble_artifacts_v1`) are expanded
+# to explicit columns. `_load_weekly_ic_rows` parses `forecast_data` ONCE in a
+# `MATERIALIZED` CTE (Card #979 / duplicate JSON parsing rule).
+
+MODEL_POOL_ARTIFACT_REGISTRY_COLUMNS_PG = (
+    "artifact_id, model_name, version, candidate_type, state, artifact_path, "
+    "metadata_path, training_run_id, training_manifest_path, trained_from_snapshot, "
+    "evaluation_baseline_version, final_compared_to, feature_policy_version, "
+    "checksum, source_run_date, is_monthly, offline_gate_status, "
+    "offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, "
+    "live_gate_status, live_evidence_json, promotion_decision, approval_state, "
+    "created_at, updated_at"
+)
+
+MODEL_POOL_ACTIVE8_POINTER_COLUMNS_PG = (
+    "p.singleton_id, p.artifact_id, p.cohort_id, p.payload_checksum, "
+    "p.base_artifact_set_checksum, p.promoted_at, p.promotion_reason, "
+    "p.promotion_evidence_json"
+)
+
+
+def build_weekly_ic_rows_pg_sql(
+    model_count: int,
+    *,
+    has_upper: bool = True,
+    has_run_date: bool = True,
+) -> str:
+    """PG-native SQL for `_load_weekly_ic_rows` with single-pass MATERIALIZED JSONB parse."""
+    if not isinstance(model_count, int) or model_count < 1:
+        raise ValueError(f"weekly_ic_invalid_model_count:{model_count}")
+    # Bind order matches D1 `_load_weekly_ic_rows` verbatim:
+    # $1, $2: IC_TARGET_SEMANTIC_VERSION (fd_target_semantic_version is_target + value)
+    # $3, $4: IC_TARGET_SEMANTIC_VERSION (verification_label_schema_version is_target + value)
+    # $5 .. $(4 + model_count): all_tracked model names
+    # next: lower, [upper if has_upper], [anchor if has_run_date], anchor (known_date), anchor (lookback), modifier
+    model_placeholders = ", ".join(f"${i}" for i in range(5, 5 + model_count))
+    idx = 5 + model_count
+    p_lower = f"${idx}"
+    idx += 1
+    upper_bound_clause = ""
+    if has_upper:
+        upper_bound_clause = f" AND prediction_date < ${idx}"
+        idx += 1
+    upper_date_clause = ""
+    if has_run_date:
+        upper_date_clause = f"\n      AND sv_compat.sqlite_date(prediction_date) <= sv_compat.sqlite_date(${idx}::text)"
+        idx += 1
+    p_known_anchor = f"${idx}"
+    idx += 1
+    p_lookback_anchor = f"${idx}"
+    idx += 1
+    p_lookback_mod = f"${idx}"
+    return (
+        "WITH matched AS MATERIALIZED (\n"
+        "  SELECT id, stock_id, model_name, direction_accuracy,\n"
+        "         CASE WHEN sv_compat.json_valid(forecast_data)\n"
+        "              THEN forecast_data::jsonb END AS fd_json,\n"
+        "         actual_return_pct, verified_at, prediction_date, generated_at,\n"
+        "         verification_label_schema_version,\n"
+        "         verification_label_entry_price,\n"
+        "         verification_label_end_date,\n"
+        "         verification_label_known_date\n"
+        "    FROM learning.predictions\n"
+        f"   WHERE model_name IN ({model_placeholders})\n"
+        f"     AND prediction_date >= {p_lower}{upper_bound_clause}{upper_date_clause}\n"
+        f"     AND sv_compat.sqlite_date(verification_label_known_date) <= sv_compat.sqlite_date({p_known_anchor}::text)\n"
+        f"     AND sv_compat.sqlite_date(prediction_date) >= sv_compat.sqlite_date(sv_compat.sqlite_datetime({p_lookback_anchor}::text, {p_lookback_mod}::text))\n"
+        ")\n"
+        "SELECT id, stock_id, model_name, direction_accuracy,\n"
+        "       CASE WHEN jsonb_typeof(fd_json -> 'rank_score') = 'number'\n"
+        "            THEN (fd_json ->> 'rank_score')::double precision\n"
+        "            ELSE NULL END AS fd_rank_score,\n"
+        "       fd_json #>> '{model_signal,artifact_version}' AS fd_artifact_version,\n"
+        "       CASE WHEN (fd_json #>> '{model_signal,target_semantic_version}') = $1 THEN 1 ELSE 0 END AS fd_target_semantic_version__is_target,\n"
+        "       CASE WHEN (fd_json #>> '{model_signal,target_semantic_version}') = $2 THEN NULL ELSE (fd_json #>> '{model_signal,target_semantic_version}') END AS fd_target_semantic_version,\n"
+        "       fd_json #>> '{model_signal,artifact_id}' AS fd_artifact_id,\n"
+        "       fd_json #>> '{model_signal,artifact_checksum}' AS fd_artifact_checksum,\n"
+        "       fd_json #>> '{stock_meta,market_segment}' AS fd_market_segment,\n"
+        "       actual_return_pct, verified_at, prediction_date, generated_at,\n"
+        "       CASE WHEN verification_label_schema_version = $3 THEN 1 ELSE 0 END AS verification_label_schema_version__is_target,\n"
+        "       CASE WHEN verification_label_schema_version = $4 THEN NULL ELSE verification_label_schema_version END AS verification_label_schema_version,\n"
+        "       verification_label_entry_price,\n"
+        "       verification_label_end_date,\n"
+        "       verification_label_known_date\n"
+        "  FROM matched"
+    )
+
+
+MODEL_POOL_SERVING_VERSION_DATES_PG_SQL = """
+SELECT prediction_date, COUNT(*) AS n
+  FROM learning.predictions
+ WHERE prediction_date >= $1
+   AND prediction_date < $2
+   AND model_name = $3
+   AND sv_compat.sqlite_date(prediction_date) <= sv_compat.sqlite_date($4::text)
+   AND CASE WHEN sv_compat.json_valid(forecast_data)
+            THEN forecast_data::jsonb #>> '{model_signal,artifact_version}'
+       END = $5
+ GROUP BY prediction_date
+""".strip()
+
+MODEL_POOL_REGISTRY_VERSION_ROWS_PG_SQL = """
+SELECT model_name, version, artifact_id, checksum
+  FROM learning.model_artifact_registry
+ WHERE model_name = $1
+   AND version = $2
+""".strip()
+
+MODEL_POOL_OOF_FULL_FIT_RELEASE_ROWS_PG_SQL = (
+    f"SELECT {MODEL_POOL_ARTIFACT_REGISTRY_COLUMNS_PG}\n"
+    "  FROM learning.model_artifact_registry\n"
+    " WHERE training_run_id = $1\n"
+    "   AND candidate_type = 'oof_full_fit_release'"
+)
+
+MODEL_POOL_COMMITTED_ACTIVE8_POINTER_PG_SQL = (
+    f"SELECT {MODEL_POOL_ACTIVE8_POINTER_COLUMNS_PG},\n"
+    "       e.training_run_id, e.state, e.production_effect\n"
+    "  FROM learning.active8_ensemble_pointer_v1 p\n"
+    "  JOIN learning.active8_ensemble_artifacts_v1 e ON e.artifact_id = p.artifact_id\n"
+    " WHERE p.singleton_id = 1\n"
+    "   AND p.artifact_id = $1\n"
+    "   AND p.payload_checksum = $2\n"
+    "   AND e.payload_checksum = p.payload_checksum\n"
+    "   AND e.training_run_id = $3\n"
+    "   AND e.state = 'production'\n"
+    "   AND e.production_effect = 1"
+)
+
+MODEL_POOL_ACTIVE8_POINTER_ARTIFACT_ID_PG_SQL = """
+SELECT artifact_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+""".strip()

@@ -2474,3 +2474,27 @@ def load_allocator_ev_fusion_training_rows(
             int(limit),
         ],
     )
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Read-only module (3 inventoried SELECT statements, 0 writes).
+
+ALLOCATOR_EV_FUSION_OOF_COHORT_PG_SQL = """
+SELECT status, prediction_storage_mode, artifact_manifest_checksum
+  FROM learning.active8_oof_cohorts
+ WHERE cohort_id = $1
+""".strip()
+
+ALLOCATOR_EV_FUSION_OOF_ARTIFACTS_PG_SQL = """
+SELECT artifact_kind, source_manifest_checksum
+  FROM learning.active8_oof_materialized_artifacts
+ WHERE cohort_id = $1
+   AND artifact_kind IN ('allocator_ev_snapshots', 'l4_predictions')
+""".strip()
+
+
+def build_allocator_ev_fusion_stock_sectors_pg_sql(stock_count: int) -> str:
+    if not isinstance(stock_count, int) or stock_count < 1:
+        raise ValueError(f"allocator_ev_fusion_invalid_stock_count:{stock_count}")
+    placeholders = ", ".join(f"${i}" for i in range(1, stock_count + 1))
+    return f"SELECT id, sector FROM core.stocks WHERE id IN ({placeholders})"

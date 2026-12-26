@@ -192,3 +192,26 @@ def load_market_structure_rows(limit: int = 1000) -> list[dict[str, Any]]:
            LIMIT ?""",
         [safe_limit], include_cold_predictions=True,
     )
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Read-only module (1 SELECT statement, 0 writes). Uses `ILIKE` to match SQLite
+# ASCII case-insensitive `LIKE` and explicit deterministic tie-breakers matching
+# SQLite `idx_pred_model_verified_date` (verified_at, prediction_date, id) scan order.
+
+MARKET_STRUCTURE_LOAD_ROWS_PG_SQL = """
+SELECT stock_id, generated_at, forecast_data, entry_price,
+       actual_return_pct, trade_pnl_pct, trade_pnl_r, direction_correct
+  FROM learning.predictions
+ WHERE model_name = 'ensemble'
+   AND forecast_data IS NOT NULL
+   AND forecast_data ILIKE '%structure_detail%'
+   AND (
+     actual_return_pct IS NOT NULL
+     OR trade_pnl_pct IS NOT NULL
+     OR trade_pnl_r IS NOT NULL
+     OR direction_correct IN (0, 1)
+   )
+ ORDER BY generated_at DESC, verified_at ASC NULLS FIRST, prediction_date ASC NULLS FIRST, id ASC
+ LIMIT $1
+""".strip()

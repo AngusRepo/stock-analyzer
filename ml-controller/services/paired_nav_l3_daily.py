@@ -127,3 +127,21 @@ def refresh_registered_l3_nav_decisions(*, business_date, query, now=None, adopt
         'evaluated_count': len(decisions), 'failure_count': len(failures),
         'decisions': decisions, 'decisions_checksum': digest(decisions), 'failures': failures,
         'registry_state_unchanged': True, 'promotion_allowed': False}
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Read-only module (1 SELECT statement, 0 writes). Explicit 15-column projection
+# avoids A10 `SELECT *` on legacy_rowid table `learning.active8_ensemble_artifacts_v1`.
+
+PAIRED_NAV_L3_ENSEMBLE_ARTIFACT_COLUMNS_PG = (
+    "artifact_id, cohort_id, training_run_id, knowledge_cutoff_date, schema_version, "
+    "payload_json, payload_checksum, base_artifact_set_checksum, validation_decision, "
+    "validation_json, archive_uri, state, production_effect, created_at, updated_at"
+)
+
+PAIRED_NAV_L3_ARTIFACT_BY_ID_CHECKSUM_PG_SQL = (
+    f"SELECT {PAIRED_NAV_L3_ENSEMBLE_ARTIFACT_COLUMNS_PG}\n"
+    "  FROM learning.active8_ensemble_artifacts_v1\n"
+    " WHERE artifact_id = $1\n"
+    "   AND payload_checksum = $2"
+)

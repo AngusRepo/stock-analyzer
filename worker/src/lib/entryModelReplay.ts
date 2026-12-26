@@ -618,3 +618,146 @@ export async function getLatestEntryModelReplayReport(
     report: parse(row.report_json),
   }
 }
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL & schema verifier (additive; D1 unchanged) ──
+//
+// Runtime DDL disposition (SPEC Rule #4):
+//   `ensureEntryModelReplayReportTable` executes 1 `CREATE TABLE IF NOT EXISTS` +
+//   2 `CREATE INDEX IF NOT EXISTS` on D1. Under PG16, runtime DDL is forbidden;
+//   `ensureEntryModelReplayReportTablePg` verifies all 3 pre-migrated schema objects
+//   via read-only `pg_catalog.pg_class` / `pg_catalog.pg_namespace` lookup and fails
+//   closed if any required table or index is absent.
+// Sole writer to `learning.entry_model_replay_reports` (single-row PK insert).
+
+export type EntryModelReplayPgQueryFn = (
+  sql: string,
+  params: readonly unknown[],
+) => Promise<Array<Record<string, unknown>>>
+
+export const ENTRY_MODEL_REPLAY_REQUIRED_PG_OBJECTS: readonly string[] = [
+  'entry_model_replay_reports',
+  'idx_entry_model_replay_reports_date',
+  'idx_entry_model_replay_reports_gate',
+] as const
+
+export const ENTRY_MODEL_REPLAY_VERIFY_PG_SCHEMA_SQL = `
+SELECT c.relname AS name
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'learning'
+   AND c.relname = ANY($1::text[])
+`.trim()
+
+export async function ensureEntryModelReplayReportTablePg(
+  queryPg: EntryModelReplayPgQueryFn,
+): Promise<{ verifiedObjects: number }> {
+  const rows = await queryPg(ENTRY_MODEL_REPLAY_VERIFY_PG_SCHEMA_SQL, [
+    [...ENTRY_MODEL_REPLAY_REQUIRED_PG_OBJECTS],
+  ])
+  const present = new Set(rows.map((r) => String(r.name ?? '')))
+  const missing = ENTRY_MODEL_REPLAY_REQUIRED_PG_OBJECTS.filter((name) => !present.has(name))
+  if (missing.length > 0) {
+    throw new Error(`entry_model_replay_pg_schema_missing:${missing.join(',')}`)
+  }
+  return { verifiedObjects: ENTRY_MODEL_REPLAY_REQUIRED_PG_OBJECTS.length }
+}
+
+export function buildEntryModelReplayCasesPgSql(options: {
+  symbolCount?: number
+  hasMinRank?: boolean
+  hasMaxRank?: boolean
+} = {}): string {
+  const symbolCount = options.symbolCount ?? 0
+  if (!Number.isInteger(symbolCount) || symbolCount < 0) {
+    throw new Error(`entry_model_replay_invalid_symbol_count:${symbolCount}`)
+  }
+  const where: string[] = [
+    'dr.date >= $1',
+    'dr.date <= $2',
+    "COALESCE(dr.recommendation_lane, 'tradable') = 'tradable'",
+    'dr.eligible_for_pending_buy = 1',
+  ]
+  let idx = 3
+  if (symbolCount > 0) {
+    const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${idx + i}`).join(',')
+    where.push(`dr.symbol IN (${placeholders})`)
+    idx += symbolCount
+  }
+  if (options.hasMinRank) {
+    where.push(`dr.rank >= $${idx}`)
+    idx += 1
+  }
+  if (options.hasMaxRank) {
+    where.push(`dr.rank <= $${idx}`)
+    idx += 1
+  }
+  const pLimit = `$${idx}`
+  return `
+SELECT dr.date, dr.symbol, dr.name, dr.rank, dr.current_price, dr.alpha_context, s.id AS stock_id
+  FROM core.daily_recommendations dr
+  LEFT JOIN core.stocks s ON s.symbol = dr.symbol
+ WHERE ${where.join(' AND ')}
+ ORDER BY dr.date ASC, dr.rank ASC, dr.score DESC NULLS LAST, dr.id ASC
+ LIMIT ${pLimit}
+`.trim()
+}
+
+function pgDateOffsetExpression(date: string, days: number): string {
+  const escaped = date.replace(/'/g, "''")
+  const direction = days >= 0 ? '+' : ''
+  return `sv_compat.sqlite_date(sv_compat.sqlite_datetime('${escaped}', '${direction}${days} days'))`
+}
+
+export function buildEntryModelReplayPricesPgSql(
+  stockIdCount: number,
+  startDate: string,
+  endDate: string,
+): string {
+  if (!Number.isInteger(stockIdCount) || stockIdCount < 1) {
+    throw new Error(`entry_model_replay_invalid_stock_id_count:${stockIdCount}`)
+  }
+  const placeholders = Array.from({ length: stockIdCount }, (_, i) => `$${i + 1}`).join(',')
+  return `
+SELECT stock_id, date, open, high, low, close, volume
+  FROM market.stock_prices
+ WHERE stock_id IN (${placeholders})
+   AND date >= ${pgDateOffsetExpression(startDate, -140)}
+   AND date <= ${pgDateOffsetExpression(endDate, 30)}
+   AND close IS NOT NULL
+ ORDER BY stock_id ASC, date ASC, id ASC
+`.trim()
+}
+
+export const PERSIST_ENTRY_MODEL_REPLAY_REPORT_PG_SQL = `
+INSERT INTO learning.entry_model_replay_reports (
+  report_id,
+  version,
+  start_date,
+  end_date,
+  loaded_cases,
+  decision,
+  passed,
+  failed_gates_json,
+  summary_json,
+  promotion_gate_json,
+  report_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+`.trim()
+
+export const GET_LATEST_ENTRY_MODEL_REPLAY_REPORT_PG_SQL = `
+SELECT report_id,
+       version,
+       start_date,
+       end_date,
+       loaded_cases,
+       decision,
+       passed,
+       failed_gates_json,
+       summary_json,
+       promotion_gate_json,
+       report_json,
+       created_at
+  FROM learning.entry_model_replay_reports
+ ORDER BY created_at DESC, legacy_rowid ASC
+ LIMIT 1
+`.trim()

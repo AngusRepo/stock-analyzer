@@ -2898,3 +2898,255 @@ export async function runStrategyNeutralRestoreForDate(
     },
   }
 }
+
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// CRITICAL Cross-Batch Lock Alignment (PR #930 / `954-b2` `worker/src/lib/strategyLearning.ts`):
+//   `learning:strategy_decision_grid_repair:<signal_date>`: shared 64-bit advisory lock across
+//   ALL per-date writers to `learning.strategy_decision_log` and `learning.strategy_evidence_rebuild_runs_v5`:
+//     - worker/src/lib/strategyLearning.ts (954-b2): STRATEGY_DECISION_LOG_UPSERT_PG_SQL,
+//       strategyDecisionGridRepairUpsertPgSql, STRATEGY_V5_REBUILD_UPDATE_DECISION_LOG_PG_SQL
+//     - worker/src/lib/strategyNeutralRelabel.ts (954-b3): STRATEGY_NEUTRAL_RELABEL_UPDATE_DECISION_LOG_PG_SQL,
+//       STRATEGY_NEUTRAL_RELABEL_RESTORE_DECISION_LOG_PG_SQL, STRATEGY_NEUTRAL_RELABEL_MARK_REBUILD_PENDING_PG_SQL
+//     - worker/src/lib/legacyStrategyEvidenceMigration.ts (954-b6)
+//     - worker/src/lib/retentionExactRows.ts (957-b2) / worker/src/lib/auditJsonArchive.ts (955-b3)
+//
+// Transaction lock sequence (READ COMMITTED):
+//   1. STRATEGY_NEUTRAL_RELABEL_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. STRATEGY_NEUTRAL_RELABEL_LOCK_GRID_REPAIR_PG_SQL (`learning:strategy_decision_grid_repair:<signal_date>`)
+//   3. Standalone row-locks (`ORDER BY ... FOR UPDATE`):
+//      - STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_DECISION_LOG_PG_SQL before decision_log UPDATE
+//      - STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_REBUILD_RUN_PG_SQL before rebuild_runs_v5 UPDATE
+//   4. Uses `sv_compat.json_patch_jsonb` (RFC 7396 recursive merge from
+//      `scripts/cloudsql/pg_migrations/sv_compat/0002_add_sqlite_json_patch.sql`) with
+//      single-pass JSONB parsing of `evidence_json` (Rule #7 + Rule #8 / Card #979).
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const STRATEGY_NEUTRAL_RELABEL_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const STRATEGY_NEUTRAL_RELABEL_LOCK_GRID_REPAIR_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))"
+
+export const STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_DECISION_LOG_PG_SQL = `
+SELECT decision_id
+  FROM learning.strategy_decision_log
+ WHERE date = $1
+   AND symbol = $2
+   AND strategy_id = $3
+   AND strategy_version = $4
+ ORDER BY decision_id ASC
+   FOR UPDATE
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_REBUILD_RUN_PG_SQL = `
+SELECT signal_date
+  FROM learning.strategy_evidence_rebuild_runs_v5
+ WHERE signal_date = $1
+ ORDER BY signal_date ASC
+   FOR UPDATE
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_CANONICAL_PRODUCER_PG_SQL = `
+SELECT run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key = $1
+ ORDER BY logical_run_key ASC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_READY_RUN_HEADER_PG_SQL = `
+SELECT producer_run_id, signal_date, status, reference_candidate_count,
+       strategy_count, expected_cell_count, persisted_cell_count,
+       strategy_registry_checksum, labeler_version, reference_contract_version,
+       evidence_artifact_id, payload_checksum, promotion_attempt_id,
+       created_at, updated_at
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND status = 'ready'
+ ORDER BY sv_compat.sqlite_datetime(updated_at) DESC NULLS LAST, producer_run_id ASC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_REFERENCE_DELTA_PAGE_PG_SQL = `
+SELECT symbol, strategy_selected, strategy_router_score, strategy_challenger_route_score
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND hard_gate_passed = 1
+   AND symbol > $3
+ ORDER BY symbol ASC
+ LIMIT 500
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_REFERENCE_SYMBOLS_PAGE_PG_SQL = `
+SELECT symbol
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND hard_gate_passed = 1
+   AND symbol > $3
+ ORDER BY symbol ASC
+ LIMIT 500
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_DISTINCT_STRATEGIES_PG_SQL = `
+SELECT DISTINCT strategy_id, strategy_version, strategy_status
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_REFERENCE_ROWS_PAGE_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id, stock_id, name, market_segment, sector,
+       strategy_selected, selection_stage, rejection_reason, score_v2, score_components,
+       feature_available, feature_rejection_reason,
+       strategy_labeler_version, strategy_affinity_version,
+       strategy_router_version, strategy_router_score,
+       strategy_challenger_affinity_version,
+       strategy_challenger_route_version, strategy_challenger_route_score,
+       strategy_registry_checksum, feature_contract_version, evidence_artifact_id
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND hard_gate_passed = 1
+   AND symbol > $3
+ ORDER BY symbol ASC
+ LIMIT 500
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_STREAM_MATRIX_PAGE_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id, strategy_id, strategy_version,
+       strategy_status, alpha_bucket, family_id, production_owner,
+       strategy_hit, pre_regime_setup_hit, regime_eligible, formal_veto_reason,
+       counterfactual_affinity, counterfactual_production_effect,
+       weak_label, affinity, affinity_version, match_strength,
+       threshold_margin, affinity_evidence_count, position_weight,
+       challenger_affinity, challenger_affinity_version, challenger_position_weight,
+       overlap, evaluable, evaluability_status, unavailable_reason,
+       labeler_version, strategy_registry_checksum
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND (symbol, strategy_id, strategy_version) > ($3, $4, $5)
+ ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC
+ LIMIT $6
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_RESTORE_MATRIX_SUMMARY_PAGE_PG_SQL = `
+SELECT symbol, strategy_id, strategy_version, evaluable, strategy_hit
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND (symbol, strategy_id, strategy_version) > ($3, $4, $5)
+ ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC
+ LIMIT $6
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_CANONICAL_SCREENER_ARTIFACT_PG_SQL = `
+SELECT a.artifact_id, a.r2_key, a.checksum, a.created_at, a.schema_version,
+       a.producer_run_id, a.business_date, p.canonical_at
+  FROM ops.pipeline_runs p
+  JOIN ops.run_artifacts a
+    ON a.producer_run_id = p.run_id
+   AND a.business_date = p.business_date
+ WHERE p.run_id = $1
+   AND p.business_date = $2
+   AND p.domain = 'screener'
+   AND p.canonical_at IS NOT NULL
+   AND p.status IN ('canonical', 'superseded')
+   AND a.domain = 'screener_funnel'
+   AND a.status = 'ready'
+   AND a.checksum_verified_at IS NOT NULL
+   AND a.payload_deleted_at IS NULL
+ ORDER BY CASE WHEN a.artifact_id = p.artifact_id THEN 0 ELSE 1 END,
+          a.created_at DESC,
+          a.legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_SPECS_READONLY_PG_SQL = `
+SELECT strategy_id, version, name, status, owner, alpha_bucket,
+       family_id, variant_id, owner_type, promotion_status,
+       supported_regimes_json, thesis, thresholds_json, candidate_policy_json,
+       risk_notes_json, source_refs_json, created_by, created_at, updated_at
+  FROM learning.strategy_spec_registry
+ WHERE status IN ('research', 'shadow', 'candidate', 'active', 'retired')
+ ORDER BY CASE status
+   WHEN 'active' THEN 0
+   WHEN 'candidate' THEN 1
+   WHEN 'shadow' THEN 2
+   WHEN 'research' THEN 3
+   ELSE 4
+ END, strategy_id ASC, updated_at DESC, legacy_rowid ASC
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_MARK_REBUILD_PENDING_PG_SQL = `
+UPDATE learning.strategy_evidence_rebuild_runs_v5
+   SET status = 'pending',
+       blocker_reason = NULL,
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE signal_date = $1
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_UPDATE_DECISION_LOG_PG_SQL = `
+UPDATE learning.strategy_decision_log AS d
+   SET evaluable = $1,
+       evaluability_status = $2,
+       unavailable_reason = $3,
+       evaluation_contract_version = 'strategy-evaluation-v2',
+       matched = $4,
+       match_score = $5,
+       reason_code = $6,
+       evidence_json = sv_compat.json_patch_jsonb(
+         src.ev_json,
+         jsonb_build_object(
+           'neutral_relabel',
+           jsonb_build_object(
+             'from_labeler', COALESCE(
+               CASE WHEN $7::integer = 1
+                 THEN NULLIF(src.ev_json #>> '{neutral_relabel,from_labeler}', '')
+                 ELSE NULL END,
+               $8::text
+             ),
+             'to_labeler', $9::text,
+             'run_id', COALESCE(
+               CASE WHEN $10::integer = 1
+                 THEN NULLIF(src.ev_json #>> '{neutral_relabel,run_id}', '')
+                 ELSE NULL END,
+               $11::text
+             )
+           )
+         )
+       )::text
+  FROM (
+    SELECT decision_id,
+           CASE WHEN sv_compat.json_valid(evidence_json)
+                THEN evidence_json::jsonb
+                ELSE '{}'::jsonb END AS ev_json
+      FROM learning.strategy_decision_log
+     WHERE date = $12
+       AND symbol = $13
+       AND strategy_id = $14
+       AND strategy_version = $15
+  ) AS src
+ WHERE d.decision_id = src.decision_id
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_RESTORE_DECISION_LOG_PG_SQL = `
+UPDATE learning.strategy_decision_log
+   SET evaluable = $1,
+       evaluability_status = $2,
+       unavailable_reason = $3,
+       evaluation_contract_version = $4,
+       matched = $5,
+       match_score = $6,
+       reason_code = $7,
+       evidence_json = $8
+ WHERE date = $9
+   AND symbol = $10
+   AND strategy_id = $11
+   AND strategy_version = $12
+`.trim()

@@ -81,3 +81,109 @@ def release_orphan(*,query,writer,snapshot_id,expected_checksum,approval_id,stor
             raise RuntimeError('nav_orphan_release_readback_mismatch')
     return {'snapshot_id':snapshot_id,'forensic_checksum':expected_checksum,'removed_parts':before,
             'status':'forensic_cold_only','complete_nav_snapshot':False,'nav_maturity_credit':0}
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL & locks (additive; D1 unchanged) ──
+#
+# Shared writers on `learning.paired_nav_frozen_parts_v1`:
+#   - ml-controller/services/paired_nav_orphan_archive.py (954-b3):
+#     PAIRED_NAV_ORPHAN_INSERT_ARCHIVE_PG_SQL, PAIRED_NAV_ORPHAN_DELETE_PARTS_RANGE_PG_SQL
+#   - ml-controller/services/paired_nav_cold.py (954-ng): hot release deletes parts
+#   - ml-controller/services/paired_nav_journal.py (954-ng): freezes parts + manifest
+#
+# Transaction lock sequence (READ COMMITTED):
+#   1. PAIRED_NAV_ORPHAN_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#   2. PAIRED_NAV_ORPHAN_ADVISORY_LOCK_PG_SQL (`learning:paired_nav_snapshot:<snapshot_id>`)
+#   3. In `release_orphan`:
+#      - PAIRED_NAV_ORPHAN_GUARD_ARCHIVE_FOR_SHARE_PG_SQL (`FOR SHARE` on archive row)
+#      - PAIRED_NAV_ORPHAN_ROW_LOCK_PARTS_PG_SQL (`SELECT legacy_rowid ... ORDER BY part_no ASC, legacy_rowid ASC FOR UPDATE`)
+#      - PAIRED_NAV_ORPHAN_DELETE_PARTS_RANGE_PG_SQL
+#   4. Explicit 8-column projection avoids A10 `SELECT *` on legacy_rowid table
+#      `learning.paired_nav_orphan_archives_v1`.
+
+PAIRED_NAV_ORPHAN_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+PAIRED_NAV_ORPHAN_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_snapshot:' || $1::text, 0))"
+)
+
+PAIRED_NAV_ORPHAN_GUARD_ARCHIVE_FOR_SHARE_PG_SQL = """
+SELECT snapshot_id
+  FROM learning.paired_nav_orphan_archives_v1
+ WHERE snapshot_id = $1
+   FOR SHARE
+""".strip()
+
+PAIRED_NAV_ORPHAN_ROW_LOCK_PARTS_PG_SQL = """
+SELECT legacy_rowid
+  FROM learning.paired_nav_frozen_parts_v1
+ WHERE snapshot_id = $1
+   AND part_no >= $2
+   AND part_no < $3
+ ORDER BY part_no ASC, legacy_rowid ASC
+   FOR UPDATE
+""".strip()
+
+PAIRED_NAV_ORPHAN_ARCHIVE_COLUMNS_PG: tuple[str, ...] = (
+    "snapshot_id",
+    "fragment_checksum",
+    "object_key",
+    "object_bytes",
+    "fragment_count",
+    "verified_at",
+    "retain_until",
+    "approval_id",
+)
+
+PAIRED_NAV_ORPHAN_PARTS_PAGE_PG_SQL = """
+SELECT part_no, payload_text
+  FROM learning.paired_nav_frozen_parts_v1
+ WHERE snapshot_id = $1
+   AND part_no > $2
+ ORDER BY part_no ASC
+ LIMIT 50
+""".strip()
+
+PAIRED_NAV_ORPHAN_MANIFEST_EXISTS_PG_SQL = """
+SELECT snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_id = $1
+""".strip()
+
+PAIRED_NAV_ORPHAN_PARTS_INVENTORY_PG_SQL = """
+SELECT COUNT(*) AS n, MIN(part_no) AS first_part, MAX(part_no) AS last_part
+  FROM learning.paired_nav_frozen_parts_v1
+ WHERE snapshot_id = $1
+""".strip()
+
+PAIRED_NAV_ORPHAN_SELECT_ARCHIVE_PG_SQL = (
+    f"SELECT {', '.join(PAIRED_NAV_ORPHAN_ARCHIVE_COLUMNS_PG)}\n"
+    "  FROM learning.paired_nav_orphan_archives_v1\n"
+    " WHERE snapshot_id = $1"
+)
+
+PAIRED_NAV_ORPHAN_INSERT_ARCHIVE_PG_SQL = (
+    f"INSERT INTO learning.paired_nav_orphan_archives_v1 ({', '.join(PAIRED_NAV_ORPHAN_ARCHIVE_COLUMNS_PG)})\n"
+    f"VALUES ({', '.join(f'${i}' for i in range(1, len(PAIRED_NAV_ORPHAN_ARCHIVE_COLUMNS_PG) + 1))})"
+)
+
+PAIRED_NAV_ORPHAN_COUNT_ALL_PARTS_PG_SQL = """
+SELECT COUNT(*) AS n
+  FROM learning.paired_nav_frozen_parts_v1
+ WHERE snapshot_id = $1
+""".strip()
+
+PAIRED_NAV_ORPHAN_DELETE_PARTS_RANGE_PG_SQL = """
+DELETE FROM learning.paired_nav_frozen_parts_v1
+ WHERE snapshot_id = $1
+   AND part_no >= $2
+   AND part_no < $3
+""".strip()
+
+PAIRED_NAV_ORPHAN_COUNT_PARTS_RANGE_PG_SQL = """
+SELECT COUNT(*) AS n
+  FROM learning.paired_nav_frozen_parts_v1
+ WHERE snapshot_id = $1
+   AND part_no >= $2
+   AND part_no < $3
+""".strip()

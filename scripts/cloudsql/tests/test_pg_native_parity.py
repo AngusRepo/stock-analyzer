@@ -15,7 +15,12 @@ if str(SCRIPT_DIR) not in sys.path:
 from pg_native_parity import (  # noqa: E402
     DualDbParityRunner,
     PARITY_RULES,
+    PARITY_TEST_DB_PREFIX,
     ParityCase,
+    UnsafeParityDatabaseError,
+    assert_safe_local_test_dsn,
+    assert_safe_parity_test_database,
+    bootstrap_domain_schemas_for_parity,
     compare_result_sets,
     compute_dual_sql_sha,
     verify_parity_sha_lockfile,
@@ -266,6 +271,43 @@ class TestPgNativeParityRules(unittest.TestCase):
             clock_columns=("created_at",),
         )
         self.assertTrue(rep_ok.ok)
+
+    def test_r8_f2_safe_test_dsn_and_no_bypass_guard(self) -> None:
+        import inspect
+
+        # 1. Valid local sv_test_* DSNs pass
+        self.assertEqual(
+            assert_safe_local_test_dsn("postgresql://postgres@127.0.0.1:55482/sv_test_p0_parity"),
+            "sv_test_p0_parity",
+        )
+        self.assertEqual(
+            assert_safe_local_test_dsn("host=localhost port=55482 user=postgres dbname=sv_test_unit_1"),
+            "sv_test_unit_1",
+        )
+
+        # 2. Non-test DB names on localhost MUST fail closed (Cloud SQL proxy runs on localhost!)
+        for bad_dsn in (
+            "",
+            "postgresql://postgres@127.0.0.1:5432/postgres",
+            "postgresql://postgres@127.0.0.1:5432/stockvision",
+            "postgresql://postgres@localhost:5432/stockvision_p0_test",
+            "postgresql://postgres@127.0.0.1:5432/test",
+            "postgresql://postgres@127.0.0.1:5432/sv_test_",
+            "postgresql://postgres@127.0.0.1:5432/SV_TEST_UPPER",
+            "postgresql://postgres@10.0.0.5:5432/sv_test_remote",
+            "postgresql://postgres@cloudsql.example.invalid:5432/sv_test_remote",
+        ):
+            with self.assertRaises(UnsafeParityDatabaseError, msg=f"must refuse {bad_dsn!r}"):
+                assert_safe_local_test_dsn(bad_dsn)
+
+        # 3. Rule 3: NO skip/force/bypass parameters exist on guard or bootstrap helpers
+        self.assertEqual(list(inspect.signature(assert_safe_local_test_dsn).parameters.keys()), ["dsn"])
+        self.assertEqual(list(inspect.signature(assert_safe_parity_test_database).parameters.keys()), ["pg_conn"])
+        self.assertEqual(
+            list(inspect.signature(bootstrap_domain_schemas_for_parity).parameters.keys()),
+            ["domain", "pg_conn", "repo_root"],
+        )
+        self.assertEqual(PARITY_TEST_DB_PREFIX, "sv_test_")
 
 
 if __name__ == "__main__":

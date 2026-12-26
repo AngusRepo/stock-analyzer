@@ -40,6 +40,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -574,6 +575,152 @@ def compare_result_sets(
     )
 
 
+PARITY_TEST_DB_PREFIX = "sv_test_"
+PARITY_TEST_DB_NAME_RE = re.compile(r"^sv_test_[a-z0-9_]+$")
+PARITY_TEST_MARKER_SCHEMA = "public"
+PARITY_TEST_MARKER_TABLE = "_sv_parity_test_db_marker"
+PARITY_TEST_MARKER_CREATOR = "pg_native_parity.bootstrap_domain_schemas_for_parity"
+_DOMAIN_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_LOCAL_PG_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+_LIST_USER_RELATIONS_SQL = """
+SELECT n.nspname, c.relname
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+"""
+
+
+class UnsafeParityDatabaseError(RuntimeError):
+    """Raised fail-closed when a parity helper refuses to run DDL on a non-test database."""
+
+
+def assert_safe_local_test_dsn(dsn: str) -> str:
+    """Fail-closed DSN pre-check before connecting for destructive local parity tests.
+
+    Enforces BOTH a local host (`127.0.0.1`, `localhost`, `::1`, or local unix socket)
+    AND a strict `sv_test_<name>` database name. Never prints credentials or raw DSNs.
+    No environment variable or parameter can bypass this check.
+    """
+    raw = str(dsn or "").strip()
+    if not raw:
+        raise UnsafeParityDatabaseError("REFUSED: empty PostgreSQL test DSN")
+
+    host = ""
+    dbname = ""
+    if raw.startswith(("postgresql://", "postgres://")):
+        parsed = urllib.parse.urlparse(raw)
+        host = (parsed.hostname or "").strip().lower()
+        dbname = urllib.parse.unquote((parsed.path or "").lstrip("/")).strip()
+        qs = urllib.parse.parse_qs(parsed.query)
+        if not host and qs.get("host"):
+            host = str(qs["host"][0]).strip()
+        if not dbname and qs.get("dbname"):
+            dbname = str(qs["dbname"][0]).strip()
+    else:
+        for token in re.findall(r"(\w+)\s*=\s*(?:'([^']*)'|(\S+))", raw):
+            k = token[0].lower()
+            v = (token[1] or token[2] or "").strip()
+            if k == "host":
+                host = v
+            elif k == "dbname":
+                dbname = v
+
+    is_local_host = (
+        host == ""
+        or host.lower() in _LOCAL_PG_HOSTS
+        or host.startswith("/")
+    )
+    if not is_local_host:
+        raise UnsafeParityDatabaseError(
+            "REFUSED: parity test DSN must target localhost (127.0.0.1 / localhost / ::1 / local socket)"
+        )
+    if not PARITY_TEST_DB_NAME_RE.fullmatch(dbname):
+        raise UnsafeParityDatabaseError(
+            f"REFUSED: parity test database name {dbname!r} must match {PARITY_TEST_DB_NAME_RE.pattern!r}"
+        )
+    return dbname
+
+
+def assert_safe_parity_test_database(pg_conn: Any) -> str:
+    """Fail-closed live database check executed BEFORE any DDL (including DROP SCHEMA CASCADE).
+
+    Rules (PR #895 r8):
+      1. `current_database()` MUST match `^sv_test_[a-z0-9_]+$`.
+      2. If ANY user table/view/matview exists that was NOT created and registered in
+         `public._sv_parity_test_db_marker` by this test harness, refuse immediately
+         with ZERO DDL executed.
+      3. No environment variable or parameter can bypass this check.
+    """
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT current_database()")
+        row = cur.fetchone()
+        db_name = str(row[0] if row and row[0] is not None else "").strip()
+        if not PARITY_TEST_DB_NAME_RE.fullmatch(db_name):
+            raise UnsafeParityDatabaseError(
+                f"REFUSED: current_database()={db_name!r} does not match required test DB format "
+                f"{PARITY_TEST_DB_NAME_RE.pattern!r}; no DDL was executed"
+            )
+
+        cur.execute(_LIST_USER_RELATIONS_SQL)
+        existing_relations: set[tuple[str, str]] = {
+            (str(r[0]), str(r[1])) for r in cur.fetchall()
+        }
+
+        marker_key = (PARITY_TEST_MARKER_SCHEMA, PARITY_TEST_MARKER_TABLE)
+        if marker_key not in existing_relations:
+            if existing_relations:
+                sample = ", ".join(f"{s}.{t}" for s, t in sorted(existing_relations)[:10])
+                raise UnsafeParityDatabaseError(
+                    f"REFUSED: database {db_name!r} already contains non-test relation(s) "
+                    f"without marker table {PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE} "
+                    f"(sample: {sample}); no DDL was executed"
+                )
+            return db_name
+
+        try:
+            cur.execute(
+                f"SELECT schema_name, table_name, created_by "
+                f"FROM {PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE}"
+            )
+            marker_rows = cur.fetchall()
+        except Exception as exc:
+            pg_conn.rollback()
+            raise UnsafeParityDatabaseError(
+                f"REFUSED: invalid marker table {PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE} "
+                f"in database {db_name!r}; no DDL was executed"
+            ) from exc
+
+        has_sentinel = any(
+            str(r[0]) == PARITY_TEST_MARKER_SCHEMA
+            and str(r[1]) == PARITY_TEST_MARKER_TABLE
+            and str(r[2]) == PARITY_TEST_MARKER_CREATOR
+            for r in marker_rows
+        )
+        if not has_sentinel:
+            raise UnsafeParityDatabaseError(
+                f"REFUSED: marker table {PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE} "
+                f"in database {db_name!r} is missing valid harness sentinel row; no DDL was executed"
+            )
+
+        owned_relations: set[tuple[str, str]] = {
+            (str(r[0]), str(r[1]))
+            for r in marker_rows
+            if str(r[2]) == PARITY_TEST_MARKER_CREATOR
+        }
+        owned_relations.add(marker_key)
+        unowned = existing_relations - owned_relations
+        if unowned:
+            sample = ", ".join(f"{s}.{t}" for s, t in sorted(unowned)[:10])
+            raise UnsafeParityDatabaseError(
+                f"REFUSED: database {db_name!r} contains foreign relation(s) not created by "
+                f"{PARITY_TEST_MARKER_CREATOR} (sample: {sample}); no DDL was executed"
+            )
+    return db_name
+
+
 def bootstrap_domain_schemas_for_parity(
     domain: str,
     pg_conn: Any,
@@ -581,6 +728,12 @@ def bootstrap_domain_schemas_for_parity(
     repo_root: Path = REPO_ROOT,
 ) -> sqlite3.Connection:
     """Create an in-memory SQLite DB and apply official PG16 DDL + triggers for `domain`."""
+    if not _DOMAIN_IDENT_RE.fullmatch(str(domain or "")):
+        raise ValueError(f"invalid_domain_identifier:{domain!r}")
+
+    # PR #895 r8 fail-closed guard: verify DB name & marker-table ownership BEFORE any DDL!
+    assert_safe_parity_test_database(pg_conn)
+
     import build_pg_ddl  # noqa: E402
     import schema_logical  # noqa: E402
     import translate_triggers  # noqa: E402
@@ -622,13 +775,60 @@ def bootstrap_domain_schemas_for_parity(
             trig_sql = str(tr_out)
 
     with pg_conn.cursor() as cur:
-        cur.execute(f"DROP SCHEMA IF EXISTS {domain} CASCADE")
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE} (
+                schema_name TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                PRIMARY KEY (schema_name, table_name)
+            )
+            """
+        )
+        cur.execute(
+            f"""
+            INSERT INTO {PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE}
+                (schema_name, table_name, created_by)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (schema_name, table_name) DO UPDATE
+                SET created_by = EXCLUDED.created_by
+            """,
+            (PARITY_TEST_MARKER_SCHEMA, PARITY_TEST_MARKER_TABLE, PARITY_TEST_MARKER_CREATOR),
+        )
+        cur.execute(
+            f"DELETE FROM {PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE} WHERE schema_name = %s",
+            (domain,),
+        )
+        cur.execute(f'DROP SCHEMA IF EXISTS "{domain}" CASCADE')
         for fname in ("00_schema_compat.sql", "10_tables.sql", "20_indexes.sql", "30_foreign_keys.sql"):
             sql_body = bundle[fname]
             if sql_body.strip():
                 cur.execute(sql_body)
         if trig_sql.strip():
             cur.execute(trig_sql)
+
+        cur.execute(
+            """
+            SELECT n.nspname, c.relname
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname IN (%s, 'sv_compat')
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+            """,
+            (domain,),
+        )
+        created_relations = cur.fetchall()
+        for rel_schema, rel_name in created_relations:
+            cur.execute(
+                f"""
+                INSERT INTO {PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE}
+                    (schema_name, table_name, created_by)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (schema_name, table_name) DO UPDATE
+                    SET created_by = EXCLUDED.created_by
+                """,
+                (str(rel_schema), str(rel_name), PARITY_TEST_MARKER_CREATOR),
+            )
     pg_conn.commit()
     return scon
 

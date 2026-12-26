@@ -6,25 +6,27 @@ function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
 }
 
-assert(!fs.existsSync('../deploy.sh'), 'legacy root deploy.sh should stay removed; use explicit P9 gate and deploy scripts')
+assert(!fs.existsSync('../deploy.sh'), 'legacy root deploy.sh should stay removed; use explicit CI gate and deploy workflows')
 
-const p9GatePath = '../scripts/p9_gate.ps1'
+const runSuitePath = '../ci/run_suite.sh'
+const criticalListPath = '../ci/critical_controller_tests.txt'
 const smokePath = '../scripts/post_deploy_smoke.ps1'
-assert(fs.existsSync(p9GatePath), 'P9 gate script should exist as the shared release gate')
+assert(fs.existsSync(runSuitePath), 'Linux CI suite runner should exist as the shared release gate')
+assert(fs.existsSync(criticalListPath), 'critical controller test list should exist for CI gate enforcement')
 assert(fs.existsSync(smokePath), 'post-deploy smoke script should exist as the explicit production verification entrypoint')
 
-const p9Gate = fs.readFileSync(p9GatePath, 'utf8')
+const runSuite = fs.readFileSync(runSuitePath, 'utf8')
 const smoke = fs.readFileSync(smokePath, 'utf8')
-assert(p9Gate.includes('worker type-check'), 'P9 gate should run worker type-check')
-assert(p9Gate.includes('worker contract tests'), 'P9 gate should run worker contract tests')
-assert(p9Gate.includes('frontend build'), 'P9 gate should run frontend build unless explicitly skipped')
+assert(runSuite.includes('npx tsc --noEmit -p tsconfig.json'), 'CI gate should run worker type-check')
+assert(runSuite.includes('ls src/lib/*.test.ts'), 'CI gate should run worker contract tests')
+assert(runSuite.includes('npx vite build'), 'CI gate should run frontend build')
 assert(smoke.includes('/api/health'), 'post-deploy smoke should verify Worker health')
 assert(smoke.includes('/health'), 'post-deploy smoke should verify ml-controller health')
 
-const workflowPath = '../.github/workflows/p9-gate.yml'
-assert(fs.existsSync(workflowPath), 'P9 GitHub Actions workflow should exist')
+const workflowPath = '../.github/workflows/ci.yml'
+assert(fs.existsSync(workflowPath), 'Linux CI GitHub Actions workflow should exist')
 
 const workflow = fs.readFileSync(workflowPath, 'utf8')
-assert(workflow.includes('scripts/p9_gate.ps1'), 'P9 workflow should run the same gate script')
-assert(workflow.includes('working-directory: worker'), 'P9 workflow should install worker dependencies')
-assert(workflow.includes('working-directory: frontend'), 'P9 workflow should install frontend dependencies')
+assert(workflow.includes('ci/run_suite.sh'), 'CI workflow should run ci/run_suite.sh')
+assert(workflow.includes('ci/critical_controller_tests.txt'), 'CI workflow gate should read ci/critical_controller_tests.txt')
+assert(workflow.includes('worker') && workflow.includes('frontend'), 'CI workflow should cover worker and frontend suites')

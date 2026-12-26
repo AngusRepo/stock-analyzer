@@ -11,21 +11,21 @@
   ],
   "learning_table_count": 145,
   "summary": {
-    "static_writes_total": 300,
-    "static_writes_learning_db": 295,
-    "static_files_learning_db": 79,
-    "dynamic_writes_total": 39,
+    "static_writes_total": 291,
+    "static_writes_learning_db": 286,
+    "static_files_learning_db": 76,
+    "dynamic_writes_total": 58,
     "dynamic_writes_learning_db": 14,
     "dynamic_unresolved_count": 0,
-    "written_learning_tables_count": 131,
-    "unwritten_learning_tables_count": 14,
+    "written_learning_tables_count": 126,
+    "unwritten_learning_tables_count": 19,
     "retention_write_sites_count": 22,
     "multi_row_idless_rowid_alias_count": 0
   },
   "sql_feature_summary": {
     "glob_or_like": 1,
-    "insert_or_ignore": 30,
-    "insert_or_replace": 6,
+    "insert_or_ignore": 26,
+    "insert_or_replace": 5,
     "insert_select": 28,
     "json_funcs": 17,
     "multi_row_values": 7,
@@ -33,7 +33,7 @@
     "returning": 1,
     "rowid_predicate": 4,
     "scalar_max_min_ifnull": 9,
-    "server_clock": 114,
+    "server_clock": 112,
     "with_cte": 2
   },
   "written_learning_tables": [
@@ -49,7 +49,6 @@
     "active8_oof_materialized_artifacts",
     "active8_oof_predictions",
     "active8_oof_retention_ledger",
-    "adaptive_meta_policy_decisions",
     "allocator_ev_daily_lifecycle",
     "allocator_ev_feature_snapshot_staging",
     "allocator_ev_feature_snapshots",
@@ -73,10 +72,6 @@
     "ga_optimizer_shadow_candidates_v1",
     "ga_optimizer_shadow_daily_evidence_v1",
     "ga_optimizer_shadow_runs_v1",
-    "ipo_shadow_batches_v1",
-    "ipo_shadow_candidates_v1",
-    "ipo_shadow_daily_evaluations_v1",
-    "ipo_shadow_predictions_v1",
     "l4_oof_predictions",
     "l4_opb_arm_replay_retry_v1",
     "l4_opb_arm_replay_runs_v1",
@@ -170,8 +165,13 @@
     "trade_performance"
   ],
   "unwritten_learning_tables": [
+    "adaptive_meta_policy_decisions",
     "data_domain_control_revisions",
     "expected_return_candidate_forward_evaluations",
+    "ipo_shadow_batches_v1",
+    "ipo_shadow_candidates_v1",
+    "ipo_shadow_daily_evaluations_v1",
+    "ipo_shadow_predictions_v1",
     "model_health_daily",
     "model_lifecycle_events",
     "model_lifecycle_state",
@@ -831,74 +831,6 @@
       "omits_rowid_alias_pk": false
     },
     {
-      "file": "ml-controller/services/ipo_shadow.py",
-      "line": 127,
-      "verb": "INSERT OR IGNORE INTO",
-      "table": "ipo_shadow_candidates_v1",
-      "context": "C1/C2",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "insert_or_ignore"
-      ],
-      "insert_shape": "single_row_values",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "ml-controller/services/ipo_shadow.py",
-      "line": 135,
-      "verb": "INSERT OR IGNORE INTO",
-      "table": "ipo_shadow_predictions_v1",
-      "context": "C1/C2",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "insert_or_ignore"
-      ],
-      "insert_shape": "single_row_values",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "ml-controller/services/ipo_shadow.py",
-      "line": 143,
-      "verb": "INSERT OR IGNORE INTO",
-      "table": "ipo_shadow_batches_v1",
-      "context": "C1/C2",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "insert_or_ignore"
-      ],
-      "insert_shape": "single_row_values",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "ml-controller/services/ipo_shadow.py",
-      "line": 250,
-      "verb": "INSERT OR IGNORE INTO",
-      "table": "ipo_shadow_daily_evaluations_v1",
-      "context": "C1/C2",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "insert_or_ignore"
-      ],
-      "insert_shape": "single_row_values",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
       "file": "ml-controller/services/l4_oof_lifecycle.py",
       "line": 34,
       "verb": "INSERT INTO",
@@ -1295,7 +1227,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 970,
+      "line": 998,
       "verb": "INSERT INTO",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1312,7 +1244,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 2949,
+      "line": 2989,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1329,7 +1261,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 2975,
+      "line": 3015,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1346,7 +1278,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 2990,
+      "line": 3030,
       "verb": "INSERT INTO",
       "table": "model_champion_pointers",
       "context": "C1/C2",
@@ -1364,7 +1296,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3021,
+      "line": 3061,
       "verb": "UPDATE",
       "table": "model_champion_history",
       "context": "C1/C2",
@@ -1379,7 +1311,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3029,
+      "line": 3069,
       "verb": "INSERT INTO",
       "table": "model_champion_history",
       "context": "C1/C2",
@@ -1396,7 +1328,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3617,
+      "line": 3657,
       "verb": "INSERT INTO",
       "table": "model_champion_pointers",
       "context": "C1/C2",
@@ -1414,7 +1346,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3630,
+      "line": 3670,
       "verb": "INSERT INTO",
       "table": "model_champion_history",
       "context": "C1/C2",
@@ -1429,7 +1361,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3653,
+      "line": 3693,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1446,7 +1378,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3654,
+      "line": 3694,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "C1/C2",
@@ -1463,7 +1395,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3658,
+      "line": 3698,
       "verb": "UPDATE",
       "table": "model_champion_history",
       "context": "C1/C2",
@@ -1478,7 +1410,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3663,
+      "line": 3703,
       "verb": "INSERT INTO",
       "table": "active8_ensemble_pointer_v1",
       "context": "C1/C2",
@@ -1496,7 +1428,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3675,
+      "line": 3715,
       "verb": "UPDATE",
       "table": "active8_ensemble_artifacts_v1",
       "context": "C1/C2",
@@ -1513,7 +1445,7 @@
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "line": 3676,
+      "line": 3716,
       "verb": "UPDATE",
       "table": "active8_ensemble_artifacts_v1",
       "context": "C1/C2",
@@ -2104,7 +2036,7 @@
     },
     {
       "file": "tools/r33_cutover_switch.py",
-      "line": 475,
+      "line": 521,
       "verb": "INSERT INTO",
       "table": "active8_ensemble_artifacts_v1",
       "context": "T1",
@@ -2121,7 +2053,7 @@
     },
     {
       "file": "tools/r33_cutover_switch.py",
-      "line": 604,
+      "line": 650,
       "verb": "DELETE FROM",
       "table": "active8_ensemble_artifacts_v1",
       "context": "T1",
@@ -2170,40 +2102,6 @@
       "omits_rowid_alias_pk": false
     },
     {
-      "file": "worker/src/lib/adaptiveMetaPolicyController.ts",
-      "line": 240,
-      "verb": "INSERT INTO",
-      "table": "adaptive_meta_policy_decisions",
-      "context": "W1",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "server_clock"
-      ],
-      "insert_shape": "single_row_values",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/adaptiveMetaPolicyController.ts",
-      "line": 263,
-      "verb": "UPDATE",
-      "table": "adaptive_meta_policy_decisions",
-      "context": "W1",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "server_clock"
-      ],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
       "file": "worker/src/lib/allocatorEvDailyLifecycle.ts",
       "line": 472,
       "verb": "INSERT INTO",
@@ -2224,7 +2122,7 @@
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "line": 373,
+      "line": 431,
       "verb": "INSERT INTO",
       "table": "canonical_selection_labels_v4",
       "context": "W1+AST",
@@ -2241,7 +2139,7 @@
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "line": 412,
+      "line": 471,
       "verb": "DELETE FROM",
       "table": "canonical_selection_label_rejections_v4",
       "context": "W1+AST",
@@ -2256,7 +2154,7 @@
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "line": 419,
+      "line": 479,
       "verb": "DELETE FROM",
       "table": "canonical_selection_labels_v4",
       "context": "W1+AST",
@@ -2271,7 +2169,7 @@
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "line": 426,
+      "line": 487,
       "verb": "DELETE FROM",
       "table": "canonical_selection_label_rejections_v4",
       "context": "W1+AST",
@@ -2286,7 +2184,7 @@
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "line": 433,
+      "line": 495,
       "verb": "INSERT INTO",
       "table": "canonical_selection_label_rejections_v4",
       "context": "W1+AST",
@@ -2303,7 +2201,7 @@
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "line": 444,
+      "line": 507,
       "verb": "INSERT INTO",
       "table": "canonical_selection_label_runs_v4",
       "context": "W1+AST",
@@ -2728,7 +2626,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 248,
+      "line": 257,
       "verb": "INSERT INTO",
       "table": "strategy_redundancy_artifacts_v1",
       "context": "W1+S",
@@ -2746,7 +2644,7 @@
     },
     {
       "file": "worker/src/lib/metaLearningRewardLedger.ts",
-      "line": 618,
+      "line": 515,
       "verb": "INSERT INTO",
       "table": "meta_reward_ledger",
       "context": "W1",
@@ -2760,53 +2658,6 @@
       ],
       "insert_shape": "dynamic_multi_values",
       "is_multi_row_insert": true,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "line": 133,
-      "verb": "INSERT OR REPLACE INTO",
-      "table": "meta_shadow_decisions",
-      "context": "W1",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "insert_or_replace"
-      ],
-      "insert_shape": "single_row_values",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "line": 286,
-      "verb": "UPDATE",
-      "table": "meta_shadow_decisions",
-      "context": "W1",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "line": 390,
-      "verb": "UPDATE",
-      "table": "meta_shadow_decisions",
-      "context": "W1",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
       "omits_rowid_alias_pk": false
     },
     {
@@ -3420,7 +3271,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 641,
+      "line": 664,
       "verb": "UPDATE",
       "table": "selection_reference_snapshots_v1",
       "context": "W1+AST",
@@ -3437,7 +3288,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1009,
+      "line": 1040,
       "verb": "INSERT INTO",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -3455,7 +3306,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1069,
+      "line": 1100,
       "verb": "DELETE FROM",
       "table": "selection_reference_snapshots_staging_v1",
       "context": "W1+AST",
@@ -3470,7 +3321,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1077,
+      "line": 1108,
       "verb": "DELETE FROM",
       "table": "strategy_label_matrix_staging_v4",
       "context": "W1+AST",
@@ -3485,7 +3336,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1088,
+      "line": 1119,
       "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -3502,7 +3353,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1100,
+      "line": 1131,
       "verb": "INSERT INTO",
       "table": "selection_reference_snapshots_staging_v1",
       "context": "W1+AST",
@@ -3517,7 +3368,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1133,
+      "line": 1164,
       "verb": "INSERT INTO",
       "table": "strategy_label_matrix_staging_v4",
       "context": "W1+AST",
@@ -3535,7 +3386,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1218,
+      "line": 1249,
       "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -3552,7 +3403,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1246,
+      "line": 1277,
       "verb": "DELETE FROM",
       "table": "strategy_label_matrix_v4",
       "context": "W1+AST",
@@ -3567,7 +3418,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1250,
+      "line": 1281,
       "verb": "DELETE FROM",
       "table": "selection_reference_snapshots_v1",
       "context": "W1+AST",
@@ -3578,29 +3429,29 @@
       "sql_features": [],
       "insert_shape": "non_insert",
       "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1254,
-      "verb": "INSERT INTO",
-      "table": "selection_reference_snapshots_v1",
-      "context": "W1+AST",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "insert_select"
-      ],
-      "insert_shape": "insert_select",
-      "is_multi_row_insert": true,
       "omits_rowid_alias_pk": false
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
       "line": 1285,
       "verb": "INSERT INTO",
+      "table": "selection_reference_snapshots_v1",
+      "context": "W1+AST",
+      "writes_learning_db": true,
+      "non_learning_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1316,
+      "verb": "INSERT INTO",
       "table": "strategy_label_matrix_v4",
       "context": "W1+AST",
       "writes_learning_db": true,
@@ -3616,7 +3467,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1318,
+      "line": 1349,
       "verb": "INSERT INTO",
       "table": "strategy_label_matrix_runs_v4",
       "context": "W1+AST",
@@ -3633,54 +3484,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1355,
-      "verb": "UPDATE",
-      "table": "selection_evidence_staging_runs_v1",
-      "context": "W1+AST",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "server_clock"
-      ],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1366,
-      "verb": "DELETE FROM",
-      "table": "strategy_label_matrix_staging_v4",
-      "context": "W1+AST",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1373,
-      "verb": "DELETE FROM",
-      "table": "selection_reference_snapshots_staging_v1",
-      "context": "W1+AST",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1393,
+      "line": 1386,
       "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -3712,7 +3516,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1398,
+      "line": 1404,
       "verb": "DELETE FROM",
       "table": "selection_reference_snapshots_staging_v1",
       "context": "W1+AST",
@@ -3727,7 +3531,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1410,
+      "line": 1424,
       "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -3744,7 +3548,54 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1579,
+      "line": 1428,
+      "verb": "DELETE FROM",
+      "table": "strategy_label_matrix_staging_v4",
+      "context": "W1+AST",
+      "writes_learning_db": true,
+      "non_learning_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1429,
+      "verb": "DELETE FROM",
+      "table": "selection_reference_snapshots_staging_v1",
+      "context": "W1+AST",
+      "writes_learning_db": true,
+      "non_learning_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1441,
+      "verb": "UPDATE",
+      "table": "selection_evidence_staging_runs_v1",
+      "context": "W1+AST",
+      "writes_learning_db": true,
+      "non_learning_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1610,
       "verb": "INSERT INTO",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -3762,7 +3613,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1644,
+      "line": 1675,
       "verb": "DELETE FROM",
       "table": "strategy_label_matrix_staging_v4",
       "context": "W1+AST",
@@ -3777,7 +3628,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1654,
+      "line": 1685,
       "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -3794,7 +3645,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1668,
+      "line": 1699,
       "verb": "INSERT INTO",
       "table": "strategy_label_matrix_staging_v4",
       "context": "W1+AST",
@@ -3812,7 +3663,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1724,
+      "line": 1755,
       "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -3829,7 +3680,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1748,
+      "line": 1779,
       "verb": "DELETE FROM",
       "table": "strategy_label_matrix_v4",
       "context": "W1+AST",
@@ -3844,7 +3695,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1755,
+      "line": 1786,
       "verb": "INSERT INTO",
       "table": "strategy_label_matrix_v4",
       "context": "W1+AST",
@@ -3861,7 +3712,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1791,
+      "line": 1822,
       "verb": "UPDATE",
       "table": "selection_reference_snapshots_v1",
       "context": "W1+AST",
@@ -3876,7 +3727,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1801,
+      "line": 1832,
       "verb": "UPDATE",
       "table": "strategy_label_matrix_runs_v4",
       "context": "W1+AST",
@@ -3893,7 +3744,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1822,
+      "line": 1853,
       "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -3910,7 +3761,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1833,
+      "line": 1864,
       "verb": "DELETE FROM",
       "table": "strategy_label_matrix_staging_v4",
       "context": "W1+AST",
@@ -3925,7 +3776,7 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "line": 1906,
+      "line": 1937,
       "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
       "context": "W1+AST",
@@ -4075,7 +3926,7 @@
     },
     {
       "file": "worker/src/lib/signalStrengthBuckets.ts",
-      "line": 40,
+      "line": 48,
       "verb": "INSERT INTO",
       "table": "signal_strength_bucket_daily_v1",
       "context": "W1",
@@ -4192,7 +4043,7 @@
     },
     {
       "file": "worker/src/lib/strategyEvidenceMetrics.ts",
-      "line": 854,
+      "line": 874,
       "verb": "INSERT INTO",
       "table": "strategy_evidence_metrics_v1",
       "context": "W1+AS",
@@ -4211,7 +4062,7 @@
     },
     {
       "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
-      "line": 417,
+      "line": 466,
       "verb": "INSERT OR IGNORE INTO",
       "table": "strategy_evidence_owner_calibration_runs_v1",
       "context": "W1+AS",
@@ -4228,7 +4079,7 @@
     },
     {
       "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
-      "line": 448,
+      "line": 497,
       "verb": "INSERT OR IGNORE INTO",
       "table": "strategy_evidence_owner_calibration_artifacts_v1",
       "context": "W1+AS",
@@ -4245,7 +4096,7 @@
     },
     {
       "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
-      "line": 466,
+      "line": 515,
       "verb": "INSERT INTO",
       "table": "strategy_evidence_owner_calibration_head_v1",
       "context": "W1+AS",
@@ -4293,7 +4144,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1135,
+      "line": 1139,
       "verb": "INSERT INTO",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4310,7 +4161,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1219,
+      "line": 1223,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4325,7 +4176,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1241,
+      "line": 1245,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4342,7 +4193,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1886,
+      "line": 1890,
       "verb": "INSERT OR IGNORE INTO",
       "table": "strategy_candidate_contexts",
       "context": "W1+AS",
@@ -4359,7 +4210,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 1935,
+      "line": 1939,
       "verb": "INSERT INTO",
       "table": "strategy_decision_log",
       "context": "W1+AS",
@@ -4376,7 +4227,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2334,
+      "line": 2338,
       "verb": "UPDATE",
       "table": "strategy_learning_daily_stats",
       "context": "W1+AS",
@@ -4391,7 +4242,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2341,
+      "line": 2345,
       "verb": "INSERT INTO",
       "table": "strategy_learning_daily_stats",
       "context": "W1+AS",
@@ -4409,7 +4260,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2377,
+      "line": 2381,
       "verb": "INSERT INTO",
       "table": "strategy_learning_daily_stats",
       "context": "W1+AS",
@@ -4426,7 +4277,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2432,
+      "line": 2439,
       "verb": "INSERT INTO",
       "table": "strategy_learning_head",
       "context": "W1+AS",
@@ -4443,7 +4294,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2645,
+      "line": 2653,
       "verb": "INSERT INTO",
       "table": "strategy_reward_ledger",
       "context": "W1+AS",
@@ -4460,7 +4311,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 2982,
+      "line": 2990,
       "verb": "INSERT INTO",
       "table": "strategy_decision_log",
       "context": "W1+AS",
@@ -4477,7 +4328,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 3441,
+      "line": 3498,
       "verb": "DELETE FROM",
       "table": "strategy_reward_ledger",
       "context": "W1+AS",
@@ -4492,7 +4343,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 3452,
+      "line": 3508,
       "verb": "UPDATE",
       "table": "strategy_learning_daily_stats",
       "context": "W1+AS",
@@ -4509,7 +4360,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 3708,
+      "line": 3772,
       "verb": "INSERT INTO",
       "table": "strategy_policy_state",
       "context": "W1+AS",
@@ -4527,7 +4378,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 3731,
+      "line": 3795,
       "verb": "INSERT INTO",
       "table": "strategy_adaptive_policy_history_v2",
       "context": "W1+AS",
@@ -4544,7 +4395,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 4806,
+      "line": 4893,
       "verb": "INSERT INTO",
       "table": "strategy_evidence_rebuild_runs_v5",
       "context": "W1+AS",
@@ -4562,7 +4413,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5144,
+      "line": 5231,
       "verb": "UPDATE",
       "table": "strategy_label_matrix_v4",
       "context": "W1+AS",
@@ -4579,7 +4430,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5165,
+      "line": 5252,
       "verb": "UPDATE",
       "table": "selection_reference_snapshots_v1",
       "context": "W1+AS",
@@ -4594,7 +4445,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5288,
+      "line": 5375,
       "verb": "UPDATE",
       "table": "strategy_decision_log",
       "context": "W1+AS",
@@ -4611,7 +4462,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5504,
+      "line": 5592,
       "verb": "UPDATE",
       "table": "strategy_evidence_rebuild_runs_v5",
       "context": "W1+AS",
@@ -4628,7 +4479,7 @@
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "line": 5539,
+      "line": 5632,
       "verb": "UPDATE",
       "table": "strategy_evidence_rebuild_runs_v5",
       "context": "W1+AS",
@@ -4660,7 +4511,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1404,
+      "line": 1428,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_runs_v4",
       "context": "W1+AS",
@@ -4677,7 +4528,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1485,
+      "line": 1509,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_v4",
       "context": "W1+AS",
@@ -4694,7 +4545,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1533,
+      "line": 1557,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_dates_v4",
       "context": "W1+AS",
@@ -4711,7 +4562,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1563,
+      "line": 1587,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_decisions_v5",
       "context": "W1+AS",
@@ -4728,7 +4579,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1629,
+      "line": 1653,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_cutover_guards_v5",
       "context": "W1+AS",
@@ -4745,7 +4596,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1648,
+      "line": 1672,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4762,7 +4613,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1656,
+      "line": 1680,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4779,7 +4630,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1664,
+      "line": 1688,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_cutover_guards_v5",
       "context": "W1+AS",
@@ -4796,7 +4647,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1684,
+      "line": 1708,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_cutover_guards_v5",
       "context": "W1+AS",
@@ -4813,7 +4664,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1697,
+      "line": 1721,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_head_v4",
       "context": "W1+AS",
@@ -4831,7 +4682,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1736,
+      "line": 1760,
       "verb": "UPDATE",
       "table": "strategy_marginal_edge_runs_v4",
       "context": "W1+AS",
@@ -4846,7 +4697,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1745,
+      "line": 1769,
       "verb": "UPDATE",
       "table": "strategy_marginal_edge_runs_v4",
       "context": "W1+AS",
@@ -4997,7 +4848,7 @@
     },
     {
       "file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
-      "line": 365,
+      "line": 391,
       "verb": "UPDATE",
       "table": "strategy_route_backfill_eligibility_v1",
       "context": "W1+AS",
@@ -5015,7 +4866,7 @@
     },
     {
       "file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
-      "line": 379,
+      "line": 405,
       "verb": "INSERT INTO",
       "table": "strategy_route_backfill_eligibility_v1",
       "context": "W1+AS",
@@ -5033,7 +4884,7 @@
     },
     {
       "file": "worker/src/lib/strategyRouteCalibration.ts",
-      "line": 441,
+      "line": 486,
       "verb": "INSERT INTO",
       "table": "strategy_route_calibration_runs_v1",
       "context": "W1+AS",
@@ -5050,7 +4901,7 @@
     },
     {
       "file": "worker/src/lib/strategyRouteCalibration.ts",
-      "line": 496,
+      "line": 527,
       "verb": "INSERT INTO",
       "table": "strategy_route_calibration_head_v1",
       "context": "W1+AS",
@@ -5213,6 +5064,294 @@
     }
   ],
   "dynamic_writers": [
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1348,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values",
+        "on_conflict",
+        "returning"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1435,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1462,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1498,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1515,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 671,
+      "verb": "INSERT INTO",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 677,
+      "verb": "INSERT INTO",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 704,
+      "verb": "DELETE FROM",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 789,
+      "verb": "INSERT INTO",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 891,
+      "verb": "UPDATE",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/outbox.py",
+      "line": 920,
+      "verb": "DELETE FROM",
+      "expr": "{schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/parity.py",
+      "line": 3356,
+      "verb": "INSERT INTO",
+      "expr": "{tbl}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/parity.py",
+      "line": 3437,
+      "verb": "INSERT INTO",
+      "expr": "{tbl}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1629,
+      "verb": "DELETE FROM",
+      "expr": "{qual_tbl}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1780,
+      "verb": "INSERT INTO",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1934,
+      "verb": "DELETE FROM",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1958,
+      "verb": "INSERT INTO",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 2027,
+      "verb": "INSERT INTO",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 2185,
+      "verb": "DELETE FROM",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+    },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
       "line": 115,
@@ -5407,7 +5546,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 483,
+      "line": 566,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",
@@ -6113,7 +6252,6 @@
       "runtime_learning_writes_possible": true,
       "tables": [
         "active8_oof_freshness_sla",
-        "adaptive_meta_policy_decisions",
         "allocator_ev_daily_lifecycle",
         "canonical_selection_label_rejections_v4",
         "canonical_selection_label_runs_v4",
@@ -6136,7 +6274,6 @@
         "learning_retention_releases_v1",
         "meta_reward_ledger",
         "meta_shadow_cold_stats_v1",
-        "meta_shadow_decisions",
         "meta_shadow_decisions",
         "model_artifact_registry",
         "model_artifact_registry",
@@ -7266,7 +7403,7 @@
       },
       {
         "file": "ml-controller/services/r33_monthly_lifecycle.py",
-        "line": 483,
+        "line": 566,
         "verb": "INSERT INTO",
         "expr": "{SELECTION_TABLE}",
         "resolved_learning_tables": [

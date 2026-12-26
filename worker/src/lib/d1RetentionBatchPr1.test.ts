@@ -26,7 +26,6 @@ import {
   runOpsNoopRetentionCleanup,
   runOpsTicketTerminal45dCleanup,
 } from './localMaintenance'
-import { listMetaShadowDecisionEvidence } from './metaLearningResearchTrack'
 import { CAPACITY_HISTORY_DAYS, CAPACITY_HISTORY_SQL } from '../monitoring/capacity'
 import {
   RETENTION_ARCHIVE_ONLY_DEFAULT_POLICY_IDS,
@@ -917,6 +916,44 @@ test('LH meta_shadow_decisions drain keeps pending rows and preserves exact life
   const learning = loadDomainDb('learning')
   try {
     const d1 = wrapSqlite(learning)
+    const readLifetimeStats = async () => {
+      const hot = await d1.prepare(`
+        SELECT policy_id,
+               COUNT(*) AS samples,
+               COUNT(counterfactual_reward) AS reward_count,
+               COALESCE(SUM(counterfactual_reward), 0) AS reward_sum,
+               MAX(created_at) AS latest_decision_at
+          FROM meta_shadow_decisions
+         GROUP BY policy_id
+      `).all<Record<string, unknown>>()
+      const cold = await d1.prepare(`
+        SELECT policy_id, archived_samples, reward_count, reward_sum, latest_decision_at
+          FROM meta_shadow_cold_stats_v1
+      `).all<Record<string, unknown>>()
+      const merged = new Map<string, { samples: number; rewardCount: number; rewardSum: number; latest: string | null }>()
+      const add = (policyId: string, samples: number, rewardCount: number, rewardSum: number, latest: string | null) => {
+        const cur = merged.get(policyId) ?? { samples: 0, rewardCount: 0, rewardSum: 0, latest: null }
+        cur.samples += samples
+        cur.rewardCount += rewardCount
+        cur.rewardSum += rewardSum
+        if (latest && (!cur.latest || latest > cur.latest)) cur.latest = latest
+        merged.set(policyId, cur)
+      }
+      for (const row of hot.results ?? []) {
+        add(String(row.policy_id), Number(row.samples), Number(row.reward_count), Number(row.reward_sum), row.latest_decision_at == null ? null : String(row.latest_decision_at))
+      }
+      for (const row of cold.results ?? []) {
+        add(String(row.policy_id), Number(row.archived_samples), Number(row.reward_count), Number(row.reward_sum), row.latest_decision_at == null ? null : String(row.latest_decision_at))
+      }
+      return [...merged.entries()]
+        .map(([policy_id, agg]) => ({
+          policy_id,
+          samples: agg.samples,
+          counterfactual_reward_mean: agg.rewardCount > 0 ? agg.rewardSum / agg.rewardCount : null,
+          latest_decision_at: agg.latest,
+        }))
+        .sort((a, b) => a.policy_id.localeCompare(b.policy_id))
+    }
     learning.exec(`
       INSERT INTO meta_shadow_decisions(decision_id, policy_id, business_date, symbol, counterfactual_reward, created_at) VALUES
         ('d1', 'NeuralUCB', '2026-01-05', '2330', 0.04, '2026-01-05 10:00:00'),
@@ -924,7 +961,7 @@ test('LH meta_shadow_decisions drain keeps pending rows and preserves exact life
         ('d3', 'NeuralUCB', '2026-01-07', '2454', NULL, '2026-01-07 10:00:00'),
         ('d4', 'NeuralUCB', '2026-12-10', '2330', 0.02, '2026-12-10 10:00:00');
     `)
-    const before = await listMetaShadowDecisionEvidence(d1)
+    const before = await readLifetimeStats()
     assert.equal(before.length, 1)
     assert.equal(before[0].samples, 4)
     assert.ok(Math.abs((before[0].counterfactual_reward_mean ?? 0) - 0.04) < 1e-12)
@@ -944,7 +981,7 @@ test('LH meta_shadow_decisions drain keeps pending rows and preserves exact life
       (learning.prepare('SELECT decision_id FROM meta_shadow_decisions ORDER BY decision_id').all() as any[]).map((r) => r.decision_id),
       ['d3', 'd4'],
     )
-    const after = await listMetaShadowDecisionEvidence(d1)
+    const after = await readLifetimeStats()
     assert.deepEqual(after, before)
   } finally {
     learning.close()

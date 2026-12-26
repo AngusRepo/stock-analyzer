@@ -63,20 +63,6 @@ export interface LinUcbRewardRefreshReport {
   persisted_rows?: number
 }
 
-export interface NeuralMetaBanditTrainingPayload {
-  policy_id: 'NeuralUCB' | 'NeuralTS' | 'NeuCB'
-  contexts: number[][]
-  arms: number[]
-  rewards: number[]
-  arm_names: string[]
-  business_date: string
-  symbols: string[]
-  baseline_actions: string[]
-  decision_contexts: number[][]
-  decision_symbols: string[]
-  decision_baseline_actions: string[]
-}
-
 type Bucket = {
   armId: string
   contextHash: string
@@ -156,26 +142,6 @@ function rewardForRow(row: LinUcbRewardSourceRow): number | null {
   return normalizeMetaReward(row.actual_return_pct)
 }
 
-export function metaPolicyRewardForSourceRow(row: LinUcbRewardSourceRow): number | null {
-  const components: Array<{ value: number; weight: number }> = []
-  if (row.direction_correct === true || row.direction_correct === 1) {
-    components.push({ value: 1, weight: 0.30 })
-  } else if (row.direction_correct === false || row.direction_correct === 0) {
-    components.push({ value: -1, weight: 0.30 })
-  }
-  const pnl = normalizeMetaReward(row.trade_pnl_pct) ?? normalizeMetaReward(row.actual_return_pct)
-  if (pnl != null) {
-    components.push({ value: clamp(pnl / 0.20, -1, 1), weight: 0.15 })
-  }
-  if (components.length === 0) return null
-  const weight = components.reduce((sum, component) => sum + component.weight, 0)
-  return Math.round(clamp(
-    components.reduce((sum, component) => sum + component.value * component.weight, 0) / weight,
-    -1,
-    1,
-  ) * 1_000_000) / 1_000_000
-}
-
 function armIdsForRow(row: LinUcbRewardSourceRow): string[] {
   const segment = normalizedMarketSegment(row.market_segment)
   const lane = normalizedToken(row.recommendation_lane, 'unknown')
@@ -187,23 +153,6 @@ function armIdsForRow(row: LinUcbRewardSourceRow): string[] {
     `signal:${signal}`,
     `alpha_bucket:${alphaBucket}`,
   ]
-}
-
-export function modelFamilyArm(modelName: unknown): string {
-  const name = String(modelName ?? '').toLowerCase()
-  if (['xgboost', 'extratrees', 'lightgbm'].some((part) => name.includes(part))) {
-    return 'tree_family'
-  }
-  if (['tabm'].some((part) => name.includes(part))) {
-    return 'tabular_neural_family'
-  }
-  if (['gnn'].some((part) => name.includes(part))) {
-    return 'graph_family'
-  }
-  if (['dlinear', 'patchtst', 'itransformer', 'timesfm'].some((part) => name.includes(part))) {
-    return 'time_series_family'
-  }
-  return 'do_nothing'
 }
 
 function expandedContextForSourceRow(row: LinUcbRewardSourceRow) {
@@ -281,58 +230,6 @@ export function buildLinUcbRewardLedgerRows(
       return row
     })
     .sort((a, b) => a.arm_id.localeCompare(b.arm_id))
-}
-
-export function buildNeuralMetaBanditTrainingPayload(
-  policyId: 'NeuralUCB' | 'NeuralTS' | 'NeuCB',
-  rows: LinUcbRewardSourceRow[],
-  options: { businessDate?: string; maxRows?: number; decisionRows?: LinUcbRewardSourceRow[] } = {},
-): NeuralMetaBanditTrainingPayload {
-  const armNames = ['tree_family', 'tabular_neural_family', 'graph_family', 'time_series_family', 'do_nothing']
-  const armIndex = new Map(armNames.map((name, idx) => [name, idx]))
-  const contexts: number[][] = []
-  const arms: number[] = []
-  const rewards: number[] = []
-  const maxRows = Math.max(1, Math.min(options.maxRows ?? 5000, 20000))
-  for (const row of rows) {
-    if (contexts.length >= maxRows) break
-    const reward = metaPolicyRewardForSourceRow(row)
-    if (reward == null) continue
-    const family = modelFamilyArm(row.model_name)
-    contexts.push(expandedContextForSourceRow(row).vector)
-    arms.push(armIndex.get(family) ?? armIndex.get('do_nothing') ?? 4)
-    rewards.push(reward)
-  }
-
-  const decisionRows = options.decisionRows ?? rows
-  const bestDecisionRowBySymbol = new Map<string, { row: LinUcbRewardSourceRow; rank: number }>()
-  for (const row of decisionRows) {
-    const symbol = String(row.stock_id ?? '').trim()
-    if (!symbol) continue
-    const rank = toFiniteNumber(row.rank_score) ?? Number.NEGATIVE_INFINITY
-    const previous = bestDecisionRowBySymbol.get(symbol)
-    if (!previous || rank > previous.rank) bestDecisionRowBySymbol.set(symbol, { row, rank })
-  }
-  const selectedDecisionRows = [...bestDecisionRowBySymbol.entries()]
-    .sort(([left], [right]) => left.localeCompare(right))
-    .slice(0, 1000)
-  const decisionContexts = selectedDecisionRows.map(([, item]) => expandedContextForSourceRow(item.row).vector)
-  const decisionSymbols = selectedDecisionRows.map(([symbol]) => symbol)
-  const decisionBaselineActions = selectedDecisionRows.map(([, item]) => modelFamilyArm(item.row.model_name))
-
-  return {
-    policy_id: policyId,
-    contexts,
-    arms,
-    rewards,
-    arm_names: armNames,
-    business_date: options.businessDate ?? rows.find((row) => row.date)?.date ?? new Date().toISOString().slice(0, 10),
-    symbols: decisionSymbols,
-    baseline_actions: decisionBaselineActions,
-    decision_contexts: decisionContexts,
-    decision_symbols: decisionSymbols,
-    decision_baseline_actions: decisionBaselineActions,
-  }
 }
 
 export async function listLinUcbRewardSourceRows(

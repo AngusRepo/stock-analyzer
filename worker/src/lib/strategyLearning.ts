@@ -6151,30 +6151,47 @@ export async function runStrategyLearningClosure(
 
 const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 
-// SPEC concurrency locks (all shared writers enumerated per 12/26 CR rule #2):
+// SPEC concurrency locks (all shared writers + batches enumerated per F4b / 12/26 CR rule #2):
 // 1. `learning:nav_adoption`: shared 64-bit advisory lock across:
-//    - strategyLearning.ts: STRATEGY_SPEC_REGISTRY_SEED_UPSERT_PG_SQL, STRATEGY_SPEC_REGISTRY_RETIRE_LEGACY_PG_SQL,
-//      buildRetireGeneratedDiscoveryStrategySpecsPgSql
-//    - strategyProductionPolicyStore.ts: STRATEGY_PRODUCTION_POLICY_INSERT_PG_SQL
-//    - Batch 1: strategyAtomicNavAdoption.ts, strategyRouteNavAdoption.ts, strategyRouteCalibration.ts
+//    - worker/src/lib/strategyLearning.ts (954-b2): STRATEGY_SPEC_REGISTRY_SEED_UPSERT_PG_SQL,
+//      STRATEGY_SPEC_REGISTRY_RETIRE_LEGACY_PG_SQL, buildRetireGeneratedDiscoveryStrategySpecsPgSql
+//    - worker/src/lib/strategyProductionPolicyStore.ts (954-b2): STRATEGY_PRODUCTION_POLICY_INSERT_PG_SQL
+//    - worker/src/lib/strategyAtomicNavAdoption.ts (954 Batch 1)
+//    - worker/src/lib/strategyRouteNavAdoption.ts (954 Batch 1)
+//    - worker/src/lib/strategyRouteCalibration.ts (954 Batch 1)
+//    - worker/src/lib/strategyMarginalEdgeV4.ts (954-b5: 2 stmts updating strategy_spec_registry)
 export const STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const STRATEGY_LEARNING_LOCK_NAV_ADOPTION_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))"
 // 2. `learning:decision_log_released_floor`: shared 64-bit advisory lock across ALL daily stats,
 //    learning head, reward ledger, and released-floor writers:
-//    - strategyLearning.ts: buildStrategyDecisionDailyStatsResetPgSql, buildStrategyDecisionDailyStatsUpsertPgSql,
-//      STRATEGY_REWARD_DAILY_STATS_UPSERT_PG_SQL, STRATEGY_LEARNING_HEADS_UPSERT_PG_SQL,
-//      STRATEGY_REWARD_LEDGER_UPSERT_PG_SQL, STRATEGY_REWARD_LEDGER_RETIRE_STALE_PG_SQL,
-//      STRATEGY_DAILY_STATS_CLEAR_STALE_REWARDS_PG_SQL
-//    - retention drain writer on learning.learning_retention_releases_v1
+//    - worker/src/lib/strategyLearning.ts (954-b2): buildStrategyDecisionDailyStatsResetPgSql,
+//      buildStrategyDecisionDailyStatsUpsertPgSql, STRATEGY_REWARD_DAILY_STATS_UPSERT_PG_SQL,
+//      STRATEGY_LEARNING_HEADS_UPSERT_PG_SQL, STRATEGY_REWARD_LEDGER_UPSERT_PG_SQL,
+//      STRATEGY_REWARD_LEDGER_RETIRE_STALE_PG_SQL, STRATEGY_DAILY_STATS_CLEAR_STALE_REWARDS_PG_SQL
+//    - worker/src/lib/learningReleasedDateFloor.ts:70 (954-b6)
+//    - worker/src/lib/retentionColdRestamp.ts:256 (956-b3)
 export const STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))"
 // 3. `learning:strategy_decision_grid_repair:<signal_date>`: shared 64-bit advisory lock across ALL
 //    per-date writers to learning.strategy_decision_log:
-//    - strategyLearning.ts: STRATEGY_DECISION_LOG_UPSERT_PG_SQL, strategyDecisionGridRepairUpsertPgSql,
-//      STRATEGY_V5_REBUILD_UPDATE_DECISION_LOG_PG_SQL
+//    - worker/src/lib/strategyLearning.ts (954-b2): STRATEGY_DECISION_LOG_UPSERT_PG_SQL,
+//      strategyDecisionGridRepairUpsertPgSql, STRATEGY_V5_REBUILD_UPDATE_DECISION_LOG_PG_SQL
+//    - worker/src/lib/strategyNeutralRelabel.ts (954-b3: 2 stmts)
+//    - worker/src/lib/legacyStrategyEvidenceMigration.ts (954-b6)
 export const STRATEGY_LEARNING_LOCK_GRID_REPAIR_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))"
+
+export const STRATEGY_LEARNING_REQUIRED_SCHEMA_OBJECTS: readonly string[] = [
+  ...new Set(
+    [...SCHEMA_DDL, STRATEGY_REWARD_LEDGER_REFRESH_INDEX]
+      .map(ddlObjectName)
+      .filter((name): name is string => name != null),
+  ),
+]
+
+export const STRATEGY_LEARNING_REQUIRED_ADDED_COLUMNS: readonly { table: string; column: string }[] =
+  STRATEGY_LEARNING_ADDED_COLUMNS.map(({ table, column }) => ({ table, column }))
 
 export function buildStrategyLearningSchemaObjectsPgSql(nameCount: number): string {
   if (!Number.isInteger(nameCount) || nameCount < 1) {
@@ -6189,6 +6206,61 @@ SELECT c.relname AS name
    AND c.relkind IN ('r', 'p', 'i', 'I')
    AND c.relname IN (${placeholders})
 `.trim()
+}
+
+// F6: PG16 counterpart to `pragma_table_info(?)` inside `createStrategyLearningTables`.
+export function buildStrategyLearningPgColumnsCheckSql(tableCount: number): string {
+  if (!Number.isInteger(tableCount) || tableCount < 1) {
+    throw new Error('strategy_learning_schema_table_count_invalid')
+  }
+  const placeholders = Array.from({ length: tableCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT table_name, column_name AS name
+  FROM information_schema.columns
+ WHERE table_schema = 'learning'
+   AND table_name IN (${placeholders})
+   AND column_name <> 'legacy_rowid'
+ ORDER BY table_name ASC, ordinal_position ASC
+`.trim()
+}
+
+export type StrategyLearningPgSchemaQueryFn = (
+  sql: string,
+  params: readonly unknown[],
+) => Promise<Array<Record<string, unknown>>>
+
+// F6: PG-path replacement for `createStrategyLearningTables(db)`.
+// On PG16, domain DDL owns all 25 tables/indexes and columns — skip runtime CREATE/ALTER DDL
+// and verify via `pg_catalog` + `information_schema.columns` (failing closed if anything is missing).
+export async function verifyStrategyLearningPgSchema(
+  queryPg: StrategyLearningPgSchemaQueryFn,
+): Promise<{ tablesAndIndexesVerified: number; addedColumnsVerified: number }> {
+  const objectRows = await queryPg(
+    buildStrategyLearningSchemaObjectsPgSql(STRATEGY_LEARNING_REQUIRED_SCHEMA_OBJECTS.length),
+    STRATEGY_LEARNING_REQUIRED_SCHEMA_OBJECTS,
+  )
+  const existingObjects = new Set(objectRows.map((row) => String(row.name ?? '')))
+  const missingObjects = STRATEGY_LEARNING_REQUIRED_SCHEMA_OBJECTS.filter((name) => !existingObjects.has(name))
+  if (missingObjects.length > 0) {
+    throw new Error(`strategy_learning_pg_schema_objects_missing:${missingObjects.join(',')}`)
+  }
+
+  const tables = [...new Set(STRATEGY_LEARNING_REQUIRED_ADDED_COLUMNS.map((entry) => entry.table))]
+  const columnRows = await queryPg(buildStrategyLearningPgColumnsCheckSql(tables.length), tables)
+  const existingColumns = new Set(
+    columnRows.map((row) => `${String(row.table_name ?? '')}.${String(row.name ?? '')}`),
+  )
+  const missingColumns = STRATEGY_LEARNING_REQUIRED_ADDED_COLUMNS
+    .map((entry) => `${entry.table}.${entry.column}`)
+    .filter((key) => !existingColumns.has(key))
+  if (missingColumns.length > 0) {
+    throw new Error(`strategy_learning_pg_schema_columns_missing:${missingColumns.join(',')}`)
+  }
+
+  return {
+    tablesAndIndexesVerified: STRATEGY_LEARNING_REQUIRED_SCHEMA_OBJECTS.length,
+    addedColumnsVerified: STRATEGY_LEARNING_REQUIRED_ADDED_COLUMNS.length,
+  }
 }
 
 export const STRATEGY_SPEC_REGISTRY_SEED_UPSERT_PG_SQL = `
@@ -6332,7 +6404,10 @@ funnel_candidates AS (
                WHEN 'final_selection' THEN 4
                ELSE 4
              END,
-             COALESCE(i.rank, 999999) ASC
+             COALESCE(i.rank, 999999) ASC,
+             i.stage ASC,
+             i.created_at ASC,
+             i.id ASC
          ) AS row_rank
     FROM ops.screener_funnel_items i
     JOIN canonical_reference r
@@ -6389,7 +6464,10 @@ WITH ranked AS (
                WHEN 'final_selection' THEN 4
                ELSE 4
              END,
-             COALESCE(i.rank, 999999) ASC
+             COALESCE(i.rank, 999999) ASC,
+             i.stage ASC,
+             i.created_at ASC,
+             i.id ASC
          ) AS row_rank
     FROM ops.screener_funnel_items i
    WHERE i.run_id = $1
@@ -6634,12 +6712,19 @@ ON CONFLICT (strategy_id, strategy_version) DO UPDATE SET
   updated_at = EXCLUDED.updated_at
 `.trim()
 
-export const STRATEGY_REWARD_SOURCE_READY_RUNS_PG_SQL = `
+// F3: Aligned with main's chunked IN (...) ready-run lookup (<= 90 IDs per query, no json_each).
+export function buildStrategyRewardSourceReadyRunsPgSql(runCount: number): string {
+  if (!Number.isInteger(runCount) || runCount < 1 || runCount > 90) {
+    throw new Error(`strategy_reward_source_ready_run_count_invalid:${runCount}`)
+  }
+  const placeholders = Array.from({ length: runCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
 SELECT DISTINCT producer_run_id
   FROM learning.strategy_label_matrix_runs_v4
  WHERE status = 'ready'
-   AND producer_run_id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb) AS j(value))
+   AND producer_run_id IN (${placeholders})
 `.trim()
+}
 
 export function buildStrategyRewardSourceRowsPgSql(options: {
   hasCanonicalRunIds: boolean
@@ -6671,7 +6756,13 @@ export function buildStrategyRewardSourceRowsPgSql(options: {
     `(m.signal_date, m.strategy_id, m.symbol, m.strategy_version) > (${pCursorDate}, ${pCursorStrat}, ${pCursorSym}, ${pCursorVer})`,
   ]
   if (options.hasCanonicalRunIds) {
-    clauses.push(`EXISTS (SELECT 1 FROM jsonb_each_text($${idx++}::jsonb) AS h(key, value) WHERE h.key = m.signal_date AND h.value = m.producer_run_id)`)
+    if (options.passDateMode === 'single') {
+      // F3: Single-date pass binds m.producer_run_id = $k and r.producer_run_id = $(k+1) directly,
+      // matching main's D1 parameter count & order (no jsonb_each_text).
+      clauses.push(`m.producer_run_id = $${idx++}`, `r.producer_run_id = $${idx++}`)
+    } else {
+      clauses.push(`EXISTS (SELECT 1 FROM jsonb_each_text($${idx++}::jsonb) AS h(key, value) WHERE h.key = m.signal_date AND h.value = m.producer_run_id)`)
+    }
   } else {
     clauses.push("EXISTS (SELECT 1 FROM ops.canonical_run_heads h WHERE h.logical_run_key = 'screener:' || m.signal_date || ':TW:production:market_screener' AND h.run_id = m.producer_run_id)")
   }
@@ -6856,22 +6947,18 @@ SELECT
     WHEN m.strategy_hit = 1 THEN 'strategy_spec_matched'
     ELSE 'strategy_spec_no_match'
   END,
-  json_build_object(
-    'schema_version', 'strategy-context-historical-matrix-projection-v1',
-    'signal_date', m.signal_date,
-    'symbol', m.symbol,
-    'producer_run_id', m.producer_run_id,
-    'reference_contract_version', m.reference_contract_version
-  )::text,
-  json_build_object(
-    'schema_version', 'strategy-decision-historical-matrix-projection-v1',
-    'source', 'canonical_strategy_label_matrix_v4',
-    'producer_run_id', m.producer_run_id,
-    'labeler_version', m.labeler_version,
-    'strategy_registry_checksum', m.strategy_registry_checksum,
-    'reference_contract_version', m.reference_contract_version,
-    'no_lookahead', true
-  )::text,
+  '{"schema_version":"strategy-context-historical-matrix-projection-v1",' ||
+    '"signal_date":' || COALESCE(to_json(m.signal_date)::text, 'null') ||
+    ',"symbol":' || COALESCE(to_json(m.symbol)::text, 'null') ||
+    ',"producer_run_id":' || COALESCE(to_json(m.producer_run_id)::text, 'null') ||
+    ',"reference_contract_version":' || COALESCE(to_json(m.reference_contract_version)::text, 'null') || '}',
+  '{"schema_version":"strategy-decision-historical-matrix-projection-v1",' ||
+    '"source":"canonical_strategy_label_matrix_v4",' ||
+    '"producer_run_id":' || COALESCE(to_json(m.producer_run_id)::text, 'null') ||
+    ',"labeler_version":' || COALESCE(to_json(m.labeler_version)::text, 'null') ||
+    ',"strategy_registry_checksum":' || COALESCE(to_json(m.strategy_registry_checksum)::text, 'null') ||
+    ',"reference_contract_version":' || COALESCE(to_json(m.reference_contract_version)::text, 'null') ||
+    ',"no_lookahead":true}',
   ${PG_NOW_UTC_EXPR}, NULL::text, NULL::text
   FROM learning.strategy_label_matrix_v4 m
   JOIN learning.selection_reference_snapshots_v1 r
@@ -7460,6 +7547,9 @@ SELECT
       AND strategy_challenger_affinity_version = $6) AS reference_rows
 `.trim()
 
+// S1 known rounding diff: PostgreSQL `ROUND(x::numeric, 3)` uses half-even (banker's) rounding on
+// exact midpoints, whereas SQLite `ROUND(x, 3)` uses half-away-from-zero (max 0.001 diff on 0-100 scale,
+// e.g. 0.23 * 33.25 = 7.6475 -> D1 7.647 vs PG 7.648; accepted as negligible).
 export const STRATEGY_V5_REBUILD_PROJECT_MATRIX_CELLS_PG_SQL = `
 UPDATE learning.strategy_label_matrix_v4
    SET production_owner = $1,
@@ -7479,7 +7569,8 @@ UPDATE learning.selection_reference_snapshots_v1
  WHERE signal_date = $2 AND producer_run_id = $3
 `.trim()
 
-// PG requires DISTINCT ON (d.symbol) where SQLite accepted bare GROUP BY d.symbol with non-aggregated columns.
+// F2: DISTINCT ON (d.symbol) with explicit unique tie-breaker `d.strategy_id ASC, d.strategy_version ASC`
+// matching D1's PK-index scan order under bare GROUP BY d.symbol.
 export const STRATEGY_V5_REBUILD_LOAD_CONTEXTS_PG_SQL = `
 SELECT DISTINCT ON (d.symbol)
        d.symbol, d.context_json,
@@ -7495,9 +7586,11 @@ SELECT DISTINCT ON (d.symbol)
         AND r.producer_run_id = $2
         AND r.hard_gate_passed = 1
    )
- ORDER BY d.symbol ASC
+ ORDER BY d.symbol ASC, d.strategy_id ASC, d.strategy_version ASC
 `.trim()
 
+// F1: Uses `sv_compat.json_patch` (RFC 7396 recursive merge, preserving nested existing keys and
+// deleting keys patched with JSON `null` at any depth — matching SQLite `json_patch`).
 export const STRATEGY_V5_REBUILD_UPDATE_DECISION_LOG_PG_SQL = `
 UPDATE learning.strategy_decision_log
    SET evaluable = $1,
@@ -7507,7 +7600,7 @@ UPDATE learning.strategy_decision_log
        matched = $4,
        match_score = $5,
        reason_code = $6,
-       evidence_json = (CASE WHEN sv_compat.json_valid(evidence_json) THEN evidence_json::jsonb ELSE '{}'::jsonb END || $7::jsonb)::text
+       evidence_json = sv_compat.json_patch(CASE WHEN sv_compat.json_valid(evidence_json) THEN evidence_json ELSE '{}' END, $7)
  WHERE date = $8 AND symbol = $9 AND strategy_id = $10 AND strategy_version = $11
 `.trim()
 

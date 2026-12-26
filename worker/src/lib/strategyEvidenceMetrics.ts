@@ -1565,29 +1565,50 @@ SELECT stock_id, revenue_month, yoy, previous_comparison_pct,
 `.trim()
 }
 
-// PG forbids recursive CTE references inside correlated scalar subqueries (SQLite loose-index-scan trick);
-// direct DISTINCT scan over the (horizon_days, outcome_known_date) index is semantically identical.
+// Direct PG16 translation of the recursive loose-index-scan CTE so large outcome tables
+// stay index-driven (avoiding Seq Scan on learning.canonical_selection_outcomes_v1).
 export const STRATEGY_EVIDENCE_BACKFILL_CANDIDATE_DATES_PG_SQL = `
-SELECT DISTINCT o.outcome_known_date
-  FROM learning.canonical_selection_outcomes_v1 o
-  JOIN learning.strategy_label_matrix_v4 m
-    ON m.signal_date = o.signal_date
-   AND m.symbol = o.symbol
-   AND m.producer_run_id = o.producer_run_id
- WHERE o.horizon_days IN (${STRATEGY_EVIDENCE_HORIZON_DAYS.join(', ')})
-   AND $1::text IS NOT NULL
-   AND $2::text IS NOT NULL
-   AND o.outcome_known_date < LEAST($1::text, $2::text)
-   AND m.strategy_hit = 1
-   AND m.evaluable = 1
+WITH RECURSIVE horizons(horizon_days) AS (
+  VALUES ${STRATEGY_EVIDENCE_HORIZON_DAYS.map((d) => `(${d})`).join(', ')}
+), outcome_dates(horizon_days, outcome_known_date) AS (
+  SELECT h.horizon_days, (
+    SELECT MIN(o.outcome_known_date)
+      FROM learning.canonical_selection_outcomes_v1 o
+     WHERE o.horizon_days = h.horizon_days
+  )
+    FROM horizons h
+  UNION ALL
+  SELECT d.horizon_days, (
+    SELECT MIN(o.outcome_known_date)
+      FROM learning.canonical_selection_outcomes_v1 o
+     WHERE o.horizon_days = d.horizon_days
+       AND o.outcome_known_date > d.outcome_known_date
+  )
+    FROM outcome_dates d
+   WHERE d.outcome_known_date < $1
+)
+SELECT DISTINCT d.outcome_known_date
+  FROM outcome_dates d
+ WHERE d.outcome_known_date < $2
    AND NOT EXISTS (
      SELECT 1 FROM learning.strategy_evidence_metric_snapshot_runs_v2 r
-      WHERE r.outcome_as_of_date = o.outcome_known_date
+      WHERE r.outcome_as_of_date = d.outcome_known_date
         AND r.status = 'ready'
         AND r.definition_version = 'strategy-evidence-metrics-v4'
         AND r.source_mode = $3
         AND r.publication_scope LIKE $4
    )
- ORDER BY o.outcome_known_date ASC
+   AND EXISTS (
+     SELECT 1 FROM learning.canonical_selection_outcomes_v1 o
+       JOIN learning.strategy_label_matrix_v4 m
+         ON m.signal_date = o.signal_date
+        AND m.symbol = o.symbol
+        AND m.producer_run_id = o.producer_run_id
+      WHERE o.horizon_days = d.horizon_days
+        AND o.outcome_known_date = d.outcome_known_date
+        AND m.strategy_hit = 1
+        AND m.evaluable = 1
+   )
+ ORDER BY d.outcome_known_date ASC
  LIMIT $5
 `.trim()

@@ -559,14 +559,16 @@ export function buildDailyRecommendationPerModelPredictionsPgSql(stockCount: num
     throw new Error('retention_predictions_stock_count_invalid')
   }
   const placeholders = Array.from({ length: stockCount }, (_, i) => `$${i + 1}`).join(', ')
+  // S4: NOT ILIKE matches SQLite's case-insensitive LIKE for ASCII.
+  // F2: generated_at DESC NULLS LAST, id DESC matches D1's newest-prediction selection on same-day reruns.
   return `
 SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data
   FROM learning.predictions
  WHERE stock_id IN (${placeholders})
    AND model_name <> 'ensemble'
-   AND model_name NOT LIKE '%::challenger'
+   AND model_name NOT ILIKE '%::challenger'
    AND prediction_date = $${stockCount + 1}
- ORDER BY stock_id ASC, model_name ASC
+ ORDER BY stock_id ASC, model_name ASC, generated_at DESC NULLS LAST, id DESC
 `.trim()
 }
 
@@ -579,6 +581,8 @@ SELECT ${TRADE_HISTORY_COLUMNS.join(', ')}
  LIMIT $2
 `.trim()
 
+// Deterministic PG tie-breaker (`id ASC`) when `(prediction_date, generated_at)` ties.
+// Note: SQLite's `idx_pred_verify` scan visits ties by `verified_at ASC`; PG uses deterministic `id ASC`.
 export const RETENTION_STOCK_MODEL_SIGNALS_PG_SQL = `
 SELECT prediction_date, generated_at, model_name, trade_signal, direction_accuracy
   FROM learning.predictions

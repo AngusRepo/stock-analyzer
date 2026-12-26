@@ -28,6 +28,7 @@ from p1_learning_b2_sql_catalog import (  # noqa: E402
     B2_ALL_FILES,
     B2_NON_DOMAIN_ALLOWLIST,
     B2_PRE_MIGRATED_P0_KEYS,
+    B2_RUNTIME_DDL_AND_PRAGMA_STATEMENTS,
     DESIGN_CHANGE_REQUIRED_STATEMENTS,
     EXCLUDED_NEW_GRANT_FILES,
     B2DualSql,
@@ -324,8 +325,9 @@ class TestP1LearningB2CoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(len(EXCLUDED_NEW_GRANT_FILES), 1)
         self.assertEqual(len(catalog_keys), 160)
         self.assertEqual(len(dcr_keys), 1)
-        self.assertEqual(len(self.variants), 13)
-        self.assertEqual(len(self.locks), 10)
+        self.assertEqual(len(self.variants), 17)
+        self.assertEqual(len(self.locks), 13)
+        self.assertEqual(len(B2_RUNTIME_DDL_AND_PRAGMA_STATEMENTS), 2)
 
         live_src = (TESTS_DIR / "test_p1_learning_b2_parity_live.py").read_text(encoding="utf-8-sig")
         for key in sorted(catalog_keys):
@@ -343,7 +345,7 @@ class TestP1LearningB2CoverageAndGuardsOffline(unittest.TestCase):
         for entry in B2_NON_DOMAIN_ALLOWLIST:
             self.assertTrue(entry.get("rationale", "").strip())
 
-    def test_all_161_statements_and_13_variants_pass_offline_guards(self) -> None:
+    def test_all_160_statements_and_17_variants_pass_offline_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}
         for key, spec in list(self.catalog.items()) + list(self.variants.items()):
             errs = validate_b2_dual_sql_pair(spec, self.schemas)
@@ -351,10 +353,13 @@ class TestP1LearningB2CoverageAndGuardsOffline(unittest.TestCase):
                 all_errors[f"{key} ({spec.symbol})"] = errs
         self.assertEqual(all_errors, {}, f"Offline SQL parity guard failures:\n{json.dumps(all_errors, indent=2)}")
 
-    def test_all_10_lock_constants_are_valid_64bit_or_timeout_sql(self) -> None:
+    def test_all_13_lock_constants_are_valid_64bit_for_share_or_timeout_sql(self) -> None:
         for name, sql in self.locks.items():
             if name.endswith(".lock_timeout"):
                 self.assertEqual(sql, "SET LOCAL lock_timeout = '5s'")
+            elif name.endswith("_for_share"):
+                self.assertIn("FOR SHARE", sql, f"Expected row-level FOR SHARE lock for {name}")
+                self.assertIn("learning.", sql, f"Expected schema-qualified learning.* table in {name}")
             else:
                 self.assertIn("pg_advisory_xact_lock(hashtextextended(", sql, f"Expected 64-bit hashtextextended lock for {name}")
                 self.assertNotIn("hashtext(", sql, f"32-bit hashtext forbidden for {name}")
@@ -364,10 +369,13 @@ class TestP1LearningB2CoverageAndGuardsOffline(unittest.TestCase):
         b2_files_set = set(B2_ALL_FILES)
         b2_rules = [r for r in locks_doc.get("rules", []) if r.get("file") in b2_files_set]
         non_single = [r for r in b2_rules if r.get("lock") != "single_row"]
-        self.assertGreaterEqual(len(non_single), 11, "Expected all 11 954-b2 locked write rules in sql_write_locks.json")
+        self.assertGreaterEqual(len(non_single), 12, "Expected all 12 954-b2 locked rules (11 writes + 1 FOR SHARE guard) in sql_write_locks.json")
         for rule in non_single:
             src = (REPO_ROOT / rule["file"]).read_text(encoding="utf-8-sig")
-            self.assertIn(rule["lock"], src)
+            for lock_stmt in rule["lock"].split(";"):
+                lock_stmt = lock_stmt.strip()
+                if lock_stmt:
+                    self.assertIn(lock_stmt, src)
             self.assertIn(rule["lock_timeout"], src)
             for marker in rule["code_lock_markers"]:
                 self.assertIn(marker, src)

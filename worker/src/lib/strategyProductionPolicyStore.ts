@@ -789,11 +789,52 @@ export async function loadLegacyStrategyProductionWeightsBefore(
 
 // ── Card #954 (P1 learning Batch 2): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
 
-// Shared 64-bit advisory lock with strategyAtomicNavAdoption.ts / strategyRouteNavAdoption.ts /
-// strategyRouteCalibration.ts / strategyLearning.ts for strategy_production_policy_history_v1.
+// Shared 64-bit advisory lock (`learning:nav_adoption`) across:
+//   - worker/src/lib/strategyProductionPolicyStore.ts (954-b2)
+//   - worker/src/lib/strategyLearning.ts (954-b2: strategy_spec_registry seed/retire)
+//   - worker/src/lib/strategyAtomicNavAdoption.ts (954 Batch 1)
+//   - worker/src/lib/strategyRouteNavAdoption.ts (954 Batch 1)
+//   - worker/src/lib/strategyRouteCalibration.ts (954 Batch 1)
+//   - worker/src/lib/strategyMarginalEdgeV4.ts (954-b5: 2 stmts updating strategy_spec_registry)
 export const STRATEGY_PRODUCTION_POLICY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const STRATEGY_PRODUCTION_POLICY_LOCK_NAV_ADOPTION_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))"
+
+// F6: On PG16, domain DDL owns `strategy_production_policy_history_v1` and its cutoff index.
+// Skip runtime CREATE TABLE / CREATE INDEX DDL and verify both objects exist via pg_catalog.
+export const STRATEGY_PRODUCTION_POLICY_REQUIRED_PG_OBJECTS = [
+  'strategy_production_policy_history_v1',
+  'idx_strategy_production_policy_history_v1_cutoff',
+] as const
+
+export const STRATEGY_PRODUCTION_POLICY_PG_SCHEMA_CHECK_SQL = `
+SELECT c.relname AS name
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'learning'
+   AND c.relkind IN ('r', 'p', 'i', 'I')
+   AND c.relname IN ($1, $2)
+`.trim()
+
+export type StrategyProductionPolicyPgQueryFn = (
+  sql: string,
+  params: readonly unknown[],
+) => Promise<Array<{ name?: unknown }>>
+
+export async function ensureStrategyProductionPolicyHistoryTablePg(
+  queryPg: StrategyProductionPolicyPgQueryFn,
+): Promise<{ verifiedObjects: number }> {
+  const rows = await queryPg(
+    STRATEGY_PRODUCTION_POLICY_PG_SCHEMA_CHECK_SQL,
+    STRATEGY_PRODUCTION_POLICY_REQUIRED_PG_OBJECTS,
+  )
+  const present = new Set(rows.map((row) => String(row.name ?? '')))
+  const missing = STRATEGY_PRODUCTION_POLICY_REQUIRED_PG_OBJECTS.filter((name) => !present.has(name))
+  if (missing.length > 0) {
+    throw new Error(`strategy_production_policy_pg_schema_missing:${missing.join(',')}`)
+  }
+  return { verifiedObjects: STRATEGY_PRODUCTION_POLICY_REQUIRED_PG_OBJECTS.length }
+}
 
 export const STRATEGY_PRODUCTION_POLICY_POINT_IN_TIME_PG_SQL = `
 SELECT policy_id, knowledge_cutoff_date, version, status,

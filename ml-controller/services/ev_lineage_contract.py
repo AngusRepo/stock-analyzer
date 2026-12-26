@@ -851,7 +851,8 @@ SELECT artifact_id, model_name, version, artifact_path, metadata_path,
  )
    AND artifact_path IS NOT NULL
    AND trim(artifact_path) <> ''
- ORDER BY model_name ASC, version ASC, sv_compat.sqlite_datetime(created_at) ASC NULLS FIRST
+ ORDER BY model_name ASC, version ASC, sv_compat.sqlite_datetime(created_at) ASC NULLS FIRST,
+          candidate_type ASC, updated_at DESC, legacy_rowid ASC
 """.strip()
 
 

@@ -98,7 +98,37 @@ export function navPointerCompareAndSwapGuard(db: D1Database, proof: VerifiedNav
       originalNavComparisonContext(proof).baseline_checksum)
 }
 
-// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+// ── Card #954 (P1 learning Batch 2): PG-native SQL & guard row locks (additive; D1 unchanged) ──
+//
+// F4a (SPEC concurrency rule #3): `buildNavPointerCompareAndSwapGuardPgSql` reads
+// `learning.active8_ensemble_pointer_v1` (singleton_id=1) AND `learning.model_champion_pointers`
+// (own owner + `l4_alpha_ev`). Because `model_artifact_registry.py`'s `active8_bundle_promotion`
+// takes a different advisory lock (`learning:active8_bundle_promotion`), ALL 3 callers of this
+// guard — `worker/src/lib/opbNavPublication.ts` (954 Batch 1),
+// `worker/src/lib/strategyAtomicNavAdoption.ts` (954 Batch 1), and
+// `worker/src/lib/strategyRouteNavAdoption.ts` (954 Batch 1) — MUST execute, in this exact order
+// inside the READ COMMITTED transaction BEFORE `buildNavPointerCompareAndSwapGuardPgSql`:
+//   1. PAIRED_NAV_PROMOTION_GUARD_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. PAIRED_NAV_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL (locks active8 pointer FOR SHARE)
+//   3. PAIRED_NAV_PROMOTION_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL (locks owner + l4_alpha_ev
+//      rows in ascending `model_name` order FOR SHARE)
+//   4. buildNavPointerCompareAndSwapGuardPgSql(...)
+export const PAIRED_NAV_PROMOTION_GUARD_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAIRED_NAV_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL = `
+SELECT singleton_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   FOR SHARE
+`.trim()
+
+export const PAIRED_NAV_PROMOTION_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL = `
+SELECT model_name
+  FROM learning.model_champion_pointers
+ WHERE model_name IN ($1, 'l4_alpha_ev')
+ ORDER BY model_name ASC
+   FOR SHARE
+`.trim()
 
 export const PAIRED_NAV_PROMOTION_L4_DEPENDENCY_PG_SQL = `
 SELECT p.champion_artifact_id

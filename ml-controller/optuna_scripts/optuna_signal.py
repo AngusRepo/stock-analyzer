@@ -348,6 +348,9 @@ SELECT id, account_id, symbol, name, side, shares, price, commission, tax,
  LIMIT 500
 """.strip()
 
+# Deterministic PG tie-breaker (`id ASC`) when `generated_at` ties.
+# Note: SQLite's `idx_pred_model_verified_date` index scan visits tied `generated_at` rows
+# in `verified_at ASC, prediction_date ASC, id ASC` order; PG uses deterministic `id ASC`.
 OPTUNA_SIGNAL_PREDICTIONS_PG_SQL = """
 SELECT stock_id, generated_at, direction_accuracy AS confidence,
        signal_raw, forecast_data

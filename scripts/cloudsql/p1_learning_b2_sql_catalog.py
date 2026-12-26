@@ -104,6 +104,21 @@ DESIGN_CHANGE_REQUIRED_STATEMENTS: dict[str, dict[str, str]] = {
 # F1 ratchet: ANY non-domain SQL in 954-b2 files must be explicitly allowlisted here.
 B2_NON_DOMAIN_ALLOWLIST: tuple[dict[str, str], ...] = ()
 
+# F6: Explicit registry of runtime DDL / PRAGMA schema-ensure functions in 954-b2 and their
+# PG16-native schema-verification counterparts (skip runtime DDL on PG; domain DDL owns schema).
+B2_RUNTIME_DDL_AND_PRAGMA_STATEMENTS: dict[str, dict[str, str]] = {
+    "worker/src/lib/strategyLearning.ts::createStrategyLearningTables": {
+        "d1_mechanism": "sqlite_master + pragma_table_info(?) + runtime CREATE TABLE / ALTER TABLE",
+        "pg_counterpart": "verifyStrategyLearningPgSchema (pg_catalog.pg_class + information_schema.columns; zero runtime DDL)",
+        "pg_sql_symbols": "buildStrategyLearningSchemaObjectsPgSql, buildStrategyLearningPgColumnsCheckSql",
+    },
+    "worker/src/lib/strategyProductionPolicyStore.ts::ensureStrategyProductionPolicyHistoryTable": {
+        "d1_mechanism": "runtime CREATE TABLE IF NOT EXISTS + CREATE INDEX IF NOT EXISTS",
+        "pg_counterpart": "ensureStrategyProductionPolicyHistoryTablePg (pg_catalog.pg_class check for table + cutoff index; zero runtime DDL)",
+        "pg_sql_symbols": "STRATEGY_PRODUCTION_POLICY_PG_SCHEMA_CHECK_SQL",
+    },
+}
+
 
 @dataclass(frozen=True)
 class B2DualSql:
@@ -726,6 +741,108 @@ def _build_all_pg_sql_resolvers(
     return py_envs, ts_data
 
 
+def _extract_reward_source_pair(
+    sl_src: str,
+    sl_consts: dict[str, str],
+    raw_d1_sql: str,
+    *,
+    has_canonical_run_ids: bool,
+    has_start: bool,
+    has_end: bool,
+    pass_mode: str,
+) -> tuple[str, str]:
+    """Extract base D1 & PG clauses directly from listStrategyRewardSourceRows & buildStrategyRewardSourceRowsPgSql."""
+    d1_fn = _extract_ts_function_body(sl_src, "listStrategyRewardSourceRows")
+    pg_fn = _extract_ts_function_body(sl_src, "buildStrategyRewardSourceRowsPgSql")
+
+    def _parse_array_items(fn_body: str, header_re: str) -> list[str]:
+        m = re.search(header_re, fn_body)
+        if not m:
+            raise ValueError(f"Could not find clauses array matching {header_re}")
+        pos = m.end()
+        items: list[str] = []
+        while pos < len(fn_body):
+            while pos < len(fn_body) and fn_body[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= len(fn_body) or fn_body[pos] == "]":
+                break
+            if fn_body[pos] in ("'", '"', "`"):
+                lit, pos = _scan_ts_string_literal(fn_body, pos)
+                items.append(lit)
+            else:
+                pos += 1
+        return items
+
+    d1_base = _parse_array_items(d1_fn, r"const\s+clauses\s*=\s*\[")
+    pg_base = _parse_array_items(pg_fn, r"const\s+clauses\s*:\s*string\[\]\s*=\s*\[")
+    d1_base = [
+        it.replace(
+            "${SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS.map(() => '?').join(',')}", "?,?"
+        ).replace("${formalLabelerPlaceholders}", "?,?,?,?")
+        for it in d1_base
+    ]
+    pg_base = [
+        _resolve_ts_template(
+            it,
+            {
+                "refPlaceholders": "$1, $2",
+                "labPlaceholders": "$3, $4, $5, $6",
+                "pCursorDate": "$7",
+                "pCursorStrat": "$8",
+                "pCursorSym": "$9",
+                "pCursorVer": "$10",
+            },
+        )
+        for it in pg_base
+    ]
+    idx = 11
+    if has_canonical_run_ids:
+        if pass_mode == "single":
+            d1_base.extend(["m.producer_run_id = ?", "r.producer_run_id = ?"])
+            pg_base.extend([f"m.producer_run_id = ${idx}", f"r.producer_run_id = ${idx + 1}"])
+            idx += 2
+        else:
+            d1_base.append("EXISTS (SELECT 1 FROM json_each(?) h WHERE h.key=m.signal_date AND h.value=m.producer_run_id)")
+            pg_base.append(
+                f"EXISTS (SELECT 1 FROM jsonb_each_text(${idx}::jsonb) AS h(key, value) WHERE h.key = m.signal_date AND h.value = m.producer_run_id)"
+            )
+            idx += 1
+    else:
+        d1_base.append(
+            "EXISTS (SELECT 1 FROM canonical_run_heads h WHERE h.logical_run_key = 'screener:' || m.signal_date || ':TW:production:market_screener' AND h.run_id = m.producer_run_id)"
+        )
+        pg_base.append(
+            "EXISTS (SELECT 1 FROM ops.canonical_run_heads h WHERE h.logical_run_key = 'screener:' || m.signal_date || ':TW:production:market_screener' AND h.run_id = m.producer_run_id)"
+        )
+    if has_start:
+        d1_base.append("m.signal_date >= ?")
+        pg_base.append(f"m.signal_date >= ${idx}")
+        idx += 1
+    if has_end:
+        d1_base.extend(["m.signal_date <= ?", "l.outcome_known_date IS NOT NULL", "l.outcome_known_date <= ?"])
+        pg_base.extend(
+            [f"m.signal_date <= ${idx}", "l.outcome_known_date IS NOT NULL", f"l.outcome_known_date <= ${idx + 1}"]
+        )
+        idx += 2
+    if pass_mode == "single":
+        d1_base.extend(["m.signal_date = ?", "r.signal_date = ?"])
+        pg_base.extend([f"m.signal_date = ${idx}", f"r.signal_date = ${idx + 1}"])
+        idx += 2
+    elif pass_mode == "range":
+        d1_base.extend(["m.signal_date BETWEEN ? AND ?", "r.signal_date BETWEEN ? AND ?"])
+        pg_base.extend(
+            [f"m.signal_date BETWEEN ${idx} AND ${idx + 1}", f"r.signal_date BETWEEN ${idx + 2} AND ${idx + 3}"]
+        )
+        idx += 4
+    p_limit = f"${idx}"
+    d1_sql = raw_d1_sql.replace("${clauses.join(' AND ')}", " AND ".join(d1_base)).strip()
+    pg_tmpl = _extract_last_return_template(pg_fn)
+    pg_sql = _resolve_ts_template(pg_tmpl, {**sl_consts, "pLimit": p_limit}).replace(
+        "${clauses.join(' AND ')}", " AND ".join(pg_base)
+    ).strip()
+    return d1_sql, pg_sql
+
+
 def load_all_b2_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B2DualSql]:
     """Load ALL 162 pending inventory SQL statements for Batch `954-b2`."""
     tables_by_domain, domains_by_table = inv.load_all_domain_tables(repo_root)
@@ -1184,8 +1301,8 @@ def load_all_b2_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B2DualSql]:
         d1_override=raw_d1("market:read:ca43c78b6f0ec8b2").replace("${placeholders}", "?,?"),
     )
     sem_bf_pg = c["STRATEGY_EVIDENCE_BACKFILL_CANDIDATE_DATES_PG_SQL"].replace(
-        "${STRATEGY_EVIDENCE_HORIZON_DAYS.join(', ')}",
-        ", ".join(re.findall(r"\d+", frags["price_horizon.evidence_horizon_values"])),
+        "${STRATEGY_EVIDENCE_HORIZON_DAYS.map((d) => `(${d})`).join(', ')}",
+        ", ".join(f"({h})" for h in re.findall(r"\d+", frags["price_horizon.evidence_horizon_values"])),
     )
     sem_bf_d1 = raw_d1("learning:read:79455e730aa166da").replace(
         "${STRATEGY_EVIDENCE_HORIZON_DAYS.map((horizon) => `(${horizon})`).join(',')}",
@@ -1328,87 +1445,20 @@ def load_all_b2_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B2DualSql]:
     add("learning:read:4d070d148d5c709b", "STRATEGY_LEARNING_HEADS_AGGREGATE_PG_SQL", c["STRATEGY_LEARNING_HEADS_AGGREGATE_PG_SQL"])
     add("learning:write:e76cfc64eff507af", "STRATEGY_LEARNING_HEADS_UPSERT_PG_SQL", c["STRATEGY_LEARNING_HEADS_UPSERT_PG_SQL"])
     # 22-24. reward source & ledger
-    add("learning:read:1a922dd9104258cc", "STRATEGY_REWARD_SOURCE_READY_RUNS_PG_SQL", c["STRATEGY_REWARD_SOURCE_READY_RUNS_PG_SQL"])
-    # Extract base D1 & PG clauses directly from listStrategyRewardSourceRows & buildStrategyRewardSourceRowsPgSql
-    def _extract_reward_source_pair(
-        *, has_canonical_run_ids: bool, has_start: bool, has_end: bool, pass_mode: str
-    ) -> tuple[str, str]:
-        d1_fn = _extract_ts_function_body(src, "listStrategyRewardSourceRows")
-        pg_fn = _extract_ts_function_body(src, "buildStrategyRewardSourceRowsPgSql")
-
-        def _parse_array_items(fn_body: str, header_re: str) -> list[str]:
-            m = re.search(header_re, fn_body)
-            if not m:
-                raise ValueError(f"Could not find clauses array matching {header_re}")
-            pos = m.end()
-            items: list[str] = []
-            while pos < len(fn_body):
-                while pos < len(fn_body) and fn_body[pos] in " \t\r\n,":
-                    pos += 1
-                if pos >= len(fn_body) or fn_body[pos] == "]":
-                    break
-                if fn_body[pos] in ("'", '"', "`"):
-                    lit, pos = _scan_ts_string_literal(fn_body, pos)
-                    items.append(lit)
-                else:
-                    pos += 1
-            return items
-
-        d1_base = _parse_array_items(d1_fn, r"const\s+clauses\s*=\s*\[")
-        pg_base = _parse_array_items(pg_fn, r"const\s+clauses\s*:\s*string\[\]\s*=\s*\[")
-        d1_base = [
-            it.replace(
-                "${SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS.map(() => '?').join(',')}", "?,?"
-            ).replace("${formalLabelerPlaceholders}", "?,?,?,?")
-            for it in d1_base
-        ]
-        pg_base = [
-            _resolve_ts_template(
-                it,
-                {
-                    "refPlaceholders": "$1, $2",
-                    "labPlaceholders": "$3, $4, $5, $6",
-                    "pCursorDate": "$7",
-                    "pCursorStrat": "$8",
-                    "pCursorSym": "$9",
-                    "pCursorVer": "$10",
-                },
-            )
-            for it in pg_base
-        ]
-        idx = 11
-        if has_canonical_run_ids:
-            d1_base.append("EXISTS (SELECT 1 FROM json_each(?) h WHERE h.key=m.signal_date AND h.value=m.producer_run_id)")
-            pg_base.append(f"EXISTS (SELECT 1 FROM jsonb_each_text(${idx}::jsonb) AS h(key, value) WHERE h.key = m.signal_date AND h.value = m.producer_run_id)")
-            idx += 1
-        else:
-            d1_base.append("EXISTS (SELECT 1 FROM canonical_run_heads h WHERE h.logical_run_key = 'screener:' || m.signal_date || ':TW:production:market_screener' AND h.run_id = m.producer_run_id)")
-            pg_base.append("EXISTS (SELECT 1 FROM ops.canonical_run_heads h WHERE h.logical_run_key = 'screener:' || m.signal_date || ':TW:production:market_screener' AND h.run_id = m.producer_run_id)")
-        if has_start:
-            d1_base.append("m.signal_date >= ?")
-            pg_base.append(f"m.signal_date >= ${idx}")
-            idx += 1
-        if has_end:
-            d1_base.extend(["m.signal_date <= ?", "l.outcome_known_date IS NOT NULL", "l.outcome_known_date <= ?"])
-            pg_base.extend([f"m.signal_date <= ${idx}", "l.outcome_known_date IS NOT NULL", f"l.outcome_known_date <= ${idx + 1}"])
-            idx += 2
-        if pass_mode == "single":
-            d1_base.extend(["m.signal_date = ?", "r.signal_date = ?"])
-            pg_base.extend([f"m.signal_date = ${idx}", f"r.signal_date = ${idx + 1}"])
-            idx += 2
-        elif pass_mode == "range":
-            d1_base.extend(["m.signal_date BETWEEN ? AND ?", "r.signal_date BETWEEN ? AND ?"])
-            pg_base.extend([f"m.signal_date BETWEEN ${idx} AND ${idx + 1}", f"r.signal_date BETWEEN ${idx + 2} AND ${idx + 3}"])
-            idx += 4
-        p_limit = f"${idx}"
-        d1_sql = raw_d1("learning:read:e30641d69546b233").replace("${clauses.join(' AND ')}", " AND ".join(d1_base))
-        pg_sql = sl_fn("buildStrategyRewardSourceRowsPgSql", {"pLimit": p_limit}).replace(
-            "${clauses.join(' AND ')}", " AND ".join(pg_base)
-        )
-        return d1_sql, pg_sql
-
+    add(
+        "learning:read:99612e6efef7b39a",
+        "buildStrategyRewardSourceReadyRunsPgSql(2)",
+        sl_fn("buildStrategyRewardSourceReadyRunsPgSql", {"placeholders": "$1, $2"}),
+        d1_override=raw_d1("learning:read:99612e6efef7b39a").replace("${placeholders}", "?,?"),
+    )
     rs_d1_canon, rs_pg_canon = _extract_reward_source_pair(
-        has_canonical_run_ids=True, has_start=True, has_end=True, pass_mode="single"
+        src,
+        c,
+        raw_d1("learning:read:e30641d69546b233"),
+        has_canonical_run_ids=True,
+        has_start=True,
+        has_end=True,
+        pass_mode="single",
     )
     add(
         "learning:read:e30641d69546b233",
@@ -1823,18 +1873,81 @@ def load_b2_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, B2DualS
         dynamic=True,
     )
 
+    # 14-15. F3: strategyLearning.ts reward-source 90-ID ready-run chunk & multi-day range pass
+    variants["learning:variant:strategy_reward_source_ready_runs_90"] = B2DualSql(
+        statement_key="learning:variant:strategy_reward_source_ready_runs_90",
+        domain="learning",
+        file="worker/src/lib/strategyLearning.ts",
+        function="listStrategyRewardSourceRows",
+        symbol="buildStrategyRewardSourceReadyRunsPgSql(90)",
+        direction="read",
+        d1_sql=sl_inv["learning:read:99612e6efef7b39a"]["raw_sql"]
+        .replace("${placeholders}", ",".join("?" for _ in range(90)))
+        .strip(),
+        pg_sql=sl_fn(
+            "buildStrategyRewardSourceReadyRunsPgSql",
+            {"placeholders": ", ".join(f"${i}" for i in range(1, 91))},
+        ),
+        dynamic=True,
+    )
+    rs_d1_range, rs_pg_range = _extract_reward_source_pair(
+        sl_src,
+        sl_c,
+        sl_inv["learning:read:e30641d69546b233"]["raw_sql"].strip(),
+        has_canonical_run_ids=True,
+        has_start=True,
+        has_end=True,
+        pass_mode="range",
+    )
+    variants["learning:variant:strategy_reward_source_rows_range"] = B2DualSql(
+        statement_key="learning:variant:strategy_reward_source_rows_range",
+        domain="learning",
+        file="worker/src/lib/strategyLearning.ts",
+        function="listStrategyRewardSourceRows",
+        symbol="buildStrategyRewardSourceRowsPgSql({hasCanonicalRunIds:true, hasStartDate:true, hasEndDate:true, passDateMode:'range'})",
+        direction="read",
+        d1_sql=rs_d1_range,
+        pg_sql=rs_pg_range,
+        dynamic=True,
+    )
+
+    # 16-17. F6: PG16 runtime schema verification SQL (counterparts to pragma_table_info & runtime CREATE TABLE)
+    variants["system_meta:variant:strategy_learning_pg_columns_check"] = B2DualSql(
+        statement_key="system_meta:variant:strategy_learning_pg_columns_check",
+        domain="system_meta",
+        file="worker/src/lib/strategyLearning.ts",
+        function="verifyStrategyLearningPgSchema",
+        symbol="buildStrategyLearningPgColumnsCheckSql(1)",
+        direction="read",
+        d1_sql="SELECT 'strategy_decision_log' AS table_name, name FROM pragma_table_info(?) ORDER BY cid ASC",
+        pg_sql=sl_fn("buildStrategyLearningPgColumnsCheckSql", {"placeholders": "$1"}),
+        dynamic=True,
+    )
+    variants["system_meta:variant:strategy_production_policy_pg_schema_check"] = B2DualSql(
+        statement_key="system_meta:variant:strategy_production_policy_pg_schema_check",
+        domain="system_meta",
+        file="worker/src/lib/strategyProductionPolicyStore.ts",
+        function="ensureStrategyProductionPolicyHistoryTablePg",
+        symbol="STRATEGY_PRODUCTION_POLICY_PG_SCHEMA_CHECK_SQL",
+        direction="read",
+        d1_sql="SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name IN (?, ?)",
+        pg_sql=spps_c["STRATEGY_PRODUCTION_POLICY_PG_SCHEMA_CHECK_SQL"].strip(),
+        dynamic=False,
+    )
+
     return variants
 
 
 # ---------------------------------------------------------------------------
-# 7. Standalone PG lock SQLs (4 lock_timeout + 5 advisory locks = 9 exports)
+# 7. Standalone PG lock SQLs (5 lock_timeout + 6 advisory locks + 2 FOR SHARE = 13 exports)
 # ---------------------------------------------------------------------------
 
 def load_b2_lock_sql(repo_root: Path = REPO_ROOT) -> dict[str, str]:
-    """Return every standalone PG lock_timeout and advisory-lock SQL constant exported in 954-b2."""
+    """Return every standalone PG lock_timeout, advisory-lock, and FOR SHARE SQL constant exported in 954-b2."""
     frags = extract_b2_source_fragments(repo_root)
     py_envs, ts_data = _build_all_pg_sql_resolvers(repo_root, frags)
     cfe_env = py_envs["ml-controller/services/expected_return_candidate_forward_evaluator.py"]
+    pnpc_c, _ = ts_data["worker/src/lib/pairedNavPromotionContext.ts"]
     sem_c, _ = ts_data["worker/src/lib/strategyEvidenceMetrics.ts"]
     spps_c, _ = ts_data["worker/src/lib/strategyProductionPolicyStore.ts"]
     sl_c, _ = ts_data["worker/src/lib/strategyLearning.ts"]
@@ -1842,6 +1955,9 @@ def load_b2_lock_sql(repo_root: Path = REPO_ROOT) -> dict[str, str]:
     return {
         "candidate_forward.lock_timeout": cfe_env["CANDIDATE_FORWARD_LOCK_TIMEOUT_PG_SQL"].strip(),
         "candidate_forward.lock_owner": cfe_env["CANDIDATE_FORWARD_LOCK_OWNER_PG_SQL"].strip(),
+        "paired_nav_guard.lock_timeout": pnpc_c["PAIRED_NAV_PROMOTION_GUARD_LOCK_TIMEOUT_PG_SQL"].strip(),
+        "paired_nav_guard.lock_active8_for_share": pnpc_c["PAIRED_NAV_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL"].strip(),
+        "paired_nav_guard.lock_champions_for_share": pnpc_c["PAIRED_NAV_PROMOTION_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"].strip(),
         "strategy_evidence.lock_timeout": sem_c["STRATEGY_EVIDENCE_METRICS_LOCK_TIMEOUT_PG_SQL"].strip(),
         "strategy_evidence.lock_snapshot": sem_c["STRATEGY_EVIDENCE_METRICS_LOCK_SNAPSHOT_PG_SQL"].strip(),
         "production_policy.lock_timeout": spps_c["STRATEGY_PRODUCTION_POLICY_LOCK_TIMEOUT_PG_SQL"].strip(),
@@ -1862,6 +1978,11 @@ def build_b2_sha_lock_entries(repo_root: Path = REPO_ROOT) -> dict[str, tuple[st
         entries[k] = (spec.d1_sql, spec.pg_sql)
     for k, lock_sql in sorted(load_b2_lock_sql(repo_root).items()):
         entries[f"lock:{k}"] = ("-- pg_only_lock --", lock_sql)
+    json_patch_mig = repo_root / "scripts/cloudsql/pg_migrations/sv_compat/0002_add_sqlite_json_patch.sql"
+    entries["compat:0002_add_sqlite_json_patch"] = (
+        "-- sqlite_builtin_json_patch --",
+        json_patch_mig.read_text(encoding="utf-8").strip(),
+    )
     return entries
 
 

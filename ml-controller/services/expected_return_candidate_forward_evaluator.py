@@ -1166,9 +1166,13 @@ def candidate_forward_frontier(evaluation: dict[str, Any], *,
 
 _PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 
-# Unified 64-bit advisory lock shared with opbNavPublication.ts, opbNavRetirement.ts,
-# and model_artifact_registry.py to serialize model_artifact_registry CAS updates against
-# concurrent champion pointer promotions on the same model_name.
+# Unified 64-bit advisory lock (`learning:model_champion_pointer:<model_name>`) shared across:
+#   - ml-controller/services/expected_return_candidate_forward_evaluator.py (954-b2)
+#   - ml-controller/services/model_artifact_registry.py (954 Batch 1)
+#   - worker/src/lib/opbNavPublication.ts (954 Batch 1)
+#   - worker/src/lib/opbNavRetirement.ts (954 Batch 1)
+#   - worker/src/lib/expectedReturnServingRegistry.ts (954-b6)
+# Serializes model_artifact_registry CAS updates against concurrent champion pointer promotions.
 CANDIDATE_FORWARD_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 CANDIDATE_FORWARD_LOCK_OWNER_PG_SQL = (
     "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"

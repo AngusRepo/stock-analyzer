@@ -14,9 +14,12 @@ instance. Fails closed if unset.
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import http.server
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -205,7 +208,7 @@ COVERED_STATEMENT_KEYS: frozenset[str] = frozenset(
         "learning:write:4c7ba22ac4cebfc6",
         "learning:read:4d070d148d5c709b",
         "learning:write:e76cfc64eff507af",
-        "learning:read:1a922dd9104258cc",
+        "learning:read:99612e6efef7b39a",
         "learning:read:e30641d69546b233",
         "learning:write:4cd96675d3af33b8",
         "learning:read:ff69ede239dded3b",
@@ -275,25 +278,18 @@ def _h64(ch: str) -> str:
     return (ch * 64)[:64]
 
 
-def _apply_pr911_sv_compat(pg_conn: Any) -> None:
-    """Apply PR #911 (`sv_compat.sqlite_date` / `sqlite_datetime` precision fix) on ephemeral PG16."""
-    local_mig = REPO_ROOT / "scripts/cloudsql/pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql"
-    sql = ""
-    if local_mig.exists():
-        sql = local_mig.read_text(encoding="utf-8")
-    else:
-        proc = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "show", "origin/main:scripts/cloudsql/pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            sql = proc.stdout
-    if sql:
-        with pg_conn.cursor() as cur:
-            cur.execute(sql)
-        pg_conn.commit()
+def _apply_sv_compat_migrations(pg_conn: Any) -> None:
+    """Apply sv_compat migrations (PR #911 date/datetime precision + F1 RFC 7396 json_patch) on ephemeral PG16."""
+    mig_dir = REPO_ROOT / "scripts/cloudsql/pg_migrations/sv_compat"
+    migs = sorted(mig_dir.glob("*.sql")) if mig_dir.exists() else []
+    assert any(p.name.startswith("0001_") for p in migs), "Missing sv_compat 0001 precision migration"
+    assert any(p.name.startswith("0002_") for p in migs), "Missing sv_compat 0002 json_patch migration"
+    for mig in migs:
+        sql = mig.read_text(encoding="utf-8")
+        if sql.strip():
+            with pg_conn.cursor() as cur:
+                cur.execute(sql)
+            pg_conn.commit()
 
 
 def _bootstrap_all_five_domains(pg_conn: Any) -> sqlite3.Connection:
@@ -306,7 +302,7 @@ def _bootstrap_all_five_domains(pg_conn: Any) -> sqlite3.Connection:
         # Apply same domain DDL into combined SQLite DB (ignore duplicate IF NOT EXISTS canary)
         ddl = (REPO_ROOT / f"worker/domain-schemas/{dom}.sql").read_text(encoding="utf-8")
         scon.executescript(ddl)
-    _apply_pr911_sv_compat(pg_conn)
+    _apply_sv_compat_migrations(pg_conn)
     return scon
 
 
@@ -435,9 +431,11 @@ def _seed_all_fixtures(scon: sqlite3.Connection, pg_conn: Any) -> dict[str, Any]
         {"run_id": "run-20261218", "date": "2026-12-18", "status": "success", "universe_count": 100, "candidate_count": 20, "final_count": 2, "emerging_count": 0},
     ])
     _seed_rows(scon, pg_conn, "ops", "screener_funnel_items", [
-        {"id": 1, "run_id": "run-20261218", "date": "2026-12-18", "symbol": "2330", "name": "TSMC", "stage": "scoring", "decision": "pass", "reason_code": "ok", "score_before": 80.0, "score_after": 88.5, "rank": 1, "evidence": '{"k":"v1"}'},
-        {"id": 2, "run_id": "run-20261218", "date": "2026-12-18", "symbol": "2330", "name": "TSMC", "stage": "final_selection", "decision": "pass", "reason_code": "ok", "score_before": 88.5, "score_after": 88.5, "rank": 1, "evidence": '{"k":"v2"}'},
-        {"id": 3, "run_id": "run-20261218", "date": "2026-12-18", "symbol": "2317", "name": "HonHai", "stage": "layer1_strategy_breadth_gate", "decision": "pass", "reason_code": "ok", "score_before": 72.0, "score_after": 76.0, "rank": 2, "evidence": '{"k":"v3"}'},
+        {"id": 1, "run_id": "run-20261218", "date": "2026-12-18", "symbol": "2330", "name": "TSMC", "stage": "scoring", "decision": "pass", "reason_code": "ok", "score_before": 80.0, "score_after": 88.5, "rank": 1, "evidence": '{"k":"v1"}', "created_at": "2026-12-18 16:00:00"},
+        {"id": 2, "run_id": "run-20261218", "date": "2026-12-18", "symbol": "2330", "name": "TSMC", "stage": "final_selection", "decision": "pass", "reason_code": "ok", "score_before": 88.5, "score_after": 88.5, "rank": 1, "evidence": '{"k":"v2"}', "created_at": "2026-12-18 16:00:00"},
+        {"id": 3, "run_id": "run-20261218", "date": "2026-12-18", "symbol": "2317", "name": "HonHai", "stage": "layer1_strategy_breadth_gate", "decision": "pass", "reason_code": "ok", "score_before": 72.0, "score_after": 76.0, "rank": 2, "evidence": '{"k":"v3"}', "created_at": "2026-12-18 16:00:00"},
+        # F2 tie row for (run_id, symbol='2330') at stage='final_selection', rank=1, same created_at, higher id=4
+        {"id": 4, "run_id": "run-20261218", "date": "2026-12-18", "symbol": "2330", "name": "TSMC", "stage": "final_selection", "decision": "pass", "reason_code": "ok_tie", "score_before": 88.5, "score_after": 88.5, "rank": 1, "evidence": '{"k":"v4_tie"}', "created_at": "2026-12-18 16:00:00"},
     ])
     _seed_rows(scon, pg_conn, "ops", "run_artifacts", [
         {
@@ -549,6 +547,32 @@ def _seed_all_fixtures(scon: sqlite3.Connection, pg_conn: Any) -> dict[str, Any]
             "verified_at": "2026-12-22 14:00:00",
             "forecast_data": json.dumps({"model_signal": {"model_version": "ens-v1-tie"}}),
         },
+        # F2 same-day per-model ties on (stock_id=101, model_name='LightGBM', prediction_date='2026-12-18')
+        {
+            "id": 7, "stock_id": 101, "model_name": "LightGBM", "generated_at": "2026-12-18 08:20:00",
+            "prediction_date": "2026-12-18", "direction_accuracy": 0.61, "signal_raw": "HOLD",
+            "trade_signal": "hold", "actual_return_pct": 0.010, "verified_at": "2026-12-22 14:00:00",
+            "forecast_data": json.dumps({"model_signal": {"model_version": "lgb-early"}}),
+        },
+        {
+            "id": 8, "stock_id": 101, "model_name": "LightGBM", "generated_at": "2026-12-18 08:40:00",
+            "prediction_date": "2026-12-18", "direction_accuracy": 0.73, "signal_raw": "BUY",
+            "trade_signal": "buy", "actual_return_pct": 0.022, "verified_at": "2026-12-22 14:00:00",
+            "forecast_data": json.dumps({"model_signal": {"model_version": "lgb-late-id8"}}),
+        },
+        {
+            "id": 9, "stock_id": 101, "model_name": "LightGBM", "generated_at": "2026-12-18 08:40:00",
+            "prediction_date": "2026-12-18", "direction_accuracy": 0.79, "signal_raw": "STRONG_BUY",
+            "trade_signal": "buy", "actual_return_pct": 0.031, "verified_at": "2026-12-22 14:00:00",
+            "forecast_data": json.dumps({"model_signal": {"model_version": "lgb-late-id9"}}),
+        },
+        # S4 case-insensitive NOT ILIKE '%::challenger' check (uppercase CHALLENGER must be excluded)
+        {
+            "id": 10, "stock_id": 101, "model_name": "LightGBM::CHALLENGER", "generated_at": "2026-12-18 08:50:00",
+            "prediction_date": "2026-12-18", "direction_accuracy": 0.99, "signal_raw": "STRONG_BUY",
+            "trade_signal": "buy", "actual_return_pct": 0.099, "verified_at": "2026-12-22 14:00:00",
+            "forecast_data": json.dumps({"model_signal": {"model_version": "lgb-upper-challenger"}}),
+        },
     ])
     _seed_rows(scon, pg_conn, "learning", "allocator_ev_feature_snapshots", [
         {
@@ -607,6 +631,20 @@ def _seed_all_fixtures(scon: sqlite3.Connection, pg_conn: Any) -> dict[str, Any]
             "artifact_id": "art-lgb-1", "model_name": "LightGBM", "version": "v3", "candidate_type": "monthly_release",
             "state": "production", "artifact_path": "r2://models/lgb-v3.bin", "metadata_path": "r2://models/lgb-v3.json",
             "checksum": _h64("1"), "source_run_date": "2026-12-15", "created_at": "2026-12-15 10:00:00",
+            "updated_at": "2026-12-15 10:00:00",
+        },
+        # F2 tied (model_name='LightGBM', version='v3', created_at='2026-12-15 10:00:00') rows with distinct candidate_type/updated_at
+        {
+            "artifact_id": "art-lgb-tie-a", "model_name": "LightGBM", "version": "v3", "candidate_type": "manual_hotfix",
+            "state": "archived", "artifact_path": "r2://models/lgb-v3-a.bin", "metadata_path": "r2://models/lgb-v3-a.json",
+            "checksum": _h64("a"), "source_run_date": "2026-12-15", "created_at": "2026-12-15 10:00:00",
+            "updated_at": "2026-12-15 09:00:00",
+        },
+        {
+            "artifact_id": "art-lgb-tie-b", "model_name": "LightGBM", "version": "v3", "candidate_type": "monthly_release",
+            "state": "archived", "artifact_path": "r2://models/lgb-v3-b.bin", "metadata_path": "r2://models/lgb-v3-b.json",
+            "checksum": _h64("b"), "source_run_date": "2026-12-15", "created_at": "2026-12-15 10:00:00",
+            "updated_at": "2026-12-15 12:00:00",
         },
         {
             "artifact_id": "art-l4-prod", "model_name": "l4_alpha_ev", "version": "v2", "candidate_type": "l4_alpha_ev_refresh",
@@ -1393,8 +1431,15 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_03_strategy_learning_all_70_parity(self) -> None:
-        # 1. system_meta schema object check
+        # 1. system_meta schema object check + F6 PG schema-check variants
         self._run("system_meta:read:d2aafc091275b8f0", ("strategy_spec_registry", "strategy_decision_log"), ordered=False)
+        self._run("system_meta:variant:strategy_learning_pg_columns_check", ("strategy_decision_log",), is_variant=True)
+        self._run(
+            "system_meta:variant:strategy_production_policy_pg_schema_check",
+            ("strategy_production_policy_history_v1", "idx_strategy_production_policy_history_v1_cutoff"),
+            is_variant=True,
+            ordered=False,
+        )
 
         # 2-4. strategy_spec_registry seed/retire writes
         seed_params_1 = ("strat_beta", "v1", "Beta", "active", "quant", "value", "fam_b", "var_b1", "production", "promoted", '["bull"]', "thesis_b", '{"t":1}', '{"p":1}', '{"r":1}', '["s1"]', "seed", "2026-12-18 10:00:00", "2026-12-18 10:00:00")
@@ -1438,7 +1483,12 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
         )
         self._run(
             "learning:write:f9eb0c50db79dea9",
-            ("dec-2454-1", "2026-12-19", "2454", "MediaTek", "strat_alpha", "v1", "active", "momentum", 1, "EVALUABLE", None, "strategy-evaluation-v2", 0, 0.40, "strategy_spec_no_match", '{"k":4}', '{"ok":false}', "2026-12-19 16:05:00", None, None),
+            (
+                "dec-2454-1", "2026-12-19", "2454", "MediaTek", "strat_alpha", "v1", "active", "momentum",
+                1, "EVALUABLE", None, "strategy-evaluation-v2", 0, 0.40, "strategy_spec_no_match", '{"k":4}',
+                '{"old_only":"keep","a":{"p":1,"drop_me":"bye"},"pit_reconstruction":{"canonical_artifact_source":"old-art","prev":42}}',
+                "2026-12-19 16:05:00", None, None,
+            ),
             verify_table="strategy_decision_log",
             case_suffix=":conflict_update",
         )
@@ -1469,8 +1519,13 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
             verify_table="strategy_learning_head",
         )
 
-        # 22-24. reward source & ledger
-        self._run("learning:read:1a922dd9104258cc", (json.dumps(["run-20261218"]),))
+        # 22-24. F3: reward source (chunked IN <= 90 + single-day direct run_id + multi-day range json_each) & ledger
+        self._run("learning:read:99612e6efef7b39a", ("run-20261218", "run-missing"))
+        self._run(
+            "learning:variant:strategy_reward_source_ready_runs_90",
+            ("run-20261218", *[f"run-pad-{i:02d}" for i in range(89)]),
+            is_variant=True,
+        )
         self._run(
             "learning:read:e30641d69546b233",
             (
@@ -1478,11 +1533,27 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
                 self.fx["labeler_v4"], "strategy-labeler-v3-regime-veto-counterfactual-v1",
                 "strategy-labeler-v2-revenue-pit-fuse-v1", self.fx["labeler_recon"],
                 "", "", "", "",
-                json.dumps({"2026-12-18": "run-20261218"}),
+                "run-20261218", "run-20261218",
                 "2026-12-01", "2026-12-31", "2026-12-31",
                 "2026-12-18", "2026-12-18",
                 100,
             ),
+            case_suffix=":single_day",
+        )
+        self._run(
+            "learning:variant:strategy_reward_source_rows_range",
+            (
+                self.fx["ref_contract_v4"], "selection-reference-snapshot-v3",
+                self.fx["labeler_v4"], "strategy-labeler-v3-regime-veto-counterfactual-v1",
+                "strategy-labeler-v2-revenue-pit-fuse-v1", self.fx["labeler_recon"],
+                "", "", "", "",
+                json.dumps({"2026-12-18": "run-20261218"}),
+                "2026-12-01", "2026-12-31", "2026-12-31",
+                "2026-12-18", "2026-12-19", "2026-12-18", "2026-12-19",
+                100,
+            ),
+            is_variant=True,
+            case_suffix=":multi_day_range",
         )
         self._run(
             "learning:write:4cd96675d3af33b8",
@@ -1505,7 +1576,6 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
             ("2026-12-18", "run-20261218", "2330", "2317"),
             ordered=False,
             clock_columns=("created_at",),
-            json_columns=("context_json", "evidence_json"),
             positional_columns=(
                 "decision_id", "date", "symbol", "name", "strategy_id", "strategy_version",
                 "strategy_status", "alpha_bucket", "evaluable", "evaluability_status",
@@ -1514,13 +1584,12 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
                 "context_id", "context_checksum",
             ),
         )
-        # Repair upsert (in filter + between variant)
+        # Repair upsert (in filter + between variant) — S3: exact compact JSON parity (no json_columns relaxation)
         self._run(
             "learning:write:a7ff8d5dae93b236",
             ("2026-12-18", "run-20261218", "2330", "2317"),
             verify_table="strategy_decision_log",
             clock_columns=("created_at",),
-            json_columns=("context_json", "evidence_json"),
             case_suffix=":in_upsert",
         )
         self._run(
@@ -1529,7 +1598,6 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
             is_variant=True,
             verify_table="strategy_decision_log",
             clock_columns=("created_at",),
-            json_columns=("context_json", "evidence_json"),
         )
         self._run("learning:read:281338352aadb845", ("2026-12-18", "run-20261218"))
         self._run("learning:read:6bdea9dd2d6514e3", ("2026-12-18", "run-20261218"))
@@ -1613,12 +1681,22 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
             ("strategy-threshold-margin-affinity-v2", "2026-12-18", "run-20261218"),
             verify_table="selection_reference_snapshots_v1",
         )
-        self._run("learning:read:2c4232e1a73226ab", ("2026-12-18", "run-20261218"), ordered=False, json_columns=("context_json",))
+        self._run("learning:read:2c4232e1a73226ab", ("2026-12-18", "run-20261218"), ordered=False)
+        # F1: RFC 7396 recursive merge preserving nested sibling keys, deleting nested null keys, and rerun idempotency
+        f1_patch = '{"pit_reconstruction":{"canonical_artifact_source":null,"rebuilt":true},"a":{"drop_me":null,"q":2}}'
         self._run(
             "learning:write:ffd47caf6331857a",
-            (1, "EVALUABLE", None, 1, 0.91, "strategy_spec_matched", '{"rebuilt":true}', "2026-12-19", "2454", "strat_alpha", "v1"),
+            (1, "EVALUABLE", None, 1, 0.91, "strategy_spec_matched", f1_patch, "2026-12-19", "2454", "strat_alpha", "v1"),
             verify_table="strategy_decision_log",
-            json_columns=("context_json", "evidence_json"),
+            json_columns=("evidence_json",),
+            case_suffix=":recursive_merge",
+        )
+        self._run(
+            "learning:write:ffd47caf6331857a",
+            (1, "EVALUABLE", None, 1, 0.91, "strategy_spec_matched", f1_patch, "2026-12-19", "2454", "strat_alpha", "v1"),
+            verify_table="strategy_decision_log",
+            json_columns=("evidence_json",),
+            case_suffix=":rerun_idempotent",
         )
         self._run("learning:read:d8a44f1a18458246", ("run-20261218",))
         self._run("learning:read:1d1f4fea7ed19718", (self.fx["labeler_v4"], self.fx["reg_checksum"], self.fx["ref_contract_v4"], "strategy-threshold-margin-affinity-v2", "strategy-threshold-margin-affinity-v2", "2026-12-18", "run-20261218"))
@@ -1834,7 +1912,7 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
         u2.join(timeout=5.0)
         self.assertEqual(mut_errors, [], f"{name} unlocked mutation unexpected errors: {mut_errors}")
 
-    def test_04_two_conn_pg16_race_all_5_advisory_locks(self) -> None:
+    def test_08_two_conn_pg16_race_all_5_advisory_locks(self) -> None:
         # 1. learning:model_champion_pointer:<model> — two different candidate artifacts competing under same model lock
         self._run_two_conn_real_write_race(
             name="model_champion_pointer",
@@ -1905,12 +1983,485 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------
-    # 5. Completeness & SPEC #7 Live SHA-256 Lockfile Verification
+    # 5. F4a: 2-Connection PG16 Race — pairedNavPromotionContext FOR SHARE guard
+    #    vs PR #905's REAL production `active8_bundle_promotion` SQL (NO hand-written SQL)
     # ------------------------------------------------------------------
 
-    def test_99_all_160_statements_and_13_variants_executed_and_sha_locked(self) -> None:
+    @staticmethod
+    def _load_batch1_active8_bundle_opponent_sql() -> dict[str, str]:
+        """Extract PR #905's REAL `MODEL_PROMOTION_LOCK_TIMEOUT_PG_SQL`,
+        `ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL`, and `ACTIVE8_BUNDLE_UPSERT_ENSEMBLE_POINTER_REF_PG_SQL`
+        from local `ml-controller/services/model_artifact_registry.py` (or fallback to
+        `origin/gemini/card-954-p1-learning-batch1` via git show) using AST — ZERO hand-written SQL.
+        """
+        from p1_learning_b2_sql_catalog import _eval_py_expr  # noqa: E402
+
+        rel = "ml-controller/services/model_artifact_registry.py"
+        local_src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+        if "ACTIVE8_BUNDLE_UPSERT_ENSEMBLE_POINTER_REF_PG_SQL" in local_src:
+            src = local_src
+        else:
+            proc = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "show", f"origin/gemini/card-954-p1-learning-batch1:{rel}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            src = proc.stdout
+        tree = ast.parse(src, filename=rel)
+        env: dict[str, Any] = {}
+        wanted = {
+            "_PG_NOW_UTC_EXPR",
+            "MODEL_PROMOTION_LOCK_TIMEOUT_PG_SQL",
+            "ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL",
+            "ACTIVE8_BUNDLE_UPSERT_ENSEMBLE_POINTER_REF_PG_SQL",
+        }
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in wanted:
+                    env[name] = _eval_py_expr(node.value, env)
+        missing = wanted - set(env.keys())
+        if missing:
+            raise AssertionError(f"Failed to extract Batch 1 opponent SQL constants: {sorted(missing)}")
+        return {k: str(v).strip() for k, v in env.items()}
+
+    def test_09_f4a_paired_nav_guard_for_share_race_against_batch1_active8_promotion(self) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        opp = self._load_batch1_active8_bundle_opponent_sql()
+        guard_sql = CATALOG["learning:read:301c078d7c7a5ddf"].pg_sql
+        guard_params = ("ens-prod-1", "cohort-001", _h64("e"), _h64("b"), "l4_alpha_ev", "art-l4-prod", "art-l4-prod", "art-l4-prod", _h64("2"))
+        swap_to_cand_params = ("ens-cand-1", "cohort-001", _h64("f"), _h64("b"), "race_swap", "l4_alpha_ev")
+        restore_to_prod_params = ("ens-prod-1", "cohort-001", _h64("e"), _h64("b"), "init", "l4_alpha_ev")
+
+        def _restore_pointer() -> None:
+            with psycopg.connect(self.pg_dsn) as cr:
+                with psycopg.RawCursor(cr) as cur:
+                    cur.execute(opp["ACTIVE8_BUNDLE_UPSERT_ENSEMBLE_POINTER_REF_PG_SQL"], restore_to_prod_params)
+                cr.commit()
+
+        try:
+            # --- Ordering A->B: Guard acquires FOR SHARE first; Batch 1 active8 pointer swap MUST BLOCK ---
+            a_ready = threading.Event()
+            a_release = threading.Event()
+            b_done = threading.Event()
+            timings: dict[str, float] = {}
+            errs: list[BaseException] = []
+
+            def conn_a_for_share() -> None:
+                try:
+                    with psycopg.connect(self.pg_dsn) as c1:
+                        with psycopg.RawCursor(c1) as cur:
+                            cur.execute(LOCKS["paired_nav_guard.lock_timeout"])
+                            cur.execute(LOCKS["paired_nav_guard.lock_active8_for_share"])
+                            cur.execute(LOCKS["paired_nav_guard.lock_champions_for_share"], ("l4_alpha_ev",))
+                            cur.execute(guard_sql, guard_params)
+                            self.assertEqual(cur.fetchone()[0], 1)
+                        a_ready.set()
+                        a_release.wait(timeout=3.0)
+                        timings["a_commit"] = time.monotonic()
+                        c1.commit()
+                except BaseException as exc:
+                    errs.append(exc)
+                    a_ready.set()
+
+            def conn_b_active8_swap() -> None:
+                try:
+                    a_ready.wait(timeout=3.0)
+                    with psycopg.connect(self.pg_dsn) as c2:
+                        with psycopg.RawCursor(c2) as cur:
+                            cur.execute(opp["MODEL_PROMOTION_LOCK_TIMEOUT_PG_SQL"])
+                            cur.execute(opp["ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL"])
+                            cur.execute(opp["ACTIVE8_BUNDLE_UPSERT_ENSEMBLE_POINTER_REF_PG_SQL"], swap_to_cand_params)
+                            timings["b_swapped"] = time.monotonic()
+                        c2.commit()
+                        b_done.set()
+                except BaseException as exc:
+                    errs.append(exc)
+                    b_done.set()
+
+            t1 = threading.Thread(target=conn_a_for_share)
+            t2 = threading.Thread(target=conn_b_active8_swap)
+            t1.start()
+            t2.start()
+            self.assertTrue(a_ready.wait(timeout=3.0))
+            self.assertFalse(
+                b_done.wait(timeout=0.25),
+                "F4a A->B FAILED: active8_bundle_promotion swapped pointer while guard held FOR SHARE!",
+            )
+            a_release.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+            self.assertEqual(errs, [], f"F4a A->B unexpected errors: {errs}")
+            self.assertTrue(b_done.is_set())
+            self.assertGreaterEqual(timings["b_swapped"], timings["a_commit"] - 0.005)
+            _restore_pointer()
+
+            # --- Ordering B->A: Batch 1 active8 swap runs first; Guard FOR SHARE MUST BLOCK then ABORT ---
+            b_ready = threading.Event()
+            b_release = threading.Event()
+            a_finished = threading.Event()
+            a_aborted: list[BaseException] = []
+            errs_ba: list[BaseException] = []
+            timings_ba: dict[str, float] = {}
+
+            def conn_b_first() -> None:
+                try:
+                    with psycopg.connect(self.pg_dsn) as c1:
+                        with psycopg.RawCursor(c1) as cur:
+                            cur.execute(opp["MODEL_PROMOTION_LOCK_TIMEOUT_PG_SQL"])
+                            cur.execute(opp["ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL"])
+                            cur.execute(opp["ACTIVE8_BUNDLE_UPSERT_ENSEMBLE_POINTER_REF_PG_SQL"], swap_to_cand_params)
+                        b_ready.set()
+                        b_release.wait(timeout=3.0)
+                        timings_ba["b_commit"] = time.monotonic()
+                        c1.commit()
+                except BaseException as exc:
+                    errs_ba.append(exc)
+                    b_ready.set()
+
+            def conn_a_second() -> None:
+                try:
+                    b_ready.wait(timeout=3.0)
+                    with psycopg.connect(self.pg_dsn) as c2:
+                        with psycopg.RawCursor(c2) as cur:
+                            cur.execute(LOCKS["paired_nav_guard.lock_timeout"])
+                            cur.execute(LOCKS["paired_nav_guard.lock_active8_for_share"])
+                            timings_ba["a_acquired_share"] = time.monotonic()
+                            cur.execute(LOCKS["paired_nav_guard.lock_champions_for_share"], ("l4_alpha_ev",))
+                            try:
+                                cur.execute(guard_sql, guard_params)
+                                cur.fetchall()
+                            except psycopg.Error as exc:
+                                a_aborted.append(exc)
+                        c2.rollback()
+                        a_finished.set()
+                except BaseException as exc:
+                    errs_ba.append(exc)
+                    a_finished.set()
+
+            tb1 = threading.Thread(target=conn_b_first)
+            tb2 = threading.Thread(target=conn_a_second)
+            tb1.start()
+            tb2.start()
+            self.assertTrue(b_ready.wait(timeout=3.0))
+            self.assertFalse(
+                a_finished.wait(timeout=0.25),
+                "F4a B->A FAILED: guard FOR SHARE proceeded while active8 swap tx was still open!",
+            )
+            b_release.set()
+            tb1.join(timeout=5.0)
+            tb2.join(timeout=5.0)
+            self.assertEqual(errs_ba, [], f"F4a B->A unexpected errors: {errs_ba}")
+            self.assertTrue(a_finished.is_set())
+            self.assertGreaterEqual(timings_ba["a_acquired_share"], timings_ba["b_commit"] - 0.005)
+            self.assertEqual(
+                len(a_aborted),
+                1,
+                "F4a B->A FAILED: guard should have aborted after active8_bundle_promotion committed a new pointer!",
+            )
+            _restore_pointer()
+
+            # --- Mutation proof: Dropping FOR SHARE lets active8 swap commit while guard tx is still open (RED) ---
+            m_ready = threading.Event()
+            m_release = threading.Event()
+            m_b_committed = threading.Event()
+            m_errs: list[BaseException] = []
+
+            def conn_a_no_for_share() -> None:
+                try:
+                    with psycopg.connect(self.pg_dsn) as c1:
+                        with psycopg.RawCursor(c1) as cur:
+                            cur.execute(guard_sql, guard_params)
+                            self.assertEqual(cur.fetchone()[0], 1)
+                        m_ready.set()
+                        m_release.wait(timeout=3.0)
+                        c1.commit()
+                except BaseException as exc:
+                    m_errs.append(exc)
+                    m_ready.set()
+
+            def conn_b_overlap() -> None:
+                try:
+                    m_ready.wait(timeout=3.0)
+                    with psycopg.connect(self.pg_dsn) as c2:
+                        with psycopg.RawCursor(c2) as cur:
+                            cur.execute(opp["MODEL_PROMOTION_LOCK_TIMEOUT_PG_SQL"])
+                            cur.execute(opp["ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL"])
+                            cur.execute(opp["ACTIVE8_BUNDLE_UPSERT_ENSEMBLE_POINTER_REF_PG_SQL"], swap_to_cand_params)
+                        c2.commit()
+                        m_b_committed.set()
+                except BaseException as exc:
+                    m_errs.append(exc)
+                    m_b_committed.set()
+
+            tm1 = threading.Thread(target=conn_a_no_for_share)
+            tm2 = threading.Thread(target=conn_b_overlap)
+            tm1.start()
+            tm2.start()
+            self.assertTrue(m_ready.wait(timeout=3.0))
+            self.assertTrue(
+                m_b_committed.wait(timeout=0.5),
+                "F4a mutation proof failed: without FOR SHARE, active8 swap should overlap and commit!",
+            )
+            m_release.set()
+            tm1.join(timeout=5.0)
+            tm2.join(timeout=5.0)
+            self.assertEqual(m_errs, [], f"F4a mutation unexpected errors: {m_errs}")
+        finally:
+            _restore_pointer()
+
+    # ------------------------------------------------------------------
+    # 6. F1, F2 (SET enable_indexscan=off + heap perturbation), F5 (EXPLAIN),
+    #    F6 (real TS functions on live PG16), and RED parity mutation proofs
+    # ------------------------------------------------------------------
+
+    def test_04_f1_rfc7396_nested_merge_and_shallow_mutation_red(self) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        # 1. Verify stored nested JSON after test_03's F1 patch + rerun idempotency
+        s_row = self.scon.execute(
+            "SELECT evidence_json FROM strategy_decision_log WHERE date = ? AND symbol = ? AND strategy_id = ? AND strategy_version = ?",
+            ("2026-12-19", "2454", "strat_alpha", "v1"),
+        ).fetchone()
+        with psycopg.RawCursor(self.pg_conn) as cur:
+            cur.execute(
+                "SELECT evidence_json FROM learning.strategy_decision_log WHERE date = $1 AND symbol = $2 AND strategy_id = $3 AND strategy_version = $4",
+                ("2026-12-19", "2454", "strat_alpha", "v1"),
+            )
+            p_row = cur.fetchone()
+        self.assertIsNotNone(s_row)
+        self.assertIsNotNone(p_row)
+        s_ev = json.loads(s_row[0])
+        p_ev = json.loads(p_row[0])
+        self.assertEqual(s_ev, p_ev)
+        self.assertEqual(p_ev["old_only"], "keep")
+        self.assertEqual(p_ev["a"], {"p": 1, "q": 2})
+        self.assertNotIn("drop_me", p_ev["a"])
+        self.assertEqual(p_ev["pit_reconstruction"], {"prev": 42, "rebuilt": True})
+        self.assertNotIn("canonical_artifact_source", p_ev["pit_reconstruction"])
+
+        # 2. Mutation proof: reverting PG SQL to shallow `||` turns the parity comparison itself RED!
+        orig_json = '{"old_only":"keep","a":{"p":1,"drop_me":"bye"},"pit_reconstruction":{"canonical_artifact_source":"old-art","prev":42}}'
+        patch_json = '{"pit_reconstruction":{"canonical_artifact_source":null,"rebuilt":true},"a":{"drop_me":null,"q":2}}'
+        s_patched = self.scon.execute("SELECT json_patch(?, ?)", (orig_json, patch_json)).fetchall()
+        with psycopg.RawCursor(self.pg_conn) as cur:
+            cur.execute("SELECT sv_compat.json_patch($1, $2)", (orig_json, patch_json))
+            p_fixed = cur.fetchall()
+            cur.execute("SELECT ($1::jsonb || $2::jsonb)::text", (orig_json, patch_json))
+            p_shallow = cur.fetchall()
+        rep_ok = compare_result_sets("f1_fixed", ["evidence_json"], s_patched, ["evidence_json"], p_fixed, json_columns=("evidence_json",))
+        self.assertTrue(rep_ok.ok, f"Fixed sv_compat.json_patch must match SQLite json_patch: {rep_ok.to_dict()}")
+        rep_red = compare_result_sets("f1_shallow_mutation", ["evidence_json"], s_patched, ["evidence_json"], p_shallow, json_columns=("evidence_json",))
+        self.assertFalse(rep_red.ok, "F1 mutation proof FAILED: shallow `||` MUST fail parity comparison vs SQLite json_patch!")
+
+    def test_05_f2_all_5_tie_breakers_under_enable_indexscan_off_and_mutation_red(self) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        # Seed a second strategy for (2026-12-18, 2330) so STRATEGY_V5_REBUILD_LOAD_CONTEXTS_PG_SQL has a tie on symbol='2330'
+        _seed_rows(
+            self.scon,
+            self.pg_conn,
+            "learning",
+            "strategy_decision_log",
+            [
+                {
+                    "decision_id": "dec-2330-beta-tie", "date": "2026-12-18", "symbol": "2330", "name": "TSMC",
+                    "strategy_id": "strat_beta", "strategy_version": "v1", "strategy_status": "active",
+                    "alpha_bucket": "value", "matched": 1, "match_score": 0.55, "reason_code": "strategy_spec_matched",
+                    "context_json": '{"k":999,"from":"beta"}', "evidence_json": '{"ok":true}', "context_id": "ctx-2330-1",
+                    "evaluable": 1, "unavailable_reason": None, "evaluation_contract_version": "strategy-evaluation-v2",
+                    "evaluability_status": "EVALUABLE",
+                },
+            ],
+        )
+
+        # Perturb PG heap tuple order via in-place UPDATEs so sequential scans encounter the WRONG tie row first!
+        with self.pg_conn.cursor() as cur:
+            cur.execute("UPDATE learning.strategy_decision_log SET name = name WHERE decision_id = 'dec-2330-1'")
+            cur.execute("UPDATE learning.predictions SET signal_raw = signal_raw WHERE id = 7")
+            cur.execute("UPDATE ops.screener_funnel_items SET name = name WHERE id = 2")
+            cur.execute("UPDATE learning.model_artifact_registry SET state = state WHERE artifact_id = 'art-lgb-1'")
+        self.pg_conn.commit()
+
+        def _run_pg_seqscan(pg_sql: str, params: tuple[Any, ...]) -> tuple[list[str], list[tuple[Any, ...]]]:
+            with psycopg.RawCursor(self.pg_conn) as cur:
+                cur.execute("SET LOCAL enable_indexscan = off")
+                cur.execute("SET LOCAL enable_indexonlyscan = off")
+                cur.execute(pg_sql, params or None)
+                cols = [d.name for d in (cur.description or [])]
+                rows = [tuple(r) for r in cur.fetchall()]
+            self.pg_conn.commit()
+            return cols, rows
+
+        f2_cases: list[tuple[str, tuple[Any, ...], bool]] = [
+            ("learning:read:2c4232e1a73226ab", ("2026-12-18", "run-20261218"), False),
+            ("learning:read:981e112950c1899d", (101, 102, "2026-12-18"), True),
+            ("ops:read:d6dcea962a754f61", ("run-20261218", "2330", "2317"), False),
+            ("multi_domain:read:b6747a22fe55eca9", ("2026-12-18", "2026-12-18", "2026-12-18", 20), True),
+            ("learning:read:eadff91696f80dc4", (), True),
+        ]
+        for key, params, ordered in f2_cases:
+            spec = CATALOG[key]
+            s_cols, s_rows, _ = self.runner._run_sqlite(spec.d1_sql, params)
+            p_cols, p_rows = _run_pg_seqscan(spec.pg_sql, params)
+            rep = compare_result_sets(f"f2_seqscan:{key}", s_cols, s_rows, p_cols, p_rows, ordered=ordered)
+            self.assertTrue(rep.ok, f"F2 enable_indexscan=off parity FAILED for {key}: {json.dumps(rep.to_dict(), indent=2)}")
+            if key == "learning:read:981e112950c1899d":
+                # S4 + F2: verify uppercase LightGBM::CHALLENGER excluded and first (latest) LightGBM row is id=9 (STRONG_BUY)
+                first_by_model: dict[tuple[Any, Any], Any] = {}
+                for r in p_rows:
+                    first_by_model.setdefault((r[0], r[1]), r[2])
+                self.assertEqual(first_by_model[(101, "LightGBM")], "STRONG_BUY")
+                self.assertNotIn((101, "LightGBM::CHALLENGER"), first_by_model)
+
+        # F2 Mutation proof A: flipping strategy_id ASC -> DESC in STRATEGY_V5_REBUILD_LOAD_CONTEXTS_PG_SQL turns parity RED!
+        ctx_spec = CATALOG["learning:read:2c4232e1a73226ab"]
+        s_cols, s_rows, _ = self.runner._run_sqlite(ctx_spec.d1_sql, ("2026-12-18", "run-20261218"))
+        mut_ctx_pg = ctx_spec.pg_sql.replace("d.strategy_id ASC", "d.strategy_id DESC")
+        p_cols, p_rows = _run_pg_seqscan(mut_ctx_pg, ("2026-12-18", "run-20261218"))
+        rep_mut_a = compare_result_sets("f2_mut_ctx", s_cols, s_rows, p_cols, p_rows, ordered=False)
+        self.assertFalse(rep_mut_a.ok, "F2 mutation proof A FAILED: flipping strategy_id DESC must fail parity!")
+
+        # F2 Mutation proof B: dropping generated_at DESC NULLS LAST, id DESC in per-model predictions turns parity RED!
+        pm_spec = CATALOG["learning:read:981e112950c1899d"]
+        s_cols, s_rows, _ = self.runner._run_sqlite(pm_spec.d1_sql, (101, 102, "2026-12-18"))
+        mut_pm_pg = pm_spec.pg_sql.replace("generated_at DESC NULLS LAST, id DESC", "id ASC")
+        p_cols, p_rows = _run_pg_seqscan(mut_pm_pg, (101, 102, "2026-12-18"))
+        rep_mut_b = compare_result_sets("f2_mut_pm", s_cols, s_rows, p_cols, p_rows, ordered=True)
+        self.assertFalse(rep_mut_b.ok, "F2 mutation proof B FAILED: wrong per-model tie-breaker must fail parity!")
+
+    def test_06_f5_backfill_recursive_cte_explain_no_seq_scan(self) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        bf_sql = CATALOG["learning:read:79455e730aa166da"].pg_sql
+        self.assertIn("WITH RECURSIVE", bf_sql, "F5: STRATEGY_EVIDENCE_BACKFILL_CANDIDATE_DATES_PG_SQL must use WITH RECURSIVE")
+
+        # Seed 25,000 synthetic rows (500 dates x 50 symbols) inside a rolled-back transaction, ANALYZE, and inspect EXPLAIN!
+        with psycopg.connect(self.pg_dsn) as c_exp:
+            try:
+                with psycopg.RawCursor(c_exp) as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO learning.canonical_selection_outcomes_v1 (
+                          signal_date, symbol, producer_run_id, horizon_days,
+                          label_schema_version, market_segment, sector,
+                          entry_date, exit_date, outcome_known_date,
+                          gross_return, transaction_cost_bps, absolute_return_net,
+                          benchmark_return_net, benchmark_scope, residual_return_net,
+                          cross_section_rank, adjustment_source, reference_contract_version
+                        )
+                        SELECT to_char(date '2024-01-01' + d, 'YYYY-MM-DD'),
+                               'S' || lpad(s::text, 3, '0'),
+                               'run-syn-' || d,
+                               5,
+                               'v1', 'TWSE', 'Semi',
+                               to_char(date '2024-01-02' + d, 'YYYY-MM-DD'),
+                               to_char(date '2024-01-08' + d, 'YYYY-MM-DD'),
+                               to_char(date '2024-01-08' + d, 'YYYY-MM-DD'),
+                               0.01, 50.0, 0.005, 0.002, 'sector', 0.003, 0.5, 'finlab', 'v4'
+                          FROM generate_series(0, 499) AS d
+                         CROSS JOIN generate_series(1, 50) AS s
+                        ON CONFLICT DO NOTHING
+                        """
+                    )
+                    cur.execute("ANALYZE learning.canonical_selection_outcomes_v1")
+                    cur.execute(
+                        f"EXPLAIN (FORMAT TEXT) {bf_sql}",
+                        ("2026-12-30", "2026-12-30", "authority_bridge", "prod%", 10),
+                    )
+                    plan_lines = [r[0] for r in cur.fetchall()]
+                    plan_text = "\n".join(plan_lines)
+            finally:
+                c_exp.rollback()
+
+        self.assertNotIn(
+            "Seq Scan on canonical_selection_outcomes_v1",
+            plan_text,
+            f"F5 EXPLAIN FAILED — unexpected Seq Scan on canonical_selection_outcomes_v1:\n{plan_text}",
+        )
+
+    def test_07_f6_real_pg_schema_verification_functions(self) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        # 1. Start an ephemeral read-only localhost HTTP bridge over self.pg_conn and execute the REAL
+        #    TypeScript `verifyStrategyLearningPgSchema` & `ensureStrategyProductionPolicyHistoryTablePg`!
+        dsn = self.pg_dsn
+
+        class _PgBridgeHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                sql = str(req["sql"])
+                params = tuple(req.get("params", []))
+                if any(kw in sql.upper() for kw in ("CREATE ", "ALTER ", "DROP ", "INSERT ", "UPDATE ", "DELETE ")):
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b"DDL/DML forbidden in PG schema verifier")
+                    return
+                with psycopg.connect(dsn) as conn:
+                    with psycopg.RawCursor(conn) as cur:
+                        cur.execute(sql, params or None)
+                        cols = [d.name for d in (cur.description or [])]
+                        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+                body = json.dumps({"rows": rows}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        tsx_bin = REPO_ROOT / "worker/node_modules/.bin/tsx"
+        tsx_cmd = str(tsx_bin) if tsx_bin.exists() else shutil.which("tsx")
+        if tsx_cmd:
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PgBridgeHandler)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                env = {**os.environ, "PG_SCHEMA_QUERY_BRIDGE_URL": f"http://127.0.0.1:{port}/query"}
+                proc = subprocess.run(
+                    [tsx_cmd, "worker/src/lib/p1LearningB2PgSchema.test.ts"],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"F6 real TS PG schema test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+                self.assertIn("live PG16 bridge", proc.stdout)
+            finally:
+                server.shutdown()
+                server.server_close()
+        else:
+            # Fallback when worker/node_modules is absent in pure-Python CI: verify all 25 objects + policy objects directly
+            with psycopg.RawCursor(self.pg_conn) as cur:
+                cur.execute(
+                    CATALOG["system_meta:read:d2aafc091275b8f0"].pg_sql,
+                    ("strategy_spec_registry", "strategy_decision_log"),
+                )
+                self.assertEqual(len(cur.fetchall()), 2)
+                cur.execute(
+                    VARIANTS["system_meta:variant:strategy_production_policy_pg_schema_check"].pg_sql,
+                    ("strategy_production_policy_history_v1", "idx_strategy_production_policy_history_v1_cutoff"),
+                )
+                self.assertEqual(len(cur.fetchall()), 2)
+
+    # ------------------------------------------------------------------
+    # 7. Completeness & SPEC #7 Live SHA-256 Lockfile Verification
+    # ------------------------------------------------------------------
+
+    def test_99_all_160_statements_and_17_variants_executed_and_sha_locked(self) -> None:
         self.assertEqual(sorted(set(CATALOG.keys()) - self.executed_keys), [], "Not all 160 catalog statements ran live")
-        self.assertEqual(sorted(set(VARIANTS.keys()) - self.executed_variants), [], "Not all 13 secondary variants ran live")
+        self.assertEqual(sorted(set(VARIANTS.keys()) - self.executed_variants), [], "Not all 17 secondary variants ran live")
         self.assertEqual(self.executed_keys, set(COVERED_STATEMENT_KEYS))
 
         entries = build_b2_sha_lock_entries(REPO_ROOT)

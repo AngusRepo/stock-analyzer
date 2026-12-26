@@ -724,25 +724,22 @@ def test_wei_1226_emergency_manual_sell_blocks_resume_buys_until_shared_alignmen
 
 
 def test_topup_cap_never_sells_unbought_symbol_and_caps_at_broker_minus_open_sells():
-    """Top-up respects has_system_buy AND broker_actual - open_sell_shares."""
+    """CR r4 F3(1): prior-day ROD sell legs do NOT deduct from next-day sellable shares (so
+    next-day top-up sells residual 200 immediately!), while still blocking buys + alerting."""
     w = SharedExecutionWorld({})
     w.buy_500_clean(filled=500, broker_shares=500)
     o = [BUY_500, _order(2, "sell", 500, 100.0)]
     w.run(o, _tw(DAY, "10:01"))
-    # Partial fill of 300 on BO-2 -> broker has 200 left; BO-2 still ACKNOWLEDGED/PARTIALLY_FILLED (200 open) -> topup = 0!
+    # Partial fill of 300 on BO-2 -> broker has 200 left; BO-2 still PARTIALLY_FILLED on DAY (EOD missed).
     w.fill(2, 300, 100.0, "s-part")
     w.broker.holdings["2330"] = 200
-    w.run(o, _tw(NEXT, "09:05"))
-    assert not any(":topup:" in c[0] for c in w.calls), "open sell leg still holds 200 -> topup must NOT oversell"
-
-    # Once EOD close reconciles BO-2 to CANCELLED, open_sell_shares=0 -> next day topup sells exact residual 200!
-    gw = PersistentFinlabExecutionGateway(
-        w.gw_repo, env={"X": "1"}, submission_control=NS(closed_reason=lambda: None)
-    )
-    gw.reconcile_unclosed_legs_after_close(trade_date=DAY)
-    w.run(o, _tw(D3, "09:05"))
+    # Next trading day: prior-day ROD sell is dead -> topup sells residual 200, while new buys are blocked + alerted!
+    o_next = o + [_order(3, "buy", 500, 100.0, symbol="2317", day=NEXT)]
+    w.run(o_next, _tw(NEXT, "09:05"))
     topups = [c for c in w.calls if ":topup:" in c[0]]
-    assert topups == [(f"paper_orders:2:topup:{D3}", "sell", 200)]
+    assert topups == [(f"paper_orders:2:topup:{NEXT}", "sell", 200)]
+    assert not any(c[0] == "paper_orders:3" for c in w.calls), "prior-day unclosed leg must still block new buys"
+    assert any(e == li.PRIOR_DAY_UNRECONCILED_ALERT and d["symbol"] == "2330" for e, d in w.warned)
 
 
 # ---------------------------------------------------------------------------

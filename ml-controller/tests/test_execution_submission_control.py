@@ -1030,7 +1030,11 @@ def test_cr_r3_f1_relay_hard_2s_wall_clock_timeout_cap(mode):
             submission_control=control,
         )
         elapsed = time.monotonic() - t0
-        assert result == {"status": "blocked", "reason": "live_submission_paused:live_submission_control_unavailable"}
+        assert result == {
+            "status": "blocked",
+            "reason": "live_submission_paused:live_submission_control_unavailable",
+            "blocked_before_reservation": True,
+        }
         assert elapsed <= 2.5, f"relay stalled for {elapsed:.2f}s in mode={mode} (must cap at 2.0s)"
         # Because send timed out (failed), accumulated sell count must be preserved for next attempt.
         assert control._alerter._pending_counts.get(("2026-12-26", "live_submission_control_unavailable")) == (0, 1)

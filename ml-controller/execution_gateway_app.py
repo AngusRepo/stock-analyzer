@@ -8,9 +8,10 @@ read or live-submit is enabled, while a fully disabled gateway remains min=0.
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Mapping
 
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -63,8 +64,33 @@ def _verify_service_token(authorization: str | None) -> None:
         raise HTTPException(401, "invalid execution gateway token")
 
 
+logger = logging.getLogger(__name__)
+
+
+def _env_truthy(env: Mapping[str, str], key: str) -> bool:
+    return str(env.get(key) or "").strip().lower() in {"1", "true", "yes", "enabled", "on"}
+
+
+def _should_autostart_gateway(env: Mapping[str, str]) -> bool:
+    """CR r4 F3: start broker login and background reconciliation automatically on gateway
+    startup (without waiting for the first HTTP request) whenever persistent singleton runtime
+    is confirmed and broker read or live submit is enabled."""
+    if str(env.get("EXECUTION_GATEWAY_AUTOSTART") or "1").strip().lower() in {"0", "false", "no", "off", "disabled"}:
+        return False
+    if str(env.get("LIVE_EXECUTION_GATEWAY_MODE") or "") != "persistent_singleton":
+        return False
+    if not (_env_truthy(env, "LIVE_EXECUTION_SINGLE_INSTANCE_CONFIRMED") and _env_truthy(env, "LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED")):
+        return False
+    return _env_truthy(env, "FINLAB_LIVE_SUBMIT_ENABLED") or _env_truthy(env, "LIVE_EXECUTION_SHADOW_BROKER_READ_ENABLED")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if _should_autostart_gateway(os.environ):
+        try:
+            gateway.ensure_started()
+        except Exception:
+            logger.exception("[ExecutionGateway] automatic startup login/reconcile failed")
     yield
     gateway.close()
 

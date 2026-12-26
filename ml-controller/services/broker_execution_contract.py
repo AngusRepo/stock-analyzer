@@ -590,6 +590,13 @@ def reduce_leg_state(
     broker = str(broker_status or "").replace("OrderStatus.", "").replace("Status.", "").upper()
     if status == "FILLED":
         return status
+    if status in {"CANCELLED", "REJECTED"}:
+        # CR r4 F2: CANCELLED and REJECTED are terminal states. Subsequent reconciliations
+        # or late fill callbacks may update filled_shares / average_fill_price and may promote
+        # to FILLED only when filled_shares reaches requested_shares; never revert to open.
+        if requested > 0 and filled_shares >= requested:
+            return "FILLED"
+        return status
     if broker in {"CANCELLED", "CANCELED"}:
         return "CANCELLED"
     if broker in {"FAILED", "REJECTED", "INACTIVE"}:

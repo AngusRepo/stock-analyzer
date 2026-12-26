@@ -41,6 +41,36 @@ def _truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "enabled", "on"}
 
 
+def _pre_reserve_min_ttl_seconds(env: Mapping[str, str]) -> float:
+    """CR r4 F1(1): minimum remaining packet TTL right before reserve_intent.
+    If insufficient margin remains, reject as pre-reserve block so intake retries same day."""
+    raw = str(env.get("LIVE_EXECUTION_PRE_RESERVE_MIN_TTL_SECONDS") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return min(val, 4.0)
+        except ValueError:
+            pass
+    return 0.5
+
+
+def _reject_unclaimed_reserved_legs(
+    repo: BrokerExecutionRepository,
+    intent_id: str,
+    reason: str,
+) -> None:
+    """Mark any remaining un-claimed RESERVED legs of intent_id as REJECTED so post-reserve
+    abort leaves zero hanging RESERVED legs and makes all-rejected detection unambiguous."""
+    for leg in repo.list_legs(intent_id):
+        if str(leg.get("status") or "").upper() == "RESERVED" and not str(leg.get("broker_order_id") or "").strip():
+            repo.mark_submit_rejected(
+                str(leg.get("leg_id") or ""),
+                reason,
+                {"intent_id": intent_id, "leg_key": leg.get("leg_key")},
+            )
+
+
 def _sanitize(text: str, env: Mapping[str, str]) -> str:
     sanitized = text
     for key in SENSITIVE_ENV_KEYS:
@@ -268,6 +298,13 @@ def _submit(
                 return _blocked(packet, "system_ledger_no_buy_record_at_submit", env_status=env_status)
             if int(actual_broker_truth.get("position_shares") or 0) - int(open_sells) < requested_shares:
                 return _blocked(packet, "broker_position_insufficient_at_submit", env_status=env_status)
+        # CR r4 F1(1): re-check remaining packet TTL right before reserving the intent.
+        # If insufficient margin remains after pre-reserve reads, block BEFORE reservation
+        # so Live intake can re-sign and retry same day cleanly.
+        pre_reserve_expires = parse_time(packet.get("expires_at"))
+        min_pre_reserve_ttl = _pre_reserve_min_ttl_seconds(values)
+        if pre_reserve_expires is None or (pre_reserve_expires - current_now()).total_seconds() <= min_pre_reserve_ttl:
+            return _blocked(packet, "execution_packet_expired_before_reserve", env_status=env_status)
         try:
             reservation = repo.reserve_intent(packet)
         except Exception as exc:
@@ -328,6 +365,8 @@ def _submit(
                     str(claimed.get("leg_id") or ""), reason,
                     {"intent_id": intent_id, "leg_key": leg_key},
                 )
+                _reject_unclaimed_reserved_legs(repo, intent_id, reason)
+                final_legs = repo.list_legs(intent_id)
                 return {
                     "schema_version": SCHEMA_VERSION,
                     "status": "partial" if submitted else "blocked",
@@ -337,7 +376,7 @@ def _submit(
                     "side": side,
                     "intent_id": intent_id,
                     "submitted_orders": submitted,
-                    "legs": repo.list_legs(intent_id),
+                    "legs": final_legs,
                     "can_submit_real_order": True,
                     "live_submit_enabled": True,
                     "env_status": env_status,
@@ -394,15 +433,18 @@ def _submit(
                     str(exc),
                     {"intent_id": intent_id, "leg_key": leg_key},
                 )
+                _reject_unclaimed_reserved_legs(repo, intent_id, str(exc))
+                final_legs = repo.list_legs(intent_id)
                 return {
                     "schema_version": SCHEMA_VERSION,
                     "status": "partial" if submitted else ("blocked" if isinstance(exc, LiveSubmissionBlocked) else "rejected"),
                     "reason": str(exc) if isinstance(exc, LiveSubmissionBlocked) else "broker_order_rejected",
+                    "blocked_reasons": [str(exc)] if isinstance(exc, LiveSubmissionBlocked) else [],
                     "symbol": symbol,
                     "side": side,
                     "intent_id": intent_id,
                     "submitted_orders": submitted,
-                    "legs": repo.list_legs(intent_id),
+                    "legs": final_legs,
                     "can_submit_real_order": not isinstance(exc, LiveSubmissionBlocked),
                     "live_submit_enabled": True,
                     "env_status": env_status,

@@ -29,6 +29,7 @@ REPO_ROOT = CLOUDSQL_DIR.parents[1]
 if str(CLOUDSQL_DIR) not in sys.path:
     sys.path.insert(0, str(CLOUDSQL_DIR))
 
+import apply_formal_sql as afs  # noqa: E402
 import formal_pg_conn as fpc  # noqa: E402
 import worker_path as wp  # noqa: E402
 
@@ -50,11 +51,18 @@ class TestWorkerPathLivePg16AndEsbuild(unittest.TestCase):
         from psycopg import sql as pg_sql  # type: ignore
 
         base_dsn = _require_local_test_dsn()
-        u = urllib.parse.urlparse(base_dsn)
-        host = u.hostname or "127.0.0.1"
-        port = u.port or 5432
-        admin_user = u.username or os.environ.get("USER") or "postgres"
-        admin_pass = u.password
+        if "://" in base_dsn:
+            u = urllib.parse.urlparse(base_dsn)
+            host = u.hostname or "127.0.0.1"
+            port = u.port or 5432
+            admin_user = u.username or os.environ.get("USER") or "postgres"
+            admin_pass = u.password
+        else:
+            kv = dict(p.split("=", 1) for p in base_dsn.split() if "=" in p)
+            host = kv.get("host", "127.0.0.1")
+            port = int(kv.get("port", "5432"))
+            admin_user = kv.get("user") or os.environ.get("USER") or "postgres"
+            admin_pass = kv.get("password")
 
         tmp_db = f"sv_worker_path_test_{secrets.token_hex(4)}"
         worker_pw = f"LiveTestPw978!{secrets.token_hex(12)}"
@@ -79,10 +87,28 @@ class TestWorkerPathLivePg16AndEsbuild(unittest.TestCase):
             ) as conn:
                 with conn.cursor() as cur:
                     cur.execute(roles_sql)
+                    cur.execute(
+                        """
+                        CREATE SCHEMA sv_compat;
+                        CREATE OR REPLACE FUNCTION sv_compat.sqlite_date(ts TEXT)
+                        RETURNS TEXT LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+                        BEGIN
+                          RETURN left(ts, 10);
+                        END;
+                        $$;
+                        CREATE OR REPLACE FUNCTION sv_compat.sqlite_datetime(ts TEXT, modifier TEXT DEFAULT NULL)
+                        RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
+                        BEGIN
+                          RETURN left(ts, 19);
+                        END;
+                        $$;
+                        """
+                    )
                     cur.execute("CREATE SCHEMA learning")
                     cur.execute("CREATE TABLE learning.probe_tbl (id serial PRIMARY KEY, note text)")
                     cur.execute("CREATE SCHEMA market")
                     cur.execute("CREATE TABLE market.secret_tbl (id serial PRIMARY KEY, note text)")
+                    cur.execute("CREATE SCHEMA sv_mirror")
                 conn.commit()
 
                 vault = wp.SecretVault()
@@ -119,6 +145,70 @@ class TestWorkerPathLivePg16AndEsbuild(unittest.TestCase):
                         with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                             wcur.execute("CREATE TABLE learning.evil (id int)")
 
+                # R7 (F10) on REAL PG16:
+                # 1. `apply_formal_sql.py readback` WITHOUT --worker-login-role FAILS on sv_trade rolcanlogin=True!
+                pg_spec_tmp = fpc.PgConnSpec(
+                    mode="dsn",
+                    dsn=f"host={host} port={port} dbname={tmp_db} user={admin_user}"
+                    + (f" password={admin_pass}" if admin_pass else ""),
+                )
+                with conn.cursor() as cur:
+                    cur.execute("CREATE ROLE test_ctrl_sa LOGIN")
+                    cur.execute("CREATE ROLE test_pipe_sa LOGIN")
+                conn.commit()
+                rb_strict, _ = afs.cmd_readback(
+                    pg_spec_tmp,
+                    controller_login_override="test_ctrl_sa",
+                    pipeline_login_override="test_pipe_sa",
+                )
+                self.assertIn("role_attr_violation:sv_trade:rolcanlogin=True", rb_strict["failures"])
+
+                # 2. `apply_formal_sql.py readback --worker-login-role sv_trade` ALLOWS sv_trade login,
+                #    while still checking all other 3 roles remain NOLOGIN and connlimit matches!
+                rb_allow, _ = afs.cmd_readback(
+                    pg_spec_tmp,
+                    controller_login_override="test_ctrl_sa",
+                    pipeline_login_override="test_pipe_sa",
+                    worker_login_role="sv_trade",
+                )
+                self.assertEqual(rb_allow["worker_login_role"], "sv_trade")
+                self.assertNotIn("role_attr_violation:sv_trade:rolcanlogin=True", rb_allow["failures"])
+                self.assertFalse(any(f.startswith("role_attr_violation:sv_trade") for f in rb_allow["failures"]))
+
+                # 2b. Verify `--worker-login-role sv_trade` STILL catches another role (`sv_worker_bg`) having LOGIN
+                #     AND still catches `sv_trade` having wrong CONNECTION LIMIT!
+                with conn.cursor() as cur:
+                    cur.execute("ALTER ROLE sv_worker_bg WITH LOGIN")
+                    cur.execute("ALTER ROLE sv_trade CONNECTION LIMIT 99")
+                conn.commit()
+                try:
+                    rb_drift, _ = afs.cmd_readback(
+                        pg_spec_tmp,
+                        controller_login_override="test_ctrl_sa",
+                        pipeline_login_override="test_pipe_sa",
+                        worker_login_role="sv_trade",
+                    )
+                    self.assertIn("role_attr_violation:sv_worker_bg:rolcanlogin=True", rb_drift["failures"])
+                    self.assertIn("role_connlimit_mismatch:sv_trade:99!=25", rb_drift["failures"])
+                finally:
+                    with conn.cursor() as cur:
+                        cur.execute("ALTER ROLE sv_worker_bg NOLOGIN")
+                        cur.execute("ALTER ROLE sv_trade CONNECTION LIMIT 25")
+                    conn.commit()
+
+                # 3. `apply_formal_sql.py check/apply --reapply roles.sql` REFUSES while sv_trade has rolcanlogin=True!
+                with self.assertRaises(afs.ApplySqlError) as ctx_reapply:
+                    afs._execute_batch(
+                        pg_spec_tmp,
+                        repo_root=REPO_ROOT,
+                        files=afs.resolve_target_files(repo_root=REPO_ROOT, explicit_files=["roles.sql"]),
+                        commit=False,
+                        git_info={"git_head": "0" * 40},
+                        reapply_files=frozenset({"roles.sql"}),
+                    )
+                self.assertEqual(ctx_reapply.exception.exit_code, afs.EXIT_REFUSED)
+                self.assertIn("sv_trade", str(ctx_reapply.exception))
+
                 # S5: Disable worker login and verify `sv_trade` can no longer log in!
                 dis = wp.disable_worker_role_login(conn, worker_role="sv_trade")
                 self.assertFalse(dis["rolcanlogin"])
@@ -139,8 +229,9 @@ class TestWorkerPathLivePg16AndEsbuild(unittest.TestCase):
                         (tmp_db,),
                     )
                     cur.execute(pg_sql.SQL("DROP DATABASE IF EXISTS {}").format(pg_sql.Identifier(tmp_db)))
-                    # Restore sv_trade back to NOLOGIN globally in cluster after test.
                     cur.execute("ALTER ROLE sv_trade NOLOGIN")
+                    cur.execute("DROP ROLE IF EXISTS test_ctrl_sa")
+                    cur.execute("DROP ROLE IF EXISTS test_pipe_sa")
 
     def test_f4_real_esbuild_bundles_worker_path_probe_with_pg_zero_deploys(self) -> None:
         esbuild_candidates = [

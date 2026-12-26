@@ -1,55 +1,46 @@
 #!/usr/bin/env python3
-"""Card #978 (r2): Formal Cloud SQL Worker Path Setup, Recovery, and Cert Rotation CLI.
+"""Card #978 (r3): Formal Cloud SQL Worker Path Setup, Recovery, and Cert Rotation CLI.
 
 Source SPEC: `output/cloudsql-worker-path-20261226/SPEC.md`
-CR Alignment: Addresses PR #933 r1 findings F1-F9 and suggestions S1-S5.
-(F10 edits `apply_formal_sql.py` and stacks on `main` after PR #932 merges.)
+CR Alignment: Addresses PR #933 r1 (F1-F10, S1-S5) and r2 (R1-R7, S1-S3).
 
 Subcommands (shared formal login via `formal_pg_conn.py`; M1-c executes):
   - `plan`         : Strictly 100% read-only (0 Cloud SQL, 0 Cloudflare, 0 KV, 0 Discord writes).
-                     Prints current Cloud SQL settings, exact 3 target fields, Cloudflare IPv4
-                     summary, worker role + `max_connections` budget formula, and receipt expiry
-                     status (if `--receipt` is provided).
   - `check-expiry` : Read-only on Cloud SQL. Evaluates receipt cert expiry against the 30-day
                      threshold and dispatches to existing Discord operator webhook and/or
                      existing monitoring KV key (`cloudsql:worker_path:cert_expiry:v1`, 0 new
-                     D1 tables). Intended for M1-c scheduled cron monitoring (S2, S3).
-  - `prepare`      : Requires `--formal-target` + `--execute`. Order (F9): read-only checks +
-                     verify worker password secret exists -> apply worker role LOGIN + local
-                     SCRAM-SHA-256 password (F3) + minimal DML grants -> issue Cloud SQL client
-                     cert (0600 temp key shredded & deleted in `finally`) -> upload server CA +
-                     client mTLS cert via Cloudflare REST API JSON body. Incremental `IN_PROGRESS`
-                     receipts after each step. NEVER changes Cloud SQL network settings.
-  - `open`         : Requires `--formal-target` + `--execute` + `--go "<Wei approval>"` (F6).
-                     Full preflight BEFORE any write (RUNNABLE, 0 pending ops, currently closed,
-                     valid non-expired `prepare` receipt, wrangler + probe deps ready, both
-                     Cloudflare certs readable, both M1-c & controller IAM connectors return 1,
-                     valid CF IPv4 list). Then single atomic `--async` patch + `operations wait`
-                     (>=15m, F5), full `settings` diff (F8 `requireSsl` narrow allowance), exact
-                     `authorizedNetworks` readback, and 5-way verification where all 3 direct
-                     probes run FROM Cloudflare via temp Hyperdrive + temp probe Worker (F1, F2,
-                     F4) and both connector probes run from M1-c (F7 controller SA IAM + SET ROLE
-                     `sv_controller`). Cleans up all temp Hyperdrives & Workers (0 residue).
-                     Auto-runs resilient `close` on ANY failure, timeout, drift, or INT/TERM/HUP.
-  - `connect`      : Requires `--formal-target` + `--execute` + `--go "<Wei approval>"` (F6).
-                     Creates formal Hyperdrive via Cloudflare REST API JSON body with
-                     `caching.disabled=true`, `sslmode=verify-ca`, mTLS certs, and explicit
-                     `origin_connection_limit <= role_conn_limit` (S1), reads back config, verifies
-                     via bundled temp probe Worker (60s propagation retry, F4), deletes temp Worker
-                     (0 residue). On failure: deletes formal Hyperdrive AND auto-runs `close` (F9).
-  - `close`        : Requires `--formal-target` + `--execute`. Recovery: waits for pending Cloud SQL
-                     operations (F5), sends close patch even if initial describe fails (F9), retries
-                     on op-in-progress, waits for 0 pending ops before readback (retried), verifies
-                     Cloudflare-origin direct-with-cert rejected (F1) & connectors OK. Documents
-                     whether worker role remains LOGIN and supports `--disable-worker-login` (S5).
-                     On failure -> distinct `EXIT_CLOSE_FAILED` (4) + safe recovery cmd (0 IPs,
-                     0 GCP project IDs) noting to wait for pending operations first.
-  - `rotate`       : Requires `--formal-target` + `--execute`. Zero-downtime rotation: issues new
-                     cert, uploads & swaps onto Hyperdrive, verifies from Cloudflare via temp probe
-                     Worker (0 residue), THEN revokes old Cloud SQL cert, persists updated receipt
-                     before best-effort expiry alert, and deletes old CF cert with bounded retry +
-                     resumable `pending_cf_cert_deletions` on Cloudflare error `1476` (non-fatal).
-                     Intercepts INT/TERM/HUP to roll Hyperdrive back to old cert and record new IDs.
+                     D1 tables).
+  - `prepare`      : Requires `--formal-target` + `--execute`. Refuses overwriting an existing
+                     receipt with active certs unless `--replace-existing-certs` is passed (R6).
+                     Order: read-only & secret checks -> PG role LOGIN + local SCRAM-SHA-256
+                     (F3) + minimal DML grants -> issue client cert -> upload CA + client cert
+                     -> best-effort Hyperdrive mTLS bind enable (S1). Zero network patches.
+  - `open`         : Requires `--formal-target` + `--execute` + `--go "<Wei approval>"`.
+                     Accepts `PREPARE_OK`, `ROLLED_BACK`, and `CLOSE_OK*` receipts (R6) if certs
+                     are unexpired & still on Cloudflare. Preflight checks RUNNABLE, 0 pending
+                     ops, currently closed, 0 residual temp probe Workers/Hyperdrives (S2),
+                     wrangler + probe deps ready, CF certs readable, both connectors OK, valid
+                     CF IPv4 list. Atomic async patch -> full settings diff -> Cloudflare 3-probe
+                     (handles creation-time 2013 & cert rejection per R4; retries 401 per R5) +
+                     2 connector checks -> auto-close on any failure or INT/TERM/HUP (R2).
+  - `connect`      : Requires `--formal-target` + `--execute` + `--go "<Wei approval>"`.
+                     Creates formal Hyperdrive via CF REST API JSON body with `caching.disabled=true`,
+                     `sslmode=verify-ca`, mTLS certs, and safe default `origin_connection_limit`
+                     (20 for `sv_trade`, 12 for `sv_worker_bg`, headroom below role limit, S3).
+                     Intercepts INT/TERM/HUP (R2); on failure deletes Hyperdrive + auto-closes.
+  - `close`        : Requires `--formal-target` + `--execute`. ALWAYS sends close patch + readback
+                     FIRST BEFORE reading receipt, secrets, or opening PG connections (R1)! Even
+                     if pending-ops listing fails, still sends close patch with retry. Preserves
+                     all existing receipt fields (R6). Post-close verification strictly accepts
+                     ONLY DB-unreachable errors (401/CF API errors -> `EXIT_CLOSE_UNVERIFIED` 5,
+                     R5). Supports `--disable-worker-login` (S5).
+  - `rotate`       : Requires `--formal-target` + `--execute`. Zero-downtime rotation: records new
+                     cert name BEFORE create, marks `swapped_possible` BEFORE Hyperdrive PATCH,
+                     verifies from Cloudflare, THEN revokes old cert and disables mTLS binding
+                     (S1) before deleting old CF cert (1476 bounded retry + resume). On rollback,
+                     reads back Hyperdrive to CONFIRM old cert BEFORE revoking new cert; if
+                     rollback unconfirmed, keeps BOTH certs and exits `EXIT_ROTATE_ROLLBACK_FAILED`
+                     (6) with safe operator next steps (R3).
 """
 from __future__ import annotations
 
@@ -87,13 +78,15 @@ if str(SCRIPT_DIR) not in sys.path:
 import formal_pg_conn as fpc  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# Exit Codes (distinct codes for clean error vs refusal vs rollback vs close failure)
+# Exit Codes (strictly distinct per failure / recovery class)
 # ---------------------------------------------------------------------------
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_REFUSED = 2
 EXIT_OPEN_ROLLED_BACK = 3
 EXIT_CLOSE_FAILED = 4
+EXIT_CLOSE_UNVERIFIED = 5
+EXIT_ROTATE_ROLLBACK_FAILED = 6
 EXIT_INTERRUPTED_ROLLED_BACK = 130
 
 # ---------------------------------------------------------------------------
@@ -112,6 +105,7 @@ CF_IPS_API_URL = "https://api.cloudflare.com/client/v4/ips"
 ALLOWED_CF_IP_URLS: frozenset[str] = frozenset({CF_IPV4_TEXT_URL, CF_IPS_API_URL})
 DEFAULT_CF_API_BASE = "https://api.cloudflare.com/client/v4"
 CF_CERT_IN_USE_ERROR_CODE = 1476
+CF_INVALID_DB_CREDENTIALS_CODE = 2013
 
 DEFAULT_HYPERDRIVE_NAME = "stockvision-pg-formal-worker"
 TEMP_HYPERDRIVE_PREFIX = "stockvision-worker-path-probe-hd-"
@@ -120,12 +114,9 @@ CERT_COMMON_NAME_PREFIX = "sv-worker-"
 CONTROLLER_SA_PREFIX = "stockvision-ml-controller"
 SQLSERVICE_LOGIN_SCOPE = "https://www.googleapis.com/auth/sqlservice.login"
 
-# F5: Minimum 15-minute Cloud SQL operation wait timeout.
 DEFAULT_OPERATION_WAIT_TIMEOUT_SEC = 900
 DEFAULT_CLOSE_PATCH_RETRIES = 3
 DEFAULT_READBACK_RETRIES = 3
-
-# F4: Probe Worker URL propagation retry budget (60s).
 DEFAULT_PROBE_RETRY_TIMEOUT_SEC = 60.0
 DEFAULT_PROBE_RETRY_INTERVAL_SEC = 2.0
 
@@ -141,11 +132,18 @@ SAFE_RECOVERY_COMMAND = (
     f"--ssl-mode={TARGET_SSL_MODE} "
     f"--quiet"
 )
+SAFE_ROTATE_ROLLBACK_NEXT_STEPS = (
+    "BOTH old and new client certs were preserved so live traffic is NOT severed. "
+    "Inspect Hyperdrive active mTLS cert ID via Cloudflare API, manually PATCH Hyperdrive back to the old cert ID "
+    "(or complete verification on the new cert ID), and only revoke the unused cert after readback confirms."
+)
 
-# Rule 4: Dedicated worker roles aligned with scripts/cloudsql/roles.sql.
+# Rule 4 + S3: Dedicated worker roles aligned with scripts/cloudsql/roles.sql.
+# S3: Default Hyperdrive origin_connection_limit is 20 (below 25) / 12 (below 15) for soft-limit headroom.
 ALLOWED_WORKER_ROLES: dict[str, dict[str, Any]] = {
     "sv_trade": {
         "conn_limit": 25,
+        "default_hyperdrive_origin_limit": 20,
         "statement_timeout": "5s",
         "lock_timeout": "2s",
         "default_transaction_read_only": "off",
@@ -153,6 +151,7 @@ ALLOWED_WORKER_ROLES: dict[str, dict[str, Any]] = {
     },
     "sv_worker_bg": {
         "conn_limit": 15,
+        "default_hyperdrive_origin_limit": 12,
         "statement_timeout": "60s",
         "lock_timeout": "5s",
         "default_transaction_read_only": "off",
@@ -191,13 +190,11 @@ ALLOWED_DOMAIN_SCHEMAS: tuple[str, ...] = (
 )
 DEFAULT_WORKER_GRANT_SCHEMAS: tuple[str, ...] = ("learning",)
 
-# Rule 4: Explicit max_connections budget defaults aligned with roles.sql & design §1.1.
 DEFAULT_HYPERDRIVE_POOL = 40  # sv_trade (25) + sv_worker_bg (15)
 DEFAULT_CONTROLLER_CONNS = 20  # sv_controller (20)
 DEFAULT_M1C_RESERVE = 20  # sv_readonly (5) + M1-c proxy + admin/replication headroom (15)
 DEFAULT_MAX_CONNECTIONS = 200  # Cloud SQL PG 16 Enterprise 2C/8G default
 
-# Rule 8 + S3: 30-day pre-expiry alerting reusing existing Discord webhook & KV monitoring.
 DEFAULT_EXPIRY_WARN_DAYS = 30
 CERT_EXPIRY_KV_KEY = "cloudsql:worker_path:cert_expiry:v1"
 CERT_EXPIRY_ALERT_CONSUMER = (
@@ -206,8 +203,18 @@ CERT_EXPIRY_ALERT_CONSUMER = (
     "(0 new D1 tables)"
 )
 
-# Rule 3: ONLY these 3 settings paths may mutate during open/close
-# (plus monotonic settingsVersion, and F8 narrow requireSsl (None|False)->True when sslMode=TRUSTED_CLIENT_CERTIFICATE_REQUIRED).
+# R6: Receipt statuses eligible for reuse by `open` (provided certs are unexpired & present on Cloudflare).
+OPEN_REUSABLE_RECEIPT_STATUSES: frozenset[str] = frozenset(
+    {
+        "PREPARE_OK",
+        "OPEN_FAILED_ROLLED_BACK",
+        "OPEN_INTERRUPTED_ROLLED_BACK",
+        "CONNECT_FAILED_ROLLED_BACK",
+        "CLOSE_OK",
+        "CLOSE_OK_VERIFICATION_INCOMPLETE",
+    }
+)
+
 ALLOWED_MUTATED_SETTINGS_PATHS: frozenset[str] = frozenset(
     {
         "ipConfiguration.sslMode",
@@ -216,10 +223,8 @@ ALLOWED_MUTATED_SETTINGS_PATHS: frozenset[str] = frozenset(
     }
 )
 
-# Rule 2: Forbidden IPv4 ranges (RFC 6598 CGNAT etc.).
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
-# Redaction regexes (layered on top of formal_pg_conn.sanitize_error_text).
 _PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.MULTILINE,
@@ -236,7 +241,7 @@ _SAFE_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 _SAFE_COMMON_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{2,62}$")
 _SAFE_WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,62}$")
 
-# F8: Strict client-certificate-required regex ONLY (rejects server cert verify / generic ssl / pg_hba errors!).
+# F8: Strict client-certificate-required regex ONLY.
 _CERT_REJECTION_RE = re.compile(
     r"(?:connection\s+requires\s+a\s+valid\s+client\s+certificate|"
     r"tlsv13?\s+alert\s+certificate\s+required|"
@@ -244,31 +249,40 @@ _CERT_REJECTION_RE = re.compile(
     r"alert\s+certificate\s+required)",
     re.IGNORECASE,
 )
-_AUTH_REJECTION_RE = re.compile(
-    r"(?:password\s+authentication\s+failed|\b28P01\b)",
+# R4: Cloudflare Hyperdrive creation-time rejection when Cloud SQL closes connection for missing client cert.
+_CF_HYPERDRIVE_CERT_CREATE_REJECT_RE = re.compile(
+    r"(?:server\s+return(?:ed)?\s+error\s+and\s+closed\s+connection|"
+    r"connection\s+requires\s+a\s+valid\s+client\s+certificate|"
+    r"tlsv13?\s+alert\s+certificate\s+required|"
+    r"ssl\s+alert\s+number\s+116)",
     re.IGNORECASE,
 )
+_AUTH_REJECTION_RE = re.compile(
+    r"(?:password\s+authentication\s+failed|\b28P01\b|invalid\s+database\s+credentials)",
+    re.IGNORECASE,
+)
+# R5: Strict DB-unreachable patterns accepted for `close` verification (NEVER 401/CF API errors!).
 _DIRECT_CLOSED_RE = re.compile(
     r"(?:connection\s+refused|timeout|timed\s+out|network\s+is\s+unreachable|"
     r"connector\s+enforcement|not\s+authorized|authorized\s+network|econnrefused|"
     r"could\s+not\s+connect|connection\s+reset|server\s+closed\s+the\s+connection|"
-    r"origin.*unreachable|failed\s+to\s+connect)",
+    r"origin.*unreachable|failed\s+to\s+connect|host\s+not\s+reachable)",
     re.IGNORECASE,
 )
 _OP_IN_PROGRESS_RE = re.compile(
     r"(?:operation.*in\s+progress|another\s+operation|INVALID_STATE|already\s+in\s+progress|conflict)",
     re.IGNORECASE,
 )
-_TRANSIENT_WORKER_HTTP_CODES: frozenset[int] = frozenset({404, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530})
+# R5: Include 401 for newly deployed probe Worker secret propagation retry!
+_TRANSIENT_WORKER_HTTP_CODES: frozenset[int] = frozenset({401, 404, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530})
 
-# Signals intercepted for safe rollback during `open` and `rotate` (F9: includes SIGHUP!).
 _INTERCEPTED_SIGNALS: tuple[int, ...] = tuple(
     sig for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if sig is not None
 )
 
 
 # ---------------------------------------------------------------------------
-# Exceptions
+# Exceptions (R2: OperationInterruptedError inherits BaseException!)
 # ---------------------------------------------------------------------------
 class WorkerPathError(RuntimeError):
     """Fail-closed operational or validation error with explicit exit code and sanitized metadata."""
@@ -289,21 +303,17 @@ class WorkerPathError(RuntimeError):
         self.receipt = receipt
 
 
-class OperationInterruptedError(WorkerPathError):
-    """Raised by SIGINT/SIGTERM/SIGHUP handler so open/rotate triggers automatic recovery."""
+class OperationInterruptedError(BaseException):
+    """R2: Inherits BaseException (NOT Exception!) so retry loops can NEVER swallow INT/TERM/HUP."""
 
     def __init__(self, signum: int) -> None:
-        super().__init__(
-            f"Operation interrupted by signal {signum}",
-            exit_code=EXIT_INTERRUPTED_ROLLED_BACK,
-            error_class=f"signal_{signum}",
-        )
+        super().__init__(f"Operation interrupted by signal {signum}")
         self.signum = signum
+        self.exit_code = EXIT_INTERRUPTED_ROLLED_BACK
+        self.error_class = f"signal_{signum}"
 
 
 class UnexpectedSettingsDriftError(WorkerPathError):
-    """Raised when Rule 3 full settings snapshot diff detects a 4th setting mutation."""
-
     def __init__(self, diffs: Sequence[dict[str, Any]]) -> None:
         paths = [str(d.get("path", "<unknown>")) for d in diffs]
         super().__init__(
@@ -315,8 +325,6 @@ class UnexpectedSettingsDriftError(WorkerPathError):
 
 
 class CloudflareApiError(WorkerPathError):
-    """Structured Cloudflare REST API error preserving numeric error codes (e.g. 1476) and safe reason."""
-
     def __init__(
         self,
         message: str,
@@ -338,8 +346,6 @@ class CloudflareApiError(WorkerPathError):
 # Secret Vault, Redaction & 0600 Temp File Helpers (Rule 5)
 # ---------------------------------------------------------------------------
 class SecretVault:
-    """In-memory registry of sensitive values that MUST be scrubbed from all outputs."""
-
     def __init__(self, initial: Iterable[str] = ()) -> None:
         self._secrets: list[str] = []
         for s in initial:
@@ -369,7 +375,6 @@ class SecretVault:
 
 
 def sanitize_output_text(text: str, secrets: Iterable[str] = ()) -> str:
-    """Scrub passwords, SCRAM verifiers, private keys, tokens, webhooks, IPs, SA emails, and project IDs."""
     out = _PEM_PRIVATE_KEY_RE.sub("<redacted-private-key>", text or "")
     out = _SCRAM_VERIFIER_RE.sub("<redacted-scram>", out)
     out = _DISCORD_WEBHOOK_RE.sub("<redacted-webhook>", out)
@@ -380,7 +385,6 @@ def sanitize_output_text(text: str, secrets: Iterable[str] = ()) -> str:
 
 
 def redact_receipt(obj: Any, secrets: Iterable[str] = ()) -> Any:
-    """Recursively sanitize every string value and key in a receipt JSON object."""
     if isinstance(obj, str):
         return sanitize_output_text(obj, secrets=secrets)
     if isinstance(obj, dict):
@@ -395,8 +399,7 @@ def redact_receipt(obj: Any, secrets: Iterable[str] = ()) -> Any:
     return obj
 
 
-def _format_diag_error(exc: Exception, vault: SecretVault) -> str:
-    """S4: Preserve sanitized SQLSTATE and error class without leaking credentials/hosts."""
+def _format_diag_error(exc: BaseException, vault: SecretVault) -> str:
     sqlstate = getattr(exc, "sqlstate", None)
     err_cls = getattr(exc, "error_class", None) or type(exc).__name__
     parts = [f"error_class={err_cls}"]
@@ -413,7 +416,6 @@ def _utc_now_iso(now: dt.datetime | None = None) -> str:
 
 
 def shred_and_unlink(path: Path) -> None:
-    """Zero-overwrite a sensitive temp file before unlinking it."""
     try:
         if path.exists() and path.is_file() and not path.is_symlink():
             size = path.stat().st_size
@@ -431,7 +433,6 @@ def shred_and_unlink(path: Path) -> None:
 
 
 def write_0600_temp_file(dir_path: Path, filename: str, content: str) -> Path:
-    """Atomically create a 0600 temp file (never world-readable at any point) and verify mode."""
     target = dir_path / filename
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -446,23 +447,18 @@ def write_0600_temp_file(dir_path: Path, filename: str, content: str) -> Path:
     mode = stat.S_IMODE(target.stat().st_mode)
     if mode != 0o600:
         shred_and_unlink(target)
-        raise WorkerPathError(
-            f"REFUSED: temp secret file mode {oct(mode)} != 0o600",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError(f"REFUSED: temp secret file mode {oct(mode)} != 0o600", exit_code=EXIT_REFUSED)
     return target
 
 
 @contextlib.contextmanager
 def secure_temp_dir(prefix: str = "sv-worker-path-") -> Iterator[Path]:
-    """Create a 0700 temp directory; unlink symlinks first, shred real files, and remove tree in finally."""
     raw_dir = tempfile.mkdtemp(prefix=prefix)
     os.chmod(raw_dir, 0o700)
     dir_path = Path(raw_dir)
     try:
         yield dir_path
     finally:
-        # Remove top-level symlinks (such as node_modules) before walking so we NEVER touch symlink targets.
         for child in list(dir_path.iterdir()):
             if child.is_symlink():
                 try:
@@ -483,7 +479,6 @@ def secure_temp_dir(prefix: str = "sv-worker-path-") -> Iterator[Path]:
 
 
 def atomic_write_receipt(path: Path, payload: Mapping[str, Any], vault: SecretVault) -> dict[str, Any]:
-    """Sanitize and atomically write a JSON receipt (mode 0600)."""
     clean = redact_receipt(dict(payload), secrets=vault.values())
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
@@ -517,8 +512,53 @@ def load_receipt(path: Path) -> dict[str, Any]:
     return data
 
 
+def _try_load_receipt(path: Path | None) -> tuple[dict[str, Any], str | None]:
+    """Best-effort receipt loader for `close` (R1/R6: corrupt receipt never blocks close!)."""
+    if path is None:
+        return {}, "receipt_not_specified"
+    if not path.is_file():
+        return {}, "receipt_not_found"
+    try:
+        return load_receipt(path), None
+    except Exception as exc:
+        return {}, f"receipt_unreadable:{type(exc).__name__}"
+
+
 # ---------------------------------------------------------------------------
-# F3: Local SCRAM-SHA-256 Verifier Computation (Never Sends Plaintext Password)
+# Signal Handler Context Helper (R2)
+# ---------------------------------------------------------------------------
+def _install_signal_handlers(enabled: bool) -> tuple[bool, dict[int, Any]]:
+    if not enabled:
+        return False, {}
+    prev: dict[int, Any] = {}
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        raise OperationInterruptedError(signum)
+
+    try:
+        for sig in _INTERCEPTED_SIGNALS:
+            prev[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+        return True, prev
+    except ValueError:
+        return False, {}
+
+
+def _mask_signals(installed: bool) -> None:
+    if installed:
+        for sig in _INTERCEPTED_SIGNALS:
+            signal.signal(sig, signal.SIG_IGN)
+
+
+def _restore_signal_handlers(installed: bool, prev: Mapping[int, Any]) -> None:
+    if installed:
+        for sig, handler in prev.items():
+            if handler is not None:
+                signal.signal(sig, handler)
+
+
+# ---------------------------------------------------------------------------
+# F3: Local SCRAM-SHA-256 Verifier Computation
 # ---------------------------------------------------------------------------
 def compute_scram_sha256_verifier(
     password: str,
@@ -527,11 +567,6 @@ def compute_scram_sha256_verifier(
     pgconn: Any = None,
     iterations: int = 4096,
 ) -> str:
-    """Compute a PostgreSQL 16 SCRAM-SHA-256 verifier locally (F3).
-
-    Uses real psycopg 3 `conn.pgconn.encrypt_password(..., b"scram-sha-256")` when available;
-    falls back to RFC 7677 pure-Python PBKDF2-HMAC-SHA256 for offline test doubles.
-    """
     if not password:
         raise WorkerPathError("REFUSED: empty password cannot be hashed", exit_code=EXIT_REFUSED)
     if pgconn is not None and callable(getattr(pgconn, "encrypt_password", None)):
@@ -557,7 +592,6 @@ def compute_scram_sha256_verifier(
 
 
 def build_alter_role_login_sql(worker_role: str, conn_limit: int, scram_verifier: str) -> Any:
-    """Build standard `ALTER ROLE ... WITH LOGIN ... PASSWORD <scram>` (F3: zero DO/format bug)."""
     if not _SAFE_IDENT_RE.fullmatch(worker_role):
         raise WorkerPathError(f"REFUSED: unsafe worker role identifier {worker_role!r}", exit_code=EXIT_REFUSED)
     if not scram_verifier.startswith(_SCRAM_PREFIX) or "'" in scram_verifier or ";" in scram_verifier:
@@ -583,7 +617,6 @@ def resolve_wrangler_bin(
     explicit_bin: str | None = None,
     repo_root: Path = DEFAULT_REPO_ROOT,
 ) -> Path:
-    """Resolve and validate executable `wrangler` binary BEFORE mutating anything (F4)."""
     candidates: list[Path] = []
     if explicit_bin:
         candidates.append(Path(explicit_bin))
@@ -607,7 +640,6 @@ def validate_probe_bundle_ready(
     *,
     require_node_modules: bool = True,
 ) -> Path:
-    """Validate `scripts/cloudsql/worker_path_probe/` locked bundle assets before starting (F4)."""
     required_files = (
         probe_dir / "package.json",
         probe_dir / "package-lock.json",
@@ -638,7 +670,6 @@ def parse_and_validate_cf_ipv4_cidrs(
     *,
     forbidden_ips: Iterable[str] = (),
 ) -> tuple[str, ...]:
-    """Validate official Cloudflare published IPv4 CIDR list strictly (Rule 2)."""
     if not isinstance(raw_entries, Sequence) or isinstance(raw_entries, (str, bytes)):
         raise WorkerPathError("REFUSED: Cloudflare IPv4 list must be a sequence", exit_code=EXIT_REFUSED)
     cleaned_raw = [str(item).strip() for item in raw_entries if str(item).strip()]
@@ -659,17 +690,11 @@ def parse_and_validate_cf_ipv4_cidrs(
     seen: set[str] = set()
     for raw in cleaned_raw:
         if "/" not in raw:
-            raise WorkerPathError(
-                "REFUSED: Cloudflare IPv4 list contains bare IP without CIDR prefix",
-                exit_code=EXIT_REFUSED,
-            )
+            raise WorkerPathError("REFUSED: Cloudflare IPv4 list contains bare IP without CIDR prefix", exit_code=EXIT_REFUSED)
         try:
             net = ipaddress.IPv4Network(raw, strict=True)
         except ValueError:
-            raise WorkerPathError(
-                "REFUSED: Cloudflare IPv4 list contains malformed or non-IPv4 CIDR entry",
-                exit_code=EXIT_REFUSED,
-            ) from None
+            raise WorkerPathError("REFUSED: Cloudflare IPv4 list contains malformed or non-IPv4 CIDR entry", exit_code=EXIT_REFUSED) from None
         if str(net) == "0.0.0.0/0" or net.prefixlen < 8:
             raise WorkerPathError(
                 f"REFUSED: overly broad CIDR prefix /{net.prefixlen} (0.0.0.0/0 strictly forbidden)",
@@ -696,24 +721,17 @@ def parse_and_validate_cf_ipv4_cidrs(
             )
         for faddr in forbidden_addrs:
             if faddr in net:
-                raise WorkerPathError(
-                    "REFUSED: CIDR list overlaps a forbidden local/instance IP",
-                    exit_code=EXIT_REFUSED,
-                )
+                raise WorkerPathError("REFUSED: CIDR list overlaps a forbidden local/instance IP", exit_code=EXIT_REFUSED)
         canonical = str(net)
         if canonical in seen:
-            raise WorkerPathError(
-                "REFUSED: duplicate CIDR entry in Cloudflare IPv4 list",
-                exit_code=EXIT_REFUSED,
-            )
+            raise WorkerPathError("REFUSED: duplicate CIDR entry in Cloudflare IPv4 list", exit_code=EXIT_REFUSED)
         seen.add(canonical)
         validated.append(canonical)
     return tuple(validated)
 
 
 def cidrs_digest(cidrs: Sequence[str]) -> str:
-    payload = "\n".join(sorted(cidrs)).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return hashlib.sha256("\n".join(sorted(cidrs)).encode("utf-8")).hexdigest()
 
 
 def fetch_cloudflare_ipv4_cidrs(
@@ -723,7 +741,6 @@ def fetch_cloudflare_ipv4_cidrs(
     http_get: Callable[[str, float], tuple[int, str]] | None = None,
     forbidden_ips: Iterable[str] = (),
 ) -> tuple[str, ...]:
-    """Fetch and strictly validate Cloudflare published IPv4 CIDRs from official URL only."""
     if url not in ALLOWED_CF_IP_URLS:
         raise WorkerPathError(
             f"REFUSED: unauthorized Cloudflare IP list URL (allowed: {sorted(ALLOWED_CF_IP_URLS)})",
@@ -731,11 +748,9 @@ def fetch_cloudflare_ipv4_cidrs(
         )
     if http_get is None:
         def _default_get(u: str, t: float) -> tuple[int, str]:
-            req = urllib.request.Request(u, method="GET", headers={"User-Agent": "stockvision-worker-path/2"})
+            req = urllib.request.Request(u, method="GET", headers={"User-Agent": "stockvision-worker-path/3"})
             with urllib.request.urlopen(req, timeout=t) as resp:
-                status = int(getattr(resp, "status", 200))
-                body = resp.read().decode("utf-8", errors="strict")
-                return status, body
+                return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="strict")
         getter = _default_get
     else:
         getter = http_get
@@ -750,10 +765,7 @@ def fetch_cloudflare_ipv4_cidrs(
         ) from None
 
     if status != 200:
-        raise WorkerPathError(
-            f"REFUSED: Cloudflare IPv4 list endpoint returned HTTP {status}",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError(f"REFUSED: Cloudflare IPv4 list endpoint returned HTTP {status}", exit_code=EXIT_REFUSED)
     if not (body or "").strip():
         raise WorkerPathError("REFUSED: Cloudflare IPv4 list response is empty", exit_code=EXIT_REFUSED)
 
@@ -789,43 +801,30 @@ def extract_authorized_network_cidrs(settings: Mapping[str, Any]) -> list[str]:
     out: list[str] = []
     for entry in raw_nets:
         if not isinstance(entry, Mapping) or not isinstance(entry.get("value"), str):
-            raise WorkerPathError(
-                "READBACK_FAIL: malformed entry in settings.ipConfiguration.authorizedNetworks",
-                exit_code=EXIT_ERROR,
-            )
-        val = entry["value"].strip()
+            raise WorkerPathError("READBACK_FAIL: malformed entry in settings.ipConfiguration.authorizedNetworks", exit_code=EXIT_ERROR)
         try:
-            net = ipaddress.IPv4Network(val, strict=True)
+            net = ipaddress.IPv4Network(entry["value"].strip(), strict=True)
         except ValueError:
-            raise WorkerPathError(
-                "READBACK_FAIL: non-canonical or invalid CIDR in authorizedNetworks readback",
-                exit_code=EXIT_ERROR,
-            ) from None
+            raise WorkerPathError("READBACK_FAIL: non-canonical or invalid CIDR in authorizedNetworks readback", exit_code=EXIT_ERROR) from None
         out.append(str(net))
     return out
 
 
-def verify_authorized_networks_readback(
-    settings: Mapping[str, Any],
-    expected_cidrs: Sequence[str],
-) -> None:
-    """Rule 2: Exact item-by-item set & count equality on authorizedNetworks readback."""
+def verify_authorized_networks_readback(settings: Mapping[str, Any], expected_cidrs: Sequence[str]) -> None:
     actual = extract_authorized_network_cidrs(settings)
     expected = [str(ipaddress.IPv4Network(c, strict=True)) for c in expected_cidrs]
     if len(actual) != len(expected) or set(actual) != set(expected):
-        missing_count = len(set(expected) - set(actual))
-        extra_count = len(set(actual) - set(expected))
         raise WorkerPathError(
             f"READBACK_FAIL: authorizedNetworks mismatch "
             f"(expected_count={len(expected)}, actual_count={len(actual)}, "
-            f"missing={missing_count}, extra={extra_count})",
+            f"missing={len(set(expected) - set(actual))}, extra={len(set(actual) - set(expected))})",
             exit_code=EXIT_ERROR,
             error_class="authorized_networks_mismatch",
         )
 
 
 # ---------------------------------------------------------------------------
-# Rule 3 + F8: Full `settings` Snapshot Diff (with Narrow `requireSsl` Allowance)
+# Rule 3 + F8: Full `settings` Snapshot Diff
 # ---------------------------------------------------------------------------
 def _canonicalize_settings_value(path: str, value: Any) -> Any:
     if path == "databaseFlags" and isinstance(value, list):
@@ -839,9 +838,7 @@ def _canonicalize_settings_value(path: str, value: Any) -> Any:
 
 def _is_valid_settings_version_bump(before: Any, after: Any) -> bool:
     try:
-        b_int = int(str(before))
-        a_int = int(str(after))
-        return a_int >= b_int >= 0
+        return int(str(after)) >= int(str(before)) >= 0
     except (TypeError, ValueError):
         return False
 
@@ -851,8 +848,6 @@ def _is_allowed_require_ssl_transition(
     after_val: Any,
     after_settings: Mapping[str, Any],
 ) -> bool:
-    """F8: Allow `ipConfiguration.requireSsl` change ONLY from (None|False) -> True
-    when `after_settings.ipConfiguration.sslMode == TRUSTED_CLIENT_CERTIFICATE_REQUIRED`."""
     after_ssl = ((after_settings.get("ipConfiguration") or {}).get("sslMode")) if isinstance(after_settings, Mapping) else None
     return (before_val in (None, False)) and (after_val is True) and (after_ssl == TARGET_SSL_MODE)
 
@@ -863,7 +858,6 @@ def diff_instance_settings(
     *,
     allowed_paths: frozenset[str] = ALLOWED_MUTATED_SETTINGS_PATHS,
 ) -> list[dict[str, Any]]:
-    """Recursively diff full Cloud SQL `settings` snapshots and return ANY disallowed drift."""
     diffs: list[dict[str, Any]] = []
 
     def _walk(prefix: str, b_val: Any, a_val: Any) -> None:
@@ -876,8 +870,7 @@ def diff_instance_settings(
         b_norm = _canonicalize_settings_value(prefix, b_val)
         a_norm = _canonicalize_settings_value(prefix, a_val)
         if isinstance(b_norm, Mapping) and isinstance(a_norm, Mapping):
-            all_keys = sorted(set(b_norm.keys()) | set(a_norm.keys()))
-            for k in all_keys:
+            for k in sorted(set(b_norm.keys()) | set(a_norm.keys())):
                 child_path = f"{prefix}.{k}" if prefix else str(k)
                 if child_path in allowed_paths:
                     continue
@@ -899,11 +892,7 @@ def diff_instance_settings(
     return diffs
 
 
-def assert_only_allowed_settings_changed(
-    before_settings: Mapping[str, Any],
-    after_settings: Mapping[str, Any],
-) -> None:
-    """Fail closed if ANY Cloud SQL setting outside the 3 allowed fields (+ F8 requireSsl) changed."""
+def assert_only_allowed_settings_changed(before_settings: Mapping[str, Any], after_settings: Mapping[str, Any]) -> None:
     diffs = diff_instance_settings(before_settings, after_settings)
     if diffs:
         raise UnexpectedSettingsDriftError(diffs)
@@ -914,8 +903,6 @@ def assert_only_allowed_settings_changed(
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class PatchStep:
-    """Represents one `gcloud sql instances patch` call for `open`."""
-
     ssl_mode: str | None = None
     authorized_networks: tuple[str, ...] | None = None
     connector_enforcement: str | None = None
@@ -923,90 +910,45 @@ class PatchStep:
 
 def build_open_patch_plan(cf_cidrs: Sequence[str]) -> tuple[PatchStep, ...]:
     validated = parse_and_validate_cf_ipv4_cidrs(cf_cidrs)
-    return (
-        PatchStep(
-            ssl_mode=TARGET_SSL_MODE,
-            authorized_networks=validated,
-            connector_enforcement=OPEN_CONNECTOR_ENFORCEMENT,
-        ),
-    )
+    return (PatchStep(ssl_mode=TARGET_SSL_MODE, authorized_networks=validated, connector_enforcement=OPEN_CONNECTOR_ENFORCEMENT),)
 
 
 def build_split_open_patch_plan(cf_cidrs: Sequence[str]) -> tuple[PatchStep, ...]:
     validated = parse_and_validate_cf_ipv4_cidrs(cf_cidrs)
     return (
-        PatchStep(
-            ssl_mode=TARGET_SSL_MODE,
-            authorized_networks=None,
-            connector_enforcement=None,
-        ),
-        PatchStep(
-            ssl_mode=TARGET_SSL_MODE,
-            authorized_networks=validated,
-            connector_enforcement=OPEN_CONNECTOR_ENFORCEMENT,
-        ),
+        PatchStep(ssl_mode=TARGET_SSL_MODE, authorized_networks=None, connector_enforcement=None),
+        PatchStep(ssl_mode=TARGET_SSL_MODE, authorized_networks=validated, connector_enforcement=OPEN_CONNECTOR_ENFORCEMENT),
     )
 
 
 def validate_patch_sequence(steps: Sequence[PatchStep]) -> None:
-    """Enforce Rule 1 strictly for both atomic (1-step) and split (2-step) patch sequences."""
     if not steps or len(steps) > 2:
-        raise WorkerPathError(
-            f"REFUSED: open patch plan must have 1 (atomic) or 2 (ordered split) steps, got {len(steps)}",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError(f"REFUSED: open patch plan must have 1 or 2 steps, got {len(steps)}", exit_code=EXIT_REFUSED)
     if len(steps) == 1:
         step = steps[0]
         if step.ssl_mode != TARGET_SSL_MODE:
-            raise WorkerPathError(
-                f"REFUSED: atomic open patch MUST set sslMode={TARGET_SSL_MODE}",
-                exit_code=EXIT_REFUSED,
-            )
+            raise WorkerPathError(f"REFUSED: atomic open patch MUST set sslMode={TARGET_SSL_MODE}", exit_code=EXIT_REFUSED)
         if not step.authorized_networks:
-            raise WorkerPathError(
-                "REFUSED: atomic open patch MUST include validated Cloudflare authorizedNetworks",
-                exit_code=EXIT_REFUSED,
-            )
+            raise WorkerPathError("REFUSED: atomic open patch MUST include validated Cloudflare authorizedNetworks", exit_code=EXIT_REFUSED)
         parse_and_validate_cf_ipv4_cidrs(step.authorized_networks)
         if step.connector_enforcement != OPEN_CONNECTOR_ENFORCEMENT:
-            raise WorkerPathError(
-                f"REFUSED: atomic open patch MUST set connectorEnforcement={OPEN_CONNECTOR_ENFORCEMENT}",
-                exit_code=EXIT_REFUSED,
-            )
+            raise WorkerPathError(f"REFUSED: atomic open patch MUST set connectorEnforcement={OPEN_CONNECTOR_ENFORCEMENT}", exit_code=EXIT_REFUSED)
         return
 
     first, second = steps[0], steps[1]
     if first.ssl_mode != TARGET_SSL_MODE:
-        raise WorkerPathError(
-            "REFUSED: split open patch step 1 MUST set sslMode=TRUSTED_CLIENT_CERTIFICATE_REQUIRED FIRST",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError("REFUSED: split open patch step 1 MUST set sslMode=TRUSTED_CLIENT_CERTIFICATE_REQUIRED FIRST", exit_code=EXIT_REFUSED)
     if first.authorized_networks is not None:
-        raise WorkerPathError(
-            "REFUSED: split open patch step 1 MUST NOT open authorizedNetworks before sslMode is verified",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError("REFUSED: split open patch step 1 MUST NOT open authorizedNetworks before sslMode is verified", exit_code=EXIT_REFUSED)
     if first.connector_enforcement == OPEN_CONNECTOR_ENFORCEMENT:
-        raise WorkerPathError(
-            "REFUSED: split open patch step 1 MUST NOT set connectorEnforcement=NOT_REQUIRED before sslMode is verified",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError("REFUSED: split open patch step 1 MUST NOT set connectorEnforcement=NOT_REQUIRED before sslMode is verified", exit_code=EXIT_REFUSED)
     if second.ssl_mode is not None and second.ssl_mode != TARGET_SSL_MODE:
-        raise WorkerPathError(
-            "REFUSED: split open patch step 2 MUST NOT downgrade sslMode",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError("REFUSED: split open patch step 2 MUST NOT downgrade sslMode", exit_code=EXIT_REFUSED)
     if not second.authorized_networks:
-        raise WorkerPathError(
-            "REFUSED: split open patch step 2 MUST set validated Cloudflare authorizedNetworks LAST",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError("REFUSED: split open patch step 2 MUST set validated Cloudflare authorizedNetworks LAST", exit_code=EXIT_REFUSED)
     parse_and_validate_cf_ipv4_cidrs(second.authorized_networks)
     if second.connector_enforcement != OPEN_CONNECTOR_ENFORCEMENT:
-        raise WorkerPathError(
-            f"REFUSED: split open patch step 2 MUST set connectorEnforcement={OPEN_CONNECTOR_ENFORCEMENT}",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError(f"REFUSED: split open patch step 2 MUST set connectorEnforcement={OPEN_CONNECTOR_ENFORCEMENT}", exit_code=EXIT_REFUSED)
 
 
 def patch_step_to_gcloud_args(instance: str, step: PatchStep, *, async_mode: bool = True) -> list[str]:
@@ -1026,7 +968,7 @@ def patch_step_to_gcloud_args(instance: str, step: PatchStep, *, async_mode: boo
 
 
 # ---------------------------------------------------------------------------
-# Rule 4: Worker Role, Minimal Grants & max_connections Budget
+# Rule 4 + S3: Worker Role, Minimal Grants & max_connections Budget
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class ConnectionBudget:
@@ -1075,16 +1017,10 @@ def validate_worker_role(role: str) -> dict[str, Any]:
     if not r:
         raise WorkerPathError("REFUSED: worker role is required", exit_code=EXIT_REFUSED)
     rl = r.lower()
-    if (
-        rl in FORBIDDEN_WORKER_ROLES
-        or rl.startswith("pg_")
-        or rl.startswith("cloudsql")
-        or "@" in r
-    ):
+    if rl in FORBIDDEN_WORKER_ROLES or rl.startswith("pg_") or rl.startswith("cloudsql") or "@" in r:
         raise WorkerPathError(
             f"REFUSED: role {r!r} is forbidden for Worker path "
-            f"(must be a dedicated worker role in {sorted(ALLOWED_WORKER_ROLES)}; "
-            "admin roles and sv_controller are strictly forbidden)",
+            f"(must be in {sorted(ALLOWED_WORKER_ROLES)}; admin roles and sv_controller are strictly forbidden)",
             exit_code=EXIT_REFUSED,
         )
     if r not in ALLOWED_WORKER_ROLES:
@@ -1130,14 +1066,10 @@ def validate_connection_budget(
         ("max_connections", max_connections),
     ):
         if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-            raise WorkerPathError(
-                f"REFUSED: connection budget parameter {label} must be a positive integer, got {val!r}",
-                exit_code=EXIT_REFUSED,
-            )
+            raise WorkerPathError(f"REFUSED: connection budget parameter {label} must be a positive integer", exit_code=EXIT_REFUSED)
     if eff_role_limit > hyperdrive_pool:
         raise WorkerPathError(
-            f"REFUSED: role {worker_role!r} CONNECTION LIMIT ({eff_role_limit}) exceeds "
-            f"hyperdrive_pool budget ({hyperdrive_pool})",
+            f"REFUSED: role {worker_role!r} CONNECTION LIMIT ({eff_role_limit}) exceeds hyperdrive_pool ({hyperdrive_pool})",
             exit_code=EXIT_REFUSED,
         )
     total = hyperdrive_pool + controller_conns + m1c_reserve
@@ -1159,15 +1091,13 @@ def validate_connection_budget(
 
 
 def validate_origin_connection_limit(worker_role: str, origin_connection_limit: int | None) -> int:
-    """S1: Enforce Hyperdrive `origin_connection_limit` <= worker role CONNECTION LIMIT."""
+    """S1 + S3: Default Hyperdrive origin_connection_limit = 20 for sv_trade (below 25) / 12 for sv_worker_bg."""
     role_spec = validate_worker_role(worker_role)
     role_limit = int(role_spec["conn_limit"])
-    eff = role_limit if origin_connection_limit is None else origin_connection_limit
+    default_lim = int(role_spec["default_hyperdrive_origin_limit"])
+    eff = default_lim if origin_connection_limit is None else origin_connection_limit
     if isinstance(eff, bool) or not isinstance(eff, int) or eff < 1:
-        raise WorkerPathError(
-            f"REFUSED: origin_connection_limit must be a positive integer, got {eff!r}",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError(f"REFUSED: origin_connection_limit must be a positive integer, got {eff!r}", exit_code=EXIT_REFUSED)
     if eff > role_limit:
         raise WorkerPathError(
             f"REFUSED: Hyperdrive origin_connection_limit ({eff}) exceeds role {worker_role!r} CONNECTION LIMIT ({role_limit})",
@@ -1193,22 +1123,13 @@ def apply_worker_role_login_and_grants(
     m1c_reserve: int = DEFAULT_M1C_RESERVE,
     vault: SecretVault,
 ) -> dict[str, Any]:
-    """Enable LOGIN on dedicated worker role with local SCRAM-SHA-256 verifier & minimal DML grants (Rule 4 + F3)."""
     role_spec = validate_worker_role(worker_role)
     schemas = validate_grant_schemas(grant_schemas)
     if not worker_password or len(worker_password) < 16:
-        raise WorkerPathError(
-            "REFUSED: worker role password must be at least 16 characters",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError("REFUSED: worker role password must be at least 16 characters", exit_code=EXIT_REFUSED)
     vault.add(worker_password)
 
-    # F3: Compute SCRAM-SHA-256 verifier locally BEFORE touching PG (zero plaintext password in SQL/logs!).
-    scram_verifier = compute_scram_sha256_verifier(
-        worker_password,
-        worker_role,
-        pgconn=getattr(conn, "pgconn", None),
-    )
+    scram_verifier = compute_scram_sha256_verifier(worker_password, worker_role, pgconn=getattr(conn, "pgconn", None))
     vault.add(scram_verifier)
 
     with conn.cursor() as cur:
@@ -1227,10 +1148,8 @@ def apply_worker_role_login_and_grants(
             role_conn_limit=int(role_spec["conn_limit"]),
         )
 
-        # Verify role exists and is non-privileged before altering.
         cur.execute(
-            "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolinherit "
-            "FROM pg_roles WHERE rolname = %s",
+            "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolinherit FROM pg_roles WHERE rolname = %s",
             (worker_role,),
         )
         rrow = cur.fetchone()
@@ -1241,17 +1160,14 @@ def apply_worker_role_login_and_grants(
             )
         if any(bool(x) for x in rrow[1:5]):
             raise WorkerPathError(
-                f"REFUSED: worker role {worker_role!r} has forbidden privilege flags "
-                "(must be NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT)",
+                f"REFUSED: worker role {worker_role!r} has forbidden privilege flags",
                 exit_code=EXIT_REFUSED,
             )
 
-        # Verify role is NOT a member of any forbidden/admin role or sv_controller.
         cur.execute(
             "SELECT r.rolname FROM pg_auth_members m "
             "JOIN pg_roles r ON r.oid = m.roleid "
-            "JOIN pg_roles u ON u.oid = m.member "
-            "WHERE u.rolname = %s",
+            "JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = %s",
             (worker_role,),
         )
         memberships = {str(m[0]) for m in (cur.fetchall() or [])}
@@ -1264,11 +1180,7 @@ def apply_worker_role_login_and_grants(
                 exit_code=EXIT_REFUSED,
             )
 
-        # Verify role owns 0 schemas and 0 tables/views (grants_stage1.sql S-D invariant).
-        cur.execute(
-            "SELECT count(*) FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE r.rolname = %s",
-            (worker_role,),
-        )
+        cur.execute("SELECT count(*) FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE r.rolname = %s", (worker_role,))
         owned_schemas = int((cur.fetchone() or (0,))[0])
         cur.execute(
             "SELECT count(*) FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner "
@@ -1278,8 +1190,7 @@ def apply_worker_role_login_and_grants(
         owned_tables = int((cur.fetchone() or (0,))[0])
         if owned_schemas > 0 or owned_tables > 0:
             raise WorkerPathError(
-                f"REFUSED: worker role {worker_role!r} owns objects "
-                f"(schemas={owned_schemas}, tables={owned_tables}); must own 0",
+                f"REFUSED: worker role {worker_role!r} owns objects (schemas={owned_schemas}, tables={owned_tables}); must own 0",
                 exit_code=EXIT_REFUSED,
             )
 
@@ -1287,9 +1198,7 @@ def apply_worker_role_login_and_grants(
         q_db = _q_ident(cur_db)
         q_owner = _q_ident(cur_owner)
 
-        # F3: Standard ALTER ROLE with locally computed SCRAM-SHA-256 verifier (works on real psycopg 3 + PG16!).
-        alter_stmt = build_alter_role_login_sql(worker_role, int(role_spec["conn_limit"]), scram_verifier)
-        cur.execute(alter_stmt)
+        cur.execute(build_alter_role_login_sql(worker_role, int(role_spec["conn_limit"]), scram_verifier))
 
         cur.execute(f"REVOKE ALL ON DATABASE {q_db} FROM PUBLIC")
         cur.execute(f"REVOKE ALL ON DATABASE {q_db} FROM {q_role}")
@@ -1300,10 +1209,7 @@ def apply_worker_role_login_and_grants(
             q_sc = _q_ident(sc)
             cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (sc,))
             if cur.fetchone() is None:
-                raise WorkerPathError(
-                    f"REFUSED: target grant schema {sc!r} does not exist in database",
-                    exit_code=EXIT_REFUSED,
-                )
+                raise WorkerPathError(f"REFUSED: target grant schema {sc!r} does not exist in database", exit_code=EXIT_REFUSED)
             cur.execute(f"REVOKE ALL ON SCHEMA {q_sc} FROM PUBLIC")
             cur.execute(f"REVOKE ALL ON SCHEMA {q_sc} FROM {q_role}")
             cur.execute(f"GRANT USAGE ON SCHEMA {q_sc} TO {q_role}")
@@ -1311,18 +1217,9 @@ def apply_worker_role_login_and_grants(
             cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {q_sc} TO {q_role}")
             cur.execute(f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA {q_sc} FROM {q_role}")
             cur.execute(f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {q_sc} TO {q_role}")
-            cur.execute(
-                f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} "
-                f"REVOKE ALL ON TABLES FROM {q_role}"
-            )
-            cur.execute(
-                f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} "
-                f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {q_role}"
-            )
-            cur.execute(
-                f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} "
-                f"GRANT USAGE, SELECT ON SEQUENCES TO {q_role}"
-            )
+            cur.execute(f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} REVOKE ALL ON TABLES FROM {q_role}")
+            cur.execute(f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {q_role}")
+            cur.execute(f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} GRANT USAGE, SELECT ON SEQUENCES TO {q_role}")
 
         cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'sv_compat'")
         if cur.fetchone() is not None:
@@ -1341,16 +1238,12 @@ def apply_worker_role_login_and_grants(
                 cur.execute(f"REVOKE ALL ON SCHEMA {q_other} FROM {q_role}")
 
         cur.execute(
-            "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolconnlimit "
-            "FROM pg_roles WHERE rolname = %s",
+            "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolconnlimit FROM pg_roles WHERE rolname = %s",
             (worker_role,),
         )
         rb = cur.fetchone()
         if not rb or not bool(rb[0]) or bool(rb[1]) or bool(rb[2]) or bool(rb[3]) or int(rb[4]) != int(role_spec["conn_limit"]):
-            raise WorkerPathError(
-                f"READBACK_FAIL: worker role {worker_role!r} readback mismatch after ALTER ROLE",
-                exit_code=EXIT_ERROR,
-            )
+            raise WorkerPathError(f"READBACK_FAIL: worker role {worker_role!r} readback mismatch after ALTER ROLE", exit_code=EXIT_ERROR)
 
     conn.commit()
     return {
@@ -1364,7 +1257,6 @@ def apply_worker_role_login_and_grants(
 
 
 def disable_worker_role_login(conn: Any, *, worker_role: str) -> dict[str, Any]:
-    """S5: Optional `ALTER ROLE <worker_role> NOLOGIN` during `close --disable-worker-login`."""
     validate_worker_role(worker_role)
     q_role = _q_ident(worker_role)
     with conn.cursor() as cur:
@@ -1381,7 +1273,7 @@ def disable_worker_role_login(conn: Any, *, worker_role: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Rule 8 + S2/S3: Cert Expiry Evaluation & 30-Day Pre-Expiry Alerting (0 New D1 Tables)
+# Rule 8: Cert Expiry Evaluation & Alerting
 # ---------------------------------------------------------------------------
 def parse_iso_utc(raw: str) -> dt.datetime:
     text = (raw or "").strip()
@@ -1392,10 +1284,7 @@ def parse_iso_utc(raw: str) -> dt.datetime:
     try:
         parsed = dt.datetime.fromisoformat(text)
     except ValueError:
-        raise WorkerPathError(
-            "REFUSED: unparseable certificate expiry timestamp (expected ISO-8601)",
-            exit_code=EXIT_REFUSED,
-        ) from None
+        raise WorkerPathError("REFUSED: unparseable certificate expiry timestamp (expected ISO-8601)", exit_code=EXIT_REFUSED) from None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
     return parsed.astimezone(dt.timezone.utc)
@@ -1418,14 +1307,11 @@ def evaluate_cert_expiry(
     delta_sec = (exp_dt - cur_dt).total_seconds()
     days_remaining = round(delta_sec / 86400.0, 2)
     if delta_sec <= 0:
-        status = "expired"
-        alert_required = True
+        status, alert_required = "expired", True
     elif delta_sec <= warn_days * 86400:
-        status = "warning"
-        alert_required = True
+        status, alert_required = "warning", True
     else:
-        status = "ok"
-        alert_required = False
+        status, alert_required = "ok", False
 
     return {
         "cert_expires_at": _utc_now_iso(exp_dt),
@@ -1450,7 +1336,6 @@ def dispatch_cert_expiry_alert(
     vault: SecretVault | None = None,
     best_effort: bool = False,
 ) -> dict[str, Any]:
-    """Dispatch 30-day cert pre-expiry alert via existing Discord webhook & optional KV (0 D1 tables)."""
     v = vault if vault is not None else SecretVault()
     result: dict[str, Any] = {
         "alert_required": bool(expiry_eval.get("alert_required")),
@@ -1508,12 +1393,9 @@ def dispatch_cert_expiry_alert(
             if best_effort:
                 result["warnings"].append("discord_webhook_insecure_scheme")
                 return result
-            raise WorkerPathError(
-                "REFUSED: Discord operator webhook URL must use https://",
-                exit_code=EXIT_REFUSED,
-            )
+            raise WorkerPathError("REFUSED: Discord operator webhook URL must use https://", exit_code=EXIT_REFUSED)
         body = json.dumps({"content": msg[:1900]}).encode("utf-8")
-        headers = {"Content-Type": "application/json", "User-Agent": "stockvision-worker-path/2"}
+        headers = {"Content-Type": "application/json", "User-Agent": "stockvision-worker-path/3"}
         if http_post is None:
             def _default_post(u: str, hdrs: dict[str, str], b: bytes, t: float) -> tuple[int, str]:
                 req = urllib.request.Request(u, data=b, method="POST", headers=hdrs)
@@ -1525,31 +1407,21 @@ def dispatch_cert_expiry_alert(
         try:
             code, _ = poster(hook, headers, body, 10.0)
             if code < 200 or code >= 300:
-                raise WorkerPathError(
-                    f"Discord operator alert delivery failed (HTTP {code})",
-                    exit_code=EXIT_ERROR,
-                    error_class=f"discord_http_{code}",
-                )
+                raise WorkerPathError(f"Discord operator alert delivery failed (HTTP {code})", exit_code=EXIT_ERROR, error_class=f"discord_http_{code}")
             result["discord_sent"] = True
         except Exception as exc:
             if not best_effort:
                 if isinstance(exc, WorkerPathError):
                     raise
-                raise WorkerPathError(
-                    f"Discord operator alert delivery failed ({type(exc).__name__})",
-                    exit_code=EXIT_ERROR,
-                    error_class=type(exc).__name__,
-                ) from None
+                raise WorkerPathError(f"Discord operator alert delivery failed ({type(exc).__name__})", exit_code=EXIT_ERROR, error_class=type(exc).__name__) from None
             result["warnings"].append(f"discord_alert_failed:{_format_diag_error(exc, v)}")
     return result
 
 
 # ---------------------------------------------------------------------------
-# Cloudflare REST API Client (Rule 5, Rule 7, F1, F6, S1)
+# Cloudflare REST API Client (Rule 5, Rule 7, R4, S1, S3)
 # ---------------------------------------------------------------------------
 class CloudflareApiClient:
-    """Minimal Cloudflare v4 REST API client using HTTPS headers + JSON request body only."""
-
     def __init__(
         self,
         *,
@@ -1590,7 +1462,7 @@ class CloudflareApiClient:
         url = f"{self._api_base}{path}"
         headers = {
             "Authorization": f"Bearer {self._api_token}",
-            "User-Agent": "stockvision-worker-path/2",
+            "User-Agent": "stockvision-worker-path/3",
         }
         payload_bytes: bytes | None = raw_body
         if json_body is not None:
@@ -1600,9 +1472,7 @@ class CloudflareApiClient:
             headers["Content-Type"] = content_type
 
         if self._http_request is None:
-            def _default_req(
-                m: str, u: str, hdrs: dict[str, str], data: bytes | None, t: float
-            ) -> tuple[int, str]:
+            def _default_req(m: str, u: str, hdrs: dict[str, str], data: bytes | None, t: float) -> tuple[int, str]:
                 req = urllib.request.Request(u, data=data, method=m, headers=hdrs)
                 try:
                     with urllib.request.urlopen(req, timeout=t) as resp:
@@ -1617,6 +1487,7 @@ class CloudflareApiClient:
         try:
             status, resp_text = requester(method, url, headers, payload_bytes, self._timeout_sec)
         except Exception as exc:
+            # Note: OperationInterruptedError is BaseException, so it propagates straight out (R2)!
             raise CloudflareApiError(
                 sanitize_output_text(f"Cloudflare API {method} transport failed ({type(exc).__name__})", self._vault.values()),
                 http_status=0,
@@ -1632,23 +1503,15 @@ class CloudflareApiClient:
                 data = {}
 
         raw_errors = data.get("errors") if isinstance(data.get("errors"), list) else []
-        error_codes = [
-            int(e["code"])
-            for e in raw_errors
-            if isinstance(e, Mapping) and isinstance(e.get("code"), int)
-        ]
+        error_codes = [int(e["code"]) for e in raw_errors if isinstance(e, Mapping) and isinstance(e.get("code"), int)]
         raw_msgs = [
             sanitize_output_text(str(e.get("message") or ""), self._vault.values())
             for e in raw_errors
             if isinstance(e, Mapping) and e.get("message")
         ]
-        success = data.get("success")
-        if status < 200 or status >= 300 or success is False:
+        if status < 200 or status >= 300 or data.get("success") is False:
             raise CloudflareApiError(
-                sanitize_output_text(
-                    f"Cloudflare API {method} failed http={status} codes={error_codes}",
-                    self._vault.values(),
-                ),
+                sanitize_output_text(f"Cloudflare API {method} failed http={status} codes={error_codes}", self._vault.values()),
                 http_status=status,
                 error_codes=error_codes,
                 raw_error_messages=raw_msgs,
@@ -1663,11 +1526,7 @@ class CloudflareApiClient:
         private_key_pem: str | None = None,
         ca: bool = False,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "name": name,
-            "certificates": certificate_pem,
-            "ca": bool(ca),
-        }
+        body: dict[str, Any] = {"name": name, "certificates": certificate_pem, "ca": bool(ca)}
         if private_key_pem is not None:
             self._vault.add(private_key_pem)
             body["private_key"] = private_key_pem
@@ -1677,8 +1536,18 @@ class CloudflareApiClient:
             raise CloudflareApiError("Cloudflare mTLS upload missing result.id", http_status=200)
         return result
 
+    def set_hyperdrive_mtls_binding(self, cert_id: str, *, enabled: bool) -> dict[str, Any]:
+        """S1: Enable/disable Hyperdrive mTLS binding (`POST .../hyperdrive/mtls/bind`) before use / before delete."""
+        body = {"certificate_id": cert_id, "enabled": bool(enabled)}
+        try:
+            resp = self._call("POST", f"/accounts/{self._account_id}/hyperdrive/mtls/bind", json_body=body)
+            return {"cert_id": cert_id, "enabled": bool(enabled), "ok": True, "result": resp.get("result")}
+        except CloudflareApiError as exc:
+            if exc.http_status in (404, 405):
+                return {"cert_id": cert_id, "enabled": bool(enabled), "ok": False, "status": exc.http_status}
+            raise
+
     def get_mtls_certificate(self, cert_id: str) -> dict[str, Any]:
-        """F6 preflight: Verify an uploaded Cloudflare mTLS / CA cert exists and is readable."""
         resp = self._call("GET", f"/accounts/{self._account_id}/mtls_certificates/{cert_id}")
         result = resp.get("result")
         if not isinstance(result, dict) or not result.get("id"):
@@ -1703,13 +1572,9 @@ class CloudflareApiClient:
         caching_disabled: bool = True,
         origin_connection_limit: int | None = None,
     ) -> dict[str, Any]:
-        """Create Hyperdrive config via REST API JSON body (Rule 5 + S1 origin_connection_limit)."""
         self._vault.add(password)
         self._vault.add(host)
-        mtls_block: dict[str, Any] = {
-            "ca_certificate_id": ca_certificate_id,
-            "sslmode": sslmode,
-        }
+        mtls_block: dict[str, Any] = {"ca_certificate_id": ca_certificate_id, "sslmode": sslmode}
         if mtls_certificate_id:
             mtls_block["mtls_certificate_id"] = mtls_certificate_id
         body: dict[str, Any] = {
@@ -1767,11 +1632,7 @@ class CloudflareApiClient:
         }
         if origin_connection_limit is not None:
             body["origin_connection_limit"] = int(origin_connection_limit)
-        resp = self._call(
-            "PATCH",
-            f"/accounts/{self._account_id}/hyperdrive/configs/{config_id}",
-            json_body=body,
-        )
+        resp = self._call("PATCH", f"/accounts/{self._account_id}/hyperdrive/configs/{config_id}", json_body=body)
         result = resp.get("result")
         if not isinstance(result, dict):
             raise CloudflareApiError("Cloudflare Hyperdrive patch missing result object", http_status=200)
@@ -1807,7 +1668,7 @@ class CloudflareApiClient:
 
 
 # ---------------------------------------------------------------------------
-# Rule 7: Cloudflare Error 1476 Bounded Retry & Resumable Cleanup
+# Rule 7 + S1: Disable Hyperdrive mTLS Binding & Delete Cert with 1476 Retry
 # ---------------------------------------------------------------------------
 def delete_cf_cert_with_1476_retry(
     cf_client: CloudflareApiClient,
@@ -1818,6 +1679,17 @@ def delete_cf_cert_with_1476_retry(
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
+    """S1 + Rule 7: Disable Hyperdrive mTLS binding (`enabled: false`) FIRST, then delete with 1476 retry."""
+    unbind_attempted = False
+    unbind_ok = False
+    try:
+        ub = cf_client.set_hyperdrive_mtls_binding(cert_id, enabled=False)
+        unbind_attempted = True
+        unbind_ok = bool(ub.get("ok"))
+    except Exception:
+        unbind_attempted = True
+        unbind_ok = False
+
     attempts = 0
     total_tries = max(1, int(max_retries) + 1)
     now_iso = _utc_now_iso(now_fn() if now_fn else None)
@@ -1829,6 +1701,8 @@ def delete_cf_cert_with_1476_retry(
                 "cert_id": cert_id,
                 "deleted": True,
                 "pending": False,
+                "unbind_attempted": unbind_attempted,
+                "unbind_ok": unbind_ok,
                 "attempts": attempts,
                 "completed_at": _utc_now_iso(now_fn() if now_fn else None),
             }
@@ -1839,6 +1713,8 @@ def delete_cf_cert_with_1476_retry(
                     "deleted": True,
                     "already_absent": True,
                     "pending": False,
+                    "unbind_attempted": unbind_attempted,
+                    "unbind_ok": unbind_ok,
                     "attempts": attempts,
                     "completed_at": _utc_now_iso(now_fn() if now_fn else None),
                 }
@@ -1852,6 +1728,8 @@ def delete_cf_cert_with_1476_retry(
                     "cert_id": cert_id,
                     "deleted": False,
                     "pending": True,
+                    "unbind_attempted": unbind_attempted,
+                    "unbind_ok": unbind_ok,
                     "reason": "cf_error_1476",
                     "error_code": CF_CERT_IN_USE_ERROR_CODE,
                     "attempts": attempts,
@@ -1863,6 +1741,8 @@ def delete_cf_cert_with_1476_retry(
         "cert_id": cert_id,
         "deleted": False,
         "pending": True,
+        "unbind_attempted": unbind_attempted,
+        "unbind_ok": unbind_ok,
         "reason": "cf_error_1476",
         "error_code": CF_CERT_IN_USE_ERROR_CODE,
         "attempts": attempts,
@@ -1872,12 +1752,10 @@ def delete_cf_cert_with_1476_retry(
 
 
 # ---------------------------------------------------------------------------
-# Runtime Environment / Subprocess Adapters (100% Injectable for Offline Tests)
+# Runtime Environment / Subprocess Adapters
 # ---------------------------------------------------------------------------
 @dataclass
 class WorkerPathRuntime:
-    """Dependency-injection container so tests run 100% offline with zero cloud calls."""
-
     gcloud_runner: Callable[[list[str], str, float], str] | None = None
     wrangler_runner: Callable[[list[str], str | None, Path | None, float], tuple[int, str, str]] | None = None
     http_get: Callable[[str, float], tuple[int, str]] | None = None
@@ -1916,6 +1794,7 @@ class WorkerPathRuntime:
             except WorkerPathError:
                 raise
             except Exception as exc:
+                # OperationInterruptedError is BaseException -> never caught here (R2)!
                 raise WorkerPathError(
                     sanitize_output_text(f"gcloud {label} failed ({type(exc).__name__})", vault.values()),
                     exit_code=EXIT_ERROR,
@@ -1933,17 +1812,9 @@ class WorkerPathRuntime:
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            raise WorkerPathError(
-                f"gcloud {label} timed out",
-                exit_code=EXIT_ERROR,
-                error_class="gcloud_timeout",
-            ) from None
+            raise WorkerPathError(f"gcloud {label} timed out", exit_code=EXIT_ERROR, error_class="gcloud_timeout") from None
         except OSError as exc:
-            raise WorkerPathError(
-                f"gcloud {label} failed to launch ({type(exc).__name__})",
-                exit_code=EXIT_ERROR,
-                error_class=type(exc).__name__,
-            ) from None
+            raise WorkerPathError(f"gcloud {label} failed to launch ({type(exc).__name__})", exit_code=EXIT_ERROR, error_class=type(exc).__name__) from None
         if proc.returncode != 0:
             safe_err = sanitize_output_text((proc.stderr or "").strip(), vault.values())
             err_cls = "operation_in_progress" if _OP_IN_PROGRESS_RE.search(safe_err) else f"gcloud_rc_{proc.returncode}"
@@ -1978,11 +1849,7 @@ class WorkerPathRuntime:
         except subprocess.TimeoutExpired:
             raise WorkerPathError("wrangler command timed out", exit_code=EXIT_ERROR, error_class="wrangler_timeout") from None
         except OSError as exc:
-            raise WorkerPathError(
-                f"wrangler failed to launch ({type(exc).__name__})",
-                exit_code=EXIT_ERROR,
-                error_class=type(exc).__name__,
-            ) from None
+            raise WorkerPathError(f"wrangler failed to launch ({type(exc).__name__})", exit_code=EXIT_ERROR, error_class=type(exc).__name__) from None
         return (
             proc.returncode,
             sanitize_output_text(proc.stdout or "", vault.values()),
@@ -1993,23 +1860,12 @@ class WorkerPathRuntime:
 # ---------------------------------------------------------------------------
 # Cloud SQL Instance Describe, Operations Wait (F5) & Secret Helpers
 # ---------------------------------------------------------------------------
-def describe_instance(
-    rt: WorkerPathRuntime,
-    instance: str,
-    vault: SecretVault,
-    *,
-    retries: int = 1,
-) -> dict[str, Any]:
-    """Read full Cloud SQL instance metadata JSON (optional retries for F9 close readback)."""
+def describe_instance(rt: WorkerPathRuntime, instance: str, vault: SecretVault, *, retries: int = 1) -> dict[str, Any]:
     last_exc: Exception | None = None
     attempts = max(1, int(retries))
     for idx in range(attempts):
         try:
-            raw = rt.run_gcloud(
-                ["sql", "instances", "describe", instance, "--format=json"],
-                "sql instances describe",
-                vault=vault,
-            )
+            raw = rt.run_gcloud(["sql", "instances", "describe", instance, "--format=json"], "sql instances describe", vault=vault)
             doc = json.loads(raw)
             if not isinstance(doc, dict) or not isinstance(doc.get("settings"), dict):
                 raise WorkerPathError("Cloud SQL instances describe missing `settings` object", exit_code=EXIT_ERROR)
@@ -2022,6 +1878,7 @@ def describe_instance(
                     vault.add(ip_entry["ipAddress"])
             return doc
         except Exception as exc:
+            # OperationInterruptedError is BaseException -> propagates straight out (R2)!
             last_exc = exc
             if idx + 1 < attempts:
                 rt.sleep_fn(min(2.0 * (idx + 1), 10.0))
@@ -2035,7 +1892,6 @@ def describe_instance(
 
 
 def list_pending_sql_operations(rt: WorkerPathRuntime, instance: str, vault: SecretVault) -> list[dict[str, Any]]:
-    """F5: List any PENDING / RUNNING Cloud SQL operations on the formal instance."""
     raw = rt.run_gcloud(
         ["sql", "operations", "list", f"--instance={instance}", "--filter=status!=DONE", "--format=json"],
         "sql operations list",
@@ -2063,7 +1919,6 @@ def wait_for_sql_operation(
     *,
     timeout_sec: int | None = None,
 ) -> None:
-    """F5: Wait for a Cloud SQL operation via `gcloud sql operations wait` (default >= 900s)."""
     eff_timeout = max(60, int(timeout_sec if timeout_sec is not None else rt.operation_wait_timeout_sec))
     raw = rt.run_gcloud(
         ["sql", "operations", "wait", op_name, f"--timeout={eff_timeout}", "--format=json"],
@@ -2075,11 +1930,7 @@ def wait_for_sql_operation(
         try:
             doc = json.loads(raw)
             if isinstance(doc, Mapping) and doc.get("error"):
-                raise WorkerPathError(
-                    "Cloud SQL operation finished with error",
-                    exit_code=EXIT_ERROR,
-                    error_class="sql_operation_error",
-                )
+                raise WorkerPathError("Cloud SQL operation finished with error", exit_code=EXIT_ERROR, error_class="sql_operation_error")
         except WorkerPathError:
             raise
         except Exception:
@@ -2094,7 +1945,6 @@ def wait_for_no_pending_operations(
     max_rounds: int = 6,
     poll_sec: float = 3.0,
 ) -> int:
-    """F5: Wait until 0 PENDING/RUNNING Cloud SQL operations remain before patching or final readback."""
     waited_ops = 0
     for round_idx in range(max(1, max_rounds)):
         pending = list_pending_sql_operations(rt, instance, vault)
@@ -2125,7 +1975,6 @@ def run_sql_patch_async_and_wait(
     label: str,
     vault: SecretVault,
 ) -> str | None:
-    """F5: Submit `gcloud sql instances patch --async --format=json` then wait via `operations wait` (>=15m)."""
     raw = rt.run_gcloud(patch_args, label, vault=vault)
     op_name: str | None = None
     if raw.strip():
@@ -2135,11 +1984,7 @@ def run_sql_patch_async_and_wait(
                 op_name = str(doc.get("name") or "").strip() or None
                 status = str(doc.get("status") or "").upper()
                 if doc.get("error"):
-                    raise WorkerPathError(
-                        f"Cloud SQL patch {label} returned operation error",
-                        exit_code=EXIT_ERROR,
-                        error_class="sql_patch_error",
-                    )
+                    raise WorkerPathError(f"Cloud SQL patch {label} returned operation error", exit_code=EXIT_ERROR, error_class="sql_patch_error")
                 if status == "DONE":
                     return op_name
         except WorkerPathError:
@@ -2167,22 +2012,17 @@ def extract_server_ca(instance_doc: Mapping[str, Any]) -> tuple[str, str]:
     ca = instance_doc.get("serverCaCert")
     if not isinstance(ca, Mapping) or not isinstance(ca.get("cert"), str) or not ca["cert"].strip():
         raise WorkerPathError("Cloud SQL instance describe missing serverCaCert.cert", exit_code=EXIT_ERROR)
-    exp = str(ca.get("expirationTime") or "").strip()
-    return ca["cert"], exp
+    return ca["cert"], str(ca.get("expirationTime") or "").strip()
 
 
 def assert_allowlisted_instance(instance: str | None) -> str:
     inst = (instance or FORMAL_INSTANCE).strip()
     if inst != FORMAL_INSTANCE:
-        raise WorkerPathError(
-            f"REFUSED: instance must be exactly {FORMAL_INSTANCE!r}, got {inst!r}",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError(f"REFUSED: instance must be exactly {FORMAL_INSTANCE!r}, got {inst!r}", exit_code=EXIT_REFUSED)
     return inst
 
 
 def assert_wei_go_text(go_text: str | None, command: str) -> str:
-    """F6: `open` and `connect` require explicit `--go "<Wei's exact approval>"`."""
     cleaned = (go_text or "").strip()
     if len(cleaned) < 4:
         raise WorkerPathError(
@@ -2205,28 +2045,13 @@ def read_secret_from_gcp(rt: WorkerPathRuntime, secret_name: str, vault: SecretV
     return val
 
 
-def issue_client_cert(
-    rt: WorkerPathRuntime,
-    *,
-    instance: str,
-    common_name: str,
-    vault: SecretVault,
-) -> dict[str, str]:
-    """Issue Cloud SQL client cert with private key written to 0600 temp file and deleted in finally (Rule 5)."""
+def issue_client_cert(rt: WorkerPathRuntime, *, instance: str, common_name: str, vault: SecretVault) -> dict[str, str]:
     if not _SAFE_COMMON_NAME_RE.fullmatch(common_name):
         raise WorkerPathError(f"REFUSED: invalid cert common name {common_name!r}", exit_code=EXIT_REFUSED)
     with secure_temp_dir("sv-cert-key-") as td:
         key_path = td / "client-key.pem"
         rt.run_gcloud(
-            [
-                "sql",
-                "ssl",
-                "client-certs",
-                "create",
-                common_name,
-                str(key_path),
-                f"--instance={instance}",
-            ],
+            ["sql", "ssl", "client-certs", "create", common_name, str(key_path), f"--instance={instance}"],
             "sql ssl client-certs create",
             vault=vault,
         )
@@ -2239,15 +2064,7 @@ def issue_client_cert(
         vault.add(private_key_pem)
 
     cert_raw = rt.run_gcloud(
-        [
-            "sql",
-            "ssl",
-            "client-certs",
-            "describe",
-            common_name,
-            f"--instance={instance}",
-            "--format=json",
-        ],
+        ["sql", "ssl", "client-certs", "describe", common_name, f"--instance={instance}", "--format=json"],
         "sql ssl client-certs describe",
         vault=vault,
     )
@@ -2299,18 +2116,6 @@ def run_controller_iam_connector_query(
     vault: SecretVault,
     sa_prefix: str = CONTROLLER_SA_PREFIX,
 ) -> int:
-    """F7: Real controller connector check using controller SA IAM login + `SET ROLE sv_controller`.
-
-    Matches `ml-controller/pg_mirror/connect.py` IAM auth:
-      1. Resolve project via `gcloud config get-value project` (redacted).
-      2. Request short-lived OAuth token via
-         `gcloud auth print-access-token --impersonate-service-account=<sa> --scopes=...sqlservice.login`.
-      3. Connect through local `cloud-sql-proxy` on 127.0.0.1:<proxy_port> as `<prefix>@<project>.iam`,
-         run `SET ROLE sv_controller`, and verify `SELECT current_user, 1` returns `('sv_controller', 1)`.
-
-    NEVER falls back to `postgres`! If M1-c lacks `roles/iam.serviceAccountTokenCreator` to
-    impersonate the controller SA, fails explicitly with `CONTROLLER_IAM_IMPERSONATION_UNAVAILABLE`.
-    """
     if rt.controller_connector_probe is not None:
         return int(rt.controller_connector_probe())
 
@@ -2395,7 +2200,7 @@ def run_controller_iam_connector_query(
 
 
 # ---------------------------------------------------------------------------
-# F1 + F4: Bundled Temporary Probe Worker (60s Retry, 0 Residue)
+# F1 + F4 + R2 + R5: Bundled Temporary Probe Worker (401 Retry, 0 Residue)
 # ---------------------------------------------------------------------------
 def _query_probe_worker_with_retry(
     rt: WorkerPathRuntime,
@@ -2404,10 +2209,9 @@ def _query_probe_worker_with_retry(
     probe_token: str,
     vault: SecretVault,
 ) -> tuple[int, dict[str, Any]]:
-    """F4: Poll a newly deployed workers.dev probe URL up to 60s on DNS/edge propagation errors."""
+    """F4 + R5: Poll newly deployed workers.dev probe URL up to 60s on propagation transients INCLUDING 401!"""
     deadline = time.monotonic() + max(0.0, float(rt.probe_retry_timeout_sec))
     attempt = 0
-    last_status = 0
     last_err = "probe_unreachable"
 
     while True:
@@ -2419,7 +2223,7 @@ def _query_probe_worker_with_retry(
                 req = urllib.request.Request(
                     target_url,
                     method="GET",
-                    headers={"Authorization": f"Bearer {probe_token}", "User-Agent": "stockvision-worker-path/2"},
+                    headers={"Authorization": f"Bearer {probe_token}", "User-Agent": "stockvision-worker-path/3"},
                 )
                 try:
                     with urllib.request.urlopen(req, timeout=20.0) as resp:
@@ -2429,6 +2233,7 @@ def _query_probe_worker_with_retry(
                     status = int(err.code)
                     body = err.read().decode("utf-8", errors="replace") if err.fp else ""
         except Exception as exc:
+            # OperationInterruptedError is BaseException -> never swallowed here (R2)!
             last_err = type(exc).__name__
             if time.monotonic() >= deadline:
                 raise WorkerPathError(
@@ -2439,7 +2244,6 @@ def _query_probe_worker_with_retry(
             rt.sleep_fn(rt.probe_retry_interval_sec)
             continue
 
-        last_status = status
         parsed: dict[str, Any] = {}
         if body and body.strip():
             try:
@@ -2449,13 +2253,18 @@ def _query_probe_worker_with_retry(
             except Exception:
                 parsed = {}
 
-        # If the Worker itself executed and returned structured JSON (200 or 502 with error_class),
-        # return immediately (even on 502 PG errors, because that IS the real origin probe outcome!).
-        if status == 200 or ("error_class" in parsed and "ok" in parsed):
+        # R5: 401 `unauthorized` right after `wrangler secret put` is a propagation transient -> RETRY until deadline!
+        if status == 401:
+            if time.monotonic() < deadline:
+                rt.sleep_fn(rt.probe_retry_interval_sec)
+                continue
+            return status, parsed
+
+        # 200 OK or genuine PG origin probe response (e.g. 502 with error_class != unauthorized) -> return immediately!
+        if status == 200 or ("error_class" in parsed and "ok" in parsed and parsed.get("error_class") != "unauthorized"):
             return status, parsed
 
         if status in _TRANSIENT_WORKER_HTTP_CODES and time.monotonic() < deadline:
-            last_err = f"http_{status}"
             rt.sleep_fn(rt.probe_retry_interval_sec)
             continue
 
@@ -2472,13 +2281,9 @@ def run_temp_probe_worker(
     expect_success: bool = True,
     vault: SecretVault,
 ) -> dict[str, Any]:
-    """Deploy bundled temp probe Worker (F4 locked pg@8.23.1), query with 60s retry, delete & verify 0 residue."""
     worker_name = probe_worker_name or f"{PROBE_WORKER_PREFIX}{py_secrets.token_hex(4)}"
     if not _SAFE_WORKER_NAME_RE.fullmatch(worker_name) or not worker_name.startswith(PROBE_WORKER_PREFIX):
-        raise WorkerPathError(
-            f"REFUSED: probe worker name must start with {PROBE_WORKER_PREFIX!r}",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError(f"REFUSED: probe worker name must start with {PROBE_WORKER_PREFIX!r}", exit_code=EXIT_REFUSED)
 
     probe_dir = validate_probe_bundle_ready(rt.probe_dir, require_node_modules=rt.require_probe_node_modules)
     if rt.wrangler_runner is None:
@@ -2490,7 +2295,7 @@ def run_temp_probe_worker(
     deploy_attempted = False
     http_status = 0
     probe_payload: dict[str, Any] = {}
-    query_error: Exception | None = None
+    query_error: BaseException | None = None
     delete_error: Exception | None = None
 
     with secure_temp_dir("sv-probe-worker-") as td:
@@ -2507,13 +2312,8 @@ def run_temp_probe_worker(
             deploy_attempted = True
             rc, out, _err = rt.run_wrangler(["deploy", "--config", str(td / "wrangler.toml")], cwd=td, vault=vault)
             if rc != 0:
-                raise WorkerPathError(
-                    f"Temporary probe Worker deploy failed rc={rc}",
-                    exit_code=EXIT_ERROR,
-                    error_class="wrangler_deploy_failed",
-                )
+                raise WorkerPathError(f"Temporary probe Worker deploy failed rc={rc}", exit_code=EXIT_ERROR, error_class="wrangler_deploy_failed")
 
-            # Rule 5: PROBE_AUTH_TOKEN strictly via stdin (NEVER argv!).
             rc_sec, _, _ = rt.run_wrangler(
                 ["secret", "put", "PROBE_AUTH_TOKEN", "--name", worker_name],
                 stdin_text=probe_token + "\n",
@@ -2521,11 +2321,7 @@ def run_temp_probe_worker(
                 vault=vault,
             )
             if rc_sec != 0:
-                raise WorkerPathError(
-                    f"Temporary probe Worker secret put failed rc={rc_sec}",
-                    exit_code=EXIT_ERROR,
-                    error_class="wrangler_secret_put_failed",
-                )
+                raise WorkerPathError(f"Temporary probe Worker secret put failed rc={rc_sec}", exit_code=EXIT_ERROR, error_class="wrangler_secret_put_failed")
 
             target_url = probe_url
             if not target_url:
@@ -2533,11 +2329,7 @@ def run_temp_probe_worker(
                 if m:
                     target_url = m.group(1)
             if not target_url or not target_url.startswith("https://"):
-                raise WorkerPathError(
-                    "Temporary probe Worker deploy output did not yield an https:// probe URL",
-                    exit_code=EXIT_ERROR,
-                    error_class="probe_url_missing",
-                )
+                raise WorkerPathError("Temporary probe Worker deploy output did not yield an https:// probe URL", exit_code=EXIT_ERROR, error_class="probe_url_missing")
             vault.add(target_url)
 
             http_status, probe_payload = _query_probe_worker_with_retry(
@@ -2558,7 +2350,7 @@ def run_temp_probe_worker(
                         error_class=str(e_cls),
                         sqlstate=str(e_sql) if e_sql else None,
                     )
-        except Exception as exc:
+        except BaseException as exc:
             query_error = exc
         finally:
             if deploy_attempted:
@@ -2574,6 +2366,9 @@ def run_temp_probe_worker(
                         delete_error = exc
                     except Exception as exc:
                         delete_error = exc
+
+    if isinstance(query_error, OperationInterruptedError):
+        raise query_error
 
     remaining = [w for w in cf_client.list_workers_scripts() if w == worker_name or w.startswith(PROBE_WORKER_PREFIX)]
     if delete_error is not None:
@@ -2591,10 +2386,7 @@ def run_temp_probe_worker(
     if query_error is not None:
         if isinstance(query_error, WorkerPathError):
             raise query_error
-        raise WorkerPathError(
-            f"Temporary probe Worker query failed ({_format_diag_error(query_error, vault)})",
-            exit_code=EXIT_ERROR,
-        ) from None
+        raise WorkerPathError(f"Temporary probe Worker query failed ({_format_diag_error(query_error, vault)})", exit_code=EXIT_ERROR) from None
 
     return {
         "probe_worker_name": worker_name,
@@ -2619,7 +2411,6 @@ def _run_cf_ephemeral_hyperdrive_probe(
     expect_success: bool,
     vault: SecretVault,
 ) -> dict[str, Any]:
-    """F1/F2: Run a single Cloudflare-origin probe via temp Hyperdrive + temp Worker, cleaning up both (0 residue)."""
     vault.add(password)
     hd_name = f"{TEMP_HYPERDRIVE_PREFIX}{label}-{py_secrets.token_hex(4)}"
     hd_id: str | None = None
@@ -2663,7 +2454,6 @@ def _run_cf_ephemeral_hyperdrive_probe(
                 if exc.http_status != 404:
                     raise
 
-    # Readback: verify 0 temp Hyperdrive residue!
     leftover_hds = [
         h for h in cf_client.list_hyperdrive_configs()
         if str(h.get("name") or "").startswith(TEMP_HYPERDRIVE_PREFIX)
@@ -2682,6 +2472,7 @@ def _run_cf_ephemeral_hyperdrive_probe(
             "ok": False,
             "http_status": create_error.http_status,
             "error_codes": list(create_error.error_codes),
+            "error_class": f"cf_create_http_{create_error.http_status}",
             "reason": " | ".join(create_error.raw_error_messages) or str(create_error),
             "temp_hyperdrive_residue_count": 0,
         }
@@ -2691,12 +2482,78 @@ def _run_cf_ephemeral_hyperdrive_probe(
         "stage": "probe_worker",
         "ok": bool(probe_out.get("probe_query_ok")),
         "http_status": int(probe_out.get("http_status") or 0),
-        "error_class": payload.get("error_class"),
+        "error_codes": [],
+        "error_class": payload.get("error_class") or (f"http_{probe_out.get('http_status')}" if not probe_out.get("probe_query_ok") else None),
         "sqlstate": payload.get("sqlstate"),
         "reason": str(payload.get("reason") or payload.get("error_class") or ""),
         "temp_hyperdrive_residue_count": 0,
         "probe_worker_residue_count": int(probe_out.get("probe_worker_residue_count", 0)),
     }
+
+
+def _is_valid_no_cert_rejection(p2: Mapping[str, Any], *, with_cert_already_succeeded: bool) -> bool:
+    """F8 + R4: Strict client-cert rejection check for both probe_worker and Hyperdrive create stages."""
+    if p2.get("ok"):
+        return False
+    stage = str(p2.get("stage") or "")
+    reason = str(p2.get("reason") or "")
+    codes = set(int(c) for c in (p2.get("error_codes") or []))
+    http_status = int(p2.get("http_status") or 0)
+
+    if stage == "probe_worker":
+        return bool(_CERT_REJECTION_RE.search(reason))
+
+    if stage == "hyperdrive_create":
+        # R4: Only accept Hyperdrive creation-time rejection when the same run's with-cert check
+        # already succeeded (proving only difference = client cert), AND it is NOT an unrelated
+        # error like 2013 invalid credentials, 403 auth, 5xx, bad name, or unreachable!
+        if not with_cert_already_succeeded:
+            return False
+        if CF_INVALID_DB_CREDENTIALS_CODE in codes or http_status in (401, 403, 404, 500, 503):
+            return False
+        return bool(_CF_HYPERDRIVE_CERT_CREATE_REJECT_RE.search(reason))
+    return False
+
+
+def _is_valid_wrong_password_rejection(p3: Mapping[str, Any]) -> bool:
+    """R4: Accept Cloudflare Hyperdrive error code 2013 on create OR 28P01 / password auth failure on probe."""
+    if p3.get("ok"):
+        return False
+    stage = str(p3.get("stage") or "")
+    reason = str(p3.get("reason") or "")
+    sqlstate = str(p3.get("sqlstate") or "")
+    codes = set(int(c) for c in (p3.get("error_codes") or []))
+
+    if stage == "hyperdrive_create":
+        if CF_INVALID_DB_CREDENTIALS_CODE in codes:
+            return True
+        return bool(_AUTH_REJECTION_RE.search(reason))
+    if stage == "probe_worker":
+        return bool(_AUTH_REJECTION_RE.search(f"{sqlstate} {reason}"))
+    return False
+
+
+def _is_valid_db_unreachable_for_close(res: Mapping[str, Any]) -> bool:
+    """R5: Strict close check — ONLY accept DB-unreachable errors; 401/CF API errors/bad config -> incomplete!"""
+    if res.get("ok"):
+        return False
+    http_status = int(res.get("http_status") or 0)
+    err_cls = str(res.get("error_class") or "").lower()
+    reason = str(res.get("reason") or "")
+    stage = str(res.get("stage") or "")
+
+    # Explicitly reject auth/CF API errors as NOT proof of DB closed!
+    if http_status in (401, 403, 404) or err_cls in ("unauthorized", "hyperdrive_missing", "cf_create_http_401", "cf_create_http_403", "cf_create_http_500"):
+        return False
+    if stage == "probe_worker":
+        if err_cls in ("connection_refused", "timeout"):
+            return True
+        return bool(_DIRECT_CLOSED_RE.search(reason))
+    if stage == "hyperdrive_create":
+        if http_status >= 500 or http_status == 0:
+            return False
+        return bool(_DIRECT_CLOSED_RE.search(reason))
+    return False
 
 
 def verify_open_connectivity(
@@ -2712,12 +2569,11 @@ def verify_open_connectivity(
     controller_proxy_port: int,
     vault: SecretVault,
 ) -> dict[str, Any]:
-    """F1/F2/F7/F8: 5-way post-`open` verification (3 Cloudflare-origin probes + 2 Mac connector checks)."""
     wrong_pw = "wrong-" + py_secrets.token_hex(12)
     vault.add(wrong_pw)
     checks: dict[str, Any] = {}
 
-    # 1. Cloudflare-origin WITH valid client cert + valid password -> MUST SUCCEED (SELECT 1)
+    # 1. Cloudflare-origin WITH valid client cert + valid password -> MUST SUCCEED FIRST (prerequisite for R4!)
     p1 = _run_cf_ephemeral_hyperdrive_probe(
         rt,
         cf_client,
@@ -2738,7 +2594,7 @@ def verify_open_connectivity(
         )
     checks["cf_with_cert_ok"] = True
 
-    # 2. Cloudflare-origin WITHOUT client cert -> MUST BE REJECTED strictly by F8 client-cert regex!
+    # 2. Cloudflare-origin WITHOUT client cert -> MUST BE REJECTED strictly (F8 + R4)!
     p2 = _run_cf_ephemeral_hyperdrive_probe(
         rt,
         cf_client,
@@ -2751,22 +2607,18 @@ def verify_open_connectivity(
         expect_success=False,
         vault=vault,
     )
-    if p2["ok"]:
+    if not _is_valid_no_cert_rejection(p2, with_cert_already_succeeded=True):
         raise WorkerPathError(
-            "VERIFY_FAIL: Cloudflare probe WITHOUT client cert unexpectedly SUCCEEDED",
-            exit_code=EXIT_ERROR,
-            error_class="no_cert_unexpectedly_succeeded",
-        )
-    if not _CERT_REJECTION_RE.search(str(p2.get("reason") or "")):
-        raise WorkerPathError(
-            "VERIFY_FAIL: Cloudflare no-cert probe failed, but NOT due to client certificate requirement "
-            f"(error_class={p2.get('error_class')} reason={sanitize_output_text(str(p2.get('reason') or ''), vault.values())})",
+            "VERIFY_FAIL: Cloudflare no-cert probe did not produce valid client-certificate rejection "
+            f"(stage={p2.get('stage')} error_class={p2.get('error_class')} codes={p2.get('error_codes')} "
+            f"reason={sanitize_output_text(str(p2.get('reason') or ''), vault.values())})",
             exit_code=EXIT_ERROR,
             error_class="no_cert_wrong_rejection_reason",
         )
     checks["cf_no_cert_rejected_due_to_cert"] = True
+    checks["cf_no_cert_rejection_stage"] = p2.get("stage")
 
-    # 3. Cloudflare-origin WITH valid client cert + WRONG password -> MUST BE REJECTED with 28P01!
+    # 3. Cloudflare-origin WITH valid client cert + WRONG password -> MUST BE REJECTED (R4: 2013 or 28P01)!
     p3 = _run_cf_ephemeral_hyperdrive_probe(
         rt,
         cf_client,
@@ -2779,29 +2631,23 @@ def verify_open_connectivity(
         expect_success=False,
         vault=vault,
     )
-    if p3["ok"]:
+    if not _is_valid_wrong_password_rejection(p3):
         raise WorkerPathError(
-            "VERIFY_FAIL: Cloudflare probe with WRONG password unexpectedly SUCCEEDED",
-            exit_code=EXIT_ERROR,
-            error_class="wrong_pw_unexpectedly_succeeded",
-        )
-    p3_diag = f"{p3.get('sqlstate') or ''} {p3.get('reason') or ''}"
-    if not _AUTH_REJECTION_RE.search(p3_diag):
-        raise WorkerPathError(
-            "VERIFY_FAIL: Cloudflare valid-cert + wrong-password failed, but NOT with 28P01/password auth failure "
-            f"(error_class={p3.get('error_class')} sqlstate={p3.get('sqlstate')})",
+            "VERIFY_FAIL: Cloudflare valid-cert + wrong-password did not produce 2013/28P01 auth failure "
+            f"(stage={p3.get('stage')} error_class={p3.get('error_class')} codes={p3.get('error_codes')} sqlstate={p3.get('sqlstate')})",
             exit_code=EXIT_ERROR,
             error_class="wrong_pw_non_auth_error",
         )
     checks["cf_wrong_password_rejected_28P01"] = True
+    checks["cf_wrong_password_rejection_stage"] = p3.get("stage")
 
-    # 4. Controller connector query (F7: real controller SA IAM + SET ROLE sv_controller) -> MUST SUCCEED
+    # 4. Controller IAM connector query
     ctrl_res = run_controller_iam_connector_query(rt, proxy_port=controller_proxy_port, vault=vault)
     if int(ctrl_res) != 1:
         raise WorkerPathError("VERIFY_FAIL: controller connector query did not return 1", exit_code=EXIT_ERROR)
     checks["controller_connector_ok"] = True
 
-    # 5. M1-c connector query (via formal_pg_conn.py local cloud-sql-proxy) -> MUST SUCCEED
+    # 5. M1-c connector query
     m1c_res = _run_m1c_connector_query(pg_spec, rt, vault)
     if int(m1c_res) != 1:
         raise WorkerPathError("VERIFY_FAIL: M1-c connector query did not return 1", exit_code=EXIT_ERROR)
@@ -2823,60 +2669,81 @@ def verify_close_connectivity(
     pg_spec: fpc.PgConnSpec | None,
     controller_proxy_port: int | None,
     vault: SecretVault,
-) -> dict[str, Any]:
-    """F1: Post-`close` verification — Cloudflare-origin direct-with-cert REJECTED & connectors OK."""
+) -> tuple[dict[str, Any], list[str]]:
+    """R1 + R5: Returns `(checks, incomplete_reasons)`.
+
+    - If direct-with-cert SUCCEEDS -> raises `WorkerPathError(..., exit_code=EXIT_CLOSE_FAILED)`.
+    - If CF probe gets 401/CF API error/missing creds, or connectors unavailable -> records in
+      `incomplete_reasons` so caller exits `EXIT_CLOSE_UNVERIFIED` (5) instead of falsely claiming verified!
+    """
     checks: dict[str, Any] = {}
+    incomplete_reasons: list[str] = []
 
     if cf_client and public_ip and worker_role and worker_password and cf_ca_cert_id and cf_client_cert_id:
-        res = _run_cf_ephemeral_hyperdrive_probe(
-            rt,
-            cf_client,
-            label="closed",
-            public_ip=public_ip,
-            worker_role=worker_role,
-            password=worker_password,
-            cf_ca_cert_id=cf_ca_cert_id,
-            cf_client_cert_id=cf_client_cert_id,
-            expect_success=False,
-            vault=vault,
-        )
-        if res["ok"]:
-            raise WorkerPathError(
-                "CLOSE_VERIFY_FAIL: Cloudflare-origin direct connection WITH client cert still SUCCEEDED after close",
-                exit_code=EXIT_CLOSE_FAILED,
-                error_class="cf_direct_still_open",
+        try:
+            res = _run_cf_ephemeral_hyperdrive_probe(
+                rt,
+                cf_client,
+                label="closed",
+                public_ip=public_ip,
+                worker_role=worker_role,
+                password=worker_password,
+                cf_ca_cert_id=cf_ca_cert_id,
+                cf_client_cert_id=cf_client_cert_id,
+                expect_success=False,
+                vault=vault,
             )
-        checks["cf_direct_with_cert_rejected"] = True
-        checks["cf_direct_rejection_class"] = res.get("error_class") or res.get("stage")
-        checks["temp_hyperdrive_residue_count"] = 0
+            if res["ok"]:
+                raise WorkerPathError(
+                    "CLOSE_VERIFY_FAIL: Cloudflare-origin direct connection WITH client cert still SUCCEEDED after close",
+                    exit_code=EXIT_CLOSE_FAILED,
+                    error_class="cf_direct_still_open",
+                )
+            if _is_valid_db_unreachable_for_close(res):
+                checks["cf_direct_with_cert_rejected"] = True
+                checks["cf_direct_rejection_class"] = res.get("error_class") or res.get("stage")
+                checks["temp_hyperdrive_residue_count"] = 0
+            else:
+                checks["cf_direct_with_cert_rejected"] = False
+                incomplete_reasons.append(
+                    f"cf_probe_inconclusive:{res.get('error_class') or res.get('http_status') or 'unknown'}"
+                )
+        except WorkerPathError as exc:
+            if exc.exit_code == EXIT_CLOSE_FAILED:
+                raise
+            incomplete_reasons.append(f"cf_probe_error:{_format_diag_error(exc, vault)}")
+        except Exception as exc:
+            incomplete_reasons.append(f"cf_probe_error:{_format_diag_error(exc, vault)}")
+    else:
+        incomplete_reasons.append("cf_probe_skipped_missing_receipt_or_credentials")
 
     if pg_spec is not None or rt.m1c_connector_probe is not None:
-        m1c_res = (
-            int(rt.m1c_connector_probe())
-            if rt.m1c_connector_probe is not None
-            else _run_m1c_connector_query(pg_spec, rt, vault)  # type: ignore[arg-type]
-        )
-        if m1c_res != 1:
-            raise WorkerPathError(
-                "CLOSE_VERIFY_FAIL: M1-c connector query did not return 1",
-                exit_code=EXIT_CLOSE_FAILED,
+        try:
+            m1c_res = (
+                int(rt.m1c_connector_probe())
+                if rt.m1c_connector_probe is not None
+                else _run_m1c_connector_query(pg_spec, rt, vault)  # type: ignore[arg-type]
             )
-        checks["m1c_connector_ok"] = True
+            if m1c_res != 1:
+                incomplete_reasons.append("m1c_connector_returned_non_1")
+            else:
+                checks["m1c_connector_ok"] = True
+        except Exception as exc:
+            incomplete_reasons.append(f"m1c_connector_error:{_format_diag_error(exc, vault)}")
+    else:
+        incomplete_reasons.append("m1c_connector_skipped_unavailable")
 
     if rt.controller_connector_probe is not None or controller_proxy_port is not None:
-        ctrl_res = run_controller_iam_connector_query(
-            rt,
-            proxy_port=int(controller_proxy_port or 1),
-            vault=vault,
-        )
-        if int(ctrl_res) != 1:
-            raise WorkerPathError(
-                "CLOSE_VERIFY_FAIL: controller connector query did not return 1",
-                exit_code=EXIT_CLOSE_FAILED,
-            )
-        checks["controller_connector_ok"] = True
+        try:
+            ctrl_res = run_controller_iam_connector_query(rt, proxy_port=int(controller_proxy_port or 1), vault=vault)
+            if int(ctrl_res) != 1:
+                incomplete_reasons.append("controller_connector_returned_non_1")
+            else:
+                checks["controller_connector_ok"] = True
+        except Exception as exc:
+            incomplete_reasons.append(f"controller_connector_error:{_format_diag_error(exc, vault)}")
 
-    return checks
+    return checks, incomplete_reasons
 
 
 def verify_hyperdrive_readback(
@@ -2888,22 +2755,14 @@ def verify_hyperdrive_readback(
     expected_client_cert_id: str,
     max_origin_connection_limit: int,
 ) -> None:
-    """Fail-closed Hyperdrive readback: caching.disabled=true, verify-ca, mTLS cert IDs, db/user, S1 conn limit."""
     caching = config.get("caching")
     if not isinstance(caching, Mapping) or caching.get("disabled") is not True:
-        raise WorkerPathError(
-            "READBACK_FAIL: Hyperdrive caching.disabled is NOT true (C7 / GUARDRAIL-NEW-2 violation)",
-            exit_code=EXIT_ERROR,
-            error_class="hyperdrive_caching_enabled",
-        )
+        raise WorkerPathError("READBACK_FAIL: Hyperdrive caching.disabled is NOT true", exit_code=EXIT_ERROR, error_class="hyperdrive_caching_enabled")
     mtls = config.get("mtls")
     if not isinstance(mtls, Mapping):
         raise WorkerPathError("READBACK_FAIL: Hyperdrive mtls block missing", exit_code=EXIT_ERROR)
     if mtls.get("sslmode") != "verify-ca":
-        raise WorkerPathError(
-            f"READBACK_FAIL: Hyperdrive mtls.sslmode={mtls.get('sslmode')!r} != 'verify-ca'",
-            exit_code=EXIT_ERROR,
-        )
+        raise WorkerPathError(f"READBACK_FAIL: Hyperdrive mtls.sslmode={mtls.get('sslmode')!r} != 'verify-ca'", exit_code=EXIT_ERROR)
     if mtls.get("ca_certificate_id") != expected_ca_cert_id:
         raise WorkerPathError("READBACK_FAIL: Hyperdrive mtls.ca_certificate_id mismatch", exit_code=EXIT_ERROR)
     if mtls.get("mtls_certificate_id") != expected_client_cert_id:
@@ -2915,7 +2774,6 @@ def verify_hyperdrive_readback(
         raise WorkerPathError("READBACK_FAIL: Hyperdrive origin.database mismatch", exit_code=EXIT_ERROR)
     if origin.get("user") != expected_user:
         raise WorkerPathError("READBACK_FAIL: Hyperdrive origin.user mismatch", exit_code=EXIT_ERROR)
-    # S1: Enforce origin_connection_limit <= worker role CONNECTION LIMIT on readback!
     raw_lim = config.get("origin_connection_limit")
     if isinstance(raw_lim, bool) or not isinstance(raw_lim, int) or raw_lim < 1 or raw_lim > max_origin_connection_limit:
         raise WorkerPathError(
@@ -2943,7 +2801,6 @@ def cmd_plan(
     warn_days: int = DEFAULT_EXPIRY_WARN_DAYS,
     vault: SecretVault | None = None,
 ) -> dict[str, Any]:
-    """S2: Strictly 100% read-only `plan` (0 Cloud SQL, 0 Cloudflare, 0 KV, 0 Discord writes)."""
     v = vault if vault is not None else SecretVault()
     inst = assert_allowlisted_instance(instance)
     role_spec = validate_worker_role(worker_role)
@@ -2967,11 +2824,7 @@ def cmd_plan(
     except WorkerPathError:
         pub_ip = None
 
-    target_cf_cidrs = fetch_cloudflare_ipv4_cidrs(
-        url=cf_ips_url,
-        http_get=rt.http_get,
-        forbidden_ips=[pub_ip] if pub_ip else (),
-    )
+    target_cf_cidrs = fetch_cloudflare_ipv4_cidrs(url=cf_ips_url, http_get=rt.http_get, forbidden_ips=[pub_ip] if pub_ip else ())
 
     expiry_report: dict[str, Any] | None = None
     if receipt_path is not None and receipt_path.is_file():
@@ -2980,54 +2833,53 @@ def cmd_plan(
         if isinstance(exp_ts, str) and exp_ts.strip():
             expiry_report = evaluate_cert_expiry(exp_ts, now=rt.now_fn(), warn_days=warn_days)
 
-    plan_doc: dict[str, Any] = {
-        "command": "plan",
-        "status": "PLAN_OK",
-        "read_only": True,
-        "writes_performed": 0,
-        "timestamp": _utc_now_iso(rt.now_fn()),
-        "instance": inst,
-        "database": FORMAL_DB,
-        "current_settings": {
-            "state": desc.get("state"),
-            "tier": settings.get("tier"),
-            "edition": settings.get("edition"),
-            "deletionProtectionEnabled": settings.get("deletionProtectionEnabled"),
-            "ipv4Enabled": ip_cfg.get("ipv4Enabled"),
-            "requireSsl": ip_cfg.get("requireSsl"),
-            "sslMode": ip_cfg.get("sslMode"),
-            "connectorEnforcement": ip_cfg.get("connectorEnforcement"),
-            "authorizedNetworks_count": len(current_cidrs),
-            "authorizedNetworks_sha256": cidrs_digest(current_cidrs),
-        },
-        "planned_changes": {
-            "atomic_single_patch": True,
-            "fields": {
-                "settings.ipConfiguration.sslMode": {
-                    "from": ip_cfg.get("sslMode"),
-                    "to": TARGET_SSL_MODE,
-                },
-                "settings.ipConfiguration.authorizedNetworks": {
-                    "from_count": len(current_cidrs),
-                    "to_count": len(target_cf_cidrs),
-                    "to_sha256": cidrs_digest(target_cf_cidrs),
-                    "source_url": cf_ips_url,
-                },
-                "settings.ipConfiguration.connectorEnforcement": {
-                    "from": ip_cfg.get("connectorEnforcement"),
-                    "to": OPEN_CONNECTOR_ENFORCEMENT,
+    return redact_receipt(
+        {
+            "command": "plan",
+            "status": "PLAN_OK",
+            "read_only": True,
+            "writes_performed": 0,
+            "timestamp": _utc_now_iso(rt.now_fn()),
+            "instance": inst,
+            "database": FORMAL_DB,
+            "current_settings": {
+                "state": desc.get("state"),
+                "tier": settings.get("tier"),
+                "edition": settings.get("edition"),
+                "deletionProtectionEnabled": settings.get("deletionProtectionEnabled"),
+                "ipv4Enabled": ip_cfg.get("ipv4Enabled"),
+                "requireSsl": ip_cfg.get("requireSsl"),
+                "sslMode": ip_cfg.get("sslMode"),
+                "connectorEnforcement": ip_cfg.get("connectorEnforcement"),
+                "authorizedNetworks_count": len(current_cidrs),
+                "authorizedNetworks_sha256": cidrs_digest(current_cidrs),
+            },
+            "planned_changes": {
+                "atomic_single_patch": True,
+                "fields": {
+                    "settings.ipConfiguration.sslMode": {"from": ip_cfg.get("sslMode"), "to": TARGET_SSL_MODE},
+                    "settings.ipConfiguration.authorizedNetworks": {
+                        "from_count": len(current_cidrs),
+                        "to_count": len(target_cf_cidrs),
+                        "to_sha256": cidrs_digest(target_cf_cidrs),
+                        "source_url": cf_ips_url,
+                    },
+                    "settings.ipConfiguration.connectorEnforcement": {
+                        "from": ip_cfg.get("connectorEnforcement"),
+                        "to": OPEN_CONNECTOR_ENFORCEMENT,
+                    },
                 },
             },
+            "worker_role_plan": {
+                "worker_role": worker_role,
+                "grant_schemas": list(schemas),
+                "origin_connection_limit": int(role_spec["default_hyperdrive_origin_limit"]),
+                "connection_budget": budget.to_dict(),
+            },
+            "cert_expiry": expiry_report,
         },
-        "worker_role_plan": {
-            "worker_role": worker_role,
-            "grant_schemas": list(schemas),
-            "origin_connection_limit": int(role_spec["conn_limit"]),
-            "connection_budget": budget.to_dict(),
-        },
-        "cert_expiry": expiry_report,
-    }
-    return redact_receipt(plan_doc, secrets=v.values())
+        secrets=v.values(),
+    )
 
 
 def cmd_check_expiry(
@@ -3041,7 +2893,6 @@ def cmd_check_expiry(
     kv_namespace_id: str | None = None,
     vault: SecretVault | None = None,
 ) -> dict[str, Any]:
-    """S2/S3: Dedicated cert expiry check & existing-channel alert dispatcher (0 Cloud SQL writes, 0 new D1 tables)."""
     v = vault if vault is not None else SecretVault()
     inst = assert_allowlisted_instance(instance)
     rcpt = load_receipt(receipt_path)
@@ -3088,28 +2939,41 @@ def cmd_prepare(
     controller_conns: int = DEFAULT_CONTROLLER_CONNS,
     m1c_reserve: int = DEFAULT_M1C_RESERVE,
     receipt_path: Path | None = None,
+    replace_existing_certs: bool = False,
     warn_days: int = DEFAULT_EXPIRY_WARN_DAYS,
     discord_webhook_url: str | None = None,
     kv_namespace_id: str | None = None,
     vault: SecretVault | None = None,
 ) -> dict[str, Any]:
-    """`prepare` (F3 + F9 safe order): read-only & secret checks -> PG role LOGIN/grants ->
-    issue client cert -> upload CA & client cert to Cloudflare (incremental IN_PROGRESS receipts!).
-
-    INVARIANT: NEVER changes Cloud SQL network settings (`instances patch` is NEVER called).
-    """
     v = vault if vault is not None else SecretVault()
     inst = assert_allowlisted_instance(instance)
     role_spec = validate_worker_role(worker_role)
     schemas = validate_grant_schemas(grant_schemas)
 
-    # Step 1 (F9): Read-only checks + verify worker password secret BEFORE creating any certs!
+    # R6: Protect existing receipt with active certs from silent overwrite!
+    carried_pending: list[dict[str, Any]] = []
+    if receipt_path is not None and receipt_path.is_file():
+        existing = load_receipt(receipt_path)
+        has_existing_certs = bool(
+            existing.get("cf_client_cert_id") or existing.get("cf_ca_cert_id") or existing.get("cert_common_name")
+        )
+        if has_existing_certs and not replace_existing_certs:
+            raise WorkerPathError(
+                "REFUSED: receipt already contains existing certificate IDs; reuse this receipt for "
+                "`open`/`connect`/`rotate`, or pass --replace-existing-certs to move old IDs into pending_cf_cert_deletions",
+                exit_code=EXIT_REFUSED,
+                error_class="receipt_has_existing_certs",
+            )
+        carried_pending = list(existing.get("pending_cf_cert_deletions") or [])
+        for key in ("cf_client_cert_id", "cf_ca_cert_id"):
+            old_id = str(existing.get(key) or "").strip()
+            if old_id:
+                carried_pending.append({"cert_id": old_id, "deleted": False, "pending": True, "reason": "replaced_by_prepare"})
+
     desc = describe_instance(rt, inst, v)
     server_ca_pem, server_ca_exp = extract_server_ca(desc)
 
-    pw = worker_password
-    if pw is None:
-        pw = read_secret_from_gcp(rt, str(role_spec["pass_secret"]), v)
+    pw = worker_password if worker_password is not None else read_secret_from_gcp(rt, str(role_spec["pass_secret"]), v)
     v.add(pw)
 
     cn = cert_common_name or f"{CERT_COMMON_NAME_PREFIX}{rt.now_fn().strftime('%Y%m%d%H%M%S')}"
@@ -3125,11 +2989,10 @@ def cmd_prepare(
         "network_settings_modified": False,
         "worker_role": worker_role,
         "cert_common_name": cn,
-        "pending_cf_cert_deletions": [],
+        "pending_cf_cert_deletions": carried_pending,
     }
     _save_receipt_if_path(receipt_path, state_receipt, v)
 
-    # Step 2 (F3 + F9): Enable LOGIN + local SCRAM-SHA-256 password + minimal DML grants on PG FIRST.
     conn_cm = rt.pg_connect_fn(pg_spec) if rt.pg_connect_fn is not None else pg_spec.open_connection(autocommit=False)
     with conn_cm as conn:
         role_result = apply_worker_role_login_and_grants(
@@ -3145,8 +3008,6 @@ def cmd_prepare(
     state_receipt["role_setup"] = role_result
     _save_receipt_if_path(receipt_path, state_receipt, v)
 
-    # Step 3 (F9): Issue Cloud SQL client cert LAST (only after PG role & secret succeeded!),
-    # saving receipt immediately after each cloud resource creation so zero IDs are lost!
     cert_info = issue_client_cert(rt, instance=inst, common_name=cn, vault=v)
     expiry_eval = evaluate_cert_expiry(cert_info["expiration_time"], now=rt.now_fn(), warn_days=warn_days)
     state_receipt.update(
@@ -3174,11 +3035,20 @@ def cmd_prepare(
         ca=False,
     )
     state_receipt["cf_client_cert_id"] = str(cf_client_cert["id"])
+
+    # S1: Best-effort enable Hyperdrive mTLS binding after cert upload.
+    bind_results: dict[str, Any] = {}
+    for label, cid in (("ca", state_receipt["cf_ca_cert_id"]), ("client", state_receipt["cf_client_cert_id"])):
+        try:
+            bind_results[label] = cf_client.set_hyperdrive_mtls_binding(cid, enabled=True)
+        except Exception as exc:
+            bind_results[label] = {"cert_id": cid, "enabled": True, "ok": False, "warning": _format_diag_error(exc, v)}
+    state_receipt["mtls_bind"] = bind_results
+
     state_receipt["status"] = "PREPARE_OK"
     state_receipt["timestamp"] = _utc_now_iso(rt.now_fn())
     final_receipt = _save_receipt_if_path(receipt_path, state_receipt, v)
 
-    # Step 4 (F9): Best-effort expiry alert LAST; alert failure logs warning without failing prepare!
     alert_result = dispatch_cert_expiry_alert(
         expiry_eval,
         instance=inst,
@@ -3199,28 +3069,41 @@ def cmd_close(
     *,
     instance: str = FORMAL_INSTANCE,
     cf_client: CloudflareApiClient | None = None,
+    cf_client_factory: Callable[[], CloudflareApiClient | None] | None = None,
     worker_role: str | None = None,
     worker_password: str | None = None,
+    worker_password_factory: Callable[[str], str | None] | None = None,
     cf_ca_cert_id: str | None = None,
     cf_client_cert_id: str | None = None,
     pg_spec: fpc.PgConnSpec | None = None,
+    pg_spec_factory: Callable[[], fpc.PgConnSpec | None] | None = None,
     controller_proxy_port: int | None = None,
     disable_worker_login: bool = False,
     receipt_path: Path | None = None,
     vault: SecretVault | None = None,
     print_recovery_on_failure: bool = True,
     close_retries: int = DEFAULT_CLOSE_PATCH_RETRIES,
+    strict_verify: bool = True,
 ) -> dict[str, Any]:
-    """`close` (F1 + F5 + F9 + S5): Resilient recovery — waits for pending operations, sends close
-    patch even if initial describe fails, retries on op-in-progress, waits for 0 pending ops before
-    readback, verifies CF-origin direct-with-cert rejected & connectors OK."""
+    """`close` (R1 + R5 + R6 + F5 + S5):
+
+    Phase A (ALWAYS FIRST!): Sends close patch + readback BEFORE reading receipt, passwords, or
+    opening PG connections! Even if listing pending ops fails, STILL sends the patch and retries!
+    Phase B (AFTER Cloud SQL is confirmed CLOSED): Loads receipt (preserving ALL existing fields
+    per R6), resolves optional secrets/PG/CF client, runs strict verification (R5). If Phase B
+    cannot complete -> saves receipt with `CLOSE_OK_VERIFICATION_INCOMPLETE` and exits distinct
+    `EXIT_CLOSE_UNVERIFIED` (5) (when `strict_verify=True`), printing recovery command!
+    """
     v = vault if vault is not None else SecretVault()
     if worker_password:
         v.add(worker_password)
     inst = assert_allowlisted_instance(instance)
 
+    # ------------------------------------------------------------------
+    # PHASE A: ALWAYS SEND RECOVERY PATCH & READBACK FIRST (R1)!
+    # ------------------------------------------------------------------
+    phase_a_warnings: list[str] = []
     try:
-        # F9: Initial describe is best-effort — NEVER abort sending close patch just because describe failed!
         before_settings: dict[str, Any] | None = None
         pub_ip: str | None = None
         try:
@@ -3230,10 +3113,10 @@ def cmd_close(
                 pub_ip = extract_public_ip(before_desc, v)
             except WorkerPathError:
                 pub_ip = None
-        except Exception:
+        except Exception as exc:
             before_settings = None
+            phase_a_warnings.append(f"initial_describe_failed:{_format_diag_error(exc, v)}")
 
-        # F5: Wait for any in-progress Cloud SQL operation BEFORE sending close patch, and retry if busy!
         patch_args = [
             "sql",
             "instances",
@@ -3248,8 +3131,12 @@ def cmd_close(
         ]
         last_patch_exc: Exception | None = None
         for attempt in range(max(1, int(close_retries))):
+            # R1: Listing ops failure MUST NOT skip sending the close patch!
             try:
                 wait_for_no_pending_operations(rt, inst, v)
+            except Exception as exc:
+                phase_a_warnings.append(f"ops_list_before_patch_failed:{_format_diag_error(exc, v)}")
+            try:
                 run_sql_patch_async_and_wait(
                     rt,
                     instance=inst,
@@ -3267,8 +3154,11 @@ def cmd_close(
         if last_patch_exc is not None:
             raise last_patch_exc
 
-        # F5: Final readback ONLY after 0 pending operations remain (retried per F9)!
-        wait_for_no_pending_operations(rt, inst, v)
+        try:
+            wait_for_no_pending_operations(rt, inst, v)
+        except Exception as exc:
+            phase_a_warnings.append(f"ops_list_after_patch_failed:{_format_diag_error(exc, v)}")
+
         after_desc = describe_instance(rt, inst, v, retries=DEFAULT_READBACK_RETRIES)
         after_settings = after_desc["settings"]
         after_ip_cfg = after_settings.get("ipConfiguration") or {}
@@ -3289,62 +3179,16 @@ def cmd_close(
                 f"CLOSE_READBACK_FAIL: sslMode={after_ip_cfg.get('sslMode')!r} != {TARGET_SSL_MODE!r}",
                 exit_code=EXIT_CLOSE_FAILED,
             )
-
         if before_settings is not None:
             assert_only_allowed_settings_changed(before_settings, after_settings)
-
-        # S5: Optional `--disable-worker-login` sets worker role back to NOLOGIN.
-        role_login_disabled = False
-        if disable_worker_login:
-            if not worker_role or pg_spec is None:
-                raise WorkerPathError(
-                    "CLOSE_VERIFY_FAIL: --disable-worker-login requires --worker-role and PG connection",
-                    exit_code=EXIT_CLOSE_FAILED,
-                )
-            conn_cm = rt.pg_connect_fn(pg_spec) if rt.pg_connect_fn is not None else pg_spec.open_connection(autocommit=False)
-            with conn_cm as conn:
-                disable_worker_role_login(conn, worker_role=worker_role)
-            role_login_disabled = True
-
-        verify_checks = verify_close_connectivity(
-            rt,
-            cf_client=cf_client,
-            public_ip=pub_ip,
-            worker_role=worker_role,
-            worker_password=worker_password,
-            cf_ca_cert_id=cf_ca_cert_id,
-            cf_client_cert_id=cf_client_cert_id,
-            pg_spec=pg_spec,
-            controller_proxy_port=controller_proxy_port,
-            vault=v,
-        )
-
-        receipt: dict[str, Any] = {
-            "command": "close",
-            "status": "CLOSE_OK",
-            "timestamp": _utc_now_iso(rt.now_fn()),
-            "instance": inst,
-            "readback": {
-                "sslMode": after_ip_cfg.get("sslMode"),
-                "connectorEnforcement": after_ip_cfg.get("connectorEnforcement"),
-                "authorizedNetworks_count": 0,
-                "pending_operations_count": 0,
-                "settings_drift_count": 0 if before_settings is not None else None,
-            },
-            "worker_role_login_disabled": role_login_disabled,
-            "worker_role_login_note": (
-                f"Role {worker_role} set back to NOLOGIN."
-                if role_login_disabled
-                else "Worker role LOGIN remains enabled (pass --disable-worker-login to revoke LOGIN)."
-            ),
-            "verification": verify_checks,
-        }
-        return _save_receipt_if_path(receipt_path, receipt, v)
     except Exception as exc:
         safe_reason = sanitize_output_text(str(exc), v.values())
+        existing_rcpt, _ = _try_load_receipt(receipt_path)
         fail_receipt = {
+            **existing_rcpt,
             "command": "close",
             "status": "CLOSE_FAILED",
+            "closed_readback_ok": False,
             "timestamp": _utc_now_iso(rt.now_fn()),
             "instance": inst,
             "failure_reason": safe_reason,
@@ -3365,26 +3209,130 @@ def cmd_close(
             receipt=fail_receipt,
         ) from None
 
+    # ------------------------------------------------------------------
+    # PHASE B: POST-CLOSE RECEIPT PRESERVATION & STRICT VERIFICATION (R1/R5/R6)
+    # ------------------------------------------------------------------
+    incomplete_reasons: list[str] = []
+    existing_rcpt, rcpt_err = _try_load_receipt(receipt_path)
+    if rcpt_err and (receipt_path is not None):
+        incomplete_reasons.append(rcpt_err)
 
-def execute_open_patches(
-    rt: WorkerPathRuntime,
-    *,
-    instance: str,
-    patch_steps: Sequence[PatchStep],
-    vault: SecretVault,
-) -> int:
-    """Validate and execute open patch steps via `--async` + `operations wait` (>=15m, F5)."""
+    eff_role = worker_role or str(existing_rcpt.get("worker_role") or "sv_trade")
+    eff_ca_id = cf_ca_cert_id or (str(existing_rcpt.get("cf_ca_cert_id")) if existing_rcpt.get("cf_ca_cert_id") else None)
+    eff_cl_id = cf_client_cert_id or (str(existing_rcpt.get("cf_client_cert_id")) if existing_rcpt.get("cf_client_cert_id") else None)
+
+    eff_pg_spec = pg_spec
+    if eff_pg_spec is None and pg_spec_factory is not None:
+        try:
+            eff_pg_spec = pg_spec_factory()
+            if eff_pg_spec is not None:
+                for sec in eff_pg_spec.secrets:
+                    v.add(sec)
+        except Exception as exc:
+            incomplete_reasons.append(f"admin_pg_unavailable:{_format_diag_error(exc, v)}")
+
+    eff_cf_client = cf_client
+    if eff_cf_client is None and cf_client_factory is not None:
+        try:
+            eff_cf_client = cf_client_factory()
+        except Exception as exc:
+            incomplete_reasons.append(f"cf_client_unavailable:{_format_diag_error(exc, v)}")
+
+    eff_worker_pw = worker_password
+    if eff_worker_pw is None and worker_password_factory is not None and eff_ca_id and eff_cl_id:
+        try:
+            eff_worker_pw = worker_password_factory(eff_role)
+            if eff_worker_pw:
+                v.add(eff_worker_pw)
+        except Exception as exc:
+            incomplete_reasons.append(f"worker_password_unavailable:{_format_diag_error(exc, v)}")
+
+    role_login_disabled = False
+    if disable_worker_login:
+        if eff_pg_spec is None:
+            incomplete_reasons.append("disable_worker_login_skipped_pg_unavailable")
+        else:
+            try:
+                conn_cm = rt.pg_connect_fn(eff_pg_spec) if rt.pg_connect_fn is not None else eff_pg_spec.open_connection(autocommit=False)
+                with conn_cm as conn:
+                    disable_worker_role_login(conn, worker_role=eff_role)
+                role_login_disabled = True
+            except Exception as exc:
+                incomplete_reasons.append(f"disable_worker_login_failed:{_format_diag_error(exc, v)}")
+
+    try:
+        verify_checks, verify_incomplete = verify_close_connectivity(
+            rt,
+            cf_client=eff_cf_client,
+            public_ip=pub_ip,
+            worker_role=eff_role,
+            worker_password=eff_worker_pw,
+            cf_ca_cert_id=eff_ca_id,
+            cf_client_cert_id=eff_cl_id,
+            pg_spec=eff_pg_spec,
+            controller_proxy_port=controller_proxy_port,
+            vault=v,
+        )
+        incomplete_reasons.extend(verify_incomplete)
+    except WorkerPathError as exc:
+        # Direct connection STILL SUCCEEDED -> hard EXIT_CLOSE_FAILED (4)!
+        safe_reason = sanitize_output_text(str(exc), v.values())
+        if print_recovery_on_failure:
+            sys.stderr.write(f"CLOSE_FAILED: {safe_reason}\n")
+            sys.stderr.write(f"RECOVERY_NOTE: {SAFE_WAIT_OPS_NOTE}\n")
+            sys.stderr.write(f"RECOVERY_COMMAND: {SAFE_RECOVERY_COMMAND}\n")
+        raise
+
+    # R6: Preserve ALL existing receipt fields (cf_ca_cert_id, cf_client_cert_id, hyperdrive_id, expiry, etc.)!
+    verification_complete = len(incomplete_reasons) == 0
+    receipt: dict[str, Any] = {
+        **existing_rcpt,
+        "command": "close",
+        "status": "CLOSE_OK" if verification_complete else "CLOSE_OK_VERIFICATION_INCOMPLETE",
+        "closed_readback_ok": True,
+        "verification_complete": verification_complete,
+        "verification_incomplete_reasons": incomplete_reasons,
+        "warnings": phase_a_warnings,
+        "timestamp": _utc_now_iso(rt.now_fn()),
+        "instance": inst,
+        "readback": {
+            "sslMode": after_ip_cfg.get("sslMode"),
+            "connectorEnforcement": after_ip_cfg.get("connectorEnforcement"),
+            "authorizedNetworks_count": 0,
+            "settings_drift_count": 0 if before_settings is not None else None,
+        },
+        "worker_role_login_disabled": role_login_disabled,
+        "worker_role_login_note": (
+            f"Role {eff_role} set back to NOLOGIN."
+            if role_login_disabled
+            else "Worker role LOGIN remains enabled (pass --disable-worker-login to revoke LOGIN)."
+        ),
+        "verification": verify_checks,
+    }
+    # Write receipt only if existing receipt wasn't corrupt (or write alongside preserved data).
+    saved = _save_receipt_if_path(receipt_path if not rcpt_err else None, receipt, v)
+
+    if not verification_complete and strict_verify:
+        msg = (
+            f"CLOSED_VERIFICATION_INCOMPLETE: Cloud SQL IS closed (authorizedNetworks=[], "
+            f"connectorEnforcement=REQUIRED, sslMode={TARGET_SSL_MODE}), but post-close verification "
+            f"could not complete: {incomplete_reasons}"
+        )
+        if print_recovery_on_failure:
+            sys.stderr.write(msg + "\n")
+            sys.stderr.write(f"RECOVERY_NOTE: {SAFE_WAIT_OPS_NOTE}\n")
+            sys.stderr.write(f"RECOVERY_COMMAND: {SAFE_RECOVERY_COMMAND}\n")
+        raise WorkerPathError(msg, exit_code=EXIT_CLOSE_UNVERIFIED, error_class="close_unverified", receipt=saved)
+
+    return saved
+
+
+def execute_open_patches(rt: WorkerPathRuntime, *, instance: str, patch_steps: Sequence[PatchStep], vault: SecretVault) -> int:
     validate_patch_sequence(patch_steps)
     executed = 0
     for idx, step in enumerate(patch_steps):
         args = patch_step_to_gcloud_args(instance, step, async_mode=True)
-        run_sql_patch_async_and_wait(
-            rt,
-            instance=instance,
-            patch_args=args,
-            label=f"sql instances patch (open step {idx + 1}/{len(patch_steps)})",
-            vault=vault,
-        )
+        run_sql_patch_async_and_wait(rt, instance=instance, patch_args=args, label=f"sql instances patch (open step {idx + 1}/{len(patch_steps)})", vault=vault)
         executed += 1
         if len(patch_steps) == 2 and idx == 0:
             wait_for_no_pending_operations(rt, instance, vault)
@@ -3392,8 +3340,7 @@ def execute_open_patches(
             mid_ssl = ((mid_desc.get("settings") or {}).get("ipConfiguration") or {}).get("sslMode")
             if mid_ssl != TARGET_SSL_MODE:
                 raise WorkerPathError(
-                    f"READBACK_FAIL: split step 1 did not lock sslMode={TARGET_SSL_MODE} (got {mid_ssl!r}); "
-                    "refusing to execute step 2",
+                    f"READBACK_FAIL: split step 1 did not lock sslMode={TARGET_SSL_MODE} (got {mid_ssl!r}); refusing step 2",
                     exit_code=EXIT_OPEN_ROLLED_BACK,
                 )
     return executed
@@ -3415,8 +3362,6 @@ def cmd_open(
     receipt_path: Path | None = None,
     vault: SecretVault | None = None,
 ) -> dict[str, Any]:
-    """`open` (F1, F2, F4, F5, F6, F7, F8, F9): Full preflight BEFORE any write -> atomic async patch
-    -> full settings diff -> Cloudflare-origin 3-probe + 2 connector checks -> auto-close on any failure."""
     v = vault if vault is not None else SecretVault()
     v.add(worker_password)
     inst = assert_allowlisted_instance(instance)
@@ -3424,50 +3369,52 @@ def cmd_open(
     go_recorded = assert_wei_go_text(wei_go, "open")
 
     # ------------------------------------------------------------------
-    # F6 FULL PREFLIGHT (0 Cloud SQL writes if ANY check fails!)
+    # F6 + R6 + S2 FULL PREFLIGHT (0 Cloud SQL writes if ANY check fails!)
     # ------------------------------------------------------------------
-    # 1. Prepare receipt valid, matching instance & worker_role, cert not expired.
     prep = load_receipt(prepare_receipt_path)
-    if prep.get("status") != "PREPARE_OK":
+    if prep.get("status") not in OPEN_REUSABLE_RECEIPT_STATUSES:
         raise WorkerPathError(
-            f"REFUSED: prepare receipt status is {prep.get('status')!r}, expected 'PREPARE_OK'",
+            f"REFUSED: receipt status {prep.get('status')!r} is not reusable for open "
+            f"(allowed: {sorted(OPEN_REUSABLE_RECEIPT_STATUSES)})",
             exit_code=EXIT_REFUSED,
         )
     if prep.get("instance") != inst or prep.get("worker_role") != worker_role:
-        raise WorkerPathError(
-            "REFUSED: prepare receipt instance or worker_role does not match target",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError("REFUSED: receipt instance or worker_role does not match target", exit_code=EXIT_REFUSED)
     cf_ca_cert_id = str(prep.get("cf_ca_cert_id") or "").strip()
     cf_client_cert_id = str(prep.get("cf_client_cert_id") or "").strip()
     cert_expires_at = str(prep.get("cert_expires_at") or "").strip()
     if not cf_ca_cert_id or not cf_client_cert_id or not cert_expires_at:
-        raise WorkerPathError(
-            "REFUSED: prepare receipt missing cf_ca_cert_id, cf_client_cert_id, or cert_expires_at",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError("REFUSED: receipt missing cf_ca_cert_id, cf_client_cert_id, or cert_expires_at", exit_code=EXIT_REFUSED)
     exp_eval = evaluate_cert_expiry(cert_expires_at, now=rt.now_fn())
     if exp_eval["status"] == "expired":
         raise WorkerPathError("REFUSED: prepared client certificate is already expired", exit_code=EXIT_REFUSED)
 
-    # 2. Probe Worker bundle & wrangler binary ready (F4).
     validate_probe_bundle_ready(rt.probe_dir, require_node_modules=rt.require_probe_node_modules)
     if rt.wrangler_runner is None:
         resolve_wrangler_bin(explicit_bin=str(rt.wrangler_bin) if rt.wrangler_bin else None)
 
-    # 3. Instance RUNNABLE, 0 pending ops, currently CLOSED (REQUIRED + 0 authorizedNetworks).
+    # S2: Pre-check for leftover temp probe Workers or temp Hyperdrives BEFORE opening DB!
+    residual_workers = [w for w in cf_client.list_workers_scripts() if w.startswith(PROBE_WORKER_PREFIX)]
+    if residual_workers:
+        raise WorkerPathError(
+            f"REFUSED: {len(residual_workers)} leftover temporary probe Worker(s) found on Cloudflare before open; clean them first",
+            exit_code=EXIT_REFUSED,
+            error_class="residual_probe_workers",
+        )
+    residual_hds = [h for h in cf_client.list_hyperdrive_configs() if str(h.get("name") or "").startswith(TEMP_HYPERDRIVE_PREFIX)]
+    if residual_hds:
+        raise WorkerPathError(
+            f"REFUSED: {len(residual_hds)} leftover temporary Hyperdrive config(s) found on Cloudflare before open; clean them first",
+            exit_code=EXIT_REFUSED,
+            error_class="residual_temp_hyperdrives",
+        )
+
     before_desc = describe_instance(rt, inst, v)
     if str(before_desc.get("state") or "").upper() != "RUNNABLE":
-        raise WorkerPathError(
-            f"REFUSED: Cloud SQL instance state is {before_desc.get('state')!r}, expected RUNNABLE",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError(f"REFUSED: Cloud SQL instance state is {before_desc.get('state')!r}, expected RUNNABLE", exit_code=EXIT_REFUSED)
     pending_ops = list_pending_sql_operations(rt, inst, v)
     if pending_ops:
-        raise WorkerPathError(
-            f"REFUSED: {len(pending_ops)} Cloud SQL operation(s) already in progress; wait before running open",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError(f"REFUSED: {len(pending_ops)} Cloud SQL operation(s) already in progress; wait before running open", exit_code=EXIT_REFUSED)
     before_settings = before_desc["settings"]
     before_ip_cfg = before_settings.get("ipConfiguration") or {}
     before_nets = extract_authorized_network_cidrs(before_settings)
@@ -3479,78 +3426,43 @@ def cmd_open(
         )
     pub_ip = extract_public_ip(before_desc, v)
 
-    # 4. Both uploaded Cloudflare certs readable.
     cf_client.get_mtls_certificate(cf_ca_cert_id)
     cf_client.get_mtls_certificate(cf_client_cert_id)
 
-    # 5. Both connectors (M1-c AND controller SA IAM) return 1 BEFORE patching!
     if _run_m1c_connector_query(pg_spec, rt, v) != 1:
         raise WorkerPathError("REFUSED: preflight M1-c connector check failed", exit_code=EXIT_REFUSED)
     if run_controller_iam_connector_query(rt, proxy_port=controller_proxy_port, vault=v) != 1:
         raise WorkerPathError("REFUSED: preflight controller IAM connector check failed", exit_code=EXIT_REFUSED)
 
-    # 6. Official Cloudflare IPv4 list fetched & validated; patch sequence validated.
-    cf_cidrs = fetch_cloudflare_ipv4_cidrs(
-        url=cf_ips_url,
-        http_get=rt.http_get,
-        forbidden_ips=(pub_ip,),
-    )
+    cf_cidrs = fetch_cloudflare_ipv4_cidrs(url=cf_ips_url, http_get=rt.http_get, forbidden_ips=(pub_ip,))
     patch_steps = tuple(patch_steps_override) if patch_steps_override is not None else build_open_patch_plan(cf_cidrs)
     validate_patch_sequence(patch_steps)
 
-    # ------------------------------------------------------------------
-    # Signal Guard (F9: INT, TERM, HUP) & Mutating Execution
-    # ------------------------------------------------------------------
-    prev_handlers: dict[int, Any] = {}
-    handlers_installed = False
-
-    def _on_signal(signum: int, _frame: Any) -> None:
-        raise OperationInterruptedError(signum)
-
-    if rt.install_signal_handlers:
-        try:
-            for sig in _INTERCEPTED_SIGNALS:
-                prev_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _on_signal)
-            handlers_installed = True
-        except ValueError:
-            handlers_installed = False
-
+    handlers_installed, prev_handlers = _install_signal_handlers(rt.install_signal_handlers)
     out_rcpt_path = receipt_path or prepare_receipt_path
     patch_started = False
     try:
-        in_prog = {
-            **prep,
-            "command": "open",
-            "status": "IN_PROGRESS",
-            "timestamp": _utc_now_iso(rt.now_fn()),
-            "wei_go": go_recorded,
-        }
-        _save_receipt_if_path(out_rcpt_path, in_prog, v)
+        _save_receipt_if_path(
+            out_rcpt_path,
+            {**prep, "command": "open", "status": "IN_PROGRESS", "timestamp": _utc_now_iso(rt.now_fn()), "wei_go": go_recorded},
+            v,
+        )
 
         patch_started = True
         patch_calls = execute_open_patches(rt, instance=inst, patch_steps=patch_steps, vault=v)
 
-        # F5: Wait until 0 pending operations exist before readback!
         wait_for_no_pending_operations(rt, inst, v)
         after_desc = describe_instance(rt, inst, v, retries=DEFAULT_READBACK_RETRIES)
         after_settings = after_desc["settings"]
         after_ip_cfg = after_settings.get("ipConfiguration") or {}
 
         if after_ip_cfg.get("sslMode") != TARGET_SSL_MODE:
-            raise WorkerPathError(
-                f"READBACK_FAIL: sslMode={after_ip_cfg.get('sslMode')!r} != {TARGET_SSL_MODE!r}",
-                exit_code=EXIT_OPEN_ROLLED_BACK,
-            )
+            raise WorkerPathError(f"READBACK_FAIL: sslMode={after_ip_cfg.get('sslMode')!r} != {TARGET_SSL_MODE!r}", exit_code=EXIT_OPEN_ROLLED_BACK)
         if after_ip_cfg.get("connectorEnforcement") != OPEN_CONNECTOR_ENFORCEMENT:
-            raise WorkerPathError(
-                f"READBACK_FAIL: connectorEnforcement={after_ip_cfg.get('connectorEnforcement')!r} != {OPEN_CONNECTOR_ENFORCEMENT!r}",
-                exit_code=EXIT_OPEN_ROLLED_BACK,
-            )
+            raise WorkerPathError(f"READBACK_FAIL: connectorEnforcement={after_ip_cfg.get('connectorEnforcement')!r} != {OPEN_CONNECTOR_ENFORCEMENT!r}", exit_code=EXIT_OPEN_ROLLED_BACK)
         verify_authorized_networks_readback(after_settings, cf_cidrs)
         assert_only_allowed_settings_changed(before_settings, after_settings)
 
-        # F1/F2/F7/F8: 5-way connectivity verification (3 Cloudflare probes + 2 Mac connectors).
         verify_checks = verify_open_connectivity(
             rt,
             cf_client,
@@ -3587,15 +3499,12 @@ def cmd_open(
         }
         return _save_receipt_if_path(out_rcpt_path, receipt, v)
 
-    except Exception as open_exc:
+    except BaseException as open_exc:
         if not patch_started:
             raise
         is_interrupted = isinstance(open_exc, OperationInterruptedError)
         safe_open_reason = sanitize_output_text(str(open_exc), v.values())
-
-        if handlers_installed:
-            for sig in _INTERCEPTED_SIGNALS:
-                signal.signal(sig, signal.SIG_IGN)
+        _mask_signals(handlers_installed)
 
         try:
             close_receipt = cmd_close(
@@ -3611,9 +3520,9 @@ def cmd_open(
                 receipt_path=None,
                 vault=v,
                 print_recovery_on_failure=True,
+                strict_verify=False,  # Don't falsely escalate to CLOSE_FAILED if Cloud SQL closed cleanly!
             )
         except WorkerPathError as close_exc:
-            # F9: Persist receipt even when automatic close FAILS!
             fail_doc = {
                 **prep,
                 "command": "open",
@@ -3647,10 +3556,7 @@ def cmd_open(
             receipt=rollback_receipt,
         ) from None
     finally:
-        if handlers_installed:
-            for sig, prev in prev_handlers.items():
-                if prev is not None:
-                    signal.signal(sig, prev)
+        _restore_signal_handlers(handlers_installed, prev_handlers)
 
 
 def cmd_connect(
@@ -3672,9 +3578,7 @@ def cmd_connect(
     receipt_path: Path | None = None,
     vault: SecretVault | None = None,
 ) -> dict[str, Any]:
-    """`connect` (F4, F6, F9, S1): Create formal Hyperdrive via CF REST API JSON body with
-    `origin_connection_limit`, readback, verify via bundled temp probe Worker (0 residue).
-    On verification failure: delete formal Hyperdrive AND automatically run `close` (F9)!"""
+    """`connect` (R2 signal guard + F9 auto-close + S3 default limit 20)."""
     v = vault if vault is not None else SecretVault()
     v.add(worker_password)
     inst = assert_allowlisted_instance(instance)
@@ -3682,10 +3586,7 @@ def cmd_connect(
     go_recorded = assert_wei_go_text(wei_go, "connect")
     eff_conn_limit = validate_origin_connection_limit(worker_role, origin_connection_limit)
     if not cf_ca_cert_id or not cf_client_cert_id:
-        raise WorkerPathError(
-            "REFUSED: cf_ca_cert_id and cf_client_cert_id are required (run prepare first)",
-            exit_code=EXIT_REFUSED,
-        )
+        raise WorkerPathError("REFUSED: cf_ca_cert_id and cf_client_cert_id are required (run prepare first)", exit_code=EXIT_REFUSED)
     validate_probe_bundle_ready(rt.probe_dir, require_node_modules=rt.require_probe_node_modules)
     if rt.wrangler_runner is None:
         resolve_wrangler_bin(explicit_bin=str(rt.wrangler_bin) if rt.wrangler_bin else None)
@@ -3697,38 +3598,43 @@ def cmd_connect(
     desc = describe_instance(rt, inst, v)
     pub_ip = extract_public_ip(desc, v)
 
-    created = cf_client.create_hyperdrive_config(
-        name=hyperdrive_name,
-        host=pub_ip,
-        port=FORMAL_PG_PORT,
-        database=FORMAL_DB,
-        user=worker_role,
-        password=worker_password,
-        ca_certificate_id=cf_ca_cert_id,
-        mtls_certificate_id=cf_client_cert_id,
-        sslmode="verify-ca",
-        caching_disabled=True,
-        origin_connection_limit=eff_conn_limit,
-    )
-    hd_id = str(created["id"])
-
-    # F9: Record IN_PROGRESS + created hyperdrive_id immediately so ID is never lost!
-    in_prog = {
-        **existing_rcpt,
-        "command": "connect",
-        "status": "IN_PROGRESS",
-        "timestamp": _utc_now_iso(rt.now_fn()),
-        "instance": inst,
-        "database": FORMAL_DB,
-        "worker_role": worker_role,
-        "wei_go": go_recorded,
-        "hyperdrive_id": hd_id,
-        "hyperdrive_name": hyperdrive_name,
-        "origin_connection_limit": eff_conn_limit,
-    }
-    _save_receipt_if_path(receipt_path, in_prog, v)
-
+    # R2: Install INT/TERM/HUP signal handlers for `connect` too!
+    handlers_installed, prev_handlers = _install_signal_handlers(rt.install_signal_handlers)
+    hd_id: str | None = None
     try:
+        created = cf_client.create_hyperdrive_config(
+            name=hyperdrive_name,
+            host=pub_ip,
+            port=FORMAL_PG_PORT,
+            database=FORMAL_DB,
+            user=worker_role,
+            password=worker_password,
+            ca_certificate_id=cf_ca_cert_id,
+            mtls_certificate_id=cf_client_cert_id,
+            sslmode="verify-ca",
+            caching_disabled=True,
+            origin_connection_limit=eff_conn_limit,
+        )
+        hd_id = str(created["id"])
+
+        _save_receipt_if_path(
+            receipt_path,
+            {
+                **existing_rcpt,
+                "command": "connect",
+                "status": "IN_PROGRESS",
+                "timestamp": _utc_now_iso(rt.now_fn()),
+                "instance": inst,
+                "database": FORMAL_DB,
+                "worker_role": worker_role,
+                "wei_go": go_recorded,
+                "hyperdrive_id": hd_id,
+                "hyperdrive_name": hyperdrive_name,
+                "origin_connection_limit": eff_conn_limit,
+            },
+            v,
+        )
+
         readback = cf_client.get_hyperdrive_config(hd_id)
         verify_hyperdrive_readback(
             readback,
@@ -3747,14 +3653,16 @@ def cmd_connect(
             expect_success=True,
             vault=v,
         )
-    except Exception as conn_exc:
-        # F9 + Rule 6: Delete created Hyperdrive AND automatically run `close`!
+    except BaseException as conn_exc:
+        is_interrupted = isinstance(conn_exc, OperationInterruptedError)
+        _mask_signals(handlers_installed)
         hd_deleted = False
-        try:
-            cf_client.delete_hyperdrive_config(hd_id)
-            hd_deleted = True
-        except Exception:
-            hd_deleted = False
+        if hd_id is not None:
+            try:
+                cf_client.delete_hyperdrive_config(hd_id)
+                hd_deleted = True
+            except Exception:
+                hd_deleted = False
 
         safe_reason = sanitize_output_text(str(conn_exc), v.values())
         close_receipt = cmd_close(
@@ -3770,6 +3678,7 @@ def cmd_connect(
             receipt_path=None,
             vault=v,
             print_recovery_on_failure=True,
+            strict_verify=False,
         )
         fail_doc = {
             **existing_rcpt,
@@ -3786,9 +3695,11 @@ def cmd_connect(
         _save_receipt_if_path(receipt_path, fail_doc, v)
         raise WorkerPathError(
             f"CONNECT_ROLLED_BACK: {safe_reason}",
-            exit_code=EXIT_OPEN_ROLLED_BACK,
+            exit_code=EXIT_INTERRUPTED_ROLLED_BACK if is_interrupted else EXIT_OPEN_ROLLED_BACK,
             receipt=fail_doc,
         ) from None
+    finally:
+        _restore_signal_handlers(handlers_installed, prev_handlers)
 
     receipt: dict[str, Any] = {
         **existing_rcpt,
@@ -3829,13 +3740,13 @@ def cmd_rotate(
     kv_namespace_id: str | None = None,
     vault: SecretVault | None = None,
 ) -> dict[str, Any]:
-    """`rotate` (F1, F4, F9, Rule 7): Zero-downtime rotation verified from Cloudflare via temp probe
-    Worker (0 Mac direct PG calls!), INT/TERM/HUP rollback, incremental receipts, 1476 retry & resume."""
+    """`rotate` (R2 + R3 + S1 + Rule 7): Records new_cn BEFORE create, marks `swapped_possible`
+    BEFORE Hyperdrive PATCH, reads back Hyperdrive to CONFIRM old cert BEFORE revoking new cert;
+    if rollback fails -> keeps BOTH certs, writes `ROTATE_ROLLBACK_FAILED`, exits distinct code 6."""
     v = vault if vault is not None else SecretVault()
     inst = assert_allowlisted_instance(instance)
     prev_rcpt = load_receipt(receipt_path)
 
-    # First, drain any previously pending Cloudflare cert deletions (Rule 7 resume).
     existing_pending = list(prev_rcpt.get("pending_cf_cert_deletions") or [])
     still_pending: list[dict[str, Any]] = []
     drained_ids: list[str] = []
@@ -3844,12 +3755,7 @@ def cmd_rotate(
         if not cid:
             continue
         res = delete_cf_cert_with_1476_retry(
-            cf_client,
-            cid,
-            max_retries=delete_retries,
-            backoff_sec=delete_backoff_sec,
-            sleep_fn=rt.sleep_fn,
-            now_fn=rt.now_fn,
+            cf_client, cid, max_retries=delete_retries, backoff_sec=delete_backoff_sec, sleep_fn=rt.sleep_fn, now_fn=rt.now_fn
         )
         if res.get("deleted"):
             drained_ids.append(cid)
@@ -3888,32 +3794,17 @@ def cmd_rotate(
     new_cn = new_cert_common_name or f"{CERT_COMMON_NAME_PREFIX}{rt.now_fn().strftime('%Y%m%d%H%M%S')}"
     if new_cn == old_cn:
         raise WorkerPathError("REFUSED: new cert common name must differ from old cert common name", exit_code=EXIT_REFUSED)
+    if not _SAFE_COMMON_NAME_RE.fullmatch(new_cn):
+        raise WorkerPathError(f"REFUSED: invalid new cert common name {new_cn!r}", exit_code=EXIT_REFUSED)
 
-    # F9: Intercept INT, TERM, HUP during rotate so Hyperdrive rolls back to old cert and records new IDs!
-    prev_handlers: dict[int, Any] = {}
-    handlers_installed = False
-
-    def _on_signal(signum: int, _frame: Any) -> None:
-        raise OperationInterruptedError(signum)
-
-    if rt.install_signal_handlers:
-        try:
-            for sig in _INTERCEPTED_SIGNALS:
-                prev_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _on_signal)
-            handlers_installed = True
-        except ValueError:
-            handlers_installed = False
-
-    new_cert_issued = False
+    handlers_installed, prev_handlers = _install_signal_handlers(rt.install_signal_handlers)
+    new_cert_attempted = False
     new_cf_cert_id: str | None = None
-    swapped = False
-    eff_conn_limit = int(prev_rcpt.get("origin_connection_limit") or role_spec["conn_limit"])
+    swapped_possible = False
+    eff_conn_limit = int(prev_rcpt.get("origin_connection_limit") or role_spec["default_hyperdrive_origin_limit"])
 
     try:
-        # Step 1: Issue NEW Cloud SQL client cert (old cert remains valid concurrently!).
-        new_cert = issue_client_cert(rt, instance=inst, common_name=new_cn, vault=v)
-        new_cert_issued = True
+        # R3: Record new cert common name BEFORE sending client-certs create!
         atomic_write_receipt(
             receipt_path,
             {
@@ -3921,12 +3812,13 @@ def cmd_rotate(
                 "command": "rotate",
                 "status": "IN_PROGRESS",
                 "timestamp": _utc_now_iso(rt.now_fn()),
-                "rotate_in_progress": {"new_cert_common_name": new_cn},
+                "rotate_in_progress": {"new_cert_common_name": new_cn, "cert_issue_attempted": True},
             },
             v,
         )
+        new_cert_attempted = True
+        new_cert = issue_client_cert(rt, instance=inst, common_name=new_cn, vault=v)
 
-        # Step 2: Upload NEW cert + key to Cloudflare via JSON body.
         uploaded = cf_client.upload_mtls_certificate(
             name=f"{inst}-client-{new_cn}",
             certificate_pem=new_cert["cert_pem"],
@@ -3934,6 +3826,10 @@ def cmd_rotate(
             ca=False,
         )
         new_cf_cert_id = str(uploaded["id"])
+        try:
+            cf_client.set_hyperdrive_mtls_binding(new_cf_cert_id, enabled=True)
+        except Exception:
+            pass
         atomic_write_receipt(
             receipt_path,
             {
@@ -3946,7 +3842,8 @@ def cmd_rotate(
             v,
         )
 
-        # Step 3: Swap Hyperdrive onto NEW cert + readback + Cloudflare-origin probe Worker verification!
+        # R3: Mark `swapped_possible = True` BEFORE calling Hyperdrive PATCH (handles client timeout after server applied)!
+        swapped_possible = True
         cf_client.patch_hyperdrive_mtls(
             hd_id,
             ca_certificate_id=ca_cert_id,
@@ -3955,7 +3852,6 @@ def cmd_rotate(
             caching_disabled=True,
             origin_connection_limit=eff_conn_limit,
         )
-        swapped = True
         hd_rb = cf_client.get_hyperdrive_config(hd_id)
         verify_hyperdrive_readback(
             hd_rb,
@@ -3966,7 +3862,6 @@ def cmd_rotate(
             max_origin_connection_limit=int(role_spec["conn_limit"]),
         )
 
-        # F1: Verify from Cloudflare through swapped Hyperdrive (NO Mac direct PG probe!).
         probe_result = run_temp_probe_worker(
             rt,
             cf_client,
@@ -3976,14 +3871,15 @@ def cmd_rotate(
             expect_success=True,
             vault=v,
         )
-    except Exception as rot_exc:
+    except BaseException as rot_exc:
         is_interrupted = isinstance(rot_exc, OperationInterruptedError)
-        if handlers_installed:
-            for sig in _INTERCEPTED_SIGNALS:
-                signal.signal(sig, signal.SIG_IGN)
+        _mask_signals(handlers_installed)
+        safe_reason = sanitize_output_text(str(rot_exc), v.values())
 
-        # Roll back Hyperdrive to old cert so zero downtime is preserved!
-        if swapped:
+        # R3: If Hyperdrive swap was attempted, MUST roll back AND readback-confirm old cert BEFORE revoking new cert!
+        rollback_confirmed_old = not swapped_possible
+        rollback_error_msg: str | None = None
+        if swapped_possible:
             try:
                 cf_client.patch_hyperdrive_mtls(
                     hd_id,
@@ -3993,9 +3889,46 @@ def cmd_rotate(
                     caching_disabled=True,
                     origin_connection_limit=eff_conn_limit,
                 )
-            except Exception:
-                pass
-        if new_cert_issued:
+                rb_after = cf_client.get_hyperdrive_config(hd_id)
+                active_mtls_id = ((rb_after.get("mtls") or {}).get("mtls_certificate_id")) if isinstance(rb_after, Mapping) else None
+                if active_mtls_id == old_cf_cert_id:
+                    rollback_confirmed_old = True
+                else:
+                    rollback_error_msg = f"hyperdrive_readback_still_points_to:{active_mtls_id!r}"
+            except Exception as rb_exc:
+                rollback_error_msg = _format_diag_error(rb_exc, v)
+
+        if not rollback_confirmed_old:
+            # R3: NEVER revoke new cert when Hyperdrive rollback is unconfirmed! Keep BOTH old & new certs!
+            fail_doc = {
+                **prev_rcpt,
+                "command": "rotate",
+                "status": "ROTATE_ROLLBACK_FAILED",
+                "timestamp": _utc_now_iso(rt.now_fn()),
+                "failure_reason": safe_reason,
+                "rollback_failure_reason": rollback_error_msg,
+                "both_certs_preserved": True,
+                "preserved_new_cert": {
+                    "new_cert_common_name": new_cn if new_cert_attempted else None,
+                    "new_cf_cert_id": new_cf_cert_id,
+                },
+                "next_steps": SAFE_ROTATE_ROLLBACK_NEXT_STEPS,
+                "pending_cf_cert_deletions": still_pending,
+            }
+            fail_doc.pop("rotate_in_progress", None)
+            atomic_write_receipt(receipt_path, fail_doc, v)
+            sys.stderr.write(f"ROTATE_ROLLBACK_FAILED: {rollback_error_msg}\n")
+            sys.stderr.write(f"NEXT_STEPS: {SAFE_ROTATE_ROLLBACK_NEXT_STEPS}\n")
+            _restore_signal_handlers(handlers_installed, prev_handlers)
+            raise WorkerPathError(
+                f"ROTATE_ROLLBACK_FAILED: {rollback_error_msg} | {SAFE_ROTATE_ROLLBACK_NEXT_STEPS}",
+                exit_code=EXIT_ROTATE_ROLLBACK_FAILED,
+                error_class="rotate_rollback_failed",
+                receipt=fail_doc,
+            ) from None
+
+        # Rollback CONFIRMED Hyperdrive points to old cert -> now safe to revoke new cert!
+        if new_cert_attempted:
             try:
                 rt.run_gcloud(
                     ["sql", "ssl", "client-certs", "delete", new_cn, f"--instance={inst}", "--quiet"],
@@ -4008,44 +3941,33 @@ def cmd_rotate(
         if new_cf_cert_id:
             try:
                 new_cf_del = delete_cf_cert_with_1476_retry(
-                    cf_client,
-                    new_cf_cert_id,
-                    max_retries=1,
-                    backoff_sec=0.0,
-                    sleep_fn=rt.sleep_fn,
-                    now_fn=rt.now_fn,
+                    cf_client, new_cf_cert_id, max_retries=1, backoff_sec=0.0, sleep_fn=rt.sleep_fn, now_fn=rt.now_fn
                 )
                 if new_cf_del.get("pending"):
                     still_pending.append(new_cf_del)
             except Exception:
                 still_pending.append({"cert_id": new_cf_cert_id, "deleted": False, "pending": True, "reason": "rollback_cleanup_failed"})
 
-        # F9: Keep old cert as active in receipt AND record rolled-back new cert IDs!
         rollback_doc = {
             **prev_rcpt,
             "command": "rotate",
             "status": "ROTATE_INTERRUPTED_ROLLED_BACK" if is_interrupted else "ROTATE_FAILED_ROLLED_BACK",
             "timestamp": _utc_now_iso(rt.now_fn()),
-            "failure_reason": sanitize_output_text(str(rot_exc), v.values()),
+            "failure_reason": safe_reason,
+            "rollback_confirmed_old_cert": True,
             "rolled_back_new_cert": {
-                "new_cert_common_name": new_cn if new_cert_issued else None,
+                "new_cert_common_name": new_cn if new_cert_attempted else None,
                 "new_cf_cert_id": new_cf_cert_id,
                 "cf_cert_delete": new_cf_del,
             },
             "pending_cf_cert_deletions": still_pending,
         }
+        rollback_doc.pop("rotate_in_progress", None)
         atomic_write_receipt(receipt_path, rollback_doc, v)
-
-        if handlers_installed:
-            for sig, prev in prev_handlers.items():
-                if prev is not None:
-                    signal.signal(sig, prev)
+        _restore_signal_handlers(handlers_installed, prev_handlers)
         raise
 
-    # Step 4: Verification passed -> mask signals during final revoke + receipt commit so state stays atomic.
-    if handlers_installed:
-        for sig in _INTERCEPTED_SIGNALS:
-            signal.signal(sig, signal.SIG_IGN)
+    _mask_signals(handlers_installed)
     try:
         rt.run_gcloud(
             ["sql", "ssl", "client-certs", "delete", old_cn, f"--instance={inst}", "--quiet"],
@@ -4054,8 +3976,6 @@ def cmd_rotate(
         )
 
         expiry_eval = evaluate_cert_expiry(new_cert["expiration_time"], now=rt.now_fn(), warn_days=warn_days)
-
-        # F9: Persist newly active cert receipt BEFORE attempting old CF cert delete or expiry alert!
         base_receipt: dict[str, Any] = {
             **prev_rcpt,
             "command": "rotate",
@@ -4087,12 +4007,7 @@ def cmd_rotate(
         atomic_write_receipt(receipt_path, base_receipt, v)
 
         old_cf_delete = delete_cf_cert_with_1476_retry(
-            cf_client,
-            old_cf_cert_id,
-            max_retries=delete_retries,
-            backoff_sec=delete_backoff_sec,
-            sleep_fn=rt.sleep_fn,
-            now_fn=rt.now_fn,
+            cf_client, old_cf_cert_id, max_retries=delete_retries, backoff_sec=delete_backoff_sec, sleep_fn=rt.sleep_fn, now_fn=rt.now_fn
         )
         if old_cf_delete.get("pending"):
             still_pending.append(old_cf_delete)
@@ -4108,7 +4023,6 @@ def cmd_rotate(
             },
             "pending_cf_cert_deletions": still_pending,
         }
-        # Persist updated receipt BEFORE best-effort alert (F9: alert failure NEVER loses receipt or fails rotate!).
         receipt = atomic_write_receipt(receipt_path, receipt, v)
 
         alert_result = dispatch_cert_expiry_alert(
@@ -4125,20 +4039,13 @@ def cmd_rotate(
         receipt["expiry_alert"] = alert_result
         return atomic_write_receipt(receipt_path, receipt, v)
     finally:
-        if handlers_installed:
-            for sig, prev in prev_handlers.items():
-                if prev is not None:
-                    signal.signal(sig, prev)
+        _restore_signal_handlers(handlers_installed, prev_handlers)
 
 
 # ---------------------------------------------------------------------------
-# CLI Argument Parser & Entrypoint (F6 Gates on ALL 5 Mutating Subcommands)
+# CLI Argument Parser & Entrypoint (R1: close runs BEFORE PG/receipt/secrets!)
 # ---------------------------------------------------------------------------
-def _build_cf_client_from_env(
-    rt: WorkerPathRuntime,
-    vault: SecretVault,
-    env: Mapping[str, str],
-) -> CloudflareApiClient:
+def _build_cf_client_from_env(rt: WorkerPathRuntime, vault: SecretVault, env: Mapping[str, str]) -> CloudflareApiClient:
     account_id = (env.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
     api_token = (env.get("CLOUDFLARE_API_TOKEN") or "").strip()
     if not account_id or not api_token:
@@ -4146,18 +4053,13 @@ def _build_cf_client_from_env(
             "REFUSED: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN env vars are required (never pass tokens in argv)",
             exit_code=EXIT_REFUSED,
         )
-    return CloudflareApiClient(
-        account_id=account_id,
-        api_token=api_token,
-        http_request=rt.cf_http_request,
-        vault=vault,
-    )
+    return CloudflareApiClient(account_id=account_id, api_token=api_token, http_request=rt.cf_http_request, vault=vault)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="worker-path",
-        description="Formal Cloud SQL Worker path setup, recovery, and cert rotation CLI (Card #978 r2).",
+        description="Formal Cloud SQL Worker path setup, recovery, and cert rotation CLI (Card #978 r3).",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -4166,26 +4068,23 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--worker-role", default=default_role, help="Dedicated Worker PG role (sv_trade or sv_worker_bg).")
         p.add_argument("--receipt", default=None, help="Path to sanitized JSON receipt file.")
         p.add_argument("--warn-days", type=int, default=DEFAULT_EXPIRY_WARN_DAYS, help="Cert expiry warning threshold (days).")
-        p.add_argument("--wrangler-bin", default=None, help="Explicit path to wrangler executable (default: worker/node_modules/.bin/wrangler).")
+        p.add_argument("--wrangler-bin", default=None, help="Explicit path to wrangler executable.")
         if mutating:
-            p.add_argument("--execute", action="store_true", help="Required explicit execution confirmation gate (F6).")
+            p.add_argument("--execute", action="store_true", help="Required explicit execution confirmation gate.")
 
-    # 1. plan (strictly 100% read-only; 0 KV/Discord writes!)
     p_plan = sub.add_parser("plan", help="Strictly read-only plan of current Cloud SQL settings, 3 target fields, and budget.")
     _add_common(p_plan, default_role="sv_trade", mutating=False)
-    p_plan.add_argument("--cf-ips-url", default=CF_IPV4_TEXT_URL, help="Official Cloudflare IPv4 URL.")
-    p_plan.add_argument("--grant-schemas", default="learning", help="Comma-separated allowlisted domain schemas.")
+    p_plan.add_argument("--cf-ips-url", default=CF_IPV4_TEXT_URL)
+    p_plan.add_argument("--grant-schemas", default="learning")
     p_plan.add_argument("--hyperdrive-pool", type=int, default=DEFAULT_HYPERDRIVE_POOL)
     p_plan.add_argument("--controller-conns", type=int, default=DEFAULT_CONTROLLER_CONNS)
     p_plan.add_argument("--m1c-reserve", type=int, default=DEFAULT_M1C_RESERVE)
     p_plan.add_argument("--max-connections", type=int, default=DEFAULT_MAX_CONNECTIONS)
 
-    # 2. check-expiry (S2/S3: dedicated expiry check & existing alert dispatcher)
     p_exp = sub.add_parser("check-expiry", help="Evaluate receipt cert expiry and dispatch existing Discord/KV alert (0 D1 tables).")
     _add_common(p_exp, default_role=None, mutating=False)
-    p_exp.add_argument("--kv-namespace-id", default=None, help="Optional existing monitoring KV namespace ID.")
+    p_exp.add_argument("--kv-namespace-id", default=None)
 
-    # 3. prepare
     p_prep = sub.add_parser("prepare", help="Enable worker role LOGIN (SCRAM-SHA-256), issue client cert, upload to Cloudflare (no network change).")
     _add_common(p_prep, default_role="sv_trade", mutating=True)
     p_prep.add_argument("--cert-common-name", default=None)
@@ -4193,19 +4092,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--hyperdrive-pool", type=int, default=DEFAULT_HYPERDRIVE_POOL)
     p_prep.add_argument("--controller-conns", type=int, default=DEFAULT_CONTROLLER_CONNS)
     p_prep.add_argument("--m1c-reserve", type=int, default=DEFAULT_M1C_RESERVE)
+    p_prep.add_argument("--replace-existing-certs", action="store_true", help="Explicitly replace certs in an existing receipt (moves old IDs to pending_cf_cert_deletions).")
     p_prep.add_argument("--kv-namespace-id", default=None)
 
-    # 4. open (F1/F2: NO --client-cert-file or --client-key-file! F6: requires --formal-target --execute --go)
     p_open = sub.add_parser("open", help="Preflight + atomic async 3-field patch + Cloudflare 3-probe + 2 connector checks + auto-close.")
     _add_common(p_open, default_role="sv_trade", mutating=True)
-    p_open.add_argument("--go", dest="wei_go", default=None, help="Required verbatim Wei approval text (F6).")
+    p_open.add_argument("--go", dest="wei_go", default=None, help="Required verbatim Wei approval text.")
     p_open.add_argument("--cf-ips-url", default=CF_IPV4_TEXT_URL)
-    p_open.add_argument("--controller-proxy-port", type=int, default=None, help="Local cloud-sql-proxy port for controller SA IAM check (defaults to --formal-proxy-port).")
+    p_open.add_argument("--controller-proxy-port", type=int, default=None)
 
-    # 5. connect (F6: requires --formal-target --execute --go; S1: --origin-connection-limit)
     p_conn = sub.add_parser("connect", help="Create formal Hyperdrive via CF REST API JSON body + readback + temp probe Worker.")
     _add_common(p_conn, default_role=None, mutating=True)
-    p_conn.add_argument("--go", dest="wei_go", default=None, help="Required verbatim Wei approval text (F6).")
+    p_conn.add_argument("--go", dest="wei_go", default=None, help="Required verbatim Wei approval text.")
     p_conn.add_argument("--hyperdrive-name", default=DEFAULT_HYPERDRIVE_NAME)
     p_conn.add_argument("--origin-connection-limit", type=int, default=None)
     p_conn.add_argument("--cf-ca-cert-id", default=None)
@@ -4213,13 +4111,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument("--probe-url", default=None)
     p_conn.add_argument("--controller-proxy-port", type=int, default=None)
 
-    # 6. close (F1/F2: NO --client-cert-file or --client-key-file! F6: requires --formal-target --execute; S5: --disable-worker-login)
-    p_close = sub.add_parser("close", help="Recovery: wait pending ops, clear authorizedNetworks, connectorEnforcement=REQUIRED, keep sslMode.")
+    p_close = sub.add_parser("close", help="Recovery: ALWAYS send close patch + readback first, then verify.")
     _add_common(p_close, default_role=None, mutating=True)
-    p_close.add_argument("--disable-worker-login", action="store_true", help="Also set worker role back to NOLOGIN (S5).")
+    p_close.add_argument("--disable-worker-login", action="store_true")
     p_close.add_argument("--controller-proxy-port", type=int, default=None)
 
-    # 7. rotate (F6: requires --formal-target --execute)
     p_rot = sub.add_parser("rotate", help="Zero-downtime client cert rotation + 1476 retry & resumable cleanup.")
     _add_common(p_rot, default_role=None, mutating=True)
     p_rot.add_argument("--new-cert-common-name", default=None)
@@ -4258,7 +4154,6 @@ def main(
     mutating_cmds = {"prepare", "open", "connect", "close", "rotate"}
 
     try:
-        # F6: Enforce explicit confirmation gates BEFORE ANY cloud call!
         if cmd in mutating_cmds:
             if not getattr(args, "execute", False):
                 raise WorkerPathError(
@@ -4276,7 +4171,38 @@ def main(
         if cmd in ("open", "connect"):
             assert_wei_go_text(getattr(args, "wei_go", None), cmd)
 
-        # Enforce strict formal vs PG_DSN mutual exclusion whenever formal flags are present or required.
+        inst = assert_allowlisted_instance(getattr(args, "formal_instance", None))
+        rcpt_path = Path(args.receipt) if args.receipt else None
+
+        # R1: `close` validates ONLY formal args/env cleanliness, then runs `cmd_close` IMMEDIATELY
+        # BEFORE resolving admin PG password, reading receipt, or reading worker password!
+        if cmd == "close":
+            fpc.assert_formal_target_args(args.formal_instance, args.formal_db, args.formal_proxy_port)
+            fpc.assert_formal_env_clean(env_map)
+            ctrl_port = int(args.controller_proxy_port or args.formal_proxy_port)
+            out = cmd_close(
+                rt,
+                instance=inst,
+                worker_role=args.worker_role,
+                cf_client_factory=lambda: (
+                    _build_cf_client_from_env(rt, vault, env_map)
+                    if (env_map.get("CLOUDFLARE_ACCOUNT_ID") and env_map.get("CLOUDFLARE_API_TOKEN"))
+                    else None
+                ),
+                worker_password_factory=lambda r: read_secret_from_gcp(rt, str(validate_worker_role(r)["pass_secret"]), vault),
+                pg_spec_factory=lambda: fpc.resolve_cli_pg_target(
+                    args, env=env_map, require_connection=True, formal_resolver=rt.formal_resolver
+                ),
+                controller_proxy_port=ctrl_port,
+                disable_worker_login=bool(args.disable_worker_login),
+                receipt_path=rcpt_path,
+                vault=vault,
+                strict_verify=True,
+            )
+            sys.stdout.write(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
+            return EXIT_OK
+
+        # Other commands resolve PG target strictly (formal vs PG_DSN mutual exclusion).
         needs_pg = cmd in mutating_cmds
         pg_spec: fpc.PgConnSpec | None = None
         if fpc.has_any_formal_flag(args) or needs_pg:
@@ -4289,9 +4215,6 @@ def main(
             if pg_spec is not None:
                 for sec in pg_spec.secrets:
                     vault.add(sec)
-
-        inst = assert_allowlisted_instance(getattr(args, "formal_instance", None))
-        rcpt_path = Path(args.receipt) if args.receipt else None
 
         if cmd == "plan":
             schemas = [s.strip() for s in args.grant_schemas.split(",") if s.strip()]
@@ -4315,9 +4238,7 @@ def main(
         if cmd == "check-expiry":
             if rcpt_path is None:
                 raise WorkerPathError("REFUSED: --receipt is required for check-expiry", exit_code=EXIT_REFUSED)
-            cf_cli = None
-            if args.kv_namespace_id:
-                cf_cli = _build_cf_client_from_env(rt, vault, env_map)
+            cf_cli = _build_cf_client_from_env(rt, vault, env_map) if args.kv_namespace_id else None
             out = cmd_check_expiry(
                 rt,
                 receipt_path=rcpt_path,
@@ -4347,6 +4268,7 @@ def main(
                 controller_conns=args.controller_conns,
                 m1c_reserve=args.m1c_reserve,
                 receipt_path=rcpt_path,
+                replace_existing_certs=bool(args.replace_existing_certs),
                 warn_days=args.warn_days,
                 discord_webhook_url=discord_webhook,
                 kv_namespace_id=args.kv_namespace_id,
@@ -4409,35 +4331,6 @@ def main(
             sys.stdout.write(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
             return EXIT_OK
 
-        if cmd == "close":
-            prev = load_receipt(rcpt_path) if (rcpt_path is not None and rcpt_path.is_file()) else {}
-            eff_role = args.worker_role or str(prev.get("worker_role") or "sv_trade")
-            cf_cli = None
-            ca_id = prev.get("cf_ca_cert_id")
-            cl_id = prev.get("cf_client_cert_id")
-            worker_pw = None
-            if ca_id and cl_id and env_map.get("CLOUDFLARE_ACCOUNT_ID") and env_map.get("CLOUDFLARE_API_TOKEN"):
-                cf_cli = _build_cf_client_from_env(rt, vault, env_map)
-                role_spec = validate_worker_role(eff_role)
-                worker_pw = read_secret_from_gcp(rt, str(role_spec["pass_secret"]), vault)
-            ctrl_port = int(args.controller_proxy_port or args.formal_proxy_port)
-            out = cmd_close(
-                rt,
-                instance=inst,
-                cf_client=cf_cli,
-                worker_role=eff_role,
-                worker_password=worker_pw,
-                cf_ca_cert_id=str(ca_id) if ca_id else None,
-                cf_client_cert_id=str(cl_id) if cl_id else None,
-                pg_spec=pg_spec,
-                controller_proxy_port=ctrl_port,
-                disable_worker_login=bool(args.disable_worker_login),
-                receipt_path=rcpt_path,
-                vault=vault,
-            )
-            sys.stdout.write(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
-            return EXIT_OK
-
         if cmd == "rotate":
             if rcpt_path is None:
                 raise WorkerPathError("REFUSED: --receipt is required for rotate", exit_code=EXIT_REFUSED)
@@ -4463,6 +4356,9 @@ def main(
 
         raise WorkerPathError(f"REFUSED: unknown subcommand {cmd!r}", exit_code=EXIT_REFUSED)
 
+    except OperationInterruptedError as exc:
+        sys.stderr.write(sanitize_output_text(str(exc), vault.values()) + "\n")
+        return exc.exit_code
     except WorkerPathError as exc:
         sys.stderr.write(sanitize_output_text(str(exc), vault.values()) + "\n")
         return exc.exit_code

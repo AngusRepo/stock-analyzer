@@ -81,6 +81,9 @@ EXPECTED_ROLES: dict[str, dict[str, Any]] = {
     "sv_readonly": {"rolconnlimit": 5, "rolcanlogin": False},
 }
 
+# Card #978 (R7 / F10): Dedicated Worker roles permitted to be enabled for LOGIN via worker_path.py.
+WORKER_LOGIN_ROLE_ALLOWLIST: frozenset[str] = frozenset({"sv_trade", "sv_worker_bg"})
+
 OTHER_DOMAIN_SCHEMAS: tuple[str, ...] = (
     "core",
     "market",
@@ -902,6 +905,44 @@ def _execute_batch(
                 else:
                     action_label = "applied" if commit else "would_apply"
 
+                # Card #978 (R7 / F10): Refuse applying/reapplying roles.sql if any Worker role
+                # already has rolcanlogin=true, because roles.sql resets all 4 roles to NOLOGIN
+                # and would immediately sever live Worker Hyperdrive connections.
+                if fname == "roles.sql":
+                    cur.execute(
+                        """
+                        SELECT rolname
+                          FROM pg_roles
+                         WHERE rolname = ANY(%s)
+                           AND rolcanlogin = true
+                         ORDER BY rolname
+                        """,
+                        (sorted(WORKER_LOGIN_ROLE_ALLOWLIST),),
+                    )
+                    active_worker_logins = [str(r[0]) for r in (cur.fetchall() or [])]
+                    if active_worker_logins:
+                        err_msg = (
+                            f"REFUSED: cannot apply/reapply 'roles.sql' while Worker role(s) "
+                            f"{active_worker_logins} have rolcanlogin=true (roles.sql enforces NOLOGIN "
+                            "on all 4 roles and would sever active Worker connections; revoke Worker "
+                            "login intentionally via worker_path.py close --disable-worker-login first)"
+                        )
+                        per_file.append(
+                            {
+                                "filename": fname,
+                                "sha256": sha,
+                                "status": "rejected",
+                                "action": "rejected_active_worker_login",
+                                "active_worker_login_roles": active_worker_logins,
+                                "reason": "worker_role_login_active",
+                            }
+                        )
+                        raise ApplySqlError(
+                            err_msg,
+                            exit_code=EXIT_REFUSED,
+                            receipt=_build_receipt(ok=False, error_msg=err_msg),
+                        )
+
                 sql_text = item["abs_path"].read_text(encoding="utf-8")
                 try:
                     cur.execute(sql_text)
@@ -1290,13 +1331,31 @@ def _is_privileged_role(
     return False
 
 
+def _validate_worker_login_role(worker_login_role: str | None) -> str | None:
+    """Card #978 (R7 / F10): Validate optional --worker-login-role for readback strictly."""
+    if worker_login_role is None:
+        return None
+    cleaned = worker_login_role.strip()
+    if not cleaned:
+        return None
+    if cleaned not in WORKER_LOGIN_ROLE_ALLOWLIST:
+        raise ApplySqlError(
+            f"REFUSED: --worker-login-role must be one of {sorted(WORKER_LOGIN_ROLE_ALLOWLIST)}, "
+            f"got {cleaned!r}",
+            exit_code=EXIT_REFUSED,
+        )
+    return cleaned
+
+
 def cmd_readback(
     pg_spec: fpc.PgConnSpec,
     *,
     controller_login_override: str | None = None,
     pipeline_login_override: str | None = None,
+    worker_login_role: str | None = None,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Strictly read-only verification of all 5 SPEC §2 security & integrity invariants."""
+    allowed_worker_login = _validate_worker_login_role(worker_login_role)
     extra_secrets: tuple[str, ...] = ()
     failures: list[str] = []
 
@@ -1345,7 +1404,8 @@ def cmd_readback(
                 for bool_attr in ("rolsuper", "rolcreatedb", "rolcreaterole", "rolbypassrls"):
                     if info[bool_attr]:
                         failures.append(f"role_attr_violation:{rname}:{bool_attr}=true")
-                if info["rolcanlogin"] != exp["rolcanlogin"]:
+                expected_can_login = True if (allowed_worker_login is not None and rname == allowed_worker_login) else bool(exp["rolcanlogin"])
+                if info["rolcanlogin"] != expected_can_login:
                     failures.append(f"role_attr_violation:{rname}:rolcanlogin={info['rolcanlogin']}")
                 if info["rolconnlimit"] != exp["rolconnlimit"]:
                     failures.append(
@@ -1786,6 +1846,7 @@ def cmd_readback(
         "status": "READBACK_OK" if not failures else "READBACK_FAIL",
         "target_mode": pg_spec.mode,
         "checked_at": _utc_now_iso(),
+        "worker_login_role": allowed_worker_login,
         "checks": {
             "roles": roles_out,
             "sv_controller": {
@@ -1894,6 +1955,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_rb)
     p_rb.add_argument("--controller-login", default=None, help="Local test mode only override (refused in formal mode).")
     p_rb.add_argument("--pipeline-login", default=None, help="Local test mode only override (refused in formal mode).")
+    p_rb.add_argument(
+        "--worker-login-role",
+        default=None,
+        help=f"Optional single Worker role permitted to have rolcanlogin=true ({sorted(WORKER_LOGIN_ROLE_ALLOWLIST)}).",
+    )
 
     return parser
 
@@ -1998,6 +2064,7 @@ def main(argv: list[str] | None = None) -> int:
                 pg_spec,
                 controller_login_override=args.controller_login,
                 pipeline_login_override=args.pipeline_login,
+                worker_login_role=args.worker_login_role,
             )
             secrets.extend(extra_sec)
         else:  # pragma: no cover

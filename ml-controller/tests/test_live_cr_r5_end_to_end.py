@@ -29,9 +29,9 @@ from services.finlab_execution_gateway import PersistentFinlabExecutionGateway  
 from services.finlab_live_submit_service import run_finlab_live_submit  # noqa: E402
 from services.live_position_alignment import PAST_DAY_ABSENT_REASON  # noqa: E402
 
-from tests import test_finlab_live_submit_service as S  # noqa: E402
-from tests.test_live_cr_r3_end_to_end import BUY_500, D0, D3, D4, SharedExecutionWorld  # noqa: E402
-from tests.test_live_intake import DAY, NEXT, UTC, _order, _tw  # noqa: E402
+import test_finlab_live_submit_service as S  # noqa: E402
+from test_live_cr_r3_end_to_end import BUY_500, D0, D3, D4, SharedExecutionWorld  # noqa: E402
+from test_live_intake import DAY, NEXT, UTC, _order, _tw  # noqa: E402
 
 
 def _sells(w: SharedExecutionWorld) -> list[tuple[str, str, int]]:
@@ -524,23 +524,21 @@ def test_wei_trim_rule2_cap_by_remaining_after_partial_fill():
     assert len(sched) == 1 and sched[0]["symbol"] == "2330" and sched[0]["shares"] == 120
 
 
-def test_wei_trim_rule2_cap_by_current_broker_holdings():
-    """Rule 2 (cap 2 = current_broker_holdings): Trim requested 200 unfilled, but broker holdings
-    dropped to 75 (e.g. manual sell) -> retries exactly 75 shares (never > broker holdings)."""
+@pytest.mark.parametrize("broker_left", [300, 380, 75])
+def test_wei_trim_rule4_broker_below_ledger_means_fill_unknown(broker_left: int):
+    """Rule 4: the fill callback was lost and the leg was closed as unfilled, but the broker holds fewer
+    shares than the ledger says. Yesterday's sell may have filled -> DO NOT send, notify only."""
     w = SharedExecutionWorld({})
     w.buy_500_clean()
     orders = [BUY_500, _order(2, "sell", 200, 95.0)]
     w.run(orders, _tw(DAY, "10:01"))
+    w.broker.holdings["2330"] = broker_left
     _gw(w, clock=lambda: _tw(NEXT, "08:45")).reconcile_unclosed_legs_after_close(trade_date=NEXT, include_today=False)
-
-    w.broker.holdings["2330"] = 75
     w.run(orders, _tw(NEXT, "09:05"))
-    assert [(c[0], c[2]) for c in _sells(w)] == [
-        ("paper_orders:2", 200),
-        ("paper_orders:2:trim_retry", 75),
+    assert len(_sells(w)) == 1
+    assert [d["reason"] for ev, d in w.warned if ev == li.SELL_TRIM_RETRY_FAILED_ALERT] == [
+        "prior_day_fill_uncertain_broker_below_ledger"
     ]
-    sched = [d for ev, d in w.warned if ev == li.SELL_TRIM_RETRY_SCHEDULED_ALERT]
-    assert len(sched) == 1 and sched[0]["symbol"] == "2330" and sched[0]["shares"] == 75
 
 
 def test_wei_trim_rule2_cap_by_system_bought_shares_and_zero_blocks():
@@ -691,3 +689,125 @@ def test_wei_trim_rule4_status_unavailable_blocks_retry_and_alerts():
     assert len(fail_alerts) == 1
     assert fail_alerts[0]["symbol"] == "2330" and fail_alerts[0]["shares"] == 200
     assert "prior_day_leg_status_unavailable" in fail_alerts[0]["reason"]
+
+
+# ============================================================================
+# CR r6: the retry must hold up when yesterday's fill, today's pace or today's plan is not simple
+# ============================================================================
+
+
+def _close_morning(w: SharedExecutionWorld, day: str) -> None:
+    _gw(w, clock=lambda: _tw(day, "08:45")).reconcile_unclosed_legs_after_close(trade_date=day, include_today=False)
+
+
+@pytest.mark.parametrize("second_filled", [False, True])
+def test_cr_r6_every_trim_of_the_day_is_retried(second_filled: bool):
+    """Two trims the same day: the unfilled first one counts, not only the last one."""
+    w = SharedExecutionWorld({})
+    w.buy_500_clean()
+    orders = [BUY_500, _order(2, "sell", 100, 95.0), _order(3, "sell", 150, 95.0, hhmm="11:00")]
+    w.run(orders[:2], _tw(DAY, "10:01"))
+    w.run(orders, _tw(DAY, "11:01"))
+    first, second = (c[2] for c in _sells(w))
+    if second_filled:
+        w.fill(3, second, 95.0, "t3")
+        w.broker.holdings["2330"] -= second
+    _close_morning(w, NEXT)
+    for hhmm in ("09:05", "09:06", "13:40"):
+        w.run(orders, _tw(NEXT, hhmm))
+    assert [(c[0], c[2]) for c in _sells(w)[2:]] == [
+        ("paper_orders:3:trim_retry", first if second_filled else first + second)
+    ]
+
+
+def test_cr_r6_slow_retry_day_never_reaches_a_third_day(tmp_path: Path):
+    """Retry day too slow to submit: the :sdr: children are still that one retry -> nothing on day 3, one notice."""
+    w = SharedExecutionWorld({})
+    w.buy_500_clean()
+    orders = [BUY_500, _order(2, "sell", 200, 95.0)]
+    r = _RealSubmitHarness(w, tmp_path, 1)
+    r.run(orders, _tw(DAY, "10:01"))
+    _close_morning(w, NEXT)
+    r.rtt = timedelta(milliseconds=400)
+    for minute in range(5, 16):
+        r.run(orders, _tw(NEXT, f"09:{minute:02d}"))
+    r.rtt = timedelta(milliseconds=1)
+    r.run(orders, _tw(NEXT, "13:40"))
+    placed = len(r.placed)
+    for day in (D3, D4):
+        for hhmm in ("09:05", "09:06"):
+            r.run(orders, _tw(day, hhmm))
+    assert len(r.placed) == placed == 1
+    assert any(ev == li.SELL_TRIM_RETRY_FAILED_ALERT and d.get("symbol") == "2330" for ev, d in w.warned)
+
+
+def test_cr_r6_retry_sent_by_a_same_day_child_still_reports_unfilled(tmp_path: Path):
+    """The retry's first packet expired and its :sdr: child was sent but did not fill -> failure notice next day."""
+    w = SharedExecutionWorld({})
+    w.buy_500_clean()
+    orders = [BUY_500, _order(2, "sell", 200, 95.0)]
+    r = _RealSubmitHarness(w, tmp_path, 1)
+    r.run(orders, _tw(DAY, "10:01"))
+    _close_morning(w, NEXT)
+    r.rtt = timedelta(milliseconds=400)
+    r.run(orders, _tw(NEXT, "09:05"))
+    r.rtt = timedelta(milliseconds=1)
+    r.run(orders, _tw(NEXT, "09:06"))
+    assert len(r.placed) == 2
+    _close_morning(w, D3)
+    seen = len(w.warned)
+    r.run(orders, _tw(D3, "09:05"))
+    assert len(r.placed) == 2
+    assert [d["shares"] for ev, d in w.warned[seen:] if ev == li.SELL_TRIM_RETRY_FAILED_ALERT] == [200]
+
+
+def test_cr_r6_unclear_on_the_next_day_is_not_sent_later():
+    """Only the NEXT trading day may retry: unclear all day 2, readable on day 3/4 -> still nothing."""
+    w = SharedExecutionWorld({})
+    w.buy_500_clean()
+    orders = [BUY_500, _order(2, "sell", 200, 95.0)]
+    w.run(orders, _tw(DAY, "10:01"))
+    _close_morning(w, NEXT)
+    real_status = w.status
+    w.status = lambda _key: {"status": "error", "reason": "execution_gateway_status_http_503"}
+    w.run(orders, _tw(NEXT, "09:05"))
+    w.status = real_status
+    for day in (D3, D4):
+        w.run(orders, _tw(day, "09:05"))
+    assert len(_sells(w)) == 1
+
+
+@pytest.mark.parametrize("side", ["sell", "buy"])
+def test_cr_r6_new_plan_wins_while_the_retry_still_waits(side: str):
+    """The retry is recorded but has no quote yet; the new plan arrives first -> the retry is dropped with a notice."""
+    w = SharedExecutionWorld({})
+    w.buy_500_clean()
+    orders = [BUY_500, _order(2, "sell", 200, 95.0)]
+    w.run(orders, _tw(DAY, "10:01"))
+    _close_morning(w, NEXT)
+    quote = w.broker.deferred_sell_price
+    w.broker.deferred_sell_price = lambda _symbol: None
+    w.run(orders, _tw(NEXT, "09:05"))
+    assert w.repo.get("paper_orders:2:trim_retry")["status"] == "DEFERRED"
+    w.broker.deferred_sell_price = quote
+    orders.append(_order(3, side, 100, 95.0, day=NEXT, hhmm="09:10"))
+    w.run(orders, _tw(NEXT, "09:11"))
+    assert w.repo.get("paper_orders:2:trim_retry")["status"] == "BLOCKED"
+    assert not any(":trim_retry" in c[0] for c in w.calls)
+    assert [d["shares"] for ev, d in w.warned if ev == li.SELL_TRIM_RETRY_SKIPPED_PLAN_ALERT] == [200]
+
+
+def test_cr_r6_retry_check_does_not_read_every_symbol_ever_sold():
+    """This check runs every minute before the exits: its reads must not grow with the Paper history."""
+    w = SharedExecutionWorld({})
+    w.buy_500_clean()
+    history = []
+    for i in range(60):
+        symbol = str(3000 + i)
+        history += [_order(100 + 2 * i, "buy", 100, 10.0, symbol=symbol, day="2026-10-01"),
+                    _order(101 + 2 * i, "sell", 100, 10.0, symbol=symbol, day="2026-10-02")]
+    reads: list[str] = []
+    symbol_rows = w.repo.symbol_rows
+    w.repo.symbol_rows = lambda symbol: (reads.append(symbol), symbol_rows(symbol))[1]
+    w.run([*history, BUY_500], _tw(DAY, "09:21"))
+    assert not [s for s in reads if s.startswith("30")]

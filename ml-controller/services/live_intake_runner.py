@@ -13,7 +13,7 @@ keep them from being sent.
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -48,6 +48,16 @@ def trading_day_confirmed(now: datetime, read_holiday: Callable[[str], Any]) -> 
         return not read_holiday("holiday:" + day.date().isoformat())
     except Exception:
         return False
+
+
+def prior_trading_day(now: datetime, read_holiday: Callable[[str], Any]) -> str:
+    """Last trading day before today (Taiwan); an unreadable holiday raises, so no trim is retried on a guess."""
+    day = now.astimezone(TW).date()
+    for back in range(1, 31):
+        candidate = day - timedelta(days=back)
+        if candidate.weekday() < 5 and not read_holiday("holiday:" + candidate.isoformat()):
+            return candidate.isoformat()
+    raise ValueError("prior_trading_day_missing")
 
 
 def run_live_intake_pass(
@@ -192,4 +202,5 @@ def run_live_intake_pass(
         system_position_ledger=ledger_fn,
         all_system_position_ledgers=all_ledgers_fn,
         notify_control_unreadable=notify_unreadable,
+        prior_trading_day=lambda: prior_trading_day(now, read_holiday),
     )

@@ -179,6 +179,31 @@ def build_trial_degraded_sell_alert_payload(
     }
 
 
+def build_trial_opened_alert_payload(
+    *,
+    actor: str,
+    at: datetime,
+) -> dict[str, Any]:
+    """Build a Discord embed payload when trial submission is opened (timestamp + actor only; zero secrets/amounts/hashes)."""
+    tw_stamp = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
+    safe_actor = re.sub(r"[^A-Za-z0-9_.:@-]", "_", str(actor or "unknown").strip())[:80] or "unknown"
+    description = "\n".join([
+        f"**操作人：** `{safe_actor}`",
+        f"**時間：** {tw_stamp}",
+        "實盤試單已開啟。若非本人操作，請立即按下「一鍵退回紙上」停止送單。",
+    ])
+    return {
+        "embeds": [
+            {
+                "title": "🔔 實盤試單已開啟",
+                "description": description,
+                "color": 0x5865F2,
+                "footer": {"text": "StockVision · Live Trial Switch (832-TR)"},
+            }
+        ]
+    }
+
+
 def _send_discord_webhook(
     payload: dict[str, Any],
     *,
@@ -616,6 +641,43 @@ class SubmissionControlAlerter:
                     self._trial_degraded_failed_orders.add(attempt_key)
         return sent
 
+    def notify_trial_opened(
+        self,
+        *,
+        actor: str,
+        now: datetime | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> bool:
+        """Emit a Discord notification when trial is newly opened (timestamp + actor only; zero secrets/amounts/hashes)."""
+        current = now if now is not None else self._now()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        day = current.astimezone(TW).date().isoformat()
+        payload = build_trial_opened_alert_payload(actor=actor, at=current)
+        try:
+            if self._sender is not None:
+                outcome = self._sender(payload)
+                sent = True if outcome is None else bool(outcome)
+                if not sent:
+                    logger.error(
+                        "[LiveSubmissionControl] trial opened Discord notification sender returned false (trading_date=%s)",
+                        day,
+                    )
+                return sent
+            return _send_discord_webhook(
+                payload,
+                env=env if env is not None else self._env,
+                reason="trial_opened",
+                trading_date=day,
+            )
+        except Exception as exc:
+            logger.error(
+                "[LiveSubmissionControl] trial opened Discord notification failed (trading_date=%s, error=%s)",
+                day,
+                exc.__class__.__name__,
+            )
+            return False
+
 
 _DEFAULT_ALERTER = SubmissionControlAlerter()
 
@@ -917,8 +979,6 @@ class D1SubmissionControl:
                     return None, "degraded_sell_only", "trial_authorization_changed_since_resume"
                 if self._trial_revoked_by_pause(exc.auth, exc.auth_sha, rows):
                     return "live_trial_authorization_revoked_by_pause", None, None
-                if check_trial_window(exc.auth, now=now, side="sell") == "trial_authorization_not_started":
-                    return "trial_authorization_not_started", None, None
                 return None, "degraded_sell_only", "trial_release_sha_mismatch"
             if exc.reason in DEGRADED_SELL_ONLY_REASONS:
                 return None, "degraded_sell_only", exc.reason
@@ -933,7 +993,7 @@ class D1SubmissionControl:
             return "live_trial_authorization_revoked_by_pause", None, None
         window_buy = check_trial_window(auth, now=now, side="buy")
         if window_buy == "trial_authorization_not_started":
-            return "trial_authorization_not_started", None, None
+            return None, "not_started_sell_only", "trial_authorization_not_started"
         if window_buy == "trial_authorization_expired":
             return None, "expired_sell_only", "trial_authorization_expired"
         return None, "active", None
@@ -1044,6 +1104,8 @@ class D1SubmissionControl:
                 return "live_submission_paused:live_trial_formal_authorization_mismatch"
         phase = state.get("trial_phase")
         lowered_side = str(side or "").lower()
+        if phase == "not_started_sell_only" and lowered_side != "sell":
+            return "live_submission_paused:trial_authorization_not_started"
         if phase == "expired_sell_only" and lowered_side != "sell":
             return "live_submission_paused:trial_authorization_expired"
         if phase == "degraded_sell_only" and lowered_side != "sell":
@@ -1235,6 +1297,7 @@ class D1SubmissionControl:
             raise SubmissionControlConflict("trial_authorization_expired")
         rows = self._chain()
         row = self._replay(rows, request_id, "resume")
+        newly_opened = False
         if row is None:
             if rows[-1]["action"] != "pause":
                 raise SubmissionControlConflict("live_submission_not_paused")
@@ -1255,4 +1318,8 @@ class D1SubmissionControl:
             row = self._replay(self._chain(), request_id, "resume")
             if row is None:
                 raise RuntimeError("live_resume_not_persisted")
-        return {**self.state(), "resume_receipt": self._receipt(row)}
+            newly_opened = True
+        result = {**self.state(), "resume_receipt": self._receipt(row)}
+        if newly_opened:
+            self._alerter.notify_trial_opened(actor=actor, now=now, env=self._env)
+        return result

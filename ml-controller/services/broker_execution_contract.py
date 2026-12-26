@@ -14,6 +14,7 @@ from services.live_trial import (
     DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
     check_trial_window,
+    is_sha256_hex,
     is_trial_enabled,
     is_trial_scope,
     load_trial_authorization,
@@ -421,6 +422,7 @@ def validate_execution_packet(
     side_preview = str(intent_preview.get("side") or "").lower()
     approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
     trial_enabled = is_trial_enabled(env)
+    trial_packet = str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope"))
     degraded_disabled_sell = (
         config is not None
         and config["mode"] == "paper"
@@ -428,12 +430,23 @@ def validate_execution_packet(
         and side_preview == "sell"
         and matches_degraded_sell_approval(degraded_sell_control, approval)
     )
+    trial_disabled_paper_packet = (
+        config is not None
+        and config["mode"] == "paper"
+        and not trial_enabled
+        and not degraded_disabled_sell
+        and trial_packet
+    )
     trial_mode = config is not None and config["mode"] == "paper" and (trial_enabled or degraded_disabled_sell)
     if config is not None:
         if config["mode"] == "live" and trial_enabled:
             errors.append("live_trial_conflicts_with_formal_mode")
         elif config["mode"] != "live" and not trial_mode:
-            errors.append("live_config_mode_not_live")
+            if trial_disabled_paper_packet:
+                # CR r4 F2: return explicit degraded reason when gateway forgot LIVE_TRIAL_ENABLED for a trial packet.
+                errors.append("live_trial_disabled")
+            else:
+                errors.append("live_config_mode_not_live")
     if packet.get("schema_version") != SCHEMA_VERSION:
         errors.append("execution_packet_schema_invalid")
 
@@ -492,7 +505,14 @@ def validate_execution_packet(
                         # Wei 12/26 AQ (F2 #4): auth replaced before re-open; active trial resume evaluated via resume-time hash.
                         trial_auth = None
                     else:
-                        errors.append("live_trial_approval_mismatch")
+                        # CR r4 F2: when gateway holds a different trial authorization than a well-formed trial packet,
+                        # return explicit degraded reason so buy-only days still emit the degraded alert.
+                        pkt_scope = str(approval.get("scope") or "").strip()
+                        pkt_sha = str(approval.get("trial_authorization_sha256") or "").strip().lower()
+                        if is_trial_scope(pkt_scope) and is_sha256_hex(pkt_sha) and pkt_scope == trial_approval_scope(pkt_sha):
+                            errors.append("trial_authorization_changed_since_resume")
+                        else:
+                            errors.append("live_trial_approval_mismatch")
                 else:
                     if not degraded_sell_packet and (
                         approval.get("degraded_sell_only_reason") is not None
@@ -503,6 +523,13 @@ def validate_execution_packet(
                     window_err = check_trial_window(trial_auth, now=now, side=side_preview)
                     if window_err:
                         errors.append(window_err)
+    elif trial_disabled_paper_packet:
+        # CR r4 F2: trial_disabled_paper_packet already recorded live_trial_disabled above;
+        # validate trial approval shape without adding formal-only approval errors.
+        if str(approval.get("approved_by") or "").strip() != "Wei":
+            errors.append("explicit_wei_approval_required")
+        if str(approval.get("kind") or "").strip() != "trial":
+            errors.append("live_trial_approval_kind_required")
     else:
         if str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope")):
             errors.append("live_trial_cannot_substitute_formal")

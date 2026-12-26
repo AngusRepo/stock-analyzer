@@ -154,6 +154,11 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
     inject_reject_once = [False]
     inject_disconnect_once = [False]
     inject_overfill_once = [False]
+    inject_buy_crash_after_claim = [False]
+    buy_crash_actually_filled = [False]
+    instant_fill_sell_in_relay = [False]
+    instant_fill_pos_lag = [False]
+    true_holdings: dict[str, int] = {}
 
     broker_orders: list[dict[str, Any]] = []
     broker_trades: dict[str, dict[str, Any]] = {}
@@ -260,6 +265,15 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
 
         def place_direct(*, symbol: str, side: str, quantity: int, price: float, odd_lot: bool, exchange: str, client_tag: str) -> str:
             tick()
+            if side == "buy" and inject_buy_crash_after_claim[0]:
+                inject_buy_crash_after_claim[0] = False
+                shares = quantity if odd_lot else quantity * 1000
+                if buy_crash_actually_filled[0]:
+                    holdings[symbol] = holdings.get(symbol, 0) + shares
+                    true_holdings[symbol] = true_holdings.get(symbol, 0) + shares
+                    cash[0] -= shares * price
+                    total_system_bought[0] += shares
+                raise ConnectionError("f10_buy_crash_after_claim")
             if inject_reject_once[0]:
                 inject_reject_once[0] = False
                 raise BrokerOrderRejected("broker_order_rejected")
@@ -276,9 +290,10 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
                     and t["trade_date"] == clock["now"].astimezone(TW).date().isoformat()
                     and t["broker_status"] in {"Submitted", "PartFilled"}
                 )
-                if shares + open_active_broker_sells > holdings.get(symbol, 0):
+                effective_true = true_holdings.get(symbol, holdings.get(symbol, 0))
+                if shares + open_active_broker_sells > effective_true:
                     oversell_violation.append(
-                        f"seed={seed}: sell {shares} + open {open_active_broker_sells} > held {holdings.get(symbol, 0)}"
+                        f"seed={seed}: sell {shares} + open {open_active_broker_sells} > held {effective_true}"
                     )
             order_seq[0] += 1
             oid = f"BO-{order_seq[0]}"
@@ -330,12 +345,16 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
         sym = info["symbol"]
         if info["side"] == "buy":
             holdings[sym] = holdings.get(sym, 0) + take
+            true_holdings[sym] = true_holdings.get(sym, 0) + take
             cash[0] -= take * info["price"]
             total_system_bought[0] += take
         else:
-            if take > holdings.get(sym, 0):
-                oversell_violation.append(f"seed={seed}: fill {take} > held {holdings.get(sym, 0)}")
-            holdings[sym] = max(0, holdings.get(sym, 0) - take)
+            cur_true = true_holdings.get(sym, holdings.get(sym, 0))
+            if take > cur_true:
+                oversell_violation.append(f"seed={seed}: fill {take} > held {cur_true}")
+            true_holdings[sym] = max(0, cur_true - take)
+            if not (instant_fill_sell_in_relay[0] and instant_fill_pos_lag[0]):
+                holdings[sym] = max(0, holdings.get(sym, 0) - take)
             cash[0] += take * info["price"]
             total_live_sold_filled[0] += take
         info["filled"] += take
@@ -451,7 +470,8 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
                 return pkt, sign_packet(pkt, HMAC_SECRET)
 
         def relay(pkt: dict[str, Any], sig: str) -> dict[str, Any]:
-            return run_finlab_live_submit(
+            n_before = len(broker_orders)
+            res = run_finlab_live_submit(
                 packet=pkt,
                 signature=sig,
                 allow_live_submit=True,
@@ -464,6 +484,15 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
                 snapshot_revalidator=snapshot_revalidator,
                 now=lambda: clock["now"].astimezone(timezone.utc),
             )
+            if (
+                instant_fill_sell_in_relay[0]
+                and res.get("status") == "submitted"
+                and pkt.get("intent", {}).get("side") == "sell"
+            ):
+                for new_rec in broker_orders[n_before:]:
+                    if new_rec["side"] == "sell" and new_rec["filled"] < new_rec["shares"]:
+                        apply_fill(new_rec["broker_order_id"], new_rec["shares"] - new_rec["filled"])
+            return res
 
         def status_fn(key: str) -> dict[str, Any]:
             lc = gw_repo.intent_lifecycle(key)
@@ -501,9 +530,25 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
     next_oid += 1
     paper_held += buy_shares
 
-    # Random buy fill timing: before sell, partial before sell, or after sell (F4).
-    buy_fill_mode = rng.choice(["full_immediate", "partial_then_rest", "late_after_sell", "unfilled_cancelled"])
+    # Random buy fill timing: before sell, partial before sell, after sell (F4),
+    # or real buy crashes after claim before callback (CR r5 F1 / F10 addition #1).
+    buy_fill_mode = rng.choice([
+        "full_immediate", "full_immediate", "partial_then_rest",
+        "late_after_sell", "unfilled_cancelled",
+        "crash_after_claim_filled", "crash_after_claim_unfilled",
+    ])
+    if buy_fill_mode in {"crash_after_claim_filled", "crash_after_claim_unfilled"}:
+        # Single-leg buy so the crash leaves the whole buy in UNKNOWN -> past_trading_day_absent_at_broker_order_list.
+        buy_shares = rng.choice([200, 499, 500, 1000])
+        orders[0]["shares"] = buy_shares
+        paper_held = buy_shares
+        inject_buy_crash_after_claim[0] = True
+        buy_crash_actually_filled[0] = buy_fill_mode == "crash_after_claim_filled"
+        if buy_crash_actually_filled[0]:
+            had_mismatch_event = True
     run_pass(orders, _tw(DAYS[0], "09:11"))
+    if buy_fill_mode in {"crash_after_claim_filled", "crash_after_claim_unfilled"}:
+        run_pass(orders, _tw(DAYS[0], "09:12"))
 
     buy_oids = [o["broker_order_id"] for o in broker_orders if o["side"] == "buy"]
     if buy_fill_mode == "full_immediate":
@@ -525,18 +570,26 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
         cur_held = holdings["2330"]
         ms = cur_held if rng.random() < 0.4 else max(1, cur_held // 2)
         holdings["2330"] = cur_held - ms
+        true_holdings["2330"] = max(0, true_holdings.get("2330", cur_held) - ms)
         cash[0] += ms * 100.0
         total_manual_sold[0] += ms
         manual_sell_done = True
         had_mismatch_event = True
 
-    # Day 1 sell pattern: none, single flatten, or two same-day sells (F5).
-    sell_pattern = rng.choice(["flatten_d1", "two_sells_d1", "hold_to_d2"])
-    # Random faults for Day 1 sell pass! Include continuous 0..1500ms latency & crash modes.
+    # Day 1 sell pattern: single flatten, two same-day sells (F5), hold to Day 2,
+    # or two deferred sells released in the same pass with instant first fill (CR r5 F2 / F10 addition #2).
+    if buy_fill_mode in {"crash_after_claim_filled", "crash_after_claim_unfilled"}:
+        sell_pattern = "hold_to_d2"  # next-day stop-loss after past_trading_day_absent finalize (F1)
+    else:
+        sell_pattern = rng.choice([
+            "flatten_d1", "two_sells_d1", "hold_to_d2",
+            "two_deferred_same_pass_instant_fill",
+        ])
+    # Random faults for Day 1 sell pass! Includes continuous > 6m slowness (CR r5 F3 / F10 addition #3).
     fault = rng.choice([
         "none", "none", "random_latency", "latency_400", "latency_800",
         "post_reserve_control", "post_reserve_quote", "partial_odd_lot",
-        "broker_reject", "broker_disconnect",
+        "broker_reject", "broker_disconnect", "continuous_slow_over_6m",
     ])
 
     def arm_fault(f: str) -> None:
@@ -587,10 +640,31 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
         orders.append(_paper_order(next_oid, "sell", paper_held, DAYS[0], "10:15"))
         next_oid += 1
         paper_held = 0
-        arm_fault(fault)
-        run_pass(orders, _tw(DAYS[0], "10:16"))
-        per_call_latency_ms[0] = 0
-        run_pass(orders, _tw(DAYS[0], "10:17"))
+        if fault == "continuous_slow_over_6m":
+            # CR r5 F3 / F10 addition #3: continuous D1/gateway slowness > 6 minutes exhausting
+            # MAX_SAME_DAY_SELL_RETRIES = 6 -> must carry over to next trading day, never dropped!
+            per_call_latency_ms[0] = rng.choice([400, 800])
+            for minute in range(16, 24):
+                run_pass(orders, _tw(DAYS[0], f"10:{minute:02d}"))
+            per_call_latency_ms[0] = 0
+            run_pass(orders, _tw(DAYS[0], "11:00"))
+            run_pass(orders, _tw(DAYS[0], "13:40"))
+        else:
+            arm_fault(fault)
+            run_pass(orders, _tw(DAYS[0], "10:16"))
+            per_call_latency_ms[0] = 0
+            run_pass(orders, _tw(DAYS[0], "10:17"))
+    elif sell_pattern == "two_deferred_same_pass_instant_fill" and paper_held >= 2:
+        # CR r5 F2 / F10 addition #2: record two late sells after close -> both roll to DEFERRED
+        # and release in the SAME Day 2 morning pass while the first fills immediately.
+        s1 = max(1, paper_held // 2)
+        s2 = paper_held - s1
+        orders.append(_paper_order(next_oid, "sell", s1, DAYS[0], "13:28"))
+        next_oid += 1
+        orders.append(_paper_order(next_oid, "sell", s2, DAYS[0], "13:29"))
+        next_oid += 1
+        paper_held = 0
+        run_pass(orders, _tw(DAYS[0], "13:40"))
 
     # If buy was partial or late_after_sell, complete remaining buy fill now (or cancel).
     if buy_fill_mode == "partial_then_rest":
@@ -669,7 +743,39 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
     clock["now"] = _tw(DAYS[1], "08:45")
     gw.reconcile_unclosed_legs_after_close(trade_date=DAYS[1], include_today=False)
 
-    # If manual sell or overfill happened, Wei/M1-c aligns before resuming buys!
+    # Clear transient Day 1 fault injectors before Day 2 (real DB/broker state persists!).
+    per_call_latency_ms[0] = 0
+    inject_control_fail[0] = 0
+    inject_quote_fail_once[0] = False
+    inject_odd_lot_quote_fail[0] = False
+    inject_reject_once[0] = False
+    inject_disconnect_once[0] = False
+
+    # F1 verification: for buy_fill_mode == crash_after_claim_filled, run Day 2 stop-loss sell
+    # BEFORE alignment so F1 (has_system_buy despite past_trading_day_absent_at_broker_order_list)
+    # is exercised directly!
+    if buy_fill_mode in {"crash_after_claim_filled", "crash_after_claim_unfilled"} and paper_held > 0:
+        orders.append(_paper_order(next_oid, "sell", paper_held, DAYS[1], "09:10"))
+        next_oid += 1
+        paper_held = 0
+        run_pass(orders, _tw(DAYS[1], "09:11"))
+        for o in list(broker_orders):
+            if o["trade_date"] == DAYS[1] and o["filled"] < o["shares"]:
+                apply_fill(o["broker_order_id"], o["shares"] - o["filled"])
+
+    # F2 verification: two deferred sells in the SAME pass where the first fills instantaneously
+    # (randomly with pos_lag=True so broker snapshot has not refreshed yet!).
+    if sell_pattern == "two_deferred_same_pass_instant_fill":
+        instant_fill_sell_in_relay[0] = True
+        instant_fill_pos_lag[0] = rng.choice([False, True])
+        run_pass(orders, _tw(DAYS[1], "09:05"))
+        instant_fill_sell_in_relay[0] = False
+        instant_fill_pos_lag[0] = False
+        for sym, qty in list(true_holdings.items()):
+            holdings[sym] = qty
+        run_pass(orders, _tw(DAYS[1], "09:06"))
+
+    # If manual sell, overfill, or crashed buy fill created a ledger mismatch, align before Day 2 buys!
     if had_mismatch_event:
         align_res = align_ledger_with_broker(
             q, x, dict(holdings),
@@ -679,19 +785,11 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
             alignment_kind="manual_sell" if manual_sell_done else "reconciliation",
             net_proceeds_twd=float(total_manual_sold[0] * 100.0) if manual_sell_done else None,
             today=DAYS[1],
-            now=_tw(DAYS[1], "08:50").astimezone(timezone.utc),
+            now=_tw(DAYS[1], "09:14").astimezone(timezone.utc),
         )
         assert align_res["after"]["can_resume_buys"] is True, (
             f"seed={seed}: alignment failed to restore can_resume_buys: {align_res}"
         )
-
-    # Clear transient Day 1 fault injectors before Day 2 (real DB/broker state persists!).
-    per_call_latency_ms[0] = 0
-    inject_control_fail[0] = 0
-    inject_quote_fail_once[0] = False
-    inject_odd_lot_quote_fail[0] = False
-    inject_reject_once[0] = False
-    inject_disconnect_once[0] = False
 
     # Day 2: if Paper still held 2330, flatten today; also test a Day 2 buy on 2317 (Invariant 4!).
     if paper_held > 0:
@@ -735,7 +833,13 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
 
     # Invariant 2: Paper flattened 2330 -> either Live has 0 shares of 2330 left OR an explicit
     # sell alert fired naming a positive remaining/unsent share count covering rem_2330!
+    # Also for CR r5 F1 (crash_after_claim_filled) and F3 (continuous_slow_over_6m), stop-loss
+    # MUST actually execute and leave 0 shares (never silently dropped or skipped).
     rem_2330 = holdings.get("2330", 0)
+    if buy_fill_mode == "crash_after_claim_filled":
+        assert rem_2330 == 0, f"seed={seed}: F1 stop-loss after crashed buy failed to sell! rem={rem_2330}"
+    if sell_pattern == "flatten_d1" and fault == "continuous_slow_over_6m" and buy_fill_mode == "full_immediate":
+        assert rem_2330 == 0, f"seed={seed}: F3 slow>6m stop-loss was dropped instead of carrying over! rem={rem_2330}"
     if rem_2330 > 0:
         sell_alert_events = {
             li.SELL_BLOCKED_ALERT,
@@ -745,6 +849,9 @@ def _execute_scenario(seed: int, rng: random.Random, conn: sqlite3.Connection) -
             li.SELL_TRANSIENT_RETRY_ALERT,
             li.SELL_PARTIAL_REMAINDER_ALERT,
             li.SELL_UNKNOWN_EXPIRED_ALERT,
+            li.SELL_TRIM_RETRY_SCHEDULED_ALERT,
+            li.SELL_TRIM_RETRY_FAILED_ALERT,
+            li.SELL_TRIM_RETRY_SKIPPED_PLAN_ALERT,
         }
         matching_alerts = [d for ev, d in warned if ev in sell_alert_events and d.get("symbol") == "2330"]
         assert matching_alerts, (

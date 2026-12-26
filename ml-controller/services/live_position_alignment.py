@@ -41,6 +41,8 @@ ALIGNMENT_KINDS = frozenset({"manual_sell", "stock_dividend", "capital_reduction
 
 _ACTIVE_OPEN_LEG_STATES = frozenset({"RESERVED", "SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "UNKNOWN"})
 _SYSTEM_BUY_REACHED_STATES = frozenset({"SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "UNKNOWN"})
+# Next-day order lists never contain yesterday's orders, so this close reason does NOT prove "not filled".
+PAST_DAY_ABSENT_REASON = "past_trading_day_absent_at_broker_order_list"
 
 
 def _utc_now() -> datetime:
@@ -264,7 +266,8 @@ def _aggregate_leg_rows(
             capped_filled = raw_filled
 
         if side == "buy":
-            if has_broker_id or status in _SYSTEM_BUY_REACHED_STATES:
+            if (has_broker_id or status in _SYSTEM_BUY_REACHED_STATES
+                    or str(row.get("last_error") or "") == PAST_DAY_ABSENT_REASON):
                 rec["system_buy_leg_count"] += 1
             if has_broker_id and capped_filled > 0:
                 rec["filled_buy_shares"] += capped_filled
@@ -332,7 +335,7 @@ def compute_all_system_position_ledgers(
     leg_rows = query_fn(
         """SELECT
              l.leg_id, l.intent_id, l.client_tag, l.requested_shares,
-             l.filled_shares, l.status, l.broker_order_id,
+             l.filled_shares, l.status, l.broker_order_id, l.last_error,
              i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json
            FROM broker_execution_legs l
            JOIN broker_execution_intents i ON i.intent_id = l.intent_id""",
@@ -377,7 +380,7 @@ def compute_system_position_ledger(
     leg_rows = query_fn(
         """SELECT
              l.leg_id, l.intent_id, l.client_tag, l.requested_shares,
-             l.filled_shares, l.status, l.broker_order_id,
+             l.filled_shares, l.status, l.broker_order_id, l.last_error,
              i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json
            FROM broker_execution_legs l
            JOIN broker_execution_intents i ON i.intent_id = l.intent_id

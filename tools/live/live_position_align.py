@@ -31,7 +31,7 @@ import os
 import re
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
@@ -106,6 +106,7 @@ def _validate_inputs(
     request_id: str | None,
     actor: str,
     reason: str | None,
+    today_tw: str | None = None,
 ) -> dict[str, Any]:
     clean_kind = str(kind or "").strip().lower()
     if clean_kind not in CLI_ALIGNMENT_KINDS:
@@ -130,9 +131,16 @@ def _validate_inputs(
     if clean_kind == "manual_sell" and (proceeds is None or proceeds <= 0):
         raise ValueError("alignment_manual_sell_net_proceeds_required")
 
-    clean_day = str(business_date or "").strip() or datetime.now(TW).date().isoformat()
+    resolved_today = str(today_tw or "").strip() or datetime.now(TW).date().isoformat()
+    clean_day = str(business_date or "").strip() or resolved_today
     if not _ISO_DAY_RE.fullmatch(clean_day):
         raise ValueError("alignment_business_date_invalid")
+    try:
+        parsed_day = date.fromisoformat(clean_day)
+    except ValueError as exc:
+        raise ValueError("alignment_business_date_invalid") from exc
+    if parsed_day.isoformat() > resolved_today:
+        raise ValueError("alignment_business_date_in_future")
 
     clean_actor = str(actor or "").strip()
     if not clean_actor or len(clean_actor) > 160:
@@ -474,6 +482,7 @@ def run_cli(
             return 2, {"ok": False, "mode": mode, "applied": False, "reason": "evidence_sha256_mismatch"}
         evidence_sha = computed
 
+    today_tw = (now or datetime.now(timezone.utc)).astimezone(TW).date().isoformat()
     try:
         validated = _validate_inputs(
             kind=args.kind,
@@ -486,6 +495,7 @@ def run_cli(
             request_id=args.request_id or None,
             actor=args.actor,
             reason=args.reason or None,
+            today_tw=today_tw,
         )
     except ValueError as exc:
         return 2, {"ok": False, "mode": mode, "applied": False, "reason": str(exc)}

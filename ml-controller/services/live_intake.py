@@ -22,12 +22,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping, Protocol
 from zoneinfo import ZoneInfo
 
-from services.broker_execution_contract import CLOCK_SKEW_SECONDS
+from services.broker_execution_contract import CLOCK_SKEW_SECONDS, TERMINAL_LEG_STATES
 from services.broker_execution_repository import (
     check_broker_ledger_alignment,
     compute_all_system_position_ledgers,
     compute_system_position_ledger,
 )
+from services.live_position_alignment import PAST_DAY_ABSENT_REASON
 from services.execution_submission_control import unreadable_control_reason
 from services.finlab_execution_preview_service import round_tw_tick_price
 from services.live_config import (
@@ -75,6 +76,19 @@ TRANSIENT_PRE_RESERVE_BLOCK_PREFIXES = (
 MAX_SAME_DAY_SELL_RETRIES = 6
 
 
+NEVER_SUBMITTED_CLOSE_REASONS = frozenset({
+    "past_trading_day_unsubmitted_reserved_lapsed", "eod_unsubmitted_reserved_lapsed",
+})
+
+
+def leg_never_submitted(leg: Mapping[str, Any]) -> bool:
+    """A RESERVED leg the gateway closed without ever claiming it: no broker order can exist."""
+    return (str(leg.get("status") or "") == "CANCELLED"
+            and str(leg.get("last_error") or "") in NEVER_SUBMITTED_CLOSE_REASONS
+            and not str(leg.get("broker_order_id") or "").strip()
+            and leg.get("filled_shares") in (0, None, "0"))
+
+
 def leg_reached_broker(leg: Mapping[str, Any]) -> bool:
     """CR r2 F1: True if a gateway leg has ANY evidence of having reached the broker.
 
@@ -85,6 +99,8 @@ def leg_reached_broker(leg: Mapping[str, Any]) -> bool:
     - unparseable filled_shares (fail-closed)
     """
     status = str(leg.get("status") or "")
+    if leg_never_submitted(leg):
+        return False
     if status in BROKER_REACHED_LEG_STATES:
         return True
     if str(leg.get("broker_order_id") or "").strip():
@@ -1141,6 +1157,12 @@ def run_live_intake(
             read_symbol_ledger=read_symbol_ledger, ensure_alignment_checked=ensure_alignment_checked,
             alignment_state=alignment_state, emit=emit,
         )
+        _partial_trim_next_day_retries(
+            paper_orders, repository, account, today, summary, control,
+            status=status, read_symbol_ledger=read_symbol_ledger,
+            ensure_alignment_checked=ensure_alignment_checked,
+            alignment_state=alignment_state, emit=emit,
+        )
 
     if open_ and in_session and control.get("last_pause_at") is not None:
         _same_day_in_flight_buy_exit_topups(
@@ -1153,6 +1175,25 @@ def run_live_intake(
     for row in repository.pending():  # 3. DEFERRED exits (Wei 3c); a pause first means never sent (D-7)
         if row["status"] != "DEFERRED":
             continue
+        if TRIM_RETRY_MARK in str(row["paper_order_ref"]):
+            try:
+                trim_conv = json.loads(row.get("conversion_json") or "{}")
+            except (TypeError, ValueError):
+                trim_conv = {}
+            trim_retry_day = str(trim_conv.get("trim_retry_day") or "")
+            if trim_retry_day and trim_retry_day < today:
+                # Wei 12/26 night AQ Rule 1: partial-trim retry is ONCE on the next trading day; NEVER retry a 3rd day.
+                _block(
+                    repository, row, summary,
+                    reason="partial_trim_retry_window_expired",
+                    trim_retry_day=trim_retry_day,
+                )
+                _emit_sell_alert(
+                    repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                    today, row, int(row["live_shares"]), "partial_trim_retry_window_expired",
+                    source_ref=trim_conv.get("source_ref"),
+                )
+                continue
         paused = paused_before_send(row, control)
         same_day_retry = _is_same_day_retry(row) and row.get("sent_on") == today
         ready_time = in_session if same_day_retry else (
@@ -1398,6 +1439,9 @@ SELL_TRANSIENT_RETRY_ALERT = "live_intake_sell_transient_retry"
 SELL_PARTIAL_REMAINDER_ALERT = "live_intake_sell_partial_remainder"
 SELL_UNKNOWN_EXPIRED_ALERT = "live_intake_sell_unknown_expired"
 SELL_RESUBMIT_ALERT = "live_intake_sell_resubmitted"
+SELL_TRIM_RETRY_SCHEDULED_ALERT = "live_intake_sell_trim_retry_scheduled"
+SELL_TRIM_RETRY_FAILED_ALERT = "live_intake_sell_trim_retry_failed"
+SELL_TRIM_RETRY_SKIPPED_PLAN_ALERT = "live_intake_sell_trim_retry_skipped_new_plan"
 SELL_LEDGER_UNAVAILABLE_ALERT = "live_intake_sell_ledger_unavailable"
 SELL_LEDGER_MISMATCH_ALERT = "live_intake_ledger_position_mismatch"
 LEDGER_UNTRUSTWORTHY_ALERT = "live_intake_ledger_untrustworthy"
@@ -1558,6 +1602,7 @@ RETRY_MARK = ":retry"
 SAME_DAY_RETRY_MARK = ":sdr:"
 REMAINDER_MARK = ":rem:"
 BUY_FILL_SELL_MARK = ":fill:"
+TRIM_RETRY_MARK = ":trim_retry"
 
 
 def _base_paper_order_ref(ref: str) -> str:
@@ -1577,10 +1622,11 @@ def _next_child_ref(repository: IntakeRepository, ref: str, mark: str) -> str:
     return f"{base}{mark}{seq}"
 
 
-def _count_child_refs(repository: IntakeRepository, symbol: str, ref: str, mark: str) -> int:
+def _count_child_refs(repository: IntakeRepository, symbol: str, ref: str, mark: str, today: str) -> int:
     base = _base_paper_order_ref(ref)
     prefix = f"{base}{mark}"
-    return sum(1 for row in repository.symbol_rows(symbol) if str(row.get("paper_order_ref") or "").startswith(prefix))
+    return sum(1 for row in repository.symbol_rows(symbol)
+               if str(row.get("paper_order_ref") or "").startswith(prefix) and str(row.get("trade_date") or "") == today)
 
 
 def _has_in_flight_buy(symbol: str, ledger: Mapping[str, Any], repository: IntakeRepository) -> bool:
@@ -1829,6 +1875,363 @@ def _liquidation_topups(paper_orders: list[Mapping[str, Any]], repository: Intak
         summary["recorded"].append(ref)
 
 
+def _inspect_prior_trim_legs(
+    relayed_rows: Iterable[Mapping[str, Any]],
+    status: Callable[[str], Mapping[str, Any]],
+) -> tuple[bool, int, str]:
+    """Confirm every leg of a prior-day partial-trim sell reached a terminal reconciled state.
+
+    Returns (confirmed_terminal, total_filled_shares, reason).
+    Fail-closed: missing/error status, non-terminal leg, overfilled leg, or
+    `past_trading_day_absent_at_broker_order_list` (which does not prove whether a crashed
+    SUBMITTING leg filled) all return confirmed_terminal=False.
+    """
+    total_filled = 0
+    seen_any_row = False
+    for row in relayed_rows:
+        seen_any_row = True
+        key = str(row.get("idempotency_key") or (IDEMPOTENCY_PREFIX + str(row["paper_order_ref"])))
+        try:
+            lifecycle = dict(status(key))
+        except Exception as exc:
+            return False, 0, f"prior_day_leg_status_unavailable:{type(exc).__name__}"
+        if str(lifecycle.get("status") or "") != "ok":
+            err = str(lifecycle.get("reason") or "status_not_ok")[:200]
+            return False, 0, f"prior_day_leg_status_unavailable:{err}"
+        legs = lifecycle.get("legs")
+        if not isinstance(legs, list) or not legs or not all(isinstance(leg, Mapping) for leg in legs):
+            return False, 0, "prior_day_legs_missing"
+        for leg in legs:
+            st = str(leg.get("status") or "").upper()
+            if st not in TERMINAL_LEG_STATES:
+                return False, 0, f"prior_day_leg_not_terminal:{st or 'unknown'}"
+            last_err = str(leg.get("last_error") or "").strip()
+            if last_err == PAST_DAY_ABSENT_REASON:
+                return False, 0, f"prior_day_leg_outcome_uncertain:{PAST_DAY_ABSENT_REASON}"
+            raw_filled = leg.get("filled_shares")
+            if isinstance(raw_filled, bool):
+                return False, 0, "prior_day_leg_filled_shares_invalid"
+            try:
+                filled = 0 if raw_filled is None else int(raw_filled)
+            except (TypeError, ValueError):
+                return False, 0, "prior_day_leg_filled_shares_invalid"
+            if filled < 0:
+                return False, 0, "prior_day_leg_filled_shares_invalid"
+            if st == "REJECTED" and (str(leg.get("broker_order_id") or "").strip() or filled > 0):
+                # CR r2 F1: REJECTED leg with broker_order_id or filled_shares > 0 is an anomalous
+                # broker/cancel-failure state — cannot confirm clean terminal fill outcome.
+                return False, 0, "prior_day_leg_anomalous_rejected"
+            raw_req = leg.get("requested_shares")
+            try:
+                req = 0 if raw_req is None else int(raw_req)
+            except (TypeError, ValueError):
+                req = 0
+            if req > 0 and filled > req:
+                return False, 0, "prior_day_leg_overfilled_untrustworthy"
+            total_filled += filled
+    if not seen_any_row:
+        return False, 0, "prior_day_no_relayed_rows"
+    return True, total_filled, "ok"
+
+
+def _partial_trim_next_day_retries(
+    paper_orders: list[Mapping[str, Any]],
+    repository: IntakeRepository,
+    account: _Account,
+    today: str,
+    summary: dict[str, Any],
+    control: Mapping[str, Any],
+    *,
+    status: Callable[[str], Mapping[str, Any]],
+    read_symbol_ledger: Callable[..., dict[str, Any]],
+    ensure_alignment_checked: Callable[[], bool],
+    alignment_state: dict[str, Any],
+    emit: Callable[[str, Mapping[str, Any]], None],
+) -> None:
+    """Wei 2026-12-26 night AQ: Partial-trim sell next-day retry ONCE + 3 distinct notifications.
+
+    Rules:
+    1. Only for partial-trim sells (`paper_flattened is False`; NOT stop-loss / full exit):
+       if sent on an earlier day and ended unfilled or partially filled (`filled < orig_requested`),
+       retry ONCE on the next trading day. If that retry also fails/unfills, STOP — never retry a 3rd day.
+    2. Share cap: `min(orig_requested - filled_shares, current_broker_holdings - open_sells,
+       system_bought_shares - open_sells)` (if <= 0, do not send).
+    3. Superseded by next-day plan: if next-day plan already mentions this symbol (sell/buy/rebalance),
+       defer to the new plan, do NOT send trim retry, and emit skipped-plan alert.
+    4. Prior-day leg terminal check: ONLY send after confirming every prior-day leg is terminal and
+       reconciled (no open/unknown/unreconciled leg, no `past_trading_day_absent_at_broker_order_list`).
+       If uncertain / cannot confirm, DO NOT send — emit alert only.
+    5. Notifications (with symbol + shares):
+       (a) SELL_TRIM_RETRY_SCHEDULED_ALERT — trim retry scheduled/sent,
+       (b) SELL_TRIM_RETRY_FAILED_ALERT — trim retry failed / blocked / uncertain prior-day leg / unfilled stop,
+       (c) SELL_TRIM_RETRY_SKIPPED_PLAN_ALERT — skipped because next-day plan already covers the symbol.
+    """
+    orders_by_symbol: dict[str, list[Mapping[str, Any]]] = {}
+    for order in sorted(paper_orders, key=lambda row: int(row["id"])):
+        orders_by_symbol.setdefault(str(order["symbol"]), []).append(order)
+
+    candidates: list[tuple[str, Mapping[str, Any], list[dict[str, Any]], list[dict[str, Any]]]] = []
+    for symbol in sorted(orders_by_symbol.keys()):
+        sym_orders = orders_by_symbol[symbol]
+        if not any(str(o.get("side") or "") == "sell" for o in sym_orders):
+            continue
+        rows = repository.symbol_rows(symbol)
+        trim_roots: list[dict[str, Any]] = []
+        for row in rows:
+            if row["side"] != "sell":
+                continue
+            ref = str(row["paper_order_ref"])
+            if ref != _base_paper_order_ref(ref):
+                continue
+            try:
+                conv = json.loads(row.get("conversion_json") or "{}")
+            except (TypeError, ValueError):
+                continue
+            if conv.get("paper_flattened") is False:
+                trim_roots.append(row)
+        if not trim_roots:
+            continue
+        root = max(trim_roots, key=_fifo)
+        base_ref = str(root["paper_order_ref"])
+        base_rows = [r for r in rows if _base_paper_order_ref(str(r["paper_order_ref"])) == base_ref]
+        candidates.append((symbol, root, base_rows, rows))
+
+    if not candidates:
+        return
+
+    account_loaded = False
+
+    for symbol, root, base_rows, all_sym_rows in candidates:
+        base_ref = str(root["paper_order_ref"])
+        try:
+            base_id = int(base_ref.split(":")[1])
+        except (IndexError, ValueError):
+            continue
+        trim_ref = f"{base_ref}{TRIM_RETRY_MARK}"
+        existing_trim = next((r for r in base_rows if str(r["paper_order_ref"]) == trim_ref), None)
+
+        if existing_trim is not None:
+            # Rule 1: NEVER retry a 3rd day! If the single next-day retry was relayed on an earlier
+            # day and ended unfilled/partially filled (or uncertain), emit failure alert once and stop.
+            if (existing_trim["status"] == "RELAYED"
+                    and existing_trim.get("sent_on")
+                    and str(existing_trim["sent_on"]) < today):
+                confirmed, retry_filled, inspect_reason = _inspect_prior_trim_legs([existing_trim], status)
+                retry_req = int(existing_trim["live_shares"])
+                if not confirmed:
+                    _emit_sell_alert(
+                        repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                        today, existing_trim, retry_req, inspect_reason,
+                        source_ref=base_ref,
+                    )
+                elif retry_filled < retry_req:
+                    unfilled = max(0, retry_req - retry_filled)
+                    _emit_once(
+                        repository, emit,
+                        f"sell_trim_retry_unfilled:{trim_ref}",
+                        SELL_TRIM_RETRY_FAILED_ALERT,
+                        str(existing_trim["sent_on"]),
+                        "partial_trim_retry_unfilled_stopping",
+                        {
+                            "paper_order_ref": trim_ref,
+                            "symbol": symbol,
+                            "shares": unfilled,
+                            "requested_shares": retry_req,
+                            "filled_shares": retry_filled,
+                            "source_ref": base_ref,
+                        },
+                    )
+            continue
+
+        # Must have been relayed on an earlier trading day with no active/unsent rows for this base order.
+        if any(r["status"] in {"RECEIVED", "DEFERRED", "UNKNOWN"} for r in base_rows):
+            continue
+        relayed_rows = [r for r in base_rows if r["status"] == "RELAYED"]
+        if not relayed_rows:
+            continue
+        last_sent_on = max((str(r.get("sent_on") or "") for r in relayed_rows), default="")
+        if not last_sent_on or last_sent_on >= today:
+            continue
+        last_relayed = max(relayed_rows, key=_fifo)
+        if paused_since_sent_on(last_relayed, control) is not False:
+            continue
+
+        orig_requested = int(root["live_shares"])
+        if orig_requested <= 0:
+            continue
+
+        # Rule 3: Check if any newer Paper order covers this symbol.
+        later_orders = [
+            o for o in orders_by_symbol[symbol]
+            if int(o["id"]) > base_id and paper_order_time(o).date().isoformat() <= today
+        ]
+        if later_orders:
+            # If Paper already superseded this trim on or before last_sent_on (e.g. same-day flatten),
+            # skip silently. If a next-day plan on `today` covers this symbol and the prior trim had
+            # remaining shares, emit Rule 5(c) skipped-by-plan alert!
+            if any(paper_order_time(o).date().isoformat() <= last_sent_on for o in later_orders):
+                continue
+            today_plan_orders = [o for o in later_orders if paper_order_time(o).date().isoformat() == today]
+            if today_plan_orders:
+                confirmed, prior_filled, _ = _inspect_prior_trim_legs(relayed_rows, status)
+                remaining_for_alert = (
+                    max(0, orig_requested - prior_filled) if confirmed else orig_requested
+                )
+                if remaining_for_alert > 0:
+                    _emit_sell_alert(
+                        repository, emit, "sell_trim_retry_skipped_plan", SELL_TRIM_RETRY_SKIPPED_PLAN_ALERT,
+                        today, {"paper_order_ref": trim_ref, "symbol": symbol},
+                        remaining_for_alert, "partial_trim_retry_skipped_new_plan",
+                        source_ref=base_ref,
+                        orig_requested=orig_requested,
+                        prior_filled=prior_filled if confirmed else None,
+                        new_plan_refs=[paper_order_ref(o) for o in today_plan_orders],
+                    )
+            continue
+
+        # No newer plan for this symbol: inspect prior-day leg status first (Rule 4).
+        if not account_loaded:
+            try:
+                account.load()
+                account_loaded = True
+            except Exception as exc:
+                _emit_sell_alert(
+                    repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                    today, {"paper_order_ref": trim_ref, "symbol": symbol},
+                    orig_requested, f"live_account_unavailable:{type(exc).__name__}",
+                    source_ref=base_ref,
+                )
+                return
+            ensure_alignment_checked()
+
+        # Also skip if another active sell for this symbol is already pending/sent today.
+        if any(r["side"] == "sell" and (r["status"] in {"RECEIVED", "DEFERRED", "UNKNOWN"} or r.get("sent_on") == today)
+               for r in all_sym_rows):
+            continue
+
+        try:
+            ledger = read_symbol_ledger(symbol)
+        except Exception as exc:
+            alignment_state["ledger_unavailable_alerted"] = True
+            _emit_sell_alert(
+                repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                today, {"paper_order_ref": trim_ref, "symbol": symbol},
+                orig_requested, f"system_ledger_unavailable:{type(exc).__name__}",
+                source_ref=base_ref,
+            )
+            continue
+
+        # Rule 4: prior-day legs MUST be confirmed terminal and reconciled before sending!
+        if ledger.get("unreconciled_prior_day_legs"):
+            _emit_sell_alert(
+                repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                today, {"paper_order_ref": trim_ref, "symbol": symbol},
+                orig_requested, "prior_day_leg_unreconciled",
+                source_ref=base_ref,
+            )
+            continue
+        if ledger.get("ledger_untrustworthy"):
+            _emit_sell_alert(
+                repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                today, {"paper_order_ref": trim_ref, "symbol": symbol},
+                orig_requested, "ledger_untrustworthy",
+                source_ref=base_ref,
+            )
+            continue
+
+        confirmed, total_filled, inspect_reason = _inspect_prior_trim_legs(relayed_rows, status)
+        if not confirmed:
+            _emit_sell_alert(
+                repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                today, {"paper_order_ref": trim_ref, "symbol": symbol},
+                orig_requested, inspect_reason,
+                source_ref=base_ref,
+            )
+            continue
+
+        remaining_trim = max(0, orig_requested - total_filled)
+        if remaining_trim <= 0:
+            continue  # Fully filled on prior day: nothing to retry!
+
+        # Rule 2: Share cap = min(orig_requested - filled_shares, current_broker_holdings, system_bought_shares)
+        broker_held = max(0, int(account.held.get(symbol, 0)))
+        open_sells = max(0, int(ledger.get("open_sell_shares") or 0))
+        available_broker = max(0, broker_held - open_sells)
+        system_bought_available = (
+            max(0, int(ledger.get("ledger_shares") or 0) - open_sells)
+            if ledger.get("has_system_buy")
+            else 0
+        )
+        retry_shares = min(remaining_trim, available_broker, system_bought_available)
+        if retry_shares <= 0:
+            _emit_once(
+                repository, emit,
+                f"sell_trim_retry_zero:{trim_ref}",
+                SELL_TRIM_RETRY_FAILED_ALERT,
+                last_sent_on,
+                "partial_trim_retry_zero_sellable_shares",
+                {
+                    "paper_order_ref": trim_ref,
+                    "symbol": symbol,
+                    "shares": remaining_trim,
+                    "broker_held": broker_held,
+                    "system_bought_shares": system_bought_available,
+                    "source_ref": base_ref,
+                },
+            )
+            continue
+
+        source = json.loads(root["conversion_json"])
+        conversion = {
+            "schema_version": SCHEMA_VERSION,
+            "kind": "partial_trim_next_day_retry",
+            "paper_flattened": False,
+            "source_ref": base_ref,
+            "trim_retry_day": today,
+            "orig_requested": orig_requested,
+            "prior_filled": total_filled,
+            "inputs": {
+                "live_position_shares": retry_shares,
+                "paper_price": source["inputs"]["paper_price"],
+            },
+            "observation_sha256": (account.observation or {}).get("sha256"),
+        }
+        try:
+            repository.insert({
+                "paper_order_ref": trim_ref,
+                "trade_date": root["trade_date"],
+                "symbol": symbol,
+                "side": "sell",
+                "paper_shares": int(root["paper_shares"]),
+                "live_shares": retry_shares,
+                "idempotency_key": None,
+                "conversion_json": _canonical(conversion),
+                "conversion_sha256": _sha(conversion),
+                "status": "DEFERRED",
+                "status_reason": "partial_trim_next_day_retry",
+            })
+        except Exception as exc:
+            summary.setdefault("errors", []).append(f"{trim_ref}:trim_retry_not_recorded:{type(exc).__name__}")
+            _emit_sell_alert(
+                repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                today, {"paper_order_ref": trim_ref, "symbol": symbol},
+                retry_shares, f"trim_retry_insert_failed:{type(exc).__name__}",
+                source_ref=base_ref,
+            )
+            continue
+        account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) - retry_shares
+        summary["recorded"].append(trim_ref)
+        # Rule 5(a): notify trim retry scheduled/sent with symbol + shares.
+        _emit_sell_alert(
+            repository, emit, "sell_trim_retry_scheduled", SELL_TRIM_RETRY_SCHEDULED_ALERT,
+            today, {"paper_order_ref": trim_ref, "symbol": symbol},
+            retry_shares, "partial_trim_next_day_retry_scheduled",
+            source_ref=base_ref,
+            orig_requested=orig_requested,
+            prior_filled=total_filled,
+        )
+
+
 def _time(value: Any) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(str(value))
@@ -2010,7 +2413,11 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                 and str(l.get("idempotency_key") or "") != key
                 and not (today and str(l.get("trade_date") or "") and str(l.get("trade_date") or "") < today)
             )
-        fresh_open = int(ledger.get("open_sell_shares") or 0)
+        # Broker holdings are one snapshot per pass: shares an earlier sell filled AFTER that
+        # snapshot are still inside broker_held, so they must be deducted too.
+        fresh_filled = int(ledger.get("filled_sell_shares") or 0)
+        pre_filled = int(pre_ledger.get("filled_sell_shares") or 0) if pre_broker_ledgers else fresh_filled
+        fresh_open = int(ledger.get("open_sell_shares") or 0) + max(0, fresh_filled - pre_filled)
         open_sells = _effective_open_sell_shares(
             other_unsent_shares.get(symbol, 0),
             other_in_flight_shares.get(symbol, 0),
@@ -2021,11 +2428,25 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
         is_same_day_child = (
             REMAINDER_MARK in ref or SAME_DAY_RETRY_MARK in ref or BUY_FILL_SELL_MARK in ref
         )
+        is_trim_retry = TRIM_RETRY_MARK in ref
         shares = (
             free
             if expected == "DEFERRED" and conversion.get("paper_flattened") and not is_same_day_child
             else min(shares, free)
         )
+        if is_trim_retry:
+            # Wei 12/26 night AQ Rule 2: never sell more than remaining trim, broker holdings, or system-bought shares.
+            sys_cap = max(0, int(ledger.get("ledger_shares") or 0) - max(pre_open, fresh_open))
+            shares = min(shares, sys_cap)
+            if shares <= 0:
+                account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + converted
+                _block(repository, row, summary, reason="partial_trim_retry_zero_sellable_shares", held=broker_held)
+                _emit_sell_alert(
+                    repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                    today, row, converted, "partial_trim_retry_zero_sellable_shares",
+                    held=broker_held, system_bought_shares=sys_cap,
+                )
+                return
         if shares <= 0:
             return _hold(ref, summary, "exit_waits_for_open_sells")
     elif _positive(price) is None:
@@ -2039,6 +2460,11 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                 repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today, row, shares,
                 "deferred_quote_unavailable",
             )
+            if TRIM_RETRY_MARK in ref:
+                _emit_sell_alert(
+                    repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                    today, row, shares, "deferred_quote_unavailable",
+                )
         return _hold(ref, summary, "deferred_quote_unavailable")
 
     # Latency optimization (Card #162 11:42 TW): check submission control & session BEFORE signing
@@ -2066,6 +2492,11 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                     else f"packet_unavailable:{type(exc).__name__}"
                 )
                 _emit_sell_alert(repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today, row, shares, alert_reason)
+                if TRIM_RETRY_MARK in ref:
+                    _emit_sell_alert(
+                        repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                        today, row, shares, alert_reason,
+                    )
             return _hold(ref, summary, f"packet_unavailable:{type(exc).__name__}")
         signed_mono = time.monotonic()
         # Verify remaining TTL immediately after signing (zero extra D1 reads post-sign!).
@@ -2131,7 +2562,7 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                 fresh_control = read_control()
                 paused = paused_since_marked(repository, ref, fresh_control)
                 queued_rem_ref: str | None = None
-                if paused is False and _count_child_refs(repository, symbol, ref, REMAINDER_MARK) < MAX_SAME_DAY_SELL_RETRIES:
+                if paused is False and _count_child_refs(repository, symbol, ref, REMAINDER_MARK, today) < MAX_SAME_DAY_SELL_RETRIES:
                     rem_ref = _next_child_ref(repository, ref, REMAINDER_MARK)
                     rem_conv = {
                         "schema_version": SCHEMA_VERSION,
@@ -2227,6 +2658,22 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                     )
                     break
                 else:
+                    if TRIM_RETRY_MARK in ref:
+                        # Wei 12/26 night AQ Rule 1 + 5(b): trim retry blocked by gateway policy stops (no Day 3 retry) + alerts.
+                        account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + converted - shares
+                        repository.transition(
+                            ref, expected="UNKNOWN", status="BLOCKED",
+                            reason=_reason(
+                                reason="partial_trim_retry_gateway_blocked", detail=detail,
+                                shares=shares, limit_price=price, sign_to_submit_ms=sign_to_submit_ms,
+                            ),
+                        )
+                        summary["blocked"].append(ref)
+                        _emit_sell_alert(
+                            repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                            today, row, shares, detail or "partial_trim_retry_gateway_blocked",
+                        )
+                        break
                     # Genuine policy/risk pre-reserve block: defer to next trading day (Wei 3c) AND alert.
                     repository.transition(
                         ref, expected="UNKNOWN", status="DEFERRED",
@@ -2257,6 +2704,11 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                     if not human_paused:
                         _emit_sell_alert(repository, emit, "sell_blocked", SELL_BLOCKED_ALERT, today, row, shares,
                                          detail or "gateway_blocked")
+                        if TRIM_RETRY_MARK in ref:
+                            _emit_sell_alert(
+                                repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                                today, row, shares, detail or "gateway_blocked",
+                            )
                 break
         else:
             # CR r4 F1(2): post-reserve block where EVERY leg is REJECTED, NO broker_order_id,
@@ -2291,7 +2743,7 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                         today, row, shares, pr_detail or "post_reserve_rejected_retry_pending",
                     )
                     break
-                if _count_child_refs(repository, symbol, ref, SAME_DAY_RETRY_MARK) < MAX_SAME_DAY_SELL_RETRIES:
+                if _count_child_refs(repository, symbol, ref, SAME_DAY_RETRY_MARK, today) < MAX_SAME_DAY_SELL_RETRIES:
                     sdr_ref = _next_child_ref(repository, ref, SAME_DAY_RETRY_MARK)
                     sdr_conv = {
                         "schema_version": SCHEMA_VERSION,
@@ -2395,7 +2847,7 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
     legs = lifecycle.get("legs")
     reserved = str(lifecycle.get("status") or "") == "ok" and isinstance(legs, list)
     legs_well_formed = reserved and all(isinstance(leg, Mapping) for leg in legs)
-    statuses = {str(leg.get("status")) for leg in legs} if legs_well_formed else set()
+    statuses = {"RESERVED" if leg_never_submitted(leg) else str(leg.get("status")) for leg in legs} if legs_well_formed else set()
     keep = {"shares": marked.get("shares"), "limit_price": marked.get("limit_price")}
     # CR r2 F1: ANY leg with broker_order_id or filled_shares > 0 (or active/terminal broker state)
     # reached the broker -> MUST settle RELAYED and NEVER schedule :retry.
@@ -2412,6 +2864,12 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
     post_reserve_retryable, pr_detail, pr_expired = (
         _legs_all_rejected_retryable(legs) if (legs_well_formed and not broker_reached) else (False, "", False)
     )
+    if post_reserve_retryable and side == "sell" \
+            and _count_child_refs(repository, symbol, ref, SAME_DAY_RETRY_MARK, today) >= MAX_SAME_DAY_SELL_RETRIES:
+        # Same-day retries used up: carry the exit to the next trading day (:retry below), never drop it.
+        post_reserve_retryable = False
+        _emit_sell_alert(repository, emit, "sell_deferred", SELL_DEFERRED_ALERT, today, row, shares,
+                         f"same_day_retry_cap_reached:{pr_detail}"[:200])
     if broker_reached:
         # CR r4 F1(3): if reconciled lifecycle shows partial submit (some legs reached broker,
         # other legs REJECTED with no broker_order_id and 0 fills), record exact submitted shares
@@ -2435,7 +2893,7 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
                 ",".join(str(l.get("last_error") or "") for l in unsent_legs if l.get("last_error"))[:200]
                 or "reconciled_partial_leg_unsent"
             )
-            if paused is False and _count_child_refs(repository, symbol, ref, REMAINDER_MARK) < MAX_SAME_DAY_SELL_RETRIES:
+            if paused is False and _count_child_refs(repository, symbol, ref, REMAINDER_MARK, today) < MAX_SAME_DAY_SELL_RETRIES:
                 rem_ref = _next_child_ref(repository, ref, REMAINDER_MARK)
                 source = json.loads(row["conversion_json"])
                 same_day = str(row.get("sent_on") or row["trade_date"]) == today
@@ -2537,15 +2995,6 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
                              "reconciled_no_broker_order_after_expiry_no_shares", held=held)
             return
         if post_reserve_retryable:
-            if _count_child_refs(repository, symbol, ref, SAME_DAY_RETRY_MARK) >= MAX_SAME_DAY_SELL_RETRIES:
-                repository.transition(ref, expected="UNKNOWN", status="BLOCKED",
-                                      reason=_reason(reason="post_reserve_rejected_retry_cap_reached",
-                                                     detail=pr_detail, **keep))
-                account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares
-                summary["blocked"].append(ref)
-                _emit_sell_alert(repository, emit, "sell_blocked", SELL_BLOCKED_ALERT, today, row, shares,
-                                 pr_detail or "post_reserve_rejected_retry_cap_reached", held=held)
-                return
             source = json.loads(row["conversion_json"])
             sdr_ref = _next_child_ref(repository, ref, SAME_DAY_RETRY_MARK)
             retry_shares = held if source.get("paper_flattened") else min(shares, held)
@@ -2604,14 +3053,20 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
             if half_reserved_zero_legs
             else "reconciled_no_broker_order_after_expiry"
         )
-        if RETRY_MARK in ref:
-            # At most one retry per sell order: settle BLOCKED and alert for manual handling.
+        if RETRY_MARK in ref or TRIM_RETRY_MARK in ref:
+            # At most one retry per sell order (and never a 3rd day for partial-trim retry): settle BLOCKED and alert.
+            block_reason = (
+                "partial_trim_retry_window_expired" if TRIM_RETRY_MARK in ref else absence_reason
+            )
             repository.transition(ref, expected="UNKNOWN", status="BLOCKED",
-                                  reason=_reason(reason=absence_reason, **keep))
+                                  reason=_reason(reason=block_reason, **keep))
             account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares
             summary["blocked"].append(ref)
             _emit_sell_alert(repository, emit, "sell_blocked", SELL_BLOCKED_ALERT, today, row, shares,
-                             absence_reason, held=held)
+                             block_reason, held=held)
+            if TRIM_RETRY_MARK in ref:
+                _emit_sell_alert(repository, emit, "sell_trim_retry_failed", SELL_TRIM_RETRY_FAILED_ALERT,
+                                 today, row, shares, block_reason, held=held)
             return
         source = json.loads(row["conversion_json"])
         retry_ref = f"{ref}{RETRY_MARK}"

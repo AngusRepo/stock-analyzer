@@ -56,6 +56,16 @@ SELECTION_MODE = "dedup"
 DEDUP_THRESHOLD = 0.90
 DEDUP_SENSITIVITY = (0.85, 0.95)
 DEDUP_DISABLED_ENV = "R33_ROSTER_DEDUP_DISABLED"
+SELECTION_EXCLUDED_ENV = "R33_SELECTION_EXCLUDED"
+SELECTION_EXCLUDED_REASON = "screened_out_comparator_only"
+INCUMBENT_HEALTH_SCHEMA = "r33-incumbent-health-v1"
+INCUMBENT_HEALTH_PATH = "r33/monthly_candidates/{cohort_id}/incumbent_health.json"
+INCUMBENT_HEALTH_STATUSES = (
+    "new_ok",
+    "new_blocked_incumbent_ok",
+    "new_blocked_incumbent_failing",
+    "unavailable",
+)
 RULE = f"absolute-per-model-gate-then-{SELECTION_MODE}-then-bidirectional-stepwise-v3"
 # The gate (and so its RW bootstrap seed) is unchanged from v1: the seed stays keyed to the v1 rule name.
 GATE_RULE = "absolute-per-model-gate-v1"
@@ -418,11 +428,16 @@ def _qualifies(d_ic: dict, d_net: dict) -> bool:
 
 
 def stepwise_select(*, oof: pl.DataFrame, pool_by_date, passers, round_trip_cost: float,
-                    max_rounds: int = STEPWISE_MAX_ROUNDS) -> dict:
-    """Bidirectional stepwise from S = passers over the passers (rule() "stepwise"); every evaluated move
-    and every accepted step is recorded. `passers` non-empty."""
+                    max_rounds: int = STEPWISE_MAX_ROUNDS, start=None) -> dict:
+    """Bidirectional stepwise from S = start (default: passers) over the passers (rule() "stepwise");
+    every evaluated move and every accepted step is recorded. When `start` is omitted (None), starts
+    at `passers` with identical behavior to the original signature."""
     from services.alpha_model_roster import r33_slot_order
     passers = list(r33_slot_order(passers))
+    start_models = list(passers) if start is None else list(r33_slot_order(start))
+    if not start_models:
+        return dict(start=[], candidates=list(passers), final=[], steps=[], rounds=[],
+                    stop_reason="not_evaluated_empty_start", evaluated_sets=0)
     cache: dict[tuple, tuple[dict, dict]] = {}
 
     def series(models) -> tuple[dict, dict]:
@@ -438,7 +453,7 @@ def stepwise_select(*, oof: pl.DataFrame, pool_by_date, passers, round_trip_cost
         return dict(action=action, model=model, d_ic=d_ic, d_net=d_net, qualifies=_qualifies(d_ic, d_net),
                     result=list(r33_slot_order(trial)))
 
-    current = list(passers)
+    current = list(start_models)
     seen = {tuple(current)}
     rounds, steps, stop_reason = [], [], "round_cap"
     for round_index in range(1, max_rounds + 1):
@@ -472,7 +487,7 @@ def stepwise_select(*, oof: pl.DataFrame, pool_by_date, passers, round_trip_cost
         if not changed:
             stop_reason = "no_qualifying_move"
             break
-    return dict(start=list(passers), candidates=list(passers), final=list(r33_slot_order(current)), steps=steps,
+    return dict(start=list(start_models), candidates=list(passers), final=list(r33_slot_order(current)), steps=steps,
                 rounds=rounds, stop_reason=stop_reason, evaluated_sets=len(cache))
 
 
@@ -567,6 +582,9 @@ def selection_admission(*, model_name: str, stamp: dict, resume: dict, contract_
     selected = receipt.get("selected") if isinstance(receipt.get("selected"), list) else []
     if receipt.get("status") != "selected" or not selected:
         return "roster_selection_not_selected"
+    excluded = set(receipt_selection_excluded(receipt))
+    if model_name in excluded or (excluded & set(selected)):
+        return "roster_selection_model_excluded"
     if model_name not in selected:
         return "roster_selection_model_not_selected"
     if sorted(map(str, contract_models or ())) != sorted(selected):
@@ -780,15 +798,146 @@ def dedup_select(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], passer
     return primary["kept"], report
 
 
+# ------------------------------------------------------------------------------------------------ selection_excluded
+def parse_selection_excluded(raw: str | None = None) -> tuple[str, ...]:
+    """Parse R33_SELECTION_EXCLUDED (Card #968 Part A).
+
+    Accepts a comma-separated subset of canonical R33_CANDIDATE_MODELS (the 30 base + challenger
+    models). Empty/whitespace returns (). Rejects empty tokens and any name outside the 30.
+    """
+    from services.alpha_model_roster import R33_CANDIDATE_MODELS, r33_slot_order
+
+    text = os.environ.get(SELECTION_EXCLUDED_ENV, "") if raw is None else str(raw)
+    if not text.strip():
+        return ()
+    parts = [part.strip() for part in text.split(",")]
+    if any(not part for part in parts):
+        raise ValueError("r33_selection_excluded_invalid:empty_token")
+    allowed = frozenset(R33_CANDIDATE_MODELS)
+    invalid = sorted({part for part in parts if part not in allowed})
+    if invalid:
+        raise ValueError("r33_selection_excluded_invalid:unknown_model:" + ",".join(invalid))
+    return r33_slot_order(parts)
+
+
+def planned_r33_training_models(
+    *,
+    active_families=None,
+    challenger_override=None,
+    challengers_disabled: bool | None = None,
+) -> tuple[str, ...]:
+    """Canonical R33 candidate models planned to be trained this month under active env config."""
+    from routers.walk_forward import (
+        _r33_active_training_model_set,
+        _r33_challenger_models,
+        _r33_challengers_disabled,
+    )
+    from services.alpha_model_roster import (
+        R33_CHALLENGER_MODELS,
+        R33_CHALLENGER_SLOTS,
+        R33_RETIRED_CHALLENGER_SLOTS,
+        r33_slot_order,
+    )
+
+    families = tuple(_r33_active_training_model_set() if active_families is None else active_families)
+    disabled_ch = _r33_challengers_disabled() if challengers_disabled is None else bool(challengers_disabled)
+    if disabled_ch:
+        challengers: list[str] = []
+    else:
+        override = list(_r33_challenger_models() if challenger_override is None else challenger_override)
+        if override:
+            challengers = [
+                R33_CHALLENGER_SLOTS[slot]
+                for slot in override
+                if slot in R33_CHALLENGER_SLOTS and slot not in R33_RETIRED_CHALLENGER_SLOTS
+            ]
+        else:
+            challengers = list(R33_CHALLENGER_MODELS)
+    return r33_slot_order([*families, *challengers])
+
+
+def validate_selection_excluded(
+    excluded=None,
+    *,
+    raw: str | None = None,
+    serving_models=None,
+    trained_models=None,
+    candidates=None,
+) -> tuple[str, ...]:
+    """Enforce all 4 pre-training / pre-selection invariants of R33_SELECTION_EXCLUDED (Card #968):
+    1. Every name is in the 30 R33_CANDIDATE_MODELS (via parse_selection_excluded).
+    2. Only current serving roster members may be listed.
+    3. Every listed model must actually be trained (not simultaneously in a disable/omit list).
+    4. Subtracting excluded from the candidate/trained pool must leave >= 1 selectable candidate.
+    """
+    from services.alpha_model_roster import R33_CANDIDATE_MODELS, r33_slot_order
+
+    if excluded is None:
+        parsed = parse_selection_excluded(raw)
+    else:
+        if isinstance(excluded, str):
+            parsed = parse_selection_excluded(excluded)
+        else:
+            items = [str(m).strip() for m in excluded]
+            if any(not m for m in items):
+                raise ValueError("r33_selection_excluded_invalid:empty_token")
+            allowed = frozenset(R33_CANDIDATE_MODELS)
+            invalid = sorted({m for m in items if m not in allowed})
+            if invalid:
+                raise ValueError("r33_selection_excluded_invalid:unknown_model:" + ",".join(invalid))
+            parsed = r33_slot_order(items) if items else ()
+
+    if not parsed:
+        return ()
+
+    if serving_models is None:
+        raise ValueError("r33_selection_excluded_invalid:serving_roster_missing")
+    serving_list = [str(m) for m in serving_models if str(m).strip()]
+    if not serving_list:
+        raise ValueError("r33_selection_excluded_invalid:serving_roster_missing")
+    serving_set = set(serving_list)
+    not_in_serving = [m for m in parsed if m not in serving_set]
+    if not_in_serving:
+        raise ValueError("r33_selection_excluded_invalid:not_in_serving:" + ",".join(not_in_serving))
+
+    excluded_set = set(parsed)
+    if trained_models is not None:
+        trained_set = {str(m) for m in trained_models}
+        untrained = [m for m in parsed if m not in trained_set]
+        if untrained:
+            raise ValueError("r33_selection_excluded_invalid:not_trained:" + ",".join(untrained))
+        if not (trained_set - excluded_set):
+            raise ValueError("r33_selection_excluded_invalid:no_remaining_candidates")
+
+    if candidates is not None:
+        remaining = [m for m in candidates if str(m) not in excluded_set]
+        if not remaining:
+            raise ValueError("r33_selection_excluded_invalid:no_remaining_candidates")
+
+    return parsed
+
+
+def receipt_selection_excluded(receipt: dict | None) -> tuple[str, ...]:
+    """Read selection_excluded strictly from a sealed receipt (never from process env)."""
+    if not isinstance(receipt, dict):
+        return ()
+    raw = receipt.get("selection_excluded")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(m) for m in raw if isinstance(m, str) and m)
+
+
 def select_roster(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attestations: dict[str, dict],
                   candidates, round_trip_cost: float, seed, serving: dict | None = None,
                   nested_report: dict | None = None, block_precheck: dict[str, str] | None = None,
-                  selection_mode: str | None = None, dedup_disabled: bool | None = None) -> dict:
+                  selection_mode: str | None = None, dedup_disabled: bool | None = None,
+                  selection_excluded=None) -> dict:
     """The roster selection receipt. `oof` is the long OOF of every candidate (prediction_date, symbol,
     model_name, raw_score, target_return, label_known_date, fold_id, entry_limit_up); fold order is the
     families' test_start order from `attestations`. `serving` is the published roster at selection time
     (what stays served when the selection fails closed); `nested_report` is report-only;
-    `block_precheck` is {alias: reason} of the challengers the pre-seal block precheck refused.
+    `block_precheck` is {alias: reason} of the challengers the pre-seal block precheck refused;
+    `selection_excluded` lists comparator-only incumbent members excluded from selection (Card #968).
     `selection_mode` is test-only; prod callers MUST omit it so hardcoded `SELECTION_MODE` is used."""
     from services.alpha_model_roster import r33_slot_order
 
@@ -796,7 +945,11 @@ def select_roster(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attes
     if mode not in SELECTION_MODES:
         raise ValueError(f"r33_selection_mode_invalid:{mode}")
 
-    candidates = list(r33_slot_order(candidates))
+    excluded = list(r33_slot_order(selection_excluded)) if selection_excluded else []
+    excluded_set = set(excluded)
+    candidates = [m for m in r33_slot_order(candidates) if m not in excluded_set]
+    if not candidates:
+        raise ValueError("r33_selection_excluded_invalid:no_remaining_candidates")
     folds = _folds(oof, attestations)
     rng = np.random.default_rng(seed)
     passed, gate = per_model_gate(oof=oof, pool_by_date=pool_by_date, attestations=attestations,
@@ -885,6 +1038,8 @@ def select_roster(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attes
                 family_pick=family_pick, dedup=dedup, stepwise=stepwise,
                 block_precheck=dict(sorted((m, r["block_precheck"]["reason"]) for m, r in gate["models"].items()
                                            if r["first_failed_gate"] == "block_precheck")),
+                selection_excluded=excluded,
+                selection_excluded_reason=SELECTION_EXCLUDED_REASON if excluded else None,
                 selected=final if status == "selected" else [], composite=composite, status=status,
                 reasons=reasons, serving_at_selection=serving,
                 serving_kept=serving if status == "fail_closed" else None,
@@ -955,6 +1110,304 @@ def serving_snapshot(query) -> dict | None:
     return {"ensemble_artifact_id": row.get("artifact_id"), "cohort_id": row.get("cohort_id"),
             "training_run_id": row.get("training_run_id"), "state": row.get("state"),
             "model_order": json.loads(order) if isinstance(order, str) else order}
+
+
+# ------------------------------------------------------------------------------------------------ incumbent_health
+def _member_gate_reason(row: dict) -> str | None:
+    if row.get("passed_all_gates") is True:
+        return None
+    first = row.get("first_failed_gate")
+    if first == "no_oof":
+        return "no_oof"
+    if first in ("block_precheck", "leakage", "signal", "tail_guard"):
+        detail = (row.get(first) or {}).get("reason")
+        return f"{first}:{detail}" if detail else str(first)
+    return str(first or "gate_failed")
+
+
+def unavailable_incumbent_health(
+    *,
+    reason: str,
+    cohort_id: str | None = None,
+    manifest_checksum: str | None = None,
+    knowledge_cutoff_date: str | None = None,
+    selection_receipt_path: str | None = None,
+    selection_receipt_checksum: str | None = None,
+    selection_status: str | None = None,
+    incumbent_models=None,
+    new_models=None,
+) -> dict:
+    """Canonical report-only unavailable payload: never treated as healthy (incumbent_healthy=None)."""
+    return _clean(dict(
+        schema_version=INCUMBENT_HEALTH_SCHEMA,
+        report_only=True,
+        cohort_id=cohort_id,
+        manifest_checksum=manifest_checksum,
+        knowledge_cutoff_date=knowledge_cutoff_date,
+        selection_receipt_path=selection_receipt_path,
+        selection_receipt_checksum=selection_receipt_checksum,
+        selection_status=selection_status,
+        status="unavailable",
+        incumbent_healthy=None,
+        reason=str(reason),
+        incumbent_models=list(incumbent_models) if isinstance(incumbent_models, (list, tuple)) else [],
+        new_models=list(new_models) if isinstance(new_models, (list, tuple)) else [],
+        new_roster_source="unavailable",
+        incumbent_passers=[],
+        selection_excluded=[],
+        members=[],
+        incumbent_composite=None,
+        incumbent_failed_checks=[],
+        incumbent_stepwise=None,
+        pairwise_comparisons={},
+        alert_triggered=False,
+        alert_sent=False,
+    ))
+
+
+def build_incumbent_health(
+    *,
+    oof: pl.DataFrame,
+    pool_by_date: dict[str, set[str]],
+    selection: dict,
+    round_trip_cost: float,
+    incumbent_models=None,
+    new_blocked: bool | None = None,
+    cohort_id: str | None = None,
+    manifest_checksum: str | None = None,
+    knowledge_cutoff_date: str | None = None,
+    selection_receipt_path: str | None = None,
+    selection_receipt_checksum: str | None = None,
+) -> dict:
+    """Monthly healthcheck of the live serving roster on this month's OOF (Card #968 Part B).
+
+    Report-only: never alters roster selection, cutover verdict, or serving pointers.
+    1. Per-member single-model gate status reused directly from `selection["gate"]["models"]`
+       (never recomputed); members in `selection["selection_excluded"]` (read from receipt,
+       never env) are flagged with `selection_excluded=True`.
+    2. Full incumbent composite check via the exact same `_composite` function as the new roster.
+    3. Bidirectional `stepwise_select` starting from incumbent gate passers with the exact same
+       addable/removable candidate pool as formal stepwise.
+    4. Pairwise comparisons (new vs incumbent, incumbent_stepwise vs incumbent, new vs
+       incumbent_stepwise) of paired common-day IC diff and net-of-cost excess diff with HAC90.
+    5. One-line status: `new_ok` | `new_blocked_incumbent_ok` | `new_blocked_incumbent_failing`.
+    """
+    from services.alpha_model_roster import r33_slot_order, validate_r33_roster
+
+    if not isinstance(selection, dict):
+        raise ValueError("incumbent_health_selection_receipt_missing")
+
+    if incumbent_models is None:
+        serving = selection.get("serving_at_selection")
+        incumbent_models = serving.get("model_order") if isinstance(serving, dict) else None
+    if not isinstance(incumbent_models, (list, tuple)) or not incumbent_models:
+        raise ValueError("serving_roster_missing")
+    incumbent_order = list(validate_r33_roster(r33_slot_order(incumbent_models)))
+
+    if oof is None or not oof.height:
+        raise ValueError("incumbent_oof_empty")
+    present_in_oof = set(
+        oof.filter(pl.col("raw_score").cast(pl.Float64).is_finite())["model_name"].cast(pl.String).unique().to_list()
+    )
+    missing_oof = [m for m in incumbent_order if m not in present_in_oof]
+    if missing_oof:
+        raise ValueError("incumbent_member_untrained:" + ",".join(missing_oof))
+
+    excluded_list = list(receipt_selection_excluded(selection))
+    excluded_set = set(excluded_list)
+    excluded_reason = selection.get("selection_excluded_reason") or SELECTION_EXCLUDED_REASON
+
+    selected_models = list(selection.get("selected") or [])
+    stepwise_receipt = selection.get("stepwise") if isinstance(selection.get("stepwise"), dict) else {}
+    stepwise_final = list(stepwise_receipt.get("final") or [])
+    if selected_models:
+        new_models = list(r33_slot_order(selected_models))
+        new_roster_source = "selected"
+    elif stepwise_final:
+        new_models = list(r33_slot_order(stepwise_final))
+        new_roster_source = "fail_closed_stepwise_final"
+    else:
+        new_models = []
+        new_roster_source = "empty"
+    new_set = set(new_models)
+
+    # 1. Per-member gate status: reuse receipt gate rows without recomputation.
+    gate_models = (selection.get("gate") or {}).get("models") or {}
+    members: list[dict[str, Any]] = []
+    for model in incumbent_order:
+        if model in excluded_set:
+            members.append(dict(
+                model_name=model,
+                selection_excluded=True,
+                selection_excluded_reason=excluded_reason,
+                passed_all_gates=None,
+                first_failed_gate=None,
+                failed_gates=[],
+                reason=excluded_reason,
+                in_new_roster=False,
+                signal_mean_ic=None,
+                tail_guard_passed=None,
+            ))
+            continue
+        row = gate_models.get(model)
+        if isinstance(row, dict):
+            sig = row.get("signal") if isinstance(row.get("signal"), dict) else {}
+            tail = row.get("tail_guard") if isinstance(row.get("tail_guard"), dict) else {}
+            members.append(dict(
+                model_name=model,
+                selection_excluded=False,
+                selection_excluded_reason=None,
+                passed_all_gates=row.get("passed_all_gates"),
+                first_failed_gate=row.get("first_failed_gate"),
+                failed_gates=list(row.get("failed_gates") or []),
+                reason=_member_gate_reason(row),
+                in_new_roster=model in new_set,
+                signal_mean_ic=sig.get("mean_ic"),
+                tail_guard_passed=tail.get("passed"),
+            ))
+        else:
+            members.append(dict(
+                model_name=model,
+                selection_excluded=False,
+                selection_excluded_reason=None,
+                passed_all_gates=False,
+                first_failed_gate="not_in_selection_candidates",
+                failed_gates=["not_in_selection_candidates"],
+                reason="not_in_selection_candidates",
+                in_new_roster=model in new_set,
+                signal_mean_ic=None,
+                tail_guard_passed=None,
+            ))
+
+    # 2. Full incumbent composite check via the exact same `_composite`.
+    incumbent_composite = _composite(oof, pool_by_date, incumbent_order, round_trip_cost)
+    incumbent_ok = bool(incumbent_composite.get("passed") is True)
+    incumbent_failed_checks = [
+        name for name, chk in (incumbent_composite.get("checks") or {}).items()
+        if not chk.get("passed")
+    ]
+
+    # 3. Stepwise starting from incumbent members that passed this month's per-model gate,
+    #    using the exact same addable/removable candidate pool as formal stepwise.
+    passed_per_model_set = set(selection.get("passed_per_model") or [])
+    incumbent_passers = [
+        m for m in incumbent_order
+        if m not in excluded_set and m in passed_per_model_set
+    ]
+    if "candidates" in stepwise_receipt and isinstance(stepwise_receipt.get("candidates"), list):
+        formal_candidates = list(stepwise_receipt["candidates"])
+    else:
+        formal_candidates = list(selection.get("passed_per_model") or [])
+
+    if incumbent_passers:
+        incumbent_stepwise = stepwise_select(
+            oof=oof,
+            pool_by_date=pool_by_date,
+            passers=formal_candidates,
+            start=incumbent_passers,
+            round_trip_cost=round_trip_cost,
+        )
+    else:
+        incumbent_stepwise = dict(
+            start=[],
+            candidates=list(formal_candidates),
+            final=[],
+            steps=[],
+            rounds=[],
+            stop_reason="not_evaluated_no_incumbent_passer",
+            evaluated_sets=0,
+        )
+    incumbent_stepwise_models = list(incumbent_stepwise["final"])
+
+    # 4. Pairwise comparisons of the 3 rosters on common days (IC diff + C2 net-of-cost diff, HAC90).
+    series_cache: dict[tuple[str, ...], tuple[dict, dict]] = {}
+
+    def _series_for(models: list[str]) -> tuple[dict, dict]:
+        key = tuple(r33_slot_order(models))
+        if key not in series_cache:
+            series_cache[key] = composite_day_series(oof, pool_by_date, key, round_trip_cost)
+        return series_cache[key]
+
+    rosters_by_label = {
+        "new": new_models,
+        "incumbent": incumbent_order,
+        "incumbent_stepwise": incumbent_stepwise_models,
+    }
+    pairwise_comparisons: dict[str, dict[str, Any]] = {}
+    for pair_key, a_label, b_label in (
+        ("new_vs_incumbent", "new", "incumbent"),
+        ("incumbent_stepwise_vs_incumbent", "incumbent_stepwise", "incumbent"),
+        ("new_vs_incumbent_stepwise", "new", "incumbent_stepwise"),
+    ):
+        a_models = rosters_by_label[a_label]
+        b_models = rosters_by_label[b_label]
+        if not a_models or not b_models:
+            empty_sides = [lbl for lbl, ms in ((a_label, a_models), (b_label, b_models)) if not ms]
+            pairwise_comparisons[pair_key] = dict(
+                a_label=a_label,
+                b_label=b_label,
+                a_models=list(a_models),
+                b_models=list(b_models),
+                identical_rosters=False,
+                evaluated=False,
+                reason="roster_empty:" + ",".join(empty_sides),
+                d_ic=None,
+                d_net=None,
+            )
+            continue
+        a_ic, a_net = _series_for(a_models)
+        b_ic, b_net = _series_for(b_models)
+        pairwise_comparisons[pair_key] = dict(
+            a_label=a_label,
+            b_label=b_label,
+            a_models=list(a_models),
+            b_models=list(b_models),
+            identical_rosters=list(a_models) == list(b_models),
+            evaluated=True,
+            reason=None,
+            d_ic=paired_difference(a_ic, b_ic),
+            d_net=paired_difference(a_net, b_net),
+        )
+
+    # 5. One-line status.
+    new_is_blocked = (selection.get("status") != "selected") if new_blocked is None else bool(new_blocked)
+    if not new_is_blocked:
+        health_status = "new_ok"
+    elif incumbent_ok:
+        health_status = "new_blocked_incumbent_ok"
+    else:
+        health_status = "new_blocked_incumbent_failing"
+
+    return _clean(dict(
+        schema_version=INCUMBENT_HEALTH_SCHEMA,
+        report_only=True,
+        cohort_id=cohort_id if cohort_id is not None else selection.get("cohort_id"),
+        manifest_checksum=manifest_checksum if manifest_checksum is not None else selection.get("manifest_checksum"),
+        knowledge_cutoff_date=(
+            knowledge_cutoff_date if knowledge_cutoff_date is not None else selection.get("knowledge_cutoff_date")
+        ),
+        selection_receipt_path=selection_receipt_path,
+        selection_receipt_checksum=selection_receipt_checksum,
+        selection_status=selection.get("status"),
+        selection_reasons=list(selection.get("reasons") or []),
+        status=health_status,
+        incumbent_healthy=incumbent_ok,
+        reason=None,
+        round_trip_cost=float(round_trip_cost),
+        incumbent_models=incumbent_order,
+        new_models=new_models,
+        new_roster_source=new_roster_source,
+        incumbent_passers=incumbent_passers,
+        selection_excluded=excluded_list,
+        selection_excluded_reason=excluded_reason if excluded_list else None,
+        members=members,
+        incumbent_composite=incumbent_composite,
+        incumbent_failed_checks=incumbent_failed_checks,
+        incumbent_stepwise=incumbent_stepwise,
+        pairwise_comparisons=pairwise_comparisons,
+        alert_triggered=False,
+        alert_sent=False,
+    ))
 
 
 # ------------------------------------------------------------------------------------------------ challengers

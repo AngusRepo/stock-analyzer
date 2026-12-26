@@ -18,9 +18,12 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 OWNER = "r33_monthly_candidate"
 PROMOTION_DECISION = "r33_candidate_pending_wei"
@@ -29,6 +32,7 @@ CHECKS_SCHEMA = "r33-monthly-oof-checks-receipt-v1"
 SELECTION_RECEIPT_SCHEMA = "r33-monthly-roster-selection-receipt-v1"
 BUNDLE_SCHEMA = "r33-monthly-candidate-bundle-v1"
 BUNDLE_PREFIX = "r33/monthly_candidates"
+INCUMBENT_HEALTH_ALERT_FN = None  # tests: callable(context, message) -> bool; prod calls discord_alert.alert_error
 GATE_COST_OWNER = "trading:config.fees(buy_cost+sell_cost)"
 # The calibration's round trip (Wei 12/1): commission net of the broker discount, which is billed
 # in full and refunded at month end, so it is the economic cost, not what a fill is charged.
@@ -1002,6 +1006,149 @@ def evaluate_cross_env_full_fit_guard(
     }
 
 
+def _send_incumbent_health_alert(context: str, message: str) -> bool:
+    """Report-only alert on `new_blocked_incumbent_failing`; never blocks monthly lifecycle."""
+    try:
+        from services.discord_alert import alert_error
+        return bool(alert_error(context, message))
+    except Exception:  # noqa: BLE001 - alert failure must never block monthly lifecycle
+        logger.warning("[r33_incumbent_health] discord alert failed for %s", context, exc_info=True)
+        return False
+
+
+def _materialize_incumbent_health(
+    *,
+    bucket,
+    prefix: str,
+    cohort_id: str,
+    manifest: dict,
+    as_of: str,
+    selection: dict,
+    selection_path: str,
+    selection_checksum: str,
+    inputs_fn,
+    gate_cost_hint: dict | None = None,
+) -> dict:
+    """Produce write-once `incumbent_health.json` after roster selection (Card #968 Part B).
+
+    Report-only: any compute, alert, or GCS write failure produces `status="unavailable"`
+    (never treated as healthy) and never blocks the monthly lifecycle.
+    """
+    from services import r33_roster_selection
+
+    health_blob = bucket.blob(prefix + "/incumbent_health.json")
+    try:
+        if health_blob.exists():
+            health, health_checksum = _read(health_blob)
+            return {
+                "path": health_blob.name,
+                "checksum": health_checksum,
+                "status": health.get("status"),
+                "incumbent_healthy": health.get("incumbent_healthy"),
+                "reason": health.get("reason"),
+                "alert_triggered": bool(health.get("alert_triggered")),
+                "alert_sent": bool(health.get("alert_sent")),
+                "report_only": True,
+            }
+    except Exception as exc:  # noqa: BLE001 - unreadable existing report must not block monthly lifecycle
+        return {
+            "path": health_blob.name,
+            "checksum": None,
+            "status": "unavailable",
+            "incumbent_healthy": None,
+            "reason": f"read_failed:{type(exc).__name__}:{str(exc)[:200]}",
+            "alert_triggered": False,
+            "alert_sent": False,
+            "report_only": True,
+        }
+
+    serving = selection.get("serving_at_selection")
+    serving_models = serving.get("model_order") if isinstance(serving, dict) else None
+    if not isinstance(serving_models, list) or not serving_models:
+        health = r33_roster_selection.unavailable_incumbent_health(
+            reason="serving_roster_missing",
+            cohort_id=cohort_id,
+            manifest_checksum=manifest.get("manifest_checksum"),
+            knowledge_cutoff_date=as_of,
+            selection_receipt_path=selection_path,
+            selection_receipt_checksum=selection_checksum,
+            selection_status=selection.get("status"),
+            new_models=selection.get("selected"),
+        )
+    else:
+        try:
+            cost_receipt = (
+                gate_cost_hint
+                or ((selection.get("inputs") or {}).get("gate_cost") if isinstance(selection.get("inputs"), dict) else None)
+                or gate_round_trip_cost()
+            )
+            round_trip_cost = float(cost_receipt["round_trip_cost"])
+            data = inputs_fn()
+            health = r33_roster_selection.build_incumbent_health(
+                oof=data["oof"],
+                pool_by_date=data["pool"],
+                selection=selection,
+                round_trip_cost=round_trip_cost,
+                incumbent_models=serving_models,
+                cohort_id=cohort_id,
+                manifest_checksum=manifest.get("manifest_checksum"),
+                knowledge_cutoff_date=as_of,
+                selection_receipt_path=selection_path,
+                selection_receipt_checksum=selection_checksum,
+            )
+            if health.get("status") == "new_blocked_incumbent_failing":
+                alert_fn = INCUMBENT_HEALTH_ALERT_FN or _send_incumbent_health_alert
+                msg = (
+                    f"cohort={cohort_id} status={health['status']} "
+                    f"selection_reasons={selection.get('reasons')} "
+                    f"incumbent_models={health.get('incumbent_models')} "
+                    f"incumbent_failed_checks={health.get('incumbent_failed_checks')}"
+                )
+                try:
+                    sent = bool(alert_fn("r33-incumbent-health", msg))
+                except Exception:  # noqa: BLE001 - alert failure must never block monthly lifecycle
+                    logger.warning("[r33_incumbent_health] alert callback raised", exc_info=True)
+                    sent = False
+                health["alert_triggered"] = True
+                health["alert_sent"] = sent
+        except Exception as exc:  # noqa: BLE001 - report-only: never block monthly lifecycle
+            health = r33_roster_selection.unavailable_incumbent_health(
+                reason=f"{type(exc).__name__}:{str(exc)[:300]}",
+                cohort_id=cohort_id,
+                manifest_checksum=manifest.get("manifest_checksum"),
+                knowledge_cutoff_date=as_of,
+                selection_receipt_path=selection_path,
+                selection_receipt_checksum=selection_checksum,
+                selection_status=selection.get("status"),
+                incumbent_models=serving_models,
+                new_models=selection.get("selected"),
+            )
+
+    try:
+        health, health_checksum = _write_once(health_blob, health)
+    except Exception as exc:  # noqa: BLE001 - report-only: GCS write error must never block monthly lifecycle
+        return {
+            "path": health_blob.name,
+            "checksum": None,
+            "status": "unavailable",
+            "incumbent_healthy": None,
+            "reason": f"write_failed:{type(exc).__name__}:{str(exc)[:200]}",
+            "alert_triggered": bool(health.get("alert_triggered")),
+            "alert_sent": bool(health.get("alert_sent")),
+            "report_only": True,
+        }
+    return {
+        "path": health_blob.name,
+        "checksum": health_checksum,
+        "status": health.get("status"),
+        "incumbent_healthy": health.get("incumbent_healthy"),
+        "reason": health.get("reason"),
+        "alert_triggered": bool(health.get("alert_triggered")),
+        "alert_sent": bool(health.get("alert_sent")),
+        "report_only": True,
+    }
+
+
 async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of: str, cadence: str,
                                     calendar: dict | None, dry_run: bool, poll_only: bool, bucket, client,
                                     ops_query=None, learning_client=None,
@@ -1125,14 +1272,37 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
 
         if precheck is not None:
             gate_cost = gate_round_trip_cost()
+            state["gate_cost"] = gate_cost
             data = inputs()
+            serving = r33_roster_selection.serving_snapshot(learning_query)
+            all_candidates = (*manifest["model_set"], *R33_CHALLENGER_MODELS)
+            excluded = r33_roster_selection.parse_selection_excluded()
+            if excluded:
+                import polars as pl
+                finite_oof = data["oof"].filter(pl.col("raw_score").cast(pl.Float64).is_finite())
+                present_in_oof = set(finite_oof["model_name"].cast(pl.String).unique().to_list())
+                trained_in_cohort = (
+                    (set(manifest["model_set"]) | (present_in_oof & set(R33_CHALLENGER_MODELS)))
+                    & present_in_oof
+                )
+                planned_trained = set(r33_roster_selection.planned_r33_training_models())
+                r33_roster_selection.validate_selection_excluded(
+                    excluded,
+                    serving_models=serving.get("model_order") if isinstance(serving, dict) else None,
+                    trained_models=trained_in_cohort & planned_trained,
+                    candidates=all_candidates,
+                )
+            excluded_set = set(excluded)
+            effective_candidates = tuple(m for m in all_candidates if m not in excluded_set)
             receipt = r33_roster_selection.select_roster(
                 oof=data["oof"], pool_by_date=data["pool"], attestations=data["attestations"],
-                # The cohort's own families (its model_set) and the allow-listed challengers.
-                candidates=(*manifest["model_set"], *R33_CHALLENGER_MODELS), round_trip_cost=gate_cost["round_trip_cost"],
+                # The cohort's own families (its model_set) and the allow-listed challengers,
+                # minus any comparator-only incumbents excluded via R33_SELECTION_EXCLUDED.
+                candidates=effective_candidates, round_trip_cost=gate_cost["round_trip_cost"],
                 seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
-                serving=r33_roster_selection.serving_snapshot(learning_query),
-                block_precheck=_effective_block_precheck_refusals(precheck["results"]))
+                serving=serving,
+                block_precheck=_effective_block_precheck_refusals(precheck["results"]),
+                selection_excluded=excluded)
             receipt.update(block_precheck_receipt=precheck, receipt_schema_version=SELECTION_RECEIPT_SCHEMA, cohort_id=cohort_id,
                            manifest_checksum=manifest["manifest_checksum"], knowledge_cutoff_date=as_of,
                            inputs=r33_roster_selection.receipt_inputs(
@@ -1187,6 +1357,20 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
             execute=learning_execute, query=learning_query, receipt=selection,
             receipt_path=selection_blob.name, receipt_checksum=selection_checksum)
         base.update(r33_roster_selection=selection_summary)
+        # Part B (Card #968): produce incumbent_health.json regardless of whether selection passed or failed closed.
+        # Report-only: never blocks monthly lifecycle or changes selection/cutover verdict.
+        base["incumbent_health"] = _materialize_incumbent_health(
+            bucket=bucket,
+            prefix=prefix,
+            cohort_id=cohort_id,
+            manifest=manifest,
+            as_of=as_of,
+            selection=selection,
+            selection_path=selection_blob.name,
+            selection_checksum=selection_checksum,
+            inputs_fn=inputs,
+            gate_cost_hint=state.get("gate_cost"),
+        )
         if selection["status"] != "selected":
             # Fail-closed: no full-fit, no calibration, no cutover; serving stays on the published object.
             return {**base, "status": "failed", "reason": "r33_roster_selection_fail_closed",

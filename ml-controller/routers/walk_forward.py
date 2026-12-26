@@ -4418,10 +4418,35 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 "promotion_attempted": False}
     r33_active_models: tuple[str, ...] | None = None
     if req.model_profile_schema_version == R33_PROFILE and not req.continuation_only:
+        from services.r33_roster_selection import (
+            parse_selection_excluded,
+            planned_r33_training_models,
+            serving_snapshot,
+            validate_selection_excluded,
+        )
         try:
             r33_active_models = _r33_active_training_model_set()
+            r33_excluded = parse_selection_excluded()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if r33_excluded:
+            try:
+                serving = await asyncio.to_thread(serving_snapshot, LEARNING_D1_CLIENT.query)
+            except Exception as exc:  # noqa: BLE001 - fail closed before training dispatch
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"r33_selection_excluded_invalid:serving_snapshot_unreadable:{exc}",
+                ) from exc
+            planned = planned_r33_training_models(active_families=r33_active_models)
+            try:
+                validate_selection_excluded(
+                    r33_excluded,
+                    serving_models=serving.get("model_order") if isinstance(serving, dict) else None,
+                    trained_models=planned,
+                    candidates=planned,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
     cohort_version = OOF_COHORT_ID_VERSION
     if req.model_profile_schema_version != MODEL_PROFILE_SCHEMA_VERSION:
         cohort_version += "-" + req.model_profile_schema_version.removeprefix("active8-release-model-profiles-")

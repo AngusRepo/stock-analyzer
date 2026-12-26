@@ -215,8 +215,31 @@ REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import formal_pg_conn as fpc  # noqa: E402
 import gap_reload_learning as grl  # noqa: E402
 import load_pg_domain as lpd  # noqa: E402
+
+PgTarget = str | fpc.PgConnSpec
+
+
+def _open_pg_conn(pg_target: PgTarget) -> Any:
+    """Open PG connection from either a formal PgConnSpec (local cloud-sql-proxy) or a validated DSN."""
+    if isinstance(pg_target, fpc.PgConnSpec):
+        return pg_target.open_connection()
+    grl.validate_safe_pg_dsn(pg_target)
+    import psycopg  # type: ignore
+
+    return psycopg.connect(pg_target)
+
+
+def _validate_pg_target(pg_target: PgTarget) -> None:
+    if isinstance(pg_target, fpc.PgConnSpec):
+        if pg_target.is_formal:
+            fpc.validate_formal_connect_kwargs(pg_target.connect_kwargs)
+        else:
+            grl.validate_safe_pg_dsn(pg_target.dsn)
+    else:
+        grl.validate_safe_pg_dsn(pg_target)
 
 ROUTING_KV_KEY = "db:routing:v1:learning"
 # Aligned with S1-3 (PR #747): PostgreSQL reserves `pg_*` schema prefixes (SQLSTATE 42939).
@@ -570,23 +593,17 @@ def _ops_insert_table_dirty(
     ops_outbox.put(entry)
 
 
-def _pg_check_no_lingering_capture_triggers(pg_dsn: str, *, schema: str = "learning") -> dict[str, int]:
+def _pg_check_no_lingering_capture_triggers(pg_dsn: PgTarget, *, schema: str = "learning") -> dict[str, int]:
     """N2 (SPEC §11-7): Verify 0 lingering `sv_gc_trg_%` triggers / `sv_gc_fn_%` functions in PG."""
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         grl.assert_no_lingering_capture_triggers(conn, schema=schema)
     return {"lingering_capture_triggers": 0, "lingering_capture_functions": 0}
 
 
-def _pg_count_pending_reconcile_queue(pg_dsn: str) -> int:
+def _pg_count_pending_reconcile_queue(pg_dsn: PgTarget) -> int:
     """Count pending rows in PG `sv_mirror.reconcile_queue_v1` (SPEC §11-8 pre-enable catch-up gate)."""
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -602,13 +619,10 @@ def _pg_count_pending_reconcile_queue(pg_dsn: str) -> int:
             return int(cur.fetchone()[0])
 
 
-def _pg_count_needs_weekend_reconcile_queue(pg_dsn: str) -> int:
+def _pg_count_needs_weekend_reconcile_queue(pg_dsn: PgTarget) -> int:
     """K3 (SPEC §14-2): Count `needs_weekend_reload` rows in PG `sv_mirror.reconcile_queue_v1`."""
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -627,23 +641,20 @@ def _pg_count_needs_weekend_reconcile_queue(pg_dsn: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# PG Helper Queries (DSN gated via grl.validate_safe_pg_dsn; lazy psycopg import)
+# PG Helper Queries (formal PgConnSpec or DSN gated via grl.validate_safe_pg_dsn)
 # ---------------------------------------------------------------------------
-def _pg_query_prior_activation_signals(pg_dsn: str) -> dict[str, Any]:
+def _pg_query_prior_activation_signals(pg_dsn: PgTarget) -> dict[str, Any]:
     """F1 (SPEC §15-4): Detect whether PG has prior non-canary flushes or prior enable history.
 
     Used to detect implicit kills (KV == `d1_only` with no `__kill_switch__` row in PG — e.g. PG
     was down during `kill` or KV was manually flipped to `d1_only`) so direct `enable` is blocked
     and `--post-kill` is allowed and backfills `__kill_switch__`.
     """
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     non_canary_applied = 0
     has_prior_enable_in_pg = False
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
 
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -683,18 +694,15 @@ def _pg_query_prior_activation_signals(pg_dsn: str) -> dict[str, Any]:
 
 
 def _pg_record_enable_event(
-    pg_dsn: str,
+    pg_dsn: PgTarget,
     *,
     enabled_at: str,
     release_ref: str,
     initial_activation: bool,
 ) -> bool:
     """F1 (SPEC §15-4): Record `__enable__` event in PG `sv_mirror.parity_runs_v1` so future implicit kills are always detected."""
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -736,16 +744,13 @@ def _pg_record_enable_event(
 
 
 def _pg_query_receipt_and_kill_history(
-    pg_dsn: str,
+    pg_dsn: PgTarget,
 ) -> tuple[dt.datetime | None, dict[str, Any] | None, dict[str, dict[str, Any]], int, int]:
     """Query PG `sv_mirror` for kill history, receipts by run_id, applied_flush_v1 count, and kill row count.
 
     Filters `parity_runs_v1` to `table_name IN ('__gap_reload__', '__reconcile__', '__kill_switch__')`
     so daily parity rows are never scanned (CR r1 suggestion #2).
     """
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     latest_kill: dt.datetime | None = None
     latest_receipt: dict[str, Any] | None = None
     latest_receipt_ts: dt.datetime | None = None
@@ -754,7 +759,7 @@ def _pg_query_receipt_and_kill_history(
     kill_row_count = 0
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
 
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -833,18 +838,15 @@ def _pg_query_receipt_and_kill_history(
     return latest_kill, latest_receipt, receipts_by_run_id, applied_flush_count, kill_row_count
 
 
-def _pg_query_active_reload_pending(pg_dsn: str) -> dict[str, Any] | None:
+def _pg_query_active_reload_pending(pg_dsn: PgTarget) -> dict[str, Any] | None:
     """K1 (SPEC §13-3): Return active `reload_pending` marker from PG `sv_mirror.parity_runs_v1`, or None."""
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
     latest_pending: dict[str, Any] | None = None
     latest_pending_ts: dt.datetime | None = None
     latest_cleared_ts: dt.datetime | None = None
     latest_kill_ts: dt.datetime | None = None
 
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -903,18 +905,15 @@ def _pg_query_active_reload_pending(pg_dsn: str) -> dict[str, Any] | None:
 
 
 def _pg_record_reload_pending(
-    pg_dsn: str,
+    pg_dsn: PgTarget,
     *,
     enable_at: str,
     last_kill_at: str | None,
     release_ref: str,
 ) -> str:
     """K1 (SPEC §13-3): Persist `reload_pending` marker in PG `sv_mirror.parity_runs_v1`."""
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -959,7 +958,7 @@ def _pg_record_reload_pending(
 
 
 def _pg_clear_reload_pending(
-    pg_dsn: str,
+    pg_dsn: PgTarget,
     *,
     cleared_at: str,
     enable_at: str,
@@ -967,11 +966,8 @@ def _pg_clear_reload_pending(
     release_ref: str,
 ) -> str:
     """K1 (SPEC §13-3): Clear active `reload_pending` marker in PG `sv_mirror.parity_runs_v1` after verified gap_reload."""
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             run_id = f"post-kill-cleared-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
             cur.execute(
@@ -1004,13 +1000,10 @@ def _pg_clear_reload_pending(
     return run_id
 
 
-def _pg_record_kill_event(pg_dsn: str, *, killed_at: str, release_ref: str, reason: str) -> bool:
+def _pg_record_kill_event(pg_dsn: PgTarget, *, killed_at: str, release_ref: str, reason: str) -> bool:
     """F4b: Persist `__kill_switch__` event in PG `sv_mirror.parity_runs_v1` (fail-closed if table absent)."""
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -1054,16 +1047,13 @@ def _pg_record_kill_event(pg_dsn: str, *, killed_at: str, release_ref: str, reas
 
 
 def _pg_readback_applied_flush(
-    pg_dsn: str,
+    pg_dsn: PgTarget,
     *,
     flush_id: str | None = None,
     exclude_canary: bool = False,
 ) -> dict[str, Any]:
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             if flush_id is not None:
                 cur.execute(
@@ -1081,12 +1071,9 @@ def _pg_readback_applied_flush(
             return {"flush_id": flush_id, "exact_count": exact_count, "total_applied_flushes": total_count}
 
 
-def _pg_insert_local_canary(pg_dsn: str, *, flush_id: str, applied_at: str) -> None:
-    grl.validate_safe_pg_dsn(pg_dsn)
-    import psycopg  # type: ignore
-
+def _pg_insert_local_canary(pg_dsn: PgTarget, *, flush_id: str, applied_at: str) -> None:
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
-    with psycopg.connect(pg_dsn) as conn:
+    with _open_pg_conn(pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
@@ -2143,7 +2130,7 @@ def cmd_readback(
 def cmd_canary(
     *,
     kv: KVStore,
-    pg_dsn: str,
+    pg_dsn: PgTarget,
     ops_outbox: OpsOutboxStore | None = None,
     apply_url: str | None = None,
     hmac_key: str | None = None,
@@ -2154,7 +2141,7 @@ def cmd_canary(
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
     """Send a signed canary flush (via S1-3 `pg_mirror.mac.sign_request`, F8) and verify applied_flush_v1==1 & outbox==0."""
-    grl.validate_safe_pg_dsn(pg_dsn)
+    _validate_pg_target(pg_dsn)
 
     rb = parse_routing_value(kv.get_json(ROUTING_KV_KEY))
     if rb["effective_mode"] != MODE_DUAL_WRITE:
@@ -2369,6 +2356,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--kv-file", type=Path, default=None, help="Local JSON KV store file (local drill/test mode).")
         p.add_argument("--state-file", type=Path, default=None, help="Local JSON ledger file tracking kill/enable events.")
         p.add_argument("--ops-sqlite", type=Path, default=None, help="Local SQLite ops outbox DB path (local mode ONLY).")
+        fpc.add_formal_target_args(p)
 
     p_en = sub.add_parser("enable", help="Flip db:routing:v1:learning to dual_write_read_d1 (REQUIRES PG_DSN + full-coverage gap_reload receipt).")
     _add_common(p_en)
@@ -2435,9 +2423,24 @@ def main(argv: list[str] | None = None) -> int:
     p_qc.add_argument("--identities", type=Path, default=None, help="Optional path to gcp-runtime-identities.json for job name verification.")
     p_qc.add_argument("--region", default=DEFAULT_CLOUD_RUN_REGION, help="Cloud Run region (default: asia-east1).")
     p_qc.add_argument("--out", type=Path, default=None, help="Optional output path to write signed quiesce-check receipt JSON.")
+    fpc.add_formal_target_args(p_qc)
 
     args = parser.parse_args(argv)
-    pg_dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
+    pg_dsn_str = ""
+    pg_target: PgTarget | None = None
+    secret_values: tuple[str, ...] = ()
+    try:
+        if fpc.has_any_formal_flag(args):
+            pg_spec = fpc.resolve_cli_pg_target(args, require_connection=True)
+            assert pg_spec is not None
+            pg_target = pg_spec
+            secret_values = pg_spec.secrets
+        else:
+            pg_dsn_str = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
+            pg_target = pg_dsn_str or None
+    except RuntimeError as exc:
+        sys.stderr.write(f"ACTIVATE_FAILED: {fpc.sanitize_error_text(str(exc), dsn=pg_dsn_str, secrets=secret_values)}\n")
+        return EXIT_REFUSED
 
     try:
         if args.command == "enable":
@@ -2447,15 +2450,22 @@ def main(argv: list[str] | None = None) -> int:
             ledger = FileStateLedger(args.state_file) if args.state_file else None
             lschema = json.loads(args.logical_schema.read_text(encoding="utf-8"))
             excl = json.loads(args.exclusions.read_text(encoding="utf-8")) if (args.exclusions and args.exclusions.is_file()) else None
-            use_dsn = pg_dsn or None
+            use_target = pg_target
             # CR r3 Suggestion #3: Live enable (non---post-kill) MUST ALWAYS inspect ops outbox (never silently default to 0)!
             require_ops = bool(args.run_catchup) or (is_live and not args.post_kill)
             ops = _build_ops_outbox(args, required=require_ops, local_mode=not is_live)
             catchup_runner = None
             if args.run_catchup:
-                if not use_dsn or ops is None:
-                    raise ReceiptGateError("REFUSED: --run-catchup requires PG_DSN and ops outbox store")
-                catchup_runner = grl.build_production_catchup_runner(dsn=use_dsn, ops_store=ops)
+                if use_target is None or ops is None:
+                    raise ReceiptGateError("REFUSED: --run-catchup requires PG connection and ops outbox store")
+                if isinstance(use_target, fpc.PgConnSpec):
+                    catchup_runner = grl.build_production_catchup_runner(
+                        dsn="",
+                        connect_kwargs=use_target.connect_kwargs,
+                        ops_store=ops,
+                    )
+                else:
+                    catchup_runner = grl.build_production_catchup_runner(dsn=use_target, ops_store=ops)
             res = cmd_enable(
                 kv=kv,
                 release_ref=args.release_ref,
@@ -2463,7 +2473,7 @@ def main(argv: list[str] | None = None) -> int:
                 exclusions=excl,
                 receipt_path=args.receipt,
                 ledger=ledger,
-                pg_dsn=use_dsn,
+                pg_dsn=use_target,  # type: ignore[arg-type]
                 ops_outbox=ops,
                 catchup_runner=catchup_runner,
                 explicit_last_kill_at=args.last_kill_at,
@@ -2484,43 +2494,42 @@ def main(argv: list[str] | None = None) -> int:
                 release_ref=args.release_ref,
                 reason=args.reason,
                 ledger=ledger,
-                pg_dsn=pg_dsn or None,
+                pg_dsn=pg_target,  # type: ignore[arg-type]
                 require_pg_record=(is_live or not args.allow_no_pg_for_local_test),
             )
         elif args.command == "drain":
             kv, is_live = _build_kv(args)
-            use_dsn = pg_dsn if (args.check_pg and pg_dsn) else None
+            use_target = pg_target if (args.check_pg and pg_target is not None) else None
             res = cmd_drain(
                 kv=kv,
                 seconds=args.seconds,
                 observe_seconds=args.observe_seconds,
                 expect_mode=args.expect_mode,
                 is_live_kv=is_live,
-                pg_dsn=use_dsn,
+                pg_dsn=use_target,  # type: ignore[arg-type]
             )
         elif args.command == "readback":
             kv, is_live = _build_kv(args)
             ops = _build_ops_outbox(args, required=False, local_mode=not is_live)
-            if args.check_pg and not pg_dsn:
-                raise ActivateError("REFUSED: --check-pg requires PG_DSN or CLOUDSQL_TEST_PG_DSN")
-            # N2 (§11-7): Whenever PG_DSN / CLOUDSQL_TEST_PG_DSN is set, always verify 0 lingering capture triggers!
-            use_dsn = pg_dsn or None
+            if args.check_pg and pg_target is None:
+                raise ActivateError("REFUSED: --check-pg requires PG_DSN / CLOUDSQL_TEST_PG_DSN or --formal-target")
+            # N2 (§11-7): Whenever PG connection is configured, always verify 0 lingering capture triggers!
             res = cmd_readback(
                 kv=kv,
                 expect_mode=args.expect_mode,
-                pg_dsn=use_dsn,
+                pg_dsn=pg_target,  # type: ignore[arg-type]
                 ops_outbox=ops,
             )
         elif args.command == "canary":
             kv, is_live = _build_kv(args)
             if (is_live or not args.local_canary_apply) and not args.execute:
                 raise ActivateError("REFUSED: Live canary requires --execute")
-            if not pg_dsn:
-                raise ActivateError("REFUSED: PG_DSN or CLOUDSQL_TEST_PG_DSN is required for canary readback")
+            if pg_target is None:
+                raise ActivateError("REFUSED: PG_DSN / CLOUDSQL_TEST_PG_DSN or --formal-target is required for canary readback")
             ops = _build_ops_outbox(args, required=False, local_mode=not is_live)
             res = cmd_canary(
                 kv=kv,
-                pg_dsn=pg_dsn,
+                pg_dsn=pg_target,
                 ops_outbox=ops,
                 apply_url=args.apply_url,
                 local_canary_apply=args.local_canary_apply,
@@ -2555,20 +2564,22 @@ def main(argv: list[str] | None = None) -> int:
                 inventory_path=args.inventory,
                 identities_path=args.identities,
                 enable_at=args.enable_at,
-                pg_dsn=pg_dsn or None,
+                pg_dsn=pg_target,  # type: ignore[arg-type]
                 region=args.region,
                 out_path=args.out,
             )
         else:  # pragma: no cover
             raise ActivateError(f"Unknown command {args.command!r}")
     except (ActivateError, grl.GapReloadError) as exc:
-        sys.stderr.write(f"ACTIVATE_FAILED: {lpd.sanitize_error_text(str(exc), pg_dsn)}\n")
+        sys.stderr.write(f"ACTIVATE_FAILED: {fpc.sanitize_error_text(str(exc), pg_dsn_str, secret_values)}\n")
         return exc.exit_code
     except Exception as exc:
-        sys.stderr.write(f"ACTIVATE_FAILED: {lpd.format_safe_pg_error(exc, dsn=pg_dsn)}\n")
+        sys.stderr.write(f"ACTIVATE_FAILED: {fpc.format_safe_pg_error(exc, dsn=pg_dsn_str, secrets=secret_values)}\n")
         return EXIT_ERROR
+    finally:
+        pg_target = None
 
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    print(json.dumps(fpc.redact_json_obj(res, dsn=pg_dsn_str, secrets=secret_values), indent=2, ensure_ascii=False))
     return EXIT_OK
 
 

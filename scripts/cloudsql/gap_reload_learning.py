@@ -85,6 +85,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import export_d1_domain as edd  # noqa: E402
+import formal_pg_conn as fpc  # noqa: E402
 import load_pg_domain as lpd  # noqa: E402
 
 RECEIPT_SCHEMA_VERSION = "stockvision-pg-mirror-receipt-v1"
@@ -666,8 +667,9 @@ def assert_no_lingering_capture_triggers(
 
 
 def cleanup_capture_triggers(
-    dsn: str,
+    dsn: str = "",
     *,
+    connect_kwargs: dict[str, Any] | None = None,
     schema_name: str = "learning",
     require_sslrootcert_exists: bool = False,
     env: dict[str, str] | None = None,
@@ -678,15 +680,31 @@ def cleanup_capture_triggers(
     running `--cleanup-capture` while a `gap_reload_learning.py` run is active exits 2 without
     dropping live capture triggers.
     """
-    validate_safe_pg_dsn(dsn, env=env, require_sslrootcert_exists=require_sslrootcert_exists)
+    formal_ck: dict[str, Any] | None = None
+    if connect_kwargs is not None:
+        if (dsn or "").strip():
+            err = DsnSecurityError("REFUSED: cannot combine formal connect_kwargs with a PG DSN")
+            raise err
+        try:
+            fpc.assert_formal_env_clean(env)
+            formal_ck = fpc.validate_formal_connect_kwargs(connect_kwargs)
+        except RuntimeError as exc:
+            raise DsnSecurityError(str(exc)) from None
+    else:
+        validate_safe_pg_dsn(dsn, env=env, require_sslrootcert_exists=require_sslrootcert_exists)
     q_schema = _safe_ident(schema_name)
 
     import psycopg  # type: ignore
 
+    def _open_conn(*, autocommit: bool = False) -> Any:
+        if formal_ck is not None:
+            return psycopg.connect(**formal_ck, autocommit=autocommit)
+        return psycopg.connect(dsn, autocommit=autocommit)
+
     lock_conn = None
     lock_held = False
     try:
-        lock_conn = psycopg.connect(dsn, autocommit=True)
+        lock_conn = _open_conn(autocommit=True)
         with lock_conn.cursor() as lcur:
             lcur.execute("SELECT pg_try_advisory_lock(%s)", (GAP_RELOAD_ADVISORY_LOCK_KEY,))
             lrow = lcur.fetchone()
@@ -700,7 +718,7 @@ def cleanup_capture_triggers(
             err.exit_code = EXIT_REFUSED
             raise err
 
-        with psycopg.connect(dsn) as conn:
+        with _open_conn() as conn:
             found = find_lingering_capture_objects(conn, schema=schema_name)
             dropped_triggers: list[dict[str, str]] = []
             dropped_functions: list[str] = []
@@ -1026,7 +1044,8 @@ def build_ops_outbox_store(
 
 def build_production_catchup_runner(
     *,
-    dsn: str,
+    dsn: str = "",
+    connect_kwargs: dict[str, Any] | None = None,
     ops_store: OutboxStoreProtocol,
     source_sqlite: Path | None = None,
     schema_name: str = "learning",
@@ -1042,7 +1061,16 @@ def build_production_catchup_runner(
     `5810014` on its dedicated lock connection per SPEC §13-5), set `skip_advisory_lock=True`
     so the tail pass executes under the already-held lock without self-skipping.
     """
-    validate_safe_pg_dsn(dsn)
+    formal_ck: dict[str, Any] | None = None
+    if connect_kwargs is not None:
+        if (dsn or "").strip():
+            raise DsnSecurityError("REFUSED: cannot combine formal connect_kwargs with a PG DSN")
+        try:
+            formal_ck = fpc.validate_formal_connect_kwargs(connect_kwargs)
+        except RuntimeError as exc:
+            raise DsnSecurityError(str(exc)) from None
+    else:
+        validate_safe_pg_dsn(dsn)
     pg_catchup = _load_pg_mirror_catchup()
     pg_mac = _load_pg_mirror_mac()
     pg_d1_reader = _load_pg_mirror_d1_reader()
@@ -1061,12 +1089,17 @@ def build_production_catchup_runner(
         else:
             learning_reader = pg_d1_reader.RemoteLearningD1Reader()
 
-        pg_conn = psycopg.connect(dsn)
+        def _connect_pg() -> Any:
+            if formal_ck is not None:
+                return psycopg.connect(**formal_ck)
+            return psycopg.connect(dsn)
+
+        pg_conn = _connect_pg()
         try:
             extra_deps: dict[str, Any] = {
                 "outbox_store": ops_store,
                 "pg_conn": pg_conn,
-                "apply_conn_factory": lambda: psycopg.connect(dsn),
+                "apply_conn_factory": _connect_pg,
                 "hmac_keys": resolved_keys,
                 "learning_reader": learning_reader,
                 "learning_schema": schema_name,
@@ -2686,7 +2719,8 @@ def _record_receipt_in_pg(conn: Any, receipt: dict[str, Any]) -> bool:
 
 def run_gap_reload(
     *,
-    dsn: str,
+    dsn: str = "",
+    connect_kwargs: dict[str, Any] | None = None,
     logical_schema: dict[str, Any],
     source: SourceQueryBackend,
     work_dir: Path,
@@ -2699,6 +2733,7 @@ def run_gap_reload(
     formal_target: bool = False,
     formal_instance: str | None = None,
     formal_db: str | None = None,
+    formal_proxy_port: int | None = None,
     allow_repo_schema: bool = False,
     local_mode: bool = False,
     db_name: str = "stockvision-learning-db",
@@ -2721,28 +2756,56 @@ def run_gap_reload(
 ) -> dict[str, Any]:
     """Execute race-free FK-grouped gap reload with real PG dirty-capture, N1 cross-group tracking & L0 verify."""
     # 1. Fail-closed safety guards BEFORE importing psycopg or touching any DB!
-    dsn_info = validate_safe_pg_dsn(
-        dsn,
-        env=env,
-        require_sslrootcert_exists=require_sslrootcert_exists,
-    )
-    if formal_target:
-        # Card #932: the formal instance is reachable only through a local cloud-sql-proxy listener.
-        if dsn_info["transport"] != "localhost_proxy":
-            raise GapReloadError("REFUSED: --formal-target requires a local cloud-sql-proxy DSN (127.0.0.1:<port>)")
-        lpd.assert_formal_target_args(formal_instance, formal_db, formal_proxy_port_from_dsn(dsn))
+    formal_ck: dict[str, Any] | None = None
+    secret_values: tuple[str, ...] = ()
+    if connect_kwargs is not None:
+        if not formal_target:
+            raise DsnSecurityError("REFUSED: connect_kwargs are only accepted in --formal-target mode")
+        if (dsn or "").strip():
+            raise DsnSecurityError("REFUSED: --formal-target cannot be combined with a PG DSN")
+        try:
+            fpc.assert_formal_env_clean(env)
+            formal_ck = fpc.validate_formal_connect_kwargs(connect_kwargs)
+            port_to_check = formal_proxy_port if formal_proxy_port is not None else formal_ck["port"]
+            lpd.assert_formal_target_args(formal_instance, formal_db, port_to_check)
+            if formal_proxy_port is not None and formal_proxy_port != formal_ck["port"]:
+                raise RuntimeError("REFUSED: formal_proxy_port mismatches connect_kwargs port")
+        except RuntimeError as exc:
+            raise DsnSecurityError(str(exc)) from None
         if allow_repo_schema:
             raise GapReloadError("REFUSED: --allow-repo-schema is forbidden in --formal-target mode")
-        if dsn_info["dbname"] and dsn_info["dbname"] != lpd.FORMAL_DB_ALLOWLIST:
-            raise GapReloadError(
-                f"REFUSED: --formal-target DSN dbname={dsn_info['dbname']!r} != {lpd.FORMAL_DB_ALLOWLIST!r}"
-            )
+        secret_values = (str(formal_ck["password"]),)
+        dsn_info: dict[str, Any] = {
+            "transport": "localhost_proxy",
+            "dbname": formal_ck["dbname"],
+            "sslmode": "local",
+            "has_sslrootcert": False,
+        }
     else:
-        if "test" not in (dsn_info["dbname"] or "").lower():
-            raise GapReloadError(
-                f"REFUSED: Non-formal target database {dsn_info['dbname']!r} (transport={dsn_info['transport']}) "
-                "must contain 'test' (pass --formal-target for stockvision formal DB)"
-            )
+        if formal_target and formal_proxy_port is not None and (dsn or "").strip():
+            raise DsnSecurityError("REFUSED: --formal-target/--formal-proxy-port cannot be combined with a PG DSN")
+        dsn_info = validate_safe_pg_dsn(
+            dsn,
+            env=env,
+            require_sslrootcert_exists=require_sslrootcert_exists,
+        )
+        if formal_target:
+            # Card #932: the formal instance is reachable only through a local cloud-sql-proxy listener.
+            if dsn_info["transport"] != "localhost_proxy":
+                raise GapReloadError("REFUSED: --formal-target requires a local cloud-sql-proxy DSN (127.0.0.1:<port>)")
+            lpd.assert_formal_target_args(formal_instance, formal_db, formal_proxy_port_from_dsn(dsn))
+            if allow_repo_schema:
+                raise GapReloadError("REFUSED: --allow-repo-schema is forbidden in --formal-target mode")
+            if dsn_info["dbname"] and dsn_info["dbname"] != lpd.FORMAL_DB_ALLOWLIST:
+                raise GapReloadError(
+                    f"REFUSED: --formal-target DSN dbname={dsn_info['dbname']!r} != {lpd.FORMAL_DB_ALLOWLIST!r}"
+                )
+        else:
+            if "test" not in (dsn_info["dbname"] or "").lower():
+                raise GapReloadError(
+                    f"REFUSED: Non-formal target database {dsn_info['dbname']!r} (transport={dsn_info['transport']}) "
+                    "must contain 'test' (pass --formal-target for stockvision formal DB)"
+                )
 
     # F5: Enforce positive non-None rows_read budget in production mode!
     if max_rows_read_budget is not None and max_rows_read_budget <= 0:
@@ -2824,7 +2887,7 @@ def run_gap_reload(
     lock_conn = None
     lock_held = False
     try:
-        lock_conn = psycopg.connect(dsn, autocommit=True)
+        lock_conn = psycopg.connect(**formal_ck, autocommit=True) if formal_ck is not None else psycopg.connect(dsn, autocommit=True)
         with lock_conn.cursor() as lcur:
             lcur.execute("SELECT pg_try_advisory_lock(%s)", (GAP_RELOAD_ADVISORY_LOCK_KEY,))
             lrow = lcur.fetchone()
@@ -2837,7 +2900,8 @@ def run_gap_reload(
             err.exit_code = EXIT_REFUSED
             raise err
 
-        with psycopg.connect(dsn) as conn:
+        conn_cm = psycopg.connect(**formal_ck) if formal_ck is not None else psycopg.connect(dsn)
+        with conn_cm as conn:
             with conn.cursor() as cur:
                 if formal_target:
                     cur.execute("SELECT current_database()")
@@ -3096,7 +3160,7 @@ def run_gap_reload(
     except GapReloadError:
         raise
     except Exception as exc:
-        raise GapReloadError(lpd.format_safe_pg_error(exc, dsn=dsn)) from None
+        raise GapReloadError(lpd.format_safe_pg_error(exc, dsn=dsn, secrets=secret_values)) from None
     finally:
         if lock_conn is not None:
             if lock_held:
@@ -3158,9 +3222,7 @@ def main(argv: list[str] | None = None) -> int:
         help="K2 (SPEC §14-1): Path to `pg_mirror_activate.py quiesce-check` receipt JSON (mandatory in post-kill mode).",
     )
     parser.add_argument("--allow-repo-schema", action="store_true")
-    parser.add_argument("--formal-target", action="store_true")
-    parser.add_argument("--formal-instance", default=None)
-    parser.add_argument("--formal-db", default=None)
+    fpc.add_formal_target_args(parser)
     parser.add_argument("--out", type=Path, default=None, help="Output structured receipt JSON path.")
     args = parser.parse_args(argv)
 
@@ -3168,24 +3230,46 @@ def main(argv: list[str] | None = None) -> int:
     if not args.cleanup_capture and args.out is not None and args.out.exists():
         args.out.unlink()
 
-    dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
-    try:
-        validate_safe_pg_dsn(dsn, require_sslrootcert_exists=True)
-    except DsnSecurityError as exc:
-        sys.stderr.write(f"GAP_RELOAD_REFUSED: {lpd.sanitize_error_text(str(exc), dsn)}\n")
-        return exc.exit_code
+    dsn = ""
+    formal_connect_kwargs: dict[str, Any] | None = None
+    secret_values: tuple[str, ...] = ()
+    if fpc.has_any_formal_flag(args):
+        try:
+            pg_spec = fpc.resolve_cli_pg_target(args, require_connection=True)
+            assert pg_spec is not None and pg_spec.connect_kwargs is not None
+            formal_connect_kwargs = pg_spec.connect_kwargs
+            secret_values = pg_spec.secrets
+        except RuntimeError as exc:
+            sys.stderr.write(f"GAP_RELOAD_REFUSED: {fpc.sanitize_error_text(str(exc), secrets=secret_values)}\n")
+            return EXIT_REFUSED
+    else:
+        dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
+        try:
+            validate_safe_pg_dsn(dsn, require_sslrootcert_exists=True)
+        except DsnSecurityError as exc:
+            sys.stderr.write(f"GAP_RELOAD_REFUSED: {lpd.sanitize_error_text(str(exc), dsn)}\n")
+            return exc.exit_code
 
     # N2 (§11-7): Emergency cleanup subcommand (does not require --logical-schema / --work-dir / --out)
     if args.cleanup_capture:
         try:
-            res = cleanup_capture_triggers(dsn, schema_name=args.schema_name, require_sslrootcert_exists=True)
+            res = cleanup_capture_triggers(
+                dsn=dsn,
+                connect_kwargs=formal_connect_kwargs,
+                schema_name=args.schema_name,
+                require_sslrootcert_exists=True,
+            )
         except GapReloadError as exc:
-            sys.stderr.write(f"CLEANUP_CAPTURE_FAILED: {lpd.sanitize_error_text(str(exc), dsn)}\n")
+            sys.stderr.write(
+                f"CLEANUP_CAPTURE_FAILED: {lpd.sanitize_error_text(str(exc), dsn, secret_values)}\n"
+            )
             return exc.exit_code
         except Exception as exc:
-            sys.stderr.write(f"CLEANUP_CAPTURE_FAILED: {lpd.format_safe_pg_error(exc, dsn=dsn)}\n")
+            sys.stderr.write(
+                f"CLEANUP_CAPTURE_FAILED: {lpd.format_safe_pg_error(exc, dsn=dsn, secrets=secret_values)}\n"
+            )
             return EXIT_ERROR
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(json.dumps(fpc.redact_json_obj(res, dsn=dsn, secrets=secret_values), indent=2, ensure_ascii=False))
         return EXIT_OK
 
     # Normal gap reload mode requires --logical-schema, --work-dir, --out
@@ -3240,6 +3324,7 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     catchup_runner = build_production_catchup_runner(
                         dsn=dsn,
+                        connect_kwargs=formal_connect_kwargs,
                         ops_store=ops_store,
                         source_sqlite=args.source_sqlite,
                         schema_name=args.schema_name,
@@ -3267,6 +3352,7 @@ def main(argv: list[str] | None = None) -> int:
             # N4 / SPEC §11-8 / §13-5: Production CLI ALWAYS wires #748 pg_mirror.catchup.run (under our held lock 5810014)!
             catchup_runner = build_production_catchup_runner(
                 dsn=dsn,
+                connect_kwargs=formal_connect_kwargs,
                 ops_store=ops_store,
                 source_sqlite=None,
                 schema_name=args.schema_name,
@@ -3275,6 +3361,7 @@ def main(argv: list[str] | None = None) -> int:
 
         receipt = run_gap_reload(
             dsn=dsn,
+            connect_kwargs=formal_connect_kwargs,
             logical_schema=logical_schema,
             source=source,
             work_dir=args.work_dir,
@@ -3287,6 +3374,7 @@ def main(argv: list[str] | None = None) -> int:
             formal_target=args.formal_target,
             formal_instance=args.formal_instance,
             formal_db=args.formal_db,
+            formal_proxy_port=args.formal_proxy_port,
             allow_repo_schema=args.allow_repo_schema,
             local_mode=local_mode,
             db_name=args.db_name,
@@ -3301,12 +3389,15 @@ def main(argv: list[str] | None = None) -> int:
             require_sslrootcert_exists=True,
         )
     except GapReloadError as exc:
-        sys.stderr.write(f"GAP_RELOAD_FAILED: {lpd.sanitize_error_text(str(exc), dsn)}\n")
+        sys.stderr.write(f"GAP_RELOAD_FAILED: {lpd.sanitize_error_text(str(exc), dsn, secret_values)}\n")
         return exc.exit_code
     except Exception as exc:
-        sys.stderr.write(f"GAP_RELOAD_FAILED: {lpd.format_safe_pg_error(exc, dsn=dsn)}\n")
+        sys.stderr.write(f"GAP_RELOAD_FAILED: {lpd.format_safe_pg_error(exc, dsn=dsn, secrets=secret_values)}\n")
         return EXIT_ERROR
+    finally:
+        formal_connect_kwargs = None
 
+    receipt = fpc.redact_json_obj(receipt, dsn=dsn, secrets=secret_values)
     lpd._atomic_write_report(args.out, receipt)
     if receipt["diff_count"] != 0 or receipt["status"] != "GAP_RELOAD_OK":
         sys.stderr.write(

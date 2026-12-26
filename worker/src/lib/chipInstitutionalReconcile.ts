@@ -310,6 +310,28 @@ async function defaultSendChipReconcileAlert(
 
 export const CHIP_RECONCILE_EVENT_DOMAIN = 'chip_institutional_reconcile_v1'
 
+// Card #955 Batch 955-b2: Additive PG-native SQL constants/builders (Phase 1 — not wired at runtime).
+export const PERSIST_CHIP_RECONCILE_EVENT_PG_SQL = `
+  INSERT INTO ops.observability_events (
+    event_id, date, severity, domain, source, status, title, summary, owner, evidence
+  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+`
+
+export const LOAD_CHIP_RECONCILE_PRICE_ROWS_PG_SQL =
+  'SELECT stock_id, volume FROM market.stock_prices WHERE date = $1'
+
+export const LOAD_CHIP_RECONCILE_CANONICAL_ROWS_PG_SQL =
+  'SELECT stock_id, foreign_net, trust_net, dealer_net FROM market.canonical_chip_daily WHERE date = $1'
+
+export const LOAD_CHIP_RECONCILE_STOCKS_PG_SQL =
+  'SELECT id, symbol FROM core.stocks'
+
+export function buildLoadChipReconcileReceiptsPgSql(dateCount: number): string {
+  if (dateCount < 1) throw new Error('dateCount must be >= 1')
+  const placeholders = Array.from({ length: dateCount }, (_, idx) => `$${idx + 2}`).join(',')
+  return `SELECT date, status, evidence FROM ops.observability_events WHERE domain = $1 AND date IN (${placeholders}) ORDER BY id DESC`
+}
+
 async function persistChipReconcileEvent(opsDb: D1Database, outcome: ChipReconcileOutcome, detail: Record<string, unknown>): Promise<void> {
   try {
     const severity = outcome.status === 'ok' ? 'ok' : outcome.status === 'retrying' ? 'info' : 'warn'

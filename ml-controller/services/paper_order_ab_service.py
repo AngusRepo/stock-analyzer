@@ -11,6 +11,48 @@ from services.model_ic_tracker import EXPERIMENTAL_SHADOW_MODELS
 MANAGED_MODELS = EXPERIMENTAL_SHADOW_MODELS
 
 
+# Card #955 Batch 955-b2: Additive PG-native SQL builder (Phase 1 — not wired at runtime).
+def build_load_paper_order_ab_by_model_pg_sql(managed_models: tuple[str, ...] | list[str] = MANAGED_MODELS) -> str:
+    managed_csv = ",".join(f"'{m}'" for m in managed_models)
+    challenger_csv = ",".join(f"'{m}::challenger'" for m in managed_models)
+    return (
+        "WITH paper_buys AS ("
+        " SELECT po.symbol, sv_compat.sqlite_date(po.created_at) AS order_date, COUNT(*)::bigint AS paper_buy_count"
+        " FROM paper.paper_orders po"
+        " WHERE po.side = 'buy'"
+        " AND COALESCE(po.source, '') IN ('auto_ml', 'manual', 'limit_intraday')"
+        " AND po.created_at >= sv_compat.sqlite_datetime(to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'), $1)"
+        " GROUP BY po.symbol, sv_compat.sqlite_date(po.created_at)"
+        "), scored AS ("
+        " SELECT pb.symbol, pb.order_date, pb.paper_buy_count, base.model_name,"
+        " base.direction_accuracy AS active_score, ch.direction_accuracy AS challenger_score,"
+        " base.actual_return_pct"
+        " FROM paper_buys pb"
+        " JOIN core.stocks s ON s.symbol = pb.symbol"
+        " JOIN learning.predictions base"
+        " ON base.stock_id = s.id"
+        f" AND base.model_name IN ({managed_csv})"
+        " AND sv_compat.sqlite_date(base.generated_at) <= pb.order_date"
+        " AND base.verified_at IS NOT NULL"
+        " AND base.actual_return_pct IS NOT NULL"
+        " JOIN learning.predictions ch"
+        " ON ch.stock_id = base.stock_id"
+        " AND ch.model_name = base.model_name || '::challenger'"
+        " AND sv_compat.sqlite_date(ch.generated_at) = sv_compat.sqlite_date(base.generated_at)"
+        " AND ch.verified_at IS NOT NULL"
+        " AND ch.actual_return_pct IS NOT NULL"
+        f" AND ch.model_name IN ({challenger_csv})"
+        " WHERE base.id = ("
+        " SELECT b2.id FROM learning.predictions b2"
+        " WHERE b2.stock_id = base.stock_id"
+        " AND b2.model_name = base.model_name"
+        " AND sv_compat.sqlite_date(b2.generated_at) <= pb.order_date"
+        " ORDER BY b2.generated_at DESC NULLS LAST, b2.id DESC LIMIT 1"
+        " )"
+        ") SELECT * FROM scored"
+    )
+
+
 def _as_float(value: Any) -> float | None:
     try:
         return float(value)

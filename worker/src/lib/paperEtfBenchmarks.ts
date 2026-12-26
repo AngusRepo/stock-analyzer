@@ -38,6 +38,33 @@ export const PAPER_ETF_BENCHMARK_SQL = (dateCount: number, stockCount: number) =
        ORDER BY d.date ASC, s.stock_id ASC
     `
 
+// Card #955 Batch 955-b2: Additive PG-native SQL builders (Phase 1 — not wired at runtime).
+export function buildPaperEtfBenchmarkPgSql(dateCount: number, stockCount: number): string {
+  if (dateCount < 1 || stockCount < 1) throw new Error('dateCount and stockCount must be >= 1')
+  const dateValues = Array.from({ length: dateCount }, (_, idx) => `($${idx + 1}::text)`).join(',')
+  const stockValues = Array.from({ length: stockCount }, (_, idx) => `($${dateCount + idx + 1}::bigint)`).join(',')
+  return `
+      WITH target_dates(date) AS (VALUES ${dateValues}),
+      target_stocks(stock_id) AS (VALUES ${stockValues})
+      SELECT d.date AS snapshot_date,
+             s.stock_id,
+             CASE WHEN sp.date IS NOT NULL THEN 1::bigint ELSE 0::bigint END AS has_row,
+             sp.adj_close
+        FROM target_dates d
+        CROSS JOIN target_stocks s
+        LEFT JOIN market.stock_prices sp
+          ON sp.stock_id = s.stock_id
+         AND sp.date = d.date
+       ORDER BY d.date ASC, s.stock_id ASC
+    `
+}
+
+export function buildPaperEtfBenchmarkIdentitiesPgSql(symbolCount: number): string {
+  if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 1}`).join(',')
+  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${placeholders})`
+}
+
 // Closure lookups. holiday:YYYY-MM-DD is the only source that also records ad-hoc closures (the
 // 2026-07-10 typhoon closure is there; market:twse_holiday_schedule:v2:2026 read 2026-11-26 holds
 // 0 dates), so it is read per day, but only for weekday rows where no benchmark has a price row

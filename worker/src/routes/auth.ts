@@ -8,6 +8,42 @@ const auth = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 const SCOPES  = 'openid email profile'
 const JWT_EXP = 60 * 60 * 24 * 7  // 7 天（原本 30 天風險過高）
 
+// Card #955 Batch 955-b2: Additive PG-native SQL constants + SPEC concurrency lock (Phase 1 — not wired at runtime).
+export const AUTH_USER_APPROVAL_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const AUTH_USER_APPROVAL_LOCK_PG_SQL =
+  'SELECT id, email, name, approval_status FROM core.users WHERE id = $1 FOR UPDATE'
+
+export const AUTH_FIND_USER_BY_GOOGLE_ID_PG_SQL =
+  'SELECT id, role, approval_status FROM core.users WHERE google_id = $1'
+
+export const AUTH_UPDATE_USER_LOGIN_PG_SQL =
+  "UPDATE core.users SET name = $1, avatar = $2, last_login = to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') WHERE id = $3"
+
+export const AUTH_INSERT_USER_RETURNING_ID_PG_SQL =
+  'INSERT INTO core.users (google_id, email, name, avatar, role, approval_status) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id'
+
+export const AUTH_GET_ME_BY_ID_PG_SQL =
+  'SELECT id, email, name, avatar, role, approval_status, created_at FROM core.users WHERE id = $1'
+
+export const AUTH_ADMIN_LIST_USERS_PG_SQL = `
+  SELECT id, email, name, avatar, role, approval_status, created_at, last_login
+    FROM core.users
+   ORDER BY CASE approval_status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
+            created_at DESC
+`
+
+export const AUTH_ADMIN_FIND_USER_FOR_APPROVE_PG_SQL =
+  'SELECT id, email, name, approval_status FROM core.users WHERE id = $1'
+
+export const AUTH_ADMIN_UPDATE_APPROVAL_STATUS_PG_SQL =
+  'UPDATE core.users SET approval_status = $1 WHERE id = $2'
+
+export const AUTH_ADMIN_FIND_USER_BY_ID_PG_SQL =
+  'SELECT id, email, name FROM core.users WHERE id = $1'
+
+export const AUTH_ADMIN_UPDATE_USER_ROLE_PG_SQL =
+  'UPDATE core.users SET role = $1 WHERE id = $2'
+
 // ─── HTML escape（防止 Google name 觸發 Email HTML injection）────────────────
 function escapeHtml(s: string): string {
   return s

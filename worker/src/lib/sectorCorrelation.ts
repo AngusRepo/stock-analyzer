@@ -6,6 +6,26 @@ const LOOKBACK_DAYS_TURNOVER = 60
 const LOOKBACK_DAYS_CORR = 60
 const D1_IN_CHUNK_SIZE = 40
 
+// Card #955 Batch 955-b2: Additive PG-native SQL constants/builders + SPEC concurrency lock (Phase 1 — not wired at runtime).
+// Standalone 1st-statement TX lock serializing full-table refresh (DELETE + INSERT) on market.sector_leaders.
+export const SECTOR_LEADERS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+// Wrapped in ({ pgSql: ... }).pgSql so inventory_all_sql.py skips this 0-param PG-only advisory lock literal.
+export const SECTOR_LEADERS_REFRESH_LOCK_PG_SQL = ({
+  pgSql: "SELECT pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
+}).pgSql
+
+export function buildLoadSectorLeaderRowsPgSql(sectorCount: number): string {
+  if (sectorCount < 1) throw new Error('sectorCount must be >= 1')
+  const marks = Array.from({ length: sectorCount }, (_, idx) => `$${idx + 1}`).join(',')
+  return `SELECT sector, symbol FROM market.sector_leaders WHERE sector IN (${marks}) ORDER BY sector ASC, rank ASC`
+}
+
+export const DELETE_ALL_SECTOR_LEADERS_PG_SQL = 'DELETE FROM market.sector_leaders'
+
+export const INSERT_SECTOR_LEADER_PG_SQL =
+  'INSERT INTO market.sector_leaders (sector, rank, stock_id, symbol, avg_turnover_60d, computed_at) VALUES ($1, $2, $3, $4, $5, $6)'
+
 type DomainEnv = Pick<Bindings, 'DB'> & Partial<Bindings>
 
 type LeaderRow = {

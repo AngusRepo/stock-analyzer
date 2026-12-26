@@ -4330,8 +4330,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT id, email, name, approval_status FROM core.users WHERE id = $1 FOR UPDATE",
+      "lock_rationale": "/admin/approve performs select-then-write checking approval_status === 'pending' before transitioning to approved/rejected; FOR UPDATE row lock on core.users(id) with 5s lock_timeout serializes concurrent admin decisions."
     },
     {
       "statement_key": "core:write:6292f05953273ed7",
@@ -4353,7 +4353,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row login metadata update scoped to PRIMARY KEY id."
     },
     {
       "statement_key": "core:write:8c049939c6e833be",
@@ -4375,7 +4375,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row user creation protected atomically by UNIQUE(google_id) and UNIQUE(email) constraints on core.users."
     },
     {
       "statement_key": "core:write:b7d5fea054c07b0b",
@@ -4397,7 +4397,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row role update scoped to PRIMARY KEY id."
     },
     {
       "statement_key": "core:write:df1e5372aba71e3c",
@@ -4418,8 +4418,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT id, email, name, approval_status FROM core.users WHERE id = $1 FOR UPDATE",
+      "lock_rationale": "/admin/approve performs select-then-write checking approval_status === 'pending' before transitioning to approved/rejected; FOR UPDATE row lock on core.users(id) with 5s lock_timeout serializes concurrent admin decisions."
     },
     {
       "statement_key": "core:read:883e7a261ca44676",
@@ -4730,7 +4730,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent per-user mark-as-read predicate inspecting only each target row's own (user_id, is_read) columns."
     },
     {
       "statement_key": "core:write:906f475d011174d0",
@@ -4752,7 +4752,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Append-only chat message insert; PG FK REFERENCES core.chat_sessions(id) ON DELETE CASCADE acquires FOR KEY SHARE automatically against concurrent session delete."
     },
     {
       "statement_key": "core:write:a74ad1012fc76a18",
@@ -4774,7 +4774,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row timestamp touch scoped to PRIMARY KEY id."
     },
     {
       "statement_key": "core:write:ade1068d35b758d3",
@@ -4796,7 +4796,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row chat session creation with surrogate PRIMARY KEY id."
     },
     {
       "statement_key": "core:write:af7f1f4825f1e579",
@@ -4818,7 +4818,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row delete scoped to PRIMARY KEY id (cascades to own chat_messages via FK)."
     },
     {
       "statement_key": "core:read:40f2d17f5df47464",
@@ -4996,7 +4996,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row delete scoped to UNIQUE(user_id, stock_id)."
     },
     {
       "statement_key": "core:write:94e6a7127601766c",
@@ -5018,7 +5018,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row idempotent insert keyed on UNIQUE(user_id, stock_id) via ON CONFLICT (user_id, stock_id) DO NOTHING."
     },
     {
       "statement_key": "core:write:9c282120a1e787df",
@@ -5039,8 +5039,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1::text, 0))",
+      "lock_rationale": "alerts.post checks SELECT COUNT(*) active alert_rules < 20 per user_id before INSERT; per-user advisory xact lock with 5s lock_timeout prevents concurrent READ COMMITTED quota overflow."
     },
     {
       "statement_key": "core:write:c6d04793923d2c7e",
@@ -5062,7 +5062,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row soft-deactivate scoped to PRIMARY KEY id and owning user_id."
     },
     {
       "statement_key": "core:write:fa234be44d88dc5f",
@@ -5084,7 +5084,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row upsert keyed on UNIQUE(user_id, stock_id) via ON CONFLICT (user_id, stock_id) DO UPDATE."
     },
     {
       "statement_key": "core:read:313b001f7af3502c",
@@ -30999,7 +30999,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Append-only manual prediction insert with surrogate PRIMARY KEY id; inspects no other rows."
     },
     {
       "statement_key": "learning:read:76eedeb11a86ca26",
@@ -40355,8 +40355,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
+      "lock_rationale": "computeSectorLeaders performs a full-table wipe (DELETE) + batched INSERT refresh on market.sector_leaders; serialized with 64-bit advisory xact lock ('market:sector_leaders:refresh') under 5s lock_timeout."
     },
     {
       "statement_key": "market:write:77f7dd1b9ea68b5c",
@@ -40377,8 +40377,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
+      "lock_rationale": "Paired with DELETE FROM market.sector_leaders inside the same computeSectorLeaders transaction under SECTOR_LEADERS_REFRESH_LOCK_PG_SQL and 5s lock_timeout."
     },
     {
       "statement_key": "market:read:50f262bbd9efdea5",
@@ -51405,7 +51405,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Append-only observability receipt insert with surrogate PRIMARY KEY id; inspects no other rows."
     },
     {
       "statement_key": "ops:write:eb0a5a73696691bd",

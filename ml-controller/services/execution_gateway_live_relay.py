@@ -137,9 +137,25 @@ def relay_execution_live_status(
             headers=_headers(identity_token, service_token),
             timeout=2.5,
         )
-        payload = response.json()
-        if int(response.status_code) != 200:
-            return {"status": "error", "reason": f"execution_gateway_status_http_{response.status_code}"}
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+        code = int(response.status_code)
+        if code != 200:
+            detail = ""
+            if isinstance(payload, Mapping):
+                detail = str(payload.get("detail") or payload.get("reason") or payload.get("message") or "").strip()
+            else:
+                detail = str(getattr(response, "text", "") or "").strip()
+            out: dict[str, Any] = {
+                "status": "error",
+                "reason": f"execution_gateway_status_http_{code}",
+                "http_status": code,
+            }
+            if detail:
+                out["detail"] = detail[:300]
+            return out
         return dict(payload) if isinstance(payload, Mapping) else {"status": "unknown", "reason": "execution_gateway_status_invalid"}
     except Exception as exc:
         return {"status": "unknown", "reason": "execution_gateway_status_unavailable", "error_type": exc.__class__.__name__}

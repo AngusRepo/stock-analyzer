@@ -54,6 +54,8 @@ class BrokerExecutionRepository(Protocol):
     def intent_lifecycle(self, idempotency_key: str) -> dict[str, Any] | None: ...
     def daily_side_order_count(self, trade_date: str, side: str) -> int: ...
     def open_sell_shares(self, trade_date: str, symbol: str, *, exclude_key: str) -> int: ...
+    def system_position_ledger(self, symbol: str, *, exclude_key: str = "") -> dict[str, int]: ...
+    def system_sellable_shares(self, symbol: str, *, exclude_key: str = "") -> int: ...
     def reserve_intent(self, packet: Mapping[str, Any]) -> dict[str, Any]: ...
     def list_legs(self, intent_id: str) -> list[dict[str, Any]]: ...
     def claim_leg(self, intent_id: str, leg_key: str) -> dict[str, Any] | None: ...
@@ -62,6 +64,65 @@ class BrokerExecutionRepository(Protocol):
     def mark_submit_rejected(self, leg_id: str, error: str, payload: Mapping[str, Any]) -> None: ...
     def record_broker_event(self, event_type: str, payload: Mapping[str, Any], *, source: str) -> dict[str, Any]: ...
     def recoverable_legs(self) -> list[dict[str, Any]]: ...
+
+
+def compute_system_position_ledger(
+    query_fn: QueryFn,
+    symbol: str,
+    *,
+    exclude_key: str = "",
+    timeout: float = 5.0,
+) -> dict[str, int]:
+    """Compute system-owned sellable shares from broker_execution_intents + broker_execution_legs.
+
+    Wei 12/26 AQ ("只賣系統買的"):
+    - filled_buy_shares: filled shares from system buy legs with a non-empty broker_order_id.
+    - filled_sell_shares: filled shares from system sell legs with a non-empty broker_order_id
+      (excluding exclude_key so an idempotent replay does not block itself).
+    - open_sell_shares: remaining unfilled shares on in-flight/unsettled system sell legs
+      (RESERVED, SUBMITTING, ACKNOWLEDGED, PARTIALLY_FILLED, UNKNOWN), excluding exclude_key,
+      counted as MAX(0, requested_shares - filled_shares) to avoid double-counting partial fills.
+    - sellable_shares = max(0, filled_buy_shares - filled_sell_shares - open_sell_shares).
+    """
+    excluded = str(exclude_key or "")
+    rows = query_fn(
+        """SELECT
+             COALESCE(SUM(CASE
+               WHEN i.side = 'buy'
+                AND l.broker_order_id IS NOT NULL
+                AND TRIM(l.broker_order_id) != ''
+                AND COALESCE(l.filled_shares, 0) > 0
+               THEN l.filled_shares ELSE 0 END), 0) AS filled_buy_shares,
+             COALESCE(SUM(CASE
+               WHEN i.side = 'sell'
+                AND (? = '' OR i.idempotency_key != ?)
+                AND l.broker_order_id IS NOT NULL
+                AND TRIM(l.broker_order_id) != ''
+                AND COALESCE(l.filled_shares, 0) > 0
+               THEN l.filled_shares ELSE 0 END), 0) AS filled_sell_shares,
+             COALESCE(SUM(CASE
+               WHEN i.side = 'sell'
+                AND (? = '' OR i.idempotency_key != ?)
+                AND l.status IN ('RESERVED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN')
+                AND l.requested_shares > COALESCE(l.filled_shares, 0)
+               THEN l.requested_shares - COALESCE(l.filled_shares, 0) ELSE 0 END), 0) AS open_sell_shares
+           FROM broker_execution_legs l
+           JOIN broker_execution_intents i ON i.intent_id = l.intent_id
+           WHERE i.symbol = ?""",
+        [excluded, excluded, excluded, excluded, str(symbol)],
+        timeout,
+    )
+    row = rows[0] if rows else {}
+    filled_buy = max(0, int(row.get("filled_buy_shares") or 0))
+    filled_sell = max(0, int(row.get("filled_sell_shares") or 0))
+    open_sell = max(0, int(row.get("open_sell_shares") or 0))
+    sellable = max(0, filled_buy - filled_sell - open_sell)
+    return {
+        "filled_buy_shares": filled_buy,
+        "filled_sell_shares": filled_sell,
+        "open_sell_shares": open_sell,
+        "sellable_shares": sellable,
+    }
 
 
 class D1BrokerExecutionRepository:
@@ -84,6 +145,14 @@ class D1BrokerExecutionRepository:
         )
         return int((rows[0] if rows else {}).get("n") or 0)
 
+    def system_position_ledger(self, symbol: str, *, exclude_key: str = "") -> dict[str, int]:
+        """Breakdown of system-bought, system-sold, open-sell, and sellable shares for symbol."""
+        return compute_system_position_ledger(self._query, symbol, exclude_key=exclude_key)
+
+    def system_sellable_shares(self, symbol: str, *, exclude_key: str = "") -> int:
+        """Shares of symbol currently sellable by the system (never counts manual App holdings)."""
+        return int(self.system_position_ledger(symbol, exclude_key=exclude_key)["sellable_shares"])
+
     def open_sell_shares(self, trade_date: str, symbol: str, *, exclude_key: str) -> int:
         """Shares in other sell legs today that may still leave the account (not yet terminal).
 
@@ -99,6 +168,14 @@ class D1BrokerExecutionRepository:
             5.0,
         )
         return int((rows[0] if rows else {}).get("n") or 0)
+
+    def system_position_ledger(self, symbol: str, *, exclude_key: str = "") -> dict[str, int]:
+        """Breakdown of system-bought, system-sold, open-sell, and sellable shares for symbol."""
+        return compute_system_position_ledger(self._query, symbol, exclude_key=exclude_key)
+
+    def system_sellable_shares(self, symbol: str, *, exclude_key: str = "") -> int:
+        """Shares of symbol currently sellable by the system (never counts manual App holdings)."""
+        return int(self.system_position_ledger(symbol, exclude_key=exclude_key)["sellable_shares"])
 
     def intent_lifecycle(self, idempotency_key: str) -> dict[str, Any] | None:
         intent = self.find_intent(idempotency_key)

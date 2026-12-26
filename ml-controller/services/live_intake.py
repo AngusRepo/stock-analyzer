@@ -22,6 +22,8 @@ from typing import Any, Callable, Iterable, Mapping, Protocol
 from zoneinfo import ZoneInfo
 
 from services.broker_execution_contract import CLOCK_SKEW_SECONDS
+from services.broker_execution_repository import compute_system_position_ledger
+from services.execution_submission_control import unreadable_control_reason
 from services.finlab_execution_preview_service import round_tw_tick_price
 from services.live_config import (
     LiveConfigInvalid,
@@ -40,6 +42,77 @@ IDEMPOTENCY_PREFIX = "live-intake:"
 SUMMARY_LISTS = ("recorded", "relayed", "blocked", "unknown", "deferred", "waiting", "warnings")
 # Any of these means the broker may hold the order, so the intake row can only be RELAYED.
 BROKER_REACHED_LEG_STATES = {"SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "CANCELLED", "UNKNOWN"}
+# CR r2 F2: minimum remaining packet TTL before marking UNKNOWN / relaying to gateway.
+MIN_PACKET_TTL_MARGIN_SECONDS = 1.0
+# Gateway pre-reserve block codes caused by transient packet TTL expiry (eligible for same-day retry).
+EXPIRED_PACKET_BLOCK_CODES = frozenset({
+    "execution_packet_expired",
+    "execution_packet_stale_or_future",
+    "execution_packet_expired_before_leg",
+    "execution_packet_expired_before_place_order",
+    "packet_expired",
+})
+
+
+def leg_reached_broker(leg: Mapping[str, Any]) -> bool:
+    """CR r2 F1: True if a gateway leg has ANY evidence of having reached the broker.
+
+    Evidence includes:
+    - status in BROKER_REACHED_LEG_STATES
+    - non-empty broker_order_id (even if status is REJECTED or RESERVED)
+    - filled_shares > 0 (e.g., partial fill followed by cancel failure -> REJECTED)
+    - unparseable filled_shares (fail-closed)
+    """
+    status = str(leg.get("status") or "")
+    if status in BROKER_REACHED_LEG_STATES:
+        return True
+    if str(leg.get("broker_order_id") or "").strip():
+        return True
+    raw_filled = leg.get("filled_shares")
+    if raw_filled is not None:
+        if isinstance(raw_filled, bool):
+            return True
+        try:
+            if int(raw_filled) > 0:
+                return True
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
+def is_intent_not_found_404(lifecycle: Mapping[str, Any]) -> bool:
+    """True only when gateway status returned HTTP 404 AND body confirms 'execution intent not found'."""
+    if lifecycle.get("reason") != "execution_gateway_status_http_404":
+        return False
+    detail = str(lifecycle.get("detail") or lifecycle.get("body") or "").lower()
+    return "execution intent not found" in detail
+
+
+def is_expired_packet_block(result: Mapping[str, Any]) -> bool:
+    """CR r2 F2: True when a pre-reservation gateway block was caused by packet expiry/staleness."""
+    tokens = [str(result.get("reason") or "").strip().lower()]
+    tokens.extend(str(r or "").strip().lower() for r in (result.get("blocked_reasons") or []))
+    for token in tokens:
+        if not token or "live_trading_approval_expired" in token:
+            continue
+        if token in EXPIRED_PACKET_BLOCK_CODES or any(code in token for code in EXPIRED_PACKET_BLOCK_CODES):
+            return True
+    return False
+
+
+def _is_same_day_retry(row: Mapping[str, Any]) -> bool:
+    try:
+        parsed = json.loads(row.get("status_reason") or "{}")
+        return isinstance(parsed, Mapping) and parsed.get("same_day_retry") is True
+    except (TypeError, ValueError):
+        return False
+
+
+def _remaining_packet_ttl_seconds(packet: Mapping[str, Any], moment: datetime) -> float | None:
+    expires = _time(packet.get("expires_at"))
+    if expires is None:
+        return None
+    return (expires - moment).total_seconds()
 
 
 def _canonical(value: Any) -> str:
@@ -299,6 +372,10 @@ class D1IntakeRepository:
             f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 WHERE symbol=? "
             "ORDER BY created_at, paper_order_ref", [symbol], 5.0)]
 
+    def system_sellable_shares(self, symbol: str, *, exclude_key: str = "") -> int:
+        """CR r2 F5: system-owned sellable shares from live execution ledger on the execution D1."""
+        return int(compute_system_position_ledger(self._query, symbol, exclude_key=exclude_key)["sellable_shares"])
+
 
 class LiveMarket(Protocol):
     """Read side of the Live account and market used by the intake (fake broker in tests)."""
@@ -373,6 +450,28 @@ def reservations(rows: Iterable[Mapping[str, Any]], today: str, fees: Mapping[st
     return cash, shares
 
 
+def unsent_sell_reservations(rows: Iterable[Mapping[str, Any]],
+                             before: Mapping[str, Any] | None = None) -> dict[str, float]:
+    """Sell shares reserved by intake rows NOT yet settled as RELAYED in broker_execution_legs.
+
+    Used alongside ledger_sellable (which already deducts RELAYED/ACKNOWLEDGED/PARTIALLY_FILLED
+    legs from broker_execution_legs) so we never double-count RELAYED sells while still
+    protecting against concurrent RECEIVED, DEFERRED, and UNKNOWN sells.
+    """
+    shares: dict[str, float] = {}
+    for row in rows:
+        if before is not None and (row["paper_order_ref"] == before["paper_order_ref"]
+                                   or (row["status"] in {"RECEIVED", "DEFERRED"}
+                                       and _fifo(row) > _fifo(before))):
+            continue
+        status = row["status"]
+        if row["side"] == "sell" and status in {"RECEIVED", "DEFERRED", "UNKNOWN"}:
+            symbol = str(row["symbol"])
+            flatten = status == "DEFERRED" and json.loads(row["conversion_json"]).get("paper_flattened")
+            shares[symbol] = shares.get(symbol, 0) + (math.inf if flatten else _row_order(row)[0])
+    return shares
+
+
 def _fifo(row: Mapping[str, Any]) -> tuple[str, str]:
     return str(row.get("created_at") or ""), str(row["paper_order_ref"])
 
@@ -434,6 +533,8 @@ def run_live_intake(
     now: datetime,
     clock: Callable[[], datetime] | None = None,
     warn: Callable[[str, Mapping[str, Any]], None] | None = None,
+    system_sellable_shares: Callable[[str], int] | None = None,
+    notify_control_unreadable: Callable[[str, int, int, str], Any] | None = None,
 ) -> dict[str, Any]:
     """One pull pass over every committed Paper order (full history, for Paper holdings).
 
@@ -480,18 +581,66 @@ def run_live_intake(
         except Exception:
             return {"status": "unavailable", "reason": "live_submission_control_unavailable", "durable_pause": False}
 
-    def reserved(before: Mapping[str, Any] | None = None) -> tuple[float, dict[str, int]]:
+    # CR r2 F3(4): resolve unreadable-control notifier (explicit callback or bound submission_state.__self__).
+    if notify_control_unreadable is None:
+        owner = getattr(submission_state, "__self__", None)
+        bound_notifier = getattr(owner, "notify_blocked_if_unreadable", None)
+        if callable(bound_notifier):
+            def _notify_unreadable(reason: str, buy_count: int, sell_count: int, day: str) -> Any:
+                return bound_notifier(reason, buy_count=buy_count, sell_count=sell_count, trading_date=day)
+            notify_control_unreadable = _notify_unreadable
+
+    unreadable_blocked_buys: set[str] = set()
+    unreadable_blocked_sells: set[str] = set()
+    unreadable_reason_seen: dict[str, str | None] = {"reason": None}
+
+    def record_unreadable_block(row: Mapping[str, Any], reason: Any) -> None:
+        raw = str(reason or "").strip()
+        if unreadable_control_reason(raw) is None:
+            return
+        unreadable_reason_seen["reason"] = raw
+        ref_key = str(row["paper_order_ref"])
+        if str(row.get("side") or "") == "sell":
+            unreadable_blocked_sells.add(ref_key)
+        else:
+            unreadable_blocked_buys.add(ref_key)
+
+    # CR r2 F5: read system-owned sellable shares from live execution ledger; NEVER fall back to broker holdings.
+    ledger_reader = system_sellable_shares
+    if ledger_reader is None:
+        repo_reader = getattr(repository, "system_sellable_shares", None)
+        if callable(repo_reader):
+            ledger_reader = repo_reader
+
+    def read_ledger_sellable(symbol: str) -> int:
+        if ledger_reader is None:
+            raise RuntimeError("system_execution_ledger_unavailable")
+        value = ledger_reader(symbol)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("system_execution_ledger_invalid")
+        return value
+
+    def _active_rows() -> list[dict[str, Any]]:
         rows = {row["paper_order_ref"]: row for row in repository.day_rows(today)}
         rows.update((row["paper_order_ref"], row) for row in repository.sent_rows(today))
         rows.update((row["paper_order_ref"], row) for row in repository.pending())
-        return reservations(rows.values(), today, fees, before=before)
+        return list(rows.values())
+
+    def reserved(before: Mapping[str, Any] | None = None) -> tuple[float, dict[str, int]]:
+        return reservations(_active_rows(), today, fees, before=before)
+
+    def reserved_unsent(before: Mapping[str, Any] | None = None) -> dict[str, float]:
+        return unsent_sell_reservations(_active_rows(), before=before)
 
     control = read_control()
     account = _Account(market, today, reserved)
 
     for row in repository.pending():  # 1. settle UNKNOWN from gateway lifecycle (Wei 12/25 AQ #1 & F5)
         if row["status"] == "UNKNOWN":
-            _reconcile(row, repository, status, now, summary, account=account, control=control, today=today, emit=emit)
+            _reconcile(
+                row, repository, status, now, summary, account=account, control=control,
+                today=today, emit=emit, read_ledger_sellable=read_ledger_sellable,
+            )
 
     open_ = control.get("status") == "live_submission_open"
     in_session = trading_day_confirmed and in_continuous_session(live_config, now_tw)
@@ -503,10 +652,15 @@ def run_live_intake(
             if paused:
                 _block(repository, row, summary, reason="live_paused_before_send", control=control.get("reason"))
             elif paused is None:  # control unreadable: a rollover would hide an earlier pause (D-7)
+                record_unreadable_block(row, control.get("reason"))
                 summary["deferred"].append(row["paper_order_ref"])
             elif row["side"] == "sell":
                 repository.transition(row["paper_order_ref"], expected="RECEIVED", status="DEFERRED",
                                       reason="received_exit_not_sent_on_its_day")
+                _emit_sell_alert(
+                    repository, emit, "sell_deferred", SELL_DEFERRED_ALERT, today, row,
+                    int(row["live_shares"]), "received_exit_not_sent_on_its_day",
+                )
             else:
                 _block(repository, row, summary, reason="received_buy_not_sent_on_its_day")
 
@@ -519,8 +673,10 @@ def run_live_intake(
         if paused:
             return "paused"
         if paused is None:
+            record_unreadable_block(row, fresh.get("reason"))
             return "live_submission_control_incomplete"
         if fresh.get("status") != "live_submission_open":
+            record_unreadable_block(row, fresh.get("reason"))
             return str(fresh.get("reason") or "live_submission_not_open")
         moment = read_clock().astimezone(TW)
         if moment.date().isoformat() != today or not in_continuous_session(live_config, moment):
@@ -528,20 +684,37 @@ def run_live_intake(
         return None
 
     ctx = {"market": market, "repository": repository, "relay": relay, "today": today, "account": account,
-           "summary": summary, "hold_reason": hold_reason, "reserved": reserved, "fees": fees,
-           "read_control": read_control, "emit": emit}
+           "summary": summary, "hold_reason": hold_reason, "reserved": reserved,
+           "reserved_unsent": reserved_unsent, "fees": fees, "read_control": read_control,
+           "read_clock": read_clock, "read_ledger_sellable": read_ledger_sellable, "emit": emit}
 
     if open_ and can_release and control.get("last_pause_at") is not None:
-        _liquidation_topups(paper_orders, repository, account, today, summary, control)
+        _liquidation_topups(
+            paper_orders, repository, account, today, summary, control,
+            read_ledger_sellable=read_ledger_sellable, emit=emit,
+        )
 
     for row in repository.pending():  # 3. DEFERRED exits (Wei 3c); a pause first means never sent (D-7)
         if row["status"] != "DEFERRED":
             continue
         paused = paused_before_send(row, control)
+        same_day_retry = _is_same_day_retry(row) and row.get("sent_on") == today
+        ready_time = in_session if same_day_retry else (
+            row["trade_date"] != today and row.get("sent_on") != today and can_release
+        )
         if paused:
             _block(repository, row, summary, reason="live_paused_before_send", control=control.get("reason"))
-        elif paused is None or not open_ or row["trade_date"] == today or row.get("sent_on") == today or not can_release:
+        elif paused is None:
+            if ready_time:
+                record_unreadable_block(row, control.get("reason"))
             summary["deferred"].append(row["paper_order_ref"])
+        elif not open_ or not ready_time:
+            summary["deferred"].append(row["paper_order_ref"])
+            if same_day_retry and not in_session and now_tw > session_close_at(live_config, now_tw):
+                _emit_sell_alert(
+                    repository, emit, "sell_deferred", SELL_DEFERRED_ALERT, today, row,
+                    int(row["live_shares"]), "same_day_retry_not_sent_before_close",
+                )
         else:
             _send(row, **ctx)
 
@@ -588,17 +761,45 @@ def run_live_intake(
                 live_position_shares=max(0, live_position),
                 live_available_cash=max(0.0, account.cash_left), fees=fees, risk_config=risk_config)
 
-        result = convert(account.holdings_left.get(symbol, 0))
-        status_value, reason = result["status"], result["reason"]
-        if (order["side"] == "sell" and status_value == "SKIPPED"
-                and account.held.get(symbol, 0) > max(0, account.holdings_left.get(symbol, 0))):
-            # Open sells sent earlier hold every free share, but the broker still holds some
-            # (an earlier sell may fill): never drop the exit; convert against the broker's
-            # holdings and re-validate it on the next trading day.
-            result = convert(account.held.get(symbol, 0))
+        if order["side"] == "sell":
+            # CR r2 F5 (Wei 12/26 AQ): ONLY sell system-bought shares from execution ledger;
+            # never fall back to broker account holdings when ledger is unreadable.
+            try:
+                ledger_sellable = read_ledger_sellable(symbol)
+            except Exception as exc:
+                reason_text = f"system_ledger_unavailable:{type(exc).__name__}"
+                _emit_sell_alert(
+                    repository, emit, "sell_ledger_unavailable", SELL_LEDGER_UNAVAILABLE_ALERT,
+                    today, {"paper_order_ref": ref, "symbol": symbol}, int(order["shares"]), reason_text,
+                )
+                _hold(ref, summary, reason_text)
+                continue
+            broker_held = account.held.get(symbol, 0)
+            if ledger_sellable > broker_held:
+                _emit_sell_alert(
+                    repository, emit, "sell_ledger_mismatch", SELL_LEDGER_MISMATCH_ALERT,
+                    today, {"paper_order_ref": ref, "symbol": symbol}, ledger_sellable,
+                    "ledger_exceeds_broker_position",
+                    ledger_sellable=ledger_sellable, broker_shares=broker_held,
+                )
+            effective_held = min(ledger_sellable, broker_held)
+            unsent_reserved = reserved_unsent().get(symbol, 0)
+            free_ledger = 0 if math.isinf(unsent_reserved) else max(0, ledger_sellable - int(unsent_reserved))
+            free_broker = max(0, account.holdings_left.get(symbol, 0))
+            effective_free = min(free_ledger, free_broker)
+            result = convert(effective_free)
             status_value, reason = result["status"], result["reason"]
-            if status_value == "RECEIVED":
-                status_value, reason = "DEFERRED", "exit_waits_for_open_sells"
+            if status_value == "SKIPPED" and effective_held > effective_free:
+                # Open sells sent earlier hold every free system share, but system still holds some
+                # (an earlier sell may not fill): never drop the exit; convert against effective_held
+                # (never raw broker_held) and re-validate it on the next trading day.
+                result = convert(effective_held)
+                status_value, reason = result["status"], result["reason"]
+                if status_value == "RECEIVED":
+                    status_value, reason = "DEFERRED", "exit_waits_for_open_sells"
+        else:
+            result = convert(account.holdings_left.get(symbol, 0))
+            status_value, reason = result["status"], result["reason"]
         superseded = order["side"] == "buy" and any(
             row["side"] == "sell" and _later_than(row["paper_order_ref"], int(order["id"]))
             for row in repository.symbol_rows(symbol))
@@ -644,23 +845,59 @@ def run_live_intake(
                 str(reason or "sell_blocked"),
             )
 
+    after_close = now_tw > session_close_at(live_config, now_tw)
     for row in repository.pending():  # 5. send today's RECEIVED orders
         if row["status"] != "RECEIVED" or row["trade_date"] != today:
             continue
         paused = paused_before_send(row, control)
         if paused:
             _block(repository, row, summary, reason="live_paused_before_send", control=control.get("reason"))
+        elif paused is None:
+            if in_session:
+                record_unreadable_block(row, control.get("reason"))
+            elif row["side"] == "sell" and after_close:
+                _emit_sell_alert(
+                    repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today, row,
+                    int(row["live_shares"]),
+                    str(control.get("reason") or "sell_not_sent_before_close"),
+                )
         elif paused is False and open_ and in_session:
             _send(row, **ctx)
+        elif row["side"] == "sell" and after_close:
+            unsent_reason = (
+                str(control.get("reason") or "live_submission_not_open")
+                if not open_
+                else "sell_not_sent_before_close"
+            )
+            _emit_sell_alert(
+                repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today, row,
+                int(row["live_shares"]), unsent_reason,
+            )
+    if (notify_control_unreadable is not None and unreadable_reason_seen["reason"] is not None
+            and (unreadable_blocked_buys or unreadable_blocked_sells)):
+        try:
+            notify_control_unreadable(
+                unreadable_reason_seen["reason"],
+                len(unreadable_blocked_buys),
+                len(unreadable_blocked_sells),
+                today,
+            )
+        except Exception:
+            pass
     _nav_alert(account, repository, today, summary, emit)
     return {**summary, "status": "ok", "control": control.get("reason")}
 
 
 NAV_ALERT = "live_intake_nav_unavailable"
 LIVE_CONFIG_ALERT = "live_intake_live_config_unavailable"
+TRADING_CONFIG_ALERT = "live_intake_trading_config_unavailable"
 SELL_BLOCKED_ALERT = "live_intake_sell_blocked"
+SELL_DEFERRED_ALERT = "live_intake_sell_deferred"
+SELL_UNSENT_ALERT = "live_intake_sell_unsent"
 SELL_UNKNOWN_EXPIRED_ALERT = "live_intake_sell_unknown_expired"
 SELL_RESUBMIT_ALERT = "live_intake_sell_resubmitted"
+SELL_LEDGER_UNAVAILABLE_ALERT = "live_intake_sell_ledger_unavailable"
+SELL_LEDGER_MISMATCH_ALERT = "live_intake_ledger_position_mismatch"
 
 
 def _emit_once(
@@ -751,11 +988,12 @@ RETRY_MARK = ":retry"
 
 
 def _liquidation_topups(paper_orders: list[Mapping[str, Any]], repository: IntakeRepository, account: _Account,
-                        today: str, summary: dict[str, Any], control: Mapping[str, Any]) -> None:
-    """Wei 10/29 (m2): Paper is flat in a symbol, its last Paper order there was a flatten the
-    intake sent on an earlier day, yet Live still holds shares (an earlier same-day sell held
-    some of them and did not fill). Record one DEFERRED sell of the whole Live residual; step 3
-    releases and re-validates it like any other deferred exit (Paper flat => Live sells all)."""
+                        today: str, summary: dict[str, Any], control: Mapping[str, Any], *,
+                        read_ledger_sellable: Callable[[str], int],
+                        emit: Callable[[str, Mapping[str, Any]], None]) -> None:
+    """Wei 10/29 (m2) + 12/26 AQ: Paper is flat in a symbol, its last Paper order there was a flatten
+    the intake sent on an earlier day, yet the SYSTEM still holds residual shares (never personal
+    shares). Record one DEFERRED sell of the system residual only."""
     paper_held: dict[str, int] = {}
     last_order: dict[str, Mapping[str, Any]] = {}
     for order in sorted(paper_orders, key=lambda row: int(row["id"])):
@@ -766,8 +1004,8 @@ def _liquidation_topups(paper_orders: list[Mapping[str, Any]], repository: Intak
         account.load()
     except Exception:
         return  # no broker read: nothing to top up this pass
-    for symbol, held in sorted(account.held.items()):
-        if held <= 0 or symbol not in last_order or paper_held[symbol] != 0:
+    for symbol, broker_held in sorted(account.held.items()):
+        if broker_held <= 0 or symbol not in last_order or paper_held[symbol] != 0:
             continue
         rows = repository.symbol_rows(symbol)
         if any(row["status"] in {"RECEIVED", "DEFERRED", "UNKNOWN"} or row.get("sent_on") == today for row in rows):
@@ -782,6 +1020,25 @@ def _liquidation_topups(paper_orders: list[Mapping[str, Any]], repository: Intak
                 or not last.get("sent_on") or last["sent_on"] >= today
                 or paused_since_sent_on(last, control) is not False):
             continue  # Paper traded after it, it was not sent, or a pause came since (D-7)
+        try:
+            ledger_sellable = read_ledger_sellable(symbol)
+        except Exception as exc:
+            _emit_sell_alert(
+                repository, emit, "sell_ledger_unavailable", SELL_LEDGER_UNAVAILABLE_ALERT,
+                today, {"paper_order_ref": f"{base}{TOPUP_MARK}{today}", "symbol": symbol},
+                broker_held, f"system_ledger_unavailable:{type(exc).__name__}",
+            )
+            continue
+        if ledger_sellable > broker_held:
+            _emit_sell_alert(
+                repository, emit, "sell_ledger_mismatch", SELL_LEDGER_MISMATCH_ALERT,
+                today, {"paper_order_ref": f"{base}{TOPUP_MARK}{today}", "symbol": symbol},
+                ledger_sellable, "ledger_exceeds_broker_position",
+                ledger_sellable=ledger_sellable, broker_shares=broker_held,
+            )
+        held = min(ledger_sellable, broker_held)
+        if held <= 0:
+            continue
         source = json.loads(last["conversion_json"])
         conversion = {"schema_version": SCHEMA_VERSION, "kind": "paper_flat_live_residual",
                       "paper_flattened": True, "source_ref": last["paper_order_ref"],
@@ -884,8 +1141,12 @@ def explicit_block_before_reservation(result: Mapping[str, Any]) -> bool:
 def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepository,
           relay: Callable[[Mapping[str, Any], str], Mapping[str, Any]], today: str, account: _Account,
           summary: dict[str, Any], hold_reason: Callable[[Mapping[str, Any]], str | None],
-          reserved: Callable[..., tuple[float, dict[str, int]]], fees: Mapping[str, Any] | None,
+          reserved: Callable[..., tuple[float, dict[str, int]]],
+          reserved_unsent: Callable[..., dict[str, float]],
+          fees: Mapping[str, Any] | None,
           read_control: Callable[[], dict[str, Any]],
+          read_clock: Callable[[], datetime],
+          read_ledger_sellable: Callable[[str], int],
           emit: Callable[[str, Mapping[str, Any]], None]) -> None:
     ref, expected, symbol = row["paper_order_ref"], row["status"], str(row["symbol"])
     conversion = json.loads(row["conversion_json"])
@@ -895,6 +1156,7 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
         # Fresh from D1: what every other row commits now, so overlapping passes and fills
         # since this pass loaded cannot make two orders use the same cash or shares.
         other_cash, other_shares = reserved(before=row)
+        other_unsent_shares = reserved_unsent(before=row)
         if expected == "DEFERRED":
             raw_price = market.deferred_sell_price(symbol)
             price = round_tw_tick_price(float(raw_price), side="sell") if _positive(raw_price) is not None else None
@@ -909,14 +1171,34 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
     if row["side"] == "buy" and account.nav is None:
         return _hold(ref, summary, "live_nav_unavailable")
     if row["side"] == "sell":
-        free = account.held.get(symbol, 0) - other_shares.get(symbol, 0)
-        # Wei 3c: a released exit sells what the broker holds now; a flatten sells all of it.
+        try:
+            ledger_sellable = read_ledger_sellable(symbol)
+        except Exception as exc:
+            reason_text = f"system_ledger_unavailable:{type(exc).__name__}"
+            _emit_sell_alert(
+                repository, emit, "sell_ledger_unavailable", SELL_LEDGER_UNAVAILABLE_ALERT,
+                today, row, shares, reason_text,
+            )
+            return _hold(ref, summary, reason_text)
+        broker_held = account.held.get(symbol, 0)
+        if ledger_sellable > broker_held:
+            _emit_sell_alert(
+                repository, emit, "sell_ledger_mismatch", SELL_LEDGER_MISMATCH_ALERT,
+                today, row, ledger_sellable, "ledger_exceeds_broker_position",
+                ledger_sellable=ledger_sellable, broker_shares=broker_held,
+            )
+        effective_held = min(ledger_sellable, broker_held)
+        unsent_other = other_unsent_shares.get(symbol, 0)
+        free_ledger = 0 if math.isinf(unsent_other) else ledger_sellable - int(unsent_other)
+        free_broker = broker_held - other_shares.get(symbol, 0)
+        free = min(free_broker, free_ledger)
+        # Wei 3c + 12/26 AQ: a released exit sells only system-owned shares; a flatten sells all system-owned shares.
         shares = free if expected == "DEFERRED" and conversion.get("paper_flattened") else min(shares, free)
         if shares <= 0:
-            if expected == "DEFERRED" and account.held.get(symbol, 0) <= 0:
+            if expected == "DEFERRED" and effective_held <= 0:
                 account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + converted
                 _block(repository, row, summary, reason="deferred_nothing_to_sell",
-                       held=account.held.get(symbol, 0))
+                       held=effective_held)
                 _emit_sell_alert(repository, emit, "sell_blocked", SELL_BLOCKED_ALERT, today, row, converted,
                                  "deferred_nothing_to_sell", held=0)
                 return
@@ -933,12 +1215,25 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
     try:
         packet, signature = market.signed_packet(intent, key, today)
     except Exception as exc:  # nothing sent: a later pass retries; an exit not sent today rolls to DEFERRED
+        detail = str(exc).strip()[:200]
+        if row["side"] == "sell":
+            alert_reason = (
+                f"packet_unavailable:{type(exc).__name__}:{detail}"
+                if detail and detail != type(exc).__name__
+                else f"packet_unavailable:{type(exc).__name__}"
+            )
+            _emit_sell_alert(repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today, row, shares, alert_reason)
         return _hold(ref, summary, f"packet_unavailable:{type(exc).__name__}")
     waiting = hold_reason(row)
     if waiting == "paused":
         return _block(repository, row, summary, reason="live_paused_before_send")
     if waiting:
         return _hold(ref, summary, f"held:{waiting}")
+    # CR r2 F2(2): check remaining packet TTL before marking UNKNOWN / relaying; if already expired
+    # or insufficient margin remains, hold so the next minute re-signs a fresh packet.
+    remaining_ttl = _remaining_packet_ttl_seconds(packet, read_clock())
+    if remaining_ttl is None or remaining_ttl < MIN_PACKET_TTL_MARGIN_SECONDS:
+        return _hold(ref, summary, "packet_ttl_insufficient_before_relay")
     # Mark UNKNOWN before the call: from here on this order can only be reconciled. The
     # attempt nonce makes the marker unique, so two overlapping passes cannot both claim it.
     marked = _reason(reason="relay_in_flight", packet_expires_at=packet.get("expires_at"), shares=shares,
@@ -949,12 +1244,7 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
         return
     if row["side"] == "sell":  # swap the reservation for the shares actually sent
         account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + converted - shares
-        if RETRY_MARK in ref:
-            _emit_sell_alert(
-                repository, emit, "sell_resubmit", SELL_RESUBMIT_ALERT, today, row, shares,
-                "reconciled_no_broker_order_after_expiry_resubmit",
-                source_ref=conversion.get("source_ref"),
-            )
+    # CR r2 F2(4): ZERO D1/network alert work between signing and relay!
     try:
         result = dict(relay(packet, signature))
     except Exception as exc:
@@ -971,12 +1261,26 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
         if paused is None:  # cannot tell whether a pause came first: reconcile only
             summary["unknown"].append(ref)
         elif paused is False:
-            # No broker order exists. An exit is never dropped: it is re-validated and sent
-            # on the next trading day (Wei 3c, the narrow 0008 exception Wei approved 10/29).
-            repository.transition(ref, expected="UNKNOWN", status="DEFERRED",
-                                  reason=_reason(reason="gateway_blocked_exit_deferred", detail=detail))
-            account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares - converted
-            summary["deferred"].append(ref)
+            # No broker order exists.
+            # CR r2 F2(3): if blocked pre-reserve due to expired packet, allow same-day retry
+            # next minute rather than deferring to the next trading day.
+            if is_expired_packet_block(result):
+                repository.transition(
+                    ref, expected="UNKNOWN", status="DEFERRED",
+                    reason=_reason(reason="gateway_blocked_exit_same_day_retry", detail=detail, same_day_retry=True),
+                )
+                account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares - converted
+                summary["deferred"].append(ref)
+            else:
+                # Non-expired pre-reserve block: defer to next trading day (Wei 3c) AND alert (CR r2 F3(3)).
+                repository.transition(ref, expected="UNKNOWN", status="DEFERRED",
+                                      reason=_reason(reason="gateway_blocked_exit_deferred", detail=detail))
+                account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares - converted
+                summary["deferred"].append(ref)
+                _emit_sell_alert(
+                    repository, emit, "sell_deferred", SELL_DEFERRED_ALERT, today, row, shares,
+                    detail or "gateway_blocked_exit_deferred",
+                )
         else:
             repository.transition(ref, expected="UNKNOWN", status="BLOCKED",
                                   reason=_reason(reason="gateway_blocked", detail=detail, shares=shares,
@@ -990,12 +1294,22 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                                      detail or "gateway_blocked")
     else:
         summary["unknown"].append(ref)  # stays UNKNOWN until reconciliation settles it
+    # CR r2 F2(4): emit :retry alert AFTER relay so alert I/O never burns packet TTL.
+    if row["side"] == "sell" and RETRY_MARK in ref:
+        resubmit_reason = str(
+            conversion.get("absence_cause") or "reconciled_no_broker_order_after_expiry_resubmit"
+        )
+        _emit_sell_alert(
+            repository, emit, "sell_resubmit", SELL_RESUBMIT_ALERT, today, row, shares,
+            resubmit_reason, source_ref=conversion.get("source_ref"),
+        )
 
 
 def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Callable[[str], Mapping[str, Any]],
                now: datetime, summary: dict[str, Any], *, account: _Account,
                control: Mapping[str, Any], today: str,
-               emit: Callable[[str, Mapping[str, Any]], None]) -> None:
+               emit: Callable[[str, Mapping[str, Any]], None],
+               read_ledger_sellable: Callable[[str], int]) -> None:
     ref, key = row["paper_order_ref"], row.get("idempotency_key")
     symbol, side = str(row["symbol"]), str(row["side"])
     try:
@@ -1019,13 +1333,22 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
                and now > expires + timedelta(seconds=CLOCK_SKEW_SECONDS))
     legs = lifecycle.get("legs")
     reserved = str(lifecycle.get("status") or "") == "ok" and isinstance(legs, list)
-    statuses = {str(leg.get("status")) if isinstance(leg, Mapping) else "" for leg in legs or []}
+    legs_well_formed = reserved and all(isinstance(leg, Mapping) for leg in legs)
+    statuses = {str(leg.get("status")) for leg in legs} if legs_well_formed else set()
     keep = {"shares": marked.get("shares"), "limit_price": marked.get("limit_price")}
+    # CR r2 F1: ANY leg with broker_order_id or filled_shares > 0 (or active/terminal broker state)
+    # reached the broker -> MUST settle RELAYED and NEVER schedule :retry.
+    broker_reached = legs_well_formed and any(leg_reached_broker(leg) for leg in legs)
+    # CR r2 F4: half-reserved gateway intent (intent row exists, 0 legs written) treated as absent after expiry.
+    half_reserved_zero_legs = legs_well_formed and len(legs) == 0
     broker_confirmed_absent = (
-        (reserved and bool(legs) and statuses <= {"REJECTED", "RESERVED"})
-        or lifecycle.get("reason") == "execution_gateway_status_http_404"
+        not broker_reached
+        and (
+            (legs_well_formed and (half_reserved_zero_legs or statuses <= {"REJECTED", "RESERVED"}))
+            or is_intent_not_found_404(lifecycle)
+        )
     )
-    if reserved and statuses & BROKER_REACHED_LEG_STATES:
+    if broker_reached:
         repository.transition(ref, expected="UNKNOWN", status="RELAYED",
                               reason=_reason(reason="reconciled_from_gateway_lifecycle", **keep))
         summary["relayed"].append(ref)
@@ -1038,12 +1361,14 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
             summary["blocked"].append(ref)
             return
         # Wei 12/25 AQ #1 (replaces 10/29 exception): an expired sell confirmed absent at broker
-        # resubmits ONCE on the next trading day when shares are still held and not human-paused.
+        # resubmits ONCE on the next trading day when system shares are still held and not human-paused.
         paused = paused_since_marked(repository, ref, control)
         if paused is True:
             repository.transition(ref, expected="UNKNOWN", status="BLOCKED",
                                   reason=_reason(reason="live_paused_before_send", control=control.get("reason"),
                                                  **keep))
+            if account.observation is not None:
+                account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares
             summary["blocked"].append(ref)
             return
         if paused is None:
@@ -1058,36 +1383,66 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
             _emit_sell_alert(repository, emit, "sell_unknown_expired", SELL_UNKNOWN_EXPIRED_ALERT, today, row,
                              shares, f"live_account_unavailable:{type(exc).__name__}")
             return
-        held = account.held.get(symbol, 0)
+        try:
+            ledger_sellable = read_ledger_sellable(symbol)
+        except Exception as exc:
+            summary["unknown"].append(ref)
+            _emit_sell_alert(repository, emit, "sell_ledger_unavailable", SELL_LEDGER_UNAVAILABLE_ALERT, today, row,
+                             shares, f"system_ledger_unavailable:{type(exc).__name__}")
+            return
+        broker_held = account.held.get(symbol, 0)
+        if ledger_sellable > broker_held:
+            _emit_sell_alert(repository, emit, "sell_ledger_mismatch", SELL_LEDGER_MISMATCH_ALERT, today, row,
+                             ledger_sellable, "ledger_exceeds_broker_position",
+                             ledger_sellable=ledger_sellable, broker_shares=broker_held)
+        held = min(ledger_sellable, broker_held)
         if held <= 0:
             repository.transition(ref, expected="UNKNOWN", status="BLOCKED",
                                   reason=_reason(reason="reconciled_no_broker_order_after_expiry_no_shares",
                                                  held=held, **keep))
+            account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares
             summary["blocked"].append(ref)
             _emit_sell_alert(repository, emit, "sell_blocked", SELL_BLOCKED_ALERT, today, row, shares,
                              "reconciled_no_broker_order_after_expiry_no_shares", held=held)
             return
+        absence_reason = (
+            "gateway_intent_reserved_without_legs_after_expiry"
+            if half_reserved_zero_legs
+            else "reconciled_no_broker_order_after_expiry"
+        )
         if RETRY_MARK in ref:
             # At most one retry per sell order: settle BLOCKED and alert for manual handling.
             repository.transition(ref, expected="UNKNOWN", status="BLOCKED",
-                                  reason=_reason(reason="reconciled_no_broker_order_after_expiry", **keep))
+                                  reason=_reason(reason=absence_reason, **keep))
+            account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares
             summary["blocked"].append(ref)
             _emit_sell_alert(repository, emit, "sell_blocked", SELL_BLOCKED_ALERT, today, row, shares,
-                             "reconciled_no_broker_order_after_expiry", held=held)
+                             absence_reason, held=held)
             return
         source = json.loads(row["conversion_json"])
         retry_ref = f"{ref}{RETRY_MARK}"
         retry_shares = held if source.get("paper_flattened") else min(shares, held)
         retry_trade_date = str(row.get("sent_on") or row["trade_date"])
+        retry_reason = (
+            "gateway_intent_reserved_without_legs_after_expiry_retry"
+            if half_reserved_zero_legs
+            else "reconciled_no_broker_order_after_expiry_retry"
+        )
         retry_conversion = {
             "schema_version": SCHEMA_VERSION,
             "kind": "unknown_sell_expiry_retry",
             "paper_flattened": bool(source.get("paper_flattened")),
             "source_ref": ref,
+            "absence_cause": (
+                "gateway_intent_reserved_without_legs_after_expiry_resubmit"
+                if half_reserved_zero_legs
+                else "reconciled_no_broker_order_after_expiry_resubmit"
+            ),
             "inputs": {"paper_price": source["inputs"]["paper_price"], "live_position_shares": held},
             "limit_price": source.get("limit_price"),
             "observation_sha256": (account.observation or {}).get("sha256"),
         }
+        inserted_retry = False
         if repository.get(retry_ref) is None:
             try:
                 repository.insert({
@@ -1101,9 +1456,9 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
                     "conversion_json": _canonical(retry_conversion),
                     "conversion_sha256": _sha(retry_conversion),
                     "status": "DEFERRED",
-                    "status_reason": "reconciled_no_broker_order_after_expiry_retry",
+                    "status_reason": retry_reason,
                 })
-                account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) - retry_shares
+                inserted_retry = True
                 summary["recorded"].append(retry_ref)
             except Exception as exc:
                 summary["unknown"].append(ref)
@@ -1113,10 +1468,22 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
         repository.transition(ref, expected="UNKNOWN", status="BLOCKED",
                               reason=_reason(reason="reconciled_no_broker_order_after_expiry_retry_queued",
                                              retry_ref=retry_ref, **keep))
+        # Swap reservation from original UNKNOWN row (now BLOCKED) to new :retry row without double-deducting.
+        if inserted_retry:
+            account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares - retry_shares
+        else:
+            account.holdings_left[symbol] = account.holdings_left.get(symbol, 0) + shares
         summary["blocked"].append(ref)
         return
     summary["unknown"].append(ref)
     if side == "sell" and expired:
-        unresolved = str(lifecycle.get("reason") or lifecycle.get("status") or "unknown_after_expiry")[:200]
+        raw_unresolved = str(lifecycle.get("reason") or "").strip()
+        if not raw_unresolved:
+            status_text = str(lifecycle.get("status") or "").strip()
+            raw_unresolved = (
+                "gateway_lifecycle_unresolved_after_expiry"
+                if status_text in {"", "ok"}
+                else status_text
+            )
         _emit_sell_alert(repository, emit, "sell_unknown_expired", SELL_UNKNOWN_EXPIRED_ALERT, today, row,
-                         shares, unresolved)
+                         shares, raw_unresolved[:200])

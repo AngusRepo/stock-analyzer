@@ -213,17 +213,22 @@ def _submit(
 
     with _SUBMIT_LOCK:
         if side == "sell":
+            exclude_key = str(packet.get("idempotency_key") or "")
+            requested_shares = int(packet_intent.get("requestedShares") or 0)
             # Under the submit lock, so two concurrent sells cannot both count the same
-            # shares: other sell legs still open today hold theirs (the position does not show them).
+            # shares: verify BOTH broker position (minus open sells) AND system execution
+            # ledger sellable shares (Wei 12/26 AQ: never sell manual personal holdings).
             try:
                 open_sells = repo.open_sell_shares(str(packet.get("trade_date") or ""), symbol,
-                                                   exclude_key=str(packet.get("idempotency_key") or ""))
+                                                   exclude_key=exclude_key)
+                ledger_sellable = repo.system_sellable_shares(symbol, exclude_key=exclude_key)
             except Exception as exc:
                 return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}",
                                 env_status=env_status)
-            if int(actual_broker_truth.get("position_shares") or 0) - int(open_sells) \
-                    < int(packet_intent.get("requestedShares") or 0):
+            if int(actual_broker_truth.get("position_shares") or 0) - int(open_sells) < requested_shares:
                 return _blocked(packet, "broker_position_insufficient_at_submit", env_status=env_status)
+            if int(ledger_sellable) < requested_shares:
+                return _blocked(packet, "system_ledger_position_insufficient_at_submit", env_status=env_status)
         try:
             reservation = repo.reserve_intent(packet)
         except Exception as exc:

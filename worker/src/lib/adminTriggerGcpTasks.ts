@@ -8,6 +8,7 @@ import {
   runFinLabTaxonomyRefresh,
   runRegimeCompute,
   runHmmMaintenance,
+  runRegimeShadowV4Daily,
   runVerifyV2Repair,
   runMonthlyStrategyMining,
   runExternalEvidenceMaterialize,
@@ -35,6 +36,7 @@ export function buildAdminGcpTriggerTaskMap(
   return {
     'regime-compute': async () => runRegimeCompute(c.env, requestedRunDate()),
     'hmm-maintenance': async () => runHmmMaintenance(c.env),
+    'regime-shadow-v4-daily': async () => runRegimeShadowV4Daily(c.env, requestedRunDate()),
     'model-ic-full-check': async () => runModelIcFullCheck(c.env, requestedRunDate(), schedulerContext),
     'finlab-v4-backfill': async () => {
       const continueEveningChain = c.req.query('continue_evening_chain') === '1'

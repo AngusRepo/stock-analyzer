@@ -20,13 +20,116 @@ _CONTRACTS = {version: {"version": version, "benchmark": "TAIEX", "source": SOUR
             "risk_quality_rule":"complete_or_proven_equal_score_bounds", "units": "fraction", "volatility_window": "3_consecutive_price_sessions_ddof0"}
               for version, features in _FEATURES.items()}
 
+SHADOW_VERSION_V4C = "hmm-taiex-v4c-shadow"
+SHADOW_VERSION_V4D = "hmm-taiex-v4d-shadow"
+SHADOW_VERSION_A3 = "hmm-taiex-a3-shadow"
+SHADOW_CANDIDATES = ("v4c", "v4d", "a3")
+SHADOW_CANDIDATE_VERSIONS = {
+    "v4c": SHADOW_VERSION_V4C,
+    "v4d": SHADOW_VERSION_V4D,
+    "a3": SHADOW_VERSION_A3,
+}
+_SHADOW_BASE = {
+    "benchmark": "TAIEX",
+    "source": SOURCE,
+    "risk_owner": "none",
+    "covariance_type": "diag",
+    "sticky_kappa": 50.0,
+    "transmat_prior_formula": "ones(K,K)+eye(K)*sticky_kappa",
+    "random_state": 42,
+    "n_iter": 300,
+    "posterior_threshold": 0.75,
+    "confirm_sessions": 2,
+    "context_window_sessions": 251,
+    "train_start": "2020-05-04",
+    "warmup_sessions": 60,
+    "min_sessions": 500,
+    "expanding": True,
+    "refresh_after_days": 28,
+    "max_age_days": 35,
+    "gates": {
+        "min_transmat_diag": 0.80,
+        "max_diag_cov_ratio": 100.0,
+        "label_agreement_60d_mode": "record_only",
+        "fixed_k_no_bic": True,
+    },
+}
+SHADOW_CONTRACTS = {
+    SHADOW_VERSION_V4C: {
+        **_SHADOW_BASE,
+        "version": SHADOW_VERSION_V4C,
+        "candidate": "v4c",
+        "n_components": 4,
+        "features": ("return_20d", "bias_20d", "bias_60d", "downside_vol_20d", "drawdown_60d"),
+        "feature_definitions": {
+            "return_20d": "close[t]/close[t-20]-1",
+            "bias_20d": "close[t]/mean(close[t-19:t+1])-1",
+            "bias_60d": "close[t]/mean(close[t-59:t+1])-1",
+            "downside_vol_20d": "sqrt(mean(min(r1[t-19:t+1],0)^2))",
+            "drawdown_60d": "close[t]/max(close[t-59:t+1])-1",
+        },
+        "semantic_mapping_version": "v4_med_k4_b60_dd60_dvol20_v1",
+    },
+    SHADOW_VERSION_V4D: {
+        **_SHADOW_BASE,
+        "version": SHADOW_VERSION_V4D,
+        "candidate": "v4d",
+        "n_components": 3,
+        "features": ("return_20d", "bias_20d", "bias_60d", "drawdown_60d"),
+        "feature_definitions": {
+            "return_20d": "close[t]/close[t-20]-1",
+            "bias_20d": "close[t]/mean(close[t-19:t+1])-1",
+            "bias_60d": "close[t]/mean(close[t-59:t+1])-1",
+            "drawdown_60d": "close[t]/max(close[t-59:t+1])-1",
+        },
+        "semantic_mapping_version": "v4_med_k3_b60_dd60_v1",
+    },
+    SHADOW_VERSION_A3: {
+        **_SHADOW_BASE,
+        "version": SHADOW_VERSION_A3,
+        "candidate": "a3",
+        "n_components": 3,
+        "features": ("return_20d", "bias_20d", "bias_60d", "vol_20d", "drawdown_60d"),
+        "feature_definitions": {
+            "return_20d": "close[t]/close[t-20]-1",
+            "bias_20d": "close[t]/mean(close[t-19:t+1])-1",
+            "bias_60d": "close[t]/mean(close[t-59:t+1])-1",
+            "vol_20d": "std(r1[t-19:t+1],ddof=0)",
+            "drawdown_60d": "close[t]/max(close[t-59:t+1])-1",
+        },
+        "semantic_mapping_version": "v4_med_k3_b60_dd60_vol20_v1",
+    },
+}
+
 def checksum(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 CONTRACT_HASHES = {version: checksum(contract) for version, contract in _CONTRACTS.items()}
+SHADOW_CONTRACT_HASHES = {version: checksum(contract) for version, contract in SHADOW_CONTRACTS.items()}
+
+
+def resolve_shadow_version(candidate_or_version):
+    key = str(candidate_or_version or "").strip()
+    if key in SHADOW_CONTRACTS:
+        return key
+    lower = key.lower()
+    if lower in SHADOW_CANDIDATE_VERSIONS:
+        return SHADOW_CANDIDATE_VERSIONS[lower]
+    raise ValueError(f"HMM_SHADOW_CONTRACT_UNKNOWN:{candidate_or_version}")
+
+
+def get_shadow_contract(candidate_or_version):
+    return SHADOW_CONTRACTS[resolve_shadow_version(candidate_or_version)]
+
+
+def shadow_contract_hash(candidate_or_version):
+    return SHADOW_CONTRACT_HASHES[resolve_shadow_version(candidate_or_version)]
+
 
 def _selected_version():
     version = (os.environ.get(CONTRACT_VERSION_ENV) or VERSION_V2).strip()
+    if version in SHADOW_CONTRACTS:
+        raise ValueError(f"HMM_INPUT_CONTRACT_SHADOW_FORBIDDEN:{version}")
     if version not in _CONTRACTS:
         # A misspelled flag must not silently fall back to another contract.
         raise ValueError(f"HMM_INPUT_CONTRACT_VERSION_UNKNOWN:{version}")

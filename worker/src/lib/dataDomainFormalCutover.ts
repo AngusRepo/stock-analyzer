@@ -134,3 +134,49 @@ export async function completeFormalDataDomainCutover(
   ) throw new Error(`formal_data_domain_cutover_readback_failed:${domain}`)
   return { transitioned: true, status: 'complete' as const, preflight, readback }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & standalone advisory lock
+// (SPEC concurrency rules #2-#4; D1 runtime untouched).
+// `assertFormalCutoverGuard`, `markWriterEpochCutover`, and `markDataDomainCutoverComplete`
+// execute in one PG transaction prefixed by this per-domain advisory lock so concurrent
+// cutover/probe transitions cannot interleave between the 3-table guard and the 2 CAS updates.
+// Other writers mutating `data_domain_cutovers`, `data_domain_writer_epochs`, or
+// `data_domain_cutover_probe_receipts` (`dataDomainCutoverCompletion.ts`,
+// `dataDomainWriterEpoch.ts`, `dataDomainShadowBackfill.ts`, `dataDomainShadowBackfillDrain.ts`,
+// `legacyHotDataRetirement.ts` in subsequent ops batches) MUST coordinate on this same lock key
+// `ops:data_domain_formal_cutover:<domain>` when wired for PG.
+export const DATA_DOMAIN_FORMAL_CUTOVER_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const DATA_DOMAIN_FORMAL_CUTOVER_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))"
+
+export const DATA_DOMAIN_FORMAL_CUTOVER_PG_SQL = {
+  assertFormalCutoverGuard: {
+    statementKey: 'ops:read:8fcb8a57f4d7f886',
+    pgSql: `SELECT ((CASE WHEN EXISTS (
+  SELECT 1 FROM ops.data_domain_cutovers
+   WHERE domain = $1 AND status = $2 AND parity_checked_at = $3
+) AND EXISTS (
+  SELECT 1 FROM ops.data_domain_writer_epochs
+   WHERE domain = $4 AND writer_state = 'open' AND epoch = $5
+) AND EXISTS (
+  SELECT 1 FROM ops.data_domain_cutover_probe_receipts
+   WHERE domain = $6 AND status = 'passed' AND source_epoch = $7
+     AND parity_checked_at = $8 AND read_write_readback_passed = 1
+     AND rollback_restore_passed = 1
+) THEN '{}' ELSE 'formal_data_domain_cutover_guard_failed' END)::json)::text AS guard`,
+  },
+  markWriterEpochCutover: {
+    statementKey: 'ops:write:cc3bce037afb255f',
+    pgSql: `UPDATE ops.data_domain_writer_epochs
+   SET writer_state = 'cutover',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE domain = $1 AND writer_state = 'open' AND epoch = $2`,
+  },
+  markDataDomainCutoverComplete: {
+    statementKey: 'ops:write:60e02a5d244fd27e',
+    pgSql: `UPDATE ops.data_domain_cutovers
+   SET status = 'complete',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE domain = $1 AND status = $2 AND parity_checked_at = $3`,
+  },
+} as const

@@ -119,3 +119,14 @@ export function subStageCards(jobs: Map<string, SchedulerJob>, progress: Map<str
   }
   return out
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const CHAIN_SUB_STAGES_PG_SQL = {
+  loadStageProgress: {
+    statementKey: 'ops:read:9739b73c349ad3db',
+    pgSql: `SELECT business_date, stage, canonical_run_id, status, cursor_key, last_error
+  FROM ops.pipeline_stage_runs
+ WHERE business_date IN ($1, $2)
+   AND stage IN ('finlab_progress', 'pipeline_execution', 'pipeline_progress', 'pipeline_batches:input_prep', 'pipeline_batches:prepare_prediction_request')`,
+  },
+} as const

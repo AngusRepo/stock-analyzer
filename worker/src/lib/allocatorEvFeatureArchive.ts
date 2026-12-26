@@ -134,6 +134,39 @@ export async function allocatorForecastArchivePreflight(env: Env) {
   return { ready: true, index: REFERENCE_INDEX }
 }
 
+export type AllocatorForecastPgPreflightRow = { index_ready?: boolean | number | null }
+export type AllocatorForecastPgQueryFirst = (
+  sql: string,
+  params: readonly unknown[],
+) => Promise<AllocatorForecastPgPreflightRow | null | undefined>
+
+/**
+ * Card #956 (P3 ops 956-b2, CR r1 F1): PG-native deployment gate verifier companion to
+ * `allocatorForecastArchivePreflight`. Evaluates the boolean `pg_index` catalog query
+ * (`ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL.preflightActiveReferenceIndex`) directly rather than
+ * parsing SQLite `sqlite_master.sql` text (PG `pg_indexes.indexdef` differs in schema
+ * qualification, `USING btree`, casts, and parenthesization).
+ * Additive-only: D1 runtime stays on `allocatorForecastArchivePreflight` until ops PG cutover.
+ */
+export function verifyAllocatorForecastArchivePreflightPgRow(
+  row: AllocatorForecastPgPreflightRow | null | undefined,
+): { ready: true; index: string } {
+  if (row?.index_ready !== true && row?.index_ready !== 1) {
+    fail('active_reference_index_not_ready')
+  }
+  return { ready: true, index: REFERENCE_INDEX }
+}
+
+export async function allocatorForecastArchivePreflightPg(
+  queryFirst: AllocatorForecastPgQueryFirst,
+): Promise<{ ready: true; index: string }> {
+  const row = await queryFirst(
+    ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL.preflightActiveReferenceIndex.pgSql,
+    [REFERENCE_INDEX],
+  )
+  return verifyAllocatorForecastArchivePreflightPgRow(row)
+}
+
 /** No canonical source writes: the producer stages only after this returns. */
 export async function writeAllocatorForecastArchive(env: Env, input: unknown) {
   if (!object(input) || Object.keys(input).sort().join(',') !== 'rows,run_id') fail('request_invalid')
@@ -284,3 +317,146 @@ export async function reconcileAllocatorForecastReferenceTick(env: Env) {
   }
   return { ...result, cursor }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & standalone advisory lock
+// (SPEC concurrency rules #2-#4; D1 runtime untouched).
+// Shared lock key `ops:artifact_hard_ref:<artifact_id>` MUST be acquired first in the same PG
+// transaction by ALL writers/readers coordinating `ops.artifact_hard_references` and
+// `ops.run_artifacts.hard_ref_count`:
+//   - `worker/src/lib/allocatorEvFeatureArchive.ts`: `releaseArtifactHardReference` + `recomputeArtifactHardRefCount` (956-b2)
+//   - `worker/src/lib/artifactLifecycle.ts:93-134, 389-421`: hard-reference retain/release & `hard_ref_count` recompute (956-ng — MUST share this exact lock key)
+//   - `worker/src/lib/artifactExpiry.ts:47-67`: `hard_ref_count` deletion guard (956-ng — MUST coordinate under this exact lock key)
+export const ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))"
+
+export const ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL = {
+  assertWritingRun: {
+    statementKey: 'learning:read:857f6c151add91e3',
+    pgSql: `SELECT status, snapshot_date, snapshot_source, as_of_guard
+  FROM learning.allocator_ev_snapshot_runs
+ WHERE run_id = $1`,
+  },
+  preflightActiveReferenceIndex: {
+    statementKey: 'system_meta:read:05e649069d02e0be',
+    pgSql: `SELECT EXISTS (
+  SELECT 1
+    FROM pg_index i
+    JOIN pg_class idx ON idx.oid = i.indexrelid
+    JOIN pg_class tbl ON tbl.oid = i.indrelid
+    JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+    JOIN pg_attribute a1 ON a1.attrelid = i.indrelid AND a1.attnum = i.indkey[0]
+    JOIN pg_attribute a2 ON a2.attrelid = i.indrelid AND a2.attnum = i.indkey[1]
+   WHERE ns.nspname = 'ops'
+     AND tbl.relname = 'artifact_hard_references'
+     AND idx.relname = $1
+     AND i.indisvalid
+     AND i.indisready
+     AND i.indnkeyatts = 2
+     AND a1.attname = 'owner_id'
+     AND a2.attname = 'artifact_id'
+     AND i.indpred IS NOT NULL
+     AND regexp_replace(
+           lower(pg_get_expr(i.indpred, i.indrelid)),
+           '::(?:character[[:space:]]+varying|[a-z_]+)|[[:space:]]+|[()]',
+           '',
+           'g'
+         ) IN (
+           'owner_type=''allocator_ev_forecast_run''andactive=1',
+           'active=1andowner_type=''allocator_ev_forecast_run'''
+         )
+) AS index_ready`,
+  },
+  checkReleasedHardReference: {
+    statementKey: 'ops:read:029f9adfd3546ff4',
+    pgSql: `SELECT 1::bigint AS released
+  FROM ops.artifact_hard_references
+ WHERE owner_type = $1 AND owner_id = $2 AND artifact_id = $3 AND active = 0
+ LIMIT 1`,
+  },
+  readRunArtifactManifest: {
+    statementKey: 'ops:read:66eb909135ff3064',
+    pgSql: `SELECT artifact_id, retention_class, status, domain, business_date, producer_run_id,
+       canonical_run_id, r2_key, checksum, schema_version, row_count, byte_size,
+       created_at, retain_until, pinned, legal_hold, hard_ref_count,
+       checksum_verified_at, payload_deleted_at, metadata_json, updated_at
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1 AND domain = $2 AND schema_version = $3
+   AND retention_class = 'ten_year_cold_archive'
+   AND status = 'ready'
+   AND checksum_verified_at IS NOT NULL
+   AND payload_deleted_at IS NULL
+ LIMIT 1`,
+  },
+  loadRunStatusForReconcile: {
+    statementKey: 'learning:read:a7555837bb2e740b',
+    pgSql: `SELECT status
+  FROM learning.allocator_ev_snapshot_runs
+ WHERE run_id = $1`,
+  },
+  listActiveArtifactReferencesForRun: {
+    statementKey: 'ops:read:20ea220d5b5bfdfc',
+    pgSql: `SELECT artifact_id
+  FROM ops.artifact_hard_references
+ WHERE owner_type = 'allocator_ev_forecast_run'
+   AND owner_id = $1
+   AND active = 1
+   AND artifact_id > $2
+ ORDER BY artifact_id
+ LIMIT $3`,
+  },
+  checkArtifactReferencedInSnapshots: {
+    statementKey: 'learning:read:ddb02d231ff467bc',
+    pgSql: `WITH keys AS (SELECT value FROM jsonb_array_elements($1::jsonb) AS t(value))
+SELECT 1::bigint AS live
+  FROM keys k
+ WHERE EXISTS (
+   SELECT 1
+     FROM learning.allocator_ev_feature_snapshots f
+    WHERE f.snapshot_date = (k.value ->> 'snapshot_date')
+      AND f.stock_id = (k.value ->> 'stock_id')::bigint
+      AND f.snapshot_source = (k.value ->> 'snapshot_source')
+      AND CASE WHEN f.forecast_data IS NOT NULL AND f.forecast_data IS JSON
+               THEN (f.forecast_data::jsonb ->> 'artifact_id')
+               ELSE NULL END = $2
+ ) OR EXISTS (
+   SELECT 1
+     FROM learning.allocator_ev_feature_snapshot_staging s
+    WHERE s.run_id = $3
+      AND s.stock_id = (k.value ->> 'stock_id')::bigint
+      AND CASE WHEN s.forecast_data IS NOT NULL AND s.forecast_data IS JSON
+               THEN (s.forecast_data::jsonb ->> 'artifact_id')
+               ELSE NULL END = $4
+ )
+ LIMIT 1`,
+  },
+  releaseArtifactHardReference: {
+    statementKey: 'ops:write:3b0a008868017931',
+    pgSql: `UPDATE ops.artifact_hard_references
+   SET active = 0,
+       released_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE owner_type = $1 AND owner_id = $2 AND artifact_id = $3 AND active = 1`,
+  },
+  recomputeArtifactHardRefCount: {
+    statementKey: 'ops:write:c2fcd45071c0287d',
+    pgSql: `UPDATE ops.run_artifacts
+   SET hard_ref_count = (
+         SELECT COUNT(*)::bigint
+           FROM ops.artifact_hard_references r
+          WHERE r.artifact_id = ops.run_artifacts.artifact_id AND r.active = 1
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1`,
+  },
+  findNextActiveRunForReconcile: {
+    statementKey: 'ops:read:17a59ad4ee6823ae',
+    pgSql: `SELECT owner_id AS run_id
+  FROM ops.artifact_hard_references
+ WHERE owner_type = 'allocator_ev_forecast_run'
+   AND active = 1
+   AND owner_id > $1
+ ORDER BY owner_id
+ LIMIT 1`,
+  },
+} as const

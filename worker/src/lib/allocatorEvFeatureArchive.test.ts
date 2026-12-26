@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { writeAllocatorForecastArchive, readAllocatorForecastArchive, reconcileAllocatorForecastReferences,
   reconcileAllocatorForecastReferenceTick, ALLOCATOR_FORECAST_RECONCILE_CURSOR,
-  allocatorForecastArchivePreflight,
+  allocatorForecastArchivePreflight, allocatorForecastArchivePreflightPg,
+  ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL,
   allocatorForecastWriterGate, ALLOCATOR_FORECAST_ACTIVATION_KEY,
   ALLOCATOR_FORECAST_MAX_BYTES, ALLOCATOR_FORECAST_POINTER_SCHEMA } from './allocatorEvFeatureArchive'
 import { buildAdminWorkerDomainTaskMap } from './adminTriggerWorkerDomainTasks'
@@ -247,6 +248,24 @@ test('missing or wrong active inventory index blocks capture before any original
     f.db.exec('CREATE INDEX idx_allocator_forecast_active_refs_v1 ON artifact_hard_references(owner_id,artifact_id)')
     await assert.rejects(allocatorForecastArchivePreflight(f.env), /active_reference_index_not_ready/)
   } finally { f.db.close() }
+})
+
+test('PG preflight verifier queries pg_index boolean and enforces index_ready strictly (CR r1 F1)', async () => {
+  let capturedSql = ''
+  let capturedParams: readonly unknown[] = []
+  const ok = await allocatorForecastArchivePreflightPg(async (sql, params) => {
+    capturedSql = sql
+    capturedParams = params
+    return { index_ready: true }
+  })
+  assert.deepEqual(ok, { ready: true, index: 'idx_allocator_forecast_active_refs_v1' })
+  assert.equal(capturedSql, ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL.preflightActiveReferenceIndex.pgSql)
+  assert.deepEqual(capturedParams, ['idx_allocator_forecast_active_refs_v1'])
+  assert.match(capturedSql, /pg_index/)
+  assert.match(capturedSql, /indisvalid/)
+  assert.doesNotMatch(capturedSql, /pg_indexes|indexdef/)
+  await assert.rejects(allocatorForecastArchivePreflightPg(async () => ({ index_ready: false })), /active_reference_index_not_ready/)
+  await assert.rejects(allocatorForecastArchivePreflightPg(async () => null), /active_reference_index_not_ready/)
 })
 
 test('existing natural owner recovers process death after publication and retries failed proof without skipping', async () => {

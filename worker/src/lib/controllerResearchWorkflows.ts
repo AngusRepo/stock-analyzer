@@ -2132,3 +2132,40 @@ async function awaitExternalEvidenceMaterializationReceipt(
   }
   return null
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const CONTROLLER_RESEARCH_WORKFLOWS_PG_SQL = {
+  loadPipelineExecutionStage: {
+    statementKey: 'ops:read:6a7516f16b1eeca4',
+    pgSql: `SELECT status, last_error
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_execution'`,
+  },
+  loadSchedulerTicketKind: {
+    statementKey: 'ops:read:e5182d7f7c0ee6e3',
+    pgSql: `SELECT ticket_kind
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1 AND run_id = $2`,
+  },
+  readExternalEvidenceMaterializationReceipt: {
+    statementKey: 'market:read:f608b8e543df86dc',
+    pgSql: `WITH latest_quality AS (
+  SELECT (metrics_json::jsonb ->> 'generated_at') AS generated_at,
+         COUNT(*)::bigint AS source_quality_rows
+    FROM market.source_quality_metrics
+   WHERE as_of_date = $1
+     AND source IN ('official_rss', 'company_ir_rss', 'gdelt_events')
+   GROUP BY (metrics_json::jsonb ->> 'generated_at')
+  HAVING COUNT(*) = 3
+   ORDER BY generated_at DESC NULLS LAST
+   LIMIT 1
+)
+SELECT latest_quality.generated_at,
+       latest_quality.source_quality_rows,
+       (SELECT COUNT(*)::bigint FROM market.theme_signals
+         WHERE date = $2 AND generated_at = latest_quality.generated_at) AS theme_rows,
+       (SELECT COUNT(*)::bigint FROM market.stock_theme_features
+         WHERE date = $3 AND generated_at = latest_quality.generated_at) AS feature_rows
+  FROM latest_quality`,
+  },
+} as const

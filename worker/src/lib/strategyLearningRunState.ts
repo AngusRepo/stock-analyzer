@@ -859,3 +859,554 @@ export async function failStrategyLearningRun(
   ).first<{ failed: number }>()
   return Number(row?.failed ?? 0) === 1
 }
+
+// Card #956 (P3 ops 956-b2, CR r1 F2): Additive PG-native SQL constants & standalone advisory lock
+// (SPEC concurrency rules #2-#4; D1 runtime untouched).
+// Shared lock key `ops:strategy_learning_stage:<business_date>` MUST be acquired first in the
+// same PG transaction by ALL 13 cross-table writers contesting `(ops.strategy_learning_runs,
+// ops.pipeline_stage_runs)` on a `business_date` so concurrent failure propagation, repair resume,
+// finalization, post-verify close/transition, authority adoption, and finalized-lease
+// reclaim/release serialize cleanly without split-brain:
+//   - `worker/src/lib/strategyLearningRunState.ts` (8 writes, 956-b2):
+//       1. `propagateTerminalFailure` (`ops:write:f1714bdf0ba51206`)
+//       2. `resumeRepairedStrategyLearningRun` stmt 1 (`ops:write:1951db278888c7b0`)
+//       3. `resumeRepairedStrategyLearningRun` stmt 2 (`ops:write:2e632a41793bb8fb`)
+//       4. `markStrategyLearningRunFinalized` (`ops:write:c03537e84af6e1ec`)
+//       5. `closeStrategyLearningPostVerifyStage` (`ops:write:2fefde628605a924`)
+//       6. `adoptStrategyLearningPostVerifyAuthority` (`ops:write:7d39022c0aa7e3c6`)
+//       7. `reclaimStrategyLearningFinalizedLease` (`ops:write:c28472db191701fb`)
+//       8. `releaseStrategyLearningFinalizedLease` (`ops:write:f7ee92fbb4501956`)
+//   - `worker/src/lib/pipelineStageLease.ts` (5 `post_verify_chain` writes, PR #904 / 956-b1):
+//       9. `enqueueInsertPostVerify`
+//      10. `enqueueAdoptPostVerify`
+//      11. `enqueueSupersedePostVerify`
+//      12. `enqueueAuthorizedInsertPostVerify`
+//      13. `enqueueAuthorizedTransitionPostVerify`
+export const STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const STRATEGY_LEARNING_STAGE_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))"
+
+const STRATEGY_LEARNING_POLICY_CLOSURE_FENCE_PG_SQL = `(
+  (strategy_learning.production_authority_intent = 1
+    AND strategy_learning.policy_closure_status = 'materialized')
+  OR (
+    strategy_learning.production_authority_intent = 0
+    AND strategy_learning.policy_closure_status = 'evidence_only'
+    AND strategy_learning.completed_at IS NOT NULL
+    AND strategy_learning.policy_closure_completed_at IS NOT NULL
+    AND strategy_learning.expected_candidates > 0
+    AND strategy_learning.processed_candidates = strategy_learning.expected_candidates
+    AND strategy_learning.expected_decision_rows > 0
+    AND strategy_learning.persisted_decision_rows = strategy_learning.expected_decision_rows
+    AND EXISTS (
+      SELECT 1 FROM ops.pipeline_stage_runs execution
+       WHERE execution.business_date = ops.pipeline_stage_runs.business_date
+         AND execution.stage = 'pipeline_execution'
+         AND execution.canonical_run_id = ops.pipeline_stage_runs.canonical_run_id
+         AND (execution.status = 'success' OR (
+           execution.status = 'error'
+           AND (
+             SELECT COUNT(*) FROM ops.pipeline_stage_runs upstream
+              WHERE upstream.business_date = ops.pipeline_stage_runs.business_date
+                AND upstream.canonical_run_id = ops.pipeline_stage_runs.canonical_run_id
+                AND upstream.stage IN ('post_pipeline_chain', 'verify_v2')
+                AND upstream.status = 'success'
+                AND upstream.completed_at IS NOT NULL
+           ) = 2
+         ))
+    )
+    AND EXISTS (
+      SELECT 1 FROM ops.scheduler_execution_tickets_v1 root
+       WHERE root.business_date = ops.pipeline_stage_runs.business_date
+         AND root.scheduler_job_id = 'evening-chain'
+         AND root.ticket_kind = 'physical_root'
+    )
+  )
+)`
+
+export const STRATEGY_LEARNING_RUN_STATE_PG_SQL = {
+  propagateTerminalFailure: {
+    statementKey: 'ops:write:f1714bdf0ba51206',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'error',
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       last_error = (SELECT last_error FROM ops.strategy_learning_runs WHERE business_date = $1)
+ WHERE business_date = $2
+   AND stage = 'post_verify_chain'
+   AND canonical_run_id = $3
+   AND status IN ('waiting', 'running')
+   AND lease_owner IS NULL
+   AND EXISTS (
+     SELECT 1 FROM ops.strategy_learning_runs l
+      WHERE l.business_date = ops.pipeline_stage_runs.business_date
+        AND l.canonical_run_id = ops.pipeline_stage_runs.canonical_run_id
+        AND l.status = 'error'
+   )
+RETURNING last_error`,
+  },
+  loadLearningStatusForFailurePropagation: {
+    statementKey: 'ops:read:1f7277cef402583f',
+    pgSql: `SELECT status, canonical_run_id, last_error
+  FROM ops.strategy_learning_runs
+ WHERE business_date = $1`,
+  },
+  loadPostVerifyStageStatusForFailurePropagation: {
+    statementKey: 'ops:read:b25caac1a20652c1',
+    pgSql: `SELECT status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'post_verify_chain' AND canonical_run_id = $2`,
+  },
+  inspectCanonicalStrategyUniverse: {
+    statementKey: 'multi_domain:read:f0a08ac84d506c74',
+    pgSql: `SELECT MAX(r.producer_run_id) AS producer_run_id,
+       COUNT(*)::bigint AS expected_candidates
+  FROM learning.selection_reference_snapshots_v1 r
+ WHERE r.signal_date = $1
+   AND r.hard_gate_passed = 1
+   AND r.strategy_labeled = 1
+   AND r.strategy_matrix_status = 'ready'
+   AND EXISTS (
+     SELECT 1
+       FROM ops.canonical_run_heads h
+      WHERE h.logical_run_key = 'screener:' || r.signal_date || ':TW:production:market_screener'
+        AND h.run_id = r.producer_run_id
+   )`,
+  },
+  initializeStrategyLearningRun: {
+    statementKey: 'ops:write:81a2846c38eb89fd',
+    pgSql: `INSERT INTO ops.strategy_learning_runs (
+  business_date, canonical_run_id, producer_run_id, status,
+  expected_candidates, strategy_count, expected_decision_rows,
+  production_authority_intent, policy_closure_status, updated_at
+) VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, 'pending',
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT (business_date) DO UPDATE SET
+  canonical_run_id = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id
+      THEN EXCLUDED.canonical_run_id
+    ELSE strategy_learning_runs.canonical_run_id
+  END,
+  producer_run_id = EXCLUDED.producer_run_id,
+  status = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN 'queued'
+    ELSE strategy_learning_runs.status
+  END,
+  cursor_symbol = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN NULL
+    ELSE strategy_learning_runs.cursor_symbol
+  END,
+  processed_candidates = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN 0
+    ELSE strategy_learning_runs.processed_candidates
+  END,
+  persisted_decision_rows = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN 0
+    ELSE strategy_learning_runs.persisted_decision_rows
+  END,
+  expected_candidates = EXCLUDED.expected_candidates,
+  strategy_count = EXCLUDED.strategy_count,
+  expected_decision_rows = EXCLUDED.expected_decision_rows,
+  production_authority_intent = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id
+      THEN EXCLUDED.production_authority_intent
+    ELSE GREATEST(strategy_learning_runs.production_authority_intent, EXCLUDED.production_authority_intent)
+  END,
+  policy_closure_status = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN 'pending'
+    ELSE strategy_learning_runs.policy_closure_status
+  END,
+  policy_closure_reason = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN NULL
+    ELSE strategy_learning_runs.policy_closure_reason
+  END,
+  policy_closure_completed_at = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN NULL
+    ELSE strategy_learning_runs.policy_closure_completed_at
+  END,
+  lease_owner = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN NULL
+    ELSE strategy_learning_runs.lease_owner
+  END,
+  lease_expires_at = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN NULL
+    ELSE strategy_learning_runs.lease_expires_at
+  END,
+  completed_at = CASE
+    WHEN strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id THEN NULL
+    ELSE strategy_learning_runs.completed_at
+  END,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+WHERE strategy_learning_runs.status <> 'success'
+  AND (strategy_learning_runs.status <> 'error'
+    OR strategy_learning_runs.producer_run_id IS DISTINCT FROM EXCLUDED.producer_run_id)`,
+  },
+  loadStrategyLearningRun: {
+    statementKey: 'ops:read:b035d160967d57a7',
+    pgSql: `SELECT business_date, canonical_run_id, producer_run_id, status, cursor_symbol,
+       expected_candidates, processed_candidates, strategy_count,
+       expected_decision_rows, persisted_decision_rows,
+       lease_owner, lease_expires_at, completed_at,
+       production_authority_intent, policy_closure_status,
+       policy_closure_reason, policy_closure_completed_at
+  FROM ops.strategy_learning_runs
+ WHERE business_date = $1`,
+  },
+  resumeRepairedLearningRun: {
+    statementKey: 'ops:write:1951db278888c7b0',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET status = 'queued',
+       last_error = NULL,
+       policy_closure_reason = $1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       expected_candidates = COALESCE($2::bigint, expected_candidates),
+       strategy_count = COALESCE($3::bigint, strategy_count),
+       expected_decision_rows = COALESCE($4::bigint, expected_decision_rows)
+ WHERE business_date = $5
+   AND canonical_run_id = $6
+   AND producer_run_id = $7
+   AND status = 'error'
+   AND lease_owner IS NULL
+   AND lease_expires_at IS NULL
+   AND EXISTS (
+     SELECT 1 FROM ops.pipeline_stage_runs p
+      WHERE p.business_date = ops.strategy_learning_runs.business_date
+        AND p.stage = 'post_verify_chain'
+        AND p.canonical_run_id = ops.strategy_learning_runs.canonical_run_id
+        AND p.status IN ('error', 'waiting')
+        AND p.lease_owner IS NULL
+   )
+   AND EXISTS (
+     SELECT 1 FROM ops.pipeline_stage_runs p
+      WHERE p.business_date = ops.strategy_learning_runs.business_date
+        AND p.stage = 'pipeline_execution'
+        AND p.canonical_run_id = ops.strategy_learning_runs.canonical_run_id
+        AND p.status = 'success'
+   )`,
+  },
+  resumeRepairedPostVerifyStage: {
+    statementKey: 'ops:write:2e632a41793bb8fb',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'waiting',
+       completed_at = NULL,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $1
+   AND stage = 'post_verify_chain'
+   AND canonical_run_id = $2
+   AND status IN ('error', 'waiting')
+   AND lease_owner IS NULL
+   AND EXISTS (
+     SELECT 1 FROM ops.strategy_learning_runs l
+      WHERE l.business_date = ops.pipeline_stage_runs.business_date
+        AND l.canonical_run_id = ops.pipeline_stage_runs.canonical_run_id
+        AND l.status = 'queued'
+        AND l.policy_closure_reason = $3
+   )`,
+  },
+  claimStrategyLearningPage: {
+    statementKey: 'ops:write:6904585200be0de0',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET status = 'running',
+       lease_owner = $1,
+       lease_expires_at = to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($2::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+       attempt_count = attempt_count + 1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       last_error = NULL
+ WHERE business_date = $3
+   AND canonical_run_id = $4
+   AND status IN ('queued', 'running')
+   AND COALESCE(cursor_symbol, '') = $5
+   AND (
+     lease_owner IS NULL
+     OR lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+     OR lease_owner = $6
+   )
+RETURNING business_date, canonical_run_id, producer_run_id, status, cursor_symbol,
+          expected_candidates, processed_candidates, strategy_count,
+          expected_decision_rows, persisted_decision_rows,
+          lease_owner, lease_expires_at, completed_at,
+          production_authority_intent, policy_closure_status,
+          policy_closure_reason, policy_closure_completed_at`,
+  },
+  heartbeatStrategyLearningLease: {
+    statementKey: 'ops:write:393dabcdf874e74d',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET lease_expires_at = to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($1::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND canonical_run_id = $3
+   AND status IN ('running', 'success')
+   AND lease_owner = $4
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+RETURNING 1::bigint AS renewed`,
+  },
+  checkpointStrategyLearningPage: {
+    statementKey: 'ops:write:34c80c76660ab5fc',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET status = 'queued',
+       cursor_symbol = $1,
+       processed_candidates = processed_candidates + $2,
+       persisted_decision_rows = persisted_decision_rows + $3,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $4
+   AND canonical_run_id = $5
+   AND status = 'running'
+   AND lease_owner = $6
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND COALESCE(cursor_symbol, '') = $7
+RETURNING 1::bigint AS checkpointed`,
+  },
+  countStrategyDecisionCoverage: {
+    statementKey: 'learning:read:e962523d27ef6a80',
+    pgSql: `SELECT COUNT(DISTINCT d.symbol)::bigint AS candidate_rows,
+       COUNT(*)::bigint AS decision_rows
+  FROM learning.strategy_decision_log d
+  JOIN learning.strategy_spec_registry s
+    ON s.strategy_id = d.strategy_id AND s.version = d.strategy_version
+ WHERE d.date = $1 AND s.status <> 'retired'`,
+  },
+  completeStrategyLearningRun: {
+    statementKey: 'ops:write:5ae5ce84709e213b',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET status = 'running',
+       processed_candidates = $1,
+       persisted_decision_rows = $2,
+       lease_expires_at = to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($3::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+       completed_at = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       last_error = NULL
+ WHERE business_date = $4
+   AND canonical_run_id = $5
+   AND status = 'running'
+   AND lease_owner = $6
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+RETURNING 1::bigint AS completed`,
+  },
+  markStrategyLearningRunFinalized: {
+    statementKey: 'ops:write:c03537e84af6e1ec',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET status = 'success',
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       last_error = NULL
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND status = 'running'
+   AND lease_owner = $3
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND processed_candidates = expected_candidates
+   AND persisted_decision_rows = expected_decision_rows
+   AND policy_closure_status IN ('materialized', 'evidence_only')
+   AND (
+     production_authority_intent = 0
+     OR policy_closure_status = 'materialized'
+   )
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs p
+      WHERE p.business_date = ops.strategy_learning_runs.business_date
+        AND p.stage = 'post_verify_chain'
+        AND p.canonical_run_id = ops.strategy_learning_runs.canonical_run_id
+        AND p.status IN ('running', 'waiting', 'success')
+   )
+RETURNING 1::bigint AS finalized`,
+  },
+  recordStrategyLearningPolicyClosure: {
+    statementKey: 'ops:write:070498e61eff35d3',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET policy_closure_status = $1,
+       policy_closure_reason = $2,
+       policy_closure_completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $3
+   AND canonical_run_id = $4
+   AND status = 'running'
+   AND lease_owner = $5
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND processed_candidates = expected_candidates
+   AND persisted_decision_rows = expected_decision_rows
+   AND (
+     production_authority_intent = 0
+     OR $6::text = 'materialized'
+   )
+RETURNING 1::bigint AS recorded`,
+  },
+  checkPostVerifyStageAlreadyClosed: {
+    statementKey: 'ops:read:df1067b508f9763b',
+    pgSql: `SELECT 1::bigint AS closed
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'post_verify_chain'
+   AND canonical_run_id = $2 AND status = 'success'
+   AND EXISTS (
+     SELECT 1
+       FROM ops.strategy_learning_runs strategy_learning
+      WHERE strategy_learning.business_date = ops.pipeline_stage_runs.business_date
+        AND strategy_learning.canonical_run_id = ops.pipeline_stage_runs.canonical_run_id
+        AND strategy_learning.status = 'success'
+        AND ${STRATEGY_LEARNING_POLICY_CLOSURE_FENCE_PG_SQL}
+   )
+ LIMIT 1`,
+  },
+  closePostVerifyStageSuccess: {
+    statementKey: 'ops:write:2fefde628605a924',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'success',
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       last_error = NULL
+ WHERE business_date = $1 AND stage = 'post_verify_chain'
+   AND canonical_run_id = $2 AND status = 'waiting'
+   AND lease_owner IS NULL
+   AND EXISTS (
+     SELECT 1
+       FROM ops.strategy_learning_runs strategy_learning
+      WHERE strategy_learning.business_date = ops.pipeline_stage_runs.business_date
+        AND strategy_learning.canonical_run_id = ops.pipeline_stage_runs.canonical_run_id
+        AND strategy_learning.status = 'success'
+        AND ${STRATEGY_LEARNING_POLICY_CLOSURE_FENCE_PG_SQL}
+   )
+RETURNING 1::bigint AS closed`,
+  },
+  hasStrategyLearningPostVerifyAuthority: {
+    statementKey: 'ops:read:a552ea9995be3f1f',
+    pgSql: `SELECT 1::bigint AS authorized
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'post_verify_chain'
+   AND canonical_run_id = $2
+   AND status IN ('running', 'waiting', 'success')
+ LIMIT 1`,
+  },
+  adoptStrategyLearningPostVerifyAuthority: {
+    statementKey: 'ops:write:7d39022c0aa7e3c6',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET canonical_run_id = $1,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND canonical_run_id <> $3
+   AND status = 'queued'
+   AND lease_owner IS NULL AND lease_expires_at IS NULL
+   AND expected_candidates > 0
+   AND processed_candidates = expected_candidates
+   AND expected_decision_rows > 0
+   AND persisted_decision_rows = expected_decision_rows
+   AND last_error LIKE 'strategy_learning_finalize_authority_lost:%'
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs p
+      WHERE p.business_date = ops.strategy_learning_runs.business_date
+        AND p.stage = 'post_verify_chain'
+        AND p.canonical_run_id = $4
+        AND p.status IN ('running', 'waiting', 'success')
+   )
+RETURNING 1::bigint AS adopted`,
+  },
+  reclaimStrategyLearningFinalizedLease: {
+    statementKey: 'ops:write:c28472db191701fb',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET lease_expires_at = to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($1::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2 AND canonical_run_id = $3
+   AND status = 'success' AND completed_at IS NOT NULL
+   AND lease_owner IS NOT NULL AND lease_owner = $4
+   AND lease_expires_at IS NOT NULL
+   AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs p
+      WHERE p.business_date = ops.strategy_learning_runs.business_date
+        AND p.stage = 'post_verify_chain'
+        AND p.canonical_run_id = ops.strategy_learning_runs.canonical_run_id
+        AND p.status IN ('running', 'waiting', 'success')
+   )
+RETURNING 1::bigint AS reclaimed`,
+  },
+  releaseStrategyLearningFinalizedLease: {
+    statementKey: 'ops:write:f7ee92fbb4501956',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET lease_owner = NULL,
+       lease_expires_at = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $1 AND canonical_run_id = $2
+   AND status = 'success' AND completed_at IS NOT NULL
+   AND lease_owner = $3
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs p
+      WHERE p.business_date = ops.strategy_learning_runs.business_date
+        AND p.stage = 'post_verify_chain'
+        AND p.canonical_run_id = ops.strategy_learning_runs.canonical_run_id
+        AND p.status IN ('running', 'waiting', 'success')
+   )
+RETURNING 1::bigint AS released`,
+  },
+  deferStrategyLearningFinalizer: {
+    statementKey: 'ops:write:40a3e80fdbf8456e',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET status = 'queued',
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = NULL,
+       policy_closure_status = 'pending',
+       policy_closure_reason = $1,
+       policy_closure_completed_at = NULL,
+       last_error = $2,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $3 AND canonical_run_id = $4
+   AND status = 'running' AND lease_owner = $5
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND processed_candidates = expected_candidates
+   AND persisted_decision_rows = expected_decision_rows
+RETURNING 1::bigint AS deferred`,
+  },
+  releaseStrategyLearningPageForRetry: {
+    statementKey: 'ops:write:19f7164a93bd7354',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET status = 'queued',
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       last_error = $1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2 AND canonical_run_id = $3
+   AND status = 'running' AND lease_owner = $4
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+RETURNING 1::bigint AS released`,
+  },
+  failStrategyLearningRun: {
+    statementKey: 'ops:write:80259403e3d5a6a4',
+    pgSql: `UPDATE ops.strategy_learning_runs
+   SET status = 'error',
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = NULL,
+       policy_closure_status = 'pending',
+       policy_closure_reason = $1,
+       policy_closure_completed_at = NULL,
+       last_error = $2,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $3 AND canonical_run_id = $4
+   AND status = 'running' AND lease_owner = $5
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+RETURNING 1::bigint AS failed`,
+  },
+} as const
+
+// Additional PG-native SQL constant for `inspectCanonicalStrategyUniverse` (explicit producerRunId branch,
+// `SELECT ? AS producer_run_id, COUNT(*) ...` omitted by the SQLite inventory regex but covered live).
+export const STRATEGY_LEARNING_RUN_STATE_EXTRA_PG_SQL = {
+  inspectCanonicalStrategyUniverseByProducerRunId: {
+    statementKey: 'extra:learning:read:strategyLearningRunState.inspectCanonicalStrategyUniverseByProducerRunId',
+    pgSql: `SELECT $1::text AS producer_run_id, COUNT(*)::bigint AS expected_candidates
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $2
+   AND producer_run_id = $3
+   AND hard_gate_passed = 1
+   AND strategy_labeled = 1
+   AND strategy_matrix_status = 'ready'`,
+  },
+} as const

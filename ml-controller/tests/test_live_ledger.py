@@ -504,7 +504,13 @@ def test_cash_dividend_is_recorded_immutable_and_excluded_from_net_external_flow
     )
     assert day2["net_external_flow"] == 0.0
     assert day2["return_index"] == pytest.approx(1.05)
-    assert ledger.append_snapshot(day2) == day2
+    # CR r3 F3: appending with stale expected_cash_dividends=0 MUST fail closed!
+    with pytest.raises(RuntimeError, match="live_snapshot_flow_changed"):
+        ledger.append_snapshot(day2)
+    assert ledger.append_snapshot(
+        day2,
+        expected_cash_dividends=ledger.cash_dividends_total(SCOPE, "2026-12-11", after="2026-12-10"),
+    ) == day2
 
     # CR r2 R5: Post-close cash_dividend on an already-closed day MUST be refused
     # (live_cash_flow_date_already_closed); late payouts must be recorded on the next open trading day.
@@ -616,7 +622,13 @@ def test_commission_rebate_is_recorded_immutable_and_excluded_from_net_external_
     )
     assert day2["net_external_flow"] == 0.0
     assert day2["return_index"] == pytest.approx(1.02)
-    assert ledger.append_snapshot(day2) == day2
+    # CR r3 F3: appending with stale expected_commission_rebates=0 MUST fail closed!
+    with pytest.raises(RuntimeError, match="live_snapshot_flow_changed"):
+        ledger.append_snapshot(day2)
+    assert ledger.append_snapshot(
+        day2,
+        expected_commission_rebates=ledger.commission_rebates_total(SCOPE, "2026-12-11", after="2026-12-10"),
+    ) == day2
 
     # CR r2 R5: Post-close commission_rebate on an already-closed day MUST be refused
     # (live_cash_flow_date_already_closed); late rebates must be recorded on the next open trading day.

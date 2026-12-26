@@ -106,6 +106,10 @@ def _validate_inputs(
     }
 
 
+def _is_pg_cutover_active() -> bool:
+    return str(os.environ.get("EXECUTION_PG_CUTOVER_ACTIVE") or "").strip().lower() in {"1", "true", "yes"}
+
+
 def _open_ledger(
     *,
     target: str | None = None,
@@ -134,6 +138,10 @@ def _open_ledger(
         raise ValueError("live_cash_flow_target_required")
 
     if resolved_target == "pg":
+        # SA G1 ruling: refuse --target pg by default before execution cutover (1/9-1/10)
+        # so an operator cannot accidentally write to unread PG before cutover.
+        if not _is_pg_cutover_active():
+            raise ValueError("live_cash_flow_pg_cutover_not_active")
         resolved_dsn = (pg_dsn or os.environ.get("CLOUDSQL_EXECUTION_PG_DSN") or "").strip()
         if not resolved_dsn:
             raise ValueError("live_cash_flow_pg_dsn_required")

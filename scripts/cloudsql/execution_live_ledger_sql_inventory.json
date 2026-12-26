@@ -31,12 +31,13 @@
       "reads_other_rows_or_tables": true,
       "referenced_tables": [
         "live_daily_snapshots_v1",
-        "live_cash_flows_v1"
+        "live_cash_flows_v1",
+        "broker_execution_events"
       ],
       "lock": "pg_advisory_xact_lock(account_scope)",
       "lock_key_derivation": "int64_signed_be(sha256('execution:live_ledger:' || account_scope)[0:8])",
       "lock_timeout": "5s",
-      "rationale": "Reads SUM(amount) from live_cash_flows_v1 and latest/later rows from live_daily_snapshots_v1 before inserting; shares account_scope advisory lock with live_cash_flows_v1.insert so concurrent cashflow and NAV snapshot writes strictly serialize."
+      "rationale": "Re-verifies ALL FIVE concurrent-write invariants inside pg_advisory_xact_lock(account_scope): (1) deposit/withdrawal SUM, (2) cash_dividend SUM, (3) commission_rebate SUM from live_cash_flows_v1, (4) corporate action confirmations digest, and (5) position alignments digest from broker_execution_events, plus latest/later rows from live_daily_snapshots_v1 before inserting."
     },
     {
       "id": "execution.live_cash_flows_v1.select_by_id",
@@ -133,6 +134,37 @@
       ],
       "lock": "read_only",
       "rationale": "Read-only listing of M1-c corporate action confirmations for daily close reconciliation."
+    },
+    {
+      "id": "execution.broker_execution_events.insert_position_alignment",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.record_position_alignment",
+      "table": "broker_execution_events",
+      "operation": "WRITE",
+      "reads_other_rows_or_tables": true,
+      "referenced_tables": [
+        "broker_execution_events",
+        "broker_execution_intents",
+        "broker_execution_legs",
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "pg_advisory_xact_lock(account_scope)",
+      "lock_key_derivation": "int64_signed_be(sha256('execution:live_ledger:' || account_scope)[0:8])",
+      "lock_timeout": "5s",
+      "rationale": "Checks NOT EXISTS on live_daily_snapshots_v1(account_scope, business_date >= business_date) before writing an append-only broker_holdings_alignment event (and resolving any prior-day legs); shares account_scope advisory lock with live_daily_snapshots_v1.insert to prevent READ COMMITTED write skew."
+    },
+    {
+      "id": "execution.broker_execution_events.list_position_alignments",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.list_position_alignments",
+      "table": "broker_execution_events",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "broker_execution_events"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only listing of append-only broker position alignments for daily close reconciliation and F3 digest verification."
     },
     {
       "id": "execution.live_daily_snapshots_v1.select_previous",

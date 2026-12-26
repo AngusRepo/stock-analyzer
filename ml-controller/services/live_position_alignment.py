@@ -643,6 +643,8 @@ def align_ledger_with_broker(
     alignment_kind: str | None = None,
     net_proceeds_twd: float | int | None = None,
     business_date: str | None = None,
+    account_scope: str | None = None,
+    enforce_unclosed_snapshot: bool = False,
     expected_deltas: Mapping[str, int] | None = None,
     resolve_prior_day_legs: bool = True,
     today: str | None = None,
@@ -693,6 +695,14 @@ def align_ledger_with_broker(
         clean_bdate = str(business_date).strip()
         if len(clean_bdate) != 10 or clean_bdate[4] != "-" or clean_bdate[7] != "-":
             raise ValueError("alignment_business_date_invalid")
+
+    clean_scope: str | None = None
+    if account_scope is not None:
+        clean_scope = str(account_scope).strip()
+        if not clean_scope.startswith("live:sinopac:"):
+            raise ValueError("live_ledger_scope_invalid")
+    if enforce_unclosed_snapshot and (not clean_scope or not clean_bdate):
+        raise ValueError("alignment_closed_snapshot_guard_requires_scope_and_date")
 
     current = (now or _utc_now()).astimezone(timezone.utc)
     aligned_at = current.isoformat()
@@ -861,6 +871,16 @@ def align_ledger_with_broker(
                 "after": before,
             }
 
+    if enforce_unclosed_snapshot and clean_scope and clean_bdate:
+        closed_pre = query_fn(
+            "SELECT business_date FROM live_daily_snapshots_v1 "
+            "WHERE account_scope = ? AND business_date >= ? ORDER BY business_date DESC LIMIT 1",
+            [clean_scope, clean_bdate],
+            timeout,
+        )
+        if closed_pre:
+            raise ValueError("live_position_alignment_date_already_closed")
+
     # CR r4 F3(4): resolve prior-day unclosed legs (expired ROD orders from earlier trading days)
     # by transitioning them to terminal state with explicit audit trail.
     resolved_prior_day_legs: list[dict[str, Any]] = []
@@ -939,6 +959,8 @@ def align_ledger_with_broker(
         evidence_material["net_proceeds_twd"] = parsed_proceeds
     if clean_bdate is not None:
         evidence_material["business_date"] = clean_bdate
+    if clean_scope is not None:
+        evidence_material["account_scope"] = clean_scope
     if resolved_prior_day_legs:
         evidence_material["resolved_prior_day_legs"] = resolved_prior_day_legs
     if resolved_overfilled_legs:
@@ -952,23 +974,62 @@ def align_ledger_with_broker(
         "aligned_at": aligned_at,
     }
 
-    execute_fn(
-        """INSERT INTO broker_execution_events
-           (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
-            event_status, event_time, exchange_sequence, payload_json, source)
-           VALUES (?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(event_id) DO NOTHING""",
-        [
-            event_id,
-            ALIGNMENT_EVENT_TYPE,
-            ALIGNMENT_EVENT_STATUS,
-            aligned_at,
-            alignment_id,
-            canonical_json(record),
-            ALIGNMENT_EVENT_SOURCE,
-        ],
-        timeout,
-    )
+    if enforce_unclosed_snapshot and clean_scope and clean_bdate:
+        execute_fn(
+            """INSERT INTO broker_execution_events
+               (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
+                event_status, event_time, exchange_sequence, payload_json, source)
+               SELECT ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope = ? AND business_date >= ?
+               )
+               ON CONFLICT(event_id) DO NOTHING""",
+            [
+                event_id,
+                ALIGNMENT_EVENT_TYPE,
+                ALIGNMENT_EVENT_STATUS,
+                aligned_at,
+                alignment_id,
+                canonical_json(record),
+                ALIGNMENT_EVENT_SOURCE,
+                clean_scope,
+                clean_bdate,
+            ],
+            timeout,
+        )
+        persisted = query_fn(
+            "SELECT event_id FROM broker_execution_events WHERE event_id = ? LIMIT 1",
+            [event_id],
+            timeout,
+        )
+        if not persisted:
+            closed_rows = query_fn(
+                "SELECT business_date FROM live_daily_snapshots_v1 "
+                "WHERE account_scope = ? ORDER BY business_date DESC LIMIT 1",
+                [clean_scope],
+                timeout,
+            )
+            if closed_rows and str(closed_rows[0].get("business_date") or "") >= clean_bdate:
+                raise ValueError("live_position_alignment_date_already_closed")
+            raise RuntimeError("live_position_alignment_not_persisted")
+    else:
+        execute_fn(
+            """INSERT INTO broker_execution_events
+               (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
+                event_status, event_time, exchange_sequence, payload_json, source)
+               VALUES (?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(event_id) DO NOTHING""",
+            [
+                event_id,
+                ALIGNMENT_EVENT_TYPE,
+                ALIGNMENT_EVENT_STATUS,
+                aligned_at,
+                alignment_id,
+                canonical_json(record),
+                ALIGNMENT_EVENT_SOURCE,
+            ],
+            timeout,
+        )
 
     after = check_broker_ledger_alignment(
         query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current, timeout=timeout

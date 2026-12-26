@@ -36,7 +36,10 @@ from services.live_ledger import (
     TW,
     _run_with_timeout,
     build_daily_snapshot,
+    corporate_action_confirmations_digest,
     evaluate_live_drawdown_pause,
+    filter_position_alignments_for_window,
+    position_alignments_digest,
     reconcile_live_cash,
     reconcile_live_day_one,
     verify_observation_sha256,
@@ -296,6 +299,7 @@ def build_live_ledger_alert_payload(
     missing_symbols: Iterable[str] = (),
     corporate_actions: Iterable[Mapping[str, Any]] = (),
     holdings_mismatches: Iterable[Mapping[str, Any]] = (),
+    unreconciled_prior_day_legs: Iterable[Mapping[str, Any]] = (),
     uncovered_symbols: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Build a safe Discord webhook embed (zero account IDs, zero raw balances)."""
@@ -315,6 +319,15 @@ def build_live_ledger_alert_payload(
         for m in holdings_mismatches
         if isinstance(m, Mapping) and str(m.get("symbol") or "").strip()
     ]
+    prior_leg_items = [
+        f"{re.sub(r'[^A-Za-z0-9_:-]', '', str(leg.get('leg_id') or ''))[:48]} "
+        f"({re.sub(r'[^A-Za-z0-9]', '', str(leg.get('symbol') or ''))[:16]} "
+        f"{re.sub(r'[^a-z]', '', str(leg.get('side') or '').lower())[:8]} "
+        f"trade_date={re.sub(r'[^0-9-]', '', str(leg.get('trade_date') or ''))[:10]} "
+        f"status={re.sub(r'[^A-Z_]', '', str(leg.get('status') or '').upper())[:24]})"
+        for leg in unreconciled_prior_day_legs
+        if isinstance(leg, Mapping) and str(leg.get("leg_id") or leg.get("symbol") or "").strip()
+    ]
 
     lines = [
         f"**交易日：** `{safe_day}`",
@@ -325,23 +338,33 @@ def build_live_ledger_alert_payload(
         lines.append(f"**缺報價標的：** `{', '.join(symbols)}`")
     if holding_items:
         lines.append(f"**持股差異標的：** `{'; '.join(holding_items)}`")
+    if prior_leg_items:
+        lines.append(f"**前一日未結委託 leg：** `{'; '.join(prior_leg_items)}`")
     if uncovered:
         lines.append(f"**公司行為資料未涵蓋標的：** `{', '.join(uncovered)}`")
     if ca_items:
         lines.append(f"**股利 / 除權息事件（未算作出入金）：** `{', '.join(ca_items)}`")
 
     if kind == "holdings":
-        title = "⚠️ 實盤每日帳本持股對帳不符 — 當日不關帳、已暫停新買單"
-        lines.append("系統帳本持股與券商實際持股不一致（可能為成交回報晚到或緊急手動賣出），當日暫不關帳並將於 30 分鐘後重試；若為緊急手動賣出，請先執行持股對齊流程。賣單與停損不受影響。")
+        if safe_reason == "live_ledger_unreconciled_prior_day_legs":
+            title = "⚠️ 實盤每日帳本偵測到前一日未結委託 leg — 當日不關帳、已暫停新買單"
+            lines.append("系統帳本仍有前一日未結委託 leg（非股數差異），請 M1-c 取得 Wei 核准後執行 `tools/live/live_position_align.py --apply` 結清前一日 leg 並對齊帳本，再重試關帳。賣單與停損不受影響。")
+        else:
+            title = "⚠️ 實盤每日帳本持股對帳不符 — 當日不關帳、已暫停新買單"
+            lines.append("系統帳本持股與券商實際持股不一致（可能為成交回報晚到、緊急手動賣出、配股或減資），當日暫不關帳並將於 30 分鐘後重試；若確認為手動賣出／配股／減資，請 M1-c 取得 Wei 核准後執行 `tools/live/live_position_align.py --apply` 完成持股對齊（手動賣出須填 `--kind manual_sell --net-proceeds-twd <實收淨額>`）。賣單與停損不受影響。")
         color = 0xED4245
     elif kind == "reconciliation":
-        if safe_reason == "live_ledger_corporate_action_pending_manual_confirmation":
+        if safe_reason == "live_ledger_manual_sell_proceeds_required":
+            title = "⚠️ 實盤每日帳本手動賣出金額待補 — 當日不關帳"
+            lines.append("偵測到手動賣出持股對齊紀錄缺少實收淨額（`net_proceeds_twd`），系統絕不關閉現金對帳。請 M1-c 依券商對帳單實收淨額執行 `tools/live/live_position_align.py --kind manual_sell --net-proceeds-twd <實收淨額> --apply` 補齊後再重試關帳。")
+            color = 0xED4245
+        elif safe_reason == "live_ledger_corporate_action_pending_manual_confirmation":
             title = "⚠️ 實盤每日帳本除權／配股／減資／現增 — 待人工確認"
-            lines.append("偵測到配股、除權、減資或現金增資事件，系統不會自動猜測數字亦不關帳。請 M1-c 取得 Wei 核准原文後執行 `tools/live/live_corporate_action_confirm.py --apply` 寫入確認紀錄，再重試關帳。")
+            lines.append("偵測到配股、除權、減資或現金增資事件，系統不會自動猜測數字亦不關帳。請 M1-c 取得 Wei 核准原文後執行 `tools/live/live_corporate_action_confirm.py --apply`（若伴隨股數變動亦須先執行 `tools/live/live_position_align.py --apply`）寫入確認紀錄，再重試關帳。")
             color = 0xF0B232
         else:
             title = "⚠️ 實盤每日帳本現金對帳不符 — 當日不關帳"
-            lines.append("券商現金與「昨日現金＋今日成交＋交割＋已記錄出入金＋股利＋手續費月退」超過整數手續費／稅捨入容許差額，當日尚未關帳，請核對後再補記或處理。")
+            lines.append("券商現金與「昨日現金＋今日成交＋已記錄手動賣出實收＋交割＋已記錄出入金＋股利＋手續費月退」超過整數手續費／稅捨入容許差額，當日尚未關帳，請核對後再補記或處理。")
             color = 0xED4245
     else:
         title = "⚠️ 實盤每日淨值快照失敗 — 已達 21:00 重試上限"
@@ -520,29 +543,23 @@ def _parse_utc_ts(raw: Any) -> datetime | None:
 def _recent_broker_alignments(
     query_fn: Callable[[str, list[Any] | None, float], list[dict[str, Any]]],
     *,
+    account_scope: str | None = None,
     previous_snapshot: Mapping[str, Any] | None,
     business_date: str,
     now_utc: datetime,
 ) -> list[dict[str, Any]]:
-    """Return broker_holdings_alignment records created after previous_snapshot (for W1 recovery)."""
-    rows = list_broker_ledger_alignments(query_fn, limit=100, timeout=5.0)
-    prev_created = _parse_utc_ts(previous_snapshot.get("created_at")) if isinstance(previous_snapshot, Mapping) else None
+    """Return broker_holdings_alignment records in (previous_snapshot, business_date] (shared with F3 digest)."""
+    rows = list_broker_ledger_alignments(query_fn, limit=200, timeout=5.0)
+    prev_created = previous_snapshot.get("created_at") if isinstance(previous_snapshot, Mapping) else None
     prev_date = str(previous_snapshot.get("business_date") or "").strip() if isinstance(previous_snapshot, Mapping) else ""
-    matched: list[dict[str, Any]] = []
-    for rec in rows:
-        ev_dt = _parse_utc_ts(rec.get("aligned_at") or rec.get("event_time"))
-        if ev_dt is not None:
-            if ev_dt > now_utc:
-                continue
-            if prev_created is not None:
-                if ev_dt <= prev_created:
-                    continue
-            elif prev_date:
-                ev_tw_day = ev_dt.astimezone(TW).date().isoformat()
-                if ev_tw_day <= prev_date:
-                    continue
-            matched.append(rec)
-    return matched
+    return filter_position_alignments_for_window(
+        rows,
+        account_scope=account_scope,
+        business_date=business_date,
+        after_date=prev_date or None,
+        previous_created_at=prev_created,
+        now_utc=now_utc,
+    )
 
 
 def run_live_daily_snapshot(
@@ -598,6 +615,7 @@ def run_live_daily_snapshot(
         missing_symbols: Iterable[str] = (),
         corporate_actions: Iterable[Mapping[str, Any]] = (),
         holdings_mismatches: Iterable[Mapping[str, Any]] = (),
+        unreconciled_prior_day_legs: Iterable[Mapping[str, Any]] = (),
         uncovered_symbols: Iterable[str] = (),
         extra: Mapping[str, Any] | None = None,
         immediate_alert: bool = False,
@@ -613,6 +631,7 @@ def run_live_daily_snapshot(
                 missing_symbols=missing_symbols,
                 corporate_actions=corporate_actions,
                 holdings_mismatches=holdings_mismatches,
+                unreconciled_prior_day_legs=unreconciled_prior_day_legs,
                 uncovered_symbols=uncovered_symbols,
             )
             if kind == "holdings":
@@ -822,13 +841,31 @@ def run_live_daily_snapshot(
 
     if not holdings_alignment.get("aligned"):
         mismatches = list(holdings_alignment.get("mismatches") or [])
+        prior_day_legs = list(holdings_alignment.get("unreconciled_prior_day_legs") or [])
+        if not mismatches and prior_day_legs:
+            return _fail(
+                "live_ledger_unreconciled_prior_day_legs",
+                kind="holdings",
+                holdings_mismatches=mismatches,
+                unreconciled_prior_day_legs=prior_day_legs,
+                extra={
+                    "holdings_alignment": holdings_alignment,
+                    "holdings_mismatches": mismatches,
+                    "unreconciled_prior_day_legs": prior_day_legs,
+                    "alignment_tool": "tools/live/live_position_align.py",
+                },
+                immediate_alert=True,
+            )
         return _fail(
             "live_ledger_holdings_mismatch",
             kind="holdings",
             holdings_mismatches=mismatches,
+            unreconciled_prior_day_legs=prior_day_legs,
             extra={
                 "holdings_alignment": holdings_alignment,
                 "holdings_mismatches": mismatches,
+                "unreconciled_prior_day_legs": prior_day_legs,
+                "alignment_tool": "tools/live/live_position_align.py",
             },
             immediate_alert=True,
         )
@@ -838,6 +875,7 @@ def run_live_daily_snapshot(
         try:
             broker_alignments = _recent_broker_alignments(
                 exec_query,
+                account_scope=account_scope,
                 previous_snapshot=previous,
                 business_date=day,
                 now_utc=current.astimezone(timezone.utc),
@@ -876,6 +914,7 @@ def run_live_daily_snapshot(
     except Exception as exc:
         return _fail(f"live_ledger_corporate_actions_unavailable:{type(exc).__name__}")
 
+    day_trade_eligible = bool(live_config.get("day_trade_eligible_account") is True)
     try:
         if previous is not None:
             recon_result = reconcile_live_cash(
@@ -891,6 +930,7 @@ def run_live_daily_snapshot(
                 corporate_action_confirmations=corp_confirmations,
                 uncovered_corporate_action_symbols=uncovered_symbols,
                 broker_alignments=broker_alignments,
+                day_trade_eligible_account=day_trade_eligible,
             )
         else:
             recon_result = reconcile_live_day_one(
@@ -904,6 +944,7 @@ def run_live_daily_snapshot(
                 uncovered_corporate_action_symbols=uncovered_symbols,
                 recorded_cash_dividends=cash_dividends,
                 recorded_commission_rebates=commission_rebates,
+                day_trade_eligible_account=day_trade_eligible,
             )
     except Exception as exc:
         return _fail(f"live_ledger_reconciliation_error:{exc}")
@@ -922,6 +963,7 @@ def run_live_daily_snapshot(
         )
 
     # 9. Build & append immutable daily snapshot (idempotent on exact payload_sha256; errors on mismatch).
+    # CR r3 F3: pass all 5 concurrent-write invariants so append_snapshot aborts if any landed mid-flight.
     try:
         snapshot = build_daily_snapshot(
             observation=observation,
@@ -931,7 +973,24 @@ def run_live_daily_snapshot(
             previous=previous,
             session_close=live_config["session"],
         )
-        saved = active_ledger.append_snapshot(snapshot)
+        append_kwargs: dict[str, Any] = {}
+        try:
+            append_params = inspect.signature(active_ledger.append_snapshot).parameters
+        except (TypeError, ValueError):
+            append_params = {}
+        if "expected_cash_dividends" in append_params:
+            append_kwargs["expected_cash_dividends"] = cash_dividends
+        if "expected_commission_rebates" in append_params:
+            append_kwargs["expected_commission_rebates"] = commission_rebates
+        if "expected_corporate_action_confirmations_digest" in append_params:
+            append_kwargs["expected_corporate_action_confirmations_digest"] = corporate_action_confirmations_digest(
+                corp_confirmations
+            )
+        if "expected_position_alignments_digest" in append_params:
+            append_kwargs["expected_position_alignments_digest"] = position_alignments_digest(
+                broker_alignments
+            )
+        saved = active_ledger.append_snapshot(snapshot, **append_kwargs)
     except Exception as exc:
         reason = str(exc) or f"live_snapshot_write_failed:{type(exc).__name__}"
         return _fail(reason, immediate_alert=(reason == "live_snapshot_conflict"))

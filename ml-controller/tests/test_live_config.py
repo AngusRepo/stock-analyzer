@@ -27,6 +27,13 @@ def test_the_seed_is_valid_and_starts_in_paper_with_pause_lines_off():
     assert config["mode"] == "paper"
     assert config["capital_source"] == "broker_nav_authoritative_marks"
     assert config["pause"] == {"enabled": False, "daily_loss_pct": None, "cumulative_drawdown_pct": None}
+    assert config["day_trade_eligible_account"] is False
+    # Omitting optional day_trade_eligible_account stays valid (preserves exact keys) and defaults to False.
+    without_dt = {k: v for k, v in SEED.items() if k != "day_trade_eligible_account"}
+    validated_without_dt = lc.validate_live_config(without_dt)
+    assert validated_without_dt == without_dt
+    assert validated_without_dt.get("day_trade_eligible_account", False) is False
+    assert lc.validate_live_config({**SEED, "day_trade_eligible_account": True})["day_trade_eligible_account"] is True
 
 
 def _with(path, value):
@@ -72,6 +79,9 @@ def _with(path, value):
     (("pause", "daily_loss_pct"), 0, "live_config_pause_daily_loss_pct_invalid"),
     (("pause", "cumulative_drawdown_pct"), -1, "live_config_pause_cumulative_drawdown_pct_invalid"),
     (("pause", "cumulative_drawdown_pct"), float("nan"), "live_config_pause_cumulative_drawdown_pct_invalid"),
+    (("day_trade_eligible_account",), "true", "live_config_day_trade_eligible_account_invalid"),
+    (("day_trade_eligible_account",), 1, "live_config_day_trade_eligible_account_invalid"),
+    (("day_trade_eligible_account",), None, "live_config_day_trade_eligible_account_invalid"),
 ])
 def test_every_malformed_field_is_rejected_without_defaults(path, value, reason):
     with pytest.raises(lc.LiveConfigInvalid, match=f"^{reason}$"):

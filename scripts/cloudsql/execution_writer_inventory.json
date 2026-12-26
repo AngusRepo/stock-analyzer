@@ -13,8 +13,8 @@
   ],
   "table_count": 13,
   "summary": {
-    "static_writes_total": 39,
-    "static_writes_domain_db": 39,
+    "static_writes_total": 41,
+    "static_writes_domain_db": 41,
     "static_files_domain_db": 9,
     "dynamic_writes_total": 74,
     "dynamic_writes_domain_db": 4,
@@ -25,7 +25,7 @@
     "multi_row_idless_rowid_alias_count": 0
   },
   "sql_feature_summary": {
-    "insert_select": 2,
+    "insert_select": 4,
     "json_funcs": 1,
     "multi_row_values": 1,
     "on_conflict": 15,
@@ -574,7 +574,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 369,
+      "line": 477,
       "verb": "INSERT INTO",
       "table": "live_cash_flows_v1",
       "context": "C1/C2",
@@ -598,7 +598,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 436,
+      "line": 544,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -621,7 +621,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 625,
+      "line": 899,
       "verb": "INSERT INTO",
       "table": "live_daily_snapshots_v1",
       "context": "C1/C2",
@@ -636,8 +636,7 @@
       "is_retention": false,
       "retention_reason": null,
       "sql_features": [
-        "insert_select",
-        "on_conflict"
+        "insert_select"
       ],
       "insert_shape": "insert_select",
       "is_multi_row_insert": true,
@@ -645,7 +644,30 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 1721,
+      "line": 935,
+      "verb": "INSERT INTO",
+      "table": "live_daily_snapshots_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_ledger.py",
+      "line": 2279,
       "verb": "INSERT INTO",
       "table": "live_cash_flows_v1",
       "context": "C1/C2",
@@ -668,7 +690,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 1820,
+      "line": 2378,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -691,7 +713,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 2037,
+      "line": 2767,
       "verb": "INSERT INTO",
       "table": "live_daily_snapshots_v1",
       "context": "C1/C2",
@@ -735,7 +757,7 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 876,
+      "line": 896,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -758,7 +780,31 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 956,
+      "line": 979,
+      "verb": "INSERT INTO",
+      "table": "broker_execution_events",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select",
+        "on_conflict"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "line": 1017,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -2894,8 +2940,9 @@
       "risk_audit_log": "id"
     },
     "rowid_alias_multi_row_idless_sites": [],
-    "non_rowid_alias_multi_row_sites_count": 2,
+    "non_rowid_alias_multi_row_sites_count": 4,
     "non_rowid_alias_multi_row_tables": [
+      "broker_execution_events",
       "live_cash_flows_v1",
       "live_daily_snapshots_v1"
     ]

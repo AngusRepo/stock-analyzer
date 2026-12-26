@@ -47,6 +47,10 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _is_pg_cutover_active() -> bool:
+    return str(os.environ.get("EXECUTION_PG_CUTOVER_ACTIVE") or "").strip().lower() in {"1", "true", "yes"}
+
+
 def _open_ledger(
     *,
     target: str | None = None,
@@ -75,6 +79,9 @@ def _open_ledger(
         raise ValueError("live_corporate_action_confirm_target_required")
 
     if resolved_target == "pg":
+        # SA G1 ruling: refuse --target pg by default before execution cutover (1/9-1/10).
+        if not _is_pg_cutover_active():
+            raise ValueError("live_corporate_action_confirm_pg_cutover_not_active")
         resolved_dsn = (pg_dsn or os.environ.get("CLOUDSQL_EXECUTION_PG_DSN") or "").strip()
         if not resolved_dsn:
             raise ValueError("live_corporate_action_confirm_pg_dsn_required")

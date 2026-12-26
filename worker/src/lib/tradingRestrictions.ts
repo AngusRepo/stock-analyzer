@@ -770,19 +770,20 @@ async function runWithSourceTimeout<T>(
   run: (effectiveTimeoutMs: number | undefined) => Promise<T>,
 ): Promise<T> {
   if (timeoutMs == null) return run(undefined)
-  if (timeoutMs <= 0) throw new Error(`source_timeout:${source}:0ms`)
+  const boundedTimeoutMs = Math.floor(timeoutMs)
+  if (boundedTimeoutMs <= 0) throw new Error(`source_timeout:${source}:0ms`)
   let timer: ReturnType<typeof setTimeout> | undefined
-  const work = run(timeoutMs)
+  const work = run(boundedTimeoutMs)
   try {
     const raced = await Promise.race([
       work.then((value) => ({ kind: 'ok' as const, value })),
       new Promise<{ kind: 'timeout' }>((resolve) => {
-        timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs)
+        timer = setTimeout(() => resolve({ kind: 'timeout' }), boundedTimeoutMs)
       }),
     ])
     if (raced.kind === 'timeout') {
       work.catch(() => {})
-      throw new Error(`source_timeout:${source}:${timeoutMs}ms`)
+      throw new Error(`source_timeout:${source}:${boundedTimeoutMs}ms`)
     }
     return raced.value
   } finally {
@@ -860,13 +861,14 @@ export async function refreshOfficialTradingRestrictions(
         return { openSymbolsBySource, untrackedOpenBySource, oldestOpenTwseHalt }
       })()
     : null
+  haltContextPromise?.catch(() => {})
 
   const computeSourceTimeoutMs = (): number | undefined => {
     if (refreshOptions?.fetchDeadlineMs != null) {
-      const remaining = Math.max(0, refreshOptions.fetchDeadlineMs - Date.now())
-      return refreshOptions.timeoutMs != null ? Math.min(refreshOptions.timeoutMs, remaining) : remaining
+      const remaining = Math.max(0, Math.floor(refreshOptions.fetchDeadlineMs - performance.now()))
+      return refreshOptions.timeoutMs != null ? Math.min(Math.floor(refreshOptions.timeoutMs), remaining) : remaining
     }
-    return refreshOptions?.timeoutMs
+    return refreshOptions?.timeoutMs != null ? Math.floor(refreshOptions.timeoutMs) : undefined
   }
 
   type PerSourceOutcome =
@@ -1115,16 +1117,16 @@ export async function refreshOfficialSourcesIfStale(
 ): Promise<{ ok: boolean; refreshed: OfficialRestrictionSource[]; counts: Record<string, number>; error?: string; timedOut?: boolean }> {
   const uniqueSources = [...new Set(sources)]
   if (uniqueSources.length === 0) return { ok: true, refreshed: [], counts: {} }
-  const startedAtMs = Date.now()
+  const startedAtMs = performance.now()
   const outerTimeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-    ? options.timeoutMs
+    ? Math.floor(options.timeoutMs)
     : undefined
   const sourceTimeoutMs = outerTimeoutMs !== undefined
     ? (typeof options.sourceTimeoutMs === 'number' && Number.isFinite(options.sourceTimeoutMs) && options.sourceTimeoutMs > 0
-        ? Math.min(options.sourceTimeoutMs, outerTimeoutMs)
+        ? Math.min(Math.floor(options.sourceTimeoutMs), outerTimeoutMs)
         : Math.min(PREMARKET_OFFICIAL_RESTRICTION_SOURCE_TIMEOUT_MS, Math.max(1, Math.floor((outerTimeoutMs * 2) / 3))))
     : (typeof options.sourceTimeoutMs === 'number' && Number.isFinite(options.sourceTimeoutMs) && options.sourceTimeoutMs > 0
-        ? options.sourceTimeoutMs
+        ? Math.floor(options.sourceTimeoutMs)
         : undefined)
   const fetchDeadlineMs = sourceTimeoutMs !== undefined ? startedAtMs + sourceTimeoutMs : undefined
 

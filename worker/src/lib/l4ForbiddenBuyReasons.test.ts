@@ -372,3 +372,73 @@ test('Card #231 CR r1 F1: captureL4AccountContext emits halted_holding ahead of 
     f.close()
   }
 })
+
+test('Card #973 + #231: captureL4AccountContext emits trading_restriction for non-held restricted symbols behind veto/held_no_add and ahead of cooldown', async () => {
+  const f = l4NativeFixture()
+  try {
+    const signalDate = '2026-12-18'
+    const tradeDate = '2026-12-21'
+    // Premarket morning on 2026-12-21 (signalDate !== todayTw) so pre-L4 restriction loading runs.
+    f.ports.nowMs = Date.parse(`${tradeDate}T07:20:00+08:00`)
+    f.sqls.core.exec(`
+      INSERT INTO stocks(id,symbol,name,market) VALUES
+        (2330,'2330','台積電','TWSE'),
+        (2454,'2454','聯發科','TWSE'),
+        (2603,'2603','長榮','TWSE'),
+        (8932,'8932','智通*','OTC')
+    `)
+    f.sqls.market.exec(`
+      INSERT INTO stock_prices(stock_id,date,close) VALUES
+        (2330,'2026-12-18',1000),
+        (2454,'2026-12-18',1200),
+        (2603,'2026-12-18',200),
+        (8932,'2026-12-18',45)
+    `)
+    // Held 2330 (also disposition -> stays held_no_add, never restrictedNonHeld).
+    f.sqls.paper.exec(`
+      INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_date,entry_price) VALUES
+        (1,'2330','台積電',100,980,'2026-12-10',980)
+    `)
+    // Outbox veto on non-held 2454 -> veto beats trading_restriction.
+    const sourcePlanId = '7'.repeat(64)
+    f.sqls.paper.prepare(`
+      INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,allocation_snapshot_id,payload_json,activated)
+      VALUES(?,1,?,?,?,'{}',1)
+    `).run(sourcePlanId, signalDate, 'p'.repeat(64), 's'.repeat(64))
+    f.sqls.paper.prepare(`
+      INSERT INTO l4_replan_outbox_v1(request_id,source_plan_id,request_json,status) VALUES(?,?,?,'pending')
+    `).run('req-restrict-veto', sourcePlanId, JSON.stringify({ plan_id: sourcePlanId, veto_symbols: ['2454'], reason: 'execution_hard_risk_veto' }))
+
+    // Official active restrictions on tradeDate:
+    // - 2330 (held disposition -> held_no_add)
+    // - 2454 (non-held disposition + outbox veto -> execution_hard_risk_veto)
+    // - 2603 (non-held halted + cooldown -> trading_restriction beats post_exit_cooldown)
+    // - 8932 (non-held disposition only -> trading_restriction)
+    f.sqls.market.exec(`
+      INSERT INTO canonical_trading_restrictions(symbol,restriction_type,market_segment,start_date,end_date,source,source_date,title,source_url,lineage_json,active)
+      VALUES
+        ('2330','disposition','LISTED','2026-12-21','2026-12-31','official.twse_punish','2026-12-21','disposition','https://official.example','{}',1),
+        ('2454','disposition','LISTED','2026-12-21','2026-12-31','official.twse_punish','2026-12-21','disposition','https://official.example','{}',1),
+        ('2603','halted','LISTED','2026-12-21',NULL,'official.twse_halt','2026-12-21','halted','https://official.example','{}',1),
+        ('8932','disposition','OTC','2026-12-21','2026-12-31','official.tpex_punish','2026-12-21','disposition','https://official.example','{}',1)
+    `)
+    const futureExpiry = Date.parse('2026-12-28T00:00:00+08:00')
+    f.kvs.set('paper:cooldown:2603', JSON.stringify({ symbol: '2603', untilMs: futureExpiry, expiresAt: new Date(futureExpiry).toISOString(), reason: 'HardStop' }))
+
+    ;(f.env as any).PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, signalDate))).result
+    assert.deepEqual(new Set(Object.keys(ctx.forbidden_buy_reasons)), new Set(ctx.forbidden_buys))
+    assert.equal(ctx.forbidden_buy_reasons['2330'], 'held_no_add', 'held restricted symbol stays held_no_add')
+    assert.equal(ctx.forbidden_buy_reasons['2454'], 'execution_hard_risk_veto', 'outbox veto beats trading_restriction')
+    assert.equal(ctx.forbidden_buy_reasons['2603'], 'trading_restriction', 'trading_restriction beats post_exit_cooldown')
+    assert.equal(ctx.forbidden_buy_reasons['8932'], 'trading_restriction')
+
+    const validPlan = makeSignedPlan({
+      forbidden_buys: ['2317', '2454'],
+      forbidden_buy_reasons: { '2317': 'trading_restriction', '2454': 'unfillable' },
+    })
+    assert.equal(validateL4PortfolioPlan(validPlan).forbidden_buy_reasons?.['2317'], 'trading_restriction')
+  } finally {
+    f.close()
+  }
+})

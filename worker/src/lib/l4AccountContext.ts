@@ -68,12 +68,12 @@ export async function captureL4AccountContext(
     const allowOfficialRestrictionRefresh = !privateL4ResearchAllowed(env.KV)
       && (options?.refreshOfficialRestrictions ?? scopedPaperAccountId() === null)
     if (allowOfficialRestrictionRefresh) {
-      const refreshStartedAt = Date.now()
+      const refreshStartedAt = performance.now()
       const refreshRes = await refreshPremarketOfficialRestrictions(env, todayTw, {
         timeoutMs: refreshTimeoutMs,
         refreshTtlMs: options?.restrictionRefreshTtlMs ?? PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS,
       }).catch(() => ({ ok: false, counts: {}, timedOut: false }))
-      preL4RefreshElapsedMs = Date.now() - refreshStartedAt
+      preL4RefreshElapsedMs = Math.ceil(performance.now() - refreshStartedAt)
       preL4RefreshTimedOut = Boolean(refreshRes.timedOut)
     }
     restrictionPolicy = await loadTradingRestrictionBuckets(env, todayTw, {
@@ -121,7 +121,7 @@ export async function captureL4AccountContext(
     }).map(row => row.symbol)
   const confirmedHalted = new Map<string, HaltedHoldingRecord>()
   if (missingMarkSymbols.length > 0) {
-    const remainingHaltRefreshBudgetMs = Math.max(0, refreshTimeoutMs - preL4RefreshElapsedMs)
+    const remainingHaltRefreshBudgetMs = Math.max(0, Math.floor(refreshTimeoutMs - preL4RefreshElapsedMs))
     const haltedResolution = await resolveConfirmedHaltedHoldings(env, {
       sessionDate: intraday ? todayTw : signalDate,
       symbols: missingMarkSymbols,

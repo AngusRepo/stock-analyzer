@@ -70,6 +70,7 @@ export const DROP_REASON_LABELS: Record<string, string> = {
   l4_forbidden_beta_reference_halt: '禁買：Beta 參考資料不可用',
   l4_forbidden_halted_holding: '禁買：停牌持股',
   l4_forbidden_held_no_add: '禁買：既有持股不加碼',
+  l4_forbidden_trading_restriction: '禁買：處置／停牌',
   l4_forbidden_disposition_precursor: '禁買：處置前兆',
   l4_forbidden_post_exit_cooldown: '禁買：出場冷卻期',
   l4_forbidden_unfillable: '禁買：連續買不到',

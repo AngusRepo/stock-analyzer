@@ -486,9 +486,10 @@ test('Card #973 AC3: empty restriction list produces bit-for-bit identical accou
     const a2 = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, S))).result
     assert.equal(JSON.stringify(a1), JSON.stringify(a2))
     assert.deepEqual(a1.forbidden_buys, [])
+    assert.deepEqual(a1.forbidden_buy_reasons, {})
     assert.deepEqual(Object.keys(a1).sort(), [
       'account_anchor', 'account_id', 'active_plan_id', 'available_cash', 'complete',
-      'corporate_receivables', 'execution_policy', 'fees', 'forbidden_buys', 'holdings',
+      'corporate_receivables', 'execution_policy', 'fees', 'forbidden_buy_reasons', 'forbidden_buys', 'holdings',
       'in_flight_orders', 'locked_symbols', 'name_caps', 'nav', 'observed_at', 'risk_limits',
       'schema_version', 'settlement', 'signal_date', 'valuation_source',
     ])

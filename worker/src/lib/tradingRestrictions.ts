@@ -101,6 +101,7 @@ export interface TradingRestrictionBuckets {
   riskEvidenceSymbols: Set<string>
   sourceCounts: Record<string, number>
   hardSourceCounts: Record<string, number>
+  hardSourcesBySymbol: Record<string, string[]>
   freshness: TradingRestrictionSet['freshness']
   evidenceStatus: TradingRestrictionEvidenceStatus
 }
@@ -666,6 +667,18 @@ function kvEntries(snapshot: OfficialRestrictionSnapshot): Array<string | { symb
 export const OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY = 'market:trading_restrictions:refresh_status'
 export const OFFICIAL_RESTRICTION_CHECKED_AT_KEY = 'market:trading_restrictions:checked_at'
 export const OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS = 12 * 60 * 60_000
+/**
+ * Card #973: operational wall-clock cap for premarket official restriction refresh
+ * (measured 30d Cloud Run TPEX proxy p50 0.10-0.30s, p95 1.19-2.64s, max 10.81s;
+ * leaves >30s headroom inside controller's 45s /api/internal/l4-distribution/account timeout).
+ */
+export const PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS = 12_000
+/**
+ * Card #973: post-L4 safety-net re-check TTL in finalizeSinglePlan (1 min) so late-arriving
+ * exchange announcements during L4 allocation are still detected while immediate retries skip
+ * redundant fetches and the 5-minute per-source failure backoff stays enforced.
+ */
+export const PREMARKET_POST_L4_RESTRICTION_REFRESH_TTL_MS = 60_000
 
 export interface OfficialRestrictionRefreshStatus {
   status?: string
@@ -751,9 +764,13 @@ export class OfficialRestrictionsIncompleteError extends Error {
 export async function refreshOfficialTradingRestrictions(
   env: Bindings,
   tradeDate: string,
-  refreshOptions?: { sources?: readonly OfficialRestrictionSource[] },
+  refreshOptions?: { sources?: readonly OfficialRestrictionSource[]; timeoutMs?: number },
 ): Promise<Record<string, number>> {
-  const options = { controllerUrl: env.ML_CONTROLLER_URL, controllerSecret: env.ML_CONTROLLER_SECRET }
+  const options = {
+    controllerUrl: env.ML_CONTROLLER_URL,
+    controllerSecret: env.ML_CONTROLLER_SECRET,
+    ...(refreshOptions?.timeoutMs != null ? { timeoutMs: refreshOptions.timeoutMs } : {}),
+  }
   const marketDb = databaseForDataDomain(env, 'market')
   const requestedSet = refreshOptions?.sources?.length ? new Set<OfficialRestrictionSource>(refreshOptions.sources) : null
   const wantsHalts = !requestedSet || requestedSet.has('official.twse_halt') || requestedSet.has('official.tpex_halt')
@@ -964,6 +981,7 @@ export async function refreshOfficialSourcesIfStale(
   options: {
     refreshTtlMs?: number
     warningReason?: string
+    timeoutMs?: number
   } = {},
 ): Promise<{ ok: boolean; refreshed: OfficialRestrictionSource[]; counts: Record<string, number>; error?: string }> {
   const uniqueSources = [...new Set(sources)]
@@ -1000,7 +1018,10 @@ export async function refreshOfficialSourcesIfStale(
   }
 
   try {
-    const counts = await refreshOfficialTradingRestrictions(env, tradeDate, { sources: staleSources })
+    const counts = await refreshOfficialTradingRestrictions(env, tradeDate, {
+      sources: staleSources,
+      ...(options.timeoutMs != null ? { timeoutMs: options.timeoutMs } : {}),
+    })
     return { ok: true, refreshed: staleSources, counts }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
@@ -1023,18 +1044,50 @@ export async function refreshOfficialSourcesIfStale(
 }
 
 /**
- * board#802 + Card #208 (r1 F1 / SPEC Appendix #1): premarket refresh for TPEX disposition AND
- * official TWSE/TPEX halt feeds, even when there are no pending buys.
- * Fail-open on failure: respects 5m backoff and emits at most one warning event per session.
+ * board#802 + Card #208 (r1 F1 / SPEC Appendix #1) + Card #973: premarket refresh for TPEX disposition AND
+ * official TWSE/TPEX halt feeds, bounded by a strict wall-clock timeout cap (default 12s).
+ * Fail-open on failure or timeout: respects 5m backoff and emits at most one warning event per session.
  */
 export async function refreshPremarketOfficialRestrictions(
   env: Bindings,
   tradeDate: string,
-): Promise<{ ok: boolean; counts: Record<string, number>; error?: string }> {
-  const result = await refreshOfficialSourcesIfStale(env, tradeDate, PREMARKET_OFFICIAL_RESTRICTION_SOURCES, {
+  options: { timeoutMs?: number; refreshTtlMs?: number } = {},
+): Promise<{ ok: boolean; counts: Record<string, number>; error?: string; timedOut?: boolean }> {
+  const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS
+  const fetchTimeoutMs = timeoutMs > 100 ? timeoutMs - 50 : timeoutMs
+  const work = refreshOfficialSourcesIfStale(env, tradeDate, PREMARKET_OFFICIAL_RESTRICTION_SOURCES, {
     warningReason: 'premarket_official_restrictions_refresh_failed',
+    refreshTtlMs: options.refreshTtlMs,
+    timeoutMs: fetchTimeoutMs,
   })
-  return { ok: result.ok, counts: result.counts, error: result.error }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const raceResult = await Promise.race([
+      work.then((result) => ({ kind: 'done' as const, result })),
+      new Promise<{ kind: 'timeout' }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs)
+      }),
+    ])
+    if (raceResult.kind === 'timeout') {
+      // Prevent unhandled rejection if the underlying refresh later rejects after timeout.
+      work.catch(() => {})
+      const error = `premarket_official_restrictions_timeout:${timeoutMs}ms`
+      console.warn(`[TradingRestrictions] premarket official refresh timed out after ${timeoutMs}ms (fail-open) for ${tradeDate}`)
+      return { ok: false, counts: {}, error, timedOut: true }
+    }
+    const { result } = raceResult
+    const timedOut = !result.ok && /TimeoutError|aborted due to timeout|The operation was aborted/i.test(result.error ?? '')
+    return {
+      ok: result.ok,
+      counts: result.counts,
+      ...(result.error ? { error: result.error } : {}),
+      ...(timedOut ? { timedOut: true } : {}),
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 /**
@@ -1704,6 +1757,16 @@ export async function loadTradingRestrictionBuckets(
   const allRestrictions = await loadTradingRestrictionSet(env, tradeDate, options)
   const hardBlockedSymbols = new Set<string>()
   const hardSourceCounts: Record<string, number> = {}
+  const hardSourceSetsBySymbol = new Map<string, Set<string>>()
+  const recordHardSymbolSource = (symbol: string, source: string) => {
+    hardBlockedSymbols.add(symbol)
+    let set = hardSourceSetsBySymbol.get(symbol)
+    if (!set) {
+      set = new Set<string>()
+      hardSourceSetsBySymbol.set(symbol, set)
+    }
+    set.add(source)
+  }
   const finlabCutoff = finlabTradingRestrictionCutoff(tradeDate)
   const evidenceMode = options.evidenceMode ?? 'live_current'
   const activeClause = evidenceMode === 'live_current' ? 'AND active = 1' : ''
@@ -1727,8 +1790,9 @@ export async function loadTradingRestrictionBuckets(
     for (const row of results ?? []) {
       const symbol = cleanSymbol(row.symbol)
       if (!symbol || !isHardRestrictionType(row.restriction_type, row.source)) continue
-      hardBlockedSymbols.add(symbol)
-      addSourceCount(hardSourceCounts, row.source || 'canonical_trading_restrictions')
+      const source = row.source || 'canonical_trading_restrictions'
+      recordHardSymbolSource(symbol, source)
+      addSourceCount(hardSourceCounts, source)
     }
   } catch {
     // Canonical restriction details are additive; continue with governance/KV hard sources.
@@ -1749,8 +1813,9 @@ export async function loadTradingRestrictionBuckets(
     for (const row of results ?? []) {
       const symbol = cleanSymbol(row.symbol)
       if (!symbol) continue
-      hardBlockedSymbols.add(symbol)
-      addSourceCount(hardSourceCounts, row.source || 'stock_trading_restrictions')
+      const source = row.source || 'stock_trading_restrictions'
+      recordHardSymbolSource(symbol, source)
+      addSourceCount(hardSourceCounts, source)
     }
   } catch {
     // Older D1 snapshots may not carry restriction_type.
@@ -1763,9 +1828,14 @@ export async function loadTradingRestrictionBuckets(
       ['market:punished_stocks', currentKv.punished],
       ['market:tpex_punished_stocks', currentKv.tpexPunished],
     ] as const) {
-      for (const symbol of symbols) hardBlockedSymbols.add(symbol)
+      for (const symbol of symbols) recordHardSymbolSource(symbol, key)
       if (symbols.length) addSourceCount(hardSourceCounts, key, symbols.length)
     }
+  }
+
+  const hardSourcesBySymbol: Record<string, string[]> = {}
+  for (const symbol of [...hardSourceSetsBySymbol.keys()].sort()) {
+    hardSourcesBySymbol[symbol] = [...hardSourceSetsBySymbol.get(symbol)!].sort()
   }
 
   return {
@@ -1773,6 +1843,7 @@ export async function loadTradingRestrictionBuckets(
     riskEvidenceSymbols: allRestrictions.symbols,
     sourceCounts: allRestrictions.sourceCounts,
     hardSourceCounts,
+    hardSourcesBySymbol,
     freshness: allRestrictions.freshness,
     evidenceStatus: restrictionEvidenceStatus(
       evidenceMode,

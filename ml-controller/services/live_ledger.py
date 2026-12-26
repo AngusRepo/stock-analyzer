@@ -30,7 +30,7 @@ TW = ZoneInfo("Asia/Taipei")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9]))?")
 EXTERNAL_CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal"})
-CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal", "cash_dividend"})
+CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal", "cash_dividend", "commission_rebate"})
 
 
 def _canonical(value: Any) -> str:
@@ -272,8 +272,9 @@ class LiveLedger:
         - ``deposit`` (amount > 0) and ``withdrawal`` (amount < 0): external cash flows
           included in ``net_external_flow``; cannot be back-dated into a day already
           closed by a daily snapshot.
-        - ``cash_dividend`` (amount > 0): broker cash dividend for cash reconciliation;
-          excluded from ``net_external_flow`` so TWR treats it as portfolio return.
+        - ``cash_dividend`` (amount > 0) and ``commission_rebate`` (amount > 0):
+          broker cash dividends / commission rebates for cash reconciliation;
+          excluded from ``net_external_flow`` so TWR treats them as portfolio return.
         """
         flow_id = str(flow_id or "").strip()
         if not flow_id or len(flow_id) > 128:
@@ -285,7 +286,7 @@ class LiveLedger:
         valid_sign = (
             (kind == "deposit" and amount > 0)
             or (kind == "withdrawal" and amount < 0)
-            or (kind == "cash_dividend" and amount > 0)
+            or (kind in {"cash_dividend", "commission_rebate"} and amount > 0)
         )
         if kind not in CASH_FLOW_KINDS or not valid_sign:
             raise ValueError("live_cash_flow_sign_invalid")
@@ -309,8 +310,9 @@ class LiveLedger:
                 if latest is not None and str(latest["business_date"]) >= flow_date:
                     raise ValueError("live_cash_flow_date_already_closed")
             else:
-                # cash_dividend is NOT an external cash flow (counts toward return and never
-                # alters net_external_flow), so append-only recording stays open for cash reconciliation.
+                # cash_dividend / commission_rebate are NOT external cash flows (count toward
+                # return and never alter net_external_flow), so append-only recording stays open
+                # for cash reconciliation.
                 self._execute(
                     "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
                     "evidence_sha256,recorded_at) VALUES (?,?,?,?,?,?,?,?) "
@@ -329,7 +331,8 @@ class LiveLedger:
     def net_flow(self, account_scope: str, business_date: str, *, after: str | None) -> float:
         """External flows ('deposit','withdrawal') in (after, business_date].
 
-        Excludes 'cash_dividend' so TWR return index treats cash dividends as portfolio return.
+        Excludes 'cash_dividend' and 'commission_rebate' so TWR return index treats
+        them as portfolio return.
         """
         business_date = _iso_day(business_date, "business_date")
         if after is not None and _iso_day(after, "after") >= business_date:
@@ -350,6 +353,17 @@ class LiveLedger:
                            "AND kind='cash_dividend'",
                            [_scope(account_scope), business_date, after or ""], 5.0)
         return _finite(rows[0]["total"] if rows else 0, "cash_dividend_total")
+
+    def commission_rebates_total(self, account_scope: str, business_date: str, *, after: str | None = None) -> float:
+        """Total 'commission_rebate' amount in (after, business_date] for cash reconciliation."""
+        business_date = _iso_day(business_date, "business_date")
+        if after is not None and _iso_day(after, "after") >= business_date:
+            raise ValueError("live_ledger_flow_window_invalid")
+        rows = self._query("SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
+                           "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+                           "AND kind='commission_rebate'",
+                           [_scope(account_scope), business_date, after or ""], 5.0)
+        return _finite(rows[0]["total"] if rows else 0, "commission_rebate_total")
 
     def list_cash_flows(
         self,

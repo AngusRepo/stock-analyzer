@@ -513,3 +513,105 @@ def test_cash_dividend_is_recorded_immutable_and_excluded_from_net_external_flow
         conn.execute("UPDATE live_cash_flows_v1 SET amount=999 WHERE flow_id='div-2330-20261211'")
     with pytest.raises(sqlite3.DatabaseError):
         conn.execute("DELETE FROM live_cash_flows_v1 WHERE flow_id='div-2330-20261211'")
+
+
+def test_commission_rebate_is_recorded_immutable_and_excluded_from_net_external_flow():
+    """Card #160 (12/26 11:52 TW): commission_rebate records broker monthly commission rebates
+    for cash reconciliation, is NOT an external flow, and counts toward portfolio return in TWR."""
+    ledger, conn = _ledger()
+    _deposit(ledger, "dep-init", "2026-12-10", 100_000)
+    day1 = build_daily_snapshot(
+        observation=_observation("2026-12-10", 100_000),
+        business_date="2026-12-10",
+        marks={},
+        net_external_flow=ledger.net_flow(SCOPE, "2026-12-10", after=None),
+        previous=None,
+        session_close=SESSION,
+    )
+    ledger.append_snapshot(day1)
+
+    # Validation: commission_rebate requires whole-TWD amount > 0.
+    for bad_amount in (0, -200, 15.5):
+        with pytest.raises(ValueError):
+            ledger.record_cash_flow(
+                flow_id=f"rebate-bad-{bad_amount}",
+                account_scope=SCOPE,
+                flow_date="2026-12-11",
+                kind="commission_rebate",
+                amount=bad_amount,
+                source="broker_statement",
+                evidence_sha256=EVIDENCE,
+            )
+
+    # Day 2: 2,000 TWD broker commission rebate credited to bank balance.
+    rebate = ledger.record_cash_flow(
+        flow_id="rebate-20261211",
+        account_scope=SCOPE,
+        flow_date="2026-12-11",
+        kind="commission_rebate",
+        amount=2_000,
+        source="broker_statement",
+        evidence_sha256=EVIDENCE,
+    )
+    assert ledger.record_cash_flow(
+        flow_id="rebate-20261211",
+        account_scope=SCOPE,
+        flow_date="2026-12-11",
+        kind="commission_rebate",
+        amount=2_000,
+        source="broker_statement",
+        evidence_sha256=EVIDENCE,
+    ) == rebate
+    with pytest.raises(ValueError, match="conflict"):
+        ledger.record_cash_flow(
+            flow_id="rebate-20261211",
+            account_scope=SCOPE,
+            flow_date="2026-12-11",
+            kind="commission_rebate",
+            amount=2_500,
+            source="broker_statement",
+            evidence_sha256=EVIDENCE,
+        )
+
+    # Excluded from net_flow and cash_dividends_total; exposed via commission_rebates_total & list_cash_flows.
+    assert ledger.net_flow(SCOPE, "2026-12-11", after="2026-12-10") == 0.0
+    assert ledger.cash_dividends_total(SCOPE, "2026-12-11", after="2026-12-10") == 0.0
+    assert ledger.commission_rebates_total(SCOPE, "2026-12-11", after="2026-12-10") == 2_000.0
+    assert [r["flow_id"] for r in ledger.list_cash_flows(SCOPE, "2026-12-11", kinds=("commission_rebate",))] == ["rebate-20261211"]
+    assert [r["flow_id"] for r in ledger.list_cash_flows(SCOPE, "2026-12-11", kinds=("deposit", "withdrawal"))] == ["dep-init"]
+
+    # TWR treats the +2,000 commission rebate as a +2% portfolio return (return_index = 1.02).
+    day2 = build_daily_snapshot(
+        observation=_observation("2026-12-11", 102_000),
+        business_date="2026-12-11",
+        marks={},
+        net_external_flow=ledger.net_flow(SCOPE, "2026-12-11", after="2026-12-10"),
+        previous=day1,
+        session_close=SESSION,
+    )
+    assert day2["net_external_flow"] == 0.0
+    assert day2["return_index"] == pytest.approx(1.02)
+    assert ledger.append_snapshot(day2) == day2
+
+    # Post-close commission_rebate reconciliation on an already-closed day still succeeds
+    # without altering net_external_flow, while external flows on closed days stay refused.
+    late_rebate = ledger.record_cash_flow(
+        flow_id="rebate-late-reconcile",
+        account_scope=SCOPE,
+        flow_date="2026-12-11",
+        kind="commission_rebate",
+        amount=350,
+        source="wei_manual",
+        evidence_sha256=EVIDENCE,
+    )
+    assert late_rebate["amount"] == 350
+    assert ledger.commission_rebates_total(SCOPE, "2026-12-11", after="2026-12-10") == 2_350.0
+    assert ledger.net_flow(SCOPE, "2026-12-11", after="2026-12-10") == 0.0
+    with pytest.raises(ValueError, match="already_closed"):
+        _deposit(ledger, "late-dep-rebate", "2026-12-11", 1_000)
+
+    # Immutable at SQLite trigger layer.
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute("UPDATE live_cash_flows_v1 SET amount=999 WHERE flow_id='rebate-20261211'")
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute("DELETE FROM live_cash_flows_v1 WHERE flow_id='rebate-20261211'")

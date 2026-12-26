@@ -10,6 +10,11 @@ export type ExecutionSubmissionState = {
 
 export const EXECUTION_SUBMISSION_STATE_QUERY_KEY = ['execution', 'submission-state'] as const
 export const STOP_CONFIRMED_NOTICE = '已停止新 Live 買單與賣單；已送出的委託持續對帳。'
+export const STOP_UNCONFIRMED_NOTICE = '停止尚未確認，請重新讀取狀態。'
+
+export function nextNoticeAfterStateReload(prev: string): string {
+  return prev === STOP_CONFIRMED_NOTICE ? '' : prev
+}
 // F1: poll every 20s (within 15-30s) and refetch on window focus so stale "已停止" never hides an active resume.
 export const EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS = {
   queryKey: EXECUTION_SUBMISSION_STATE_QUERY_KEY,
@@ -116,8 +121,8 @@ export function ExecutionPaperReturn() {
     queryFn: async () => {
       const { apiGet } = await import('@/lib/apiClient')
       const fresh = await apiGet<ExecutionSubmissionState>('/admin/execution/submission-state')
-      // Clear any prior stop-confirmed banner whenever fresh submission-state is loaded.
-      setNotice('')
+      // Clear only a prior stop-confirmed banner on state reload; keep stop-failure notice across 20s polls.
+      setNotice(nextNoticeAfterStateReload)
       return fresh
     },
   })
@@ -131,9 +136,9 @@ export function ExecutionPaperReturn() {
       if (result.status === 'live_submission_paused' && result.receipt?.action === 'pause' && result.receipt.sha256) {
         cache.setQueryData(EXECUTION_SUBMISSION_STATE_QUERY_KEY, { ...result, durable_pause: true })
         setNotice(STOP_CONFIRMED_NOTICE)
-      } else setNotice('停止尚未確認，請重新讀取狀態。')
+      } else setNotice(STOP_UNCONFIRMED_NOTICE)
     },
-    onError: () => setNotice('停止尚未確認，請重新讀取狀態。'),
+    onError: () => setNotice(STOP_UNCONFIRMED_NOTICE),
   })
 
   return (

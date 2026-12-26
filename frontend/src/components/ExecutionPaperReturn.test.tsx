@@ -9,6 +9,8 @@ import {
   ExecutionPaperReturn,
   ExecutionPaperReturnBody,
   STOP_CONFIRMED_NOTICE,
+  STOP_UNCONFIRMED_NOTICE,
+  nextNoticeAfterStateReload,
   type ExecutionSubmissionState,
 } from './ExecutionPaperReturn'
 
@@ -173,4 +175,10 @@ test('CR r2: stop-confirmed banner never conflicts with 實盤送單中 or read 
     />,
   )
   assert.ok(htmlPaused.includes('已停止新 Live 買單與賣單'), 'still displays stop-confirmed banner when durably paused')
+})
+
+test('CR r3: state reload clears STOP_CONFIRMED_NOTICE but preserves stop-failure notice across 20s polls', () => {
+  assert.equal(nextNoticeAfterStateReload(STOP_CONFIRMED_NOTICE), '')
+  assert.equal(nextNoticeAfterStateReload(STOP_UNCONFIRMED_NOTICE), STOP_UNCONFIRMED_NOTICE)
+  assert.equal(nextNoticeAfterStateReload(''), '')
 })

@@ -1179,8 +1179,14 @@ def return_to_paper_route(req: FinLabPaperReturnRequest) -> dict:
         raise HTTPException(409, str(exc)) from exc
     except Exception:
         # A lost write must never read as confirmed; the chain itself still reads paused.
-        return {**control.state(), "pause_confirmed": False,
-                "reason_detail": "paper_return_unconfirmed_read_submission_state"}
+        return {
+            **control.state(
+                timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+                max_attempts=UI_STATUS_MAX_ATTEMPTS,
+            ),
+            "pause_confirmed": False,
+            "reason_detail": "paper_return_unconfirmed_read_submission_state",
+        }
 
 
 @router.post("/execution/resume")

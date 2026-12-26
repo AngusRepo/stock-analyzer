@@ -170,7 +170,8 @@ def test_submit_reconciles_degraded_trade_cache_before_placing_order() -> None:
     placements = []
     gateway._place_direct = lambda **kwargs: placements.append(kwargs) or "order-1"  # type: ignore[method-assign]
     assert gateway.submit_leg(symbol="4953", side="buy", quantity=209, price=142,
-                              odd_lot=True, exchange="TSE", client_tag="ABC123") == "order-1"
+                              odd_lot=True, exchange="TSE", client_tag="ABC123",
+                              expires_at="2099-01-01T00:00:00+00:00") == "order-1"
     assert api.refresh_count == 1
     assert len(placements) == 1
 
@@ -194,7 +195,8 @@ def test_submit_does_not_place_order_while_trade_cache_remains_degraded() -> Non
     gateway._connected = True
     with pytest.raises(RuntimeError, match="broker_trade_cache_degraded"):
         gateway.submit_leg(symbol="4953", side="buy", quantity=209, price=142,
-                           odd_lot=True, exchange="TSE", client_tag="ABC123")
+                           odd_lot=True, exchange="TSE", client_tag="ABC123",
+                           expires_at="2099-01-01T00:00:00+00:00")
 
 
 def test_broker_explicit_rejection_is_distinct_from_unknown_outcome() -> None:

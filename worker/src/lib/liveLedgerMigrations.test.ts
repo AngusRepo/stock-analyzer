@@ -107,8 +107,11 @@ for (const file of fs.readdirSync(path.join('domain-migrations', 'paper'))) {
   throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'deposit', -1, 'wei_manual', ev, 't'], /CHECK/)
   throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'withdrawal', 1, 'wei_manual', ev, 't'], /CHECK/)
   throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'deposit', 0, 'wei_manual', ev, 't'], /CHECK/)
+  throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'cash_dividend', 0, 'broker_statement', ev, 't'], /CHECK/)
+  throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'cash_dividend', -100, 'broker_statement', ev, 't'], /CHECK/)
   throwsSql(db, flow, ['f0', 'paper:1', '2026-12-09', 'deposit', 1, 'wei_manual', ev, 't'], /CHECK/)
   db.prepare(flow).run('f1', 'live:sinopac:x', '2026-12-09', 'deposit', 100000, 'wei_manual', ev, 't')
+  db.prepare(flow).run('f2', 'live:sinopac:x', '2026-12-09', 'cash_dividend', 5000, 'broker_statement', ev, 't')
   throwsSql(db, 'UPDATE live_cash_flows_v1 SET amount=1', [], /immutable/)
   throwsSql(db, 'DELETE FROM live_cash_flows_v1', [], /immutable/)
 
@@ -128,8 +131,18 @@ for (const file of fs.readdirSync(path.join('domain-migrations', 'paper'))) {
 
 // R21: the D-6 conversion is frozen once recorded; only processing status may advance.
 // writer is NOT NULL with no default and must be 'live_intake' (CR r1 F5).
+// CR r2 F3(b): indexes on (status), (symbol), and (sent_on) exist alongside (trade_date, status).
 {
   const db = migrated()
+  for (const [idxName, colPattern] of [
+    ['idx_live_intake_orders_day', /ON\s+live_intake_orders_v1\s*\(\s*trade_date\s*,\s*status\s*\)/i],
+    ['idx_live_intake_orders_status', /ON\s+live_intake_orders_v1\s*\(\s*status\s*\)/i],
+    ['idx_live_intake_orders_symbol', /ON\s+live_intake_orders_v1\s*\(\s*symbol\s*\)/i],
+    ['idx_live_intake_orders_sent_on', /ON\s+live_intake_orders_v1\s*\(\s*sent_on\s*\)/i],
+  ] as const) {
+    const idx = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(idxName) as { sql?: string } | undefined
+    assert.ok(idx?.sql && colPattern.test(idx.sql), `0008 must create index ${idxName}`)
+  }
   const ins = 'INSERT INTO live_intake_orders_v1 (paper_order_ref,trade_date,symbol,side,paper_shares,live_shares,'
     + 'idempotency_key,conversion_json,conversion_sha256,status,status_reason,writer,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
   const insNoWriter = 'INSERT INTO live_intake_orders_v1 (paper_order_ref,trade_date,symbol,side,paper_shares,live_shares,'

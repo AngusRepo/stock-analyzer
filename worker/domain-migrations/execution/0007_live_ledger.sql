@@ -1,16 +1,19 @@
 -- R18 / NEW-H1g: Live ledger, separate from every Paper table.
--- External cash flows are recorded explicitly so NAV return and drawdown are
--- flow-adjusted (time-weighted) instead of treating deposits as gains.
+-- External cash flows ('deposit', 'withdrawal') are recorded explicitly so NAV
+-- return and drawdown are flow-adjusted (time-weighted) instead of treating
+-- deposits as gains.
+-- 'cash_dividend' records broker cash dividends for cash reconciliation; it is
+-- NOT an external deposit/withdrawal and counts toward portfolio return.
 CREATE TABLE IF NOT EXISTS live_cash_flows_v1 (
   flow_id TEXT PRIMARY KEY CHECK(length(flow_id) BETWEEN 1 AND 128),
   account_scope TEXT NOT NULL CHECK(account_scope LIKE 'live:sinopac:%'),
   flow_date TEXT NOT NULL CHECK(flow_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
-  kind TEXT NOT NULL CHECK(kind IN ('deposit','withdrawal')),
+  kind TEXT NOT NULL CHECK(kind IN ('deposit','withdrawal','cash_dividend')),
   amount REAL NOT NULL CHECK(amount = CAST(amount AS INTEGER)),
   source TEXT NOT NULL CHECK(source IN ('wei_manual','broker_statement')),
   evidence_sha256 TEXT NOT NULL CHECK(length(evidence_sha256) = 64),
   recorded_at TEXT NOT NULL,
-  CHECK((kind = 'deposit' AND amount > 0) OR (kind = 'withdrawal' AND amount < 0))
+  CHECK((kind = 'deposit' AND amount > 0) OR (kind = 'withdrawal' AND amount < 0) OR (kind = 'cash_dividend' AND amount > 0))
 );
 CREATE INDEX IF NOT EXISTS idx_live_cash_flows_date ON live_cash_flows_v1(account_scope, flow_date);
 CREATE TRIGGER IF NOT EXISTS live_cash_flows_v1_no_update

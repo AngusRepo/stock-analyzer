@@ -196,12 +196,12 @@ CREATE TABLE IF NOT EXISTS live_cash_flows_v1 (
   flow_id TEXT PRIMARY KEY CHECK(length(flow_id) BETWEEN 1 AND 128),
   account_scope TEXT NOT NULL CHECK(account_scope LIKE 'live:sinopac:%'),
   flow_date TEXT NOT NULL CHECK(flow_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
-  kind TEXT NOT NULL CHECK(kind IN ('deposit','withdrawal')),
+  kind TEXT NOT NULL CHECK(kind IN ('deposit','withdrawal','cash_dividend')),
   amount REAL NOT NULL CHECK(amount = CAST(amount AS INTEGER)),
   source TEXT NOT NULL CHECK(source IN ('wei_manual','broker_statement')),
   evidence_sha256 TEXT NOT NULL CHECK(length(evidence_sha256) = 64),
   recorded_at TEXT NOT NULL,
-  CHECK((kind = 'deposit' AND amount > 0) OR (kind = 'withdrawal' AND amount < 0))
+  CHECK((kind = 'deposit' AND amount > 0) OR (kind = 'withdrawal' AND amount < 0) OR (kind = 'cash_dividend' AND amount > 0))
 );
 
 CREATE INDEX IF NOT EXISTS idx_live_cash_flows_date ON live_cash_flows_v1(account_scope, flow_date);
@@ -255,6 +255,12 @@ CREATE TABLE IF NOT EXISTS live_intake_orders_v1 (
 );
 
 CREATE INDEX IF NOT EXISTS idx_live_intake_orders_day ON live_intake_orders_v1(trade_date, status);
+
+CREATE INDEX IF NOT EXISTS idx_live_intake_orders_status ON live_intake_orders_v1(status);
+
+CREATE INDEX IF NOT EXISTS idx_live_intake_orders_symbol ON live_intake_orders_v1(symbol);
+
+CREATE INDEX IF NOT EXISTS idx_live_intake_orders_sent_on ON live_intake_orders_v1(sent_on);
 
 CREATE TRIGGER IF NOT EXISTS live_intake_orders_v1_no_delete
 BEFORE DELETE ON live_intake_orders_v1 BEGIN SELECT RAISE(ABORT,'live_intake_order_immutable'); END;

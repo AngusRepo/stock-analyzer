@@ -26,7 +26,8 @@ class FakeControl:
             raise self.fail
         return {"status": "live_submission_open", "resume_receipt": {"sha256": "r"}}
 
-    def state(self):
+    def state(self, **kwargs):
+        self.calls.append(("state", kwargs))
         return {"status": "live_submission_paused", "reason": "paused", "receipt": None}
 
 
@@ -89,3 +90,16 @@ def test_invalid_resume_request_never_echoes_approval_values(monkeypatch):
         assert secret_scope not in text and secret_expiry not in text and short_sha not in text
         assert response.json() == {"detail": "live_resume_request_invalid"}
     assert control.calls == []
+
+
+def test_submission_state_route_uses_bounded_fast_fail_read(monkeypatch):
+    """20s frontend polling route must bound timeout and attempts so D1 429 retries do not pile up."""
+    control = FakeControl()
+    _use(monkeypatch, control)
+    out = finlab.submission_state_route()
+    assert out["status"] == "live_submission_paused"
+    assert len(control.calls) == 1
+    action, kwargs = control.calls[0]
+    assert action == "state"
+    assert kwargs["max_attempts"] == 1
+    assert 0.5 <= float(kwargs["timeout"]) <= 3.0

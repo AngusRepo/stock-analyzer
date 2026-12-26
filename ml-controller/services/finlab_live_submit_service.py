@@ -16,11 +16,6 @@ from services.broker_execution_contract import (
     validate_execution_packet,
 )
 from services.broker_execution_repository import BrokerExecutionRepository, D1BrokerExecutionRepository
-from services.execution_submission_control import (
-    _accepts_kwarg,
-    notify_control_unreadable_blocked,
-    unreadable_control_reason,
-)
 from services.finlab_execution_gateway import BrokerOrderRejected, LiveSubmissionBlocked, PersistentFinlabExecutionGateway
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
@@ -155,21 +150,8 @@ def run_finlab_live_submit(
 
     execution_gateway = gateway
     try:
-        if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "side"):
-            execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
-        else:
-            execution_gateway.assert_live_submission_allowed()
+        execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
     except LiveSubmissionBlocked as exc:
-        if unreadable_control_reason(str(exc)) is not None and not _accepts_kwarg(
-            execution_gateway.assert_live_submission_allowed, "side"
-        ):
-            notify_control_unreadable_blocked(
-                reason=str(exc),
-                side=side,
-                trading_date=trade_date,
-                now=current_now(),
-                env=values,
-            )
         return _blocked(packet, str(exc), env_status=env_status)
     symbol = str(packet_intent.get("symbol") or "")
     side = str(packet_intent.get("side") or "").lower()

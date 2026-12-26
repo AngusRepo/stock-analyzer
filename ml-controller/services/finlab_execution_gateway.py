@@ -377,7 +377,7 @@ class PersistentFinlabExecutionGateway:
         odd_lot: bool,
         exchange: str,
         client_tag: str,
-        expires_at: datetime | str | None = None,
+        expires_at: datetime | str,
         now: datetime | Callable[[], datetime] | None = None,
         trading_date: str | None = None,
     ) -> str:
@@ -397,11 +397,10 @@ class PersistentFinlabExecutionGateway:
             if not health["healthy"]:
                 raise RuntimeError(str(health["unhealthy_reason"] or "execution_gateway_unhealthy"))
             # F2: Re-check order expiry AFTER reading control state (and login/reconcile) and BEFORE place_order.
-            if expires_at is not None:
-                deadline = parse_time(expires_at) if isinstance(expires_at, str) else expires_at
-                current_time = now() if callable(now) else (now if now is not None else self._now())
-                if deadline is None or current_time >= deadline:
-                    raise LiveSubmissionBlocked("execution_packet_expired_before_place_order")
+            deadline = parse_time(expires_at) if isinstance(expires_at, str) else expires_at
+            current_time = now() if callable(now) else (now if now is not None else self._now())
+            if deadline is None or deadline.tzinfo is None or current_time >= deadline:
+                raise LiveSubmissionBlocked("execution_packet_expired_before_place_order")
             order_id = self._place_direct(
                 symbol=symbol,
                 side=side,

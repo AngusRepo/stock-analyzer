@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS live_intake_orders_v1 (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_live_intake_orders_day ON live_intake_orders_v1(trade_date, status);
+CREATE INDEX IF NOT EXISTS idx_live_intake_orders_status ON live_intake_orders_v1(status);
+CREATE INDEX IF NOT EXISTS idx_live_intake_orders_symbol ON live_intake_orders_v1(symbol);
+CREATE INDEX IF NOT EXISTS idx_live_intake_orders_sent_on ON live_intake_orders_v1(sent_on);
 CREATE TRIGGER IF NOT EXISTS live_intake_orders_v1_no_delete
 BEFORE DELETE ON live_intake_orders_v1 BEGIN SELECT RAISE(ABORT,'live_intake_order_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS live_intake_orders_v1_conversion_immutable

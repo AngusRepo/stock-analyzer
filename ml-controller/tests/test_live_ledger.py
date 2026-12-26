@@ -410,3 +410,106 @@ def test_account_holdings_need_no_marks_but_a_verified_observation():
             account_holdings(mutated, "2026-12-10")
     with pytest.raises(ValueError, match="direction_unsupported"):
         account_holdings(_seal({**obs, "positions": [{"symbol": "2330", "shares": 1, "direction": "Sell"}]}), "2026-12-10")
+
+
+def test_cash_dividend_is_recorded_immutable_and_excluded_from_net_external_flow():
+    """Card #160 (12/26 09:23 TW): cash_dividend records broker dividends for cash reconciliation,
+    is NOT an external flow, and counts toward portfolio return in TWR."""
+    ledger, conn = _ledger()
+    _deposit(ledger, "dep-init", "2026-12-10", 100_000)
+    day1 = build_daily_snapshot(
+        observation=_observation("2026-12-10", 100_000),
+        business_date="2026-12-10",
+        marks={},
+        net_external_flow=ledger.net_flow(SCOPE, "2026-12-10", after=None),
+        previous=None,
+        session_close=SESSION,
+    )
+    ledger.append_snapshot(day1)
+
+    # Validation: cash_dividend requires whole-TWD amount > 0.
+    for bad_amount in (0, -500, 12.5):
+        with pytest.raises(ValueError):
+            ledger.record_cash_flow(
+                flow_id=f"div-bad-{bad_amount}",
+                account_scope=SCOPE,
+                flow_date="2026-12-11",
+                kind="cash_dividend",
+                amount=bad_amount,
+                source="broker_statement",
+                evidence_sha256=EVIDENCE,
+            )
+
+    # Day 2: 5,000 TWD cash dividend credited to bank balance (no external deposit/withdrawal).
+    div = ledger.record_cash_flow(
+        flow_id="div-2330-20261211",
+        account_scope=SCOPE,
+        flow_date="2026-12-11",
+        kind="cash_dividend",
+        amount=5_000,
+        source="broker_statement",
+        evidence_sha256=EVIDENCE,
+    )
+    # Idempotent on flow_id; conflict on different amount.
+    assert ledger.record_cash_flow(
+        flow_id="div-2330-20261211",
+        account_scope=SCOPE,
+        flow_date="2026-12-11",
+        kind="cash_dividend",
+        amount=5_000,
+        source="broker_statement",
+        evidence_sha256=EVIDENCE,
+    ) == div
+    with pytest.raises(ValueError, match="conflict"):
+        ledger.record_cash_flow(
+            flow_id="div-2330-20261211",
+            account_scope=SCOPE,
+            flow_date="2026-12-11",
+            kind="cash_dividend",
+            amount=6_000,
+            source="broker_statement",
+            evidence_sha256=EVIDENCE,
+        )
+
+    # Excluded from net_flow (external flows only), exposed via cash_dividends_total & list_cash_flows.
+    assert ledger.net_flow(SCOPE, "2026-12-11", after="2026-12-10") == 0.0
+    assert ledger.cash_dividends_total(SCOPE, "2026-12-11", after="2026-12-10") == 5_000.0
+    assert [r["flow_id"] for r in ledger.list_cash_flows(SCOPE, "2026-12-11", kinds=("cash_dividend",))] == ["div-2330-20261211"]
+    assert [r["flow_id"] for r in ledger.list_cash_flows(SCOPE, "2026-12-11", kinds=("deposit", "withdrawal"))] == ["dep-init"]
+    assert [r["flow_id"] for r in ledger.list_cash_flows(SCOPE, "2026-12-11")] == ["dep-init", "div-2330-20261211"]
+
+    # TWR treats the +5,000 cash dividend as a +5% portfolio return (return_index = 1.05).
+    day2 = build_daily_snapshot(
+        observation=_observation("2026-12-11", 105_000),
+        business_date="2026-12-11",
+        marks={},
+        net_external_flow=ledger.net_flow(SCOPE, "2026-12-11", after="2026-12-10"),
+        previous=day1,
+        session_close=SESSION,
+    )
+    assert day2["net_external_flow"] == 0.0
+    assert day2["return_index"] == pytest.approx(1.05)
+    assert ledger.append_snapshot(day2) == day2
+
+    # Post-close cash_dividend reconciliation for an already-closed day still succeeds
+    # without touching net_external_flow, while external flows on closed days remain refused.
+    late_div = ledger.record_cash_flow(
+        flow_id="div-late-reconcile",
+        account_scope=SCOPE,
+        flow_date="2026-12-11",
+        kind="cash_dividend",
+        amount=1_200,
+        source="wei_manual",
+        evidence_sha256=EVIDENCE,
+    )
+    assert late_div["amount"] == 1_200
+    assert ledger.cash_dividends_total(SCOPE, "2026-12-11", after="2026-12-10") == 6_200.0
+    assert ledger.net_flow(SCOPE, "2026-12-11", after="2026-12-10") == 0.0
+    with pytest.raises(ValueError, match="already_closed"):
+        _deposit(ledger, "late-dep", "2026-12-11", 1_000)
+
+    # Immutable at SQLite trigger layer.
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute("UPDATE live_cash_flows_v1 SET amount=999 WHERE flow_id='div-2330-20261211'")
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute("DELETE FROM live_cash_flows_v1 WHERE flow_id='div-2330-20261211'")

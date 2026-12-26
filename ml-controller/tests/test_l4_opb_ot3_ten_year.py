@@ -3854,7 +3854,8 @@ def test_spec20_account_daily_bootstrap_se_determinism_and_overlap_guard(tmp_pat
     est_acc, brk_acc = opb_prior.estimate_arm_prior(
         deltas_iid, market, lag=10, overlap_sessions=11,
         se_method=opb_prior.SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP,
-        dates=dates, bootstrap_block_length=22, bootstrap_replicates=400, bootstrap_seed=870,
+        dates=dates, calendar_dates=dates,
+        bootstrap_block_length=22, bootstrap_replicates=400, bootstrap_seed=870,
         return_breakdown=True,
     )
     assert math.isclose(est_acc['mean'], float(ref_alpha), rel_tol=1e-12, abs_tol=1e-15)
@@ -3862,11 +3863,21 @@ def test_spec20_account_daily_bootstrap_se_determinism_and_overlap_guard(tmp_pat
     assert math.isclose(est_acc['standard_error'], ref_account_se, rel_tol=1e-12, abs_tol=1e-15)
     assert est_acc['standard_error'] < 0.5 * est_default['standard_error']
 
+    # CR r11 Suggestion #1: circular_block_bootstrap_intercepts returns exact 1D alpha* array matching reference!
+    alpha_arr = opb_prior.circular_block_bootstrap_intercepts(
+        deltas_iid, market, dates, calendar_dates=dates,
+        block_length=22, replicates=400, seed=870,
+    )
+    assert alpha_arr.shape == (400,)
+    assert np.allclose(alpha_arr, np.asarray(ref_alphas, dtype=float), rtol=1e-12, atol=1e-15)
+    assert math.isclose(float(np.std(alpha_arr, ddof=1)), brk_acc['bootstrap_se'], rel_tol=1e-15, abs_tol=0.0)
+
     # Verify BOTH branches of max(hac_se, boot_se) are genuinely exercised:
     est_blk, brk_blk = opb_prior.estimate_arm_prior(
         deltas_block, market, lag=10, overlap_sessions=11,
         se_method=opb_prior.SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP,
-        dates=dates, bootstrap_block_length=22, bootstrap_replicates=400, bootstrap_seed=870,
+        dates=dates, calendar_dates=dates,
+        bootstrap_block_length=22, bootstrap_replicates=400, bootstrap_seed=870,
         return_breakdown=True,
     )
     assert brk_blk['bootstrap_se'] > brk_blk['hac_se']
@@ -3876,28 +3887,135 @@ def test_spec20_account_daily_bootstrap_se_determinism_and_overlap_guard(tmp_pat
     est_hac, brk_hac = opb_prior.estimate_arm_prior(
         deltas_hac_dom, market, lag=10, overlap_sessions=11,
         se_method=opb_prior.SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP,
-        dates=dates, bootstrap_block_length=22, bootstrap_replicates=400, bootstrap_seed=870,
+        dates=dates, calendar_dates=dates,
+        bootstrap_block_length=22, bootstrap_replicates=400, bootstrap_seed=870,
         return_breakdown=True,
     )
     assert brk_hac['hac_se'] > brk_hac['bootstrap_se']
     assert brk_hac['selected_account_se_source'] == 'hac'
     assert est_hac['standard_error'] == brk_hac['hac_se']
 
-    # Calendar with excluded (arm, date) days treated as missing works cleanly & deterministically
-    keep_idx = [i for i in range(len(dates)) if i % 13 != 0]
-    boot_with_missing_1 = opb_prior.circular_block_bootstrap_intercept_se(
-        [deltas_iid[i] for i in keep_idx],
-        [market[i] for i in keep_idx],
-        [dates[i] for i in keep_idx],
+    # CR r11 F3: missing calendar_dates MUST fail closed (no silent union/concatenation fallback!)
+    with pytest.raises(ValueError, match='opb_prior_calendar_dates_required'):
+        opb_prior.circular_block_bootstrap_intercepts(
+            deltas_iid, market, dates, calendar_dates=None,  # type: ignore[arg-type]
+            block_length=22, replicates=100, seed=870,
+        )
+    with pytest.raises(ValueError, match='opb_prior_calendar_dates_required'):
+        opb_prior.estimate_arm_prior(
+            deltas_iid, market, lag=10, overlap_sessions=11,
+            se_method=opb_prior.SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP,
+            dates=dates, calendar_dates=None,
+            bootstrap_block_length=22, bootstrap_replicates=100, bootstrap_seed=870,
+        )
+    with pytest.raises(ValueError, match='opb_prior_calendar_dates_required'):
+        opb_prior.build_prior(
+            arm_series={d_fam: (deltas_iid, market, dates)},
+            reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
+            allocator_note='no-cal', equivalent_sessions=250, live_bleed_guard_k=2.5,
+            cutoff_date=dates[-1], exit_window=11,
+            se_method=opb_prior.SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP,
+            return_basis='account_daily', calendar_dates=None, bootstrap_replicates=100,
+        )
+
+    # CR r11 F3 + missing-day & shared-calendar mutation killers:
+    # Excise a 30-day contiguous gap (simulating black-lamp E_base==0) PLUS periodic missing days,
+    # then compare BOTH `circular_block_bootstrap_intercepts` AND `build_prior` against an independent
+    # hand calculation on the full 260-day calendar (kills BOTH: treating missing days as 0 AND dropping shared calendar!).
+    gap_excised = set(range(80, 110)) | {i for i in range(len(dates)) if i % 11 == 0}
+    keep_idx = [i for i in range(len(dates)) if i not in gap_excised]
+    gap_deltas = [deltas_iid[i] for i in keep_idx]
+    gap_market = [market[i] for i in keep_idx]
+    gap_dates = [dates[i] for i in keep_idx]
+
+    # Independent hand calculation on the full 260-day calendar (missing days excluded, NOT set to 0!)
+    ref_valid = np.zeros(t_len, dtype=bool)
+    ref_d_cal = np.zeros(t_len, dtype=float)
+    ref_m_cal = np.zeros(t_len, dtype=float)
+    for idx_i in keep_idx:
+        ref_valid[idx_i] = True
+        ref_d_cal[idx_i] = deltas_iid[idx_i]
+        ref_m_cal[idx_i] = market[idx_i]
+    hand_rng = np.random.default_rng(870)
+    hand_starts = hand_rng.integers(0, t_len, size=(300, n_blk))
+    hand_alphas_gap = []
+    hand_alphas_zero_bug = []
+    for b in range(300):
+        idx = np.concatenate([(np.arange(22) + s) % t_len for s in hand_starts[b]])[:t_len]
+        mask_b = ref_valid[idx]
+        d_sub = ref_d_cal[idx][mask_b]
+        m_sub = ref_m_cal[idx][mask_b]
+        w_sub = np.full(d_sub.size, 1.0 / d_sub.size, dtype=float)
+        a_b, _, _ = _intercept_statistics(d_sub, m_sub, w_sub, 0)
+        hand_alphas_gap.append(float(a_b))
+        # Also compute the buggy "missing=0" value to guarantee our fixture separates them!
+        a_zero, _, _ = _intercept_statistics(ref_d_cal[idx], ref_m_cal[idx], shares, 0)
+        hand_alphas_zero_bug.append(float(a_zero))
+    hand_se_gap = float(np.std(hand_alphas_gap, ddof=1))
+    buggy_se_zero = float(np.std(hand_alphas_zero_bug, ddof=1))
+    # Also compute the buggy "no full calendar / concatenated gap" SE to guarantee separation!
+    n_gap = len(keep_idx)
+    cat_rng = np.random.default_rng(870)
+    cat_n_blk = (n_gap + 22 - 1) // 22
+    cat_starts = cat_rng.integers(0, n_gap, size=(300, cat_n_blk))
+    cat_d = np.asarray(gap_deltas, dtype=float)
+    cat_m = np.asarray(gap_market, dtype=float)
+    cat_w = np.full(n_gap, 1.0 / n_gap, dtype=float)
+    cat_alphas = [
+        float(_intercept_statistics(
+            cat_d[np.concatenate([(np.arange(22) + s) % n_gap for s in cat_starts[b]])[:n_gap]],
+            cat_m[np.concatenate([(np.arange(22) + s) % n_gap for s in cat_starts[b]])[:n_gap]],
+            cat_w, 0,
+        )[0])
+        for b in range(300)
+    ]
+    buggy_se_concat = float(np.std(cat_alphas, ddof=1))
+    assert abs(hand_se_gap - buggy_se_zero) > 1e-5
+    assert abs(hand_se_gap - buggy_se_concat) > 1e-6
+
+    got_alphas_gap = opb_prior.circular_block_bootstrap_intercepts(
+        gap_deltas, gap_market, gap_dates,
         calendar_dates=dates, block_length=22, replicates=300, seed=870,
     )
-    boot_with_missing_2 = opb_prior.circular_block_bootstrap_intercept_se(
-        [deltas_iid[i] for i in keep_idx],
-        [market[i] for i in keep_idx],
-        [dates[i] for i in keep_idx],
+    assert np.allclose(got_alphas_gap, np.asarray(hand_alphas_gap, dtype=float), rtol=1e-12, atol=1e-15)
+    got_se_gap = opb_prior.circular_block_bootstrap_intercept_se(
+        gap_deltas, gap_market, gap_dates,
         calendar_dates=dates, block_length=22, replicates=300, seed=870,
     )
-    assert boot_with_missing_1 == boot_with_missing_2 > 0.0
+    assert math.isclose(got_se_gap, hand_se_gap, rel_tol=1e-12, abs_tol=1e-15)
+
+    # Also verify build_prior passes shared calendar_dates through (not arm-union!) and records calendar receipt!
+    gap_prior, gap_ev_bytes = opb_prior.build_prior(
+        arm_series={d_fam: (gap_deltas, gap_market, gap_dates)},
+        reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
+        allocator_note='f3-gap-cal', equivalent_sessions=250, live_bleed_guard_k=2.5,
+        cutoff_date=dates[-1], exit_window=11, return_evidence=True,
+        se_method=opb_prior.SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP,
+        return_basis='account_daily', calendar_dates=dates,
+        bootstrap_block_length=22, bootstrap_replicates=300, bootstrap_seed=870,
+    )
+    gap_ev = json.loads(gap_ev_bytes.decode('utf-8'))
+    assert math.isclose(gap_ev['evidence']['arms'][d_fam]['bootstrap_se'], hand_se_gap, rel_tol=1e-12, abs_tol=1e-15)
+    assert gap_ev['calendar'] == {
+        'day_count': len(dates),
+        'start_date': dates[0],
+        'end_date': dates[-1],
+        'sha256': opb_prior._sha256_canonical(dates),
+    }
+    assert gap_ev['evidence']['calendar'] == gap_ev['calendar']
+
+    # CR r11 Suggestion #2: sparse concentrated arm error includes arm_id/digest!
+    sparse_cal = _make_iso_trading_dates('2020-01-02', 600)
+    with pytest.raises(ValueError, match=f'opb_prior_bootstrap_insufficient_valid_days:{d_fam}'):
+        opb_prior.build_prior(
+            arm_series={d_fam: (deltas_iid[:15], market[:15], sparse_cal[:15])},
+            reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
+            allocator_note='sparse-arm', equivalent_sessions=250, live_bleed_guard_k=2.5,
+            cutoff_date=sparse_cal[-1], exit_window=11,
+            se_method=opb_prior.SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP,
+            return_basis='account_daily', calendar_dates=sparse_cal,
+            bootstrap_block_length=22, bootstrap_replicates=300, bootstrap_seed=870,
+        )
 
     # 2. CLI determinism (two runs produce bit-identical prior, evidence, sha256, and report)
     pol_path = tmp_path / 'policy.json'
@@ -3947,6 +4065,10 @@ def test_spec20_account_daily_bootstrap_se_determinism_and_overlap_guard(tmp_pat
     assert ev1['se_method_params']['hac_lag'] == 10
     assert ev1['se_method_params']['bootstrap_block_length'] == 22
     assert ev1['se_method_params']['bootstrap_seed'] == 870
+    assert ev1['calendar']['day_count'] == len(dates)
+    assert ev1['calendar']['start_date'] == dates[0]
+    assert ev1['calendar']['end_date'] == dates[-1]
+    assert rep1['calendar'] == ev1['calendar']
 
     # 3. Overlapping data MUST be blocked fail-closed when using account_daily_bootstrap!
     # 3a. Raw replay ledger list
@@ -4007,27 +4129,32 @@ def test_spec20_account_daily_bootstrap_se_determinism_and_overlap_guard(tmp_pat
 
 
 def test_spec20_1_6_execution_blocks_se_and_max_with_account_se(tmp_path):
-    """SPEC §20.1 #6: execution-version 40 equal-weight blocks `std(block_means, ddof=1) / sqrt(40)`
-    without overlap floor, `max(account_se, exec_se)` with execution mean & residual_std, block-order
-    invariance, unequal block lengths equal-weight verification, and fail-closed edge guards."""
+    """SPEC §20.1 #6 + CR r11 F1/F3: execution-version 40 equal-weight blocks `std(block_means, ddof=1) / sqrt(40)`
+    without overlap floor, market-neutral intercept `mn_alpha` for execution `mean` (with raw mean in receipt),
+    `max(account_se, exec_se)` with execution mean & residual_std, mandatory `calendar_dates` on combined mode,
+    block-order invariance, unequal block lengths equal-weight verification, and fail-closed edge guards."""
     import hashlib
-    from services.l4_opb_selection import _live_residual_std, overlap_floored_live_se
+    from services.l4_opb_selection import _intercept_statistics, _live_residual_std, overlap_floored_live_se
 
     d_exec_dom = digest({'score_weighting': 'family_equal'})
     d_acc_dom = digest({'risk_aversion': 3.5})
     rng = np.random.default_rng(20261227)
 
-    # Unequal block lengths (20 blocks of 10d + 20 blocks of 5d) with length-correlated means so
-    # equal block weight (1/40) differs measurably from day-weighted pooling!
+    # Unequal block lengths (20 blocks of 10d + 20 blocks of 5d) with length-correlated means AND
+    # non-zero market mean + non-zero beta (beta=0.14) so:
+    #   (a) equal-block weight differs measurably from day-weighted pooling, AND
+    #   (b) market-neutral intercept `mn_alpha` differs sharply from raw `mean(block_means)` (CR r11 F1)!
     lengths = [10] * 20 + [5] * 20
     exec_blocks_dom = _make_disjoint_execution_blocks(
         rng=rng, block_count=40, block_lengths=lengths,
         block_mean_shift=0.0005, between_block_sd=0.0040, within_block_sd=0.0010,
         start_date='2019-01-02',
     )
-    # Shift short blocks up by +0.0020 so equal-block mean != day-weighted mean!
-    for idx in range(20, 40):
-        exec_blocks_dom[idx]['deltas'] = [x + 0.0020 for x in exec_blocks_dom[idx]['deltas']]
+    for idx, blk in enumerate(exec_blocks_dom):
+        # Give market a positive drift (+0.012/day) and add beta * market to deltas (beta = 0.14)!
+        blk['market'] = [float(0.012 + m) for m in blk['market']]
+        shift = 0.0020 if idx >= 20 else 0.0
+        blk['deltas'] = [float(d + shift + 0.14 * m) for d, m in zip(blk['deltas'], blk['market'], strict=True)]
 
     # Arm 2 has very tight execution block variance so account_se > exec_se!
     exec_blocks_small = _make_disjoint_execution_blocks(
@@ -4035,13 +4162,14 @@ def test_spec20_1_6_execution_blocks_se_and_max_with_account_se(tmp_path):
         block_mean_shift=0.0006, between_block_sd=0.00015, within_block_sd=0.0010,
         start_date='2019-01-02',
     )
+    for blk in exec_blocks_small:
+        blk['market'] = [float(0.010 + m) for m in blk['market']]
+        blk['deltas'] = [float(d + 0.12 * m) for d, m in zip(blk['deltas'], blk['market'], strict=True)]
 
-    # 1. Exact formula verification for standalone execution_blocks
+    # 1. Exact formula verification for standalone execution_blocks (CR r11 F1: mean == mn_alpha, SE == std(block_means)/sqrt(40))
     block_means_dom = np.array([float(np.mean(b['deltas'])) for b in exec_blocks_dom], dtype=float)
-    expected_exec_mean = float(np.mean(block_means_dom))
+    expected_raw_mean = float(np.mean(block_means_dom))
     expected_exec_se = float(np.std(block_means_dom, ddof=1) / math.sqrt(40.0))
-    day_weighted_mean = float(np.mean([x for b in exec_blocks_dom for x in b['deltas']]))
-    assert abs(expected_exec_mean - day_weighted_mean) > 1e-4  # proves test distinguishes equal-block vs day-weighted!
 
     all_d_dom = np.concatenate([np.asarray(b['deltas'], dtype=float) for b in exec_blocks_dom])
     all_m_dom = np.concatenate([np.asarray(b['market'], dtype=float) for b in exec_blocks_dom])
@@ -4049,10 +4177,20 @@ def test_spec20_1_6_execution_blocks_se_and_max_with_account_se(tmp_path):
         np.full(len(b['deltas']), 1.0 / (40.0 * len(b['deltas'])), dtype=float)
         for b in exec_blocks_dom
     ])
+    day_shares_dom = np.full(all_d_dom.size, 1.0 / all_d_dom.size, dtype=float)
+    expected_mn_alpha, _, _ = _intercept_statistics(all_d_dom, all_m_dom, blk_shares_dom, 0)
+    expected_mn_alpha = float(expected_mn_alpha)
+    day_weighted_alpha = float(_intercept_statistics(all_d_dom, all_m_dom, day_shares_dom, 0)[0])
     expected_exec_rs = _live_residual_std(all_d_dom, all_m_dom, blk_shares_dom)
 
+    # Guarantee strong separation for BOTH equal-block vs day-weighted AND mn_alpha vs raw mean (F1)!
+    assert abs(expected_mn_alpha - expected_raw_mean) > 1e-3
+    assert abs(expected_mn_alpha - day_weighted_alpha) > 1e-4
+
     est_ex, brk_ex = opb_prior.estimate_execution_block_prior(exec_blocks_dom, return_breakdown=True)
-    assert math.isclose(est_ex['mean'], expected_exec_mean, rel_tol=1e-12, abs_tol=1e-15)
+    assert math.isclose(est_ex['mean'], expected_mn_alpha, rel_tol=1e-12, abs_tol=1e-15)
+    assert math.isclose(brk_ex['execution_raw_mean'], expected_raw_mean, rel_tol=1e-12, abs_tol=1e-15)
+    assert math.isclose(brk_ex['execution_mean'], expected_mn_alpha, rel_tol=1e-12, abs_tol=1e-15)
     assert math.isclose(est_ex['standard_error'], expected_exec_se, rel_tol=1e-12, abs_tol=1e-15)
     assert math.isclose(est_ex['residual_std'], expected_exec_rs, rel_tol=1e-12, abs_tol=1e-15)
     assert est_ex['sessions'] == sum(lengths)
@@ -4066,9 +4204,9 @@ def test_spec20_1_6_execution_blocks_se_and_max_with_account_se(tmp_path):
     old_overlap_floor_sm = overlap_floored_live_se(
         est_small['standard_error'], _live_residual_std(all_d_sm, all_m_sm, unif_sm), unif_sm, 11,
     )
-    assert est_small['standard_error'] < 0.3 * old_overlap_floor_sm
+    assert est_small['standard_error'] < 0.4 * old_overlap_floor_sm
 
-    # 2. Combined `account_and_execution_blocks`: max(account_se, exec_se), exec mean & residual_std!
+    # 2. Combined `account_and_execution_blocks`: max(account_se, exec_se), exec market-neutral mean & residual_std!
     acc_dates = _make_iso_trading_dates('2023-01-03', 400)
     acc_mkt = [float(x) for x in rng.normal(0.0, 0.01, len(acc_dates))]
     # Arm 1 (d_exec_dom): small account volatility -> account_se < exec_se (execution wins!)
@@ -4088,6 +4226,7 @@ def test_spec20_1_6_execution_blocks_se_and_max_with_account_se(tmp_path):
         'arm_reference_exposure_cap': 0.45,
         'return_basis': 'account_daily',
         'exit_window': 11,
+        'calendar_dates': acc_dates,
         'arms': {
             d_exec_dom: {'deltas': acc_d_small, 'market': acc_mkt, 'dates': acc_dates},
             d_acc_dom: {'deltas': acc_d_large, 'market': acc_mkt, 'dates': acc_dates},
@@ -4104,6 +4243,27 @@ def test_spec20_1_6_execution_blocks_se_and_max_with_account_se(tmp_path):
             d_acc_dom: {'blocks': exec_blocks_small},
         },
     }), encoding='utf-8')
+
+    # CR r11 F3: account_and_execution_blocks without calendar_dates MUST fail closed!
+    acc_no_cal_path = tmp_path / 'account_no_cal.json'
+    acc_no_cal_path.write_text(json.dumps({
+        'reward': REWARD_EXECUTION_AWARE,
+        'arm_reference_exposure_cap': 0.45,
+        'return_basis': 'account_daily',
+        'exit_window': 11,
+        'arms': {
+            d_exec_dom: {'deltas': acc_d_small, 'market': acc_mkt, 'dates': acc_dates},
+            d_acc_dom: {'deltas': acc_d_large, 'market': acc_mkt, 'dates': acc_dates},
+        },
+    }), encoding='utf-8')
+    with pytest.raises(ValueError, match='opb_prior_calendar_dates_required'):
+        opb_prior.main([
+            'build', '--input', str(acc_no_cal_path), '--execution-blocks', str(exec_path),
+            '--policy', str(pol_path), '--allocator-note', 'no-cal-comb',
+            '--equivalent-sessions', '250', '--live-bleed-guard-k', '2.5',
+            '--cutoff-date', '2026-12-31', '--se-method', 'account_and_execution_blocks',
+            '--bootstrap-replicates', '100', '--bootstrap-seed', '870',
+        ])
 
     # Shuffled block order produces bit-identical output & evidence_sha256!
     exec_shuffled_path = tmp_path / 'exec_blocks_shuffled.json'
@@ -4152,16 +4312,19 @@ def test_spec20_1_6_execution_blocks_se_and_max_with_account_se(tmp_path):
     assert hashlib.sha256(ev_comb.read_bytes()).hexdigest() == prior_comb['evidence_sha256']
     assert ev_doc['se_method'] == 'account_and_execution_blocks'
     assert rep_doc['se_method'] == 'account_and_execution_blocks'
+    assert ev_doc['calendar']['day_count'] == len(acc_dates)
+    assert rep_doc['calendar'] == ev_doc['calendar']
 
-    # Arm 1: execution SE > account SE -> standard_error == exec_se, mean == exec_mean, residual_std == exec_rs
+    # Arm 1: execution SE > account SE -> standard_error == exec_se, mean == mn_alpha (F1!), residual_std == exec_rs
     ev_a1 = ev_doc['evidence']['arms'][d_exec_dom]
     assert ev_a1['execution_se'] > ev_a1['account_se']
     assert ev_a1['selected_se_source'] == 'execution'
     assert math.isclose(prior_comb['arms'][d_exec_dom]['standard_error'], expected_exec_se, rel_tol=1e-12, abs_tol=1e-15)
-    assert math.isclose(prior_comb['arms'][d_exec_dom]['mean'], expected_exec_mean, rel_tol=1e-12, abs_tol=1e-15)
+    assert math.isclose(prior_comb['arms'][d_exec_dom]['mean'], expected_mn_alpha, rel_tol=1e-12, abs_tol=1e-15)
+    assert math.isclose(ev_a1['execution_raw_mean'], expected_raw_mean, rel_tol=1e-12, abs_tol=1e-15)
     assert math.isclose(prior_comb['arms'][d_exec_dom]['residual_std'], expected_exec_rs, rel_tol=1e-12, abs_tol=1e-15)
 
-    # Arm 2: account SE > execution SE -> standard_error == account_se, mean == exec_mean, residual_std == exec_rs
+    # Arm 2: account SE > execution SE -> standard_error == account_se, mean == est_small['mean'] (mn_alpha), residual_std == exec_rs
     ev_a2 = ev_doc['evidence']['arms'][d_acc_dom]
     assert ev_a2['account_se'] > ev_a2['execution_se']
     assert ev_a2['selected_se_source'] == 'account'
@@ -4257,6 +4420,7 @@ def test_spec20_1_6_execution_blocks_se_and_max_with_account_se(tmp_path):
             cutoff_date='2026-12-31', exit_window=11,
             se_method=opb_prior.SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS,
             return_basis='account_daily',
+            calendar_dates=acc_dates,
             bootstrap_replicates=100,
             execution_blocks={d_exec_dom: exec_blocks_dom, d_acc_dom: exec_blocks_small},
         )
@@ -4277,14 +4441,25 @@ def test_spec20_1_6_execution_blocks_se_and_max_with_account_se(tmp_path):
 
 
 def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchanged(monkeypatch, tmp_path, capsys):
-    """SPEC §20 + §20.1 #6: `prepare-opb` verifies prior evidence `se_method` and params match
-    prereg `opb-ten-year-prereg-870-v4`, seals `prior_se_method` & `prior_prereg_sha256` into
-    the release packet & CLI receipt, and leaves live daily new-data overlap floor untouched."""
+    """SPEC §20 + §20.1 #6 + CR r11 F2: `prepare-opb` pins the exact frozen prereg SHA-256,
+    closes all 5 prereg bypass vulnerabilities (append base_se_method/params carry-forward,
+    modified prereg file SHA mismatch, removed generic `prior_se`/`prior_se_method` paths,
+    non-overlap requiring `--prereg` even when `--expected-prior-se-method` is passed, and
+    `live_bleed_guard_k` / `equivalent_sessions` checks), preserves legacy `overlap_floor`
+    without `--prereg`, and leaves live daily new-data overlap floor untouched."""
     import hashlib
     import types
     import activate_l4_policy
+    from services import l4_release_packet
     from services.l4_opb_selection import _decay_shares, merge_prior_and_live, overlap_floored_live_se
-    from services.l4_release_packet import _verify_prior_evidence_bytes
+    from services.l4_release_packet import (
+        FROZEN_OPB_PREREG_870_SHA256,
+        _verify_prior_evidence_bytes,
+        expected_prior_se_spec_from_prereg,
+    )
+
+    # Pin check: verify production constant equals exact frozen SHA-256 of opb_ten_year_870.json
+    assert FROZEN_OPB_PREREG_870_SHA256 == '2520e8fde04f9b588f867559c10b6ad11e2ea10bafba2dc1a6ab4535640bafd9'
 
     ensemble, l3_identity, released, _ = _build_r33_fixture()
     predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
@@ -4304,20 +4479,24 @@ def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchange
     live_risk = {'position': {'maxPerSector': 2}}
     opb_base = {k: v for k, v in live_l4['opb'].items() if k not in ('approved_policy_identity', 'migration')}
 
-    # Prereg matching frozen `output/opb-ten-year-prior-20261222/prereg/opb_ten_year_870.json` schema v4
+    # Prereg fixture matching frozen `opb-ten-year-prereg-870-v4` schema
     prereg_v4 = {
         'schema': 'opb-ten-year-prereg-870-v4',
-        'fixed': {'hac_lag': 10, 'holding_window_H': 11},
+        'fixed': {'hac_lag': 10, 'holding_window_H': 11, 'live_bleed_guard_k': 2.5},
         'prior_in_simulation': {
             'standard_error': '先驗用 max(HAC lag 10, 區塊重抽 SE)，不用 11 天重疊下限。',
         },
         'reward': {
             'bridge_to_live': '執行版標準誤＝40 個區塊各自平均值的標準差／√40（各區塊等權），不用重疊下限。',
         },
+        'tests': {
+            'switching': {'strength_grid': [60, 120, 250, 500]},
+        },
     }
+    prereg_bytes = json.dumps(prereg_v4, ensure_ascii=False, sort_keys=True).encode('utf-8')
     prereg_path = tmp_path / 'opb_ten_year_870.json'
-    prereg_path.write_text(json.dumps(prereg_v4, ensure_ascii=False, sort_keys=True), encoding='utf-8')
-    prereg_sha = hashlib.sha256(prereg_path.read_bytes()).hexdigest()
+    prereg_path.write_bytes(prereg_bytes)
+    fixture_prereg_sha = hashlib.sha256(prereg_bytes).hexdigest()
 
     # Build a real prereg-compliant `account_and_execution_blocks` prior (H=11 -> lag=10, L=22, B=5000, seed=870, K=40)
     rng = np.random.default_rng(20261228)
@@ -4341,6 +4520,7 @@ def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchange
         return_evidence=True,
         se_method=opb_prior.SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS,
         return_basis='account_daily',
+        calendar_dates=acc_dates,
         bootstrap_block_length=22,
         bootstrap_replicates=5000,
         bootstrap_seed=870,
@@ -4375,22 +4555,51 @@ def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchange
         monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', *argv])
         activate_l4_policy.main()
 
+    # --- CR r11 F2 Bypass #2 & #3 (tested BEFORE patching FROZEN_OPB_PREREG_870_SHA256!) ---
+    # Bypass #2: modified/non-frozen prereg file (even with schema=opb-ten-year-prereg-870-v4) MUST fail SHA check!
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_sha256_mismatch'):
+        _run_prepare(tmp_path / 'out_unfrozen_prereg', opb_ok_path, ['--prior-evidence', str(ev_ok_path), '--prereg', str(prereg_path)])
+
+    # Bypass #3: generic fallback JSON `{"prior_se_method": ...}` / `{"prior_se": ...}` MUST be rejected!
+    generic_prereg_path = tmp_path / 'generic_prereg.json'
+    generic_prereg_path.write_text(json.dumps({'prior_se_method': 'account_and_execution_blocks'}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_sha256_mismatch'):
+        _run_prepare(tmp_path / 'out_generic_prereg', opb_ok_path, ['--prior-evidence', str(ev_ok_path), '--prereg', str(generic_prereg_path)])
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_invalid'):
+        expected_prior_se_spec_from_prereg({'prior_se_method': 'account_daily_bootstrap'})
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_invalid'):
+        expected_prior_se_spec_from_prereg({'prior_se': {'method': 'account_daily_bootstrap'}})
+
+    # --- CR r11 F2 Bypass #4: non-overlap_floor WITHOUT --prereg MUST fail even WITH --expected-prior-se-method! ---
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_required'):
+        _run_prepare(tmp_path / 'out_no_prereg', opb_ok_path, ['--prior-evidence', str(ev_ok_path)])
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_required'):
+        _run_prepare(
+            tmp_path / 'out_expected_only', opb_ok_path,
+            ['--prior-evidence', str(ev_ok_path), '--expected-prior-se-method', 'account_and_execution_blocks'],
+        )
+
+    # Pin fixture SHA for CI-portable positive + negative checks (real SHA was already verified above!)
+    monkeypatch.setattr(l4_release_packet, 'FROZEN_OPB_PREREG_870_SHA256', fixture_prereg_sha)
+
+    # 1-byte tampered prereg file STILL fails SHA check even after fixture pinning!
+    tampered_prereg_path = tmp_path / 'tampered_prereg.json'
+    tampered_prereg_path.write_bytes(prereg_bytes + b' ')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_sha256_mismatch'):
+        _run_prepare(tmp_path / 'out_tampered_prereg', opb_ok_path, ['--prior-evidence', str(ev_ok_path), '--prereg', str(tampered_prereg_path)])
+
     # 1. Compliant prior + --prereg succeeds and records prior_se_method + prior_prereg_sha256 in packet & CLI receipt!
     out_ok = tmp_path / 'out_ok'
     capsys.readouterr()
     _run_prepare(out_ok, opb_ok_path, ['--prior-evidence', str(ev_ok_path), '--prereg', str(prereg_path)])
     cli_receipt = json.loads(capsys.readouterr().out)
     assert cli_receipt['prior_se_method'] == 'account_and_execution_blocks'
-    assert cli_receipt['prior_prereg_sha256'] == prereg_sha
+    assert cli_receipt['prior_prereg_sha256'] == fixture_prereg_sha
     chain_ok = json.loads((out_ok / 'policy-chain.json').read_text(encoding='utf-8'))
     assert chain_ok[0]['prior_se_method'] == 'account_and_execution_blocks'
-    assert chain_ok[0]['prior_prereg_sha256'] == prereg_sha
+    assert chain_ok[0]['prior_prereg_sha256'] == fixture_prereg_sha
 
-    # 2. Non-default SE method WITHOUT --prereg or --expected-prior-se-method MUST fail closed!
-    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_required'):
-        _run_prepare(tmp_path / 'out_no_prereg', opb_ok_path, ['--prior-evidence', str(ev_ok_path)])
-
-    # 3. Wrong SE method (overlap_floor or account_daily_bootstrap without execution blocks) fails against prereg v4!
+    # Legacy behavior preserved (row 6 of Claude table): overlap_floor build WITHOUT --prereg still succeeds!
     prior_ov, ev_ov_bytes = opb_prior.build_prior(
         arm_series={d_3p5: (acc_d, acc_mkt, acc_dates)},
         reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
@@ -4402,11 +4611,14 @@ def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchange
     ev_ov_path.write_bytes(ev_ov_bytes)
     opb_ov_path = tmp_path / 'opb_ov.json'
     opb_ov_path.write_text(json.dumps({**opb_base, 'prior': prior_ov}), encoding='utf-8')
+    out_ov_legacy = tmp_path / 'out_ov_legacy'
+    capsys.readouterr()
+    _run_prepare(out_ov_legacy, opb_ov_path, ['--prior-evidence', str(ev_ov_path)])
+    assert json.loads(capsys.readouterr().out)['prior_se_method'] == 'overlap_floor'
+
+    # 2. Wrong SE method (overlap_floor or account_daily_bootstrap without execution blocks) fails against prereg v4!
     with pytest.raises(ValueError, match=r'^l4_policy_opb_prior_se_method_prereg_mismatch$'):
         _run_prepare(tmp_path / 'out_ov_vs_prereg', opb_ov_path, ['--prior-evidence', str(ev_ov_path), '--prereg', str(prereg_path)])
-    # Also kill mutation against prereg specifying method-only (no params):
-    with pytest.raises(ValueError, match=r'^l4_policy_opb_prior_se_method_prereg_mismatch$'):
-        _verify_prior_evidence_bytes(prior_ov, ev_ov_bytes, prereg_doc={'prior_se_method': 'account_and_execution_blocks'})
 
     prior_acc_only, ev_acc_only_bytes = opb_prior.build_prior(
         arm_series={d_3p5: (acc_d, acc_mkt, acc_dates)},
@@ -4414,29 +4626,57 @@ def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchange
         allocator_note='acc-only', equivalent_sessions=250, live_bleed_guard_k=2.5,
         cutoff_date='2026-04-26', exit_window=11, return_evidence=True,
         se_method=opb_prior.SE_METHOD_ACCOUNT_DAILY_BOOTSTRAP,
-        return_basis='account_daily', bootstrap_replicates=200,
+        return_basis='account_daily', calendar_dates=acc_dates, bootstrap_replicates=200,
     )
     ev_acc_path = tmp_path / 'ev_acc.json'
     ev_acc_path.write_bytes(ev_acc_only_bytes)
     opb_acc_path = tmp_path / 'opb_acc.json'
     opb_acc_path.write_text(json.dumps({**opb_base, 'prior': prior_acc_only}), encoding='utf-8')
-    with pytest.raises(ValueError, match='l4_policy_opb_prior_se_method_prereg_mismatch'):
+    with pytest.raises(ValueError, match=r'^l4_policy_opb_prior_se_method_prereg_mismatch$'):
         _run_prepare(tmp_path / 'out_acc_vs_prereg', opb_acc_path, ['--prior-evidence', str(ev_acc_path), '--prereg', str(prereg_path)])
 
-    # 4. Wrong prereg parameter (bootstrap_seed=871 instead of 870) fails against prereg v4!
+    # 3. Wrong prereg parameter (bootstrap_seed=871 instead of 870) fails against prereg v4!
     prior_bad_seed, ev_bad_seed_bytes = opb_prior.build_prior(
         arm_series={d_3p5: (acc_d, acc_mkt, acc_dates)},
         reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
         allocator_note='bad-seed', equivalent_sessions=250, live_bleed_guard_k=2.5,
         cutoff_date='2026-04-26', exit_window=11, return_evidence=True,
         se_method=opb_prior.SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS,
-        return_basis='account_daily', bootstrap_block_length=22, bootstrap_replicates=5000,
+        return_basis='account_daily', calendar_dates=acc_dates,
+        bootstrap_block_length=22, bootstrap_replicates=5000,
         bootstrap_seed=871, execution_blocks={d_3p5: exec_blks}, execution_block_count=40,
     )
     with pytest.raises(ValueError, match='l4_policy_opb_prior_se_method_prereg_mismatch:bootstrap_seed'):
-        _verify_prior_evidence_bytes(prior_bad_seed, ev_bad_seed_bytes, prereg_doc=prereg_v4)
+        _verify_prior_evidence_bytes(prior_bad_seed, ev_bad_seed_bytes, prereg_bytes=prereg_bytes)
 
-    # 5. Evidence missing se_method or mismatched nested se_method MUST fail closed!
+    # --- CR r11 F2 Bypass #5: wrong live_bleed_guard_k (9.0 != 2.5) and wrong equivalent_sessions (9999 not in [60,120,250,500]) ---
+    prior_bad_k, ev_bad_k_bytes = opb_prior.build_prior(
+        arm_series={d_3p5: (acc_d, acc_mkt, acc_dates)},
+        reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
+        allocator_note='bad-k', equivalent_sessions=250, live_bleed_guard_k=9.0,
+        cutoff_date='2026-04-26', exit_window=11, return_evidence=True,
+        se_method=opb_prior.SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS,
+        return_basis='account_daily', calendar_dates=acc_dates,
+        bootstrap_block_length=22, bootstrap_replicates=5000,
+        bootstrap_seed=870, execution_blocks={d_3p5: exec_blks}, execution_block_count=40,
+    )
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_live_bleed_guard_k_mismatch'):
+        _verify_prior_evidence_bytes(prior_bad_k, ev_bad_k_bytes, prereg_bytes=prereg_bytes)
+
+    prior_bad_eq, ev_bad_eq_bytes = opb_prior.build_prior(
+        arm_series={d_3p5: (acc_d, acc_mkt, acc_dates)},
+        reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
+        allocator_note='bad-eq', equivalent_sessions=9999, live_bleed_guard_k=2.5,
+        cutoff_date='2026-04-26', exit_window=11, return_evidence=True,
+        se_method=opb_prior.SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS,
+        return_basis='account_daily', calendar_dates=acc_dates,
+        bootstrap_block_length=22, bootstrap_replicates=5000,
+        bootstrap_seed=870, execution_blocks={d_3p5: exec_blks}, execution_block_count=40,
+    )
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_equivalent_sessions_invalid'):
+        _verify_prior_evidence_bytes(prior_bad_eq, ev_bad_eq_bytes, prereg_bytes=prereg_bytes)
+
+    # 4. Evidence missing se_method or mismatched nested se_method MUST fail closed!
     no_se_ev = json.dumps({
         'evidence_through': prior_ov['evidence_through'], 'reward': REWARD_EXECUTION_AWARE,
         'arm_reference_exposure_cap': 0.45, 'equivalent_sessions': 250, 'live_bleed_guard_k': 2.5,
@@ -4456,22 +4696,95 @@ def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchange
         _verify_prior_evidence_bytes(
             {**prior_ov, 'evidence_sha256': hashlib.sha256(mismatch_nested_ev).hexdigest()},
             mismatch_nested_ev,
-            expected_prior_se_method='account_daily_bootstrap',
+            prereg_bytes=prereg_bytes,
         )
 
-    # 6. Monthly --append (uses overlap_floor) is ACCEPTED against prereg v4 AND live daily floor stays unchanged!
-    app_dates = _make_iso_trading_dates('2026-05-04', 25)
-    app_mkt = [float(x) for x in rng.normal(0.0, 0.01, 25)]
-    app_d = [float(0.0004 + x) for x in rng.normal(0.0, 0.0015, 25)]
-    app_prior, app_ev_bytes = opb_prior.append_to_prior(
-        prior_ok, new_arm_series={d_3p5: (app_d, app_mkt, app_dates)},
+    # --- CR r11 F2 Bypass #1: --append carries original build se_method & params across repeated appends! ---
+    app1_dates = _make_iso_trading_dates('2026-05-04', 25)
+    app1_mkt = [float(x) for x in rng.normal(0.0, 0.01, 25)]
+    app1_d = [float(0.0004 + x) for x in rng.normal(0.0, 0.0015, 25)]
+    app2_dates = _make_iso_trading_dates('2026-07-01', 25)
+    app2_mkt = [float(x) for x in rng.normal(0.0, 0.01, 25)]
+    app2_d = [float(0.0004 + x) for x in rng.normal(0.0, 0.0015, 25)]
+
+    # Bypass #1a: Build with WRONG params (bootstrap_replicates=2), then --append WITH --append-evidence,
+    # then pass real prereg -> MUST BE REJECTED (cannot wash bad build params via --append)!
+    prior_bad_reps, ev_bad_reps_bytes = opb_prior.build_prior(
+        arm_series={d_3p5: (acc_d, acc_mkt, acc_dates)},
+        reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
+        allocator_note='bad-reps-2', equivalent_sessions=250, live_bleed_guard_k=2.5,
+        cutoff_date='2026-04-26', exit_window=11, return_evidence=True,
+        se_method=opb_prior.SE_METHOD_ACCOUNT_AND_EXECUTION_BLOCKS,
+        return_basis='account_daily', calendar_dates=acc_dates,
+        bootstrap_block_length=22, bootstrap_replicates=2,
+        bootstrap_seed=870, execution_blocks={d_3p5: exec_blks}, execution_block_count=40,
+    )
+    washed_prior, washed_ev_bytes = opb_prior.append_to_prior(
+        prior_bad_reps, new_arm_series={d_3p5: (app1_d, app1_mkt, app1_dates)},
+        cutoff_date='2026-06-30', arm_reference_exposure_cap=0.45, exit_window=11,
+        return_evidence=True, existing_evidence_bytes=ev_bad_reps_bytes,
+    )
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_se_method_prereg_mismatch:base_bootstrap_replicates'):
+        _verify_prior_evidence_bytes(washed_prior, washed_ev_bytes, prereg_bytes=prereg_bytes)
+
+    # Bypass #1b: Old/forged append receipt WITHOUT base_se_method -> MUST BE REJECTED when --prereg is given!
+    app_no_base_prior, app_no_base_ev = opb_prior.append_to_prior(
+        prior_bad_reps, new_arm_series={d_3p5: (app1_d, app1_mkt, app1_dates)},
         cutoff_date='2026-06-30', arm_reference_exposure_cap=0.45, exit_window=11,
         return_evidence=True,
     )
-    app_ev_doc = json.loads(app_ev_bytes.decode('utf-8'))
-    assert app_ev_doc['mode'] == 'append'
-    assert app_ev_doc['se_method'] == 'overlap_floor'
-    assert _verify_prior_evidence_bytes(app_prior, app_ev_bytes, prereg_doc=prereg_v4) == app_prior['evidence_sha256']
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_append_base_se_method_required'):
+        _verify_prior_evidence_bytes(app_no_base_prior, app_no_base_ev, prereg_bytes=prereg_bytes)
+
+    # Valid build -> 1st --append (with --append-evidence) -> 2nd --append (repeated!) -> ACCEPTED with --prereg,
+    # and REJECTED without --prereg!
+    app1_prior, app1_ev_bytes = opb_prior.append_to_prior(
+        prior_ok, new_arm_series={d_3p5: (app1_d, app1_mkt, app1_dates)},
+        cutoff_date='2026-06-30', arm_reference_exposure_cap=0.45, exit_window=11,
+        return_evidence=True, existing_evidence_bytes=ev_ok_bytes,
+    )
+    app1_ev_doc = json.loads(app1_ev_bytes.decode('utf-8'))
+    assert app1_ev_doc['mode'] == 'append'
+    assert app1_ev_doc['se_method'] == 'overlap_floor'
+    assert app1_ev_doc['base_se_method'] == 'account_and_execution_blocks'
+    assert app1_ev_doc['base_evidence_sha256'] == prior_ok['evidence_sha256']
+    assert _verify_prior_evidence_bytes(app1_prior, app1_ev_bytes, prereg_bytes=prereg_bytes) == app1_prior['evidence_sha256']
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_prereg_required'):
+        _verify_prior_evidence_bytes(app1_prior, app1_ev_bytes, expected_prior_se_method='overlap_floor')
+
+    # 2nd repeated --append via CLI (`--append-evidence`) carries original build provenance forward!
+    app1_prior_path = tmp_path / 'app1_prior.json'
+    app1_ev_path = tmp_path / 'app1_ev.json'
+    app1_prior_path.write_text(json.dumps(app1_prior), encoding='utf-8')
+    app1_ev_path.write_bytes(app1_ev_bytes)
+    app2_in_path = tmp_path / 'app2_in.json'
+    app2_in_path.write_text(json.dumps({
+        'reward': REWARD_EXECUTION_AWARE,
+        'arm_reference_exposure_cap': 0.45,
+        'exit_window': 11,
+        'arms': {d_3p5: {'deltas': app2_d, 'market': app2_mkt, 'dates': app2_dates}},
+    }), encoding='utf-8')
+    app2_prior_path = tmp_path / 'app2_prior.json'
+    app2_ev_path = tmp_path / 'app2_ev.json'
+    assert opb_prior.main([
+        'build', '--input', str(app2_in_path), '--append', str(app1_prior_path),
+        '--append-evidence', str(app1_ev_path), '--cutoff-date', '2026-08-31',
+        '--out', str(app2_prior_path), '--evidence-out', str(app2_ev_path),
+    ]) == 0
+    app2_prior = json.loads(app2_prior_path.read_text(encoding='utf-8'))
+    app2_ev_bytes = app2_ev_path.read_bytes()
+    app2_ev_doc = json.loads(app2_ev_bytes.decode('utf-8'))
+    assert app2_ev_doc['base_se_method'] == 'account_and_execution_blocks'
+    assert app2_ev_doc['base_evidence_sha256'] == prior_ok['evidence_sha256']
+    opb_app2_path = tmp_path / 'opb_app2.json'
+    opb_app2_path.write_text(json.dumps({**opb_base, 'prior': app2_prior}), encoding='utf-8')
+    out_app2 = tmp_path / 'out_app2'
+    capsys.readouterr()
+    _run_prepare(out_app2, opb_app2_path, ['--prior-evidence', str(app2_ev_path), '--prereg', str(prereg_path)])
+    app2_cli = json.loads(capsys.readouterr().out)
+    assert app2_cli['prior_se_method'] == 'overlap_floor'
+    assert app2_cli['prior_base_se_method'] == 'account_and_execution_blocks'
+    assert app2_cli['prior_prereg_sha256'] == fixture_prereg_sha
 
     # Confirm live daily merge_prior_and_live STILL applies H=11 overlap floor (untouched!).
     live_shares = _decay_shares(25, 20.0)

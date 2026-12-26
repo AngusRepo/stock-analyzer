@@ -340,49 +340,83 @@ PRIOR_SE_METHODS = frozenset({
     'account_and_execution_blocks',
 })
 
+# CR r11 F2 #2: exact frozen SHA-256 of `output/opb-ten-year-prior-20261222/prereg/opb_ten_year_870.json`.
+FROZEN_OPB_PREREG_870_SHA256 = '2520e8fde04f9b588f867559c10b6ad11e2ea10bafba2dc1a6ab4535640bafd9'
+
+
+def _validate_calendar_receipt(cal):
+    """Verify calendar receipt dict written by `tools/opb_prior.py` (CR r11 F3)."""
+    from datetime import date
+    if not isinstance(cal, dict) or set(cal) != {'day_count', 'start_date', 'end_date', 'sha256'}:
+        raise ValueError('l4_policy_opb_prior_evidence_calendar_invalid')
+    if type(cal['day_count']) is not int or cal['day_count'] < 1:
+        raise ValueError('l4_policy_opb_prior_evidence_calendar_invalid')
+    sha = cal['sha256']
+    if not isinstance(sha, str) or len(sha) != 64 or any(c not in '0123456789abcdef' for c in sha):
+        raise ValueError('l4_policy_opb_prior_evidence_calendar_invalid')
+    for k in ('start_date', 'end_date'):
+        v = cal[k]
+        if not isinstance(v, str) or len(v) != 10:
+            raise ValueError('l4_policy_opb_prior_evidence_calendar_invalid')
+        try:
+            if date.fromisoformat(v).isoformat() != v:
+                raise ValueError('l4_policy_opb_prior_evidence_calendar_invalid')
+        except ValueError:
+            raise ValueError('l4_policy_opb_prior_evidence_calendar_invalid') from None
+    if cal['end_date'] < cal['start_date']:
+        raise ValueError('l4_policy_opb_prior_evidence_calendar_invalid')
+
 
 def expected_prior_se_spec_from_prereg(prereg_doc, *, mode='build'):
-    """Derive expected `(se_method, required_params)` for `prepare-opb` from a prereg JSON (SPEC §20 + §20.1 #6)."""
-    if not isinstance(prereg_doc, dict):
+    """Derive expected prior SE method, params, bleed guard k, and allowed equivalent_sessions from frozen prereg v4.
+
+    CR r11 F2 #3 & #5:
+    - Generic `prior_se` / `prior_se_method` fallback paths are removed (only `opb-ten-year-prereg-870-v4` is accepted).
+    - Reads `fixed.hac_lag`, `fixed.live_bleed_guard_k`, and `tests.switching.strength_grid` directly from prereg.
+    - For `mode == 'append'`, validates both the append step's `overlap_floor` AND the original build's
+      `base_se_method` / `base_se_method_params` via `build_spec`.
+    """
+    import math
+    if not isinstance(prereg_doc, dict) or prereg_doc.get('schema') != 'opb-ten-year-prereg-870-v4':
         raise ValueError('l4_policy_opb_prior_prereg_invalid')
-    if mode == 'append':
-        # SPEC §20 + §20.1 #6: live daily new-data SE floor is NOT relaxed on --append.
-        return {'se_method': 'overlap_floor', 'params': {'overlap_floor': True}}
-    if 'prior_se' in prereg_doc:
-        spec = prereg_doc['prior_se']
-        if not isinstance(spec, dict) or spec.get('method') not in PRIOR_SE_METHODS:
-            raise ValueError('l4_policy_opb_prior_prereg_invalid')
-        params = {k: v for k, v in spec.items() if k != 'method'}
-        return {'se_method': spec['method'], 'params': params}
-    if 'prior_se_method' in prereg_doc:
-        method = prereg_doc['prior_se_method']
-        if method not in PRIOR_SE_METHODS:
-            raise ValueError('l4_policy_opb_prior_prereg_invalid')
-        return {'se_method': method, 'params': {}}
-    if prereg_doc.get('schema') == 'opb-ten-year-prereg-870-v4':
-        fixed = prereg_doc.get('fixed')
-        prior_sim = prereg_doc.get('prior_in_simulation')
-        reward_cfg = prereg_doc.get('reward')
-        if (not isinstance(fixed, dict) or type(fixed.get('hac_lag')) is not int
-                or not isinstance(prior_sim, dict) or not isinstance(prior_sim.get('standard_error'), str)
-                or not isinstance(reward_cfg, dict)):
-            raise ValueError('l4_policy_opb_prior_prereg_invalid')
-        has_bridge = isinstance(reward_cfg.get('bridge_to_live'), str) and bool(reward_cfg['bridge_to_live'].strip())
-        if has_bridge:
-            return {
-                'se_method': 'account_and_execution_blocks',
-                'params': {
-                    'hac_lag': int(fixed['hac_lag']),
-                    'bootstrap_block_length': 22,
-                    'bootstrap_replicates': 5000,
-                    'bootstrap_seed': 870,
-                    'execution_block_count': 40,
-                    'execution_ddof': 1,
-                    'equal_block_weight': True,
-                    'overlap_floor': False,
-                },
-            }
-        return {
+    fixed = prereg_doc.get('fixed')
+    prior_sim = prereg_doc.get('prior_in_simulation')
+    reward_cfg = prereg_doc.get('reward')
+    tests_cfg = prereg_doc.get('tests')
+    switching_cfg = tests_cfg.get('switching') if isinstance(tests_cfg, dict) else None
+    if (not isinstance(fixed, dict) or type(fixed.get('hac_lag')) is not int
+            or not isinstance(prior_sim, dict) or not isinstance(prior_sim.get('standard_error'), str)
+            or not isinstance(reward_cfg, dict)
+            or not isinstance(switching_cfg, dict)):
+        raise ValueError('l4_policy_opb_prior_prereg_invalid')
+    guard_k = fixed.get('live_bleed_guard_k')
+    if isinstance(guard_k, bool) or not isinstance(guard_k, (int, float)) or not math.isfinite(guard_k) or guard_k <= 0:
+        raise ValueError('l4_policy_opb_prior_prereg_invalid')
+    strength_grid = switching_cfg.get('strength_grid')
+    if (not isinstance(strength_grid, list) or not strength_grid
+            or any(type(x) is not int or x < 1 for x in strength_grid)):
+        raise ValueError('l4_policy_opb_prior_prereg_invalid')
+    allowed_eq = tuple(strength_grid)
+
+    has_bridge = isinstance(reward_cfg.get('bridge_to_live'), str) and bool(reward_cfg['bridge_to_live'].strip())
+    if has_bridge:
+        build_spec = {
+            'se_method': 'account_and_execution_blocks',
+            'params': {
+                'hac_lag': int(fixed['hac_lag']),
+                'bootstrap_block_length': 22,
+                'bootstrap_replicates': 5000,
+                'bootstrap_seed': 870,
+                'execution_block_count': 40,
+                'execution_ddof': 1,
+                'equal_block_weight': True,
+                'overlap_floor': False,
+            },
+            'live_bleed_guard_k': float(guard_k),
+            'allowed_equivalent_sessions': allowed_eq,
+        }
+    else:
+        build_spec = {
             'se_method': 'account_daily_bootstrap',
             'params': {
                 'hac_lag': int(fixed['hac_lag']),
@@ -391,8 +425,22 @@ def expected_prior_se_spec_from_prereg(prereg_doc, *, mode='build'):
                 'bootstrap_seed': 870,
                 'overlap_floor': False,
             },
+            'live_bleed_guard_k': float(guard_k),
+            'allowed_equivalent_sessions': allowed_eq,
         }
-    raise ValueError('l4_policy_opb_prior_prereg_invalid')
+    if mode == 'append':
+        # SPEC §20 + §20.1 #6 + CR r11 F2 #1: live append segment keeps overlap_floor, while
+        # original build provenance (`base_se_method` / `base_se_method_params`) MUST pass `build_spec`.
+        return {
+            'se_method': 'overlap_floor',
+            'params': {'overlap_floor': True},
+            'base_spec': build_spec,
+            'live_bleed_guard_k': float(guard_k),
+            'allowed_equivalent_sessions': allowed_eq,
+        }
+    if mode != 'build':
+        raise ValueError('l4_policy_opb_prior_evidence_invalid')
+    return build_spec
 
 
 def _verify_prior_evidence_bytes_with_meta(
@@ -400,10 +448,9 @@ def _verify_prior_evidence_bytes_with_meta(
     prior_evidence_bytes,
     *,
     prereg_bytes=None,
-    prereg_doc=None,
     expected_prior_se_method=None,
 ):
-    """Verify attached prior evidence file sha256, contents, and prereg SE-method consistency (SPEC §11 #4 + §20 + §20.1 #6)."""
+    """Verify attached prior evidence file sha256, contents, calendar, and pinned prereg consistency (SPEC §11 #4 + §20 + §20.1 #6 + CR r11 F2/F3)."""
     import hashlib
     import json
     import math
@@ -487,14 +534,36 @@ def _verify_prior_evidence_bytes_with_meta(
         raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:se_method_params')
 
     ev_mode = ev_doc.get('mode') or nested_ev.get('mode') or 'build'
+    if ev_mode not in ('build', 'append'):
+        raise ValueError('l4_policy_opb_prior_evidence_invalid')
+
+    # CR r11 F3: account-daily bootstrap builds MUST carry a valid calendar provenance receipt.
+    if ev_mode == 'build' and ev_se_method in ('account_daily_bootstrap', 'account_and_execution_blocks'):
+        _validate_calendar_receipt(ev_doc.get('calendar'))
+        if 'calendar' in nested_ev and nested_ev['calendar'] != ev_doc['calendar']:
+            raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:calendar')
+
+    base_se_method = ev_doc.get('base_se_method') if ev_mode == 'append' else None
+    base_se_params = ev_doc.get('base_se_method_params') if ev_mode == 'append' else None
+    base_ev_sha = ev_doc.get('base_evidence_sha256') if ev_mode == 'append' else None
+    if ev_mode == 'append' and any(x is not None for x in (base_se_method, base_se_params, base_ev_sha)):
+        if (not isinstance(base_se_method, str) or base_se_method not in PRIOR_SE_METHODS
+                or not isinstance(base_se_params, dict)
+                or not isinstance(base_ev_sha, str) or len(base_ev_sha) != 64
+                or any(c not in '0123456789abcdef' for c in base_ev_sha)):
+            raise ValueError('l4_policy_opb_prior_append_base_se_method_required')
+        if base_se_method in ('account_daily_bootstrap', 'account_and_execution_blocks'):
+            _validate_calendar_receipt(ev_doc.get('base_calendar'))
+
+    # CR r11 F2 #2: pin the exact frozen prereg file SHA-256 (any modified or generic prereg file fails closed).
     prereg_sha = None
-    parsed_prereg = prereg_doc
+    parsed_prereg = None
     if prereg_bytes is not None:
-        if parsed_prereg is not None:
-            raise ValueError('l4_policy_opb_prior_prereg_invalid')
         if not isinstance(prereg_bytes, (bytes, bytearray)) or not prereg_bytes:
             raise ValueError('l4_policy_opb_prior_prereg_invalid')
         prereg_sha = hashlib.sha256(prereg_bytes).hexdigest()
+        if prereg_sha != FROZEN_OPB_PREREG_870_SHA256:
+            raise ValueError('l4_policy_opb_prior_prereg_sha256_mismatch')
         try:
             parsed_prereg = json.loads(
                 bytes(prereg_bytes).decode('utf-8'),
@@ -503,6 +572,15 @@ def _verify_prior_evidence_bytes_with_meta(
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise ValueError('l4_policy_opb_prior_prereg_invalid') from exc
+
+    # CR r11 F2 #4: non-overlap_floor (including append built from non-overlap_floor!) MUST provide --prereg;
+    # --expected-prior-se-method is ONLY an additional check and can NEVER substitute for --prereg!
+    needs_prereg = (
+        ev_se_method != 'overlap_floor'
+        or (ev_mode == 'append' and base_se_method is not None and base_se_method != 'overlap_floor')
+    )
+    if needs_prereg and parsed_prereg is None:
+        raise ValueError('l4_policy_opb_prior_prereg_required')
 
     if expected_prior_se_method is not None:
         if not isinstance(expected_prior_se_method, str) or expected_prior_se_method not in PRIOR_SE_METHODS:
@@ -522,9 +600,21 @@ def _verify_prior_evidence_bytes_with_meta(
             for pk, pv in expected_spec['params'].items():
                 if ev_se_params.get(pk) != pv:
                     raise ValueError(f'l4_policy_opb_prior_se_method_prereg_mismatch:{pk}')
-    elif ev_se_method != 'overlap_floor' and expected_prior_se_method is None:
-        # Non-default (non-overlap) prior SE methods MUST be explicitly checked against prereg (SPEC §20).
-        raise ValueError('l4_policy_opb_prior_prereg_required')
+        # CR r11 F2 #1: append receipt MUST carry original build's se_method & params and pass build rules!
+        if ev_mode == 'append':
+            if base_se_method is None or base_se_params is None or base_ev_sha is None:
+                raise ValueError('l4_policy_opb_prior_append_base_se_method_required')
+            base_spec = expected_spec['base_spec']
+            if base_se_method != base_spec['se_method']:
+                raise ValueError('l4_policy_opb_prior_se_method_prereg_mismatch:base_se_method')
+            for pk, pv in base_spec['params'].items():
+                if base_se_params.get(pk) != pv:
+                    raise ValueError(f'l4_policy_opb_prior_se_method_prereg_mismatch:base_{pk}')
+        # CR r11 F2 #5: verify live_bleed_guard_k and prior strength (equivalent_sessions) against prereg!
+        if float(prior['live_bleed_guard_k']) != float(expected_spec['live_bleed_guard_k']):
+            raise ValueError('l4_policy_opb_prior_prereg_live_bleed_guard_k_mismatch')
+        if prior['equivalent_sessions'] not in expected_spec['allowed_equivalent_sessions']:
+            raise ValueError('l4_policy_opb_prior_prereg_equivalent_sessions_invalid')
 
     ev_arms = ev_doc.get('arms')
     pr_arms = prior['arms']
@@ -548,7 +638,7 @@ def _verify_prior_evidence_bytes_with_meta(
                     or (fkey in ('standard_error', 'residual_std') and (float(ev_val) <= 0.0 or float(pr_val) <= 0.0))
                     or float(ev_val) != float(pr_val)):
                 raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
-    return actual_sha, ev_se_method, prereg_sha
+    return actual_sha, ev_se_method, prereg_sha, base_se_method
 
 
 def _verify_prior_evidence_bytes(
@@ -556,15 +646,13 @@ def _verify_prior_evidence_bytes(
     prior_evidence_bytes,
     *,
     prereg_bytes=None,
-    prereg_doc=None,
     expected_prior_se_method=None,
 ):
-    """Verify attached prior evidence file sha256 AND contents match opb.prior (SPEC §11 #4 + §20 + CR r4)."""
-    actual_sha, _, _ = _verify_prior_evidence_bytes_with_meta(
+    """Verify attached prior evidence file sha256 AND contents match opb.prior (SPEC §11 #4 + §20 + CR r4/r11)."""
+    actual_sha, _, _, _ = _verify_prior_evidence_bytes_with_meta(
         prior,
         prior_evidence_bytes,
         prereg_bytes=prereg_bytes,
-        prereg_doc=prereg_doc,
         expected_prior_se_method=expected_prior_se_method,
     )
     return actual_sha
@@ -572,7 +660,7 @@ def _verify_prior_evidence_bytes(
 
 def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,engineering_receipt,source_reference,
                               ensemble=None,score_weighting_calibrations_receipt=None,prior_evidence_bytes=None,
-                              prereg_bytes=None,prereg_doc=None,expected_prior_se_method=None):
+                              prereg_bytes=None,expected_prior_se_method=None):
     """A link that replaces the v2 relative-arms (or v3) OPB block with the explicit v3 block `opb`.
 
     Only trading:config is written; risk_config and every other policy field stay. The first
@@ -587,23 +675,28 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
     activation,next_merged=opb_change_document(merged_config,opb=opb,
         engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference,
         ensemble=ensemble)
-    # SPEC §11 #4 + §20 + §20.1 #6 + CR r4: when opb.prior is present, verify both the attached evidence
+    # SPEC §11 #4 + §20 + §20.1 #6 + CR r4/r11: when opb.prior is present, verify both the attached evidence
     # file's sha256 AND contents (arms, evidence_through, reward, arm_reference_exposure_cap, se_method,
-    # and prereg consistency).
+    # base_se_method on append, calendar receipt, and pinned prereg consistency).
     verified_prior_sha = None
     verified_prior_se_method = None
     verified_prereg_sha = None
+    verified_prior_base_se_method = None
     if 'prior' in opb:
-        verified_prior_sha, verified_prior_se_method, verified_prereg_sha = _verify_prior_evidence_bytes_with_meta(
+        (
+            verified_prior_sha,
+            verified_prior_se_method,
+            verified_prereg_sha,
+            verified_prior_base_se_method,
+        ) = _verify_prior_evidence_bytes_with_meta(
             opb['prior'],
             prior_evidence_bytes,
             prereg_bytes=prereg_bytes,
-            prereg_doc=prereg_doc,
             expected_prior_se_method=expected_prior_se_method,
         )
     elif prior_evidence_bytes is not None:
         raise ValueError('l4_policy_opb_prior_evidence_unexpected')
-    elif prereg_bytes is not None or prereg_doc is not None or expected_prior_se_method is not None:
+    elif prereg_bytes is not None or expected_prior_se_method is not None:
         raise ValueError('l4_policy_opb_prior_prereg_unexpected')
     # Enforce trading:risk_config.position.maxPerSectorRange at prepare-opb time when any arm declares max_per_sector.
     pos_risk = (risk_config or {}).get('position') if isinstance(risk_config, dict) else None
@@ -631,6 +724,8 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
     if verified_prior_sha is not None:
         packet['prior_evidence_sha256'] = verified_prior_sha
         packet['prior_se_method'] = verified_prior_se_method
+    if verified_prior_base_se_method is not None:
+        packet['prior_base_se_method'] = verified_prior_base_se_method
     if verified_prereg_sha is not None:
         packet['prior_prereg_sha256'] = verified_prereg_sha
     return packet

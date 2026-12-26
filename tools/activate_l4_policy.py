@@ -900,6 +900,7 @@ def main():
                           **({'score_weighting_calibrations_receipt': sw_receipt} if sw_receipt is not None else {}),
                           **({'prior_evidence_sha256': packet['prior_evidence_sha256']} if 'prior_evidence_sha256' in packet else {}),
                           **({'prior_se_method': packet['prior_se_method']} if 'prior_se_method' in packet else {}),
+                          **({'prior_base_se_method': packet['prior_base_se_method']} if 'prior_base_se_method' in packet else {}),
                           **({'prior_prereg_sha256': packet['prior_prereg_sha256']} if 'prior_prereg_sha256' in packet else {})}))
         return
     if args.command == 'prepare-allocation':

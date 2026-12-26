@@ -32,7 +32,7 @@ import type { CircuitBreakerState as _CBState, LegacyLayerDeps } from './riskTyp
 import type { PortfolioCheckOptions, PortfolioRiskDatabases } from './riskChain'
 import { recordPendingBuyPaperAttribution } from './paperActiveAttributionWiring'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
-import { loadTradingRestrictionBuckets, refreshPremarketTpexDisposition } from './tradingRestrictions'
+import { loadTradingRestrictionBuckets, refreshPremarketOfficialRestrictions } from './tradingRestrictions'
 import { readScoreV2Snapshot, serializeScoreV2Snapshot } from './scoreV2Taxonomy'
 import {
   batchLoadOhlcvTradePlanLevels,
@@ -333,10 +333,10 @@ async function loadPendingBuyRestrictionPolicy(env: Bindings, tradeDate: string)
   hardBlockedSymbols: Set<string>
   riskEvidenceSymbols: Set<string>
 }> {
-  // board#802 (v1.3 R1, CR F4): live premarket TPEX disposition refresh (fail-open + warning event on failure).
-  // Skip the live external TPEX HTTP fetch inside sealed private-research replay (no look-ahead / offline preopen).
+  // board#802 + Card #208 (r1 F1): live premarket refresh for TPEX disposition + TWSE/TPEX halts (fail-open).
+  // Skip live external HTTP fetches inside sealed private-research replay (no look-ahead / offline preopen).
   if (!privateL4ResearchAllowed(env.KV)) {
-    await refreshPremarketTpexDisposition(env, tradeDate).catch(() => {})
+    await refreshPremarketOfficialRestrictions(env, tradeDate).catch(() => {})
   }
   try {
     const policy = await loadTradingRestrictionBuckets(env, tradeDate, { refreshOfficialIfStale: false })
@@ -493,6 +493,12 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   console.log('[MorningSetup] Starting...')
   const cfg = await getTradingConfig(env.KV)
   const pendingDate = getTwDate()
+  // Card #208 (r1 F1 / SPEC Appendix #1 & #2): refresh official TWSE/TPEX halt + TPEX disposition feeds
+  // before circuit-breaker early returns, morning L4 account context capture, or empty buyRecs returns,
+  // so halt day 2+, Monday/post-holiday mornings, resume-day mornings, and no-pending-buy days stay fresh.
+  if (!privateL4ResearchAllowed(env.KV)) {
+    await refreshPremarketOfficialRestrictions(env, pendingDate).catch(() => {})
+  }
   const expiredStale = await expireRecentPendingBuys(env, pendingDate).catch((error) => {
     console.warn('[MorningSetup] stale pending buy expiry failed:', error)
     return 0

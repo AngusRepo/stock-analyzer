@@ -1015,7 +1015,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         return {**base, "status": "skipped", "reason": "r33_cohort_monthly_owner_only",
                 "training_dispatched": False}
     from services.active8_oof_cohort_materializer import load_oof_prediction_rows, load_verified_oof_manifest
-    from services.alpha_model_roster import R33_CHALLENGER_MODELS, R33_COHORT_MODEL_SETS
+    from services.alpha_model_roster import R33_CHALLENGER_MODELS, is_r33_training_model_set
     from services.l4_oof_index_receipt import reuse_index, seal_index
     from services.l4_oof_lifecycle import persist_base_index
     from services.training_source_preflight import require_oof_training_sources
@@ -1054,9 +1054,10 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
 
     def _phase1_prepare_and_read_selection() -> dict | None:
         manifest, _ = load_verified_oof_manifest(manifest_path, bucket=bucket, require_formal_lineage=True)
-        # A cohort trained under an earlier training roster (the 2026-12 seven-family cohort) still resumes: its
-        # model_set is any cohort training model_set; a new cohort's walk-forward trains R33_MODELS.
-        if (manifest["cohort_id"] != cohort_id or tuple(manifest.get("model_set") or ()) not in R33_COHORT_MODEL_SETS
+        # A cohort trained under an earlier training roster (7-family / core4) or with
+        # R33_FAMILY_DISABLED over any proper subset of R33_MODELS (Card #865 / TY-11) stays valid;
+        # empty, out-of-order, duplicate, unknown, retired, or challenger entries fail closed.
+        if (manifest["cohort_id"] != cohort_id or not is_r33_training_model_set(manifest.get("model_set"))
                 or int(manifest.get("test_window_days") or 0) != R33_OOF_TEST_SESSIONS):
             raise ValueError("r33_manifest_contract_invalid")
         require_oof_training_sources(bucket, manifest)

@@ -76,6 +76,22 @@ export function matrixRunSummaryRefreshSql(extraWhere = ''): string {
   `
 }
 
+export const MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC = {
+  op: 'update',
+  table: 'strategy_label_matrix_runs_v4',
+  pk: ['producer_run_id'],
+  columns: [
+    'summary_matrix_rows',
+    'summary_contract_rows',
+    'summary_evaluable_rows',
+    'summary_matched_rows',
+    'summary_threshold_evidence_rows',
+    'summary_challenger_projection_rows',
+    'summary_projected_threshold_rows',
+    'summary_version',
+  ],
+} as const
+
 export function matrixRunSummaryRefreshBinds(producerRunId: string, signalDate: string): string[] {
   return [
     MATRIX_RUN_SUMMARY_CHALLENGER_VERSION,

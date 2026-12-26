@@ -145,12 +145,5 @@ def test_original_l3_ten_session_review_is_real_not_a_renamed_ev_gate(prepared, 
         now=stamp(SESSIONS[-1]), adoption_candidates=candidates)
     assert projected['decisions'][0]['decision'] == 'PASS'
     assert candidates[0]['registry_state'] == 'candidate'
-    from routers import model_pool
-    from services import model_artifact_registry as registry
-    monkeypatch.setattr(model_pool, 'LEARNING_D1_CLIENT', db)
-    monkeypatch.setattr(registry, 'd1_client', db)
-    result = asyncio.run(run_daily_ev_adoption(candidates=candidates, business_date=SESSIONS[-1]))
-    assert result['status'] == 'incomplete', result
-    # This fixture has no complete serving registry/pointers. It reaches the
-    # original publisher, but must not manufacture a successful publication.
-    assert result['stage'] == 'ensemble_publication'
+    with pytest.raises(ValueError, match='^nav_ensemble_daily_adoption_retired$'):
+        asyncio.run(run_daily_ev_adoption(candidates=candidates, business_date=SESSIONS[-1]))

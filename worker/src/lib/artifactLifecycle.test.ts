@@ -383,7 +383,7 @@ async function testStorageHealthCheckUsesD1ResultSizeAndReportsTruthfulScope(): 
 async function main(): Promise<void> {
   assert.equal(STORAGE_LIFECYCLE_SCHEDULE.some((row) => row.task === 'storage-health-check'), true)
   assert.equal(STORAGE_LIFECYCLE_SCHEDULE.some((row) => String(row.task) === 'storage-health-gate'), false)
-  for (const retired of ['legacy-evidence-migration', 'd1-evidence-scrub', 'cleanup-dlq-replay']) {
+  for (const retired of ['legacy-evidence-migration', 'd1-evidence-scrub', 'cleanup-dlq-replay', 'legacy-learning-deletion-readiness']) {
     assert.equal(STORAGE_LIFECYCLE_SCHEDULE.some((row) => row.task === retired), false)
   }
   await testR2FirstWriteVerifiesBeforeManifest()

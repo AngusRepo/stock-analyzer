@@ -1,0 +1,2093 @@
+{
+  "schema_version": "stockvision-learning-same-time-write-dispositions-v1",
+  "spec_ref": "output/cloudsql-same-time-write-20261225/SPEC.md",
+  "domain": "learning",
+  "static_untranslatable_formal_row_image": [
+    {
+      "id": "static_01_config_pool_evidence_delete",
+      "file": "ml-controller/routers/config_pool.py",
+      "verb": "DELETE FROM",
+      "table": "parameter_candidate_evidence",
+      "op": "delete",
+      "pk": [
+        "id"
+      ],
+      "columns": [],
+      "marker_files": [
+        "ml-controller/routers/config_pool.py"
+      ],
+      "reason": "json_extract_table_column_unsupported",
+      "conclusion": "row_image",
+      "marker_sites": [
+        {
+          "site_id": "site_01_config_pool_delete",
+          "file": "ml-controller/routers/config_pool.py",
+          "call_pattern": "DELETE FROM parameter_candidate_evidence",
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "id": "static_02_retention_s12_replay_cold_rewards",
+      "file": "worker/src/lib/retentionS12ReplayRelease.ts",
+      "verb": "INSERT INTO",
+      "table": "s12_replay_cold_rewards_v1",
+      "op": "insert",
+      "pk": [
+        "artifact_id",
+        "signal_date",
+        "outcome_known_date",
+        "engine_signature"
+      ],
+      "columns": [
+        "artifact_id",
+        "signal_date",
+        "outcome_known_date",
+        "engine_signature",
+        "samples",
+        "hits",
+        "reward_sum"
+      ],
+      "marker_files": [
+        "worker/src/lib/retentionS12ReplayRelease.ts"
+      ],
+      "reason": "json_extract_table_column_unsupported",
+      "conclusion": "row_image",
+      "marker_sites": [
+        {
+          "site_id": "site_02_s12_replay_cold_rewards",
+          "file": "worker/src/lib/retentionS12ReplayRelease.ts",
+          "call_pattern": "INSERT INTO s12_replay_cold_rewards_v1",
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "id": "static_03_retention_meta_shadow_cold_stats",
+      "file": "worker/src/lib/retentionSourceRelease.ts",
+      "verb": "INSERT INTO",
+      "table": "meta_shadow_cold_stats_v1",
+      "op": "insert",
+      "pk": [
+        "policy_id"
+      ],
+      "columns": [
+        "policy_id",
+        "archived_samples",
+        "reward_count",
+        "reward_sum",
+        "latest_decision_at",
+        "updated_at"
+      ],
+      "marker_files": [
+        "worker/src/lib/retentionSourceRelease.ts"
+      ],
+      "reason": "sum_non_bigint_unsupported",
+      "conclusion": "row_image",
+      "marker_sites": [
+        {
+          "site_id": "site_03_meta_shadow_cold_stats",
+          "file": "worker/src/lib/retentionSourceRelease.ts",
+          "anchor_pattern": "INSERT INTO meta_shadow_cold_stats_v1",
+          "marker_window_after_anchor": 30,
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "id": "static_04_strategy_policy_state_upsert",
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_policy_state",
+      "op": "insert",
+      "pk": [
+        "policy_id"
+      ],
+      "columns": [
+        "policy_id",
+        "version",
+        "status",
+        "strategy_weights_json",
+        "threshold_deltas_json",
+        "evidence_json",
+        "updated_at"
+      ],
+      "marker_files": [
+        "worker/src/lib/strategyLearning.ts"
+      ],
+      "reason": "json_extract_table_column_unsupported",
+      "conclusion": "row_image",
+      "marker_sites": [
+        {
+          "site_id": "site_04_strategy_policy_state",
+          "file": "worker/src/lib/strategyLearning.ts",
+          "call_pattern": "INSERT INTO strategy_policy_state \\(",
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "id": "static_05_strategy_label_matrix_v4_projection_update",
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "UPDATE",
+      "table": "strategy_label_matrix_v4",
+      "op": "update",
+      "pk": [
+        "signal_date",
+        "symbol",
+        "producer_run_id",
+        "strategy_id",
+        "strategy_version"
+      ],
+      "columns": [
+        "production_owner",
+        "challenger_affinity",
+        "challenger_affinity_version"
+      ],
+      "marker_files": [
+        "worker/src/lib/strategyLearning.ts"
+      ],
+      "reason": "function_not_whitelisted",
+      "conclusion": "row_image",
+      "marker_sites": [
+        {
+          "site_id": "site_05_strategy_label_matrix_projection",
+          "file": "worker/src/lib/strategyLearning.ts",
+          "call_pattern": "UPDATE strategy_label_matrix_v4\\s+SET production_owner=\\?",
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "id": "static_06_strategy_decision_log_pit_reconstruct_update",
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "UPDATE",
+      "table": "strategy_decision_log",
+      "op": "update",
+      "pk": [
+        "decision_id"
+      ],
+      "columns": [
+        "evaluable",
+        "evaluability_status",
+        "unavailable_reason",
+        "evaluation_contract_version",
+        "matched",
+        "match_score",
+        "reason_code",
+        "evidence_json"
+      ],
+      "marker_files": [
+        "worker/src/lib/strategyLearning.ts"
+      ],
+      "reason": "function_not_whitelisted",
+      "conclusion": "row_image",
+      "marker_sites": [
+        {
+          "site_id": "site_06_strategy_decision_log_pit_rebuild",
+          "file": "worker/src/lib/strategyLearning.ts",
+          "call_pattern": "UPDATE strategy_decision_log\\s+SET evaluable=\\?, evaluability_status=\\?, unavailable_reason=\\?",
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "id": "static_07_strategy_neutral_relabel_decision_log_update",
+      "file": "worker/src/lib/strategyNeutralRelabel.ts",
+      "verb": "UPDATE",
+      "table": "strategy_decision_log",
+      "op": "update",
+      "pk": [
+        "decision_id"
+      ],
+      "columns": [
+        "evaluable",
+        "evaluability_status",
+        "unavailable_reason",
+        "evaluation_contract_version",
+        "matched",
+        "match_score",
+        "reason_code",
+        "evidence_json"
+      ],
+      "marker_files": [
+        "worker/src/lib/strategyNeutralRelabel.ts"
+      ],
+      "reason": "function_not_whitelisted",
+      "conclusion": "row_image",
+      "marker_sites": [
+        {
+          "site_id": "site_07_strategy_decision_log_neutral_relabel",
+          "file": "worker/src/lib/strategyNeutralRelabel.ts",
+          "call_pattern": "s0193Cells\\.map\\(\\(cell\\) => [\\s\\S]{0,80}?UPDATE strategy_decision_log",
+          "expected_occurrences": 1
+        }
+      ]
+    }
+  ],
+  "dynamic_sql_dispositions": [
+    {
+      "file": "ml-controller/services/_predictions_schema.py",
+      "line": 52,
+      "verb": "INSERT INTO",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant column-name f-string interpolation (`COL_*`) producing standard parameterized INSERT INTO predictions VALUES (...).",
+      "sample_sql": "INSERT INTO predictions (stock_id, model_name, generated_at, prediction_date, horizon, direction_accuracy, forecast_data, entry_price, stop_loss, target1, target2, trade_signal, feature_version, signal_raw) VALUES (?, 'ensemble', datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "sample_params": [
+        1,
+        "2026-12-20",
+        14,
+        0.6,
+        "{}",
+        100.0,
+        95.0,
+        110.0,
+        120.0,
+        "BUY",
+        "v1",
+        "0.5"
+      ],
+      "sample_d1_meta": {
+        "last_row_id": 1001
+      }
+    },
+    {
+      "file": "ml-controller/services/_predictions_schema.py",
+      "line": 61,
+      "verb": "UPDATE",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant column-name f-string interpolation (`COL_*`) producing standard parameterized UPDATE predictions SET ... WHERE id = ?.",
+      "sample_sql": "UPDATE predictions SET predicted_direction = ?, predicted_price = ?, actual_direction = ?, actual_price = ?, direction_correct = ?, price_error_pct = ?, market_risk_level = ?, market_risk_score = ?, actual_return_pct = ?, trade_outcome = ?, trade_pnl_pct = ?, trade_pnl_r = ?, max_favorable_pct = ?, max_adverse_pct = ?, verification_label_schema_version = ?, verification_label_entry_price = ?, verification_label_end_date = ?, verification_label_known_date = ?, verified_at = datetime('now') WHERE id = ?",
+      "sample_params": [
+        "up",
+        105.0,
+        "up",
+        104.0,
+        1,
+        0.01,
+        "green",
+        20,
+        0.04,
+        "expired",
+        0.03,
+        0.8,
+        0.05,
+        -0.01,
+        "v4",
+        100.0,
+        "2026-12-25",
+        "2026-12-25",
+        1
+      ]
+    },
+    {
+      "file": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "line": 700,
+      "verb": "INSERT INTO",
+      "tables": [
+        "allocator_ev_feature_snapshots"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant column list interpolated into INSERT INTO ... SELECT ... FROM allocator_ev_feature_snapshot_staging ... ON CONFLICT DO UPDATE.",
+      "sample_sql": "INSERT INTO allocator_ev_feature_snapshots (snapshot_date, stock_id, symbol, forecast_data, score, score_components, alpha_context, alpha_allocation, market_heat_expected_return, market_segment, recommendation_lane, snapshot_source, l4_model_version, s12_source, as_of_guard, source_recommendation_date, generated_at, lineage_cohort_id, generation_mode, model_set_signature, target_semantic_version) SELECT snapshot_date, stock_id, symbol, forecast_data, score, score_components, alpha_context, alpha_allocation, market_heat_expected_return, market_segment, recommendation_lane, snapshot_source, l4_model_version, s12_source, as_of_guard, source_recommendation_date, generated_at, lineage_cohort_id, generation_mode, model_set_signature, target_semantic_version FROM allocator_ev_feature_snapshot_staging WHERE run_id = ? AND EXISTS (SELECT 1 FROM allocator_ev_snapshot_runs own_run WHERE own_run.run_id=allocator_ev_feature_snapshot_staging.run_id AND own_run.status='writing') AND run_id = (SELECT latest.run_id FROM allocator_ev_snapshot_runs latest WHERE latest.snapshot_date = ? AND latest.snapshot_source = ? AND latest.status IN ('writing','ready') ORDER BY datetime(latest.created_at) DESC, latest.run_id DESC LIMIT 1) AND 1 = 1 ON CONFLICT(snapshot_date, stock_id, snapshot_source) DO UPDATE SET symbol=excluded.symbol, forecast_data=excluded.forecast_data, score=excluded.score, score_components=excluded.score_components, alpha_context=excluded.alpha_context, alpha_allocation=excluded.alpha_allocation, market_heat_expected_return=excluded.market_heat_expected_return, market_segment=excluded.market_segment, recommendation_lane=excluded.recommendation_lane, l4_model_version=excluded.l4_model_version, s12_source=excluded.s12_source, as_of_guard=excluded.as_of_guard, source_recommendation_date=excluded.source_recommendation_date, generated_at=excluded.generated_at, lineage_cohort_id=excluded.lineage_cohort_id, generation_mode=excluded.generation_mode, model_set_signature=excluded.model_set_signature, target_semantic_version=excluded.target_semantic_version",
+      "sample_params": [
+        "run1",
+        "2026-12-20",
+        "canonical"
+      ]
+    },
+    {
+      "file": "ml-controller/services/l4_oof_lifecycle.py",
+      "line": 42,
+      "verb": "INSERT INTO",
+      "tables": [
+        "active8_oof_fold_artifacts"
+      ],
+      "category": "dynamic_fragment_excluded",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `columns` tuple joined via `+` producing standard INSERT INTO active8_oof_fold_artifacts(...) VALUES(...) ON CONFLICT DO NOTHING.",
+      "sample_sql": "INSERT INTO active8_oof_fold_artifacts(cohort_id,fold_id,source_cohort_id,source_manifest_checksum,model_name,artifact_path,artifact_checksum,artifact_rows,prediction_dates,train_start,train_end,test_start,test_end,target_semantic_version,score_semantic_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cohort_id,fold_id,model_name) DO NOTHING",
+      "sample_params": [
+        "c1",
+        "f1",
+        "sc1",
+        "chk",
+        "lgb",
+        "p",
+        "ac",
+        10,
+        5,
+        "2025-01-01",
+        "2025-06-01",
+        "2025-07-01",
+        "2025-08-01",
+        "v1",
+        "v1"
+      ]
+    },
+    {
+      "file": "ml-controller/services/l4_opb_arm_replay.py",
+      "line": 149,
+      "verb": "INSERT INTO",
+      "tables": [
+        "l4_opb_arm_replay_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `COLUMNS` tuple joined into parameterized INSERT ... ON CONFLICT DO NOTHING.",
+      "sample_sql": "INSERT INTO l4_opb_arm_replay_v1(context_identity,signal_date,arm_digest,arm_id,schema_version,known_date,arm_return,base_return,delta,effective_digest,arm_inert,status,snapshot_id,plan_id,replay_plan_id,consistency,payload_checksum,materialized_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(context_identity,signal_date,arm_digest) DO NOTHING",
+      "sample_params": [
+        "ctx",
+        "2026-12-20",
+        "ad",
+        "a1",
+        "v1",
+        "2026-12-25",
+        0.01,
+        0.01,
+        0.0,
+        "ed",
+        0,
+        "ok",
+        "sn",
+        "p",
+        "rp",
+        "ok",
+        "chk",
+        "2026-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/l4_opb_arm_replay.py",
+      "line": 560,
+      "verb": "INSERT INTO",
+      "tables": [
+        "l4_opb_arm_replay_verdicts_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `VERDICT_COLUMNS` tuple joined into parameterized INSERT ... ON CONFLICT DO NOTHING.",
+      "sample_sql": "INSERT INTO l4_opb_arm_replay_verdicts_v1(context_identity,signal_date,schema_version,status,reason,snapshot_id,plan_id,detail_json,payload_checksum,materialized_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(context_identity,signal_date) DO NOTHING",
+      "sample_params": [
+        "ctx",
+        "2026-12-20",
+        "v1",
+        "ok",
+        "none",
+        "sn",
+        "p",
+        "{}",
+        "chk",
+        "2026-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/l4_opb_arm_replay.py",
+      "line": 575,
+      "verb": "INSERT INTO",
+      "tables": [
+        "l4_opb_arm_replay_v2"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `COLUMNS_V2` tuple joined into parameterized INSERT ... ON CONFLICT DO NOTHING.",
+      "sample_sql": "INSERT INTO l4_opb_arm_replay_v2(context_identity,signal_date,arm_digest,session_offset,arm_id,schema_version,reward_semantic,row_kind,status,known_date,arm_piece,base_piece,market_piece,arm_exposure,base_exposure,delta,effective_digest,weights_json,current_json,score_source,snapshot_id,plan_id,replay_plan_id,consistency,payload_checksum,materialized_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(context_identity,signal_date,arm_digest,session_offset) DO NOTHING",
+      "sample_params": [
+        "ctx",
+        "2026-12-20",
+        "ad",
+        1,
+        "a1",
+        "v2",
+        "r1",
+        "k",
+        "ok",
+        "2026-12-25",
+        0.01,
+        0.01,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        "ed",
+        "{}",
+        "{}",
+        "s",
+        "sn",
+        "p",
+        "rp",
+        "ok",
+        "chk",
+        "2026-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/l4_opb_replay_dispatch.py",
+      "line": 429,
+      "verb": "INSERT INTO",
+      "tables": [
+        "l4_opb_arm_replay_runs_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `RUN_COLUMNS` (+ optional `warm_start_json`) joined into parameterized INSERT ... ON CONFLICT DO NOTHING.",
+      "sample_sql": "INSERT INTO l4_opb_arm_replay_runs_v1(business_date,execution_id,schema_version,status,complete,progress,failed_dates_json,deferred_dates_json,rejected_dates_json,missing_price_dates_json,finished_at,warm_start_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(business_date,execution_id) DO NOTHING",
+      "sample_params": [
+        "2026-12-20",
+        "exec1",
+        "v1",
+        "ok",
+        1,
+        5,
+        "[]",
+        "[]",
+        "[]",
+        "[]",
+        "2026-12-20T00:00:00Z",
+        "{}"
+      ]
+    },
+    {
+      "file": "ml-controller/services/learning_write_outbox.py",
+      "line": 71,
+      "verb": "INSERT INTO",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `COL_*` interpolation producing explicit-timestamp parameterized INSERT INTO predictions.",
+      "sample_sql": "INSERT INTO predictions (stock_id, model_name, generated_at, prediction_date, horizon, direction_accuracy, forecast_data, entry_price, stop_loss, target1, target2, trade_signal, feature_version, signal_raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "sample_params": [
+        1,
+        "ensemble",
+        "2026-12-20 00:00:00",
+        "2026-12-20",
+        14,
+        0.6,
+        "{}",
+        100.0,
+        95.0,
+        110.0,
+        120.0,
+        "BUY",
+        "v1",
+        "0.5"
+      ],
+      "sample_d1_meta": {
+        "last_row_id": 1002
+      }
+    },
+    {
+      "file": "ml-controller/services/learning_write_outbox.py",
+      "line": 556,
+      "verb": "INSERT INTO",
+      "tables": [
+        "paired_nav_cold_objects_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `cold_cols` string joined into parameterized INSERT ... ON CONFLICT DO NOTHING.",
+      "sample_sql": "INSERT INTO paired_nav_cold_objects_v1(snapshot_id,payload_checksum,object_key,payload_bytes,original_part_count,view_kind,view_checksum,view_part_count,verified_at,retain_until) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(snapshot_id) DO NOTHING",
+      "sample_params": [
+        "s1",
+        "chk",
+        "k1",
+        100,
+        1,
+        "summary",
+        "vchk",
+        1,
+        "2026-12-20T00:00:00Z",
+        "2036-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/learning_write_outbox.py",
+      "line": 773,
+      "verb": "DELETE FROM",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic `IN (?, ?, ...)` placeholder list on constant columns `prediction_date` and `stock_id`.",
+      "sample_sql": "DELETE FROM predictions WHERE prediction_date = ? AND stock_id IN (?, ?)",
+      "sample_params": [
+        "2026-12-20",
+        1,
+        2
+      ]
+    },
+    {
+      "file": "ml-controller/services/learning_write_outbox.py",
+      "line": 780,
+      "verb": "DELETE FROM",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `COL_STOCK_ID` and `COL_PREDICTION_DATE` parameterized DELETE FROM predictions.",
+      "sample_sql": "DELETE FROM predictions WHERE stock_id = ? AND prediction_date = ?",
+      "sample_params": [
+        1,
+        "2026-12-20"
+      ]
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "line": 998,
+      "verb": "INSERT INTO",
+      "tables": [
+        "model_artifact_registry"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic `{conflict_clause}` selects between `ON CONFLICT(artifact_id) DO NOTHING` and `ON CONFLICT(artifact_id) DO UPDATE SET ...`; both translate directly.",
+      "sample_sql": "INSERT INTO model_artifact_registry (artifact_id, model_name, version, candidate_type, state, artifact_path, metadata_path, training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version, final_compared_to, feature_policy_version, checksum, source_run_date, is_monthly, offline_gate_status, offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, live_gate_status, live_evidence_json, promotion_decision, approval_state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) ON CONFLICT(artifact_id) DO UPDATE SET model_name = excluded.model_name, state = excluded.state, updated_at = CURRENT_TIMESTAMP",
+      "sample_params": [
+        "a1",
+        "lgb",
+        "v1",
+        "c",
+        "ready",
+        "p",
+        "m",
+        "r",
+        "tm",
+        "s",
+        "eb",
+        "fc",
+        "fp",
+        "chk",
+        "2026-12-20",
+        0,
+        "pass",
+        "ok",
+        "[]",
+        "{}",
+        "pass",
+        "{}",
+        "ok",
+        "approved",
+        "2026-12-20 00:00:00"
+      ]
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "line": 3657,
+      "verb": "INSERT INTO",
+      "tables": [
+        "model_champion_pointers"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "`{evidence}` resolves to either `?` or `(SELECT promotion_evidence_json FROM model_champion_pointers WHERE model_name=?)`; both translate directly.",
+      "sample_sql": "INSERT INTO model_champion_pointers (model_name, champion_version, champion_artifact_id, rollback_version, rollback_artifact_id, promoted_at, promotion_reason, promotion_evidence_json, updated_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, (SELECT promotion_evidence_json FROM model_champion_pointers WHERE model_name=?), CURRENT_TIMESTAMP) ON CONFLICT(model_name) DO UPDATE SET champion_version=excluded.champion_version, champion_artifact_id=excluded.champion_artifact_id, rollback_version=excluded.rollback_version, rollback_artifact_id=excluded.rollback_artifact_id, promoted_at=CURRENT_TIMESTAMP, promotion_reason=excluded.promotion_reason, promotion_evidence_json=excluded.promotion_evidence_json, updated_at=CURRENT_TIMESTAMP",
+      "sample_params": [
+        "m2",
+        "v1",
+        "a1",
+        null,
+        null,
+        "r",
+        "m1"
+      ]
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "line": 3670,
+      "verb": "INSERT INTO",
+      "tables": [
+        "model_champion_history"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "`{evidence}` resolves to `(SELECT promotion_evidence_json FROM model_champion_pointers WHERE model_name=?)`; translates directly.",
+      "sample_sql": "INSERT INTO model_champion_history (event_id, model_name, version, artifact_id, effective_at, retired_at, source, evidence_grade, evidence_json) VALUES (?, ?, ?, ?, ?, NULL, 'model_champion_history', 'exact', (SELECT promotion_evidence_json FROM model_champion_pointers WHERE model_name=?))",
+      "sample_params": [
+        "e1",
+        "m1",
+        "v1",
+        "a1",
+        "2026-12-20",
+        "m1"
+      ]
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "line": 3703,
+      "verb": "INSERT INTO",
+      "tables": [
+        "active8_ensemble_pointer_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "`{evidence}` resolves to `(SELECT promotion_evidence_json FROM model_champion_pointers WHERE model_name=?)`; translates directly.",
+      "sample_sql": "INSERT INTO active8_ensemble_pointer_v1 (singleton_id, artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum, promoted_at, promotion_reason, promotion_evidence_json) VALUES (1, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, (SELECT promotion_evidence_json FROM model_champion_pointers WHERE model_name=?)) ON CONFLICT(singleton_id) DO UPDATE SET artifact_id=excluded.artifact_id, cohort_id=excluded.cohort_id, payload_checksum=excluded.payload_checksum, base_artifact_set_checksum=excluded.base_artifact_set_checksum, promoted_at=CURRENT_TIMESTAMP, promotion_reason=excluded.promotion_reason, promotion_evidence_json=excluded.promotion_evidence_json",
+      "sample_params": [
+        "a1",
+        "c1",
+        "p1",
+        "b1",
+        "r",
+        "m1"
+      ]
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "line": 174,
+      "verb": "DELETE FROM",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `COL_PREDICTION_DATE` parameterized DELETE.",
+      "sample_sql": "DELETE FROM predictions WHERE prediction_date = ?",
+      "sample_params": [
+        "2026-12-20"
+      ]
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "line": 194,
+      "verb": "DELETE FROM",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic `IN (?, ...)` placeholder list on constant `prediction_date` and `stock_id`.",
+      "sample_sql": "DELETE FROM predictions WHERE prediction_date = ? AND stock_id IN (?, ?)",
+      "sample_params": [
+        "2026-12-20",
+        1,
+        2
+      ]
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "line": 5055,
+      "verb": "DELETE FROM",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "`delete_date_sql` is `prediction_date = ?` or `prediction_date = date('now', '+8 hours')`; both translate directly.",
+      "sample_sql": "DELETE FROM predictions WHERE stock_id=? AND model_name='ensemble' AND prediction_date = date('now', '+8 hours')",
+      "sample_params": [
+        1
+      ]
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "line": 5060,
+      "verb": "DELETE FROM",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "`delete_date_sql` is `prediction_date = ?` or `prediction_date = date('now', '+8 hours')`; both translate directly.",
+      "sample_sql": "DELETE FROM predictions WHERE stock_id=? AND model_name!='ensemble' AND prediction_date = date('now', '+8 hours')",
+      "sample_params": [
+        1
+      ]
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "line": 5804,
+      "verb": "INSERT INTO",
+      "tables": [
+        "predictions"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `COL_*` interpolation producing parameterized per-model INSERT INTO predictions.",
+      "sample_sql": "INSERT INTO predictions (stock_id, model_name, generated_at, prediction_date, horizon, direction_accuracy, forecast_data, entry_price, stop_loss, target1, target2, trade_signal, feature_version, signal_raw) VALUES (?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "sample_params": [
+        1,
+        "lgb",
+        "2026-12-20",
+        14,
+        0.6,
+        "{}",
+        100.0,
+        95.0,
+        110.0,
+        120.0,
+        "BUY",
+        "v1",
+        "0.5"
+      ],
+      "sample_d1_meta": {
+        "last_row_id": 1003
+      }
+    },
+    {
+      "file": "tools/build_active12_promotion_specs.py",
+      "line": 325,
+      "verb": "INSERT INTO",
+      "tables": [
+        "strategy_spec_registry"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "one_off_tool",
+      "rationale": "One-off CLI SQL draft generator for Wei-approved strategy spec promotions; if executed during dual-write, M1-c reloads `strategy_spec_registry` afterward.",
+      "reload_tables": [
+        "strategy_spec_registry"
+      ]
+    },
+    {
+      "file": "tools/build_active12_promotion_specs.py",
+      "line": 350,
+      "verb": "UPDATE",
+      "tables": [
+        "strategy_spec_registry"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "one_off_tool",
+      "rationale": "One-off CLI SQL draft generator retiring superseded strategy specs; if executed during dual-write, M1-c reloads `strategy_spec_registry` afterward.",
+      "reload_tables": [
+        "strategy_spec_registry"
+      ]
+    },
+    {
+      "file": "tools/d1/backfill_matrix_run_summary.ts",
+      "line": 14,
+      "verb": "UPDATE",
+      "tables": [
+        "strategy_label_matrix_runs_v4"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "one_off_tool",
+      "rationale": "One-off wrangler D1 backfill CLI (and comment rollback SQL); if executed during dual-write, M1-c reloads `strategy_label_matrix_runs_v4` afterward.",
+      "reload_tables": [
+        "strategy_label_matrix_runs_v4"
+      ]
+    },
+    {
+      "file": "tools/r33_cutover_switch.py",
+      "line": 521,
+      "verb": "INSERT INTO",
+      "tables": [
+        "active8_ensemble_artifacts_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "one_off_tool",
+      "rationale": "One-off R33 cutover/rollback operator script; if executed during dual-write, M1-c reloads `active8_ensemble_artifacts_v1` afterward.",
+      "reload_tables": [
+        "active8_ensemble_artifacts_v1"
+      ]
+    },
+    {
+      "file": "tools/materialize_l1_l15_v4_evidence.mjs",
+      "line": 219,
+      "verb": "INSERT OR IGNORE INTO",
+      "tables": [
+        "strategy_route_versioned_evidence_v1"
+      ],
+      "category": "dynamic_fragment_excluded",
+      "conclusion": "one_off_tool",
+      "rationale": "One-off wrangler CLI evidence materialization script; if executed during dual-write, M1-c reloads `strategy_route_versioned_evidence_v1` afterward.",
+      "reload_tables": [
+        "strategy_route_versioned_evidence_v1"
+      ]
+    },
+    {
+      "file": "tools/validate_formal137_repair_roadmap.py",
+      "line": 345,
+      "verb": "INSERT OR REPLACE INTO",
+      "tables": [
+        "strategy_decision_log"
+      ],
+      "category": "dynamic_fragment_excluded",
+      "conclusion": "one_off_tool",
+      "rationale": "Read-only roadmap validator checking substring `'INSERT OR REPLACE INTO strategy_decision_log' in strategy_learning`; executes zero DB writes.",
+      "reload_tables": []
+    },
+    {
+      "file": "worker/src/lib/allocatorEvDailyLifecycle.ts",
+      "line": 472,
+      "verb": "INSERT INTO",
+      "tables": [
+        "allocator_ev_daily_lifecycle"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Full ON CONFLICT(business_date) DO UPDATE with MAX(a,b), CASE state machine, WHERE authoritySql, and RETURNING business_date; verified live with translate_dml (CR r1 S1).",
+      "sample_sql": "INSERT INTO allocator_ev_daily_lifecycle (\n  business_date, state, native_lineage_rows, snapshot_run_id,\n  snapshot_rows, replay_rows, replay_maturity_as_of_date,\n  upstream_run_id, attempt_count, last_error, created_at, updated_at, closed_at\n)\nSELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?\n WHERE 1=1\n   AND (\n     ? IS NULL\n     OR EXISTS (\n       SELECT 1 FROM allocator_ev_daily_lifecycle current_lifecycle\n        WHERE current_lifecycle.business_date=?\n          AND current_lifecycle.upstream_run_id=?\n     )\n   )\nON CONFLICT(business_date) DO UPDATE SET\n  state = CASE\n    WHEN allocator_ev_daily_lifecycle.state = 'replay_complete' THEN allocator_ev_daily_lifecycle.state\n    WHEN excluded.state = 'error' THEN excluded.state\n    WHEN allocator_ev_daily_lifecycle.state = 'replay_enqueued'\n     AND excluded.state = 'replay_pending_maturity' THEN excluded.state\n    WHEN (CASE excluded.state\n      WHEN 'lineage_ready' THEN 1 WHEN 'snapshot_ready' THEN 2 WHEN 'verify_triggered' THEN 3\n      WHEN 'replay_pending_maturity' THEN 4 WHEN 'replay_enqueued' THEN 5 WHEN 'replay_complete' THEN 6\n      ELSE 0 END) >=\n      (CASE allocator_ev_daily_lifecycle.state\n      WHEN 'lineage_ready' THEN 1 WHEN 'snapshot_ready' THEN 2 WHEN 'verify_triggered' THEN 3\n      WHEN 'replay_pending_maturity' THEN 4 WHEN 'replay_enqueued' THEN 5 WHEN 'replay_complete' THEN 6\n      ELSE 0 END)\n    THEN excluded.state\n    ELSE allocator_ev_daily_lifecycle.state\n  END,\n  native_lineage_rows = MAX(allocator_ev_daily_lifecycle.native_lineage_rows, excluded.native_lineage_rows),\n  snapshot_run_id = COALESCE(excluded.snapshot_run_id, allocator_ev_daily_lifecycle.snapshot_run_id),\n  snapshot_rows = MAX(allocator_ev_daily_lifecycle.snapshot_rows, excluded.snapshot_rows),\n  replay_rows = MAX(allocator_ev_daily_lifecycle.replay_rows, excluded.replay_rows),\n  replay_maturity_as_of_date = COALESCE(excluded.replay_maturity_as_of_date, allocator_ev_daily_lifecycle.replay_maturity_as_of_date),\n  upstream_run_id = COALESCE(excluded.upstream_run_id, allocator_ev_daily_lifecycle.upstream_run_id),\n  attempt_count = allocator_ev_daily_lifecycle.attempt_count + excluded.attempt_count,\n  last_error = excluded.last_error,\n  updated_at = CURRENT_TIMESTAMP,\n  closed_at = COALESCE(excluded.closed_at, allocator_ev_daily_lifecycle.closed_at)\nWHERE 1=1\n  AND (? IS NULL OR allocator_ev_daily_lifecycle.upstream_run_id=?)\nRETURNING business_date",
+      "sample_params": [
+        "2026-12-20",
+        "snapshot_ready",
+        10,
+        "run-1",
+        10,
+        0,
+        null,
+        "up-1",
+        1,
+        null,
+        null,
+        "up-1",
+        "2026-12-20",
+        "up-1",
+        "up-1",
+        "up-1"
+      ]
+    },
+    {
+      "file": "worker/src/lib/metaLearningRewardLedger.ts",
+      "line": 618,
+      "verb": "INSERT INTO",
+      "tables": [
+        "meta_reward_ledger"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic multi-row VALUES `(?,?,?,?,?,?,?,?,?), ...` upsert on composite PK `(policy_id, arm_id, context_hash)`.",
+      "sample_sql": "INSERT INTO meta_reward_ledger (policy_id, arm_id, context_hash, samples, reward_sum, reward_mean, last_reward_at, updated_at, evidence_json) VALUES (?,?,?,?,?,?,?,?,?),(?,?,?,?,?,?,?,?,?) ON CONFLICT(policy_id, arm_id, context_hash) DO UPDATE SET samples = excluded.samples, reward_sum = excluded.reward_sum, reward_mean = excluded.reward_mean, last_reward_at = excluded.last_reward_at, updated_at = excluded.updated_at, evidence_json = excluded.evidence_json",
+      "sample_params": [
+        "p1",
+        "a1",
+        "h1",
+        1,
+        0.1,
+        0.1,
+        "2026-12-20",
+        "2026-12-20",
+        "{}",
+        "p1",
+        "a2",
+        "h2",
+        2,
+        0.2,
+        0.1,
+        "2026-12-20",
+        "2026-12-20",
+        "{}"
+      ]
+    },
+    {
+      "file": "worker/src/lib/priceHorizonProjection.ts",
+      "line": 624,
+      "verb": "INSERT INTO",
+      "tables": [
+        "price_horizon_labels_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic multi-row VALUES upsert on composite PK `(stock_id, price_date)`.",
+      "sample_sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, entry_date, entry_raw_open, entry_adjustment_factor, exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date, source, projection_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stock_id, price_date) DO UPDATE SET entry_date=excluded.entry_date, entry_raw_open=excluded.entry_raw_open, entry_adjustment_factor=excluded.entry_adjustment_factor, exit_date=excluded.exit_date, exit_raw_close=excluded.exit_raw_close, exit_adjustment_factor=excluded.exit_adjustment_factor, outcome_known_date=excluded.outcome_known_date, source=excluded.source, projection_version=excluded.projection_version, materialized_at=CURRENT_TIMESTAMP",
+      "sample_params": [
+        1,
+        "2026-12-20",
+        "2026-12-21",
+        100.0,
+        1.0,
+        "2026-12-26",
+        105.0,
+        1.0,
+        "2026-12-26",
+        "finlab",
+        "v1"
+      ]
+    },
+    {
+      "file": "worker/src/lib/priceHorizonProjection.ts",
+      "line": 653,
+      "verb": "INSERT INTO",
+      "tables": [
+        "price_horizon_label_rejections_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic multi-row VALUES upsert on composite PK `(stock_id, price_date)`.",
+      "sample_sql": "INSERT INTO price_horizon_label_rejections_v1 (stock_id, price_date, entry_date, exit_date, rejection_reason, source, projection_version) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stock_id, price_date) DO UPDATE SET entry_date=excluded.entry_date, exit_date=excluded.exit_date, rejection_reason=excluded.rejection_reason, source=excluded.source, projection_version=excluded.projection_version, updated_at=CURRENT_TIMESTAMP",
+      "sample_params": [
+        1,
+        "2026-12-20",
+        "2026-12-21",
+        "2026-12-26",
+        "missing_close",
+        "finlab",
+        "v1"
+      ]
+    },
+    {
+      "file": "worker/src/lib/priceHorizonProjection.ts",
+      "line": 672,
+      "verb": "DELETE FROM",
+      "tables": [
+        "price_horizon_label_rejections_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic `IN (?, ...)` placeholder list DELETE.",
+      "sample_sql": "DELETE FROM price_horizon_label_rejections_v1 WHERE price_date = ? AND stock_id IN (?, ?)",
+      "sample_params": [
+        "2026-12-20",
+        1,
+        2
+      ]
+    },
+    {
+      "file": "worker/src/lib/priceHorizonProjection.ts",
+      "line": 683,
+      "verb": "DELETE FROM",
+      "tables": [
+        "price_horizon_labels_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic `IN (?, ...)` placeholder list DELETE.",
+      "sample_sql": "DELETE FROM price_horizon_labels_v1 WHERE price_date = ? AND stock_id IN (?, ?)",
+      "sample_params": [
+        "2026-12-20",
+        1,
+        2
+      ]
+    },
+    {
+      "file": "worker/src/lib/priceHorizonProjection.ts",
+      "line": 942,
+      "verb": "INSERT INTO",
+      "tables": [
+        "price_horizon_labels_v2"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic multi-row VALUES upsert on composite PK `(stock_id, price_date, horizon_days)`.",
+      "sample_sql": "INSERT INTO price_horizon_labels_v2 (stock_id, price_date, horizon_days, entry_date, entry_raw_open, entry_adjustment_factor, exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date, source, projection_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stock_id, price_date, horizon_days) DO UPDATE SET entry_date=excluded.entry_date, entry_raw_open=excluded.entry_raw_open, entry_adjustment_factor=excluded.entry_adjustment_factor, exit_date=excluded.exit_date, exit_raw_close=excluded.exit_raw_close, exit_adjustment_factor=excluded.exit_adjustment_factor, outcome_known_date=excluded.outcome_known_date, source=excluded.source, projection_version=excluded.projection_version, materialized_at=CURRENT_TIMESTAMP",
+      "sample_params": [
+        1,
+        "2026-12-20",
+        5,
+        "2026-12-21",
+        100.0,
+        1.0,
+        "2026-12-26",
+        105.0,
+        1.0,
+        "2026-12-26",
+        "finlab",
+        "v2"
+      ]
+    },
+    {
+      "file": "worker/src/lib/priceHorizonProjection.ts",
+      "line": 975,
+      "verb": "INSERT INTO",
+      "tables": [
+        "price_horizon_label_rejections_v2"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic multi-row VALUES upsert on composite PK `(stock_id, price_date, horizon_days)`.",
+      "sample_sql": "INSERT INTO price_horizon_label_rejections_v2 (stock_id, price_date, horizon_days, entry_date, exit_date, rejection_reason, source, projection_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stock_id, price_date, horizon_days) DO UPDATE SET entry_date=excluded.entry_date, exit_date=excluded.exit_date, rejection_reason=excluded.rejection_reason, source=excluded.source, projection_version=excluded.projection_version, updated_at=CURRENT_TIMESTAMP",
+      "sample_params": [
+        1,
+        "2026-12-20",
+        5,
+        "2026-12-21",
+        "2026-12-26",
+        "missing_close",
+        "finlab",
+        "v2"
+      ]
+    },
+    {
+      "file": "worker/src/lib/priceHorizonProjection.ts",
+      "line": 996,
+      "verb": "DELETE FROM",
+      "tables": [
+        "price_horizon_label_rejections_v2"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic `IN (?, ...)` placeholder list DELETE.",
+      "sample_sql": "DELETE FROM price_horizon_label_rejections_v2 WHERE price_date=? AND horizon_days=? AND stock_id IN (?, ?)",
+      "sample_params": [
+        "2026-12-20",
+        5,
+        1,
+        2
+      ]
+    },
+    {
+      "file": "worker/src/lib/retentionPredictionColdStats.ts",
+      "line": 75,
+      "verb": "INSERT INTO",
+      "tables": [
+        "prediction_cold_stats_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "row_image",
+      "op": "insert",
+      "pk": [
+        "stock_id",
+        "model_name"
+      ],
+      "columns": [
+        "stock_id",
+        "model_name",
+        "d_total",
+        "d_correct",
+        "d_err_sum",
+        "d_err_n",
+        "d_low_total",
+        "d_low_correct",
+        "d_high_total",
+        "d_high_correct",
+        "d_win_sum",
+        "d_win_n",
+        "d_loss_sum",
+        "d_loss_n",
+        "d_pnl_sum",
+        "d_pnl_n",
+        "d_r_sum",
+        "d_r_n",
+        "d_gross_profit",
+        "d_gross_loss",
+        "d_hit_target",
+        "d_hit_stop",
+        "t_total",
+        "t_wins",
+        "t_losses",
+        "t_pnl_sum",
+        "t_win_sum",
+        "t_loss_sum",
+        "t_max",
+        "t_min",
+        "t_gross_profit",
+        "t_gross_loss",
+        "t_r_sum",
+        "t_r_n",
+        "t_hit_t1",
+        "t_hit_t2",
+        "t_hit_stop",
+        "t_expired",
+        "t_mfe_sum",
+        "t_mfe_n",
+        "t_mae_sum",
+        "t_mae_n",
+        "label_v4_violations",
+        "archived_rows",
+        "updated_at"
+      ],
+      "marker_files": [
+        "worker/src/lib/retentionPredictionColdStats.ts"
+      ],
+      "rationale": "Uses `p.rowid IN (SELECT value FROM json_each(?))` + `SUM(REAL)` (rejected by F10 `sum_non_bigint_unsupported`); upgraded to same-time RETURNING `row_image`.",
+      "marker_sites": [
+        {
+          "site_id": "site_08_prediction_cold_stats",
+          "file": "worker/src/lib/retentionPredictionColdStats.ts",
+          "anchor_pattern": "INSERT INTO prediction_cold_stats_v1 \\(stock_id",
+          "marker_window_after_anchor": 18,
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1282,
+      "verb": "DELETE FROM",
+      "tables": [
+        "strategy_label_matrix_v4"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Interpolates constant `validatedAttempt` EXISTS subquery; translates directly.",
+      "sample_sql": "DELETE FROM strategy_label_matrix_v4 WHERE signal_date=? AND producer_run_id=? AND EXISTS (SELECT 1 FROM selection_evidence_staging_runs_v1 s WHERE s.producer_run_id=? AND s.attempt_id=? AND s.status='validated' AND s.payload_checksum=? AND s.staged_reference_count=s.expected_reference_count AND s.staged_cell_count=s.expected_cell_count AND NOT EXISTS (SELECT 1 FROM strategy_label_matrix_runs_v4 ready WHERE ready.producer_run_id=s.producer_run_id AND ready.status='ready'))",
+      "sample_params": [
+        "2026-12-20",
+        "r1",
+        "r1",
+        "a1",
+        "chk"
+      ]
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1830,
+      "verb": "UPDATE",
+      "tables": [
+        "selection_reference_snapshots_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Interpolates constant `validatedAttempt` EXISTS subquery; translates directly.",
+      "sample_sql": "UPDATE selection_reference_snapshots_v1 SET strategy_labeler_version=?, strategy_challenger_affinity_version=COALESCE(?, strategy_challenger_affinity_version) WHERE signal_date=? AND producer_run_id=? AND EXISTS (SELECT 1 FROM selection_evidence_staging_runs_v1 s WHERE s.producer_run_id=? AND s.attempt_id=? AND s.status='validated' AND s.payload_checksum=? AND s.staged_reference_count=s.expected_reference_count AND s.staged_cell_count=s.expected_cell_count)",
+      "sample_params": [
+        "v4",
+        "c1",
+        "2026-12-20",
+        "r1",
+        "r1",
+        "a1",
+        "chk"
+      ]
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1840,
+      "verb": "UPDATE",
+      "tables": [
+        "strategy_label_matrix_runs_v4"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Interpolates constant `validatedAttempt` EXISTS subquery with `julianday(...)` and `datetime(updated_at, '+1 second')`; translates directly.",
+      "sample_sql": "UPDATE strategy_label_matrix_runs_v4 SET labeler_version=?, payload_checksum=?, promotion_attempt_id=?, error_code=NULL, updated_at=CASE WHEN julianday(CURRENT_TIMESTAMP) > julianday(updated_at) THEN CURRENT_TIMESTAMP ELSE datetime(updated_at, '+1 second') END WHERE producer_run_id=? AND signal_date=? AND status='ready' AND labeler_version=? AND EXISTS (SELECT 1 FROM selection_evidence_staging_runs_v1 s WHERE s.producer_run_id=? AND s.attempt_id=? AND s.status='validated' AND s.payload_checksum=?)",
+      "sample_params": [
+        "v4",
+        "chk",
+        "a1",
+        "r1",
+        "2026-12-20",
+        "v3",
+        "r1",
+        "a1",
+        "chk"
+      ]
+    },
+    {
+      "file": "worker/src/lib/strategyLabelMatrixRunSummary.ts",
+      "line": 52,
+      "verb": "UPDATE",
+      "tables": [
+        "strategy_label_matrix_runs_v4"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "row_image",
+      "op": "update",
+      "pk": [
+        "producer_run_id"
+      ],
+      "columns": [
+        "summary_matrix_rows",
+        "summary_contract_rows",
+        "summary_evaluable_rows",
+        "summary_matched_rows",
+        "summary_threshold_evidence_rows",
+        "summary_challenger_projection_rows",
+        "summary_projected_threshold_rows",
+        "summary_version"
+      ],
+      "marker_files": [
+        "worker/src/lib/strategyLabelMatrixRunSummary.ts",
+        "worker/src/lib/strategyLearning.ts",
+        "worker/src/lib/selectionReferenceEvidence.ts"
+      ],
+      "rationale": "Uses SQLite tuple assignment `SET (col1, col2, ...) = (SELECT ...)` (`expected_identifier` in translator); all 3 Worker callers wired with `MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC`.",
+      "marker_sites": [
+        {
+          "site_id": "site_09_matrix_summary_strategyLearning",
+          "file": "worker/src/lib/strategyLearning.ts",
+          "call_pattern": "db\\.prepare\\(matrixRunSummaryRefreshSql\\(",
+          "expected_occurrences": 1
+        },
+        {
+          "site_id": "site_10_11_matrix_summary_selectionReferenceEvidence",
+          "file": "worker/src/lib/selectionReferenceEvidence.ts",
+          "call_pattern": "db\\.prepare\\(matrixRunSummaryRefreshSql\\(",
+          "expected_occurrences": 2
+        }
+      ]
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "line": 1247,
+      "verb": "UPDATE",
+      "tables": [
+        "strategy_spec_registry"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Dynamic `NOT IN (?, ...)` placeholder list in UPDATE strategy_spec_registry; translates directly.",
+      "sample_sql": "UPDATE strategy_spec_registry SET status='retired', owner_type='retired', promotion_status='retired', updated_at=? WHERE status != 'retired' AND strategy_id NOT IN (?, ?) AND (strategy_id LIKE 'finlab_ai_skill_%' OR created_by='finlab_ai_skill_discovery_v1' OR source_refs_json LIKE '%finlab_ai_skill_discovery_v1%' OR source_refs_json LIKE '%finlab_ai_skill%')",
+      "sample_params": [
+        "2026-12-20T00:00:00Z",
+        "s1",
+        "s2"
+      ]
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "line": 2340,
+      "verb": "UPDATE",
+      "tables": [
+        "strategy_learning_daily_stats"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Optional `hotGuard` (`DECISION_LOG_DATE_HOT_SQL` NOT EXISTS subquery) translates directly.",
+      "sample_sql": "UPDATE strategy_learning_daily_stats SET decisions=0, evaluable_decisions=0, unavailable_decisions=0, matched=0, decision_contract_version='strategy-evaluation-v2', projection_version='strategy-learning-daily-v2', updated_at=? WHERE date=? AND decision_contract_version='strategy-evaluation-v2' AND NOT EXISTS (SELECT 1 FROM learning_retention_releases_v1 WHERE dataset_id='strategy_decision_log:released_floor' AND artifact_id > ('released-floor:strategy_decision_log:' || ?))",
+      "sample_params": [
+        "2026-12-20T00:00:00Z",
+        "2026-12-20",
+        "2026-12-20"
+      ]
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "line": 2347,
+      "verb": "INSERT INTO",
+      "tables": [
+        "strategy_learning_daily_stats"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Optional `hotGuard` (`DECISION_LOG_DATE_HOT_SQL`) in INSERT ... SELECT ... ON CONFLICT DO UPDATE translates directly.",
+      "sample_sql": "INSERT INTO strategy_learning_daily_stats (date, strategy_id, strategy_version, decisions, evaluable_decisions, unavailable_decisions, matched, decision_contract_version, projection_version, updated_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE 1=1 AND NOT EXISTS (SELECT 1 FROM learning_retention_releases_v1 WHERE dataset_id='strategy_decision_log:released_floor' AND artifact_id > ('released-floor:strategy_decision_log:' || ?)) ON CONFLICT(date, strategy_id, strategy_version) DO UPDATE SET decisions=excluded.decisions, evaluable_decisions=excluded.evaluable_decisions, unavailable_decisions=excluded.unavailable_decisions, matched=excluded.matched, decision_contract_version=excluded.decision_contract_version, projection_version=excluded.projection_version, updated_at=excluded.updated_at",
+      "sample_params": [
+        "2026-12-20",
+        "s1",
+        "v1",
+        10,
+        8,
+        2,
+        3,
+        "strategy-evaluation-v2",
+        "strategy-learning-daily-v2",
+        "2026-12-20T00:00:00Z",
+        "2026-12-20"
+      ]
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "line": 2992,
+      "verb": "INSERT INTO",
+      "tables": [
+        "strategy_decision_log"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "row_image",
+      "op": "insert",
+      "pk": [
+        "decision_id"
+      ],
+      "columns": [
+        "decision_id",
+        "date",
+        "symbol",
+        "name",
+        "strategy_id",
+        "strategy_version",
+        "strategy_status",
+        "alpha_bucket",
+        "matched",
+        "match_score",
+        "reason_code",
+        "context_json",
+        "evidence_json",
+        "created_at",
+        "context_id",
+        "evidence_artifact_id",
+        "evaluable",
+        "unavailable_reason",
+        "evaluation_contract_version",
+        "evaluability_status"
+      ],
+      "marker_files": [
+        "worker/src/lib/strategyLearning.ts"
+      ],
+      "rationale": "Interpolates `strategyDecisionGridRepairUpsertSelectSql` which uses 2-arg `MIN(1.0, MAX(0.0, ...))` and `json_object(...)` (`function_not_whitelisted`); both callers wired with `markRowImageStatement`.",
+      "marker_sites": [
+        {
+          "site_id": "site_12_13_grid_repair_upsert",
+          "file": "worker/src/lib/strategyLearning.ts",
+          "call_pattern": "strategyDecisionGridRepairUpsertSql\\(\\{ kind:",
+          "expected_occurrences": 2
+        }
+      ],
+      "conflict_keys": [
+        "date",
+        "symbol",
+        "strategy_id",
+        "strategy_version"
+      ]
+    },
+    {
+      "file": "worker/src/lib/strategyMultiHorizonOutcomes.ts",
+      "line": 289,
+      "verb": "INSERT INTO",
+      "tables": [
+        "canonical_selection_outcomes_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Batch INSERT ... SELECT json_extract(value, '$[0..18]') FROM json_each(?) WHERE 1 ON CONFLICT DO UPDATE translates directly.",
+      "sample_sql": "INSERT INTO canonical_selection_outcomes_v1 (signal_date, symbol, producer_run_id, horizon_days, label_schema_version, market_segment, sector, entry_date, exit_date, outcome_known_date, gross_return, transaction_cost_bps, absolute_return_net, benchmark_return_net, benchmark_scope, residual_return_net, cross_section_rank, adjustment_source, reference_contract_version) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]'), json_extract(value, '$[5]'), json_extract(value, '$[6]'), json_extract(value, '$[7]'), json_extract(value, '$[8]'), json_extract(value, '$[9]'), json_extract(value, '$[10]'), json_extract(value, '$[11]'), json_extract(value, '$[12]'), json_extract(value, '$[13]'), json_extract(value, '$[14]'), json_extract(value, '$[15]'), json_extract(value, '$[16]'), json_extract(value, '$[17]'), json_extract(value, '$[18]') FROM json_each(?) WHERE 1 ON CONFLICT(signal_date, symbol, producer_run_id, horizon_days, label_schema_version) DO UPDATE SET market_segment=excluded.market_segment, sector=excluded.sector, entry_date=excluded.entry_date, exit_date=excluded.exit_date, outcome_known_date=excluded.outcome_known_date, gross_return=excluded.gross_return, transaction_cost_bps=excluded.transaction_cost_bps, absolute_return_net=excluded.absolute_return_net, benchmark_return_net=excluded.benchmark_return_net, benchmark_scope=excluded.benchmark_scope, residual_return_net=excluded.residual_return_net, cross_section_rank=excluded.cross_section_rank, adjustment_source=excluded.adjustment_source, reference_contract_version=excluded.reference_contract_version, created_at=CURRENT_TIMESTAMP",
+      "sample_params": [
+        "[]"
+      ]
+    },
+    {
+      "file": "worker/src/lib/strategyMultiHorizonOutcomes.ts",
+      "line": 344,
+      "verb": "DELETE FROM",
+      "tables": [
+        "canonical_selection_outcomes_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "row_image",
+      "op": "delete",
+      "pk": [
+        "signal_date",
+        "symbol",
+        "producer_run_id",
+        "horizon_days",
+        "label_schema_version"
+      ],
+      "columns": [],
+      "marker_files": [
+        "worker/src/lib/strategyMultiHorizonOutcomes.ts"
+      ],
+      "rationale": "When `learning_retention_releases_v1` exists, `floorPredicate` uses `substr(MAX(artifact_id), -10)` (`function_not_whitelisted`); wired with `markRowImageStatement` delete on full composite PK.",
+      "marker_sites": [
+        {
+          "site_id": "site_14_canonical_selection_outcomes_delete",
+          "file": "worker/src/lib/strategyMultiHorizonOutcomes.ts",
+          "call_pattern": "DELETE FROM canonical_selection_outcomes_v1",
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "file": "worker/src/lib/strategyProductionPolicyStore.ts",
+      "line": 579,
+      "verb": "INSERT OR IGNORE INTO",
+      "tables": [
+        "strategy_production_policy_history_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant column list joined into parameterized INSERT OR IGNORE INTO strategy_production_policy_history_v1.",
+      "sample_sql": "INSERT OR IGNORE INTO strategy_production_policy_history_v1 (policy_id,knowledge_cutoff_date,version,status,strategy_weights_json,quarantined_strategy_ids_json,candidate_ready_strategy_ids_json,base_weight_source,base_weight_run_id,evidence_json,canonical_payload,checksum,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      "sample_params": [
+        "p1",
+        "2026-12-20",
+        1,
+        "active",
+        "{}",
+        "[]",
+        "[]",
+        "src",
+        "r1",
+        "{}",
+        "{}",
+        "chk",
+        "2026-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/oof_hot_archive.py",
+      "line": 313,
+      "verb": "DELETE FROM",
+      "tables": [
+        "active8_oof_predictions",
+        "allocator_ev_oof_snapshots",
+        "l4_oof_predictions"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "row_image",
+      "op": "delete",
+      "pk_by_table": {
+        "active8_oof_predictions": [
+          "cohort_id",
+          "fold_id",
+          "prediction_date",
+          "symbol",
+          "market_segment",
+          "model_name"
+        ],
+        "allocator_ev_oof_snapshots": [
+          "cohort_id",
+          "fold_id",
+          "snapshot_date",
+          "symbol",
+          "market_segment"
+        ],
+        "l4_oof_predictions": [
+          "cohort_id",
+          "fold_id",
+          "prediction_date",
+          "symbol",
+          "market_segment"
+        ]
+      },
+      "columns": [],
+      "marker_files": [
+        "ml-controller/services/oof_hot_archive.py"
+      ],
+      "rationale": "Uses SQLite `rowid` subquery (`DELETE FROM {table} WHERE rowid IN (SELECT rowid ... LIMIT ?)`, `forbidden_identifier`); wrapped with `mark_row_image_sql` per-table PK.",
+      "marker_sites": [
+        {
+          "site_id": "site_16_oof_hot_archive_delete",
+          "file": "ml-controller/services/oof_hot_archive.py",
+          "call_pattern": "DELETE FROM \\{table\\}",
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "file": "ml-controller/services/paired_native_prestart.py",
+      "line": 257,
+      "verb": "INSERT OR IGNORE INTO",
+      "tables": [
+        "paired_native_prestart_successions_v1"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `TABLE='paired_native_prestart_successions_v1'` parameterized INSERT OR IGNORE.",
+      "sample_sql": "INSERT OR IGNORE INTO paired_native_prestart_successions_v1(old_snapshot_id,new_snapshot_id,old_pair_id,new_pair_id,payload_json,payload_checksum,recorded_at) VALUES(?,?,?,?,?,?,?)",
+      "sample_params": [
+        "o1",
+        "n1",
+        "op1",
+        "np1",
+        "{}",
+        "chk",
+        "2026-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/paired_nav_cold.py",
+      "line": 446,
+      "verb": "INSERT INTO",
+      "tables": [
+        "paired_nav_cold_objects_v1"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `TABLE='paired_nav_cold_objects_v1'` parameterized INSERT ... ON CONFLICT DO NOTHING.",
+      "sample_sql": "INSERT INTO paired_nav_cold_objects_v1(snapshot_id,payload_checksum,object_key,payload_bytes,original_part_count,view_kind,view_checksum,view_part_count,verified_at,retain_until) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(snapshot_id) DO NOTHING",
+      "sample_params": [
+        "s1",
+        "chk",
+        "k1",
+        100,
+        1,
+        "summary",
+        "vchk",
+        1,
+        "2026-12-20T00:00:00Z",
+        "2036-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/paired_nav_lifecycle.py",
+      "line": 192,
+      "verb": "INSERT OR IGNORE INTO",
+      "tables": [
+        "paired_nav_lifecycle_closures_v1"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `TABLE='paired_nav_lifecycle_closures_v1'` parameterized INSERT OR IGNORE.",
+      "sample_sql": "INSERT OR IGNORE INTO paired_nav_lifecycle_closures_v1(pair_id,root_pair_id,successor_pair_id,successor_snapshot_id,transition_signal_date,final_session_date,payload_json,payload_checksum,recorded_at) VALUES(?,?,?,?,?,?,?,?,?)",
+      "sample_params": [
+        "p1",
+        "r1",
+        "s1",
+        "ss1",
+        "2026-12-20",
+        "2026-12-25",
+        "{}",
+        "chk",
+        "2026-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/paired_nav_orphan_archive.py",
+      "line": 63,
+      "verb": "INSERT INTO",
+      "tables": [
+        "paired_nav_orphan_archives_v1"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `TABLE='paired_nav_orphan_archives_v1'` and fixed 8-key dict parameterized INSERT.",
+      "sample_sql": "INSERT INTO paired_nav_orphan_archives_v1 (snapshot_id,fragment_checksum,object_key,object_bytes,fragment_count,verified_at,retain_until,approval_id) VALUES (?,?,?,?,?,?,?,?)",
+      "sample_params": [
+        "s1",
+        "chk",
+        "k1",
+        100,
+        2,
+        "2026-12-20T00:00:00Z",
+        "2036-12-20T00:00:00Z",
+        "app1"
+      ]
+    },
+    {
+      "file": "ml-controller/services/paired_nav_review_store.py",
+      "line": 99,
+      "verb": "INSERT OR IGNORE INTO",
+      "tables": [
+        "paired_nav_review_records_v1"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `RECORDS='paired_nav_review_records_v1'` parameterized INSERT OR IGNORE.",
+      "sample_sql": "INSERT OR IGNORE INTO paired_nav_review_records_v1(record_id,record_kind,protocol_id,family_id,review_id,as_of_date,payload_checksum,part_count,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+      "sample_params": [
+        "r1",
+        "review",
+        "p1",
+        "f1",
+        "rv1",
+        "2026-12-20",
+        "chk",
+        1,
+        "2026-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/paired_nav_review_store.py",
+      "line": 101,
+      "verb": "INSERT OR IGNORE INTO",
+      "tables": [
+        "paired_nav_review_parts_v1"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `PARTS='paired_nav_review_parts_v1'` parameterized INSERT OR IGNORE.",
+      "sample_sql": "INSERT OR IGNORE INTO paired_nav_review_parts_v1(record_id,part_no,payload_text) VALUES(?,?,?)",
+      "sample_params": [
+        "r1",
+        0,
+        "{}"
+      ]
+    },
+    {
+      "file": "ml-controller/services/paired_nav_unobserved.py",
+      "line": 84,
+      "verb": "INSERT OR IGNORE INTO",
+      "tables": [
+        "paired_nav_unobserved_pairs_v1"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `TABLE='paired_nav_unobserved_pairs_v1'` parameterized INSERT OR IGNORE.",
+      "sample_sql": "INSERT OR IGNORE INTO paired_nav_unobserved_pairs_v1(execution_snapshot_id,pair_id,session_date,payload_json,payload_checksum,recorded_at) VALUES(?,?,?,?,?,?)",
+      "sample_params": [
+        "es1",
+        "p1",
+        "2026-12-20",
+        "{}",
+        "chk",
+        "2026-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/r33_monthly_lifecycle.py",
+      "line": 566,
+      "verb": "INSERT INTO",
+      "tables": [
+        "r33_roster_selection_v1"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `SELECTION_TABLE='r33_roster_selection_v1'` parameterized INSERT ... ON CONFLICT DO NOTHING.",
+      "sample_sql": "INSERT INTO r33_roster_selection_v1 (cohort_id, manifest_checksum, knowledge_cutoff_date, schema_version, status, selected_json, evidence_json, receipt_path, receipt_checksum) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(cohort_id) DO NOTHING",
+      "sample_params": [
+        "c1",
+        "mchk",
+        "2026-12-20",
+        "v1",
+        "ready",
+        "[]",
+        "{}",
+        "p",
+        "rchk"
+      ]
+    },
+    {
+      "file": "worker/src/lib/auditJsonArchive.ts",
+      "line": 785,
+      "verb": "UPDATE",
+      "tables": [
+        "strategy_decision_log"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "row_image",
+      "op": "update",
+      "pk": [
+        "decision_id"
+      ],
+      "columns": [
+        "context_json",
+        "evidence_json"
+      ],
+      "marker_files": [
+        "worker/src/lib/auditJsonArchive.ts"
+      ],
+      "rationale": "Uses `WITH backed_up AS MATERIALIZED (SELECT value FROM json_each(?)) UPDATE strategy_decision_log ...` (`unsupported_statement`); wired with `markRowImageStatement` when `target.table === 'strategy_decision_log'`.",
+      "marker_sites": [
+        {
+          "site_id": "site_15_audit_json_archive_scrub",
+          "file": "worker/src/lib/auditJsonArchive.ts",
+          "anchor_pattern": "buildAuditJsonCompareAndSwap\\(target, rows\\.slice\\(i, i \\+ perStatement\\), pointerFor, \\{ moveRowid \\}\\)",
+          "marker_window_after_anchor": 8,
+          "expected_occurrences": 1
+        }
+      ]
+    },
+    {
+      "file": "worker/src/lib/dataDomainShadowBackfill.ts",
+      "line": 198,
+      "verb": "INSERT INTO",
+      "tables": [
+        "expected_return_artifact_payloads",
+        "model_champion_history",
+        "model_champion_pointers",
+        "s12_structure_snapshots",
+        "strategy_label_matrix_v4"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "one_off_tool",
+      "rationale": "Retired D1-split legacy-to-domain shadow backfill (refuses to run once `learning` domain is active via `assertInactiveLearningShadowAuthority`). If ever re-enabled during dual-write, M1-c reloads the target tables.",
+      "reload_tables": [
+        "expected_return_artifact_payloads",
+        "model_champion_history",
+        "model_champion_pointers",
+        "s12_structure_snapshots",
+        "strategy_label_matrix_v4"
+      ]
+    },
+    {
+      "file": "worker/src/lib/dataDomainShadowBackfill.ts",
+      "line": 423,
+      "verb": "DELETE FROM",
+      "tables": [
+        "expected_return_artifact_payloads",
+        "model_champion_history",
+        "model_champion_pointers",
+        "s12_structure_snapshots",
+        "strategy_label_matrix_v4"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "one_off_tool",
+      "rationale": "Retired D1-split shadow backfill cleanup (refuses to run once `learning` domain is active). If ever re-enabled during dual-write, M1-c reloads the target tables.",
+      "reload_tables": [
+        "expected_return_artifact_payloads",
+        "model_champion_history",
+        "model_champion_pointers",
+        "s12_structure_snapshots",
+        "strategy_label_matrix_v4"
+      ]
+    },
+    {
+      "file": "worker/src/lib/retentionExactRows.ts",
+      "line": 47,
+      "verb": "DELETE FROM",
+      "tables": [
+        "canonical_selection_labels_v4",
+        "canonical_selection_outcomes_v1",
+        "dataset_snapshots",
+        "meta_shadow_decisions",
+        "persona_opinions",
+        "pit_factor_shadow_daily_v1",
+        "predictions",
+        "price_horizon_label_rejections_v1",
+        "price_horizon_labels_v1",
+        "price_horizon_labels_v2",
+        "s12_replay_trade_outcomes",
+        "s12_structure_snapshots",
+        "selection_reference_snapshots_v1",
+        "strategy_candidate_contexts",
+        "strategy_decision_log",
+        "strategy_label_matrix_v4"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "All 16 exact-retention DELETE SQL shapes are captured in `pg_mirror_retention_ts_captured.json` and translated directly (verified by S1-1 live PG16 parity test_6).",
+      "verify_from_captured_ts": "exact_delete_sql_by_table"
+    },
+    {
+      "file": "worker/src/lib/retentionSourceRelease.ts",
+      "line": 95,
+      "verb": "INSERT INTO",
+      "tables": [
+        "learning_retention_releases_v1"
+      ],
+      "category": "dynamic_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Retention release receipt `INSERT INTO learning_retention_releases_v1 ... CASE WHEN changes()=? THEN ? ELSE -1 END` is captured in `pg_mirror_retention_ts_captured.json` and translated directly via `d1_meta.prev_changes`.",
+      "verify_from_captured_ts": "receipt_insert_sql"
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1286,
+      "verb": "DELETE FROM",
+      "tables": [
+        "selection_reference_snapshots_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Interpolates constant `validatedAttempt` EXISTS subquery into standard parameterized DELETE FROM selection_reference_snapshots_v1.",
+      "sample_sql": "DELETE FROM selection_reference_snapshots_v1\n WHERE signal_date=? AND producer_run_id=? AND EXISTS (\n   SELECT 1\n     FROM selection_evidence_staging_runs_v1 s\n    WHERE s.producer_run_id=? AND s.attempt_id=? AND s.status='validated'\n      AND s.payload_checksum=?\n      AND s.staged_reference_count=s.expected_reference_count\n      AND s.staged_cell_count=s.expected_cell_count\n      AND NOT EXISTS (\n        SELECT 1 FROM strategy_label_matrix_runs_v4 ready\n         WHERE ready.producer_run_id=s.producer_run_id AND ready.status='ready'\n      )\n )",
+      "sample_params": [
+        "2026-12-20",
+        "run-1",
+        "run-1",
+        "att-1",
+        "chk-1"
+      ]
+    }
+  ],
+  "concurrent_overwrite_parity_latency_note": "Concurrent out-of-order row_image overwrites (SPEC #8) are detected by pg_mirror.parity: within 24h by daily 05:00 TW L0/L1/L2 for rows inside each table's daily window (3 trading days standard; 28 days for the 10 late-maturing tables; full L0 for small tables <20k rows), and at most 7 days (Saturday weekly full-table COUNT + <200k canonical checksum) for historical rows outside the daily window.",
+  "inventory_static_drifted_conclusions": [
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "verb": "UPDATE",
+      "table": "active8_ensemble_artifacts_v1",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "verb": "UPDATE",
+      "table": "model_artifact_registry",
+      "occurrence_count": 4,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "verb": "UPDATE",
+      "table": "model_champion_history",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "tools/r33_cutover_switch.py",
+      "verb": "DELETE FROM",
+      "table": "active8_ensemble_artifacts_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/canonicalSelectionLabels.ts",
+      "verb": "DELETE FROM",
+      "table": "canonical_selection_label_rejections_v4",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/canonicalSelectionLabels.ts",
+      "verb": "DELETE FROM",
+      "table": "canonical_selection_labels_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/canonicalSelectionLabels.ts",
+      "verb": "INSERT INTO",
+      "table": "canonical_selection_label_rejections_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/canonicalSelectionLabels.ts",
+      "verb": "INSERT INTO",
+      "table": "canonical_selection_label_runs_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/canonicalSelectionLabels.ts",
+      "verb": "INSERT INTO",
+      "table": "canonical_selection_labels_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_redundancy_artifacts_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "verb": "DELETE FROM",
+      "table": "selection_reference_snapshots_staging_v1",
+      "occurrence_count": 3,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "verb": "DELETE FROM",
+      "table": "strategy_label_matrix_staging_v4",
+      "occurrence_count": 5,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "verb": "INSERT INTO",
+      "table": "selection_evidence_staging_runs_v1",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "verb": "INSERT INTO",
+      "table": "selection_reference_snapshots_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_label_matrix_runs_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_label_matrix_staging_v4",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_label_matrix_v4",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "verb": "UPDATE",
+      "table": "selection_evidence_staging_runs_v1",
+      "occurrence_count": 8,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/signalStrengthBuckets.ts",
+      "verb": "INSERT INTO",
+      "table": "signal_strength_bucket_daily_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyEvidenceMetrics.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_evidence_metrics_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_evidence_owner_calibration_head_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "strategy_evidence_owner_calibration_artifacts_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "strategy_evidence_owner_calibration_runs_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "DELETE FROM",
+      "table": "strategy_reward_ledger",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_adaptive_policy_history_v2",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_evidence_rebuild_runs_v5",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_learning_head",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_reward_ledger",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "UPDATE",
+      "table": "selection_reference_snapshots_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "UPDATE",
+      "table": "strategy_evidence_rebuild_runs_v5",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_marginal_edge_dates_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_marginal_edge_head_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_marginal_edge_runs_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_marginal_edge_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_replacement_cutover_guards_v5",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_replacement_decisions_v5",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "UPDATE",
+      "table": "strategy_marginal_edge_runs_v4",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "UPDATE",
+      "table": "strategy_spec_registry",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_route_backfill_eligibility_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
+      "verb": "UPDATE",
+      "table": "strategy_route_backfill_eligibility_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteCalibration.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_route_calibration_head_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteCalibration.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_route_calibration_runs_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    }
+  ]
+}

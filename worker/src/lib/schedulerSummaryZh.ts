@@ -303,6 +303,36 @@ function compositeStatus(p: Parsed): string | undefined {
 
 // ── 各 job formatter ─────────────────────────────────────────────────
 
+function twNewsZh(p: Parsed): string | undefined {
+  const failed = /^tw_news_ingest_failed (\S+)/.exec(p.raw)
+  if (!failed && !/^tw_news_ingest /.test(p.raw)) return undefined
+  const mode = /mode=(evening|premarket|official_daily)/.exec(p.raw)?.[1]
+  const modeZh: Record<string, string> = { evening: '晚盤', premarket: '盤前', official_daily: '每日官方重大訊息' }
+  if (/skipped=covered_by_premarket/.test(p.raw)) return '交易日由盤前抓取涵蓋，每日官方重大訊息不另抓'
+  const label: Record<string, string> = { twse: '上市重大訊息', tpex: '上櫃重大訊息' }
+  const parts = [...p.raw.matchAll(/(twse|tpex)=http(\S+) articles=(\d+) mapped=(\d+) rows=\d+ written=(\d+)(?: report=(\S+))?/g)]
+    .map(([, src, http, articles, mapped, written, report]) => http === '200'
+      ? `${label[src]} ${n(articles)} 篇（對到個股 ${n(mapped)}、新寫入 ${n(written)}${report && report !== 'none' ? `、出表 ${report}` : ''}）`
+      : `${label[src]} 抓取失敗${/^\d{3}$/.test(http) ? `（HTTP ${http}）` : ''}`)
+  const why = (reason: string) => {
+    const http = /^http_?(\d{3})/.exec(reason)?.[1]
+    if (http) return ` HTTP ${http}`
+    const stale = /^stale_report:(\S+)<(\S+)$/.exec(reason)
+    if (stale) return `檔案過期（出表 ${stale[1]}，應不早於 ${stale[2]}）`
+    if (reason === 'empty_unverifiable') return '檔案為空且無法確認是否已更新'
+    if (reason === 'report_date_missing') return '缺出表日期'
+    if (/^transport/.test(reason)) return '連線失敗'
+    if (/^(schema|non_json|invalid_json)/.test(reason)) return '回應格式不符'
+    return '抓取失敗'
+  }
+  const reasons = failed?.[1].split(',').map((item) => {
+    const [src, ...rest] = item.split(':')
+    return `${label[src] ?? '來源'}${why(rest.join(':'))}`
+  })
+  return join(`台股重大訊息抓取${failed ? '失敗' : '完成'}${mode ? `（${modeZh[mode]}）` : ''}`,
+    reasons && reasons.join('、'), parts.join('、') || undefined)
+}
+
 const FORMATTERS: Record<string, Formatter> = {
   'pre-market-warmup': (p) => {
     const raw = p.raw
@@ -604,6 +634,10 @@ const FORMATTERS: Record<string, Formatter> = {
     return join(bad.length ? 'KV 設定比對發現漂移' : storedBad || ownershipBad ? 'KV 設定比對發現問題' : 'KV 設定比對完成', kvPart, storedPart, ownershipPart)
   },
 
+  'tw-news-ingest': (p) => twNewsZh(p),
+  'tw-news-ingest-premarket': (p) => twNewsZh(p),
+  'tw-news-official-daily': (p) => twNewsZh(p),
+
   'paper-or-range-audit': (p) => {
     if (/^paper_or_range_audit_daily_not_ready /.test(p.raw))
       return `開盤區間檢查未執行：${p.map.get('date') ?? '?'} 的日 K 尚未到位（${n(p.map.get('missing_daily')) ?? '?'} 檔），待資料補齊後重跑`
@@ -623,7 +657,8 @@ const FORMATTERS: Record<string, Formatter> = {
     if (wait) return wait
     const bias = p.map.get('bias')
     if (!bias) return undefined
-    return `新聞分析：市場情緒${BIAS_ZH[bias] ?? '見明細'}（信心 ${p.map.get('conf') ?? '?'}），${n(p.map.get('factors')) ?? 0} 個關鍵因素`
+    const warned = /\bwarnings=\S*us_macro_feed_failed/.test(p.raw) ? '；警告：美股總經新聞來源抓取失敗，只用已存的台股新聞' : ''
+    return `新聞分析：市場情緒${BIAS_ZH[bias] ?? '見明細'}（信心 ${p.map.get('conf') ?? '?'}），${n(p.map.get('factors')) ?? 0} 個關鍵因素${warned}`
   },
 
   'morning-setup': (p) => {
@@ -1752,35 +1787,6 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     )
   },
 
-  'legacy-learning-deletion-readiness': (p) => {
-    const r = jsonTail<Record<string, any>>(p.raw, /^legacy_learning_deletion_readiness /)
-    if (!r || typeof r.technical_ready_for_explicit_approval !== 'boolean') return undefined
-    const blockers: string[] = Array.isArray(r.blockers) ? r.blockers.map(String) : []
-    const parity = r.evidence?.parity
-    const pending = r.evidence?.legacy_hot_final_archive?.pending_datasets
-    const drift: string[] = Array.isArray(r.evidence?.post_cutover_target_drift) ? r.evidence.post_cutover_target_drift.map(String) : []
-    const fences = drift.filter((d) => /^control_table_revision_fence:/.test(d)).length
-    const named = blockers.map((b) => (b === 'legacy_hot_r2_v1_final_archive_not_cycle_complete' ? '舊熱資料 R2 最終封存尚未完成' : undefined))
-    return join(
-      `舊學習庫刪除就緒檢查（${r.as_of_date ?? '日期未知'}，唯讀）：${r.technical_ready_for_explicit_approval ? '技術上已可送審' : '技術上尚未就緒'}`,
-      clause(
-        r.delete_authorized ? '已授權刪除' : '未授權刪除',
-        r.automatic_delete ? '會自動刪除' : '不會自動刪除',
-        r.requires_explicit_wei_approval && '需 Wei 明確核准',
-      ),
-      blockers.length > 0 && `阻擋 ${blockers.length} 項${named.every(Boolean) ? `（${named.join('、')}）` : ''}`,
-      clause(
-        r.earliest_clear_date && `最早可清日 ${r.earliest_clear_date}`,
-        parity && `最近一次全表比對 ${n(parity.matched_tables)}/${n(parity.checked_tables)} 張一致`,
-        Array.isArray(pending) && pending.length > 0 && `最終封存待處理 ${pending.length} 個資料集`,
-      ),
-      drift.length > 0 && clause(
-        `切換後目標端有 ${drift.length} 項漂移`,
-        fences > 0 && `其中 ${fences} 張控制表版本落後`,
-      ),
-    )
-  },
-
   'storage-integrity-audit': (p) => {
     const ok = /^storage_integrity_audit checked=(\d+) verified=(\d+)$/.exec(p.raw)
     if (ok) return `儲存完整性稽核${ok[1] === ok[2] ? '通過' : '未全數通過'}：檢查 ${n(ok[1])} 件、驗證 ${n(ok[2])} 件`
@@ -1858,6 +1864,15 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
       }
       if (status === 'ready') {
         const hasProjection = /\bprojection\s+canonical_symbols=/.test(raw)
+        const rotcDriftRaw = p.map.get('rotc_listed_drift')
+        const rotcDriftNum = n(rotcDriftRaw)
+        const rotcDriftZh = rotcDriftRaw === 'error'
+          ? '興櫃轉板週檢異常'
+          : rotcDriftNum && Number(rotcDriftNum) > 0
+            ? `偵測 ${rotcDriftNum} 檔興櫃疑已轉上市櫃`
+            : rotcDriftRaw === '0'
+              ? '興櫃轉板週檢無漏'
+              : undefined
         return join(
           '產業分類已更新',
           clause(
@@ -1865,6 +1880,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
             canonical && !isTrue(canonical) && '非正式資料',
             hasProjection && `更新 ${n(p.map.get('updated')) ?? 0} 檔`,
             hasProjection && `清除 ${n(p.map.get('cleared')) ?? 0} 檔`,
+            rotcDriftZh,
           ),
         )
       }

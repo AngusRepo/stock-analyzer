@@ -649,6 +649,12 @@ def label_resid3(data: dict, *, ctx: dict | None = None) -> tuple[dict, dict]:
 # ── Chaining helper & registry ──────────────────────────────────────────────────────────────────
 
 
+def stock_block_crash_state_v1(data: dict, *, ctx: dict | None = None) -> tuple[dict, dict]:
+    """`TRANSFORMS` entry for `stock_block:crash_state_v1` (board#805 `crash_ld5`)."""
+    from .crash_state_block import transform
+    return transform(data, ctx=ctx)
+
+
 VARIANT_TRANSFORMS = {
     "daily_rank_gauss": daily_rank_gauss_transform,
     "feature_pool:all131": feature_pool_all131,
@@ -658,6 +664,7 @@ VARIANT_TRANSFORMS = {
     "market_block:mkt16o": market_block_mkt16o,
     "label_horizon:20": label_horizon_20,
     "label_resid3": label_resid3,
+    "stock_block:crash_state_v1": stock_block_crash_state_v1,
 }
 
 
@@ -670,20 +677,26 @@ def apply_transform_chain(
     """Apply a sequence of registered transform keys while enforcing SPEC ordering invariants.
 
     Invariant: `market_block:*` must precede `feature_pool:*` (since `market_conditioner.apply_block`
-    requires `FEATURES131`), and `label_resid3` must precede `feature_pool:*`.
+    requires `FEATURES131`), `label_resid3` must precede `feature_pool:*`, and `exclude_etf` must
+    precede `stock_block:*` (since `exclude_etf` returns `ROW_KEYS` only).
     """
     from .research_data_arms import TRANSFORMS
 
     seen_pool = False
+    seen_stock_block = False
     for step in steps:
         if step not in TRANSFORMS:
             raise ValueError(f"variant_transform_unknown:{step}")
         if step.startswith("feature_pool:"):
             seen_pool = True
+        elif step.startswith("stock_block:"):
+            seen_stock_block = True
         elif seen_pool and step.startswith("market_block:"):
             raise ValueError("variant_transform_order_invalid:market_block_after_feature_pool")
         elif seen_pool and step == "label_resid3":
             raise ValueError("variant_transform_order_invalid:label_resid3_after_feature_pool")
+        elif seen_stock_block and step == "exclude_etf":
+            raise ValueError("variant_transform_order_invalid:exclude_etf_after_stock_block")
 
     current = data
     receipts: list[dict[str, Any]] = []

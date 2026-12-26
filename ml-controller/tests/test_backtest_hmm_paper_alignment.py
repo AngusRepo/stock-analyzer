@@ -222,10 +222,10 @@ def test_hmm_days_use_the_pipeline_contract_and_earlier_days_the_neutral_regime(
     assert screens['2026-08-18']['regime_label'] == 'bear'
     assert screens['2026-08-18']['regime_surface'] == SURFACE
     assert screens['2026-08-19']['regime_label'] == 'volatile'
-    # Entries get no threshold, accuracy or adaptive (P3) inputs; the stored level stays for the
-    # opt-in medium scale and bull alignment for P4.
-    gate_inputs = {'buy_conf_threshold', 'recent_accuracy_30d', 'risk_score', 'regime_family'}
-    assert all({'risk_level', 'bull_align_pct'} <= set(kw) for kw in entries.values())
+    # Entries get no threshold, accuracy, adaptive (P3), or bull-alignment (retired Card #939) inputs;
+    # the stored level stays for the opt-in medium scale.
+    gate_inputs = {'buy_conf_threshold', 'recent_accuracy_30d', 'risk_score', 'regime_family', 'bull_align_pct'}
+    assert all('risk_level' in kw for kw in entries.values())
     assert set(entries) == {'2026-08-17', '2026-08-18', '2026-08-19', '2026-08-20'}
     assert not any(gate_inputs & set(kw) for kw in entries.values())
     assert all(kw['current_drawdown_30d'] is not None for kw in entries.values())
@@ -431,6 +431,16 @@ def test_no_risk_level_sltp_add_and_no_medium_scale(kv_position_risk):
         (without[0].status, shares(without[1]), without[1].positions['2330'].initial_stop)
 
 
+def test_retired_bull_alignment_threshold_is_ignored_by_replay(kv_position_risk):
+    # Card #939: circuit.bullAlignmentThreshold is retired and simulate_entries_for_date no longer accepts bull_align_pct.
+    import inspect
+    from services import backtest_engine as engine
+    assert 'bull_align_pct' not in inspect.signature(engine.simulate_entries_for_date).parameters
+    with_legacy = entry(kv_position_risk, conf=.9, circuit={**GATE, 'bullAlignmentThreshold': 99})
+    without = entry(kv_position_risk, conf=.9, circuit=dict(GATE))
+    assert (with_legacy[0].status, shares(with_legacy[1])) == (without[0].status, shares(without[1]))
+
+
 CONFIDENCE_PATHS = {'circuit.buyConfThreshold', 'circuit.lowAccuracyThreshold', 'circuit.drawdownRaisedConf',
                     'L2_formula.confidence_risk_mult', 'L2_formula.confidence_perf_mult',
                     'L2_formula.confidence_delta_clip_lo', 'L2_formula.confidence_delta_clip_hi',
@@ -440,7 +450,7 @@ CONFIDENCE_PATHS = {'circuit.buyConfThreshold', 'circuit.lowAccuracyThreshold', 
 def test_the_l2_search_never_tunes_the_retired_dimensions():
     from optuna_scripts.optuna_l2_sensitivity import DEFAULT_SEARCH_SPACE, RETIRED_PATHS, RISK_OWNER_PATHS, UNSEARCHED_PATHS
     retired = {f'L2_formula.sltp_add_{lv}_{sd}' for lv in ('orange', 'red', 'black') for sd in ('sl', 'tp')}
-    retired |= {'L2_formula.medium_risk_scale', 'circuit.sellConfThreshold'} | CONFIDENCE_PATHS
+    retired |= {'L2_formula.medium_risk_scale', 'circuit.sellConfThreshold', 'circuit.bullAlignmentThreshold'} | CONFIDENCE_PATHS
     assert retired <= RETIRED_PATHS
     assert {'circuit.drawdownHalt', 'circuit.maxPositionPct'} <= RISK_OWNER_PATHS
     assert UNSEARCHED_PATHS == RETIRED_PATHS | RISK_OWNER_PATHS
@@ -448,9 +458,8 @@ def test_the_l2_search_never_tunes_the_retired_dimensions():
     assert SELL_COUPLED_CONFIDENCE_PATHS == CONFIDENCE_PATHS | {'circuit.sellConfThreshold'}   # restored together
     assert not {dim['path'] for dim in DEFAULT_SEARCH_SPACE} & UNSEARCHED_PATHS
     assert {dim['path'] for dim in DEFAULT_SEARCH_SPACE if dim['path'].startswith('circuit.')} == {
-        'circuit.drawdownScaleStart', 'circuit.mddMultFloor',
-        'circuit.bullAlignmentThreshold'}   # drawdownHalt/maxPositionPct owned by risk config; P4 reads bull alignment
-    assert len(DEFAULT_SEARCH_SPACE) == 10
+        'circuit.drawdownScaleStart', 'circuit.mddMultFloor'}   # drawdownHalt/maxPositionPct risk-owned; bullAlignmentThreshold retired (Card #939)
+    assert len(DEFAULT_SEARCH_SPACE) == 9
 
 
 # ── data sources ─────────────────────────────────────────────────────────────

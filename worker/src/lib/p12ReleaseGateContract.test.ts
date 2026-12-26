@@ -22,8 +22,10 @@ assert(
     gateScript.includes('node --import tsx --test') &&
     gateScript.includes('node_failures_reporter.mjs') &&
     gateScript.includes('$FailedWorkerTests += $batchFailures') &&
-    gateScript.includes('throw "worker contract tests failed ($($FailedWorkerTests.Count)): $($FailedWorkerTests -join \', \')"'),
-  'P12 release gate must execute every offline worker test and fail naming every broken test instead of stopping at the first',
+    gateScript.includes('worker contract tests failed ($($FailedWorkerTests.Count)): $($FailedWorkerTests -join \', \')') &&
+    gateScript.includes('$GateFailures += $WorkerFailureSummary') &&
+    gateScript.includes('throw "P9 gate failed ($($GateFailures.Count) stage(s)): $($GateFailures -join \'; \')"'),
+  'P12 release gate must execute every offline worker test, record every broken test without short-circuiting controller tests, and fail at the end',
 )
 
 assert(

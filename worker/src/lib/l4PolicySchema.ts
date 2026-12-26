@@ -3,7 +3,8 @@
 export const L4_POLICY_V2 = 'l4-distribution-policy-v2'
 export const L4_V2_ALLOCATOR_KEYS: ReadonlySet<string> = new Set(['alpha_strength', 'risk_aversion', 'turnover_penalty',
   'l2_penalty', 'max_cluster_weight', 'cluster_edge_threshold', 'cluster_threshold_quantile', 'sector_concentration_cap',
-  'covariance_horizon_sessions', 'return_history_lookback_sessions', 'cost_objective'])
+  'covariance_horizon_sessions', 'return_history_lookback_sessions', 'cost_objective',
+  'beta_window_sessions', 'beta_exposure_floor'])
 // Mirrors l4_opb_selection.COST_OBJECTIVES (single-side v1 objective, entry round trip).
 export const L4_V2_COST_OBJECTIVES: ReadonlySet<string> = new Set(['single_side_v1', 'entry_round_trip_v1'])
 
@@ -33,8 +34,12 @@ export const L4_OPB_MARKET_PROXY_PATTERN = /^00[0-9]{2,4}$/
 // (no default). Owner trading:config, never searched by Optuna.
 // Mirrors l4_opb_selection.MAX_SIMULATION_CELLS (simulations x arms x window).
 const MAX_SIMULATION_CELLS = 60_000_000
-const V3_ARM_RANGES: Record<string, 'non_negative' | 'unit'> = { risk_aversion: 'non_negative', l2_penalty: 'non_negative',
-  max_cluster_weight: 'unit', sector_concentration_cap: 'unit', turnover_penalty: 'non_negative' }
+export const L4_V3_ARM_RANGES: Record<string, 'non_negative' | 'unit' | 'beta_floor'> = {
+  risk_aversion: 'non_negative', l2_penalty: 'non_negative',
+  max_cluster_weight: 'unit', sector_concentration_cap: 'unit', turnover_penalty: 'non_negative',
+  beta_exposure_floor: 'beta_floor',
+}
+const V3_ARM_RANGES = L4_V3_ARM_RANGES
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const int = (v: unknown, lo: number, hi: number) => Number.isSafeInteger(v) && (v as number) >= lo && (v as number) <= hi
 
@@ -79,7 +84,9 @@ export function l4OpbV3Error(opb: any): string | null {
     for (const [key, value] of Object.entries(arm)) {
       if (key === 'id') continue
       const range = V3_ARM_RANGES[key]
-      if (!range || !num(value) || value < 0 || (range === 'unit' && (value <= 0 || value > 1))) return 'arms'
+      if (!range || !num(value) || value < 0
+          || (range === 'unit' && (value <= 0 || value > 1))
+          || (range === 'beta_floor' && (value <= 0 || value > 2))) return 'arms'
     }
   }
   return null

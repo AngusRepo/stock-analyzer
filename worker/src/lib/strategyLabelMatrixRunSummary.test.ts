@@ -259,7 +259,7 @@ test('the challenger projection clears the summary before rewriting cells and re
   const clear = source.indexOf('await db.prepare(MATRIX_RUN_SUMMARY_CLEAR_SQL).bind(producerRunId, date).run()')
   const projection = source.indexOf('UPDATE strategy_label_matrix_v4\n                 SET production_owner=?')
   const referenceProjection = source.indexOf('UPDATE selection_reference_snapshots_v1\n               SET strategy_challenger_affinity_version=?')
-  const refresh = source.indexOf('await db.prepare(matrixRunSummaryRefreshSql())\n            .bind(...matrixRunSummaryRefreshBinds(producerRunId, date)).run()')
+  const refresh = source.indexOf('db.prepare(matrixRunSummaryRefreshSql())\n              .bind(...matrixRunSummaryRefreshBinds(producerRunId, date))')
   assert.ok(clear > 0 && projection > clear && referenceProjection > projection && refresh > referenceProjection,
     JSON.stringify({ clear, projection, referenceProjection, refresh }))
   // The promotion batch summarises in the same transaction as the cells.

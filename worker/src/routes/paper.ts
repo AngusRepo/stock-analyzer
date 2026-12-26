@@ -82,7 +82,6 @@ import { executeContinuousPaperBatch, isPaperContinuousSession } from '../lib/pa
 import { getRiskConfig } from '../lib/riskConfig'
 import { validateOrder } from '../lib/validateOrder'
 import { loadAverageMarketVolumeBySymbols, loadPreviousMarketCloseBySymbols } from '../lib/stockIdentityMarketBridge'
-import { buildPaperGateCalibration } from '../lib/paperGateCalibration'
 import { loadBarHealth } from '../lib/paperBarHealth'
 import { loadDrawdownCheck, type PoolMeanStore, type PoolOutcome } from '../lib/paperDrawdownCheck'
 import { isAccountRiskStateCacheable, loadAccountRiskState } from '../lib/accountRiskState'
@@ -98,8 +97,15 @@ import {
 } from '../lib/paperPortfolioRisk'
 import { resolveCanonicalMarketRisk } from '../lib/marketRiskRuntime'
 import { recordedClosure } from '../lib/twRecordedClosure'
-import { twDaysAgo, twToday } from '../lib/dateUtils'
+import { twToday } from '../lib/dateUtils'
+import { getPrevTradingDay } from '../lib/paperMarketData'
 import { PAPER_ADJUSTED_BENCHMARK_SYMBOLS, PAPER_BENCHMARK_PRICE_BASIS, PAPER_EXTRA_BENCHMARK_SYMBOLS, loadPaperEtfBenchmarks } from '../lib/paperEtfBenchmarks'
+import {
+  HALTED_HOLDING_NO_ORDER_EVENT_REASON,
+  recordHaltedHoldingNoOrderEventOnce,
+  resolveConfirmedHaltedHoldings,
+  type HaltedHoldingRecord,
+} from '../lib/haltedHoldings'
 
 const paper = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -850,14 +856,46 @@ paper.get('/positions', async (c) => {
   }
   const decaySchedule = [...ehatSwing.values()].some(Boolean) ? await nextDecayCheck(Date.now(), swingClosed).catch(() => null) : null
   const ehatCost = costHurdle(swingCfg)
+  // Card #208 (r1 suggestion #3): reuse per-symbol cache on both intraday and off-hours reads,
+  // and on weekends/holidays resolve against the latest completed trading session so the badge stays visible.
+  let haltedDisplaySession = swingToday
+  let haltedDisplayTtlMs: number | undefined
+  if (!isMarketOpen && positionSymbols.length) {
+    const isWeekend = [0, 6].includes(new Date(`${swingToday}T00:00:00.000Z`).getUTCDay())
+    const isHoliday = !isWeekend && Boolean(await c.env.KV.get(`holiday:${swingToday}`).catch(() => null))
+    if (isWeekend || isHoliday) {
+      haltedDisplaySession = await getPrevTradingDay(databaseForDataDomain(c.env, 'core'), c.env.KV, swingToday).catch(() => swingToday)
+      haltedDisplayTtlMs = 5 * 86_400_000
+    }
+  }
+  const haltedHoldingsMap = positionSymbols.length
+    ? (await resolveConfirmedHaltedHoldings(c.env, {
+      sessionDate: haltedDisplaySession,
+      symbols: positionSymbols,
+      mode: haltedDisplaySession < swingToday ? 'eod' : 'intraday',
+      liveQuotes: isMarketOpen
+        ? intradaySnapshotMap
+        : haltedDisplaySession === swingToday
+          ? postCloseMap
+          : undefined,
+      eodCloseMarks: haltedDisplaySession < swingToday
+        ? new Map([...postCloseMap].map(([symbol, snap]) => [symbol, { price: snap.price, date: snap.trade_date }]))
+        : undefined,
+      reuseIntradayCache: true,
+      refreshTtlMs: haltedDisplayTtlMs,
+    }).catch(() => ({ halted: new Map<string, HaltedHoldingRecord>() }))).halted
+    : new Map<string, HaltedHoldingRecord>()
   const enriched = await Promise.all((positions ?? []).map(async (pos: any) => {
+    const haltedInfo = haltedHoldingsMap.get(pos.symbol) ?? null
     const postClosePrice = postCloseMap.get(pos.symbol)
     const intradaySnapshot = intradaySnapshotMap.get(pos.symbol)
     const intradayQuoteAgeMs = intradaySnapshot
       ? Math.max(0, Date.now() - Date.parse(intradaySnapshot.as_of))
       : null
     const intradayQuoteFresh = intradayQuoteAgeMs != null && intradayQuoteAgeMs <= INTRADAY_PRICE_DISPLAY_MAX_AGE_MS
-    const currentPrice = intradaySnapshot?.price ?? postClosePrice?.price ?? await getLatestPriceByDomain(c.env, pos.symbol)
+    const currentPrice = haltedInfo
+      ? haltedInfo.last_close
+      : (intradaySnapshot?.price ?? postClosePrice?.price ?? await getLatestPriceByDomain(c.env, pos.symbol))
     const marketValue  = currentPrice ? currentPrice * pos.shares : 0
     const costBasis    = pos.avg_cost * pos.shares
     const unrealizedPnl    = marketValue - costBasis
@@ -883,14 +921,21 @@ paper.get('/positions', async (c) => {
       market_value:     Math.round(marketValue),
       unrealized_pnl:   Math.round(unrealizedPnl),
       unrealized_pnl_pct: Math.round(unrealizedPnlPct * 100) / 100,
-      price_source:     intradaySnapshot
-        ? intradayQuoteFresh ? 'intraday' as const : 'intraday_stale' as const
-        : postClosePrice
-          ? postClosePrice.source
-          : isMarketOpen
-            ? 'realtime_unavailable_eod_reference' as const
-            : 'eod' as const,
-      quote_status:     intradaySnapshot ? intradayQuoteFresh ? 'fresh' as const : 'stale' as const : isMarketOpen ? 'unavailable' as const : 'reference' as const,
+      price_source:     haltedInfo
+        ? haltedInfo.source
+        : intradaySnapshot
+          ? intradayQuoteFresh ? 'intraday' as const : 'intraday_stale' as const
+          : postClosePrice
+            ? postClosePrice.source
+            : isMarketOpen
+              ? 'realtime_unavailable_eod_reference' as const
+              : 'eod' as const,
+      halted:           Boolean(haltedInfo),
+      halted_valuation_date: haltedInfo?.price_date ?? null,
+      halted_start_date: haltedInfo?.halt_start_date ?? null,
+      halted_official_source: haltedInfo?.official_source ?? null,
+      halted_trading_days: haltedInfo?.halted_trading_days ?? null,
+      quote_status:     haltedInfo ? 'reference' as const : intradaySnapshot ? intradayQuoteFresh ? 'fresh' as const : 'stale' as const : isMarketOpen ? 'unavailable' as const : 'reference' as const,
       quote_is_fresh:   intradayQuoteFresh,
       quote_as_of:      intradaySnapshot?.as_of ?? null,
       quote_source_time: intradaySnapshot?.quote_time ?? null,
@@ -1284,28 +1329,47 @@ paper.get('/pending-buys', async (c) => {
       ? { ...item, archived: true, status_label: ARCHIVED_STATUS_LABEL }
       : item
   )
+  const completedBuyItems = (runHistory.runs.find((run) => run.trade_date === snapshot.date && run.run_id === Number(snapshot.meta?.run_id))?.items ?? [])
+    .filter((item) => ['filled', 'skipped', 'cancelled', 'expired', 'rejected'].includes(item.execution_status ?? ''))
+  const allPreviewSymbols = [...new Set([
+    ...snapshot.pendingBuys.map((item) => item.symbol),
+    ...completedBuyItems.map((item) => item.symbol),
+  ])]
+  let executionPreviewError = false
   const executionPreviews = await loadPendingBuyExecutionPreviews(
-    c.env, snapshot.date, snapshot.pendingBuys.map((item) => item.symbol),
+    c.env, snapshot.date, allPreviewSymbols,
   ).catch((error) => {
+    executionPreviewError = true
     console.warn('[paper/pending-buys] execution preview unavailable:', error)
     return new Map()
   })
   const pendingPrices = await getIntradayPriceMap(
-    c.env.KV, snapshot.pendingBuys.map((item) => item.symbol), 90_000,
+    c.env.KV, allPreviewSymbols, 90_000,
   ).catch((error) => {
     console.warn('[paper/pending-buys] intraday prices unavailable:', error)
     return new Map()
   })
-  const displayContext = await loadPendingDisplayContext(c.env, snapshot.date, pendingBuys)
+  const displayContext = await loadPendingDisplayContext(c.env, snapshot.date, [...pendingBuys, ...completedBuyItems])
   // Lets /bot tell a closed day apart before the open and after the close too. Same cache-only
   // closure reader as the premarket display (weekend, holiday:YYYY-MM-DD, recorded TWSE closure);
   // null when that lookup itself failed.
   const tradingDay = await recordedClosure(c.env.KV, twToday).then((closed) => !closed, () => null)
+  const fallbackPreview = ['or15_vwap_v1', 'or15-5m-orl8-20-v1'].includes(String(c.env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim())
+    ? { entry_owner: c.env.PAPER_INTRADAY_ENTRY_OWNER, or15: null, allocator: null }
+    : null
+  const previewForSymbol = (symbol: string) => (executionPreviewError ? null : (executionPreviews.get(symbol) ?? fallbackPreview))
   const pendingBuysForResponse = pendingBuys.map((item) => annotateArchivedItem({
     ...displayContext.get(item.symbol),
     ...removeLegacyPendingBuyScoreFields(item),
-    execution_preview: executionPreviews.get(item.symbol) ?? (['or15_vwap_v1','or15-5m-orl8-20-v1'].includes(String(c.env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim())
-      ? { entry_owner: c.env.PAPER_INTRADAY_ENTRY_OWNER, or15: null, allocator: null } : null),
+    execution_preview: previewForSymbol(item.symbol),
+    ...(executionPreviewError ? { execution_preview_error: true } : {}),
+    market_price: pendingPrices.get(item.symbol) ?? null,
+  }))
+  const completedBuysForResponse = completedBuyItems.map((item) => annotateArchivedItem({
+    ...displayContext.get(item.symbol),
+    ...removeLegacyPendingBuyScoreFields(item),
+    execution_preview: previewForSymbol(item.symbol),
+    ...(executionPreviewError ? { execution_preview_error: true } : {}),
     market_price: pendingPrices.get(item.symbol) ?? null,
   }))
   for (const run of runHistory.runs ?? []) {
@@ -1319,6 +1383,7 @@ paper.get('/pending-buys', async (c) => {
     is_stale: snapshot.is_stale,
     resolved_from: snapshot.resolved_from,
     source: snapshot.source,
+    execution_preview_error: executionPreviewError,
     ...(pendingRunsArchive.archived
       ? {
           archived: pendingBuysForResponse.length === 0,
@@ -1330,9 +1395,7 @@ paper.get('/pending-buys', async (c) => {
     execution_policy: executionPolicy,
     state,
     pendingBuys: pendingBuysForResponse,
-    completedBuys: (runHistory.runs.find((run) => run.trade_date === snapshot.date && run.run_id === Number(snapshot.meta?.run_id))?.items ?? [])
-      .filter((item) => ['filled','skipped','cancelled','expired','rejected'].includes(item.execution_status ?? ''))
-      .map((item) => annotateArchivedItem(removeLegacyPendingBuyScoreFields(item))),
+    completedBuys: completedBuysForResponse,
     runHistory: projectExpiredRunHistory(stripLegacyPendingBuyRunHistory(runHistory), snapshot.meta?.run_id, displayMeta),
   })
 })
@@ -1501,24 +1564,6 @@ paper.get('/account-risk-state', async (c) => {
   }
 })
 
-// GET /api/paper/gate-calibration — recent execution gate distribution.
-
-paper.get('/gate-calibration', async (c) => {
-  const rawDays = Number.parseInt(c.req.query('days') ?? '7', 10)
-  const days = Math.max(1, Math.min(Number.isFinite(rawDays) ? rawDays : 7, 60))
-  try {
-    return c.json(await buildPaperGateCalibration(paperDomainDatabase(c.env), {
-      accountId: ACCOUNT_ID,
-      days,
-      windowStart: twDaysAgo(days - 1),
-      windowEnd: twToday(),
-    }))
-  } catch (error) {
-    console.warn('[paper/gate-calibration] read failed:', error)
-    return c.json({ status: 'error', error: 'gate_calibration_unavailable' }, 503)
-  }
-})
-
 // POST /api/paper/buy — manual paper buy.
 
 paper.post('/buy', async (c) => {
@@ -1538,6 +1583,34 @@ paper.post('/buy', async (c) => {
   if (!sharesRaw || sharesRaw <= 0) return c.json({ error: 'shares 必須為正整數' }, 400)
   if (riskCfg.system.killSwitch) {
     return c.json({ error: '風控 kill switch 已啟用，禁止新增 Paper 買單', reason: 'risk_kill_switch_active' }, 409)
+  }
+
+  // Card #208 (SPEC Appendix #7): reject manual buys on confirmed halted stocks even when explicit price is provided.
+  const buyCheckDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const manualBuyIntradayQuotes = await getIntradayPriceMap(c.env.KV, [symbol]).catch(() => new Map())
+  const manualBuyHalt = await resolveConfirmedHaltedHoldings(c.env, {
+    sessionDate: buyCheckDate,
+    symbols: [symbol],
+    mode: 'intraday',
+    liveQuotes: manualBuyIntradayQuotes,
+    reuseIntradayCache: true,
+    refreshIfStale: true,
+  }).catch(() => null)
+  if (manualBuyHalt && (manualBuyHalt.halted.has(symbol) || manualBuyHalt.confirmedHaltSymbols.has(symbol))) {
+    const meta = manualBuyHalt.halted.get(symbol) ?? manualBuyHalt.confirmedHaltMeta.get(symbol)
+    if (meta) {
+      await recordHaltedHoldingNoOrderEventOnce(c.env, {
+        tradeDate: buyCheckDate,
+        symbol,
+        haltedRecord: meta,
+        source: 'manual_buy',
+        skippedPaths: ['manual_buy'],
+      }).catch(() => {})
+    }
+    return c.json({
+      error: `${symbol} 目前停牌中，禁止手動買入`,
+      reason: HALTED_HOLDING_NO_ORDER_EVENT_REASON,
+    }, 409)
   }
 
   const resolvedPrice = await resolveManualExecutablePrice(c, symbol, priceOverride)
@@ -1787,6 +1860,34 @@ paper.post('/sell', async (c) => {
     return c.json({
       error: `持股不足，目前 ${pos?.shares ?? 0} 股，欲賣出 ${sharesRaw} 股`,
     }, 400)
+  }
+
+  // Card #208 (SPEC Appendix #7): reject manual sells on confirmed halted stocks even when explicit price is provided.
+  const sellCheckDate = new Date(sellNowMs + 8 * 3600_000).toISOString().slice(0, 10)
+  const manualSellIntradayQuotes = await getIntradayPriceMap(c.env.KV, [symbol]).catch(() => new Map())
+  const manualSellHalt = await resolveConfirmedHaltedHoldings(c.env, {
+    sessionDate: sellCheckDate,
+    symbols: [symbol],
+    mode: 'intraday',
+    liveQuotes: manualSellIntradayQuotes,
+    reuseIntradayCache: true,
+    refreshIfStale: true,
+  }).catch(() => null)
+  if (manualSellHalt && (manualSellHalt.halted.has(symbol) || manualSellHalt.confirmedHaltSymbols.has(symbol))) {
+    const meta = manualSellHalt.halted.get(symbol) ?? manualSellHalt.confirmedHaltMeta.get(symbol)
+    if (meta) {
+      await recordHaltedHoldingNoOrderEventOnce(c.env, {
+        tradeDate: sellCheckDate,
+        symbol,
+        haltedRecord: meta,
+        source: 'manual_sell',
+        skippedPaths: ['manual_sell'],
+      }).catch(() => {})
+    }
+    return c.json({
+      error: `${symbol} 目前停牌中，禁止手動賣出`,
+      reason: HALTED_HOLDING_NO_ORDER_EVENT_REASON,
+    }, 409)
   }
 
   const resolvedPrice = await resolveManualExecutablePrice(c, symbol, priceOverride)

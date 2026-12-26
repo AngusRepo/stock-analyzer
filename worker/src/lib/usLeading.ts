@@ -11,6 +11,8 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import type { Bindings } from '../types'
 import { runPremarketEvidenceStage } from './premarketEvidenceStage'
 
+export type HySpreadSource = 'fred_csv' | 'fred_api' | 'none'
+
 interface USSignal {
   date: string
   fetched_at?: string
@@ -24,6 +26,7 @@ interface USSignal {
   gspc_close: number | null; gspc_return: number | null
   dxy_close: number | null; dxy_return: number | null
   hy_spread: number | null; hy_spread_chg: number | null
+  hy_source?: HySpreadSource
   vix_close: number | null
   sentiment: 'bullish' | 'neutral' | 'bearish'
 }
@@ -150,10 +153,16 @@ async function fetchHYSpread(apiKey: string): Promise<{ value: number; prevValue
   } catch { return null }
 }
 
-async function fetchHYSpreadWithFallback(apiKey?: string): Promise<{ value: number; prevValue: number; observedAt: string } | null> {
+export async function fetchHYSpreadWithFallback(
+  apiKey?: string,
+): Promise<{ data: { value: number; prevValue: number; observedAt: string } | null; source: HySpreadSource }> {
   const keyless = await fetchHYSpreadKeyless()
-  if (keyless) return keyless
-  return apiKey ? fetchHYSpread(apiKey) : null
+  if (keyless) return { data: keyless, source: 'fred_csv' }
+  if (apiKey) {
+    const api = await fetchHYSpread(apiKey)
+    if (api) return { data: api, source: 'fred_api' }
+  }
+  return { data: null, source: 'none' }
 }
 
 // ─── Main: 蒐集 + 存儲 ──────────────────────────────────────────────────────
@@ -185,7 +194,7 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
   console.log(`[USLeading] Fetching US market signals for ${today}...`)
 
   // 平行抓 6 支標的
-  const [sox, tsm, gspc, dxy, vix, soxMa5, hy] = await Promise.all([
+  const [sox, tsm, gspc, dxy, vix, soxMa5, hyResult] = await Promise.all([
     fetchYahooQuote('%5ESOX'),     // ^SOX 費半
     fetchYahooQuote('TSM'),        // TSMC ADR
     fetchYahooQuote('%5EGSPC'),    // S&P 500
@@ -194,6 +203,7 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
     fetchYahooMA5('%5ESOX'),       // SOX 5日均線
     fetchHYSpreadWithFallback(env.FRED_API_KEY),  // HY OAS (keyless CSV primary, FRED API fallback)
   ])
+  const hy = hyResult.data
 
   const soxReturn = sox ? (sox.close - sox.prevClose) / sox.prevClose : null
   const tsmReturn = tsm ? (tsm.close - tsm.prevClose) / tsm.prevClose : null
@@ -228,6 +238,7 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
     gspc_close: gspc?.close ?? null, gspc_return: gspcReturn,
     dxy_close: dxy?.close ?? null, dxy_return: dxyReturn,
     hy_spread: hy?.value ?? null, hy_spread_chg: hySpreadChg,
+    hy_source: hyResult.source,
     vix_close: vix?.close ?? null,
     sentiment,
   }
@@ -267,7 +278,7 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
     sox ? `SOX ${soxReturn! >= 0 ? '+' : ''}${((soxReturn ?? 0) * 100).toFixed(1)}%` : null,
     gspc ? `S&P ${gspcReturn! >= 0 ? '+' : ''}${((gspcReturn ?? 0) * 100).toFixed(1)}%` : null,
     vix ? `VIX ${vix.close.toFixed(1)}` : null,
-    hy ? `HY ${(hy.value * 100).toFixed(0)}bps` : null,
+    hy ? `HY ${(hy.value * 100).toFixed(0)}bps (${hyResult.source})` : 'HY none',
     `→ ${sentiment}`,
   ].filter(Boolean).join(' | ')
   console.log(`[USLeading] ${summary}`)

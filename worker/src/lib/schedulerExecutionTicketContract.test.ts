@@ -21,12 +21,33 @@ assert(manifest.jobs.some(job => job.id === 'active8-oof-daily' && job.task === 
 const retryEnabled = manifest.jobs.filter((job) => Number(job.retryConfig?.retryCount ?? 0) > 0)
 assert.deepEqual(
   retryEnabled.map((job) => job.id).sort(),
-  ['evening-chain', 'external-evidence', 'market-close-refresh', 'mops-openapi-archive', 'postclose-research-dispatch', 'retention-archive-only', 'weekly-cleanup'],
+  [
+    'evening-chain',
+    'external-evidence',
+    'market-close-refresh',
+    'mops-openapi-archive',
+    'postclose-research-dispatch',
+    'retention-archive-only',
+    'tw-news-ingest-evening',
+    'tw-news-ingest-premarket',
+    'tw-news-official-daily',
+    'weekly-cleanup',
+  ],
 )
+// TW news: two retries (60 s, 120 s backoff) keep the premarket run's last attempt before 06:45 news-analyst.
+const longAttempt = [
+  'retention-archive-only',
+  'market-close-refresh',
+  'evening-chain',
+  'postclose-research-dispatch',
+  'tw-news-ingest-evening',
+  'tw-news-ingest-premarket',
+  'tw-news-official-daily',
+]
 for (const job of retryEnabled) {
   const expectedDeadline = job.id === 'mops-openapi-archive'
     ? '120s'
-    : ['retention-archive-only','market-close-refresh','evening-chain','postclose-research-dispatch'].includes(job.id)
+    : longAttempt.includes(job.id)
       ? '300s'
       : '60s'
   assert.equal(job.attemptDeadline, expectedDeadline)

@@ -17,7 +17,7 @@ import {
   getPrevTradingDay,
   isDayTradeAllowed,
 } from './paperMarketData'
-import { batchGetAtrByDomain } from './paperMarketDomainData'
+import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
 import { loadPreviousMarketCloseBySymbols } from './stockIdentityMarketBridge'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { calcCommission, calcTax, resolveFillSlippageTicks, resolveMarketSellFill } from './paperTradeMath'
@@ -52,6 +52,12 @@ import {
   type TradingConfig,
 } from './tradingConfig'
 import { assessOr15VwapHolding } from './or15VwapHolding'
+import {
+  recordHaltedHoldingNoOrderEventOnce,
+  resolveConfirmedHaltedHoldings,
+  resolvePriorSessionHaltedValuationFallback,
+  type HaltedHoldingRecord,
+} from './haltedHoldings'
 
 function finiteNumber(value: unknown): number | null {
   const n = Number(value)
@@ -662,8 +668,30 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
     PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
     requireBrokerQuote: true,
   })
+  const missingDayTradeSymbols = symbols.filter((s: string) => !quoteMap.has(s))
+  const haltedDayTradeRes = missingDayTradeSymbols.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: today,
+      symbols: missingDayTradeSymbols,
+      mode: 'intraday',
+      liveQuotes: quoteMap,
+      reuseIntradayCache: true,
+      refreshIfStale: true,
+    })
+    : { halted: new Map<string, HaltedHoldingRecord>(), confirmedHaltMeta: new Map() }
   const atrMap = await batchGetAtrByDomain(env, symbols)
   for (const pos of sameDayPos) {
+    const haltedRecord = haltedDayTradeRes.halted.get(pos.symbol) ?? haltedDayTradeRes.confirmedHaltMeta.get(pos.symbol)
+    if (haltedRecord) {
+      await recordHaltedHoldingNoOrderEventOnce(env, {
+        tradeDate: today,
+        symbol: pos.symbol,
+        haltedRecord,
+        source: 'force_day_trade_close',
+        skippedPaths: ['force_day_trade_close'],
+      })
+      continue
+    }
     const quote = quoteMap.get(pos.symbol)
     if (!quote) continue
     const price = quote.last
@@ -834,14 +862,60 @@ export async function runEODExit(env: Bindings): Promise<void> {
     PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
     requireBrokerQuote: true,
   })
-  const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
+  const eodToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const missingEodQuoteSymbols = exitSymbols.filter((symbol: string) => {
+    const quote = exitQuoteMap.get(symbol)
+    return !quote || !Number.isFinite(quote.last) || quote.last <= 0
+  })
+  const eodHaltedRes = missingEodQuoteSymbols.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: eodToday,
+      symbols: missingEodQuoteSymbols,
+      mode: 'intraday',
+      liveQuotes: exitQuoteMap,
+      reuseIntradayCache: true,
+      refreshIfStale: true,
+    })
+    : { halted: new Map<string, HaltedHoldingRecord>(), confirmedHaltSymbols: new Set<string>(), confirmedHaltMeta: new Map() }
+  const eodHaltedMap = eodHaltedRes.halted
+  const eodHaltedSymbols = new Set<string>(eodHaltedMap.keys())
+  const eodEffectivePriceMap = new Map<string, number>()
+  for (const [symbol, quote] of exitQuoteMap) {
+    if (Number.isFinite(quote.last) && quote.last > 0) eodEffectivePriceMap.set(symbol, Number(quote.last))
+  }
+  for (const [symbol, record] of eodHaltedMap) {
+    eodEffectivePriceMap.set(symbol, record.last_close)
+  }
   const prevDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)
+  // Card #208 (r2 F2 / SPEC Appendix #12): resume-day unquoted holding valuation fallback (valuation ONLY, not locked).
+  const eodResumeCandidates = missingEodQuoteSymbols.filter(
+    (symbol: string) => !eodEffectivePriceMap.has(symbol) && !eodHaltedRes.confirmedHaltSymbols.has(symbol),
+  )
+  if (eodResumeCandidates.length > 0) {
+    try {
+      const eodPrevCloses = await batchGetClosingPricesByDomain(env, eodResumeCandidates, prevDay).catch(() => new Map<string, number>())
+      const eodNoPrevClose = eodResumeCandidates.filter((symbol: string) => !eodPrevCloses.has(symbol))
+      if (eodNoPrevClose.length > 0) {
+        const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
+          previousSession: prevDay,
+          symbols: eodNoPrevClose,
+          refreshTradeDate: eodToday,
+        })
+        for (const [symbol, record] of priorHalted) {
+          eodEffectivePriceMap.set(symbol, record.last_close)
+        }
+      }
+    } catch (error) {
+      console.warn('[EODExit] resume-day prior-session halted fallback failed (fail-closed):', error)
+    }
+  }
+  const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
   const cb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
 
   let eodDeRiskPlan: PortfolioDeRiskPlan | null = null
   let eodDeRiskEvidenceMissing = Boolean(
     cb.deRiskExistingPositions &&
-    !exitPositions.every((position: any) => exitQuoteMap.has(position.symbol)),
+    !exitPositions.every((position: any) => eodEffectivePriceMap.has(position.symbol)),
   )
   if (
     cb.deRiskExistingPositions &&
@@ -855,29 +929,29 @@ export async function runEODExit(env: Bindings): Promise<void> {
       eodDeRiskEvidenceMissing = true
     } else {
       const positionsValue = exitPositions.reduce((sum: number, position: any) => (
-        sum + Number(position.shares ?? 0) * Number(exitQuoteMap.get(position.symbol)?.last ?? 0)
+        sum + Number(position.shares ?? 0) * Number(eodEffectivePriceMap.get(position.symbol) ?? 0)
       ), 0)
       const settlement = await getUnsettledSettlementSummary(paperDomainDatabase(env), paperAccountId())
       const totalPortfolio = computePaperTotalValue({
         settledCash: Number(account.cash ?? 0),
         positionsValue,
         netUnsettledSettlement: settlement.netUnsettledSettlement,
-        corporateReceivablesValue: (await corporateAccountRiskBounds(env, paperAccountId(),
-          new Map([...exitQuoteMap].map(([symbol, quote]) => [symbol, Number(quote.last)])))).lower,
+        corporateReceivablesValue: (await corporateAccountRiskBounds(env, paperAccountId(), eodEffectivePriceMap)).lower,
       })
       eodDeRiskPlan = buildPortfolioDeRiskPlan({
         totalPortfolio,
         targetExposure: cb.targetExposurePct,
         minTradeValue: cfg.position.minPositionValue,
+        lockedSymbols: eodHaltedSymbols.size > 0 ? eodHaltedSymbols : undefined,
         holdings: exitPositions.map((position: any) => ({
           symbol: String(position.symbol),
           shares: Number(position.shares ?? 0),
-          price: Number(exitQuoteMap.get(position.symbol)?.last ?? 0),
+          price: Number(eodEffectivePriceMap.get(position.symbol) ?? 0),
           weakness: fiveSlotHoldingWeaknessScore({
             symbol: String(position.symbol),
             shares: Number(position.shares ?? 0),
             avgCost: Number(position.avg_cost ?? position.entry_price ?? 0),
-            lastPrice: Number(exitQuoteMap.get(position.symbol)?.last ?? 0),
+            lastPrice: Number(eodEffectivePriceMap.get(position.symbol) ?? 0),
             initialStop: finiteNumber(position.initial_stop),
             trailingStop: finiteNumber(position.trailing_stop),
             highestSinceEntry: finiteNumber(position.highest_since_entry),
@@ -912,9 +986,19 @@ export async function runEODExit(env: Bindings): Promise<void> {
     for (const r of sellRecs ?? []) sellRecMap.set(r.symbol, r)
   }
 
-  const eodToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const evaluateSwingExit=swingExitEvaluator(env,exitPositions,eodToday,cfg)
   for (const pos of exitPositions) {
+    const haltedRecord = eodHaltedMap.get(pos.symbol) ?? eodHaltedRes.confirmedHaltMeta.get(pos.symbol)
+    if (haltedRecord) {
+      await recordHaltedHoldingNoOrderEventOnce(env, {
+        tradeDate: eodToday,
+        symbol: pos.symbol,
+        haltedRecord,
+        source: 'run_eod_exit',
+        skippedPaths: ['eod_exit', 'eod_derisk'],
+      })
+      continue
+    }
     const quote = exitQuoteMap.get(pos.symbol)
     if (!quote) continue
     const currentPrice = quote.last
@@ -1151,6 +1235,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
   }
 
   const missingEodQuotes = exitSymbols.filter(symbol => {
+    if (eodHaltedSymbols.has(symbol)) return false
     const quote = exitQuoteMap.get(symbol)
     return !quote || !Number.isFinite(quote.last) || quote.last <= 0
   })
@@ -1228,7 +1313,65 @@ export async function pollIntradayStopLoss(
     if (quote) quoteMap.set(pos.symbol, quote)
   }
   const intradayToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  const missingQuotePositions = positions.filter((pos: any) => !quoteMap.has(pos.symbol))
+  const rawMissingQuotePositions = positions.filter((pos: any) => !quoteMap.has(pos.symbol))
+  const intradayHaltedResult = rawMissingQuotePositions.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: intradayToday,
+      symbols: rawMissingQuotePositions.map((pos: any) => String(pos.symbol)),
+      mode: 'intraday',
+      liveQuotes: quoteMap,
+      reuseIntradayCache: true,
+      refreshIfStale: true,
+    })
+    : {
+      sessionDate: intradayToday,
+      halted: new Map<string, HaltedHoldingRecord>(),
+      confirmedHaltSymbols: new Set<string>(),
+      confirmedHaltMeta: new Map(),
+      blockers: [],
+      cacheHit: false,
+    }
+  const confirmedHaltedMap = intradayHaltedResult.halted
+  const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
+  const haltedQuotePositions = rawMissingQuotePositions.filter((pos: any) => confirmedHaltedSymbols.has(String(pos.symbol)))
+  const missingQuotePositions = rawMissingQuotePositions.filter((pos: any) => !confirmedHaltedSymbols.has(String(pos.symbol)))
+  if (haltedQuotePositions.length > 0) {
+    await Promise.all(haltedQuotePositions.map((pos: any) => recordHaltedHoldingNoOrderEventOnce(env, {
+      tradeDate: intradayToday,
+      symbol: String(pos.symbol),
+      haltedRecord: confirmedHaltedMap.get(String(pos.symbol))!,
+      source: 'poll_intraday_stop_loss',
+      skippedPaths: ['intraday_stop_loss', 'intraday_l4_exit', 'intraday_p9_derisk'],
+    })))
+  }
+  const effectivePriceMap = new Map<string, number>()
+  for (const [symbol, quote] of quoteMap) effectivePriceMap.set(symbol, Number(quote.last))
+  for (const [symbol, record] of confirmedHaltedMap) effectivePriceMap.set(symbol, record.last_close)
+  // Card #208 (r2 F2 / SPEC Appendix #12): on a resumption day when the holding has no live quote yet
+  // and no previous-session close because it was halted yesterday, mark at prior halted last close
+  // for VALUATION / P9 ONLY (do NOT add to confirmedHaltedSymbols or emit halted_holding_no_order).
+  const resumeValuationCandidates = missingQuotePositions
+    .map((pos: any) => String(pos.symbol))
+    .filter((symbol) => !effectivePriceMap.has(symbol) && !intradayHaltedResult.confirmedHaltSymbols.has(symbol))
+  if (resumeValuationCandidates.length > 0) {
+    try {
+      const prevTradingDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, intradayToday)
+      const prevCloses = await batchGetClosingPricesByDomain(env, resumeValuationCandidates, prevTradingDay).catch(() => new Map<string, number>())
+      const noPrevCloseSymbols = resumeValuationCandidates.filter((symbol) => !prevCloses.has(symbol))
+      if (noPrevCloseSymbols.length > 0) {
+        const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
+          previousSession: prevTradingDay,
+          symbols: noPrevCloseSymbols,
+          refreshTradeDate: intradayToday,
+        })
+        for (const [symbol, record] of priorHalted) {
+          effectivePriceMap.set(symbol, record.last_close)
+        }
+      }
+    } catch (error) {
+      console.warn('[StopLoss] resume-day prior-session halted fallback failed (fail-closed):', error)
+    }
+  }
   const recordMissingHoldingQuote = async (pos: any): Promise<void> => {
     const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
     const recent = await paperDomainDatabase(env).prepare(`
@@ -1268,7 +1411,7 @@ export async function pollIntradayStopLoss(
     })
   }
   const atrMap = await batchGetAtrByDomain(env, symbols)
-  if (quoteMap.size === 0) {
+  if (effectivePriceMap.size === 0) {
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
   }
@@ -1294,17 +1437,16 @@ export async function pollIntradayStopLoss(
   let l4CurrentNav: number | null = null
   let intradayDeRiskPlan: PortfolioDeRiskPlan | null = null
   let p9Triggered = false
-  if (quoteMap.size === positions.length) {
+  if (effectivePriceMap.size === positions.length) {
     const account = await paperDomainDatabase(env).prepare(
       'SELECT cash FROM paper_accounts WHERE id=?',
     ).bind(paperAccountId()).first<{ cash: number }>()
     if (!account) throw new Error('paper_account_missing_for_intraday_risk')
     const positionsValue = positions.reduce((sum: number, position: any) => (
-      sum + Number(position.shares ?? 0) * Number(quoteMap.get(position.symbol)?.last ?? 0)
+      sum + Number(position.shares ?? 0) * Number(effectivePriceMap.get(position.symbol) ?? 0)
     ), 0)
     const settlement = await getUnsettledSettlementSummary(paperDomainDatabase(env), paperAccountId())
-    const corporateBounds = await corporateAccountRiskBounds(env, paperAccountId(),
-      new Map([...quoteMap].map(([symbol, quote]) => [symbol, Number(quote.last)])))
+    const corporateBounds = await corporateAccountRiskBounds(env, paperAccountId(), effectivePriceMap)
     const totalPortfolio = computePaperTotalValue({
       settledCash: Number(account.cash ?? 0),
       positionsValue,
@@ -1327,15 +1469,16 @@ export async function pollIntradayStopLoss(
         totalPortfolio,
         targetExposure: effectivePortfolioRisk.targetExposurePct,
         minTradeValue: cfg.position.minPositionValue,
+        lockedSymbols: confirmedHaltedSymbols.size > 0 ? confirmedHaltedSymbols : undefined,
         holdings: positions.map((position: any) => ({
           symbol: String(position.symbol),
           shares: Number(position.shares ?? 0),
-          price: Number(quoteMap.get(position.symbol)?.last ?? 0),
+          price: Number(effectivePriceMap.get(position.symbol) ?? 0),
           weakness: fiveSlotHoldingWeaknessScore({
             symbol: String(position.symbol),
             shares: Number(position.shares ?? 0),
             avgCost: Number(position.avg_cost ?? position.entry_price ?? 0),
-            lastPrice: Number(quoteMap.get(position.symbol)?.last ?? 0),
+            lastPrice: Number(effectivePriceMap.get(position.symbol) ?? 0),
             initialStop: finiteNumber(position.initial_stop),
             trailingStop: finiteNumber(position.trailing_stop),
             highestSinceEntry: finiteNumber(position.highest_since_entry),
@@ -1371,6 +1514,7 @@ export async function pollIntradayStopLoss(
   for (const pos of positions) {
     let holdingStage = 'quote_lookup'
     try {
+    if (confirmedHaltedSymbols.has(String(pos.symbol))) continue
     const quote = quoteMap.get(pos.symbol)
     if (!quote) continue
     const currentPrice = quote.last
@@ -1445,7 +1589,7 @@ export async function pollIntradayStopLoss(
       tradeDate: intradayToday, symbol: pos.symbol,
       shares: Number(pos.shares), originalShares: Number(pos.original_shares),
       currentPrice, l4CurrentNav, applicableL4Plan, riskDecision, positionDecision: decision,
-      positions, prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
+      positions, prices: effectivePriceMap,
       cfg, risk: effectivePortfolioRisk,
       forbiddenBuys: applicableL4Plan?.sealed_execution?.exit_rules[pos.symbol] && !riskDecision && decision.action !== 'full_sell'
         ? await getIntradayForbiddenBuys()
@@ -1593,7 +1737,7 @@ export async function pollIntradayStopLoss(
         applicableL4Plan,
         decision,
         positions,
-        prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
+        prices: effectivePriceMap,
         cfg,
         risk: effectivePortfolioRisk,
         forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan) : undefined,
@@ -1764,7 +1908,7 @@ export async function pollIntradayStopLoss(
         applicableL4Plan,
         decision,
         positions,
-        prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
+        prices: effectivePriceMap,
         cfg,
         risk: effectivePortfolioRisk,
         forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan) : undefined,

@@ -1,0 +1,5040 @@
+{
+  "schema_version": "stockvision-cloudsql-x2-domain-writer-inventory-v1",
+  "domain": "market",
+  "spec_ref": "output/cloudsql-stage2-3-plan-799-20261221/SPEC.md",
+  "scan_roots": [
+    "worker/src",
+    "ml-controller",
+    "ml-service",
+    "scripts",
+    "tools",
+    "shioaji-research",
+    "worker/scripts"
+  ],
+  "table_count": 51,
+  "summary": {
+    "static_writes_total": 109,
+    "static_writes_domain_db": 107,
+    "static_files_domain_db": 38,
+    "dynamic_writes_total": 74,
+    "dynamic_writes_domain_db": 8,
+    "dynamic_unresolved_count": 0,
+    "written_domain_tables_count": 51,
+    "unwritten_domain_tables_count": 0,
+    "retention_write_sites_count": 5,
+    "multi_row_idless_rowid_alias_count": 6
+  },
+  "sql_feature_summary": {
+    "glob_or_like": 5,
+    "insert_or_ignore": 9,
+    "insert_or_replace": 3,
+    "insert_select": 5,
+    "json_funcs": 7,
+    "multi_row_values": 3,
+    "on_conflict": 47,
+    "returning": 1,
+    "rowid_predicate": 4,
+    "scalar_max_min_ifnull": 2,
+    "server_clock": 21,
+    "with_cte": 1
+  },
+  "written_domain_tables": [
+    "canonical_broker_flow_daily",
+    "canonical_broker_rank_daily",
+    "canonical_chip_daily",
+    "canonical_fundamental_features",
+    "canonical_futures_daily",
+    "canonical_institutional_amount_daily",
+    "canonical_lineage_runs",
+    "canonical_market_daily",
+    "canonical_market_index_daily",
+    "canonical_market_summary_daily",
+    "canonical_regime_context_daily",
+    "canonical_revenue_monthly",
+    "canonical_revenue_observations_v2",
+    "canonical_trading_restrictions",
+    "chip_data",
+    "concept_buzz",
+    "data_domain_cutover_probe_canary",
+    "external_evidence_items",
+    "factor_scores",
+    "financials",
+    "finlab_source_sessions_v1",
+    "finlab_taxonomy_tags",
+    "intraday_minute_bars",
+    "margin_data",
+    "market_breadth",
+    "market_regime_factor_packets",
+    "market_regime_state_history_v1",
+    "market_regime_state_revisions_v1",
+    "market_retention_releases_v1",
+    "market_trading_sessions",
+    "monthly_revenue",
+    "news",
+    "screener_momentum_snapshots",
+    "screener_selection_history",
+    "sector_flow",
+    "sector_flow_pit_generations_v1",
+    "sector_flow_stocks",
+    "sector_heat",
+    "sector_leaders",
+    "sector_taxonomy_membership_snapshots_v1",
+    "sector_taxonomy_snapshot_runs_v1",
+    "shareholding",
+    "source_quality_metrics",
+    "stock_prices",
+    "stock_profiles",
+    "stock_tags",
+    "stock_theme_features",
+    "stock_trading_restrictions",
+    "technical_indicators",
+    "theme_signals",
+    "us_market_signals"
+  ],
+  "unwritten_domain_tables": [],
+  "static_writers": [
+    {
+      "file": "ml-controller/scripts/repair_training_price_gaps.py",
+      "line": 45,
+      "verb": "INSERT INTO",
+      "table": "stock_prices",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "line": 2875,
+      "verb": "DELETE FROM",
+      "table": "finlab_taxonomy_tags",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "line": 2958,
+      "verb": "INSERT INTO",
+      "table": "source_quality_metrics",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "json_funcs"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "line": 3013,
+      "verb": "UPDATE",
+      "table": "source_quality_metrics",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "json_funcs"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "line": 3019,
+      "verb": "UPDATE",
+      "table": "source_quality_metrics",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "json_funcs"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "line": 3031,
+      "verb": "DELETE FROM",
+      "table": "finlab_taxonomy_tags",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "glob_or_like"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "line": 3037,
+      "verb": "DELETE FROM",
+      "table": "finlab_taxonomy_tags",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "glob_or_like"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "line": 3894,
+      "verb": "UPDATE",
+      "table": "canonical_market_daily",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "json_funcs"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_pit_history.py",
+      "line": 50,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "sector_flow_pit_generations_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "line": 417,
+      "verb": "INSERT INTO",
+      "table": "sector_taxonomy_snapshot_runs_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "line": 480,
+      "verb": "INSERT INTO",
+      "table": "sector_taxonomy_snapshot_runs_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "line": 500,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "sector_taxonomy_membership_snapshots_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "line": 537,
+      "verb": "UPDATE",
+      "table": "sector_taxonomy_snapshot_runs_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "line": 547,
+      "verb": "UPDATE",
+      "table": "sector_taxonomy_snapshot_runs_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "line": 814,
+      "verb": "DELETE FROM",
+      "table": "sector_flow_stocks",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "scalar_max_min_ifnull"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "line": 831,
+      "verb": "INSERT INTO",
+      "table": "sector_flow_stocks",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "line": 1009,
+      "verb": "DELETE FROM",
+      "table": "sector_flow",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "line": 1027,
+      "verb": "INSERT INTO",
+      "table": "sector_flow",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "scripts/backfill.ts",
+      "line": 291,
+      "verb": "INSERT INTO",
+      "table": "stock_prices",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "scripts/backfill.ts",
+      "line": 320,
+      "verb": "INSERT OR REPLACE INTO",
+      "table": "technical_indicators",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_replace"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "scripts/backfill.ts",
+      "line": 357,
+      "verb": "INSERT OR REPLACE INTO",
+      "table": "chip_data",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_replace"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/canonical_adj_repair.py",
+      "line": 96,
+      "verb": "UPDATE",
+      "table": "canonical_market_daily",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "json_funcs"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/canonical_adj_repair.py",
+      "line": 113,
+      "verb": "UPDATE",
+      "table": "stock_prices",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/d1/backfill_momentum_pool_definition.py",
+      "line": 25,
+      "verb": "UPDATE",
+      "table": "screener_momentum_snapshots",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/d1/backfill_momentum_pool_definition.py",
+      "line": 84,
+      "verb": "UPDATE",
+      "table": "screener_momentum_snapshots",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/d1/backfill_us_session_date.py",
+      "line": 123,
+      "verb": "UPDATE",
+      "table": "us_market_signals",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "json_funcs"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_macro_context_snapshot.py",
+      "line": 167,
+      "verb": "INSERT INTO",
+      "table": "source_quality_metrics",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_macro_context_snapshot.py",
+      "line": 196,
+      "verb": "INSERT INTO",
+      "table": "canonical_regime_context_daily",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "line": 160,
+      "verb": "INSERT INTO",
+      "table": "stock_prices",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "line": 169,
+      "verb": "INSERT INTO",
+      "table": "canonical_market_daily",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "line": 207,
+      "verb": "INSERT INTO",
+      "table": "stock_prices",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_paper_benchmark_backfill.py",
+      "line": 232,
+      "verb": "INSERT INTO",
+      "table": "canonical_market_daily",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_rights_adjustment.py",
+      "line": 508,
+      "verb": "INSERT INTO",
+      "table": "canonical_market_daily",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": false,
+      "non_domain_reason": "local_sqlite_memory_only: local replay verification on sqlite3.connect(':memory:') (tools/finlab_rights_adjustment.py:496,508)",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_rights_adjustment.py",
+      "line": 510,
+      "verb": "INSERT INTO",
+      "table": "stock_prices",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": false,
+      "non_domain_reason": "local_sqlite_memory_only: local replay verification on sqlite3.connect(':memory:') (tools/finlab_rights_adjustment.py:496,510)",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "line": 3958,
+      "verb": "INSERT INTO",
+      "table": "source_quality_metrics",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "line": 4359,
+      "verb": "INSERT INTO",
+      "table": "canonical_trading_restrictions",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "line": 4389,
+      "verb": "INSERT INTO",
+      "table": "source_quality_metrics",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "line": 4435,
+      "verb": "DELETE FROM",
+      "table": "canonical_trading_restrictions",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "line": 4458,
+      "verb": "INSERT INTO",
+      "table": "external_evidence_items",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": true
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "line": 4505,
+      "verb": "INSERT INTO",
+      "table": "external_evidence_items",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": true
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "line": 4866,
+      "verb": "UPDATE",
+      "table": "stock_prices",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/materialize_external_evidence_once.py",
+      "line": 648,
+      "verb": "INSERT INTO",
+      "table": "external_evidence_items",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "modal_direct_rest"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": true
+    },
+    {
+      "file": "tools/materialize_external_evidence_once.py",
+      "line": 685,
+      "verb": "INSERT INTO",
+      "table": "theme_signals",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "modal_direct_rest"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values",
+        "on_conflict"
+      ],
+      "insert_shape": "dynamic_multi_values",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": true
+    },
+    {
+      "file": "tools/materialize_external_evidence_once.py",
+      "line": 718,
+      "verb": "INSERT INTO",
+      "table": "stock_theme_features",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "modal_direct_rest"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values",
+        "on_conflict"
+      ],
+      "insert_shape": "dynamic_multi_values",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": true
+    },
+    {
+      "file": "tools/materialize_external_evidence_once.py",
+      "line": 776,
+      "verb": "INSERT INTO",
+      "table": "source_quality_metrics",
+      "context": "T1",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "modal_direct_rest"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/plan_l4_canonical_session_repair.py",
+      "line": 51,
+      "verb": "INSERT INTO",
+      "table": "stock_prices",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 229,
+      "verb": "DELETE FROM",
+      "table": "sector_taxonomy_membership_snapshots_v1",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "rowid_predicate"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 236,
+      "verb": "DELETE FROM",
+      "table": "sector_taxonomy_membership_snapshots_v1",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "rowid_predicate"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 330,
+      "verb": "DELETE FROM",
+      "table": "sector_flow",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 347,
+      "verb": "DELETE FROM",
+      "table": "stock_tags",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 349,
+      "verb": "DELETE FROM",
+      "table": "sector_taxonomy_membership_snapshots_v1",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 352,
+      "verb": "DELETE FROM",
+      "table": "sector_taxonomy_snapshot_runs_v1",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 355,
+      "verb": "DELETE FROM",
+      "table": "finlab_taxonomy_tags",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 364,
+      "verb": "UPDATE",
+      "table": "stock_profiles",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 367,
+      "verb": "DELETE FROM",
+      "table": "sector_flow",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 369,
+      "verb": "DELETE FROM",
+      "table": "sector_flow_stocks",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "line": 459,
+      "verb": "DELETE FROM",
+      "table": "finlab_taxonomy_tags",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "rowid_predicate"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 226,
+      "verb": "INSERT INTO",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 237,
+      "verb": "UPDATE",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 242,
+      "verb": "UPDATE",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 254,
+      "verb": "DELETE FROM",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 287,
+      "verb": "DELETE FROM",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/indicatorSessionPrerequisite.ts",
+      "line": 16,
+      "verb": "INSERT INTO",
+      "table": "market_trading_sessions",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/learningReleasedDateFloor.ts",
+      "line": 89,
+      "verb": "INSERT INTO",
+      "table": "market_retention_releases_v1",
+      "context": "W1+AS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": true,
+      "retention_reason": "D1 market retention released-date floor marker (market_retention_releases_v1)",
+      "sql_features": [
+        "insert_select"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "line": 111,
+      "verb": "INSERT OR REPLACE INTO",
+      "table": "factor_scores",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_replace",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "line": 325,
+      "verb": "DELETE FROM",
+      "table": "intraday_minute_bars",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "line": 484,
+      "verb": "INSERT INTO",
+      "table": "shareholding",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/marketRegimeFactorPacket.ts",
+      "line": 571,
+      "verb": "INSERT INTO",
+      "table": "market_regime_factor_packets",
+      "context": "W1+PS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/marketRegimeState.ts",
+      "line": 253,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "market_regime_state_history_v1",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/marketRegimeState.ts",
+      "line": 257,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "market_regime_state_revisions_v1",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/marketRiskMaterialization.ts",
+      "line": 118,
+      "verb": "UPDATE",
+      "table": "market_breadth",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "line": 3252,
+      "verb": "INSERT INTO",
+      "table": "sector_heat",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "line": 5584,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "screener_selection_history",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/momentumZone.ts",
+      "line": 215,
+      "verb": "INSERT INTO",
+      "table": "screener_momentum_snapshots",
+      "context": "W1+PS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/news.ts",
+      "line": 185,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "news",
+      "context": "W1+P",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/officialMarketSummaryRefresh.ts",
+      "line": 301,
+      "verb": "INSERT INTO",
+      "table": "canonical_market_summary_daily",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/priceHorizonProjection.ts",
+      "line": 348,
+      "verb": "INSERT INTO",
+      "table": "market_breadth",
+      "context": "W1+AST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/priceHorizonProjection.ts",
+      "line": 760,
+      "verb": "INSERT INTO",
+      "table": "market_trading_sessions",
+      "context": "W1+AST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/pttBuzz.ts",
+      "line": 203,
+      "verb": "INSERT INTO",
+      "table": "concept_buzz",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/s12RuntimeBars.ts",
+      "line": 331,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "intraday_minute_bars",
+      "context": "W1+PT",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/sectorCorrelation.ts",
+      "line": 87,
+      "verb": "DELETE FROM",
+      "table": "sector_leaders",
+      "context": "W1+AS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/sectorCorrelation.ts",
+      "line": 90,
+      "verb": "INSERT INTO",
+      "table": "sector_leaders",
+      "context": "W1+AS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/technicalIndicators.ts",
+      "line": 487,
+      "verb": "INSERT INTO",
+      "table": "technical_indicators",
+      "context": "W1+AS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/timeverse.ts",
+      "line": 173,
+      "verb": "INSERT INTO",
+      "table": "stock_profiles",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "line": 507,
+      "verb": "UPDATE",
+      "table": "canonical_trading_restrictions",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "line": 516,
+      "verb": "UPDATE",
+      "table": "canonical_trading_restrictions",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "line": 550,
+      "verb": "INSERT INTO",
+      "table": "canonical_trading_restrictions",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "line": 581,
+      "verb": "UPDATE",
+      "table": "canonical_trading_restrictions",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "line": 594,
+      "verb": "UPDATE",
+      "table": "canonical_trading_restrictions",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/twNewsIngest.ts",
+      "line": 247,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "news",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/twseApi.ts",
+      "line": 895,
+      "verb": "INSERT INTO",
+      "table": "chip_data",
+      "context": "W1+PS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/twseApi.ts",
+      "line": 931,
+      "verb": "INSERT INTO",
+      "table": "canonical_chip_daily",
+      "context": "W1+PS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/twseApi.ts",
+      "line": 973,
+      "verb": "INSERT INTO",
+      "table": "margin_data",
+      "context": "W1+PS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/twseApi.ts",
+      "line": 1352,
+      "verb": "INSERT INTO",
+      "table": "stock_prices",
+      "context": "W1+PS",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 1578,
+      "verb": "INSERT INTO",
+      "table": "stock_prices",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 1596,
+      "verb": "INSERT INTO",
+      "table": "chip_data",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 1631,
+      "verb": "INSERT INTO",
+      "table": "margin_data",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 1705,
+      "verb": "INSERT INTO",
+      "table": "market_breadth",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 1751,
+      "verb": "INSERT INTO",
+      "table": "monthly_revenue",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 1800,
+      "verb": "INSERT INTO",
+      "table": "financials",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "glob_or_like",
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 4012,
+      "verb": "INSERT INTO",
+      "table": "market_breadth",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 4096,
+      "verb": "UPDATE",
+      "table": "financials",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "glob_or_like"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 4101,
+      "verb": "INSERT INTO",
+      "table": "financials",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "glob_or_like",
+        "insert_select"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": true
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 4145,
+      "verb": "INSERT INTO",
+      "table": "monthly_revenue",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "line": 4184,
+      "verb": "INSERT INTO",
+      "table": "financials",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/usLeading.ts",
+      "line": 252,
+      "verb": "INSERT INTO",
+      "table": "us_market_signals",
+      "context": "W1+P",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/v41DataRuntime.ts",
+      "line": 264,
+      "verb": "INSERT INTO",
+      "table": "theme_signals",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/v41DataRuntime.ts",
+      "line": 298,
+      "verb": "INSERT INTO",
+      "table": "stock_theme_features",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/routes/stocks.ts",
+      "line": 393,
+      "verb": "INSERT INTO",
+      "table": "stock_prices",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    }
+  ],
+  "dynamic_writers": [
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1463,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1489,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1508,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1539,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1554,
+      "verb": "INSERT INTO",
+      "expr": "{quoted_table}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1560,
+      "verb": "INSERT INTO",
+      "expr": "{quoted_table}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1588,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1605,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1628,
+      "verb": "UPDATE",
+      "expr": "{quoted_table}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "returning"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1664,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1674,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1692,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1712,
+      "verb": "DELETE FROM",
+      "expr": "{quoted_table}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "returning",
+        "scalar_max_min_ifnull"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1750,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1760,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1777,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1870,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values",
+        "on_conflict",
+        "returning"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1979,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 2006,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 2042,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 2059,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 679,
+      "verb": "INSERT INTO",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 685,
+      "verb": "INSERT INTO",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 712,
+      "verb": "DELETE FROM",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 797,
+      "verb": "INSERT INTO",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 899,
+      "verb": "UPDATE",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/outbox.py",
+      "line": 920,
+      "verb": "DELETE FROM",
+      "expr": "{schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/parity.py",
+      "line": 3460,
+      "verb": "INSERT INTO",
+      "expr": "{tbl}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/parity.py",
+      "line": 3541,
+      "verb": "INSERT INTO",
+      "expr": "{tbl}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1814,
+      "verb": "DELETE FROM",
+      "expr": "{qual_tbl}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1965,
+      "verb": "INSERT INTO",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 2119,
+      "verb": "DELETE FROM",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 2143,
+      "verb": "INSERT INTO",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 2212,
+      "verb": "INSERT INTO",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 2370,
+      "verb": "DELETE FROM",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
+      "line": 115,
+      "verb": "INSERT INTO",
+      "expr": "{table}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:research_trial_ledger_backfill_tool",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "glob_or_like",
+        "insert_select"
+      ],
+      "evidence": "ml-controller/scripts/backfill_research_trial_ledger.py:18,112,115 -> ml-controller/services/research_trial_ledger.py:10-11 (TABLES)"
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "line": 2810,
+      "verb": "INSERT INTO",
+      "expr": "{table}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "canonical_broker_flow_daily",
+        "canonical_broker_rank_daily",
+        "canonical_chip_daily",
+        "canonical_fundamental_features",
+        "canonical_futures_daily",
+        "canonical_institutional_amount_daily",
+        "canonical_lineage_runs",
+        "canonical_market_daily",
+        "canonical_market_index_daily",
+        "canonical_market_summary_daily",
+        "canonical_regime_context_daily",
+        "canonical_revenue_monthly",
+        "canonical_revenue_observations_v2",
+        "finlab_source_sessions_v1",
+        "finlab_taxonomy_tags",
+        "source_quality_metrics"
+      ],
+      "resolution_category": "finlab_canonical_materializer",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "scalar_max_min_ifnull"
+      ],
+      "evidence": "ml-controller/services/finlab_canonical_materializer.py:2810,3168-3735 (emits D1 upsert statements for 16 market canonical tables, core.stocks, and ops.data_source_inventory / ops.finlab_materialization_manifest; executed via controller_proxy with modal_direct_rest(fallback))"
+    },
+    {
+      "file": "ml-controller/services/native_paper_bootstrap.py",
+      "line": 131,
+      "verb": "INSERT INTO",
+      "expr": "<concat>",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:local_sqlite_only",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/services/native_paper_bootstrap.py:118-132 (private sqlite3.connect(':memory:') only)"
+    },
+    {
+      "file": "ml-controller/services/oof_hot_archive.py",
+      "line": 313,
+      "verb": "DELETE FROM",
+      "expr": "{table}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_retention_delete",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Superseded OOF cohort hot-row deletion after GCS archive verification",
+      "sql_features": [
+        "rowid_predicate"
+      ],
+      "evidence": "ml-controller/services/oof_hot_archive.py:20-24,275-294 (ARCHIVE_TABLES)"
+    },
+    {
+      "file": "ml-controller/services/paired_native_prestart.py",
+      "line": 257,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_native_prestart.py:14,257"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_cold.py",
+      "line": 446,
+      "verb": "INSERT INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Paired NAV cold object receipt written during cold archival",
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/services/paired_nav_cold.py:22,446"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_lifecycle.py",
+      "line": 192,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_nav_lifecycle.py:13,192"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_orphan_archive.py",
+      "line": 63,
+      "verb": "INSERT INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Paired NAV orphan archive receipt written before frozen-parts DELETE",
+      "sql_features": [],
+      "evidence": "ml-controller/services/paired_nav_orphan_archive.py:15,63"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_review_store.py",
+      "line": 99,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{RECORDS}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_nav_review_store.py:21,99"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_review_store.py",
+      "line": 101,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{PARTS}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_nav_review_store.py:22,101"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_unobserved.py",
+      "line": 84,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_nav_unobserved.py:15,84"
+    },
+    {
+      "file": "ml-controller/services/r33_monthly_lifecycle.py",
+      "line": 627,
+      "verb": "INSERT INTO",
+      "expr": "{SELECTION_TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/services/r33_monthly_lifecycle.py:474,566"
+    },
+    {
+      "file": "ml-controller/services/research_trial_ledger.py",
+      "line": 51,
+      "verb": "INSERT INTO",
+      "expr": "{table}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:research_trial_ledger",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/services/research_trial_ledger.py:10-11,51 (TABLES)"
+    },
+    {
+      "file": "ml-controller/services/retention_archive.py",
+      "line": 88,
+      "verb": "INSERT INTO",
+      "expr": "{_ident(table)}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:local_sqlite_only",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "rowid_predicate"
+      ],
+      "evidence": "ml-controller/services/retention_archive.py:88,256 (local sqlite3 archive reader/verifier)"
+    },
+    {
+      "file": "ml-controller/services/retention_archive.py",
+      "line": 256,
+      "verb": "INSERT INTO",
+      "expr": "{_ident(table)}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:local_sqlite_only",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "rowid_predicate"
+      ],
+      "evidence": "ml-controller/services/retention_archive.py:88,256 (local sqlite3 archive reader/verifier)"
+    },
+    {
+      "file": "tools/d1/legacy_control_plane_copy.py",
+      "line": 116,
+      "verb": "DELETE FROM",
+      "expr": "{table}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_control_plane_copy_tool",
+      "is_retention": false,
+      "is_retired_migration_helper": true,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "tools/d1/legacy_control_plane_copy.py:40-50,116 (operator cutover copy tool between frozen legacy DB and OPS_DB for 9 control-plane tables)"
+    },
+    {
+      "file": "tools/d1/legacy_control_plane_copy.py",
+      "line": 120,
+      "verb": "INSERT INTO",
+      "expr": "{table}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_control_plane_copy_tool",
+      "is_retention": false,
+      "is_retired_migration_helper": true,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "tools/d1/legacy_control_plane_copy.py:40-50,120 (operator cutover copy tool between frozen legacy DB and OPS_DB for 9 control-plane tables)"
+    },
+    {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "line": 929,
+      "verb": "DELETE FROM",
+      "expr": "{TABLE}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "canonical_regime_context_daily"
+      ],
+      "resolution_category": "market_retention_sql_generator_tool",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "MK-4 offline SQL generator for market.canonical_regime_context_daily out-of-scope prune",
+      "sql_features": [],
+      "evidence": "tools/d1/mk4_large_trader_prune.py:929 (TABLE = 'canonical_regime_context_daily')"
+    },
+    {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "line": 1054,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{TABLE}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "canonical_regime_context_daily"
+      ],
+      "resolution_category": "market_retention_sql_generator_tool",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "MK-4 rollback SQL generator restoring market.canonical_regime_context_daily",
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "tools/d1/mk4_large_trader_prune.py:1054 (TABLE = 'canonical_regime_context_daily')"
+    },
+    {
+      "file": "tools/finlab_rights_adjustment.py",
+      "line": 449,
+      "verb": "UPDATE",
+      "expr": "{table}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "canonical_market_daily",
+        "stock_prices"
+      ],
+      "resolution_category": "market_sql_generator_tool",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "tools/finlab_rights_adjustment.py:420-450 (offline SQL file generator for market.canonical_market_daily and market.stock_prices)"
+    },
+    {
+      "file": "worker/src/lib/artifactLifecycle.ts",
+      "line": 598,
+      "verb": "UPDATE",
+      "expr": "${row.target_table}",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_artifact_scrub",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Ops D1 scrub queue drain (executes strictly on opsDb)",
+      "sql_features": [],
+      "evidence": "worker/src/lib/artifactLifecycle.ts:531-538,544,597-614 (executes strictly on opsDb; ops tables in SCRUB_TARGETS: screener_funnel_runs, screener_funnel_items)"
+    },
+    {
+      "file": "worker/src/lib/auditJsonArchive.ts",
+      "line": 785,
+      "verb": "UPDATE",
+      "expr": "${target.table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:retention_audit_json_scrub",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "D1 JSON blob scrub to R2 pointer across AUDIT_JSON_TARGETS",
+      "sql_features": [
+        "json_funcs",
+        "with_cte"
+      ],
+      "evidence": "worker/src/lib/auditJsonArchive.ts:148-340,784 (AUDIT_JSON_TARGETS: learning.strategy_decision_log, ops.screener_funnel_items, paper.paper_execution_events/pending_buy_items/pending_buy_filter_audit, core.daily_recommendations)"
+    },
+    {
+      "file": "worker/src/lib/dataDomainShadowBackfill.ts",
+      "line": 198,
+      "verb": "INSERT INTO",
+      "expr": "${identifier(table)}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "canonical_broker_flow_daily",
+        "canonical_broker_rank_daily",
+        "canonical_chip_daily",
+        "canonical_fundamental_features",
+        "canonical_futures_daily",
+        "canonical_institutional_amount_daily",
+        "canonical_market_daily",
+        "canonical_market_index_daily",
+        "canonical_market_summary_daily",
+        "canonical_regime_context_daily",
+        "canonical_revenue_monthly",
+        "canonical_trading_restrictions",
+        "chip_data",
+        "concept_buzz",
+        "external_evidence_items",
+        "factor_scores",
+        "financials",
+        "finlab_taxonomy_tags",
+        "intraday_minute_bars",
+        "margin_data",
+        "market_breadth",
+        "market_regime_factor_packets",
+        "market_trading_sessions",
+        "monthly_revenue",
+        "news",
+        "screener_momentum_snapshots",
+        "screener_selection_history",
+        "sector_flow",
+        "sector_flow_stocks",
+        "sector_heat",
+        "sector_leaders",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1",
+        "shareholding",
+        "source_quality_metrics",
+        "stock_prices",
+        "stock_profiles",
+        "stock_theme_features",
+        "stock_trading_restrictions",
+        "technical_indicators",
+        "theme_signals",
+        "us_market_signals"
+      ],
+      "resolution_category": "retired_shadow_backfill",
+      "is_retention": false,
+      "is_retired_migration_helper": true,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values",
+        "on_conflict"
+      ],
+      "evidence": "worker/src/lib/dataDomainShadowBackfill.ts:50-51,185-206; worker/src/lib/dataDomainRegistry.ts:498-504 (retired migration-era legacy->domain shadow backfill helper)"
+    },
+    {
+      "file": "worker/src/lib/dataDomainShadowBackfill.ts",
+      "line": 423,
+      "verb": "DELETE FROM",
+      "expr": "${identifier(table)}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "canonical_broker_flow_daily",
+        "canonical_broker_rank_daily",
+        "canonical_chip_daily",
+        "canonical_fundamental_features",
+        "canonical_futures_daily",
+        "canonical_institutional_amount_daily",
+        "canonical_market_daily",
+        "canonical_market_index_daily",
+        "canonical_market_summary_daily",
+        "canonical_regime_context_daily",
+        "canonical_revenue_monthly",
+        "canonical_trading_restrictions",
+        "chip_data",
+        "concept_buzz",
+        "external_evidence_items",
+        "factor_scores",
+        "financials",
+        "finlab_taxonomy_tags",
+        "intraday_minute_bars",
+        "margin_data",
+        "market_breadth",
+        "market_regime_factor_packets",
+        "market_trading_sessions",
+        "monthly_revenue",
+        "news",
+        "screener_momentum_snapshots",
+        "screener_selection_history",
+        "sector_flow",
+        "sector_flow_stocks",
+        "sector_heat",
+        "sector_leaders",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1",
+        "shareholding",
+        "source_quality_metrics",
+        "stock_prices",
+        "stock_profiles",
+        "stock_theme_features",
+        "stock_trading_restrictions",
+        "technical_indicators",
+        "theme_signals",
+        "us_market_signals"
+      ],
+      "resolution_category": "retired_shadow_backfill",
+      "is_retention": false,
+      "is_retired_migration_helper": true,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/dataDomainShadowBackfill.ts:50-51,411-430; worker/src/lib/dataDomainRegistry.ts:498-504 (retired migration-era shadow backfill stale-row prune)"
+    },
+    {
+      "file": "worker/src/lib/datasetSnapshots.ts",
+      "line": 568,
+      "verb": "DELETE FROM",
+      "expr": "${spec.table}",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:dry_run_string_only",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/datasetSnapshots.ts:567-568 (pure dry_run report field `delete_sql`, never executed against any D1 database)"
+    },
+    {
+      "file": "worker/src/lib/legacyHotDataRetirement.ts",
+      "line": 88,
+      "verb": "DELETE FROM",
+      "expr": "${table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:legacy_db_only",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Frozen legacy stockvision-db hot-row retirement (never touches any domain DB)",
+      "sql_features": [],
+      "evidence": "worker/src/lib/legacyHotDataRetirement.ts:30-40,78-142 (executes strictly on frozen legacy DB)"
+    },
+    {
+      "file": "worker/src/lib/legacyHotDataRetirement.ts",
+      "line": 135,
+      "verb": "DELETE FROM",
+      "expr": "${table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:legacy_db_only",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Frozen legacy stockvision-db hot-row retirement (never touches any domain DB)",
+      "sql_features": [],
+      "evidence": "worker/src/lib/legacyHotDataRetirement.ts:30-40,78-142 (executes strictly on frozen legacy DB)"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 58,
+      "verb": "INSERT INTO",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select",
+        "on_conflict",
+        "returning",
+        "scalar_max_min_ifnull"
+      ],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,58 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 80,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "${TRANSITIONS}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "worker/src/lib/opsChainStageState.ts:42,80 (TRANSITIONS = 'ops_chain_stage_transitions_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 83,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 87,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 92,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 94,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 101,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 103,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,103 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 108,
+      "verb": "DELETE FROM",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_retention_delete",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Per-chain rolling retention prune on ops_chain_stage_state_v1",
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,105-108 (retainState DELETE)"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 110,
+      "verb": "DELETE FROM",
+      "expr": "${TRANSITIONS}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_retention_delete",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Per-chain rolling retention prune on ops_chain_stage_transitions_v1",
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:42,105-110 (retainTransitions DELETE)"
+    },
+    {
+      "file": "worker/src/lib/retentionExactRows.ts",
+      "line": 47,
+      "verb": "DELETE FROM",
+      "expr": "${table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "canonical_broker_rank_daily",
+        "canonical_fundamental_features",
+        "canonical_futures_daily",
+        "canonical_institutional_amount_daily",
+        "canonical_regime_context_daily",
+        "chip_data",
+        "margin_data",
+        "market_trading_sessions",
+        "sector_flow",
+        "sector_flow_stocks",
+        "stock_prices",
+        "stock_theme_features",
+        "technical_indicators",
+        "theme_signals"
+      ],
+      "resolution_category": "retention_exact_delete",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Primary D1 hot-window exact retention DELETE engine across gated domain datasets",
+      "sql_features": [
+        "json_funcs",
+        "returning",
+        "rowid_predicate",
+        "with_cte"
+      ],
+      "evidence": "worker/src/lib/retentionExactRows.ts:9-54; worker/src/lib/retentionSourceRelease.ts:63,85; worker/src/lib/retentionArchiveOnly.ts:146-327; worker/src/lib/retentionLearningDrainGates.ts:77-283"
+    },
+    {
+      "file": "worker/src/lib/retentionSourceRelease.ts",
+      "line": 93,
+      "verb": "INSERT INTO",
+      "expr": "${table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "market_retention_releases_v1"
+      ],
+      "resolution_category": "retention_release_receipt",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "D1 retention release receipt row in <domain>_retention_releases_v1",
+      "sql_features": [],
+      "evidence": "worker/src/lib/retentionSourceRelease.ts:13-17,54,86 (sourceReleaseTable(domain) === `${domain}_retention_releases_v1` for all 7 domains)"
+    }
+  ],
+  "retention_writers": [
+    {
+      "kind": "static",
+      "file": "worker/src/lib/learningReleasedDateFloor.ts",
+      "line": 89,
+      "verb": "INSERT INTO",
+      "tables": [
+        "market_retention_releases_v1"
+      ],
+      "reason": "D1 market retention released-date floor marker (market_retention_releases_v1)"
+    },
+    {
+      "kind": "dynamic",
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "line": 929,
+      "verb": "DELETE FROM",
+      "expr": "{TABLE}",
+      "tables": [
+        "canonical_regime_context_daily"
+      ],
+      "reason": "MK-4 offline SQL generator for market.canonical_regime_context_daily out-of-scope prune"
+    },
+    {
+      "kind": "dynamic",
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "line": 1054,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{TABLE}",
+      "tables": [
+        "canonical_regime_context_daily"
+      ],
+      "reason": "MK-4 rollback SQL generator restoring market.canonical_regime_context_daily"
+    },
+    {
+      "kind": "dynamic",
+      "file": "worker/src/lib/retentionExactRows.ts",
+      "line": 47,
+      "verb": "DELETE FROM",
+      "expr": "${table}",
+      "tables": [
+        "canonical_broker_rank_daily",
+        "canonical_fundamental_features",
+        "canonical_futures_daily",
+        "canonical_institutional_amount_daily",
+        "canonical_regime_context_daily",
+        "chip_data",
+        "margin_data",
+        "market_trading_sessions",
+        "sector_flow",
+        "sector_flow_stocks",
+        "stock_prices",
+        "stock_theme_features",
+        "technical_indicators",
+        "theme_signals"
+      ],
+      "reason": "Primary D1 hot-window exact retention DELETE engine across gated domain datasets"
+    },
+    {
+      "kind": "dynamic",
+      "file": "worker/src/lib/retentionSourceRelease.ts",
+      "line": 93,
+      "verb": "INSERT INTO",
+      "expr": "${table}",
+      "tables": [
+        "market_retention_releases_v1"
+      ],
+      "reason": "D1 retention release receipt row in <domain>_retention_releases_v1"
+    }
+  ],
+  "process_table_lists": {
+    "worker": {
+      "entrypoint": "worker/src/index.ts",
+      "runtime": "worker",
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "context": "W1",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "canonical_broker_flow_daily",
+        "canonical_broker_rank_daily",
+        "canonical_chip_daily",
+        "canonical_fundamental_features",
+        "canonical_futures_daily",
+        "canonical_institutional_amount_daily",
+        "canonical_market_daily",
+        "canonical_market_index_daily",
+        "canonical_market_summary_daily",
+        "canonical_regime_context_daily",
+        "canonical_revenue_monthly",
+        "canonical_trading_restrictions",
+        "chip_data",
+        "concept_buzz",
+        "data_domain_cutover_probe_canary",
+        "external_evidence_items",
+        "factor_scores",
+        "financials",
+        "finlab_taxonomy_tags",
+        "intraday_minute_bars",
+        "margin_data",
+        "market_breadth",
+        "market_regime_factor_packets",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
+        "market_retention_releases_v1",
+        "market_trading_sessions",
+        "monthly_revenue",
+        "news",
+        "screener_momentum_snapshots",
+        "screener_selection_history",
+        "sector_flow",
+        "sector_flow_stocks",
+        "sector_heat",
+        "sector_leaders",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1",
+        "shareholding",
+        "source_quality_metrics",
+        "stock_prices",
+        "stock_profiles",
+        "stock_theme_features",
+        "stock_trading_restrictions",
+        "technical_indicators",
+        "theme_signals",
+        "us_market_signals"
+      ]
+    },
+    "monitoring_worker": {
+      "entrypoint": "worker/src/monitoring/index.ts",
+      "runtime": "monitoring_worker",
+      "d1_execution_path": [],
+      "context": "W2",
+      "runtime_domain_writes_possible": false,
+      "runtime_reason": "worker/src/monitoring/env.ts:50-59 wraps all 7 domain bindings in readOnlyD1.ts (SELECT/WITH/EXPLAIN only)",
+      "tables": []
+    },
+    "node:screener": {
+      "entrypoint": "worker/src/node-runner/screenerJobMain.ts",
+      "runtime": "node_runner",
+      "d1_execution_path": [
+        "node_runner"
+      ],
+      "context": "W3",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "canonical_chip_daily",
+        "canonical_trading_restrictions",
+        "chip_data",
+        "concept_buzz",
+        "margin_data",
+        "market_breadth",
+        "market_regime_factor_packets",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
+        "market_retention_releases_v1",
+        "market_trading_sessions",
+        "screener_momentum_snapshots",
+        "screener_selection_history",
+        "sector_heat",
+        "sector_leaders",
+        "stock_prices",
+        "stock_theme_features",
+        "technical_indicators",
+        "theme_signals"
+      ]
+    },
+    "node:s12": {
+      "entrypoint": "worker/src/node-runner/s12StructureBatchJobMain.ts",
+      "runtime": "node_runner",
+      "d1_execution_path": [
+        "node_runner"
+      ],
+      "context": "W3",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "canonical_trading_restrictions",
+        "intraday_minute_bars",
+        "market_breadth",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
+        "market_trading_sessions"
+      ]
+    },
+    "node:atomic": {
+      "entrypoint": "worker/src/node-runner/atomicPopulationJobMain.ts",
+      "runtime": "node_runner",
+      "d1_execution_path": [],
+      "context": "W3",
+      "runtime_domain_writes_possible": false,
+      "runtime_reason": "atomicPopulationJobMain.ts:19-45 binds only read-only OPS_DB with SELECT-only guard (throws atomic_population_read_only on any non-SELECT SQL)",
+      "tables": [],
+      "static_import_closure_tables": [
+        "canonical_trading_restrictions",
+        "market_breadth",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
+        "market_retention_releases_v1",
+        "market_trading_sessions",
+        "sector_leaders",
+        "technical_indicators"
+      ]
+    },
+    "node:native_paper": {
+      "entrypoint": "worker/src/node-runner/nativePaperJobMain.ts",
+      "runtime": "node_runner",
+      "d1_execution_path": [],
+      "context": "SEALED_NATIVE_HOST",
+      "runtime_domain_writes_possible": false,
+      "runtime_reason": "native_paper_sandbox.py executes strictly inside private sqlite3.connect(':memory:') with clean_env stripping all CF/GCP credentials",
+      "tables": [],
+      "static_import_closure_tables": [
+        "canonical_chip_daily",
+        "canonical_trading_restrictions",
+        "chip_data",
+        "intraday_minute_bars",
+        "margin_data",
+        "market_regime_factor_packets",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
+        "news",
+        "screener_momentum_snapshots",
+        "stock_prices",
+        "us_market_signals"
+      ]
+    },
+    "controller:service": {
+      "entrypoint": "ml-controller/main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client",
+        "controller_direct_rest"
+      ],
+      "context": "C1",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "external_evidence_items",
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1",
+        "source_quality_metrics",
+        "stock_theme_features",
+        "theme_signals"
+      ]
+    },
+    "controller:pipeline-v2": {
+      "entrypoint": "ml-controller/pipeline_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ]
+    },
+    "controller:verify-v2": {
+      "entrypoint": "ml-controller/verify_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ]
+    },
+    "controller:active8-oof-materialize": {
+      "entrypoint": "ml-controller/oof_materialize_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ]
+    },
+    "controller:l4-distribution-refresh": {
+      "entrypoint": "ml-controller/scripts/l4_distribution_refresh_job.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ]
+    },
+    "controller:dataset-snapshot-export": {
+      "entrypoint": "ml-controller/dataset_snapshot_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ]
+    },
+    "controller:optuna-research-sweep": {
+      "entrypoint": "ml-controller/optuna_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ]
+    },
+    "controller:weekly-backtest-research": {
+      "entrypoint": "ml-controller/optuna_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ]
+    },
+    "controller:screener-v2": {
+      "entrypoint": "ml-controller/screener_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ],
+      "node_child_process": "node:screener",
+      "node_child_tables": [
+        "canonical_chip_daily",
+        "canonical_trading_restrictions",
+        "chip_data",
+        "concept_buzz",
+        "margin_data",
+        "market_breadth",
+        "market_regime_factor_packets",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
+        "market_retention_releases_v1",
+        "market_trading_sessions",
+        "screener_momentum_snapshots",
+        "screener_selection_history",
+        "sector_heat",
+        "sector_leaders",
+        "stock_prices",
+        "stock_theme_features",
+        "technical_indicators",
+        "theme_signals"
+      ]
+    },
+    "controller:s12-structure-batch": {
+      "entrypoint": "ml-controller/s12_structure_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ],
+      "node_child_process": "node:s12",
+      "node_child_tables": [
+        "canonical_trading_restrictions",
+        "intraday_minute_bars",
+        "market_breadth",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
+        "market_trading_sessions"
+      ]
+    },
+    "controller:strategy-mining-research": {
+      "entrypoint": "ml-controller/strategy_mining_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "worker_gateway"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "modal:finlab_backfill": {
+      "entrypoint": "ml-service/modal_app.py",
+      "runtime": "ml_service",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
+      "context": "MODAL",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "canonical_broker_flow_daily",
+        "canonical_broker_rank_daily",
+        "canonical_chip_daily",
+        "canonical_fundamental_features",
+        "canonical_futures_daily",
+        "canonical_institutional_amount_daily",
+        "canonical_lineage_runs",
+        "canonical_market_daily",
+        "canonical_market_index_daily",
+        "canonical_market_summary_daily",
+        "canonical_regime_context_daily",
+        "canonical_revenue_monthly",
+        "canonical_revenue_observations_v2",
+        "canonical_trading_restrictions",
+        "external_evidence_items",
+        "finlab_source_sessions_v1",
+        "finlab_taxonomy_tags",
+        "source_quality_metrics",
+        "stock_prices"
+      ]
+    },
+    "modal:external_evidence": {
+      "entrypoint": "ml-service/modal_app.py",
+      "runtime": "ml_service",
+      "d1_execution_path": [
+        "modal_direct_rest"
+      ],
+      "context": "MODAL",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "external_evidence_items",
+        "source_quality_metrics",
+        "stock_theme_features",
+        "theme_signals"
+      ]
+    },
+    "modal:strategy_mining": {
+      "entrypoint": "ml-service/modal_strategy_mining_app.py",
+      "runtime": "ml_service",
+      "d1_execution_path": [
+        "worker_gateway"
+      ],
+      "context": "MODAL",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    }
+  },
+  "multi_row_idless_inserts": {
+    "rowid_alias_tables": {
+      "chip_data": "id",
+      "concept_buzz": "id",
+      "external_evidence_items": "id",
+      "factor_scores": "id",
+      "financials": "id",
+      "margin_data": "id",
+      "market_breadth": "id",
+      "monthly_revenue": "id",
+      "news": "id",
+      "screener_selection_history": "id",
+      "sector_flow": "id",
+      "sector_flow_stocks": "id",
+      "sector_heat": "id",
+      "shareholding": "id",
+      "source_quality_metrics": "id",
+      "stock_prices": "id",
+      "stock_profiles": "id",
+      "stock_tags": "id",
+      "stock_theme_features": "id",
+      "stock_trading_restrictions": "id",
+      "technical_indicators": "id",
+      "theme_signals": "id",
+      "us_market_signals": "id"
+    },
+    "rowid_alias_multi_row_idless_sites": [
+      {
+        "file": "tools/finlab_v4_remote_backfill.py",
+        "line": 4458,
+        "verb": "INSERT INTO",
+        "table": "external_evidence_items",
+        "rowid_alias_pk": "id",
+        "insert_shape": "insert_select"
+      },
+      {
+        "file": "tools/finlab_v4_remote_backfill.py",
+        "line": 4505,
+        "verb": "INSERT INTO",
+        "table": "external_evidence_items",
+        "rowid_alias_pk": "id",
+        "insert_shape": "insert_select"
+      },
+      {
+        "file": "tools/materialize_external_evidence_once.py",
+        "line": 648,
+        "verb": "INSERT INTO",
+        "table": "external_evidence_items",
+        "rowid_alias_pk": "id",
+        "insert_shape": "insert_select"
+      },
+      {
+        "file": "tools/materialize_external_evidence_once.py",
+        "line": 685,
+        "verb": "INSERT INTO",
+        "table": "theme_signals",
+        "rowid_alias_pk": "id",
+        "insert_shape": "dynamic_multi_values"
+      },
+      {
+        "file": "tools/materialize_external_evidence_once.py",
+        "line": 718,
+        "verb": "INSERT INTO",
+        "table": "stock_theme_features",
+        "rowid_alias_pk": "id",
+        "insert_shape": "dynamic_multi_values"
+      },
+      {
+        "file": "worker/src/lib/updateOrchestrator.ts",
+        "line": 4101,
+        "verb": "INSERT INTO",
+        "table": "financials",
+        "rowid_alias_pk": "id",
+        "insert_shape": "insert_select"
+      }
+    ],
+    "non_rowid_alias_multi_row_sites_count": 1,
+    "non_rowid_alias_multi_row_tables": [
+      "market_retention_releases_v1"
+    ]
+  }
+}

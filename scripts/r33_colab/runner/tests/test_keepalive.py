@@ -360,8 +360,9 @@ class TestKernelKeepalive:
         assert not any(a.code == "session_lost" for a in alerts)
         assert len(transport.keepalive_calls) == 3
         # Poll 1 fail -> Poll 2 ok (resets streak to 0) -> Poll 3 fail (streak=1 < 2):
-        # `list_sessions()` MUST NOT be triggered mid-poll; only pre-create (1) + post-stop verify (1) = 2.
-        assert transport.sessions_checks == 2
+        # Liveness-streak `list_sessions()` MUST NOT be triggered; only pre-create (1) +
+        # 4 per-poll foreign-VM checks (Card #921) + post-stop verify (1) = 6.
+        assert transport.sessions_checks == 6
 
         ka_events = _read_ledger_events(cfg.run_dir, "poll_keepalive")
         assert [ev["ok"] for ev in ka_events] == [False, True, False]

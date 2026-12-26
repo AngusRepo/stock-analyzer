@@ -4,7 +4,12 @@ import { readFileSync } from 'node:fs'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { parseFredHyOasCsv } from './creditSpreadFree'
-import { fetchAndStoreUSLeading, fetchHYSpreadKeyless, parseFredHyOasCsvForUSLeading } from './usLeading'
+import {
+  fetchAndStoreUSLeading,
+  fetchHYSpreadKeyless,
+  fetchHYSpreadWithFallback,
+  parseFredHyOasCsvForUSLeading,
+} from './usLeading'
 
 const migration = readFileSync(new URL('../../domain-migrations/market/0014_us_market_signals_session_date.sql', import.meta.url), 'utf8')
 
@@ -78,6 +83,7 @@ test('PR-B (5.1 + 5.2): keyless CSV succeeds without FRED_API_KEY, sends no User
       const signal: any = (await withPaperExecutionScope(f.ports, () => fetchAndStoreUSLeading(env))).result
       assert.equal(signal.hy_spread, 3.63)
       assert.equal(Math.round(signal.hy_spread_chg * 100) / 100, 0.08)
+      assert.equal(signal.hy_source, 'fred_csv')
       assert.equal(signal.source_times.hy, '2026-12-07')
       const fredUrl = urls.find(isFredCsvUrl)
       assert.ok(fredUrl, 'must fetch FRED keyless CSV')
@@ -124,6 +130,7 @@ test('PR-B (5.2): keyless CSV failure falls back to FRED API when key is set and
     assert.equal(apiCalls, 1)
     assert.equal(signal.hy_spread, 3.63)
     assert.equal(Math.round(signal.hy_spread_chg * 100) / 100, 0.08)
+    assert.equal(signal.hy_source, 'fred_api')
     assert.equal(signal.source_times.hy, '2026-12-07')
   } finally {
     f.close()
@@ -147,7 +154,40 @@ test('PR-B (5.2): keyless CSV failure without FRED_API_KEY sets hy_spread=null w
     const signal: any = (await withPaperExecutionScope(f.ports, () => fetchAndStoreUSLeading(env))).result
     assert.equal(signal.hy_spread, null)
     assert.equal(signal.hy_spread_chg, null)
+    assert.equal(signal.hy_source, 'none')
     assert.equal(signal.source_times.hy, null)
+  } finally {
+    f.close()
+  }
+})
+
+test('12/24 SA: fetchHYSpreadWithFallback reports source fred_csv, fred_api, and none explicitly', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.ports.nowMs = Date.parse('2026-12-07T22:30:00Z')
+
+    f.ports.fetchFrozen = async (input: any) => {
+      if (isFredCsvUrl(String(input))) return new Response(FRED_CSV_FIXTURE, { status: 200, headers: { 'content-type': 'text/csv' } })
+      throw new Error('API should not be called when CSV succeeds')
+    }
+    const csvRes = (await withPaperExecutionScope(f.ports, () => fetchHYSpreadWithFallback('k'))).result
+    assert.equal(csvRes.source, 'fred_csv')
+    assert.equal(csvRes.data?.value, 3.63)
+
+    f.ports.fetchFrozen = async (input: any) => {
+      if (isFredCsvUrl(String(input))) return new Response('forbidden', { status: 403 })
+      if (isFredApiUrl(String(input))) return Response.json(FRED_API_FIXTURE)
+      return new Response('unexpected', { status: 404 })
+    }
+    const apiRes = (await withPaperExecutionScope(f.ports, () => fetchHYSpreadWithFallback('k'))).result
+    assert.equal(apiRes.source, 'fred_api')
+    assert.equal(apiRes.data?.value, 3.63)
+
+    f.ports.fetchFrozen = async () => new Response('down', { status: 503 })
+    const noneWithKey = (await withPaperExecutionScope(f.ports, () => fetchHYSpreadWithFallback('k'))).result
+    assert.deepEqual(noneWithKey, { data: null, source: 'none' })
+    const noneNoKey = (await withPaperExecutionScope(f.ports, () => fetchHYSpreadWithFallback(undefined))).result
+    assert.deepEqual(noneNoKey, { data: null, source: 'none' })
   } finally {
     f.close()
   }

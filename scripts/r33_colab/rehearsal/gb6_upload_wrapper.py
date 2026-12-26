@@ -1,17 +1,16 @@
-"""Thin real-upload wrapper for Gate G-B6 interrupted-upload evidence (CR r2 F3).
+"""Thin real-upload wrapper for Gate G-B6 interrupted & resumed upload evidence (CR r2 F3 + Card #917).
 
 Why this exists:
 - `scripts/r33_colab/verify_publish/cli.py` raises `PublishTransportError` on mid-upload
   interruption and writes only `{"status": "rejected", ...}` to stderr (stdout empty),
-  without emitting `planned_targets`, `uploaded_targets`, or `execution_receipt`.
-- This wrapper leaves `verify_publish` completely untouched. It runs the exact real
-  `verify_oof_outbox` / `verify_full_fit_outbox`, `build_publish_plan`, and
-  `publish_verified_outbox(..., upload=True)` against the real GCS bucket (or an injected
-  bucket in offline tests), records every blob write, optionally interrupts after N writes,
-  and in `finally:` writes the canonical redacted `upload_run1.json` (or `upload_run2.json`)
-  containing `publish` (`planned_targets`, `uploaded_targets`, `skipped_identical_targets`,
-  `execution_receipt_target`, `final_commit_target`), `execution_receipt`, and provenance
-  (`live_sha`, `cohort_id`, `run_key` derived deterministically via `derive_run_key`).
+  without emitting `planned_targets`, `uploaded_targets`, or `execution_receipt`, and does NOT
+  enforce rehearsal-specific Shadow-B 150 CU guards (monthly production uses `verify_publish` directly).
+- This wrapper leaves `verify_publish` completely untouched. For G-B6, BOTH Run 1 (with
+  `--interrupt-after N`) AND Run 2 (without `--interrupt-after`) run through this wrapper so
+  BOTH passes enforce the Shadow-B <= 150 CU guard (including verifying the published OOF
+  `run_key` is present in the verified ledger) BEFORE opening any GCS bucket, and record
+  `shadow_b_cu_check`, `publish`, `execution_receipt`, and provenance into `upload_run1.json`
+  and `upload_run2.json`.
 - Bucket names, tokens, and TOTP codes are NEVER written to stdout, stderr, or log files.
 """
 from __future__ import annotations
@@ -43,6 +42,12 @@ from .common import (
     REHEARSAL_SHADOW_PREFIX_ROOT,
     sanitize_report_payload,
     validate_rehearsal_shadow_prefix,
+)
+from .shadow_b_cu_guard import (
+    SHADOW_B_MONTHLY_CU_CAP,
+    ShadowBCuGuardError,
+    assert_run_key_in_shadow_b_cu_check,
+    verify_shadow_b_cu_cap,
 )
 
 
@@ -153,6 +158,10 @@ def run_recorded_upload(
     cu_before: float | None = None,
     cu_after: float | None = None,
     run_key: str | None = None,
+    runs_roots: Sequence[Path | str] | None = None,
+    sibling_runs_roots: Sequence[Path | str] | None = None,
+    cu_month: str | None = None,
+    shadow_b_cu_cap: float = SHADOW_B_MONTHLY_CU_CAP,
     upload: bool = False,
     interrupt_after: int | None = None,
     bucket_env: str = "STOCKVISION_GCS_BUCKET",
@@ -161,10 +170,13 @@ def run_recorded_upload(
 ) -> tuple[int, dict[str, Any]]:
     """Run real verify+write-once publish, recording exact writes and emitting JSON log even on interrupt.
 
-    Safety invariants (CR r4 F2 & F3):
+    Safety invariants (CR r4 F2/F3 + Card #917):
     - Defaults to `upload=False` (dry-run: 0 GCS opens, 0 writes, `dry_run: true` in log).
     - When `upload=True`, `--shadow-prefix` is MANDATORY and MUST be under `shadow/r33-`; empty or
       production/other prefixes are rejected BEFORE opening any GCS bucket.
+    - When `upload=True`, `--runs-root` (plus any `--sibling-runs-root`) is MANDATORY and ALL
+      same-month `shadow_b` runs MUST be settled (no open `active_session`/`pending_session`),
+      carry valid `cumulative_cu`, and sum <= 150.0 CU BEFORE opening any GCS bucket (0 writes).
     - Non-transport errors (e.g. `gcs_write_once_sha256_conflict`) write `status: "rejected"` and
       `error_code` into the log and re-raise (rc 1) — NEVER written as `status: "ok"`.
 
@@ -185,6 +197,17 @@ def run_recorded_upload(
         clean_shadow = normalize_rel_path(str(shadow_prefix).strip().rstrip("/"))
     else:
         clean_shadow = None
+
+    # Card #917: Fail-closed pre-publish check — sum of all same-month `shadow_b` runs <= 150 CU
+    # BEFORE opening any GCS bucket (0 GCS writes on missing ledger, {}, open session, or > 150 CU).
+    all_cu_roots: list[Path | str] = [*(runs_roots or ()), *(sibling_runs_roots or ())]
+    shadow_b_cu_check: dict[str, Any] | None = None
+    if upload or all_cu_roots:
+        shadow_b_cu_check = verify_shadow_b_cu_cap(
+            all_cu_roots,
+            year_month=cu_month,
+            cap_cu=shadow_b_cu_cap,
+        )
 
     bucket_name = os.environ.get(str(bucket_env), "").strip() or None
     run_meta = _load_json_dict(run_meta_json_path, label="run_meta") if run_meta_json_path is not None else {}
@@ -252,6 +275,15 @@ def run_recorded_upload(
         )
     )
 
+    # CR r1 F2: For OOF (`shadow_b`) publishes, verify the run currently being published is actually
+    # included in the verified `shadow_b` ledger runs BEFORE opening any GCS bucket or writing!
+    # (`mode == "full_fit"` is exempt because full-fit belongs to `gc2_gc4`, not `shadow_b`.)
+    if mode == "oof" and shadow_b_cu_check is not None:
+        assert_run_key_in_shadow_b_cu_check(
+            shadow_b_cu_check,
+            required_run_key=resolved_run_key,
+        )
+
     if not upload:
         # CR r4 F2: Dry-run default performs ZERO bucket opens and ZERO writes.
         res = publish_verified_outbox(
@@ -269,6 +301,7 @@ def run_recorded_upload(
                 "live_sha": getattr(verified, "producer_source_sha", None) or code_tar_commit_sha,
                 "cohort_id": verified.cohort_id,
                 "run_key": resolved_run_key,
+                **({"shadow_b_cu_check": shadow_b_cu_check} if shadow_b_cu_check is not None else {}),
                 "execution_receipt": verified.execution_receipt,
                 "publish": res.to_dict(),
             },
@@ -350,6 +383,7 @@ def run_recorded_upload(
                 "live_sha": getattr(verified, "producer_source_sha", None) or code_tar_commit_sha,
                 "cohort_id": verified.cohort_id,
                 "run_key": resolved_run_key,
+                **({"shadow_b_cu_check": shadow_b_cu_check} if shadow_b_cu_check is not None else {}),
                 "execution_receipt": verified.execution_receipt,
                 "publish": publish_dict,
             },
@@ -400,6 +434,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cu-after", type=float, default=None, help="Colab CU after")
     parser.add_argument("--run-key", default=None, help="Optional run_key (derived deterministically if omitted)")
     parser.add_argument(
+        "--runs-root",
+        action="append",
+        type=Path,
+        default=None,
+        help="Shadow-B runs_root directory (or direct run dir) for pre-publish 150 CU check (REQUIRED with --upload; repeatable)",
+    )
+    parser.add_argument(
+        "--sibling-runs-root",
+        action="append",
+        type=Path,
+        default=None,
+        help="Additional sibling runs_root directory included in same-month Shadow-B <= 150 CU sum (repeatable)",
+    )
+    parser.add_argument(
+        "--cu-month",
+        default=None,
+        help="Optional YYYY-MM calendar month (Asia/Taipei UTC+8) for Shadow-B CU sum check (defaults to current month)",
+    )
+    parser.add_argument(
         "--interrupt-after",
         type=int,
         default=None,
@@ -439,6 +492,9 @@ def main(argv: Sequence[str] | None = None, *, injected_bucket: Any | None = Non
             cu_before=args.cu_before,
             cu_after=args.cu_after,
             run_key=args.run_key,
+            runs_roots=args.runs_root,
+            sibling_runs_roots=args.sibling_runs_root,
+            cu_month=args.cu_month,
             upload=bool(args.upload),
             interrupt_after=args.interrupt_after,
             bucket_env=args.bucket_env,

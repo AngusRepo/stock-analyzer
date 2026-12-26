@@ -1,3 +1,5 @@
+/// <reference types="node" />
+import { createHash } from 'node:crypto'
 import {
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
   STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
@@ -19,7 +21,12 @@ import {
   type LearningReadPacingOptions,
 } from './learningReadPacing'
 import { paperExecutionUUID } from './paperExecutionScope'
-import { matrixRunSummaryRefreshBinds, matrixRunSummaryRefreshSql } from './strategyLabelMatrixRunSummary'
+import {
+  MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
+  matrixRunSummaryRefreshBinds,
+  matrixRunSummaryRefreshSql,
+} from './strategyLabelMatrixRunSummary'
+import { markRowImageStatement } from './learningMirrorRecorder'
 
 export const SELECTION_REFERENCE_CONTRACT_VERSION = 'selection-reference-snapshot-v4-regime-veto-evidence'
 export const SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION = 'selection-reference-snapshot-v3'
@@ -1379,8 +1386,11 @@ export async function persistSelectionEvidenceV4(
       `).bind(attemptId, input.producerRunId, attemptId, payloadChecksum),
       // Count summary of the cells just promoted, in the same transaction; a
       // header that another attempt promoted keeps its own summary.
-      db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
-        ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+      markRowImageStatement(
+        db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
+          ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+        ),
+        MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
       ),
       db.prepare(`
         UPDATE selection_evidence_staging_runs_v1 AS s
@@ -1498,45 +1508,46 @@ export async function replaceSelectionEvidenceV4ForRelabel(
 
   const symbolSet = new Set(expectedSymbols)
   const strategyKeys = new Set<string>()
-  const matrixKeys = new Set<string>()
+  const seenBySymbol = new Map<string, Set<string>>()
+  const internedStrategyKey = new Map<string, string>()
   for (const row of input.matrix) {
     const symbol = clean(row.symbol)
-    const strategyKey = `${row.strategy_id}|${row.strategy_version}`
-    const matrixKey = `${row.signal_date}|${symbol}|${row.producer_run_id}|${strategyKey}`
+    const rawStrategyKey = `${row.strategy_id}|${row.strategy_version}`
+    let strategyKey = internedStrategyKey.get(rawStrategyKey)
+    if (!strategyKey) {
+      strategyKey = rawStrategyKey
+      internedStrategyKey.set(rawStrategyKey, strategyKey)
+    }
+    let symSeen = seenBySymbol.get(symbol)
+    if (!symSeen) {
+      symSeen = new Set<string>()
+      seenBySymbol.set(symbol, symSeen)
+    }
     if (
       !symbolSet.has(symbol)
       || row.signal_date !== input.signalDate
       || row.producer_run_id !== input.producerRunId
       || row.labeler_version !== input.labelerVersion
       || row.strategy_registry_checksum !== input.strategyRegistryChecksum
-      || matrixKeys.has(matrixKey)
+      || symSeen.has(strategyKey)
     ) {
-      throw new Error(`strategy_relabel_matrix_row_contract_mismatch:${matrixKey}`)
+      throw new Error(`strategy_relabel_matrix_row_contract_mismatch:${row.signal_date}|${symbol}|${row.producer_run_id}|${strategyKey}`)
     }
     strategyKeys.add(strategyKey)
-    matrixKeys.add(matrixKey)
+    symSeen.add(strategyKey)
   }
+  seenBySymbol.clear()
   if (strategyKeys.size !== input.strategyCount) {
     throw new Error(`strategy_relabel_strategy_count_mismatch:${strategyKeys.size}/${input.strategyCount}`)
   }
 
-  const matrixPayload = [...input.matrix]
-    .sort((left, right) => (
-      `${left.signal_date}|${clean(left.symbol)}|${left.strategy_id}|${left.strategy_version}`
-        .localeCompare(`${right.signal_date}|${clean(right.symbol)}|${right.strategy_id}|${right.strategy_version}`)
-    ))
-    .map((row) => [
-      row.signal_date, clean(row.symbol), row.producer_run_id, row.strategy_id, row.strategy_version,
-      row.strategy_status, row.alpha_bucket, row.family_id, row.production_owner, row.strategy_hit,
-      row.pre_regime_setup_hit, row.regime_eligible, row.formal_veto_reason ?? null,
-      row.counterfactual_affinity, row.counterfactual_production_effect,
-      row.weak_label, row.affinity, row.affinity_version ?? null, row.match_strength, row.threshold_margin,
-      row.affinity_evidence_count, row.position_weight, row.challenger_affinity,
-      row.challenger_affinity_version ?? null, row.challenger_position_weight, row.overlap,
-      row.evaluable, row.evaluability_status, row.unavailable_reason ?? null,
-      row.labeler_version, row.strategy_registry_checksum,
-    ])
-  const payloadChecksum = await sha256Text(JSON.stringify({
+  // Stream-hash the sorted canonical payload without allocating a 22k-row nested array
+  // or a 10MB concatenated JSON string; matches `sha256Text(JSON.stringify({...}))` bit-for-bit.
+  const sortedRows = [...input.matrix].sort((left, right) => (
+    `${left.signal_date}|${clean(left.symbol)}|${left.strategy_id}|${left.strategy_version}`
+      .localeCompare(`${right.signal_date}|${clean(right.symbol)}|${right.strategy_id}|${right.strategy_version}`)
+  ))
+  const checksumPrefix = JSON.stringify({
     schema: 'selection-evidence-relabel-payload-v1',
     signalDate: input.signalDate,
     producerRunId: input.producerRunId,
@@ -1547,8 +1558,28 @@ export async function replaceSelectionEvidenceV4ForRelabel(
     referenceContractVersion,
     matrixVersion: STRATEGY_LABEL_MATRIX_VERSION,
     evidenceArtifactId: input.evidenceArtifactId,
-    matrix: matrixPayload,
-  }))
+    matrix: [],
+  }).slice(0, -2)
+  const payloadHash = createHash('sha256')
+  payloadHash.update(checksumPrefix, 'utf8')
+  for (let idx = 0; idx < sortedRows.length; idx += 1) {
+    const row = sortedRows[idx]
+    if (idx > 0) payloadHash.update(',', 'utf8')
+    payloadHash.update(JSON.stringify([
+      row.signal_date, clean(row.symbol), row.producer_run_id, row.strategy_id, row.strategy_version,
+      row.strategy_status, row.alpha_bucket, row.family_id, row.production_owner, row.strategy_hit,
+      row.pre_regime_setup_hit, row.regime_eligible, row.formal_veto_reason ?? null,
+      row.counterfactual_affinity, row.counterfactual_production_effect,
+      row.weak_label, row.affinity, row.affinity_version ?? null, row.match_strength, row.threshold_margin,
+      row.affinity_evidence_count, row.position_weight, row.challenger_affinity,
+      row.challenger_affinity_version ?? null, row.challenger_position_weight, row.overlap,
+      row.evaluable, row.evaluability_status, row.unavailable_reason ?? null,
+      row.labeler_version, row.strategy_registry_checksum,
+    ]), 'utf8')
+  }
+  payloadHash.update(']}', 'utf8')
+  sortedRows.length = 0
+  const payloadChecksum = `sha256:${payloadHash.digest('hex')}`
 
   type ExistingRun = {
     status: string
@@ -1846,8 +1877,11 @@ export async function replaceSelectionEvidenceV4ForRelabel(
         input.producerRunId, input.signalDate, input.expectedCurrentLabelerVersion,
         input.producerRunId, attemptId, payloadChecksum, input.expectedCurrentLabelerVersion,
       ),
-      db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
-        ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+      markRowImageStatement(
+        db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
+          ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+        ),
+        MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
       ),
       db.prepare(`
         UPDATE selection_evidence_staging_runs_v1 AS s

@@ -187,10 +187,18 @@ export function evaluateAllocatorEvRecoveryUpstreamGate(input: {
   const mlPredictSummary = schedulerEvidenceText(input.mlPredict?.summary)
   const blockers: string[] = []
 
+  const activeModelClosureProven = /(?:^|\s)active_model_closure=true(?:\s|$)/i.test(mlPredictSummary)
+  const seedDroppedMatch = /(?:^|\s)seed_dropped_no_stock_id=(\d+)(?:\s|$)/.exec(mlPredictSummary)
+  const seedDroppedCount = seedDroppedMatch ? Number.parseInt(seedDroppedMatch[1], 10) : 0
+  const seedDropAlertOnly = mlPredictStatus === 'error'
+    && pipelineStatus === 'success'
+    && activeModelClosureProven
+    && seedDroppedCount >= 1
+
   if (pipelineStatus !== 'success') {
     blockers.push(`pipeline_terminal_not_success:${pipelineStatus}`)
   }
-  if (mlPredictStatus !== 'success') {
+  if (mlPredictStatus !== 'success' && !seedDropAlertOnly) {
     blockers.push(`ml_predict_terminal_not_success:${mlPredictStatus}`)
   }
   if (!rootRunId) blockers.push('root_run_id_missing')
@@ -205,7 +213,7 @@ export function evaluateAllocatorEvRecoveryUpstreamGate(input: {
   if (pipelineRunId && mlPredictRunId && pipelineRunId !== mlPredictRunId) {
     blockers.push(`pipeline_ml_run_id_mismatch:pipeline=${pipelineRunId}:ml=${mlPredictRunId}`)
   }
-  if (!/(?:^|\s)active_model_closure=true(?:\s|$)/i.test(mlPredictSummary)) {
+  if (!activeModelClosureProven) {
     blockers.push('active_model_closure_not_proven')
   }
 

@@ -56,6 +56,17 @@ export const L0_PRE_REFRESH_SOURCES: readonly OfficialRestrictionSource[] = Obje
   'official.tpex_notice',
 ])
 
+export const OFFICIAL_HALT_SOURCES: readonly OfficialRestrictionSource[] = Object.freeze([
+  'official.twse_halt',
+  'official.tpex_halt',
+])
+
+export const PREMARKET_OFFICIAL_RESTRICTION_SOURCES: readonly OfficialRestrictionSource[] = Object.freeze([
+  'official.tpex_punish',
+  'official.twse_halt',
+  'official.tpex_halt',
+])
+
 export interface TradingRestrictionSet {
   symbols: Set<string>
   sourceCounts: Record<string, number>
@@ -652,7 +663,22 @@ function kvEntries(snapshot: OfficialRestrictionSnapshot): Array<string | { symb
   return Array.from(latestEnd, ([symbol, end_date]) => ({ symbol, end_date }))
 }
 
-const REFRESH_STATUS_KEY = 'market:trading_restrictions:refresh_status'
+export const OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY = 'market:trading_restrictions:refresh_status'
+export const OFFICIAL_RESTRICTION_CHECKED_AT_KEY = 'market:trading_restrictions:checked_at'
+export const OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS = 12 * 60 * 60_000
+
+export interface OfficialRestrictionRefreshStatus {
+  status?: string
+  trade_date?: string
+  source_counts?: Record<string, number>
+  source_dates?: Record<string, string>
+  source_failed_at?: Record<string, string>
+  source_failure_warned_date?: Record<string, string>
+  source_recovery_logged_date?: Record<string, string>
+  checked_at?: string
+}
+
+const REFRESH_STATUS_KEY = OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY
 const HALT_SOURCES: ReadonlySet<string> = new Set(['official.twse_halt', 'official.tpex_halt'])
 /** Covers a Lunar New Year closure; a code with no price row in this window is not traded. */
 const TRADED_UNIVERSE_LOOKBACK_DAYS = 14
@@ -924,6 +950,91 @@ export async function refreshOfficialTradingRestrictions(
   await env.KV.put('market:restricted_execution_checked_at', checkedAt, { expirationTtl: 3600 })
   await env.KV.put('market:trading_restrictions:checked_at', checkedAt, { expirationTtl: 86400 })
   return counts
+}
+
+/**
+ * Card #208 (r1 F1 / SPEC Appendix #1 & #2): refresh only the requested official sources that are
+ * not yet fresh for `tradeDate`, honoring the existing 5-minute per-source failure backoff
+ * (`OFFICIAL_SOURCE_FAILURE_BACKOFF_MS`) and emitting at most one warning event per failed source per session.
+ */
+export async function refreshOfficialSourcesIfStale(
+  env: Bindings,
+  tradeDate: string,
+  sources: readonly OfficialRestrictionSource[],
+  options: {
+    refreshTtlMs?: number
+    warningReason?: string
+  } = {},
+): Promise<{ ok: boolean; refreshed: OfficialRestrictionSource[]; counts: Record<string, number>; error?: string }> {
+  const uniqueSources = [...new Set(sources)]
+  if (uniqueSources.length === 0) return { ok: true, refreshed: [], counts: {} }
+  const nowMs = paperExecutionNow()
+  const refreshTtlMs = options.refreshTtlMs ?? OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS
+  const [refreshStatus, checkedAtRaw] = await Promise.all([
+    env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as Promise<OfficialRestrictionRefreshStatus | null>,
+    env.KV.get(OFFICIAL_RESTRICTION_CHECKED_AT_KEY).catch(() => null),
+  ])
+  const effectiveCheckedAt = refreshStatus?.checked_at ?? checkedAtRaw ?? null
+  const checkedAtMs = effectiveCheckedAt ? Date.parse(effectiveCheckedAt) : Number.NaN
+  const ttlExpired = !Number.isFinite(checkedAtMs) || nowMs - checkedAtMs > refreshTtlMs
+
+  const staleSources = uniqueSources.filter((source) => {
+    const failedAtIso = refreshStatus?.trade_date === tradeDate
+      ? refreshStatus?.source_failed_at?.[source]
+      : undefined
+    if (failedAtIso) {
+      const failedAtMs = Date.parse(failedAtIso)
+      if (Number.isFinite(failedAtMs) && nowMs - failedAtMs < OFFICIAL_SOURCE_FAILURE_BACKOFF_MS) {
+        return false
+      }
+      return true
+    }
+    const statusDate = refreshStatus?.source_dates?.[source]
+      ?? (refreshStatus?.status === 'success' ? refreshStatus.trade_date : undefined)
+    if (statusDate && statusDate >= tradeDate && !ttlExpired) return false
+    return true
+  })
+
+  if (staleSources.length === 0) {
+    return { ok: true, refreshed: [], counts: {} }
+  }
+
+  try {
+    const counts = await refreshOfficialTradingRestrictions(env, tradeDate, { sources: staleSources })
+    return { ok: true, refreshed: staleSources, counts }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.warn(`[TradingRestrictions] stale official refresh failed (fail-open) for ${tradeDate} (${staleSources.join(',')}): ${message}`)
+    const newlyWarned = error instanceof OfficialRestrictionsIncompleteError
+      ? error.newlyWarnedSources
+      : staleSources
+    if (newlyWarned.length > 0) {
+      await recordPaperExecutionEvent(env, {
+        tradeDate,
+        eventType: 'paper_order',
+        status: 'warning',
+        reason: options.warningReason ?? 'official_restrictions_refresh_failed',
+        source: 'trading_restrictions_v1',
+        detail: { trade_date: tradeDate, stale_sources: newlyWarned, fail_open: true, error: message },
+      }).catch(() => {})
+    }
+    return { ok: false, refreshed: [], counts: {}, error: message }
+  }
+}
+
+/**
+ * board#802 + Card #208 (r1 F1 / SPEC Appendix #1): premarket refresh for TPEX disposition AND
+ * official TWSE/TPEX halt feeds, even when there are no pending buys.
+ * Fail-open on failure: respects 5m backoff and emits at most one warning event per session.
+ */
+export async function refreshPremarketOfficialRestrictions(
+  env: Bindings,
+  tradeDate: string,
+): Promise<{ ok: boolean; counts: Record<string, number>; error?: string }> {
+  const result = await refreshOfficialSourcesIfStale(env, tradeDate, PREMARKET_OFFICIAL_RESTRICTION_SOURCES, {
+    warningReason: 'premarket_official_restrictions_refresh_failed',
+  })
+  return { ok: result.ok, counts: result.counts, error: result.error }
 }
 
 /**
@@ -1514,7 +1625,7 @@ export async function loadTradingRestrictionSet(
     // board#802 (v1.3 R1, CR F4/F11): evaluate freshness PER official source rather than collapsing
     // across all sources with a single scalar latestSourceDate, and apply per-source 5m negative-cache
     // backoff + first-failure/recovery-only warning events within the same session.
-    const refreshTtlMs = options.refreshTtlMs ?? 12 * 60 * 60_000
+    const refreshTtlMs = options.refreshTtlMs ?? OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS
     const nowMs = paperExecutionNow()
     const checkedAtMs = currentKv.checkedAt ? Date.parse(currentKv.checkedAt) : 0
     const kvTtlExpired = !Number.isFinite(checkedAtMs) || nowMs - checkedAtMs > refreshTtlMs

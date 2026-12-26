@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import {
+  buildRowImageReturningSql,
   classifyD1ErrorMessage,
   classifyD1WriteErrorOutcome,
   classifyLearningSql,
@@ -18,6 +19,7 @@ import {
   D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS,
   extractLearningTableHints,
   LearningMirrorRecorder,
+  markRowImageStatement,
   MirrorCircuitBreaker,
   normalizeLearningMirrorParam,
   splitUtf8Parts,
@@ -25,7 +27,17 @@ import {
   writeOpsOutboxRecord,
   type LearningMirrorFlushPayload,
   type LearningMirrorLogger,
+  type LearningMirrorRowImageEntry,
 } from './learningMirrorRecorder'
+import { createSqliteD1 } from './sqliteTestHarness.testSupport'
+import { createLearningReadPacer, createPacedLearningD1 } from './learningReadPacing'
+import { postVerifyOwnerAckEvidence, scopedEnvironment as wrapPostVerifyScopedEnvironment } from './postVerifyTaskCheckpoint'
+import {
+  persistStrategyPolicyState,
+  strategyDecisionGridRepairUpsertSql,
+  type StrategyAdaptivePolicyState,
+} from './strategyLearning'
+import { MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC, matrixRunSummaryRefreshBinds, matrixRunSummaryRefreshSql } from './strategyLabelMatrixRunSummary'
 import {
   CLOUDFLARE_API_RATE_LIMIT_POLICY,
   RestD1Database,
@@ -492,8 +504,10 @@ test('D1 behavior is bit-for-bit identical between recorder OFF and recorder ON 
   assert.deepEqual(d1On.calls, d1Off.calls, 'underlying D1 call sequence must be bit-for-bit identical')
 
   assert.equal(flushedPayloads.length, 1)
-  const entries = flushedPayloads[0].entries
-  assert.equal(entries.length, 7)
+  const rawEntries = flushedPayloads[0].entries
+  assert.equal(rawEntries.length, 7)
+  assert.equal(rawEntries.some((e) => e.type === 'row_image'), false)
+  const entries = rawEntries.filter((e): e is Extract<typeof e, { sql: string }> => e.type !== 'row_image')
   assert.equal(entries.some((e) => e.sql.includes('TRIGGER_D1_ERROR')), false, 'failed D1 write must NOT be recorded')
   assert.equal(entries.some((e) => e.sql.startsWith('SELECT')), false, 'reads must NOT be recorded')
   // Batch items share the same group id
@@ -1054,6 +1068,17 @@ test('outbox write failure writes KV pg_mirror:lost:* and S1 pending-estimate fa
 
 // ── 8. Node-runner spool: inflight BEFORE first D1 write, 0600, 256 MiB, S4 ──
 
+function assertSpoolPosixMode0600(
+  filePath: string,
+  opts?: { platform?: NodeJS.Platform; readMode?: (p: string) => number },
+): boolean {
+  const platform = opts?.platform ?? process.platform
+  if (platform === 'win32') return false
+  const readMode = opts?.readMode ?? ((p: string) => fs.statSync(p).mode & 0o777)
+  assert.equal(readMode(filePath), 0o600)
+  return true
+}
+
 test('node-runner spool writes inflight BEFORE first D1 write, enforces 0600 & 256 MiB cap, and deduplicates disabled marker (S4)', async () => {
   assert.equal(NODE_SPOOL_MAX_BYTES, 256 * 1024 * 1024)
 
@@ -1091,8 +1116,9 @@ test('node-runner spool writes inflight BEFORE first D1 write, enforces 0600 & 2
     assert.ok(inflightIdx >= 0, 'inflight marker must be written to ops D1')
     assert.ok(firstWriteIdx > inflightIdx, `inflight marker (${inflightIdx}) must precede first learning D1 write (${firstWriteIdx})`)
 
-    const mode = fs.statSync(spoolPath).mode & 0o777
-    assert.equal(mode, 0o600)
+    if (process.platform !== 'win32') {
+      assertSpoolPosixMode0600(spoolPath)
+    }
     const lines = fs.readFileSync(spoolPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     assert.equal(lines.length, 2)
     assert.equal(lines[0].event, 'inflight')
@@ -1166,6 +1192,26 @@ test('node-runner spool writes inflight BEFORE first D1 write, enforces 0600 & 2
     assert.equal(disabledRows.length, 1, 'S4: spool-disabled table_dirty marker must be written at most once per run')
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('spool 0600 mode guard skips only on win32 and strictly enforces 0600 on POSIX', () => {
+  assert.equal(assertSpoolPosixMode0600('/unused/spool.jsonl', { platform: 'win32', readMode: () => 0o666 }), false)
+  assert.equal(assertSpoolPosixMode0600('/unused/spool.jsonl', { platform: 'linux', readMode: () => 0o600 }), true)
+  assert.throws(
+    () => assertSpoolPosixMode0600('/unused/spool.jsonl', { platform: 'linux', readMode: () => 0o666 }),
+    /438.*384|0o600|AssertionError/,
+  )
+  if (process.platform !== 'win32') {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-spool-mode-guard-'))
+    try {
+      const looseFile = path.join(tmpDir, 'loose.jsonl')
+      fs.writeFileSync(looseFile, 'x\n', { mode: 0o644 })
+      fs.chmodSync(looseFile, 0o644)
+      assert.throws(() => assertSpoolPosixMode0600(looseFile))
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   }
 })
 
@@ -3234,4 +3280,1292 @@ r6Test('CR r6 F3: a hanging budget-marker UPDATE does not block later flushes', 
   }, { markerTimeoutMs: 150, ...r6Http(200), fetchImpl: (async () => { posts += 1; return new Response('{}') }) as typeof fetch })
   await Promise.race([h.drain(), r6Sleep(1_500)])
   assert.ok(posts >= 2, `later flushes must still be sent, got ${posts}`)
+})
+
+// ── 22. Card #935 (SPEC 12/24 補六): backup budgets count failures/timeouts only ─
+
+function createCard935FakeClockHarness(options: {
+  controllerStatus: number
+  opsMode: 'ok' | 'error_0ms' | 'error_50ms'
+  kvMode?: 'ok' | 'error_100ms'
+  opsLatencyMs?: number
+  kvLatencyMs?: number
+  controllerLatencyMs?: number
+}) {
+  let nowMs = 1_767_200_000_000
+  const opsMs = options.opsLatencyMs ?? 50
+  const kvMs = options.kvLatencyMs ?? 100
+  const ctrlMs = options.controllerLatencyMs ?? 150
+  const kvMode = options.kvMode ?? 'ok'
+
+  const kvStore = new Map<string, string>([
+    [LEARNING_ROUTING_KV_KEY, JSON.stringify({ mode: 'dual_write_read_d1' })],
+  ])
+  let kvPutCalls = 0
+  let kvPutSuccesses = 0
+  let kvPutFailures = 0
+  const kv = {
+    async get(key: string) {
+      return kvStore.get(key) ?? null
+    },
+    async put(key: string, value: string) {
+      kvPutCalls += 1
+      nowMs += kvMs
+      if (kvMode === 'error_100ms') {
+        kvPutFailures += 1
+        throw new Error('kv_simulated_error')
+      }
+      kvPutSuccesses += 1
+      kvStore.set(key, value)
+    },
+    async delete(key: string) {
+      kvStore.delete(key)
+    },
+  } as unknown as KVNamespace
+
+  const outboxRows = new Map<string, { flush_id: string; kind: string; error_class: string; state: string; tables: string[] }>()
+  let opsAttempts = 0
+  const execOps = (sql: string, params: unknown[]) => {
+    opsAttempts += 1
+    if (options.opsMode === 'error_0ms') {
+      throw new Error('ops_d1_immediate_error')
+    }
+    nowMs += opsMs
+    if (options.opsMode === 'error_50ms') {
+      throw new Error('ops_d1_50ms_error')
+    }
+    const norm = sql.replace(/\s+/g, ' ').trim()
+    if (norm.startsWith('SELECT COALESCE(SUM(LENGTH(')) {
+      return { results: [{ total_bytes: 0 }], success: true, meta: {} }
+    }
+    if (norm.startsWith('INSERT OR IGNORE INTO pg_mirror_outbox_v1')) {
+      const [flush_id, , kind, tables_json, , , , , error_class] = params as [
+        string, string, string, string, unknown, number, number, unknown, string,
+      ]
+      if (!outboxRows.has(flush_id)) {
+        outboxRows.set(flush_id, {
+          flush_id,
+          kind,
+          error_class,
+          state: 'pending',
+          tables: JSON.parse(tables_json) as string[],
+        })
+      }
+      return { results: [], success: true, meta: { changes: 1 } }
+    }
+    if (norm.startsWith('INSERT OR IGNORE INTO pg_mirror_outbox_parts_v1')) {
+      return { results: [], success: true, meta: { changes: 1 } }
+    }
+    if (norm.startsWith('UPDATE pg_mirror_outbox_v1 SET state = ?')) {
+      const [state, , flush_id] = params as [string, string, string]
+      const row = outboxRows.get(flush_id)
+      if (row && row.state === 'pending') row.state = state
+      return { results: [], success: true, meta: { changes: row ? 1 : 0 } }
+    }
+    return { results: [], success: true, meta: {} }
+  }
+  const mkOpsStmt = (sql: string, params: unknown[] = []): any => ({
+    bind: (...v: unknown[]) => mkOpsStmt(sql, [...v]),
+    async run() { return execOps(sql, params) },
+    async all() { return execOps(sql, params) },
+    async first() { return execOps(sql, params).results[0] ?? null },
+  })
+  const opsDb = {
+    prepare: (sql: string) => mkOpsStmt(sql, []),
+    async batch(stmts: any[]) {
+      const out = []
+      for (const s of stmts) out.push(await s.run())
+      return out
+    },
+  } as unknown as D1Database
+
+  const learningDb = {
+    prepare(_sql: string) {
+      const s: any = {
+        bind: () => s,
+        async run() { return { results: [], success: true, meta: { changes: 1, last_row_id: 1 } } },
+      }
+      return s
+    },
+  } as unknown as D1Database
+
+  let controllerCalls = 0
+  let controllerApplied = 0
+  const fetchImpl = (async () => {
+    controllerCalls += 1
+    nowMs += ctrlMs
+    if (options.controllerStatus >= 200 && options.controllerStatus < 300) {
+      controllerApplied += 1
+      return new Response(JSON.stringify({ status: 'applied' }), { status: options.controllerStatus })
+    }
+    return new Response('{}', { status: options.controllerStatus })
+  }) as typeof fetch
+
+  const logs = createCapturingLogger()
+  const alerts: Array<{ event: string; summary: string }> = []
+  const metrics = createEmptyLearningMirrorMetrics()
+  const background: Promise<unknown>[] = []
+  const ctx = { waitUntil: (p: Promise<unknown>) => { background.push(p) } }
+
+  const env = {
+    KV: kv,
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+    MULTI_D1_STRICT: 'true',
+    ML_CONTROLLER_URL: 'https://controller.internal',
+    PG_MIRROR_HMAC_KEY: 'unit-test-hmac-key-card935-fake-clock-32bytes',
+  }
+
+  return {
+    env,
+    ctx,
+    metrics,
+    logs,
+    alerts,
+    outboxRows,
+    kvStore,
+    now: () => nowMs,
+    sleep: async (ms: number) => { nowMs += ms },
+    fetchImpl,
+    getCounts: () => ({
+      nowMs,
+      opsAttempts,
+      controllerCalls,
+      controllerApplied,
+      kvPutCalls,
+      kvPutSuccesses,
+      kvPutFailures,
+      kvLostKeys: [...kvStore.keys()].filter((k) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX)),
+      pendingNonBudgetOutbox: [...outboxRows.values()].filter((r) => r.state === 'pending' && r.error_class !== 'budget'),
+      pendingBudgetOutbox: [...outboxRows.values()].filter((r) => r.state === 'pending' && r.error_class === 'budget'),
+      logOnlyDrops: logs.lines.filter(
+        (l) =>
+          (l.includes('flush_fallback_outbox') && l.includes('persisted=false')) ||
+          (l.includes('coalesced_marker_after_timeout') && l.includes('persisted=false')),
+      ),
+    }),
+    async drain() {
+      for (let i = 0; i < background.length; i += 1) await background[i]
+    },
+  }
+}
+
+test('Card #935 (SPEC 12/24 補六): 400 healthy background flushes (ops 50ms, KV 100ms, ctrl 150ms) all reach PG with 0 outbox, 0 KV markers, 0 log-only', async () => {
+  const h = createCard935FakeClockHarness({ controllerStatus: 200, opsMode: 'ok' })
+  let bgDb: D1Database | null = null
+  await withWorkerLearningMirror(
+    h.env,
+    h.ctx,
+    async (env) => { bgDb = env.LEARNING_DB! },
+    {
+      now: h.now,
+      sleep: h.sleep,
+      fetchImpl: h.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, h.now),
+      logger: h.logs.logger,
+      metrics: h.metrics,
+      onAlert: (event, summary) => { h.alerts.push({ event, summary }) },
+    },
+  )
+
+  for (let i = 0; i < 400; i += 1) {
+    await bgDb!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await h.drain()
+  }
+
+  const c = h.getCounts()
+  assert.equal(h.metrics.appliedFlushes, 400, 'All 400 healthy background flushes must reach PG')
+  assert.equal(c.controllerApplied, 400)
+  assert.equal(c.pendingNonBudgetOutbox.length, 0, 'Must write 0 fallback outbox rows when healthy')
+  assert.equal(c.pendingBudgetOutbox.length, 0, 'Every write-ahead budget marker must resolve to applied')
+  assert.equal(h.metrics.budgetMarkersWritten, 400)
+  assert.equal(h.metrics.budgetMarkersResolved, 400)
+  assert.equal(c.kvLostKeys.length, 0, 'Stage 1 exit invariant: 0 pg_mirror:lost:* markers when healthy')
+  assert.equal(c.logOnlyDrops.length, 0, '0 log-only drops')
+})
+
+test('Card #935 (SPEC 12/24 補六): background 400 flushes with controller 503 + healthy ops D1 persist all 400 to outbox with 0 KV markers and 0 log-only', async () => {
+  const h = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'ok' })
+  let bgDb: D1Database | null = null
+  await withWorkerLearningMirror(
+    h.env,
+    h.ctx,
+    async (env) => { bgDb = env.LEARNING_DB! },
+    {
+      now: h.now,
+      sleep: h.sleep,
+      fetchImpl: h.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, h.now),
+      logger: h.logs.logger,
+      metrics: h.metrics,
+    },
+  )
+
+  for (let i = 0; i < 400; i += 1) {
+    await bgDb!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await h.drain()
+  }
+
+  const c = h.getCounts()
+  assert.equal(c.pendingNonBudgetOutbox.length, 400, 'Every one of 400 flushes must land in ops outbox')
+  assert.equal(c.pendingBudgetOutbox.length, 0, 'Budget markers must resolve after outbox persistence')
+  assert.equal(c.kvLostKeys.length, 0, 'Healthy ops D1 must not spill to KV lost markers')
+  assert.equal(c.logOnlyDrops.length, 0, '0 log-only drops')
+})
+
+test('Card #935 (SPEC 12/24 補六): controller 503 + ops D1 errors persist KV markers for all 400 background & 60 foreground flushes; failing KV still caps at 5s', async () => {
+  // Case A: Background 400 flushes, controller 503 + ops D1 throws immediately (0ms) -> 400+ KV markers, 0 log-only
+  const h0 = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'error_0ms' })
+  let bgDb0: D1Database | null = null
+  await withWorkerLearningMirror(
+    h0.env,
+    h0.ctx,
+    async (env) => { bgDb0 = env.LEARNING_DB! },
+    {
+      now: h0.now,
+      sleep: h0.sleep,
+      fetchImpl: h0.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, h0.now),
+      logger: h0.logs.logger,
+      metrics: h0.metrics,
+    },
+  )
+  for (let i = 0; i < 400; i += 1) {
+    await bgDb0!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await h0.drain()
+  }
+  const c0 = h0.getCounts()
+  assert.ok(c0.kvPutSuccesses >= 400, `Expected >= 400 healthy KV markers (40s fake clock > 5s), got ${c0.kvPutSuccesses}`)
+  assert.equal(c0.logOnlyDrops.length, 0, '0 log-only drops when KV is healthy')
+
+  // Case B: Background 400 flushes, controller 503 + ops D1 throws after 50ms -> hits 10s ops failure cap then coalesces to healthy KV for every flush
+  const h50 = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'error_50ms' })
+  let bgDb50: D1Database | null = null
+  await withWorkerLearningMirror(
+    h50.env,
+    h50.ctx,
+    async (env) => { bgDb50 = env.LEARNING_DB! },
+    {
+      now: h50.now,
+      sleep: h50.sleep,
+      fetchImpl: h50.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, h50.now),
+      logger: h50.logs.logger,
+      metrics: h50.metrics,
+    },
+  )
+  for (let i = 0; i < 400; i += 1) {
+    const tbl = R6_TABLES[i % R6_TABLES.length]
+    await bgDb50!.prepare(`INSERT INTO ${tbl} (id) VALUES (?)`).bind(i).run()
+    await h50.drain()
+  }
+  const c50 = h50.getCounts()
+  // Ops failure budget (10,000ms / 50ms = 200 failed ops attempts) stops hammering broken ops D1
+  assert.ok(c50.opsAttempts <= 205, `Failed ops attempts must be bounded by 10s ops cap, got ${c50.opsAttempts}`)
+  // Every flush (including flushes #101..#400 via coalesced KV marker) leaves a durable KV marker
+  assert.ok(c50.kvPutSuccesses >= 400, `Expected KV marker for every flush across 400 flushes, got ${c50.kvPutSuccesses}`)
+  const lostTables50 = new Set(
+    c50.kvLostKeys.flatMap((k) => parsePgMirrorLostValue(h50.kvStore.get(k) ?? '') ?? []),
+  )
+  assert.deepEqual([...lostTables50].sort(), [...R6_TABLES].sort())
+  assert.equal(
+    h50.logs.lines.filter((l) => l.includes('coalesced_marker_after_timeout') && l.includes('persisted=false')).length,
+    0,
+    'Every coalesced marker must persist to healthy KV (0 log-only)',
+  )
+
+  // Case C: Foreground 60 flushes (past 5s KV time: 60 * 100ms = 6s), controller 503 + ops D1 immediate error -> healthy KV still writes all 60!
+  const hFg = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'error_0ms' })
+  await withWorkerLearningMirror(
+    hFg.env,
+    hFg.ctx,
+    async (env) => {
+      for (let i = 0; i < 60; i += 1) {
+        const tbl = R6_TABLES[i % R6_TABLES.length]
+        for (let j = 0; j < 200; j += 1) {
+          await env.LEARNING_DB!.prepare(`INSERT INTO ${tbl} (id) VALUES (?)`).bind(j).run()
+        }
+        await hFg.drain()
+      }
+    },
+    {
+      now: hFg.now,
+      sleep: hFg.sleep,
+      fetchImpl: hFg.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, hFg.now),
+      logger: hFg.logs.logger,
+      metrics: hFg.metrics,
+    },
+  )
+  const cFg = hFg.getCounts()
+  assert.ok(cFg.kvPutSuccesses >= 60, `Foreground healthy KV must never degrade at 5s; got ${cFg.kvPutSuccesses}`)
+  assert.equal(cFg.logOnlyDrops.length, 0)
+
+  // Case D: Failing KV (throws after 100ms) DOES deduct from 5s reserve and caps at 50 failed attempts (5,000ms)
+  const hKvFail = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'error_50ms', kvMode: 'error_100ms' })
+  let bgDbFail: D1Database | null = null
+  await withWorkerLearningMirror(
+    hKvFail.env,
+    hKvFail.ctx,
+    async (env) => { bgDbFail = env.LEARNING_DB! },
+    {
+      now: hKvFail.now,
+      sleep: hKvFail.sleep,
+      fetchImpl: hKvFail.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, hKvFail.now),
+      logger: hKvFail.logs.logger,
+      metrics: hKvFail.metrics,
+    },
+  )
+  for (let i = 0; i < 120; i += 1) {
+    await bgDbFail!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await hKvFail.drain()
+  }
+  const cKvFail = hKvFail.getCounts()
+  assert.equal(cKvFail.kvPutFailures, 50, `Failing KV (100ms each) must cap at 5s = 50 attempts, got ${cKvFail.kvPutFailures}`)
+
+  // Case E: opsDb missing (!opsDb branch) across 60 flushes (6s healthy KV > 5s) -> all 60 persist to KV, 0 log-only
+  const hNoOps = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'ok' })
+  let bgNoOps: D1Database | null = null
+  await withWorkerLearningMirror(
+    { ...hNoOps.env, OPS_DB: undefined as any },
+    hNoOps.ctx,
+    async (env) => { bgNoOps = env.LEARNING_DB! },
+    {
+      now: hNoOps.now,
+      sleep: hNoOps.sleep,
+      fetchImpl: hNoOps.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, hNoOps.now),
+      logger: hNoOps.logs.logger,
+      metrics: hNoOps.metrics,
+    },
+  )
+  for (let i = 0; i < 60; i += 1) {
+    await bgNoOps!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await hNoOps.drain()
+  }
+  const cNoOps = hNoOps.getCounts()
+  assert.ok(cNoOps.kvPutSuccesses >= 60, `Missing opsDb healthy KV must persist all 60 flushes (>5s), got ${cNoOps.kvPutSuccesses}`)
+  assert.equal(cNoOps.logOnlyDrops.length, 0)
+})
+
+r6Test('Card #935 (SPEC 12/24 補六): all three unresponsive (controller + ops D1 + KV) stays <= 30s total, business unaffected, alerts emitted', async () => {
+  // Verify exact default budget sum: HTTP 15s + ops 10s + KV 5s = 30s
+  assert.equal(15_000 + D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS, 30_000)
+
+  // Proportional 1/50th scale (HTTP 300ms [100ms + 40ms + 100ms = 240ms] + marker 300ms [200ms ops + 100ms KV] = 540ms <= 600ms)
+  const hangOps = {
+    prepare() {
+      const s: any = {
+        bind: () => s,
+        first: () => new Promise(() => undefined),
+        run: () => new Promise(() => undefined),
+      }
+      return s
+    },
+    batch: () => new Promise(() => undefined),
+  } as unknown as D1Database
+  const hangKv = {
+    async get(key: string) {
+      return key === LEARNING_ROUTING_KV_KEY ? JSON.stringify({ mode: 'dual_write_read_d1' }) : null
+    },
+    put: () => new Promise<void>(() => undefined),
+  } as unknown as KVNamespace
+  const learning = createFakeLearningD1()
+  const alerts: Array<{ event: string; summary: string }> = []
+  const logs = createCapturingLogger()
+  const background: Promise<unknown>[] = []
+  const ctx = { waitUntil: (p: Promise<unknown>) => { background.push(p) } }
+
+  let bgDb: D1Database | null = null
+  const businessReturn = await withWorkerLearningMirror(
+    {
+      KV: hangKv,
+      LEARNING_DB: learning.db,
+      OPS_DB: hangOps,
+      MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+      MULTI_D1_STRICT: 'true',
+      ML_CONTROLLER_URL: 'https://controller.internal',
+      PG_MIRROR_HMAC_KEY: 'unit-test-hmac-key-card935-all-three-hang-32b',
+    },
+    ctx,
+    async (env) => {
+      bgDb = env.LEARNING_DB!
+      return 'business_ok'
+    },
+    {
+      httpTimeoutMs: 100,
+      retryDelayMs: 40,
+      invocationBudgetMs: 300,
+      markerTimeoutMs: 300,
+      breaker: new MirrorCircuitBreaker(),
+      logger: logs.logger,
+      onAlert: (event, summary) => { alerts.push({ event, summary }) },
+      fetchImpl: ((_url: any, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })))
+        })) as typeof fetch,
+    },
+  )
+  assert.equal(businessReturn, 'business_ok', 'Business result must be unaffected')
+
+  const t0 = Date.now()
+  for (let i = 0; i < 5; i += 1) {
+    const res = await bgDb!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    assert.equal(res.success, true, 'D1 business write must succeed while all 3 mirror targets hang')
+    for (let j = 0; j < background.length; j += 1) await background[j]
+  }
+  const elapsed = Date.now() - t0
+  // Scaled 30s budget = 600ms (with small event-loop slack < 1000ms; 5x unguarded would be ~2700ms+)
+  assert.ok(elapsed < 1_000, `All 3 unresponsive across 5 flushes must stay <= 1x scaled 30s budget (600ms), took ${elapsed}ms`)
+  assert.ok(alerts.some((a) => a.event === 'outbox_fallback'), 'Must emit outbox_fallback alert')
+  assert.ok(logs.lines.some((l) => l.includes('marker_timeout')), 'Must emit ERROR log on timeout')
+})
+
+test('Card #935 (SPEC 12/24 補六): foreground keeps r7 budget accounting; d1_only unchanged; node-runner healthy ops never exhaust 10s ops cap', async () => {
+  // 1. Foreground healthy HTTP still caps at 15s (identical to r7!)
+  const hFgHttp = createCard935FakeClockHarness({ controllerStatus: 200, opsMode: 'ok', controllerLatencyMs: 150 })
+  await withWorkerLearningMirror(
+    hFgHttp.env,
+    hFgHttp.ctx,
+    async (env) => {
+      for (let i = 0; i < 105; i += 1) {
+        for (let j = 0; j < 200; j += 1) {
+          await env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(j).run()
+        }
+        await hFgHttp.drain()
+      }
+    },
+    {
+      now: hFgHttp.now,
+      sleep: hFgHttp.sleep,
+      fetchImpl: hFgHttp.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, hFgHttp.now),
+      logger: hFgHttp.logs.logger,
+      metrics: hFgHttp.metrics,
+    },
+  )
+  assert.ok(
+    hFgHttp.metrics.budgetExceededFlushes >= 1,
+    'Foreground healthy HTTP must still honor r7 15s invocation budget cap',
+  )
+
+  // 2. d1_only: identical to main (0 proxy, 0 ops/KV/controller calls)
+  const offKv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'd1_only' }) })
+  const offLearning = createFakeLearningD1()
+  const offOps = createFakeOpsD1()
+  let offSameEnv = false
+  const offEnv = {
+    KV: offKv.kv,
+    LEARNING_DB: offLearning.db,
+    OPS_DB: offOps.db,
+    MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+    MULTI_D1_STRICT: 'true',
+  }
+  await withWorkerLearningMirror(offEnv, null, async (env) => {
+    offSameEnv = env === offEnv && env.LEARNING_DB === offLearning.db
+    await env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (1)').run()
+  })
+  assert.equal(offSameEnv, true)
+  assert.equal(offOps.outboxRows.size, 0)
+
+  // 3. Node-runner long-running job (ops 50ms per marker): 250 healthy ops markers (= 12.5s > 10s)
+  //    MUST ALL persist to ops D1 (0 KV lost markers!); failing ops markers still cap at 10s (200 attempts)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-card935-node-'))
+  try {
+    let nodeNowMs = 1_767_200_000_000
+    const nodeOps = createFakeOpsD1()
+    const timedOpsDb = {
+      prepare(sql: string) {
+        const inner = nodeOps.db.prepare(sql)
+        const wrap = (stmt: D1PreparedStatement): any => ({
+          bind: (...v: unknown[]) => wrap(stmt.bind(...v)),
+          async run() { nodeNowMs += 50; return stmt.run() },
+          async all() { nodeNowMs += 50; return stmt.all() },
+          async first() { nodeNowMs += 50; return stmt.first() },
+        })
+        return wrap(inner)
+      },
+    } as unknown as D1Database
+    const nodeKv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }) })
+    const nodeMetrics = createEmptyLearningMirrorMetrics()
+    const failingLearningDb = {
+      prepare() {
+        const s: any = {
+          bind: () => s,
+          async run() { throw new Error('D1_ERROR: Network connection lost.') },
+        }
+        return s
+      },
+    } as unknown as D1Database
+
+    await withNodeSpoolLearningMirror(
+      {
+        KV: nodeKv.kv,
+        LEARNING_DB: failingLearningDb,
+        OPS_DB: timedOpsDb,
+        MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+        MULTI_D1_STRICT: 'true',
+      },
+      {
+        source: 'node:screener',
+        runId: 'card935-node-healthy-ops',
+        jobTables: ['strategy_decision_log'],
+        spoolPath: path.join(tmpDir, 'node-healthy.jsonl'),
+        now: () => nodeNowMs,
+        metrics: nodeMetrics,
+        logger: createCapturingLogger().logger,
+      },
+      async (env) => {
+        for (let i = 0; i < 250; i += 1) {
+          await assert.rejects(
+            () => env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(i).run(),
+            /Network connection lost/,
+          )
+        }
+      },
+    )
+    assert.equal(nodeMetrics.outboxWrites, 251, '1 inflight + 250 healthy ops markers (>10s) must ALL land in ops D1')
+    assert.equal(nodeKv.getCounts().putCalls, 0, 'Healthy ops D1 in node-runner must emit 0 KV lost markers')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+// ── 41–45. Card #952 (SPEC 12/25): Same-time RETURNING row_image dual-write ──
+
+test('Card #952: dual-write OFF sends byte-for-byte identical SQL to D1 with zero RETURNING', async () => {
+  const seenSqls: string[] = []
+  const rawDb = {
+    prepare(sql: string) {
+      const makeStmt = (params: unknown[]): D1PreparedStatement => ({
+        bind(...values: unknown[]) {
+          return makeStmt(values)
+        },
+        async run<T>() {
+          seenSqls.push(sql)
+          return { success: true, results: [] as T[], meta: { changes: 1, last_row_id: 0 } } as D1Result<T>
+        },
+        async all<T>() {
+          seenSqls.push(sql)
+          return { success: true, results: [] as T[], meta: { changes: 1, last_row_id: 0 } } as D1Result<T>
+        },
+        async first<T>() {
+          seenSqls.push(sql)
+          return null as T | null
+        },
+        async raw<T>() {
+          seenSqls.push(sql)
+          return [] as T[]
+        },
+      } as unknown as D1PreparedStatement)
+      return makeStmt([])
+    },
+    async batch<T>(stmts: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      const out: D1Result<T>[] = []
+      for (const s of stmts) out.push(await s.run<T>())
+      return out
+    },
+  } as unknown as D1Database
+
+  const kvOff = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'd1_only' }) })
+  const originalSql = `UPDATE strategy_decision_log SET evaluable=?, evidence_json=json_patch(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, ?) WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?`
+
+  await withWorkerLearningMirror(
+    { KV: kvOff.kv, LEARNING_DB: rawDb, MULTI_D1_ACTIVE_DOMAINS: 'learning', MULTI_D1_STRICT: 'true' },
+    null,
+    async (env) => {
+      const s1 = markRowImageStatement(
+        env.LEARNING_DB!.prepare(originalSql).bind(1, '{"k":"測試"}', '2026-12-20', '2330', 's1', 'v1'),
+        {
+          op: 'update',
+          table: 'strategy_decision_log',
+          pk: ['decision_id'],
+          columns: ['evaluable', 'evidence_json'],
+        },
+      )
+      await s1.run()
+      await env.LEARNING_DB!.batch([
+        markRowImageStatement(
+          env.LEARNING_DB!.prepare(originalSql).bind(1, '{"k":"批次"}', '2026-12-20', '2330', 's1', 'v1'),
+          {
+            op: 'update',
+            table: 'strategy_decision_log',
+            pk: ['decision_id'],
+            columns: ['evaluable', 'evidence_json'],
+          },
+        ),
+      ])
+    },
+  )
+
+  assert.equal(seenSqls.length, 2)
+  assert.equal(seenSqls[0], originalSql, 'dual-write OFF .run() SQL must be byte-for-byte unchanged')
+  assert.equal(seenSqls[1], originalSql, 'dual-write OFF .batch() SQL must be byte-for-byte unchanged')
+  assert.equal(/\bRETURNING\b/i.test(seenSqls[0]), false)
+  assert.equal(/\bRETURNING\b/i.test(seenSqls[1]), false)
+})
+
+test('Card #952: dual-write ON real SQLite RETURNING captures row_image and preserves caller meta.changes & empty results', async () => {
+  const schemaPath = path.resolve(process.cwd(), 'domain-schemas/learning.sql')
+  const schemaSql = fs.readFileSync(schemaPath, 'utf8').replace(/^\uFEFF/, '')
+
+  const makePair = () => {
+    const sqliteOff = new DatabaseSync(':memory:')
+    sqliteOff.exec(schemaSql)
+    const sqliteOn = new DatabaseSync(':memory:')
+    sqliteOn.exec(schemaSql)
+    return { sqliteOff, d1Off: createSqliteD1(sqliteOff), sqliteOn, d1On: createSqliteD1(sqliteOn) }
+  }
+
+  const { sqliteOff, d1Off, sqliteOn, d1On } = makePair()
+  try {
+    const flushed: LearningMirrorFlushPayload[] = []
+    const recorder = new LearningMirrorRecorder({
+      source: 'worker',
+      contextTables: WORKER_LEARNING_WRITE_TABLES,
+      sink: {
+        async sendFlush(payload) {
+          flushed.push(payload)
+          return { ok: true, status: 'applied' }
+        },
+      },
+    })
+    const mirroredDb = createLearningMirrorD1(d1On as unknown as D1Database, recorder)
+
+    // 1) strategy_policy_state INSERT (new, update, stale 0-row no-op, Chinese JSON)
+    const policySql = `
+      INSERT INTO strategy_policy_state (
+        policy_id, version, status, strategy_weights_json, threshold_deltas_json, evidence_json, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(policy_id) DO UPDATE SET
+        version=excluded.version, status=excluded.status,
+        strategy_weights_json=excluded.strategy_weights_json,
+        threshold_deltas_json=excluded.threshold_deltas_json,
+        evidence_json=excluded.evidence_json, updated_at=excluded.updated_at
+      WHERE COALESCE(json_extract(strategy_policy_state.evidence_json, '$.date'), '')
+        <= json_extract(excluded.evidence_json, '$.date')
+    `
+    const policySpec = {
+      op: 'insert' as const,
+      table: 'strategy_policy_state',
+      pk: ['policy_id'],
+      columns: ['policy_id', 'version', 'status', 'strategy_weights_json', 'threshold_deltas_json', 'evidence_json', 'updated_at'],
+    }
+    const runPolicy = async (db: D1Database, date: string, ver: string, note: string) => {
+      const binds = ['pol-1', ver, 'active', '{"s1":1}', '{}', JSON.stringify({ date, note }), `${date}T00:00:00Z`]
+      return await markRowImageStatement(db.prepare(policySql).bind(...binds), policySpec).run()
+    }
+
+    const r1Off = await runPolicy(d1Off as unknown as D1Database, '2026-12-20', 'v1', '中文初始')
+    const r1On = await runPolicy(mirroredDb, '2026-12-20', 'v1', '中文初始')
+    assert.equal(r1On.meta.changes, r1Off.meta.changes, 'INSERT meta.changes must match dual-write OFF')
+    assert.equal(r1On.meta.changes, 1)
+    assert.deepEqual(r1On.results, [], 'caller results must stay empty when original SQL had no RETURNING')
+
+    // Stale date -> 0 rows modified!
+    const r2Off = await runPolicy(d1Off as unknown as D1Database, '2026-12-19', 'v0', '舊資料')
+    const r2On = await runPolicy(mirroredDb, '2026-12-19', 'v0', '舊資料')
+    assert.equal(r2On.meta.changes, r2Off.meta.changes, '0-row stale ON CONFLICT meta.changes must match OFF')
+    assert.equal(r2On.meta.changes, 0)
+    assert.deepEqual(r2On.results, [])
+
+    // 2) strategy_decision_log UPDATE inside db.batch() (json_patch + NULL + Chinese JSON)
+    const seedDecision = `
+      INSERT INTO strategy_decision_log (
+        decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status, alpha_bucket,
+        matched, match_score, reason_code, context_json, evidence_json, created_at, evaluable,
+        unavailable_reason, evaluation_contract_version, evaluability_status
+      ) VALUES ('dec-1', '2026-12-20', '2330', '台積電', 's0193', 'v1', 'active', 'momentum',
+        0, NULL, 'legacy', '{}', '{"existing":"保留中文"}', '2026-12-20 00:00:00', 0, NULL, 'legacy', 'UNKNOWN_LEGACY')
+    `
+    sqliteOff.exec(seedDecision)
+    sqliteOn.exec(seedDecision)
+
+    const updateDecSql = `
+      UPDATE strategy_decision_log
+         SET evaluable=?, evaluability_status=?, unavailable_reason=?,
+             evaluation_contract_version='strategy-evaluation-v2',
+             matched=?, match_score=?, reason_code=?,
+             evidence_json=json_patch(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, ?)
+       WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?
+    `
+    const updateDecSpec = {
+      op: 'update' as const,
+      table: 'strategy_decision_log',
+      pk: ['decision_id'],
+      columns: ['evaluable', 'evaluability_status', 'unavailable_reason', 'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json'],
+    }
+    const batchOff = await d1Off.batch([
+      markRowImageStatement(
+        d1Off.prepare(updateDecSql).bind(1, 'EVALUABLE', null, 1, 88.5, 'strategy_spec_matched', '{"patch":"繁中測試"}', '2026-12-20', '2330', 's0193', 'v1') as unknown as D1PreparedStatement,
+        updateDecSpec,
+      ),
+    ])
+    const batchOn = await mirroredDb.batch([
+      markRowImageStatement(
+        mirroredDb.prepare(updateDecSql).bind(1, 'EVALUABLE', null, 1, 88.5, 'strategy_spec_matched', '{"patch":"繁中測試"}', '2026-12-20', '2330', 's0193', 'v1'),
+        updateDecSpec,
+      ),
+    ])
+    assert.equal(batchOn[0].meta.changes, batchOff[0].meta.changes, 'batch UPDATE meta.changes must match OFF')
+    assert.equal(batchOn[0].meta.changes, 1)
+    assert.deepEqual(batchOn[0].results, [], 'batch caller results must stay empty')
+
+    // 3) strategy_label_matrix_runs_v4 tuple-SET summary refresh (dynamic +6)
+    const seedRun = `
+      INSERT INTO strategy_label_matrix_runs_v4 (
+        producer_run_id, signal_date, status, reference_candidate_count, strategy_count,
+        expected_cell_count, persisted_cell_count, strategy_registry_checksum, labeler_version, reference_contract_version
+      ) VALUES ('run-1', '2026-12-20', 'ready', 1, 1, 1, 1, 'chk', 'v4', 'rc-v4')
+    `
+    sqliteOff.exec(seedRun)
+    sqliteOn.exec(seedRun)
+    const sumOff = await d1Off.prepare(matrixRunSummaryRefreshSql()).bind(...matrixRunSummaryRefreshBinds('run-1', '2026-12-20')).run()
+    const sumOn = await markRowImageStatement(
+      mirroredDb.prepare(matrixRunSummaryRefreshSql()).bind(...matrixRunSummaryRefreshBinds('run-1', '2026-12-20')),
+      MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
+    ).run()
+    assert.equal(sumOn.meta.changes, sumOff.meta.changes)
+    assert.equal(sumOn.meta.changes, 1)
+
+    await recorder.finishInvocation()
+    const allEntries = flushed.flatMap((p) => p.entries)
+    const rowImages = allEntries.filter((e): e is LearningMirrorRowImageEntry => e.type === 'row_image')
+    assert.equal(rowImages.length, 4)
+
+    // Verify captured policy insert row
+    assert.equal(rowImages[0].op, 'insert')
+    assert.equal(rowImages[0].table, 'strategy_policy_state')
+    assert.equal(rowImages[0].rows.length, 1)
+    assert.equal(rowImages[0].rows[0].policy_id, 'pol-1')
+    assert.ok(String(rowImages[0].rows[0].evidence_json).includes('中文初始'))
+
+    // Verify 0-row stale update captured empty rows[] and changes=0
+    assert.equal(rowImages[1].rows.length, 0)
+    assert.equal(rowImages[1].d1_meta.changes, 0)
+
+    // Verify decision_log UPDATE captured ONLY pk + modified columns (no context_json!) and exact patched JSON
+    assert.equal(rowImages[2].op, 'update')
+    assert.equal(rowImages[2].table, 'strategy_decision_log')
+    assert.equal(rowImages[2].rows.length, 1)
+    assert.equal(rowImages[2].rows[0].decision_id, 'dec-1')
+    assert.equal(rowImages[2].rows[0].unavailable_reason, null)
+    assert.equal('context_json' in rowImages[2].rows[0], false, 'UPDATE row_image must NOT fetch untouched context_json')
+    assert.deepEqual(
+      JSON.parse(String(rowImages[2].rows[0].evidence_json)),
+      { existing: '保留中文', patch: '繁中測試' },
+    )
+
+    // Verify matrix run summary UPDATE captured producer_run_id + summary_* columns
+    assert.equal(rowImages[3].op, 'update')
+    assert.equal(rowImages[3].table, 'strategy_label_matrix_runs_v4')
+    assert.equal(rowImages[3].rows[0].producer_run_id, 'run-1')
+    assert.equal(rowImages[3].rows[0].summary_matrix_rows, 0)
+  } finally {
+    sqliteOff.close()
+    sqliteOn.close()
+  }
+})
+
+test('Card #952 (SPEC #7): row_image splits batches >maxBufferBytes in order and degrades single oversized row to fallback + alert', async () => {
+  const flushed: LearningMirrorFlushPayload[] = []
+  const alerts: Array<{ event: string; summary: string }> = []
+  const opsOutboxRows: Array<{ kind: string; errorClass: string; tables: string[] }> = []
+  const capturedLogs = createCapturingLogger()
+
+  const fakeOpsDb = {
+    prepare(sql: string) {
+      let bound: unknown[] = []
+      const stmt: any = {
+        bind(...v: unknown[]) {
+          bound = v
+          return stmt
+        },
+        async first() {
+          return { pending_bytes: 0 }
+        },
+        async run() {
+          if (sql.includes('INSERT OR IGNORE INTO pg_mirror_outbox_v1')) {
+            opsOutboxRows.push({
+              kind: String(bound[2]),
+              tables: JSON.parse(String(bound[3])),
+              errorClass: String(bound[8]),
+            })
+          }
+          return { success: true, results: [], meta: { changes: 1 } }
+        },
+      }
+      return stmt
+    },
+    async batch(stmts: D1PreparedStatement[]) {
+      const out = []
+      for (const s of stmts) out.push(await s.run())
+      return out
+    },
+  } as unknown as D1Database
+
+  const sink = createWorkerHttpMirrorSink({
+    env: {
+      ML_CONTROLLER_URL: 'https://ctl.example.test',
+      PG_MIRROR_HMAC_KEY: 'test-key-card-952',
+    },
+    opsDb: fakeOpsDb,
+    source: 'worker',
+    contextTables: ['strategy_decision_log', 'strategy_label_matrix_v4'],
+    fetchImpl: (async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as LearningMirrorFlushPayload
+      flushed.push(parsed)
+      return new Response(JSON.stringify({ status: 'applied', error_class: null }), { status: 200 })
+    }) as typeof fetch,
+    logger: capturedLogs.logger,
+    onAlert: (event, summary) => {
+      alerts.push({ event, summary })
+    },
+  })
+
+  // Use a tight 4 KiB buffer cap to test production 2 MiB splitting & oversize fallback deterministically
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    sink,
+    contextTables: ['strategy_decision_log', 'strategy_label_matrix_v4'],
+    maxBufferBytes: 4096,
+    logger: capturedLogs.logger,
+  })
+
+  // Case A: 20 rows × ~500B = ~10 KiB -> must split into multiple <= 4 KiB flushes with 0 oversize alerts
+  const spec = {
+    op: 'update' as const,
+    table: 'strategy_decision_log',
+    pk: ['decision_id'],
+    columns: ['evaluable', 'evidence_json'],
+  }
+  const normalRows = Array.from({ length: 20 }, (_, i) => ({
+    decision_id: `dec-${String(i).padStart(2, '0')}`,
+    evaluable: 1,
+    evidence_json: JSON.stringify({ idx: i, pad: 'x'.repeat(420) }),
+  }))
+  recorder.recordSingleRowImage(spec, normalRows)
+  await recorder.flush()
+
+  assert.ok(flushed.length >= 3, `expected >= 3 split flushes for 10KiB under 4KiB cap, got ${flushed.length}`)
+  for (const p of flushed) {
+    assert.ok(Buffer.byteLength(JSON.stringify(p), 'utf8') <= 4300, 'each split flush must stay within cap')
+  }
+  const receivedIds = flushed.flatMap((p) =>
+    p.entries.flatMap((e) => (e.type === 'row_image' ? e.rows.map((r) => r.decision_id) : [])),
+  )
+  assert.deepEqual(receivedIds, normalRows.map((r) => r.decision_id), 'split flushes must preserve exact row order')
+  assert.equal(alerts.length, 0, 'normal split flushes must emit 0 oversize alerts')
+
+  // Case B: single row alone > 4 KiB -> must NOT send oversized HTTP payload; degrades to table_dirty + alert + safe log
+  const secretMarker = 'SENSITIVE_JSON_PAYLOAD_NEVER_LOG'
+  const oversizedRow = {
+    decision_id: 'dec-giant',
+    evaluable: 1,
+    evidence_json: secretMarker + 'y'.repeat(5000),
+  }
+  const flushesBefore = flushed.length
+  recorder.recordSingleRowImage(spec, [oversizedRow])
+  await recorder.finishInvocation()
+
+  assert.equal(flushed.length, flushesBefore, 'oversized single row must NOT be sent via HTTP')
+  assert.equal(opsOutboxRows.length, 1, 'oversized single row must write table_dirty outbox fallback')
+  assert.equal(opsOutboxRows[0].kind, 'table_dirty')
+  assert.equal(opsOutboxRows[0].errorClass, 'budget')
+  assert.deepEqual(opsOutboxRows[0].tables, ['strategy_decision_log'])
+  assert.equal(alerts.some((a) => a.event === 'row_image_oversized'), true, 'must emit row_image_oversized alert')
+  // S-F: verify zero row JSON leaked into logs or alert summaries!
+  for (const line of [...capturedLogs.lines, ...alerts.map((a) => a.summary)]) {
+    assert.equal(line.includes(secretMarker), false, 'logs/alerts must NEVER leak row_image values (S-F)')
+  }
+})
+
+test('Card #952: buildRowImageReturningSql rejects unsafe table/column identifiers fail-closed', () => {
+  assert.throws(
+    () => buildRowImageReturningSql('DELETE FROM pg_class', { op: 'delete', table: 'pg_class', pk: ['id'], columns: [] }),
+    /Unsafe row_image table/,
+  )
+  assert.throws(
+    () => buildRowImageReturningSql('UPDATE t SET a=1', { op: 'update', table: 't', pk: ['id'], columns: ['a; DROP TABLE t'] }),
+    /Unsafe row_image column/,
+  )
+  assert.throws(
+    () => buildRowImageReturningSql('DELETE FROM t', { op: 'delete', table: 't', pk: ['id'], columns: ['extra'] }),
+    /empty columns/,
+  )
+  assert.equal(
+    buildRowImageReturningSql('DELETE FROM parameter_candidate_evidence WHERE id = ?;', {
+      op: 'delete',
+      table: 'parameter_candidate_evidence',
+      pk: ['id'],
+      columns: [],
+    }),
+    'DELETE FROM parameter_candidate_evidence WHERE id = ? RETURNING "id"',
+  )
+})
+
+// ── 45. Card #952 CR r1 F1: Paced DB + Post-Verify Proxy + all 5 paced paths + unattached alert ──
+
+test('Card #952 CR r1 F1: row_image penetrates createPacedLearningD1 and postVerifyTaskCheckpoint while preserving pacing, lease, acks, and alerts on unattached wrappers', async () => {
+  const learningSchemaSql = fs.readFileSync(
+    path.resolve(process.cwd(), 'domain-schemas/learning.sql'),
+    'utf8',
+  )
+  const rawSqlite = new DatabaseSync(':memory:')
+  rawSqlite.exec(learningSchemaSql)
+  const baseD1 = createSqliteD1(rawSqlite)
+
+  // Seed rows needed by all 5 paced formal paths
+  rawSqlite.exec(`
+    INSERT INTO strategy_label_matrix_runs_v4
+      (producer_run_id, signal_date, status, reference_candidate_count, strategy_count, expected_cell_count, persisted_cell_count, strategy_registry_checksum, labeler_version, reference_contract_version, created_at, updated_at)
+    VALUES
+      ('run-f1', '2026-12-20', 'ready', 1, 1, 1, 1, 'chk-f1', 'v4', 'rc-v4', '2026-12-20 00:00:00', '2026-12-20 00:00:00');
+    INSERT INTO strategy_label_matrix_v4
+      (signal_date, symbol, producer_run_id, strategy_id, strategy_version, strategy_status, alpha_bucket, family_id, production_owner, strategy_hit, evaluable, weak_label, affinity, match_strength, threshold_margin, affinity_evidence_count, position_weight, challenger_affinity, challenger_affinity_version, overlap, labeler_version, strategy_registry_checksum, reference_contract_version, created_at)
+    VALUES
+      ('2026-12-20', '2330', 'run-f1', 's1', 'v1', 'active', 'momentum', 'fam-1', 0, 1, 1, 0.5, 0.5, 0.85, 0.1, 1, 0.1, 0, 'old', 0.0, 'v4', 'chk-f1', 'rc-v4', '2026-12-20 00:00:00');
+    INSERT INTO selection_reference_snapshots_v1
+      (signal_date, symbol, producer_run_id, stock_id, name, market_segment, sector, hard_gate_passed, hard_gate_reason, feature_available, strategy_labeled, strategy_selected, ml_selected, l4_selected, ev_owner_available, final_signal, selection_stage, allocation_selected, strategy_labeler_version, strategy_registry_checksum, feature_contract_version, created_at)
+    VALUES
+      ('2026-12-20', '2330', 'run-f1', 1, '台積電', 'TWSE', '電子', 1, 'ok', 1, 1, 1, 1, 1, 1, 'BUY', 'final', 1, 'v4', 'chk-f1', 'fc', '2026-12-20 00:00:00');
+    INSERT INTO strategy_decision_log
+      (decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status, alpha_bucket, evaluable, evaluability_status, unavailable_reason, evaluation_contract_version, matched, match_score, reason_code, context_json, evidence_json, created_at)
+    VALUES
+      ('legacy-dec-id', '2026-12-20', '2330', '台積電', 's1', 'v1', 'active', 'momentum', 0, 'UNKNOWN_LEGACY', 'old', 'v1', 0, 0.0, 'old', '{}', '{}', '2026-12-20 00:00:00');
+  `)
+
+  // 1) Dual-write OFF + createPacedLearningD1 -> 0 RETURNING, byte-for-byte unchanged SQL
+  const offSeenSql: string[] = []
+  const offSpyD1 = new Proxy(baseD1, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          offSeenSql.push(sql)
+          return target.prepare(sql)
+        }
+      }
+      const v = Reflect.get(target, prop, target)
+      return typeof v === 'function' ? v.bind(target) : v
+    },
+  })
+  const offPacer = createLearningReadPacer({ stage: 'test-off', pagePauseMs: 0, log: () => {} })
+  const offPacedDb = createPacedLearningD1(offSpyD1, offPacer)
+  const policyState: StrategyAdaptivePolicyState = {
+    policy_id: 'strategy_adaptive_policy_v1',
+    version: 'v1',
+    status: 'active',
+    strategy_weights: { s1: 1.0 },
+    threshold_deltas: {},
+    lifecycle_recommendations: {},
+    evidence: {
+      version: 'v1',
+      date: '2026-12-20',
+      source: 'strategy_reward_ledger',
+      production_effect: true,
+      requires_approval_to_activate: false,
+      threshold_owner: 'versioned_strategy_spec',
+      pit_rule: 'knowledge_cutoff_lt_signal_date',
+      weight_semantics: 'relative_pending_buy_gate_share_not_capital_allocation',
+      selection_participation_semantics: 'all_non_retired_strategies_single_evaluation_stream',
+      eligible_strategy_count: 1,
+      missing_evidence: {},
+    },
+    updated_at: '2026-12-20T00:00:00Z',
+  }
+  await persistStrategyPolicyState(offPacedDb, policyState, { skipEnsure: true })
+  assert.ok(offSeenSql.length >= 2)
+  assert.ok(offSeenSql.every((s) => !/\bRETURNING\b/i.test(s)), 'dual-write OFF must emit zero RETURNING')
+
+  // 2) Dual-write ON + postVerifyTaskCheckpoint Proxy + createPacedLearningD1 -> ALL 5 paced formal paths!
+  const capturedPayloads: LearningMirrorFlushPayload[] = []
+  const unmirroredEvents: Array<{ method: string; tables: string[] }> = []
+  const warnLogs: string[] = []
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    logger: {
+      info: () => {},
+      warn: (msg) => { warnLogs.push(msg) },
+      error: () => {},
+    },
+    sink: {
+      async sendFlush(payload) {
+        capturedPayloads.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onUnmirroredContext(method, tables) {
+        unmirroredEvents.push({ method, tables: [...tables] })
+      },
+    },
+  })
+
+  try {
+    const mirrorDb = createLearningMirrorD1(baseD1, recorder)
+    let assertActiveCalls = 0
+    const scopedEnv = wrapPostVerifyScopedEnvironment(
+      { LEARNING_DB: mirrorDb } as unknown as Parameters<typeof wrapPostVerifyScopedEnvironment>[0],
+      async () => { assertActiveCalls += 1 },
+    )
+    const pacer = createLearningReadPacer({ stage: 'test-on-f1', pagePauseMs: 0, log: () => {} })
+    const pacedAndScopedDb = createPacedLearningD1(scopedEnv.LEARNING_DB, pacer)
+
+    // Path 1: real persistStrategyPolicyState (strategy_policy_state) via paced+scoped batch()
+    await persistStrategyPolicyState(
+      pacedAndScopedDb,
+      { ...policyState, version: 'v2-paced', evidence: { ...policyState.evidence, date: '2026-12-21' } },
+      { skipEnsure: true },
+    )
+
+    // Path 2: strategy_label_matrix_v4 projection UPDATE via paced+scoped batch()
+    await pacedAndScopedDb.batch([
+      markRowImageStatement(
+        pacedAndScopedDb.prepare(`
+          UPDATE strategy_label_matrix_v4
+             SET production_owner=?,
+                 challenger_affinity=CASE
+                   WHEN evaluable=1 AND strategy_hit=1
+                   THEN ROUND(MIN(100.0, MAX(0.0, COALESCE(match_strength, 0) * ?)), 3)
+                   ELSE 0
+                 END,
+                 challenger_affinity_version=?
+           WHERE signal_date=? AND producer_run_id=?
+             AND strategy_id=? AND strategy_version=?
+        `).bind(1, 100.0, 'chal-f1', '2026-12-20', 'run-f1', 's1', 'v1'),
+        {
+          op: 'update',
+          table: 'strategy_label_matrix_v4',
+          pk: ['signal_date', 'symbol', 'producer_run_id', 'strategy_id', 'strategy_version'],
+          columns: ['production_owner', 'challenger_affinity', 'challenger_affinity_version'],
+        },
+      ),
+    ])
+
+    // Path 3: strategy_label_matrix_runs_v4 summary refresh via paced+scoped .run()
+    await markRowImageStatement(
+      pacedAndScopedDb.prepare(matrixRunSummaryRefreshSql()).bind(...matrixRunSummaryRefreshBinds('run-f1', '2026-12-20')),
+      MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
+    ).run()
+
+    // Path 4: strategy_decision_log PIT rebuild UPDATE via paced+scoped batch()
+    await pacedAndScopedDb.batch([
+      markRowImageStatement(
+        pacedAndScopedDb.prepare(`
+          UPDATE strategy_decision_log
+             SET evaluable=?, evaluability_status=?, unavailable_reason=?,
+                 evaluation_contract_version='strategy-evaluation-v2',
+                 matched=?, match_score=?, reason_code=?,
+                 evidence_json=json_patch(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, ?)
+           WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?
+        `).bind(1, 'EVALUABLE', null, 1, 0.9, 'strategy_spec_matched', '{"f1":true}', '2026-12-20', '2330', 's1', 'v1'),
+        {
+          op: 'update',
+          table: 'strategy_decision_log',
+          pk: ['decision_id'],
+          columns: [
+            'evaluable', 'evaluability_status', 'unavailable_reason',
+            'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json',
+          ],
+        },
+      ),
+    ])
+
+    // Path 5: real strategyDecisionGridRepairUpsertSql (both in & between) via paced+scoped .run()
+    await markRowImageStatement(
+      pacedAndScopedDb.prepare(strategyDecisionGridRepairUpsertSql({ kind: 'in', count: 1 }))
+        .bind('2026-12-20', 'run-f1', '2330'),
+      {
+        op: 'insert',
+        table: 'strategy_decision_log',
+        pk: ['decision_id'],
+        conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
+        columns: [
+          'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
+          'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
+          'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
+          'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
+        ],
+      },
+    ).run()
+
+    // 3) Uninstrumented foreign wrapper strips INNER_STATEMENT while dual-write is ON -> MUST warn + mark unmirrored_context!
+    const foreignStmt = {
+      bind() { return this },
+      async run() { return { success: true, results: [], meta: { changes: 0 } } },
+    } as unknown as D1PreparedStatement
+    markRowImageStatement(foreignStmt, {
+      op: 'update',
+      table: 'strategy_policy_state',
+      pk: ['policy_id'],
+      columns: ['version'],
+    })
+
+    await recorder.finishInvocation()
+
+    // Verify pacing stayed intact!
+    assert.ok(pacer.stats().queries >= 5, `expected pacer queries >= 5, got ${pacer.stats().queries}`)
+    // Verify postVerifyTaskCheckpoint lease & acks stayed intact (NOT bypassed and NO null batch inputs)!
+    assert.ok(assertActiveCalls >= 5, `expected postVerify assertActive >= 5, got ${assertActiveCalls}`)
+    const ackEvidence = await postVerifyOwnerAckEvidence(scopedEnv)
+    assert.ok(
+      typeof ackEvidence.ack_count === 'number' && ackEvidence.ack_count >= 5,
+      `postVerify owner acks must be recorded for all paced/scoped writes, got ${JSON.stringify(ackEvidence)}`,
+    )
+    const ackOps = Array.isArray(ackEvidence.operations) ? ackEvidence.operations : []
+    assert.ok(ackOps.includes('d1:run') && ackOps.includes('d1:batch'), `expected d1:run and d1:batch acks, got ${JSON.stringify(ackOps)}`)
+    const ackOwners = Array.isArray(ackEvidence.owners) ? (ackEvidence.owners as Array<{ owner?: { successful?: boolean } }>) : []
+    assert.ok(ackOwners.length >= 2 && ackOwners.every((o) => o.owner?.successful === true), 'all postVerify d1 acks must be successful')
+
+    // Verify ALL 5 formal paced paths emitted row_image entries!
+    const rowImages = capturedPayloads
+      .flatMap((p) => p.entries)
+      .filter((e): e is LearningMirrorRowImageEntry => e.type === 'row_image')
+    const tablesSeen = rowImages.map((e) => `${e.op}:${e.table}`)
+    assert.ok(tablesSeen.includes('insert:strategy_policy_state'), `missing strategy_policy_state row_image in ${JSON.stringify(tablesSeen)}`)
+    assert.ok(tablesSeen.includes('update:strategy_label_matrix_v4'), `missing strategy_label_matrix_v4 row_image in ${JSON.stringify(tablesSeen)}`)
+    assert.ok(tablesSeen.includes('update:strategy_label_matrix_runs_v4'), `missing strategy_label_matrix_runs_v4 row_image in ${JSON.stringify(tablesSeen)}`)
+    assert.ok(tablesSeen.includes('update:strategy_decision_log'), `missing strategy_decision_log update row_image in ${JSON.stringify(tablesSeen)}`)
+    const gridRepairEntry = rowImages.find((e) => e.op === 'insert' && e.table === 'strategy_decision_log')
+    assert.ok(gridRepairEntry, 'missing strategy_decision_log grid-repair insert row_image')
+    assert.deepEqual(gridRepairEntry.conflict_keys, ['date', 'symbol', 'strategy_id', 'strategy_version'])
+    assert.equal(gridRepairEntry.rows.length, 1)
+
+    // Verify unattached marker fired S-F safe warning + unmirrored_context marker!
+    assert.ok(
+      warnLogs.some((w) => w.includes('row_image_marker_unattached') && w.includes('table=strategy_policy_state')),
+      `expected row_image_marker_unattached warning, got ${JSON.stringify(warnLogs)}`,
+    )
+    assert.ok(
+      unmirroredEvents.some((ev) => ev.method === 'row_image_marker_unattached:strategy_policy_state' && ev.tables.includes('strategy_policy_state')),
+      `expected unmirrored_context event for unattached marker, got ${JSON.stringify(unmirroredEvents)}`,
+    )
+  } finally {
+    await recorder.finishInvocation()
+    rawSqlite.close()
+  }
+})
+
+// ── 46. Card #952 CR r1 F4: Node RestD1Database retry succeeds after unknown attempt -> marks d1_commit_unknown ──
+
+test('Card #952 CR r1 F4: RestD1Database row_image DELETE retry succeeding with 0 rows after disconnect marks table_dirty(d1_commit_unknown)', async () => {
+  const originalFetch = globalThis.fetch
+  const d1UnknownCalls: string[][] = []
+  const flushedPayloads: LearningMirrorFlushPayload[] = []
+  let fetchAttempt = 0
+
+  const recorder = new LearningMirrorRecorder({
+    source: 'node:screener',
+    sink: {
+      async sendFlush(payload) {
+        flushedPayloads.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onD1CommitUnknown(tables) {
+        d1UnknownCalls.push([...tables])
+      },
+    },
+  })
+
+  try {
+    globalThis.fetch = (async () => {
+      fetchAttempt += 1
+      if (fetchAttempt === 1) {
+        // Simulate attempt 1 committed DELETE on D1 then connection dropped before response arrived!
+        throw new TypeError('fetch failed')
+      }
+      // Attempt 2 retries the same DELETE -> row already gone -> returns 200 with 0 rows!
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: [{ success: true, results: [], meta: { changes: 0 } }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch
+
+    const restDb = new RestD1Database({
+      accountId: 'acc-test',
+      databaseId: 'db-learning-test',
+      apiToken: 'tok-test',
+      maxRetries: 2,
+      rateLimitPolicy: null,
+    })
+    const mirrorDb = createLearningMirrorD1(restDb, recorder)
+
+    const res = await markRowImageStatement(
+      mirrorDb.prepare('DELETE FROM canonical_selection_outcomes_v1 WHERE signal_date=?').bind('2026-12-20'),
+      {
+        op: 'delete',
+        table: 'canonical_selection_outcomes_v1',
+        pk: ['signal_date', 'symbol', 'producer_run_id', 'horizon_days', 'label_schema_version'],
+        columns: [],
+      },
+    ).run()
+
+    assert.equal(fetchAttempt, 2)
+    assert.equal(res.meta?.changes, 0)
+    assert.equal(d1UnknownCalls.length, 1, 'MUST emit d1_commit_unknown marker when retry succeeded after unknown attempt!')
+    assert.deepEqual(d1UnknownCalls[0], ['canonical_selection_outcomes_v1'])
+
+    // Control: clean 1st-attempt 0-row DELETE must NOT emit d1_commit_unknown!
+    fetchAttempt = 10
+    await markRowImageStatement(
+      mirrorDb.prepare('DELETE FROM canonical_selection_outcomes_v1 WHERE signal_date=?').bind('2026-12-21'),
+      {
+        op: 'delete',
+        table: 'canonical_selection_outcomes_v1',
+        pk: ['signal_date', 'symbol', 'producer_run_id', 'horizon_days', 'label_schema_version'],
+        columns: [],
+      },
+    ).run()
+    assert.equal(d1UnknownCalls.length, 1, 'clean 0-row DELETE without unknown retry must NOT emit d1_commit_unknown')
+  } finally {
+    globalThis.fetch = originalFetch
+    await recorder.finishInvocation()
+  }
+})
+
+// ── 47. Card #952 CR r2 S2: markRowImageStatement BEFORE .bind() preserves row_image spec ──
+
+test('Card #952 CR r2 S2: markRowImageStatement called BEFORE .bind() preserves row_image RETURNING capture', async () => {
+  const rawSqlite = new DatabaseSync(':memory:')
+  rawSqlite.exec(`
+    CREATE TABLE parameter_candidate_evidence (
+      id INTEGER PRIMARY KEY,
+      candidate_id TEXT NOT NULL
+    );
+    INSERT INTO parameter_candidate_evidence (id, candidate_id) VALUES (77, 'cand-s2');
+  `)
+  const baseD1 = createSqliteD1(rawSqlite)
+  const flushed: LearningMirrorFlushPayload[] = []
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    sink: {
+      async sendFlush(payload) {
+        flushed.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+    },
+  })
+  try {
+    const mirrorDb = createLearningMirrorD1(baseD1, recorder)
+    const markedBeforeBind = markRowImageStatement(
+      mirrorDb.prepare('DELETE FROM parameter_candidate_evidence WHERE candidate_id = ?'),
+      { op: 'delete', table: 'parameter_candidate_evidence', pk: ['id'], columns: [] },
+    )
+    const res = await markedBeforeBind.bind('cand-s2').run()
+    assert.equal(res.meta?.changes, 1)
+    assert.deepEqual(res.results, [])
+    await recorder.finishInvocation()
+    const riEntries = flushed
+      .flatMap((p) => p.entries)
+      .filter((e): e is LearningMirrorRowImageEntry => e.type === 'row_image')
+    assert.equal(riEntries.length, 1)
+    assert.deepEqual(riEntries[0].rows, [{ id: 77 }])
+  } finally {
+    await recorder.finishInvocation()
+    rawSqlite.close()
+  }
 })

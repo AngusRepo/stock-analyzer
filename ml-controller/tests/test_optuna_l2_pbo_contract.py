@@ -164,10 +164,12 @@ def test_retired_confidence_dims_never_reach_the_replay_or_the_push_payload(monk
     from types import SimpleNamespace
     from services import backtest_engine
     assert set(RETIRED_CONFIDENCE) <= l2.RETIRED_PATHS
+    assert 'circuit.bullAlignmentThreshold' in l2.RETIRED_PATHS
     assert {'circuit.drawdownHalt', 'circuit.maxPositionPct'} <= l2.RISK_OWNER_PATHS
     assert not set(RETIRED_CONFIDENCE) & {dim['path'] for dim in DEFAULT_SEARCH_SPACE}
+    assert 'circuit.bullAlignmentThreshold' not in {dim['path'] for dim in DEFAULT_SEARCH_SPACE}
     assert not l2.RISK_OWNER_PATHS & {dim['path'] for dim in DEFAULT_SEARCH_SPACE}
-    assert len(DEFAULT_SEARCH_SPACE) == 10
+    assert len(DEFAULT_SEARCH_SPACE) == 9
     monkeypatch.delenv('CF_D1_RESEARCH_DB_ID', raising=False)
     monkeypatch.setattr(backtest_engine.BacktestDataset, 'load_for_research',
                         lambda **_: (object(), {'source': 'snapshot'}))
@@ -181,6 +183,7 @@ def test_retired_confidence_dims_never_reach_the_replay_or_the_push_payload(monk
     kv_space = [{'name': path.split('.')[1], 'path': path, 'type': 'uniform', 'low': lo, 'high': hi}
                 for path, (lo, hi) in RETIRED_CONFIDENCE.items()]
     kv_space.extend([
+        {'name': 'bullAlignmentThreshold', 'path': 'circuit.bullAlignmentThreshold', 'type': 'int', 'low': 10, 'high': 40},
         {'name': 'drawdownHalt', 'path': 'circuit.drawdownHalt', 'type': 'uniform', 'low': .08, 'high': .25},
         {'name': 'maxPositionPct', 'path': 'circuit.maxPositionPct', 'type': 'uniform', 'low': .04, 'high': .12},
         {'name': 'drawdownScaleStart', 'path': 'circuit.drawdownScaleStart', 'type': 'uniform', 'low': .01, 'high': .08},

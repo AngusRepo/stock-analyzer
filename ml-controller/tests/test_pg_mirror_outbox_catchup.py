@@ -3842,3 +3842,517 @@ def test_r8_m4_kill_overrides_off_window_derivation(tmp_path: Path) -> None:
     ) is False
 
 
+def test_card904_s3_pk_batch_casts_string_pk_to_bigint_no_false_delete() -> None:
+    """Card #904 Item 2 (PR #748 r6 S3): `_reconcile_pk_batch` MUST cast PK values (e.g. string `'5'`
+    for an INTEGER/BIGINT PK) to canonical PG column type BEFORE comparing against `found_vals`
+    or deleting from PG. Without casting, `'5' not in {5}` falsely deletes valid PG row `id=5`!
+    """
+    d1_conn = sqlite3.connect(":memory:")
+    pg = FakePgConnection()
+    try:
+        d1_conn.executescript(
+            """
+            CREATE TABLE predictions (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+            INSERT INTO predictions VALUES (5, 'VALID_ROW_5');
+            INSERT INTO predictions VALUES (7, 'VALID_ROW_7');
+            """
+        )
+        pg.conn.executescript(
+            """
+            CREATE TABLE learning__predictions (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+            INSERT INTO learning__predictions VALUES (5, 'VALID_ROW_5');
+            INSERT INTO learning__predictions VALUES (6, 'STALE_ROW_6');
+            INSERT INTO learning__predictions VALUES (7, 'OLD_ROW_7');
+            """
+        )
+        meta = catchup.TableCatchupMeta(
+            table="predictions",
+            catchup_class="full",
+            pk_columns=("id",),
+            all_columns=("id", "val"),
+            pk_pg_types=("BIGINT",),
+        )
+        guarded = d1_reader.GuardedD1Reader(d1_reader.SqliteLearningD1Reader(d1_conn))
+
+        # Pass string PKs `'5'` (valid in D1), `'6'` (genuinely deleted in D1), `'7'` (updated in D1)
+        outcome = catchup._reconcile_pk_batch(
+            guarded_d1=guarded,
+            pg_conn=pg,
+            learning_schema="learning",
+            meta=meta,
+            pk_batch=[{"id": "5"}, {"id": "6"}, {"id": "7"}],
+        )
+        assert outcome == "reconciled"
+        pg_rows = dict(pg.conn.execute("SELECT id, val FROM learning__predictions ORDER BY id").fetchall())
+        assert pg_rows == {5: "VALID_ROW_5", 7: "VALID_ROW_7"}, (
+            f"Row 5 MUST NOT be falsely deleted and row 6 MUST be deleted; got {pg_rows}"
+        )
+
+        # Also verify fail-closed when PK string cannot be cast to BIGINT (never deletes valid PG rows!)
+        bad_outcome = catchup._reconcile_pk_batch(
+            guarded_d1=guarded,
+            pg_conn=pg,
+            learning_schema="learning",
+            meta=meta,
+            pk_batch=[{"id": "not_a_number"}],
+        )
+        assert bad_outcome == "needs_weekend_reload"
+        assert pg.conn.execute("SELECT COUNT(*) FROM learning__predictions").fetchone()[0] == 2
+    finally:
+        d1_conn.close()
+        pg.close()
+
+
+def test_card904_s2_large_window_estimate_takes_max_of_d1_and_pg() -> None:
+    """Card #904 Item 3 (PR #748 r6 S2): `_estimate_table_window_rows` MUST take `max(D1, PG)`
+    without `SCAN (subquery-1)` silently zeroing out the D1 probe!
+
+    Reproduces PG lagging 3 trading days behind D1 on `strategy_label_matrix_v4`:
+      - Case 1 (small test cap, solo_trigger=170): PG has 110 rows (< 170), D1 has 220 rows (>= 170) ->
+        must return >= 170 (NOT 110) and trigger solo pass on round 1!
+      - Case 2 (prod scale, solo_trigger=170_000): PG has 140k (< 170k), D1 has 10 days x 20k/day ->
+        D1 probe uses zero-SCAN `SELECT COUNT(*) FROM ... WHERE signal_date = ?` (NO subquery!) ->
+        returns >= 170_000!
+      - Case 3 (symmetric): PG has 210 rows (>= 170) while D1 has 50 -> returns max(210, 50) = 210.
+    """
+    now = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+    d1_conn = sqlite3.connect(":memory:")
+    pg = FakePgConnection()
+    try:
+        d1_conn.executescript(
+            """
+            CREATE TABLE strategy_label_matrix_v4 (
+                id INTEGER PRIMARY KEY,
+                signal_date TEXT NOT NULL,
+                val TEXT NOT NULL
+            );
+            CREATE INDEX idx_slm_signal_date ON strategy_label_matrix_v4(signal_date);
+            """
+        )
+        pg.conn.executescript(
+            """
+            CREATE TABLE learning__strategy_label_matrix_v4 (
+                id INTEGER PRIMARY KEY,
+                signal_date TEXT NOT NULL,
+                val TEXT NOT NULL
+            );
+            """
+        )
+        # 10 trading days x 22 rows/day = 220 rows in D1; PG lags 5 days (only 110 rows!)
+        all_rows = []
+        rid = 1
+        for day_offset in range(10):
+            sdate = f"2026-12-{13 + day_offset:02d}"
+            for _ in range(22):
+                all_rows.append((rid, sdate, f"v-{rid}"))
+                rid += 1
+        d1_conn.executemany("INSERT INTO strategy_label_matrix_v4 VALUES (?, ?, ?)", all_rows)
+        d1_conn.commit()
+        pg.conn.executemany("INSERT INTO learning__strategy_label_matrix_v4 VALUES (?, ?, ?)", all_rows[:110])
+        pg.conn.commit()
+
+        meta = catchup.TableCatchupMeta(
+            table="strategy_label_matrix_v4",
+            catchup_class="full",
+            pk_columns=("id",),
+            all_columns=("id", "signal_date", "val"),
+            estimated_rows=50_000,
+            estimated_window_rows=0,
+            keyrange_mode="date_lookback",
+            keyrange_column="signal_date",
+            keyrange_window_days=14,
+            keyrange_index_columns=("signal_date",),
+            off_window_mutable=True,
+            pk_pg_types=("BIGINT",),
+        )
+        reader = d1_reader.SqliteLearningD1Reader(d1_conn)
+
+        # Case 1: small cap (solo_trigger=170) — PG=110 < 170, D1=220 >= 170 -> MUST return >= 170!
+        est1, probe_rr1 = catchup._estimate_table_window_rows(
+            pg_conn=pg,
+            learning_reader=reader,
+            learning_schema="learning",
+            meta=meta,
+            anchor_dt=now,
+            solo_trigger_rows=170,
+            cache={},
+        )
+        assert est1 >= 171, f"Expected D1 probe est >= 171 when PG lags at 110, got {est1}"
+        assert probe_rr1 > 0
+
+        # Case 2: production scale (solo_trigger=170_000) with real SQLite EXPLAIN + scaled count reader
+        class _ProdScaleD1Reader(d1_reader.SqliteLearningD1Reader):
+            def query(self, sql: str, params: Sequence[Any]) -> d1_reader.D1QueryResult:
+                res = super().query(sql, params)
+                if "COUNT(*) AS cnt" in sql and res.rows:
+                    # Simulate 22,000 rows/day on each trading day (1000x scale)
+                    scaled = int(res.rows[0]["cnt"]) * 1000
+                    return d1_reader.D1QueryResult(rows=[{"cnt": scaled}], rows_read=scaled, duration_sec=0.01)
+                return res
+
+        est2, _ = catchup._estimate_table_window_rows(
+            pg_conn=pg,
+            learning_reader=_ProdScaleD1Reader(d1_conn),
+            learning_schema="learning",
+            meta=meta,
+            anchor_dt=now,
+            solo_trigger_rows=170_000,
+            cache={},
+        )
+        assert est2 >= 170_000, (
+            f"Prod-scale D1 probe MUST NOT be zeroed by subquery SCAN; expected >= 170_000, got {est2}"
+        )
+
+        # Case 3: symmetric max(D1, PG) — PG=220 > D1=110 -> returns 220!
+        pg.conn.executemany("INSERT INTO learning__strategy_label_matrix_v4 VALUES (?, ?, ?)", all_rows[110:])
+        pg.conn.commit()
+        d1_conn.execute("DELETE FROM strategy_label_matrix_v4 WHERE id > 110")
+        d1_conn.commit()
+        est3, _ = catchup._estimate_table_window_rows(
+            pg_conn=pg,
+            learning_reader=reader,
+            learning_schema="learning",
+            meta=meta,
+            anchor_dt=now,
+            solo_trigger_rows=170,
+            cache={},
+        )
+        assert est3 == 220
+    finally:
+        d1_conn.close()
+        pg.close()
+
+
+def test_card904_s1_reconcile_queue_date_range_in_window_vs_out_of_window() -> None:
+    """Card #904 Item 1 (PR #748 r6 S1):
+    For off-window-mutable tables (`strategy_label_matrix_v4`):
+      - `reconcile_queue_v1` with in-window `diff_min_date`..`diff_max_date` -> repairs rows & marks `reconciled`.
+      - `reconcile_queue_v1` with out-of-window `diff_min_date` -> MUST still mark `needs_weekend_reload`.
+      - `reconcile_queue_v1` with unscoped `key_json=NULL` -> MUST still mark `needs_weekend_reload`.
+    """
+    now = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+    now_str = format_utc_ts(now)
+    d1_conn = sqlite3.connect(":memory:")
+    pg = FakePgConnection()
+    try:
+        d1_conn.executescript(
+            """
+            CREATE TABLE strategy_label_matrix_v4 (
+                id INTEGER PRIMARY KEY,
+                signal_date TEXT NOT NULL,
+                val TEXT NOT NULL
+            );
+            CREATE INDEX idx_slm_date ON strategy_label_matrix_v4(signal_date);
+            INSERT INTO strategy_label_matrix_v4 VALUES (1, '2026-12-20', 'a');
+            INSERT INTO strategy_label_matrix_v4 VALUES (2, '2026-12-21', 'b');
+            INSERT INTO strategy_label_matrix_v4 VALUES (3, '2026-12-22', 'c');
+            """
+        )
+        pg.conn.executescript(
+            """
+            CREATE TABLE learning__strategy_label_matrix_v4 (
+                id INTEGER PRIMARY KEY,
+                signal_date TEXT NOT NULL,
+                val TEXT NOT NULL
+            );
+            INSERT INTO learning__strategy_label_matrix_v4 VALUES (1, '2026-12-20', 'a');
+            """
+        )
+        cat = {
+            "strategy_label_matrix_v4": catchup.TableCatchupMeta(
+                table="strategy_label_matrix_v4",
+                catchup_class="full",
+                pk_columns=("id",),
+                all_columns=("id", "signal_date", "val"),
+                estimated_rows=50_000,
+                keyrange_mode="date_lookback",
+                keyrange_column="signal_date",
+                keyrange_window_days=14,
+                keyrange_index_columns=("signal_date",),
+                off_window_mutable=True,
+                pk_pg_types=("BIGINT",),
+            )
+        }
+        # 1) In-window date range -> reconciled!
+        pg.conn.execute(
+            "INSERT INTO sv_mirror__reconcile_queue_v1 (table_name, key_json, reason, enqueued_at, state) "
+            "VALUES ('strategy_label_matrix_v4', ?, 'parity_L0_diff', ?, 'pending')",
+            (
+                json.dumps({
+                    "date_col": "signal_date",
+                    "diff_min_date": "2026-12-19",
+                    "diff_max_date": "2026-12-22",
+                    "source": "parity_daily",
+                }),
+                now_str,
+            ),
+        )
+        # 2) Out-of-window date range -> MUST escalate to needs_weekend_reload!
+        pg.conn.execute(
+            "INSERT INTO sv_mirror__reconcile_queue_v1 (table_name, key_json, reason, enqueued_at, state) "
+            "VALUES ('strategy_label_matrix_v4', ?, 'parity_weekly_pg_missing', ?, 'pending')",
+            (json.dumps({"diff_min_date": "2026-11-01", "diff_max_date": "2026-11-05"}), now_str),
+        )
+        # 3) Unscoped key_json=NULL -> MUST escalate to needs_weekend_reload!
+        pg.conn.execute(
+            "INSERT INTO sv_mirror__reconcile_queue_v1 (table_name, key_json, reason, enqueued_at, state) "
+            "VALUES ('strategy_label_matrix_v4', NULL, 'parity_L0_diff', ?, 'pending')",
+            (now_str,),
+        )
+        pg.conn.commit()
+
+        store = InMemoryOutboxStore()
+        catchup.run_catchup(
+            outbox_store=store,
+            apply_fn=lambda p: {"status": "applied"},
+            hmac_keys=[b"k" * 32],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(d1_conn),
+            table_catalog=cat,
+            now_utc=now,
+            skip_advisory_lock=True,
+            read_holiday=lambda _d: None,
+            read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
+            read_reload_lease=lambda _k: None,
+        )
+        states = [
+            r[0]
+            for r in pg.conn.execute("SELECT state FROM sv_mirror__reconcile_queue_v1 ORDER BY id").fetchall()
+        ]
+        assert states == ["reconciled", "needs_weekend_reload", "needs_weekend_reload"], (
+            f"Expected [reconciled, needs_weekend_reload, needs_weekend_reload], got {states}"
+        )
+        assert pg.conn.execute("SELECT COUNT(*) FROM learning__strategy_label_matrix_v4").fetchone()[0] == 3
+    finally:
+        d1_conn.close()
+        pg.close()
+
+
+@pytest.mark.live_pg
+def test_card904_live_pg16_pk_cast_date_range_reconcile_and_max_estimate() -> None:
+    """Card #904 Live PG16 verification (fail-closed when CLOUDSQL_TEST_PG_DSN is unset):
+      1) PK casting (`'5'` vs `5`) against real PG16 BIGINT PK NEVER deletes valid PG row 5!
+      2) `strategy_label_matrix_v4` missing 5 rows -> daily parity enqueues date-range key_json ->
+         catch-up reconciles & marks `reconciled` -> next daily parity `acceptance=True`!
+      3) Large-table estimate takes `max(D1, PG)` against real PG16 when PG lags 3 trading days!
+    """
+    import os
+    dsn = (os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
+    assert dsn, "FAIL-CLOSED (SPEC §8): CLOUDSQL_TEST_PG_DSN MUST be set for live_pg tests!"
+    import psycopg
+    from pg_mirror import parity
+
+    now = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+    d1_conn = sqlite3.connect(":memory:")
+    with psycopg.connect(dsn) as pg_conn:
+        try:
+            with pg_conn.cursor() as cur:
+                cur.execute("DROP SCHEMA IF EXISTS card904_learning CASCADE")
+                cur.execute("DROP SCHEMA IF EXISTS card904_mirror CASCADE")
+                cur.execute("CREATE SCHEMA card904_learning")
+                cur.execute("CREATE SCHEMA card904_mirror")
+                cur.execute(
+                    """
+                    CREATE TABLE card904_mirror.applied_flush_v1 (
+                        flush_id TEXT PRIMARY KEY,
+                        source TEXT NOT NULL,
+                        entry_count INTEGER NOT NULL,
+                        d1_changes INTEGER NOT NULL,
+                        pg_changes INTEGER NOT NULL,
+                        mismatch_count INTEGER NOT NULL DEFAULT 0,
+                        applied_at TEXT NOT NULL
+                    );
+                    CREATE TABLE card904_mirror.reconcile_queue_v1 (
+                        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                        table_name TEXT NOT NULL,
+                        key_json TEXT,
+                        reason TEXT NOT NULL,
+                        enqueued_at TEXT NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (state IN ('pending', 'reconciled', 'ignored', 'needs_weekend_reload'))
+                    );
+                    CREATE TABLE card904_mirror.parity_runs_v1 (
+                        run_id TEXT NOT NULL,
+                        run_date TEXT NOT NULL,
+                        table_name TEXT NOT NULL,
+                        level TEXT NOT NULL,
+                        metrics_json TEXT NOT NULL,
+                        diff_count INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL,
+                        PRIMARY KEY (run_id, table_name, level)
+                    );
+                    CREATE TABLE card904_learning.predictions (
+                        id BIGINT PRIMARY KEY,
+                        prediction_date TEXT NOT NULL,
+                        val TEXT NOT NULL
+                    );
+                    CREATE TABLE card904_learning.strategy_label_matrix_v4 (
+                        id BIGINT PRIMARY KEY,
+                        signal_date TEXT NOT NULL,
+                        val TEXT NOT NULL
+                    );
+                    CREATE INDEX idx_c904_slm_date ON card904_learning.strategy_label_matrix_v4(signal_date);
+                    """
+                )
+            pg_conn.commit()
+
+            d1_conn.executescript(
+                """
+                CREATE TABLE predictions (
+                    id INTEGER PRIMARY KEY,
+                    prediction_date TEXT NOT NULL,
+                    val TEXT NOT NULL
+                );
+                CREATE TABLE strategy_label_matrix_v4 (
+                    id INTEGER PRIMARY KEY,
+                    signal_date TEXT NOT NULL,
+                    val TEXT NOT NULL
+                );
+                CREATE INDEX idx_c904_slm_date ON strategy_label_matrix_v4(signal_date);
+                """
+            )
+            # 1) Live PG16 PK casting check: row 5 valid in both, row 6 stale in PG only
+            d1_conn.execute("INSERT INTO predictions VALUES (5, '2026-12-22', 'KEEP_ME')")
+            d1_conn.commit()
+            with pg_conn.cursor() as cur:
+                cur.execute("INSERT INTO card904_learning.predictions VALUES (5, '2026-12-22', 'KEEP_ME')")
+                cur.execute("INSERT INTO card904_learning.predictions VALUES (6, '2026-12-22', 'DELETE_ME')")
+            pg_conn.commit()
+
+            pred_meta = catchup.TableCatchupMeta(
+                table="predictions",
+                catchup_class="full",
+                pk_columns=("id",),
+                all_columns=("id", "prediction_date", "val"),
+                pk_pg_types=("BIGINT",),
+            )
+            reader = d1_reader.SqliteLearningD1Reader(d1_conn)
+            guarded = d1_reader.GuardedD1Reader(reader)
+            pk_out = catchup._reconcile_pk_batch(
+                guarded_d1=guarded,
+                pg_conn=pg_conn,
+                learning_schema="card904_learning",
+                meta=pred_meta,
+                pk_batch=[{"id": "5"}, {"id": "6"}],
+            )
+            pg_conn.commit()
+            assert pk_out == "reconciled"
+            with pg_conn.cursor() as cur:
+                cur.execute("SELECT id, val FROM card904_learning.predictions ORDER BY id")
+                assert cur.fetchall() == [(5, "KEEP_ME")]
+
+            # 2) Live PG16 E2E: strategy_label_matrix_v4 missing 5 rows -> daily parity -> catch-up -> reconciled -> acceptance=True
+            slm_rows = [(i, f"2026-12-{13 + (i % 10):02d}", f"v-{i}") for i in range(1, 241)]
+            d1_conn.executemany("INSERT INTO strategy_label_matrix_v4 VALUES (?, ?, ?)", slm_rows)
+            d1_conn.commit()
+            # Drop 5 rows strictly inside the 3-day daily parity window (`2026-12-20`..`2026-12-22`)!
+            in_win_drop_ids = {r[0] for r in slm_rows if r[1] >= "2026-12-20"}
+            dropped_5 = set(sorted(in_win_drop_ids)[-5:])
+            pg_seed_rows = [r for r in slm_rows if r[0] not in dropped_5]
+            assert len(pg_seed_rows) == 235
+            with pg_conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO card904_learning.strategy_label_matrix_v4 VALUES (%s, %s, %s)",
+                    pg_seed_rows,
+                )
+            pg_conn.commit()
+
+            slm_spec = parity.TableParitySpec(
+                name="strategy_label_matrix_v4",
+                columns=(
+                    parity.ColumnSpec(name="id", pg_type="BIGINT", is_pk=True),
+                    parity.ColumnSpec(name="signal_date", pg_type="TEXT"),
+                    parity.ColumnSpec(name="val", pg_type="TEXT"),
+                ),
+                pk_columns=("id",),
+                window=parity.WindowSpec(mode="date_lookback", column="signal_date", window_days=14),
+                estimated_rows=50_000,
+            )
+            rep1 = parity.run_parity(
+                table_specs=[slm_spec],
+                d1_reader=reader,
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="c904-pg16-day1",
+                run_date="2026-12-22",
+                now_utc=now,
+                learning_schema="card904_learning",
+                mirror_schema="card904_mirror",
+                sample_size=20,
+            )
+            assert rep1.status == "diff"
+            assert rep1.acceptance is False
+
+            slm_meta = catchup.TableCatchupMeta(
+                table="strategy_label_matrix_v4",
+                catchup_class="full",
+                pk_columns=("id",),
+                all_columns=("id", "signal_date", "val"),
+                estimated_rows=50_000,
+                keyrange_mode="date_lookback",
+                keyrange_column="signal_date",
+                keyrange_window_days=14,
+                keyrange_index_columns=("signal_date",),
+                off_window_mutable=True,
+                pk_pg_types=("BIGINT",),
+            )
+            c_res = catchup.run_catchup(
+                outbox_store=InMemoryOutboxStore(),
+                apply_fn=lambda p: {"status": "applied"},
+                hmac_keys=[b"k" * 32],
+                pg_conn=pg_conn,
+                learning_reader=reader,
+                table_catalog={"strategy_label_matrix_v4": slm_meta},
+                learning_schema="card904_learning",
+                mirror_schema="card904_mirror",
+                now_utc=datetime(2026, 12, 22, 14, 15, 0, tzinfo=timezone.utc),
+                skip_advisory_lock=True,
+                read_holiday=lambda _d: None,
+                read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
+                read_reload_lease=lambda _k: None,
+            )
+            assert c_res.weekend_reload_required_tables == []
+            with pg_conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM card904_learning.strategy_label_matrix_v4")
+                assert cur.fetchone()[0] == 240
+                cur.execute("SELECT state FROM card904_mirror.reconcile_queue_v1")
+                q_states = [r[0] for r in cur.fetchall()]
+                assert q_states and all(s == "reconciled" for s in q_states)
+
+            rep2 = parity.run_parity(
+                table_specs=[slm_spec],
+                d1_reader=reader,
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="c904-pg16-day2",
+                run_date="2026-12-23",
+                now_utc=datetime(2026, 12, 23, 21, 0, 0, tzinfo=timezone.utc),
+                learning_schema="card904_learning",
+                mirror_schema="card904_mirror",
+                sample_size=20,
+            )
+            assert rep2.status == "ok"
+            assert rep2.diff_count == 0
+            assert rep2.reload_pending is None
+            assert rep2.acceptance is True
+
+            # 3) Live PG16 max(D1, PG) estimate when PG lags behind D1
+            with pg_conn.cursor() as cur:
+                cur.execute("DELETE FROM card904_learning.strategy_label_matrix_v4 WHERE signal_date >= '2026-12-19'")
+            pg_conn.commit()
+            est_live, _ = catchup._estimate_table_window_rows(
+                pg_conn=pg_conn,
+                learning_reader=reader,
+                learning_schema="card904_learning",
+                meta=slm_meta,
+                anchor_dt=now,
+                solo_trigger_rows=170,
+                cache={},
+            )
+            assert est_live >= 171, f"Live PG16 max(D1, PG) estimate failed: got {est_live}"
+        finally:
+            with pg_conn.cursor() as cur:
+                cur.execute("DROP SCHEMA IF EXISTS card904_learning CASCADE")
+                cur.execute("DROP SCHEMA IF EXISTS card904_mirror CASCADE")
+            pg_conn.commit()
+            d1_conn.close()

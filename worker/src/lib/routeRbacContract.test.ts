@@ -131,7 +131,6 @@ const EXPLICIT_ADMIN_OR_SERVICE_ROUTES = new Set<string>([
   'GET /api/paper/drawdown-check',
   'GET /api/paper/portfolio-risk',
   'GET /api/paper/account-risk-state',
-  'GET /api/paper/gate-calibration',
   'POST /api/paper/buy',
   'POST /api/paper/sell',
   'POST /api/paper/snapshot',

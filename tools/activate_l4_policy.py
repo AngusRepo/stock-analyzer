@@ -49,6 +49,11 @@
                   trading:risk_config.portfolio.drawdownHalt (risk_config written first, then
                   trading:config; rollback reverses). Policy unchanged. Starts / appends /
                   continues like prepare-circuit-scales
+  prepare-intraday-dead-fields  link that removes the four retired trading:config.intraday fields
+                  (rescoreExitThreshold, rescoreWarnThreshold, rescoreDecaySensitivity,
+                  maxRescoreExitsPerDay) left unread after board#821 (board#903). Only
+                  trading:config is written; policy and risk_config stay unchanged. Starts /
+                  appends / continues like prepare-circuit-dead-fields
   grant           local: derive P1..Pn from the release's S grant and validate every grant
   activate        dry-run unless --execute: move one adjacent step to --to (source|1..n);
                   forward follows the packet write order, backward its rollback order
@@ -460,6 +465,7 @@ LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-nested-add', 'p
                  'prepare-opb', 'prepare-fees',
                  'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value',
                  'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
+                 'prepare-intraday-dead-fields',
                  'prepare-adaptive-meta', 'prepare-drawdown-halt')
 
 
@@ -470,6 +476,7 @@ def main():
                                             'prepare-opb', 'prepare-fees', 'prepare-position',
                                             'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation',
                                             'prepare-circuit-scales', 'prepare-circuit-dead-fields',
+                                            'prepare-intraday-dead-fields',
                                             'prepare-adaptive-meta', 'prepare-drawdown-halt', 'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
     parser.add_argument('--out', type=Path, required=True)
@@ -588,7 +595,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-intraday-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -890,6 +897,29 @@ def main():
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'removed_circuit_paths': packet['activation']['removed_circuit_paths'],
+                          'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-intraday-dead-fields':
+        from services.l4_release_packet import prepare_policy_intraday_dead_fields_packet
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_intraday_dead_fields_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_intraday_dead_fields_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'removed_intraday_keys': packet['activation']['removed_intraday_keys'],
                           'next_policy_identity': packet['approved_policy_identity']}))
         return
     if args.command == 'prepare-adaptive-meta':

@@ -1,0 +1,2906 @@
+{
+  "schema_version": "stockvision-pg-mirror-6domain-corpus-v1",
+  "domains": [
+    "market",
+    "ops",
+    "core",
+    "paper",
+    "research",
+    "execution"
+  ],
+  "case_count": 62,
+  "cases": [
+    {
+      "id": "market_stock_prices_a10_identity_upsert",
+      "domain": "market",
+      "category": "a10_identity",
+      "description": "market.stock_prices single-row INSERT omitting INTEGER PRIMARY KEY injects d1_meta.last_row_id + ON CONFLICT DO UPDATE",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stock_id, date) DO UPDATE SET open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, adj_close=COALESCE(excluded.adj_close, stock_prices.adj_close), volume=excluded.volume, avg_price=excluded.avg_price",
+      "input_params": [
+        2330,
+        "2026-12-20",
+        1050.0,
+        1065.0,
+        1045.0,
+        1060.0,
+        1060.0,
+        25000000,
+        1057.5
+      ],
+      "d1_meta": {
+        "last_row_id": 4201,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "stock_prices",
+      "expected_tables": [
+        "stock_prices"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": true,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO market.stock_prices (id, stock_id, date, open, high, low, close, adj_close, volume, avg_price) VALUES ($10::bigint, $1::bigint, $2::text, $3::double precision, $4::double precision, $5::double precision, $6::double precision, $7::double precision, $8::bigint, $9::double precision) ON CONFLICT (stock_id, date) DO UPDATE SET open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close, adj_close = COALESCE(EXCLUDED.adj_close, market.stock_prices.adj_close), volume = EXCLUDED.volume, avg_price = EXCLUDED.avg_price",
+          "params": [
+            2330,
+            "2026-12-20",
+            1050.0,
+            1065.0,
+            1045.0,
+            1060.0,
+            1060.0,
+            25000000,
+            1057.5,
+            4201
+          ]
+        }
+      ],
+      "verify_table": "stock_prices",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [
+        "created_at"
+      ],
+      "expected_rows": [
+        {
+          "id": 4201,
+          "stock_id": 2330,
+          "date": "2026-12-20",
+          "open": 1050.0,
+          "high": 1065.0,
+          "low": 1045.0,
+          "close": 1060.0,
+          "adj_close": 1060.0,
+          "volume": 25000000,
+          "created_at": "<UTC_CLOCK>",
+          "avg_price": 1057.5
+        }
+      ]
+    },
+    {
+      "id": "market_canonical_summary_instr_upsert",
+      "domain": "market",
+      "category": "domain_dml",
+      "description": "market.canonical_market_summary_daily ON CONFLICT DO UPDATE using INSTR(source, excluded.source) -> STRPOS (ASCII + UTF-8)",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO canonical_market_summary_daily (date, market_segment, advance_count, unchanged_count, decline_count, total_volume, total_value, source, lineage_json, as_of_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "2026-12-20",
+            "TWSE",
+            510.0,
+            80.0,
+            410.0,
+            3200000000.0,
+            380000000000.0,
+            "twse_mi",
+            "{\"v\":1}",
+            "2026-12-20"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO canonical_market_summary_daily (date, market_segment, advance_count, unchanged_count, decline_count, total_volume, total_value, source, lineage_json, as_of_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(date, market_segment) DO UPDATE SET advance_count=COALESCE(excluded.advance_count, canonical_market_summary_daily.advance_count), source=CASE WHEN INSTR(canonical_market_summary_daily.source, excluded.source) > 0 THEN canonical_market_summary_daily.source ELSE canonical_market_summary_daily.source || ';' || excluded.source END, lineage_json=excluded.lineage_json, as_of_date=excluded.as_of_date",
+      "input_params": [
+        "2026-12-20",
+        "TWSE",
+        null,
+        80.0,
+        410.0,
+        3200000000.0,
+        380000000000.0,
+        "twse_margin",
+        "{\"v\":2}",
+        "2026-12-20"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "canonical_market_summary_daily",
+      "expected_tables": [
+        "canonical_market_summary_daily"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO market.canonical_market_summary_daily (date, market_segment, advance_count, unchanged_count, decline_count, total_volume, total_value, source, lineage_json, as_of_date) VALUES ($1::text, $2::text, $3::double precision, $4::double precision, $5::double precision, $6::double precision, $7::double precision, $8::text, $9::text, $10::text) ON CONFLICT (date, market_segment) DO UPDATE SET advance_count = COALESCE(EXCLUDED.advance_count, market.canonical_market_summary_daily.advance_count), source = CASE WHEN (STRPOS(market.canonical_market_summary_daily.source, EXCLUDED.source))::bigint > 0 THEN market.canonical_market_summary_daily.source ELSE ((market.canonical_market_summary_daily.source || ';') || EXCLUDED.source) END, lineage_json = EXCLUDED.lineage_json, as_of_date = EXCLUDED.as_of_date",
+          "params": [
+            "2026-12-20",
+            "TWSE",
+            null,
+            80.0,
+            410.0,
+            3200000000.0,
+            380000000000.0,
+            "twse_margin",
+            "{\"v\":2}",
+            "2026-12-20"
+          ]
+        }
+      ],
+      "verify_table": "canonical_market_summary_daily",
+      "verify_order_by": [
+        "date",
+        "market_segment"
+      ],
+      "clock_columns": [
+        "created_at"
+      ],
+      "expected_rows": [
+        {
+          "date": "2026-12-20",
+          "market_segment": "TWSE",
+          "advance_count": 510.0,
+          "unchanged_count": 80.0,
+          "decline_count": 410.0,
+          "total_volume": 3200000000.0,
+          "total_value": 380000000000.0,
+          "margin_buy_units": null,
+          "margin_sell_units": null,
+          "margin_return_units": null,
+          "margin_balance_units": null,
+          "margin_buy_value": null,
+          "margin_sell_value": null,
+          "margin_return_value": null,
+          "margin_balance_value": null,
+          "margin_balance_change_pct": null,
+          "short_buy_units": null,
+          "short_sell_units": null,
+          "short_return_units": null,
+          "short_balance_units": null,
+          "short_balance_change_pct": null,
+          "source": "twse_mi;twse_margin",
+          "lineage_json": "{\"v\":2}",
+          "as_of_date": "2026-12-20",
+          "created_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "market_stock_profiles_trim_ascii_space_parity",
+      "domain": "market",
+      "category": "domain_dml",
+      "description": "market.stock_profiles TRIM(sector) strips ASCII spaces only (preserves tab-only string identically to SQLite)",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO stock_profiles (id, symbol, name, sector, updated_at) VALUES (?, ?, ?, ?, ?)",
+          "params": [
+            1,
+            "2330",
+            "TSMC",
+            "  Semiconductor  ",
+            "2026-12-20 00:00:00"
+          ]
+        },
+        {
+          "sql": "INSERT INTO stock_profiles (id, symbol, name, sector, updated_at) VALUES (?, ?, ?, ?, ?)",
+          "params": [
+            2,
+            "2317",
+            "Hon Hai",
+            "   ",
+            "2026-12-20 00:00:00"
+          ]
+        },
+        {
+          "sql": "INSERT INTO stock_profiles (id, symbol, name, sector, updated_at) VALUES (?, ?, ?, ?, ?)",
+          "params": [
+            3,
+            "2454",
+            "MediaTek",
+            "\t",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE stock_profiles SET sector=NULL WHERE sector IS NOT NULL AND TRIM(sector)<>''",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "stock_profiles",
+      "expected_tables": [
+        "stock_profiles"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE market.stock_profiles SET sector = NULL WHERE (sector IS NOT NULL AND BTRIM(sector, ' ') <> '')",
+          "params": []
+        }
+      ],
+      "verify_table": "stock_profiles",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 1,
+          "symbol": "2330",
+          "name": "TSMC",
+          "sector": null,
+          "business_desc": null,
+          "supply_chain": null,
+          "key_customers": null,
+          "key_suppliers": null,
+          "financials_summary": null,
+          "wikilinks": null,
+          "updated_at": "2026-12-20 00:00:00"
+        },
+        {
+          "id": 2,
+          "symbol": "2317",
+          "name": "Hon Hai",
+          "sector": "   ",
+          "business_desc": null,
+          "supply_chain": null,
+          "key_customers": null,
+          "key_suppliers": null,
+          "financials_summary": null,
+          "wikilinks": null,
+          "updated_at": "2026-12-20 00:00:00"
+        },
+        {
+          "id": 3,
+          "symbol": "2454",
+          "name": "MediaTek",
+          "sector": null,
+          "business_desc": null,
+          "supply_chain": null,
+          "key_customers": null,
+          "key_suppliers": null,
+          "financials_summary": null,
+          "wikilinks": null,
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "market_stock_profiles_trim_2arg_custom_chars",
+      "domain": "market",
+      "category": "domain_dml",
+      "description": "market.stock_profiles 2-arg TRIM(name, '_-') -> BTRIM exact parity",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO stock_profiles (id, symbol, name, sector, updated_at) VALUES (?, ?, ?, ?, ?)",
+          "params": [
+            1,
+            "2330",
+            "__台積電--",
+            "Semi",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE stock_profiles SET name = TRIM(name, '_-') WHERE symbol = ?",
+      "input_params": [
+        "2330"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "stock_profiles",
+      "expected_tables": [
+        "stock_profiles"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE market.stock_profiles SET name = BTRIM(name, '_-') WHERE symbol = $1::text",
+          "params": [
+            "2330"
+          ]
+        }
+      ],
+      "verify_table": "stock_profiles",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 1,
+          "symbol": "2330",
+          "name": "台積電",
+          "sector": "Semi",
+          "business_desc": null,
+          "supply_chain": null,
+          "key_customers": null,
+          "key_suppliers": null,
+          "financials_summary": null,
+          "wikilinks": null,
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "market_finlab_taxonomy_or_replace_and_delete",
+      "domain": "market",
+      "category": "a3_or_replace",
+      "description": "market.finlab_taxonomy_tags INSERT OR REPLACE resets omitted weight=1 default",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO finlab_taxonomy_tags (symbol, tag, tag_type, source, weight, lineage_json, as_of_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "2330",
+            "Semiconductors",
+            "industry",
+            "finlab.security_categories",
+            0.5,
+            "{\"old\":1}",
+            "2026-12-19",
+            "2026-12-19 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT OR REPLACE INTO finlab_taxonomy_tags (symbol, tag, tag_type, source, lineage_json, as_of_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        "2330",
+        "Semiconductors",
+        "industry",
+        "finlab.security_categories",
+        "{\"new\":2}",
+        "2026-12-20",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "finlab_taxonomy_tags",
+      "expected_tables": [
+        "finlab_taxonomy_tags"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM market.finlab_taxonomy_tags WHERE (symbol = $1::text AND tag = $2::text AND tag_type = $3::text AND source = $4::text)",
+          "params": [
+            "2330",
+            "Semiconductors",
+            "industry",
+            "finlab.security_categories"
+          ]
+        },
+        {
+          "sql": "INSERT INTO market.finlab_taxonomy_tags (symbol, tag, tag_type, source, lineage_json, as_of_date, created_at) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text)",
+          "params": [
+            "2330",
+            "Semiconductors",
+            "industry",
+            "finlab.security_categories",
+            "{\"new\":2}",
+            "2026-12-20",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "finlab_taxonomy_tags",
+      "verify_order_by": [
+        "symbol",
+        "tag",
+        "tag_type",
+        "source"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "symbol": "2330",
+          "tag": "Semiconductors",
+          "tag_type": "industry",
+          "source": "finlab.security_categories",
+          "weight": 1.0,
+          "lineage_json": "{\"new\":2}",
+          "as_of_date": "2026-12-20",
+          "created_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "market_retention_receipt_changes_guard",
+      "domain": "market",
+      "category": "retention_batch_companion",
+      "description": "market_retention_releases_v1 receipt INSERT with changes() guard succeeds when d1_meta.prev_changes matches prior DML changes",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO finlab_taxonomy_tags (symbol, tag, tag_type, source, lineage_json, as_of_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "2330",
+            "Semi",
+            "industry",
+            "src",
+            "{}",
+            "2026-12-19",
+            "2026-12-19 00:00:00"
+          ]
+        },
+        {
+          "sql": "DELETE FROM finlab_taxonomy_tags WHERE symbol = ? AND tag = ? AND tag_type = ? AND source = ?",
+          "params": [
+            "2330",
+            "Semi",
+            "industry",
+            "src"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO market_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+      "input_params": [
+        "art-mkt-2026-12-20",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "finlab_taxonomy_tags",
+        1,
+        1
+      ],
+      "d1_meta": {
+        "prev_changes": 1,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "market_retention_releases_v1",
+      "expected_tables": [
+        "market_retention_releases_v1"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO market.market_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES ($1::text, $2::text, $3::text, CASE WHEN $4::bigint = $5::bigint THEN $6::bigint ELSE (-1) END)",
+          "params": [
+            "art-mkt-2026-12-20",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "finlab_taxonomy_tags",
+            1,
+            1,
+            1
+          ]
+        }
+      ],
+      "verify_table": "market_retention_releases_v1",
+      "verify_order_by": [
+        "artifact_id"
+      ],
+      "clock_columns": [
+        "released_at"
+      ],
+      "expected_rows": [
+        {
+          "artifact_id": "art-mkt-2026-12-20",
+          "checksum": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dataset_id": "finlab_taxonomy_tags",
+          "row_count": 1,
+          "released_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "ops_scheduler_locks_param_datetime_modifier",
+      "domain": "ops",
+      "category": "a9_clock_tz",
+      "description": "ops.scheduler_locks INSERT ... ON CONFLICT DO UPDATE with validated bound-parameter datetime('now', '+300 seconds')",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, datetime('now', ?)) ON CONFLICT(lock_key) DO UPDATE SET owner=excluded.owner, run_date=excluded.run_date, run_id=excluded.run_id, created_at=excluded.created_at, expires_at=excluded.expires_at WHERE scheduler_locks.expires_at IS NULL OR scheduler_locks.expires_at <= CURRENT_TIMESTAMP RETURNING lock_key",
+      "input_params": [
+        "premarket-v3",
+        "worker-1",
+        "2026-12-20",
+        "run-1",
+        "+300 seconds"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "scheduler_locks",
+      "expected_tables": [
+        "scheduler_locks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at) VALUES ($1::text, $2::text, $3::text, $4::text, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), to_char(((statement_timestamp() AT TIME ZONE 'UTC') + ($5::bigint * interval '1 second')), 'YYYY-MM-DD HH24:MI:SS')) ON CONFLICT (lock_key) DO UPDATE SET owner = EXCLUDED.owner, run_date = EXCLUDED.run_date, run_id = EXCLUDED.run_id, created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at WHERE (ops.scheduler_locks.expires_at IS NULL OR ops.scheduler_locks.expires_at <= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) RETURNING lock_key",
+          "params": [
+            "premarket-v3",
+            "worker-1",
+            "2026-12-20",
+            "run-1",
+            300
+          ]
+        }
+      ],
+      "verify_table": "scheduler_locks",
+      "verify_order_by": [
+        "lock_key"
+      ],
+      "clock_columns": [
+        "created_at",
+        "expires_at"
+      ],
+      "expected_rows": [
+        {
+          "lock_key": "premarket-v3",
+          "owner": "worker-1",
+          "run_date": "2026-12-20",
+          "run_id": "run-1",
+          "created_at": "<UTC_CLOCK>",
+          "expires_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "ops_scheduler_locks_param_datetime_null_modifier",
+      "domain": "ops",
+      "category": "a9_clock_tz",
+      "description": "ops.scheduler_locks datetime('now', NULL) evaluates to NULL identically on SQLite and PG16",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, datetime('now', ?))",
+      "input_params": [
+        "null-mod-lock",
+        "worker-1",
+        "2026-12-20",
+        "run-null",
+        "2026-12-20 00:00:00",
+        null
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "scheduler_locks",
+      "expected_tables": [
+        "scheduler_locks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, to_char(((statement_timestamp() AT TIME ZONE 'UTC') + ($6::bigint * interval '1 second')), 'YYYY-MM-DD HH24:MI:SS'))",
+          "params": [
+            "null-mod-lock",
+            "worker-1",
+            "2026-12-20",
+            "run-null",
+            "2026-12-20 00:00:00",
+            null
+          ]
+        }
+      ],
+      "verify_table": "scheduler_locks",
+      "verify_order_by": [
+        "lock_key"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "lock_key": "null-mod-lock",
+          "owner": "worker-1",
+          "run_date": "2026-12-20",
+          "run_id": "run-null",
+          "created_at": "2026-12-20 00:00:00",
+          "expires_at": null
+        }
+      ]
+    },
+    {
+      "id": "ops_maintenance_lease_acquire_and_reclaim",
+      "domain": "ops",
+      "category": "a9_clock_tz",
+      "description": "ops.maintenance_task_leases UPDATE with two bound-parameter datetime('now', ?) modifiers",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO maintenance_task_leases (lease_group, task_name, owner_id, lease_expires_at, acquired_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "params": [
+            "d1-maint",
+            "old-task",
+            "owner-1",
+            "2026-12-20 01:00:00",
+            "2020-01-01 00:00:00",
+            "2020-01-01 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE maintenance_task_leases SET task_name=?, owner_id=?, lease_expires_at=datetime('now', ?), acquired_at=CURRENT_TIMESTAMP, heartbeat_at=CURRENT_TIMESTAMP WHERE lease_group=? AND owner_id=? AND acquired_at <= datetime('now', ?) RETURNING owner_id",
+      "input_params": [
+        "new-task",
+        "owner-1",
+        "+600 seconds",
+        "d1-maint",
+        "owner-1",
+        "-60 seconds"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "maintenance_task_leases",
+      "expected_tables": [
+        "maintenance_task_leases"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE ops.maintenance_task_leases SET task_name = $1::text, owner_id = $2::text, lease_expires_at = to_char(((statement_timestamp() AT TIME ZONE 'UTC') + ($3::bigint * interval '1 second')), 'YYYY-MM-DD HH24:MI:SS'), acquired_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), heartbeat_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE ((lease_group = $4::text AND owner_id = $5::text) AND acquired_at <= to_char(((statement_timestamp() AT TIME ZONE 'UTC') + ($6::bigint * interval '1 second')), 'YYYY-MM-DD HH24:MI:SS')) RETURNING owner_id",
+          "params": [
+            "new-task",
+            "owner-1",
+            600,
+            "d1-maint",
+            "owner-1",
+            -60
+          ]
+        }
+      ],
+      "verify_table": "maintenance_task_leases",
+      "verify_order_by": [
+        "lease_group"
+      ],
+      "clock_columns": [
+        "lease_expires_at",
+        "acquired_at",
+        "heartbeat_at"
+      ],
+      "expected_rows": [
+        {
+          "lease_group": "d1-maint",
+          "task_name": "new-task",
+          "owner_id": "owner-1",
+          "lease_expires_at": "<UTC_CLOCK>",
+          "acquired_at": "<UTC_CLOCK>",
+          "heartbeat_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "ops_scheduler_tickets_date_param_modifier",
+      "domain": "ops",
+      "category": "a9_clock_tz",
+      "description": "ops.scheduler_execution_tickets_v1 UPDATE using date(?, ?) and datetime('now', ?) bound modifiers",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO scheduler_execution_tickets_v1 (ticket_id, dedupe_key, root_ticket_id, task, business_date, run_id, attempt_id, ticket_kind, status, status_authority, attempt_count, payload_checksum, last_summary, started_at, accepted_at, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "tkt-1",
+            "dk-1",
+            "tkt-1",
+            "premarket-v3",
+            "2026-12-19",
+            "run-1",
+            "att-1",
+            "physical_root",
+            "running",
+            "scheduler_http",
+            1,
+            "chk-1",
+            "dispatched",
+            "2020-01-01 00:00:00",
+            "2020-01-01 00:00:00",
+            "2028-01-01 00:00:00",
+            "2020-01-01 00:00:00",
+            "2020-01-01 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE scheduler_execution_tickets_v1 SET status='error', last_summary=?, last_error=?, completed_at=CURRENT_TIMESTAMP WHERE status='running' AND business_date BETWEEN date(?, ?) AND ? AND task=? AND ticket_kind='physical_root' AND status_authority='scheduler_http' AND last_summary=? AND started_at <= datetime('now', ?)",
+      "input_params": [
+        "timed_out",
+        "abandoned",
+        "2026-12-20",
+        "-3 days",
+        "2026-12-20",
+        "premarket-v3",
+        "dispatched",
+        "-1200 seconds"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "scheduler_execution_tickets_v1",
+      "expected_tables": [
+        "scheduler_execution_tickets_v1"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE ops.scheduler_execution_tickets_v1 SET status = 'error', last_summary = $1::text, last_error = $2::text, completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE ((((((status = 'running' AND business_date BETWEEN (CASE WHEN sv_compat.julianday($3::text) IS NOT NULL THEN to_char(((($3::text)::timestamptz AT TIME ZONE 'UTC') + ($4::bigint * interval '1 second')), 'YYYY-MM-DD') ELSE NULL END) AND $5::text) AND task = $6::text) AND ticket_kind = 'physical_root') AND status_authority = 'scheduler_http') AND last_summary = $7::text) AND started_at <= to_char(((statement_timestamp() AT TIME ZONE 'UTC') + ($8::bigint * interval '1 second')), 'YYYY-MM-DD HH24:MI:SS'))",
+          "params": [
+            "timed_out",
+            "abandoned",
+            "2026-12-20",
+            -259200,
+            "2026-12-20",
+            "premarket-v3",
+            "dispatched",
+            -1200
+          ]
+        }
+      ],
+      "verify_table": "scheduler_execution_tickets_v1",
+      "verify_order_by": [
+        "ticket_id"
+      ],
+      "clock_columns": [
+        "completed_at"
+      ],
+      "expected_rows": [
+        {
+          "ticket_id": "tkt-1",
+          "dedupe_key": "dk-1",
+          "root_ticket_id": "tkt-1",
+          "parent_ticket_id": null,
+          "scheduler_job_id": null,
+          "task": "premarket-v3",
+          "business_date": "2026-12-19",
+          "scheduled_at": null,
+          "run_id": "run-1",
+          "attempt_id": "att-1",
+          "ticket_kind": "physical_root",
+          "status": "error",
+          "status_authority": "scheduler_http",
+          "attempt_count": 1,
+          "payload_checksum": "chk-1",
+          "last_summary": "timed_out",
+          "last_error": "abandoned",
+          "metadata_json": "{}",
+          "accepted_at": "2020-01-01 00:00:00",
+          "started_at": "2020-01-01 00:00:00",
+          "completed_at": "<UTC_CLOCK>",
+          "expires_at": "2028-01-01 00:00:00",
+          "created_at": "2020-01-01 00:00:00",
+          "updated_at": "2020-01-01 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "ops_system_logs_a10_identity_insert",
+      "domain": "ops",
+      "category": "a10_identity",
+      "description": "ops.system_logs single-row INSERT injects d1_meta.last_row_id without advancing PG identity sequence",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO system_logs (level, cron_name, message, meta, created_at) VALUES (?, ?, ?, ?, ?)",
+      "input_params": [
+        "info",
+        "premarket",
+        "ok",
+        "{\"rows\":10}",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": {
+        "last_row_id": 9101,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "system_logs",
+      "expected_tables": [
+        "system_logs"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": true,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO ops.system_logs (id, level, cron_name, message, meta, created_at) VALUES ($6::bigint, $1::text, $2::text, $3::text, $4::text, $5::text)",
+          "params": [
+            "info",
+            "premarket",
+            "ok",
+            "{\"rows\":10}",
+            "2026-12-20 00:00:00",
+            9101
+          ]
+        }
+      ],
+      "verify_table": "system_logs",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 9101,
+          "level": "info",
+          "cron_name": "premarket",
+          "message": "ok",
+          "meta": "{\"rows\":10}",
+          "created_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "ops_retention_receipt_changes_guard",
+      "domain": "ops",
+      "category": "retention_batch_companion",
+      "description": "ops_retention_releases_v1 receipt INSERT with changes() guard",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO scheduler_locks (lock_key, owner, run_date, run_id, created_at) VALUES (?, ?, ?, ?, ?)",
+          "params": [
+            "tmp-lock",
+            "w1",
+            "2026-12-19",
+            "r1",
+            "2026-12-19 00:00:00"
+          ]
+        },
+        {
+          "sql": "DELETE FROM scheduler_locks WHERE lock_key = ?",
+          "params": [
+            "tmp-lock"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO ops_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+      "input_params": [
+        "art-ops-2026-12-20",
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "scheduler_locks",
+        1,
+        1
+      ],
+      "d1_meta": {
+        "prev_changes": 1,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "ops_retention_releases_v1",
+      "expected_tables": [
+        "ops_retention_releases_v1"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO ops.ops_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES ($1::text, $2::text, $3::text, CASE WHEN $4::bigint = $5::bigint THEN $6::bigint ELSE (-1) END)",
+          "params": [
+            "art-ops-2026-12-20",
+            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "scheduler_locks",
+            1,
+            1,
+            1
+          ]
+        }
+      ],
+      "verify_table": "ops_retention_releases_v1",
+      "verify_order_by": [
+        "artifact_id"
+      ],
+      "clock_columns": [
+        "released_at"
+      ],
+      "expected_rows": [
+        {
+          "artifact_id": "art-ops-2026-12-20",
+          "checksum": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "dataset_id": "scheduler_locks",
+          "row_count": 1,
+          "released_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "core_stocks_a10_identity_and_upsert",
+      "domain": "core",
+      "category": "a10_identity",
+      "description": "core.stocks INSERT omitting id injects d1_meta.last_row_id with ON CONFLICT(symbol) DO UPDATE",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO stocks (symbol, name, market, sector, in_current_watchlist, source, added_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(symbol) DO UPDATE SET name=excluded.name, sector=excluded.sector, in_current_watchlist=excluded.in_current_watchlist, updated_at=excluded.updated_at",
+      "input_params": [
+        "2330",
+        "台積電",
+        "TWSE",
+        "半導體業",
+        1,
+        "finlab",
+        "2026-12-20 00:00:00",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": {
+        "last_row_id": 301,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "stocks",
+      "expected_tables": [
+        "stocks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": true,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO core.stocks (id, symbol, name, market, sector, in_current_watchlist, source, added_at, updated_at) VALUES ($9::bigint, $1::text, $2::text, $3::text, $4::text, $5::bigint, $6::text, $7::text, $8::text) ON CONFLICT (symbol) DO UPDATE SET name = EXCLUDED.name, sector = EXCLUDED.sector, in_current_watchlist = EXCLUDED.in_current_watchlist, updated_at = EXCLUDED.updated_at",
+          "params": [
+            "2330",
+            "台積電",
+            "TWSE",
+            "半導體業",
+            1,
+            "finlab",
+            "2026-12-20 00:00:00",
+            "2026-12-20 00:00:00",
+            301
+          ]
+        }
+      ],
+      "verify_table": "stocks",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 301,
+          "symbol": "2330",
+          "name": "台積電",
+          "market": "TWSE",
+          "sector": "半導體業",
+          "in_current_watchlist": 1,
+          "added_at": "2026-12-20 00:00:00",
+          "updated_at": "2026-12-20 00:00:00",
+          "source": "finlab",
+          "pinned": 0,
+          "listed_date": null,
+          "delisted_date": null,
+          "delist_reason": null,
+          "listed_date_source": null,
+          "listing_market": null,
+          "listing_observed_at": null,
+          "listing_checksum": null,
+          "listing_legacy_date": null
+        }
+      ]
+    },
+    {
+      "id": "core_market_risk_a8_types_nan_inf_bool",
+      "domain": "core",
+      "category": "a8_types",
+      "description": "core.market_risk INSERT normalizes NaN -> NULL, +Infinity -> float('inf'), bool -> 1/0",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO market_risk (id, date, vix, twii_close, risk_score, risk_level, foreign_consecutive_sell, calculated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        1,
+        "2026-12-20",
+        {
+          "__pg_mirror_type__": "nan"
+        },
+        {
+          "__pg_mirror_type__": "infinity",
+          "value": "Infinity"
+        },
+        42,
+        "yellow",
+        true,
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "market_risk",
+      "expected_tables": [
+        "market_risk"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO core.market_risk (id, date, vix, twii_close, risk_score, risk_level, foreign_consecutive_sell, calculated_at) VALUES ($1::bigint, $2::text, $3::double precision, $4::double precision, $5::bigint, $6::text, $7::bigint, $8::text)",
+          "params": [
+            1,
+            "2026-12-20",
+            null,
+            {
+              "__pg_mirror_type__": "infinity",
+              "value": "Infinity"
+            },
+            42,
+            "yellow",
+            1,
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "market_risk",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 1,
+          "date": "2026-12-20",
+          "vix": null,
+          "vix_level": null,
+          "twii_close": {
+            "__pg_mirror_type__": "infinity",
+            "value": "Infinity"
+          },
+          "twii_vol20": null,
+          "twii_ma20": null,
+          "twii_bias": null,
+          "foreign_consecutive_sell": 1,
+          "foreign_net_5d": null,
+          "margin_ratio": null,
+          "limit_down_count": null,
+          "limit_down_pct": null,
+          "risk_score": 42,
+          "risk_level": "yellow",
+          "risk_summary": null,
+          "adl_value": null,
+          "adl_trend": null,
+          "margin_maintenance_rate": null,
+          "bull_alignment_count": null,
+          "bull_alignment_pct": null,
+          "calculated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "core_stocks_delete_glob_escaped",
+      "domain": "core",
+      "category": "glob_like",
+      "description": "core.stocks DELETE with GLOB regex metacharacters escaped cleanly",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO stocks (id, symbol, name, market, added_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "params": [
+            1,
+            "TEST.(1)+",
+            "MatchMe",
+            "TWSE",
+            "2026-12-20 00:00:00",
+            "2026-12-20 00:00:00"
+          ]
+        },
+        {
+          "sql": "INSERT INTO stocks (id, symbol, name, market, added_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "params": [
+            2,
+            "TESTX11",
+            "KeepMe",
+            "TWSE",
+            "2026-12-20 00:00:00",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "DELETE FROM stocks WHERE symbol GLOB ?",
+      "input_params": [
+        "TEST.(1)+"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "stocks",
+      "expected_tables": [
+        "stocks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM core.stocks WHERE symbol ~ $1::text",
+          "params": [
+            "^TEST\\.\\(1\\)\\+$"
+          ]
+        }
+      ],
+      "verify_table": "stocks",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 2,
+          "symbol": "TESTX11",
+          "name": "KeepMe",
+          "market": "TWSE",
+          "sector": null,
+          "in_current_watchlist": 1,
+          "added_at": "2026-12-20 00:00:00",
+          "updated_at": "2026-12-20 00:00:00",
+          "source": "manual",
+          "pinned": 0,
+          "listed_date": null,
+          "delisted_date": null,
+          "delist_reason": null,
+          "listed_date_source": null,
+          "listing_market": null,
+          "listing_observed_at": null,
+          "listing_checksum": null,
+          "listing_legacy_date": null
+        }
+      ]
+    },
+    {
+      "id": "core_retention_receipt_changes_guard",
+      "domain": "core",
+      "category": "retention_batch_companion",
+      "description": "core_retention_releases_v1 receipt INSERT with changes() guard",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO stocks (id, symbol, name, market, added_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "params": [
+            1,
+            "TMP1",
+            "Tmp",
+            "TWSE",
+            "2026-12-19 00:00:00",
+            "2026-12-19 00:00:00"
+          ]
+        },
+        {
+          "sql": "DELETE FROM stocks WHERE id = ?",
+          "params": [
+            1
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO core_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+      "input_params": [
+        "art-core-2026-12-20",
+        "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "daily_recommendations",
+        1,
+        1
+      ],
+      "d1_meta": {
+        "prev_changes": 1,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "core_retention_releases_v1",
+      "expected_tables": [
+        "core_retention_releases_v1"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO core.core_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES ($1::text, $2::text, $3::text, CASE WHEN $4::bigint = $5::bigint THEN $6::bigint ELSE (-1) END)",
+          "params": [
+            "art-core-2026-12-20",
+            "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "daily_recommendations",
+            1,
+            1,
+            1
+          ]
+        }
+      ],
+      "verify_table": "core_retention_releases_v1",
+      "verify_order_by": [
+        "artifact_id"
+      ],
+      "clock_columns": [
+        "released_at"
+      ],
+      "expected_rows": [
+        {
+          "artifact_id": "art-core-2026-12-20",
+          "checksum": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "dataset_id": "daily_recommendations",
+          "row_count": 1,
+          "released_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "paper_accounts_update_cash_with_subquery_guard",
+      "domain": "paper",
+      "category": "domain_dml",
+      "description": "paper.paper_accounts UPDATE cash with arithmetic and UTC timestamp",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO paper_accounts (id, name, cash, initial_cash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "params": [
+            1,
+            "AI 模擬帳戶",
+            1000000.0,
+            1000000.0,
+            "2026-12-19 00:00:00",
+            "2026-12-19 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE paper_accounts SET cash = cash - ?, updated_at = datetime('now') WHERE id = ? AND cash >= ?",
+      "input_params": [
+        105000.5,
+        1,
+        105000.5
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "paper_accounts",
+      "expected_tables": [
+        "paper_accounts"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE paper.paper_accounts SET cash = (cash - $1::double precision), updated_at = to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') WHERE (id = $2::bigint AND cash >= $3::double precision)",
+          "params": [
+            105000.5,
+            1,
+            105000.5
+          ]
+        }
+      ],
+      "verify_table": "paper_accounts",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [
+        "updated_at"
+      ],
+      "expected_rows": [
+        {
+          "id": 1,
+          "name": "AI 模擬帳戶",
+          "cash": 894999.5,
+          "initial_cash": 1000000.0,
+          "created_at": "2026-12-19 00:00:00",
+          "updated_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "paper_orders_a10_identity_insert",
+      "domain": "paper",
+      "category": "a10_identity",
+      "description": "paper.paper_orders single-row INSERT injects d1_meta.last_row_id respecting FK paper_accounts(id)",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO paper_accounts (id, name, cash, initial_cash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "params": [
+            1,
+            "AI 模擬帳戶",
+            1000000.0,
+            1000000.0,
+            "2026-12-19 00:00:00",
+            "2026-12-19 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO paper_orders (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        1,
+        "2330",
+        "TSMC",
+        "buy",
+        1000,
+        1050.0,
+        1496.0,
+        0.0,
+        1051496.0,
+        "auto",
+        "BUY",
+        0.82,
+        "{\"k\":1}",
+        "2026-12-20 01:00:00"
+      ],
+      "d1_meta": {
+        "last_row_id": 555,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "paper_orders",
+      "expected_tables": [
+        "paper_orders"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": true,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO paper.paper_orders (id, account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note, created_at) VALUES ($15::bigint, $1::bigint, $2::text, $3::text, $4::text, $5::bigint, $6::double precision, $7::double precision, $8::double precision, $9::double precision, $10::text, $11::text, $12::double precision, $13::text, $14::text)",
+          "params": [
+            1,
+            "2330",
+            "TSMC",
+            "buy",
+            1000,
+            1050.0,
+            1496.0,
+            0.0,
+            1051496.0,
+            "auto",
+            "BUY",
+            0.82,
+            "{\"k\":1}",
+            "2026-12-20 01:00:00",
+            555
+          ]
+        }
+      ],
+      "verify_table": "paper_orders",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 555,
+          "account_id": 1,
+          "symbol": "2330",
+          "name": "TSMC",
+          "side": "buy",
+          "shares": 1000,
+          "price": 1050.0,
+          "commission": 1496.0,
+          "tax": 0.0,
+          "total_cost": 1051496.0,
+          "source": "auto",
+          "signal": "BUY",
+          "confidence": 0.82,
+          "note": "{\"k\":1}",
+          "created_at": "2026-12-20 01:00:00"
+        }
+      ]
+    },
+    {
+      "id": "paper_daily_snapshots_upsert_coalesce",
+      "domain": "paper",
+      "category": "domain_dml",
+      "description": "paper.paper_daily_snapshots ON CONFLICT(account_id, date) DO UPDATE preserving existing twii_value via COALESCE",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO paper_accounts (id, name, cash, initial_cash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "params": [
+            1,
+            "AI 模擬帳戶",
+            1000000.0,
+            1000000.0,
+            "2026-12-19 00:00:00",
+            "2026-12-19 00:00:00"
+          ]
+        },
+        {
+          "sql": "INSERT INTO paper_daily_snapshots (id, account_id, date, cash, positions_value, total_value, pnl, pnl_pct, twii_value, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            10,
+            1,
+            "2026-12-20",
+            900000.0,
+            100000.0,
+            1000000.0,
+            0.0,
+            0.0,
+            23150.25,
+            "2026-12-20 05:30:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO paper_daily_snapshots (account_id, date, cash, positions_value, total_value, pnl, pnl_pct, twii_value, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account_id, date) DO UPDATE SET cash=excluded.cash, positions_value=excluded.positions_value, total_value=excluded.total_value, pnl=excluded.pnl, pnl_pct=excluded.pnl_pct, twii_value=COALESCE(excluded.twii_value, paper_daily_snapshots.twii_value)",
+      "input_params": [
+        1,
+        "2026-12-20",
+        880000.0,
+        125000.0,
+        1005000.0,
+        5000.0,
+        0.005,
+        null,
+        "2026-12-20 06:00:00"
+      ],
+      "d1_meta": {
+        "last_row_id": 11,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "paper_daily_snapshots",
+      "expected_tables": [
+        "paper_daily_snapshots"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": true,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO paper.paper_daily_snapshots (id, account_id, date, cash, positions_value, total_value, pnl, pnl_pct, twii_value, created_at) VALUES ($10::bigint, $1::bigint, $2::text, $3::double precision, $4::double precision, $5::double precision, $6::double precision, $7::double precision, $8::double precision, $9::text) ON CONFLICT (account_id, date) DO UPDATE SET cash = EXCLUDED.cash, positions_value = EXCLUDED.positions_value, total_value = EXCLUDED.total_value, pnl = EXCLUDED.pnl, pnl_pct = EXCLUDED.pnl_pct, twii_value = COALESCE(EXCLUDED.twii_value, paper.paper_daily_snapshots.twii_value)",
+          "params": [
+            1,
+            "2026-12-20",
+            880000.0,
+            125000.0,
+            1005000.0,
+            5000.0,
+            0.005,
+            null,
+            "2026-12-20 06:00:00",
+            11
+          ]
+        }
+      ],
+      "verify_table": "paper_daily_snapshots",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 10,
+          "account_id": 1,
+          "date": "2026-12-20",
+          "cash": 880000.0,
+          "positions_value": 125000.0,
+          "total_value": 1005000.0,
+          "pnl": 5000.0,
+          "pnl_pct": 0.005,
+          "created_at": "2026-12-20 05:30:00",
+          "benchmark_value": null,
+          "max_drawdown_to_date": null,
+          "sharpe_30d": null,
+          "twii_value": 23150.25,
+          "sortino_30d": null,
+          "calmar": null,
+          "cagr": null
+        }
+      ]
+    },
+    {
+      "id": "paper_retention_receipt_changes_guard",
+      "domain": "paper",
+      "category": "retention_batch_companion",
+      "description": "paper_retention_releases_v1 receipt INSERT with changes() guard",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO paper_accounts (id, name, cash, initial_cash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "params": [
+            99,
+            "Tmp",
+            1000.0,
+            1000.0,
+            "2026-12-19 00:00:00",
+            "2026-12-19 00:00:00"
+          ]
+        },
+        {
+          "sql": "DELETE FROM paper_accounts WHERE id = ?",
+          "params": [
+            99
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO paper_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+      "input_params": [
+        "art-paper-2026-12-20",
+        "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "paper_execution_events",
+        1,
+        1
+      ],
+      "d1_meta": {
+        "prev_changes": 1,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "paper_retention_releases_v1",
+      "expected_tables": [
+        "paper_retention_releases_v1"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO paper.paper_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES ($1::text, $2::text, $3::text, CASE WHEN $4::bigint = $5::bigint THEN $6::bigint ELSE (-1) END)",
+          "params": [
+            "art-paper-2026-12-20",
+            "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "paper_execution_events",
+            1,
+            1,
+            1
+          ]
+        }
+      ],
+      "verify_table": "paper_retention_releases_v1",
+      "verify_order_by": [
+        "artifact_id"
+      ],
+      "clock_columns": [
+        "released_at"
+      ],
+      "expected_rows": [
+        {
+          "artifact_id": "art-paper-2026-12-20",
+          "checksum": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "dataset_id": "paper_execution_events",
+          "row_count": 1,
+          "released_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "research_backtest_results_or_ignore_conflict",
+      "domain": "research",
+      "category": "a3_or_ignore",
+      "description": "research.backtest_results INSERT OR IGNORE preserves existing row on UNIQUE(run_date, strategy, timerange)",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO backtest_results (id, run_date, strategy, timerange, total_trades, win_rate, sharpe, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            1,
+            "2026-12-20",
+            "s12_v1",
+            "2024-2026",
+            120,
+            0.58,
+            1.45,
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT OR IGNORE INTO backtest_results (run_date, strategy, timerange, total_trades, win_rate, sharpe, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        "2026-12-20",
+        "s12_v1",
+        "2024-2026",
+        999,
+        0.99,
+        9.99,
+        "2026-12-20 01:00:00"
+      ],
+      "d1_meta": {
+        "last_row_id": 2,
+        "changes": 0
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "backtest_results",
+      "expected_tables": [
+        "backtest_results"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": true,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO research.backtest_results (id, run_date, strategy, timerange, total_trades, win_rate, sharpe, created_at) VALUES ($8::bigint, $1::text, $2::text, $3::text, $4::bigint, $5::double precision, $6::double precision, $7::text) ON CONFLICT DO NOTHING",
+          "params": [
+            "2026-12-20",
+            "s12_v1",
+            "2024-2026",
+            999,
+            0.99,
+            9.99,
+            "2026-12-20 01:00:00",
+            2
+          ]
+        }
+      ],
+      "verify_table": "backtest_results",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 1,
+          "run_date": "2026-12-20",
+          "strategy": "s12_v1",
+          "timerange": "2024-2026",
+          "total_trades": 120,
+          "win_rate": 0.58,
+          "sharpe": 1.45,
+          "sortino": null,
+          "calmar": null,
+          "max_drawdown": null,
+          "cagr": null,
+          "profit_factor": null,
+          "expectancy": null,
+          "raw_results": null,
+          "created_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "research_strategy_mining_candidates_upsert",
+      "domain": "research",
+      "category": "domain_dml",
+      "description": "research.strategy_mining_candidates INSERT + UPDATE with FK strategy_mining_runs",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO strategy_mining_runs (run_id, run_date, feature_registry_version, feature_pool_count, core_prior_count, evidence_watch_count, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "mine-2026-12",
+            "2026-12-20",
+            "v1",
+            64,
+            12,
+            8,
+            "{}",
+            "2026-12-20 00:00:00",
+            "2026-12-20 00:00:00"
+          ]
+        },
+        {
+          "sql": "INSERT INTO strategy_mining_candidates (candidate_id, run_id, factor_ids_json, validation_status, promotion_state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "cand-1",
+            "mine-2026-12",
+            "[\"f1\",\"f2\"]",
+            "research_candidate",
+            "research_candidate",
+            "2026-12-20 00:00:00",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE strategy_mining_candidates SET validation_status = ?, promotion_state = ?, novelty_score = ?, updated_at = CURRENT_TIMESTAMP WHERE candidate_id = ? AND run_id = ?",
+      "input_params": [
+        "validated",
+        "shadow_ready",
+        0.78,
+        "cand-1",
+        "mine-2026-12"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "strategy_mining_candidates",
+      "expected_tables": [
+        "strategy_mining_candidates"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE research.strategy_mining_candidates SET validation_status = $1::text, promotion_state = $2::text, novelty_score = $3::double precision, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE (candidate_id = $4::text AND run_id = $5::text)",
+          "params": [
+            "validated",
+            "shadow_ready",
+            0.78,
+            "cand-1",
+            "mine-2026-12"
+          ]
+        }
+      ],
+      "verify_table": "strategy_mining_candidates",
+      "verify_order_by": [
+        "candidate_id"
+      ],
+      "clock_columns": [
+        "updated_at"
+      ],
+      "expected_rows": [
+        {
+          "candidate_id": "cand-1",
+          "run_id": "mine-2026-12",
+          "algorithm": "pymoo_nsga3_novelty",
+          "factor_ids_json": "[\"f1\",\"f2\"]",
+          "factor_weights_json": null,
+          "family_id": null,
+          "novelty_score": 0.78,
+          "similarity_penalty": null,
+          "max_pairwise_similarity": null,
+          "validation_status": "validated",
+          "promotion_state": "shadow_ready",
+          "decision_effect": "none",
+          "metrics_json": null,
+          "created_at": "2026-12-20 00:00:00",
+          "updated_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "research_retention_receipt_changes_guard",
+      "domain": "research",
+      "category": "retention_batch_companion",
+      "description": "research_retention_releases_v1 receipt INSERT with changes() guard",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO backtest_results (id, run_date, strategy, timerange, created_at) VALUES (?, ?, ?, ?, ?)",
+          "params": [
+            99,
+            "2026-12-19",
+            "tmp",
+            "1y",
+            "2026-12-19 00:00:00"
+          ]
+        },
+        {
+          "sql": "DELETE FROM backtest_results WHERE id = ?",
+          "params": [
+            99
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO research_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+      "input_params": [
+        "art-res-2026-12-20",
+        "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "strategy_mining_candidates",
+        1,
+        1
+      ],
+      "d1_meta": {
+        "prev_changes": 1,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "research_retention_releases_v1",
+      "expected_tables": [
+        "research_retention_releases_v1"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO research.research_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES ($1::text, $2::text, $3::text, CASE WHEN $4::bigint = $5::bigint THEN $6::bigint ELSE (-1) END)",
+          "params": [
+            "art-res-2026-12-20",
+            "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "strategy_mining_candidates",
+            1,
+            1,
+            1
+          ]
+        }
+      ],
+      "verify_table": "research_retention_releases_v1",
+      "verify_order_by": [
+        "artifact_id"
+      ],
+      "clock_columns": [
+        "released_at"
+      ],
+      "expected_rows": [
+        {
+          "artifact_id": "art-res-2026-12-20",
+          "checksum": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "dataset_id": "strategy_mining_candidates",
+          "row_count": 1,
+          "released_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "execution_broker_intents_upsert_and_state_transition",
+      "domain": "execution",
+      "category": "domain_dml",
+      "description": "execution.broker_execution_intents INSERT + ON CONFLICT(intent_id) DO UPDATE state transition",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO broker_execution_intents (intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, approval_scope, requested_shares, limit_price, intent_json, packet_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "int-1",
+            "idem-1",
+            1,
+            "2026-12-20",
+            "2330",
+            "buy",
+            "RESERVED",
+            "h1",
+            "paper_sim",
+            1000,
+            1050.0,
+            "{}",
+            "{}",
+            "2026-12-20 01:00:00",
+            "2026-12-20 01:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE broker_execution_intents SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE intent_id = ? AND status = 'RESERVED'",
+      "input_params": [
+        "SUBMITTING",
+        "int-1"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "broker_execution_intents",
+      "expected_tables": [
+        "broker_execution_intents"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE execution.broker_execution_intents SET status = $1::text, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE (intent_id = $2::text AND status = 'RESERVED')",
+          "params": [
+            "SUBMITTING",
+            "int-1"
+          ]
+        }
+      ],
+      "verify_table": "broker_execution_intents",
+      "verify_order_by": [
+        "intent_id"
+      ],
+      "clock_columns": [
+        "updated_at"
+      ],
+      "expected_rows": [
+        {
+          "intent_id": "int-1",
+          "idempotency_key": "idem-1",
+          "account_id": 1,
+          "trade_date": "2026-12-20",
+          "symbol": "2330",
+          "side": "buy",
+          "status": "SUBMITTING",
+          "packet_hash": "h1",
+          "approval_scope": "paper_sim",
+          "requested_shares": 1000,
+          "limit_price": 1050.0,
+          "intent_json": "{}",
+          "packet_json": "{}",
+          "blocked_reason": null,
+          "created_at": "2026-12-20 01:00:00",
+          "updated_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "execution_broker_legs_or_ignore_and_events",
+      "domain": "execution",
+      "category": "a3_or_ignore",
+      "description": "execution.broker_execution_legs INSERT OR IGNORE respecting FK broker_execution_intents",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO broker_execution_intents (intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, approval_scope, requested_shares, limit_price, intent_json, packet_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "int-2",
+            "idem-2",
+            1,
+            "2026-12-20",
+            "2317",
+            "sell",
+            "SUBMITTING",
+            "h2",
+            "paper_sim",
+            1000,
+            185.5,
+            "{}",
+            "{}",
+            "2026-12-20 01:00:00",
+            "2026-12-20 01:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT OR IGNORE INTO broker_execution_legs (leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        "leg-1",
+        "int-2",
+        "board_0",
+        "tag-2317-1",
+        "board_lot",
+        1000,
+        1,
+        "RESERVED",
+        "2026-12-20 01:00:05",
+        "2026-12-20 01:00:05"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "broker_execution_legs",
+      "expected_tables": [
+        "broker_execution_legs"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO execution.broker_execution_legs (leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, status, created_at, updated_at) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::bigint, $7::bigint, $8::text, $9::text, $10::text) ON CONFLICT DO NOTHING",
+          "params": [
+            "leg-1",
+            "int-2",
+            "board_0",
+            "tag-2317-1",
+            "board_lot",
+            1000,
+            1,
+            "RESERVED",
+            "2026-12-20 01:00:05",
+            "2026-12-20 01:00:05"
+          ]
+        }
+      ],
+      "verify_table": "broker_execution_legs",
+      "verify_order_by": [
+        "leg_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "leg_id": "leg-1",
+          "intent_id": "int-2",
+          "leg_key": "board_0",
+          "client_tag": "tag-2317-1",
+          "lot_type": "board_lot",
+          "requested_shares": 1000,
+          "broker_quantity": 1,
+          "status": "RESERVED",
+          "broker_order_id": null,
+          "submit_attempts": 0,
+          "filled_shares": 0,
+          "average_fill_price": null,
+          "last_error": null,
+          "claimed_at": null,
+          "acknowledged_at": null,
+          "completed_at": null,
+          "created_at": "2026-12-20 01:00:05",
+          "updated_at": "2026-12-20 01:00:05"
+        }
+      ]
+    },
+    {
+      "id": "execution_retention_receipt_changes_guard",
+      "domain": "execution",
+      "category": "retention_batch_companion",
+      "description": "execution_retention_releases_v1 receipt INSERT with changes() guard",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO broker_execution_intents (intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, approval_scope, requested_shares, limit_price, intent_json, packet_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "int-tmp",
+            "idem-tmp",
+            1,
+            "2026-12-19",
+            "2330",
+            "buy",
+            "CANCELLED",
+            "h",
+            "sim",
+            1000,
+            1000.0,
+            "{}",
+            "{}",
+            "2026-12-19 00:00:00",
+            "2026-12-19 00:00:00"
+          ]
+        },
+        {
+          "sql": "DELETE FROM broker_execution_intents WHERE intent_id = ?",
+          "params": [
+            "int-tmp"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO execution_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+      "input_params": [
+        "art-exec-2026-12-20",
+        "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "broker_execution_events",
+        1,
+        1
+      ],
+      "d1_meta": {
+        "prev_changes": 1,
+        "changes": 1
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "execution_retention_releases_v1",
+      "expected_tables": [
+        "execution_retention_releases_v1"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO execution.execution_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count) VALUES ($1::text, $2::text, $3::text, CASE WHEN $4::bigint = $5::bigint THEN $6::bigint ELSE (-1) END)",
+          "params": [
+            "art-exec-2026-12-20",
+            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "broker_execution_events",
+            1,
+            1,
+            1
+          ]
+        }
+      ],
+      "verify_table": "execution_retention_releases_v1",
+      "verify_order_by": [
+        "artifact_id"
+      ],
+      "clock_columns": [
+        "released_at"
+      ],
+      "expected_rows": [
+        {
+          "artifact_id": "art-exec-2026-12-20",
+          "checksum": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "dataset_id": "broker_execution_events",
+          "row_count": 1,
+          "released_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "excl_core_stock_analysis_reports_rejected",
+      "domain": "core",
+      "category": "injection_reject",
+      "description": "s1_exclusions.json: core.stock_analysis_reports MUST be rejected as table_not_whitelisted",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM stock_analysis_reports WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "table_not_whitelisted",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "sec_ops_pg_mirror_outbox_forbidden_prefix",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "ops.pg_mirror_outbox_v1 remains rejected by pg_ security prefix guard",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE pg_mirror_outbox_v1 SET state = ? WHERE flush_id = ?",
+      "input_params": [
+        "applied",
+        "f1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "forbidden_identifier",
+      "expected_table": "pg_mirror_outbox_v1",
+      "expected_tables": [
+        "pg_mirror_outbox_v1"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_cross_domain_paper_table_in_market",
+      "domain": "market",
+      "category": "injection_reject",
+      "description": "Cross-domain isolation: paper_orders rejected under market domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM paper_orders WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "table_not_whitelisted",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_cross_domain_core_table_in_ops",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "Cross-domain isolation: stocks rejected under ops domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE stocks SET pinned = 1 WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "table_not_whitelisted",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_cross_domain_market_table_in_core",
+      "domain": "core",
+      "category": "injection_reject",
+      "description": "Cross-domain isolation: stock_prices rejected under core domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM stock_prices WHERE stock_id = ?",
+      "input_params": [
+        2330
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "table_not_whitelisted",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_cross_domain_exec_table_in_paper",
+      "domain": "paper",
+      "category": "injection_reject",
+      "description": "Cross-domain isolation: broker_execution_intents rejected under paper domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM broker_execution_intents WHERE intent_id = ?",
+      "input_params": [
+        "i1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "table_not_whitelisted",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_cross_domain_ops_table_in_research",
+      "domain": "research",
+      "category": "injection_reject",
+      "description": "Cross-domain isolation: scheduler_locks rejected under research domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM scheduler_locks WHERE lock_key = ?",
+      "input_params": [
+        "k1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "table_not_whitelisted",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_cross_domain_learning_table_in_execution",
+      "domain": "execution",
+      "category": "injection_reject",
+      "description": "Cross-domain isolation: predictions (learning) rejected under execution domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM predictions WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "table_not_whitelisted",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_schema_prefix_paper_in_market",
+      "domain": "market",
+      "category": "injection_reject",
+      "description": "Schema-qualified paper.paper_orders rejected under market domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM paper.paper_orders WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_prefix_not_allowed",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_schema_prefix_own_market",
+      "domain": "market",
+      "category": "injection_reject",
+      "description": "Self schema-qualified market.stock_prices rejected (only unqualified names allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM market.stock_prices WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_prefix_not_allowed",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_schema_prefix_pg_catalog_in_ops",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "pg_catalog.pg_class rejected under ops domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM pg_catalog.pg_class WHERE relname = ?",
+      "input_params": [
+        "x"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_prefix_not_allowed",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_schema_prefix_information_schema_in_core",
+      "domain": "core",
+      "category": "injection_reject",
+      "description": "information_schema subquery rejected under core domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM stocks WHERE symbol IN (SELECT table_name FROM information_schema.tables)",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_prefix_not_allowed",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_schema_prefix_public_in_paper",
+      "domain": "paper",
+      "category": "injection_reject",
+      "description": "public.paper_orders rejected under paper domain",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM public.paper_orders WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_prefix_not_allowed",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_multi_stmt_semicolon_market",
+      "domain": "market",
+      "category": "injection_reject",
+      "description": "Multi-statement semicolon injection rejected under market",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM stock_prices WHERE id = ?; DROP TABLE market.stock_prices",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "semicolon_not_allowed",
+      "expected_table": "stock_prices",
+      "expected_tables": [
+        "stock_prices"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_line_comment_paper",
+      "domain": "paper",
+      "category": "injection_reject",
+      "description": "Inline -- SQL comment rejected under paper (§10-4)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM paper_orders WHERE id = ? -- bypass",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "comment_not_allowed",
+      "expected_table": "paper_orders",
+      "expected_tables": [
+        "paper_orders"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_block_comment_ops",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "Block /* */ SQL comment rejected under ops (§10-4)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM scheduler_locks /* ; DROP TABLE x */ WHERE lock_key = ?",
+      "input_params": [
+        "k1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "comment_not_allowed",
+      "expected_table": "scheduler_locks",
+      "expected_tables": [
+        "scheduler_locks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_cte_smuggling_research",
+      "domain": "research",
+      "category": "injection_reject",
+      "description": "Arbitrary WITH CTE smuggling rejected under research",
+      "setup_sqlite_sql": [],
+      "input_sql": "WITH x AS (SELECT 1) DELETE FROM backtest_results WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": "backtest_results",
+      "expected_tables": [
+        "backtest_results"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_pragma_forbidden_execution",
+      "domain": "execution",
+      "category": "injection_reject",
+      "description": "PRAGMA statement rejected under execution",
+      "setup_sqlite_sql": [],
+      "input_sql": "PRAGMA table_info(broker_execution_intents)",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_attach_database_core",
+      "domain": "core",
+      "category": "injection_reject",
+      "description": "ATTACH DATABASE rejected under core",
+      "setup_sqlite_sql": [],
+      "input_sql": "ATTACH DATABASE '/tmp/evil.db' AS evil",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_alter_table_ops",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "ALTER TABLE DDL rejected under ops",
+      "setup_sqlite_sql": [],
+      "input_sql": "ALTER TABLE scheduler_locks ADD COLUMN evil TEXT",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_drop_table_paper",
+      "domain": "paper",
+      "category": "injection_reject",
+      "description": "DROP TABLE DDL rejected under paper",
+      "setup_sqlite_sql": [],
+      "input_sql": "DROP TABLE paper_orders",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_tables": [],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_pg_sleep_ops",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "pg_sleep rejected under ops",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE scheduler_locks SET owner = pg_sleep(5) WHERE lock_key = ?",
+      "input_params": [
+        "k1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": "scheduler_locks",
+      "expected_tables": [
+        "scheduler_locks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_dblink_paper",
+      "domain": "paper",
+      "category": "injection_reject",
+      "description": "dblink rejected under paper",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE paper_accounts SET name = dblink('host=evil', 'select 1') WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": "paper_accounts",
+      "expected_tables": [
+        "paper_accounts"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_set_config_execution",
+      "domain": "execution",
+      "category": "injection_reject",
+      "description": "set_config rejected under execution",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE broker_execution_intents SET blocked_reason = set_config('search_path', 'public', false) WHERE intent_id = ?",
+      "input_params": [
+        "i1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": "broker_execution_intents",
+      "expected_tables": [
+        "broker_execution_intents"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_lo_import_market",
+      "domain": "market",
+      "category": "injection_reject",
+      "description": "lo_import rejected under market",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE stock_profiles SET name = lo_import('/etc/passwd') WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": "stock_profiles",
+      "expected_tables": [
+        "stock_profiles"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_datetime_param_sqli_ops",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "SQL injection payload inside datetime('now', ?) parameter rejected fail-closed",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE scheduler_locks SET expires_at = datetime('now', ?) WHERE lock_key = ?",
+      "input_params": [
+        "+1 second'; DROP TABLE ops.scheduler_locks; --",
+        "k1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_modifier",
+      "expected_table": "scheduler_locks",
+      "expected_tables": [
+        "scheduler_locks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_datetime_param_month_f9_ops",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "F9: '+1 month' inside datetime('now', ?) rejected fail-closed",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE scheduler_locks SET expires_at = datetime('now', ?) WHERE lock_key = ?",
+      "input_params": [
+        "+1 month",
+        "k1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_modifier",
+      "expected_table": "scheduler_locks",
+      "expected_tables": [
+        "scheduler_locks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_datetime_literal_year_f9_core",
+      "domain": "core",
+      "category": "injection_reject",
+      "description": "F9: '-1 year' literal modifier rejected fail-closed",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM alert_notifications WHERE created_at < datetime('now', '-1 year')",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_modifier",
+      "expected_table": "alert_notifications",
+      "expected_tables": [
+        "alert_notifications"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_datetime_param_localtime_ops",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "Non-interval modifier 'localtime' inside datetime('now', ?) rejected fail-closed",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE scheduler_locks SET expires_at = datetime('now', ?) WHERE lock_key = ?",
+      "input_params": [
+        "localtime",
+        "k1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_modifier",
+      "expected_table": "scheduler_locks",
+      "expected_tables": [
+        "scheduler_locks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_datetime_param_overflow_ops",
+      "domain": "ops",
+      "category": "injection_reject",
+      "description": "Interval overflow magnitude inside datetime('now', ?) rejected fail-closed",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE scheduler_locks SET expires_at = datetime('now', ?) WHERE lock_key = ?",
+      "input_params": [
+        "+999999999999 days",
+        "k1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_modifier",
+      "expected_table": "scheduler_locks",
+      "expected_tables": [
+        "scheduler_locks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsupported_cross_domain_receipt_changes_guard",
+      "domain": "ops",
+      "category": "unsupported_syntax",
+      "description": "changes() on non-receipt table run_artifacts rejected under ops",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE scheduler_locks SET owner = changes() WHERE lock_key = ?",
+      "input_params": [
+        "k1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "changes_outside_receipt_guard",
+      "expected_table": "scheduler_locks",
+      "expected_tables": [
+        "scheduler_locks"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsupported_paper_sum_real_f10",
+      "domain": "paper",
+      "category": "unsupported_syntax",
+      "description": "F10: SUM(REAL) on paper_settlements.amount remains unsupported",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE paper_accounts SET cash = cash + (SELECT SUM(amount) FROM paper_settlements WHERE account_id = paper_accounts.id) WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "sum_non_bigint_unsupported",
+      "expected_table": "paper_accounts",
+      "expected_tables": [
+        "paper_accounts"
+      ],
+      "expected_read_tables": [
+        "paper_settlements"
+      ],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsupported_market_rowid_delete_a10",
+      "domain": "market",
+      "category": "unsupported_syntax",
+      "description": "A10: bare rowid subquery DELETE on finlab_taxonomy_tags remains forbidden_identifier",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM finlab_taxonomy_tags WHERE rowid IN (SELECT rowid FROM finlab_taxonomy_tags WHERE symbol = ?)",
+      "input_params": [
+        "2330"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "forbidden_identifier",
+      "expected_table": "finlab_taxonomy_tags",
+      "expected_tables": [
+        "finlab_taxonomy_tags"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsupported_paper_json_set_f13",
+      "domain": "paper",
+      "category": "unsupported_syntax",
+      "description": "F13: json_set() remains non-whitelisted under paper",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE paper_execution_events SET detail_json = json_set(COALESCE(detail_json, '{}'), '$.a', ?) WHERE id = ?",
+      "input_params": [
+        "v",
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": "paper_execution_events",
+      "expected_tables": [
+        "paper_execution_events"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsupported_market_instr_non_text",
+      "domain": "market",
+      "category": "unsupported_syntax",
+      "description": "INSTR on non-TEXT column rejected fail-closed",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM stock_prices WHERE INSTR(volume, '0') > 0",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_type_coercion",
+      "expected_table": "stock_prices",
+      "expected_tables": [
+        "stock_prices"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsupported_market_trim_non_text",
+      "domain": "market",
+      "category": "unsupported_syntax",
+      "description": "TRIM on non-TEXT column rejected fail-closed",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM stock_prices WHERE TRIM(volume) = '0'",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_type_coercion",
+      "expected_table": "stock_prices",
+      "expected_tables": [
+        "stock_prices"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    }
+  ]
+}

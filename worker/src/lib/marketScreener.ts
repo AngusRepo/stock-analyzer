@@ -38,7 +38,8 @@ import { applyScreenerTechnicalOverlay } from './screenerTechnicalOverlay'
 import { materializePostOverlayStrategySeed, dedupeScreenerCandidatesBySymbol, assertCanonicalL15SeedIdentity, buildScreenerL1MergeItem } from './screenerPostOverlaySeed'
 export { dedupeScreenerCandidatesBySymbol, assertCanonicalL15SeedIdentity } from './screenerPostOverlaySeed'
 import { applyScreenerNewsSentiment, applyScreenerBuzz, applyScreenerExternalRisk, applyScreenerForeignFlow, applyScreenerSelectionHistory, applyScreenerRecentSessionSafety,
-  DELISTING_MONITOR_DEFAULT_MAX_SESSIONS, delistingMonitorWindowWeekdays, resolveDelistingMonitorMaxSessions } from './screenerPostRouteOverlays'
+  DELISTING_MONITOR_DEFAULT_MAX_SESSIONS, delistingMonitorWindowWeekdays, resolveDelistingMonitorMaxSessions,
+  type OverlayCandidate, type OverlayEvent } from './screenerPostRouteOverlays'
 import { readScreenerNewsSentiment, readScreenerForeignFlow } from './screenerOverlayReads'
 import { ADJUSTED_GAP_BAR_SOURCE, loadAdjustedGapBars, loadMarketDataFromD1, type CanonicalScreenerChip, type CanonicalScreenerPrice, type ScreenerChipFreshness } from './screenerMarketData'
 import { adjustedGapDown, volaCv90dFromCloses, type AdjustedGapBar } from './screenerPriceSignals'
@@ -46,12 +47,18 @@ import { evaluatePriceHistoryGate, loadPrepPriceHistoryCounts, MIN_PRICE_ROWS_FO
 import {
   annotateCandidatesWithStrategySpecs,
 } from './screenerStrategyConsumer'
-import { getAdaptiveParamsForRegime } from './adaptiveConfig'
+import {
+  adaptiveParamsFreshness,
+  describeAdaptiveFreshness,
+  getAdaptiveParamsForRegime,
+  type AdaptiveParams,
+  type AdaptiveParamsFreshness,
+} from './adaptiveConfig'
 import { l1EmptyPoolReason } from './l1EmptyPoolReason'
 import { hmmProvenanceShapeValid, readMarketRegimeState } from './marketRegimeState'
 import { HMM_INPUT_CONTRACT } from './marketRiskRuntime'
 import { applyRegimePolicyToSpecs, l1VetoConfirmSessions } from './regimePolicyConfig'
-import { applyScreenerScoreCalibration, resolveScreenerPolicy } from './screenerPolicy'
+import { applyScreenerScoreCalibration, resolveScreenerPolicy, type ScreenerPolicy } from './screenerPolicy'
 import { extractBreeze2WatchPoint } from './breeze2Runtime'
 import { controllerPostJson } from './controllerClient'
 import {
@@ -3688,6 +3695,45 @@ function screenerInfrastructureFingerprint(error: unknown): string {
   return parts.join(':')
 }
 
+export interface MarketScreenerPolicyResolution {
+  policy: ScreenerPolicy
+  freshness: AdaptiveParamsFreshness
+  adaptiveApplied: boolean
+  logLine: string
+}
+
+export function resolveMarketScreenerPolicy(
+  cfg: TradingConfig,
+  adaptiveParams: AdaptiveParams | null | undefined,
+  nowMs?: number,
+): MarketScreenerPolicyResolution {
+  const freshness = adaptiveParamsFreshness(
+    adaptiveParams ?? { computed_at: '' },
+    cfg.L2_formula?.adaptive_params_max_age_days,
+    nowMs,
+  )
+  const adaptiveApplied = freshness.status === 'fresh'
+  const policy = resolveScreenerPolicy(cfg, adaptiveApplied ? adaptiveParams : null)
+  const logLine =
+    `[Screener v2] adaptive screener delta ${adaptiveApplied ? 'applied' : 'retired (baseline)'}: ` +
+    `${describeAdaptiveFreshness(freshness)} ` +
+    `pool=${policy.sizing.candidatePoolSize} coarse=${policy.sizing.coarseMlQueueSize} shortlist=${policy.sizing.mlShortlistSize}`
+  return { policy, freshness, adaptiveApplied, logLine }
+}
+
+// Wei 2026-12-05 (board#32 / PR #454): TW news sentiment must not move the screener score (shadow-only).
+export const SCREENER_NEWS_SENTIMENT_SCORE_ENABLED = false
+
+export function applyFormalScreenerNewsSentiment(
+  scored: OverlayCandidate[],
+  overlayEligibleSymbols: Set<string>,
+  newsAgg: Array<{ symbol: string; sentiment: string; cnt: number }>,
+): OverlayEvent[] {
+  return applyScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg, {
+    enabled: SCREENER_NEWS_SENTIMENT_SCORE_ENABLED,
+  })
+}
+
 export async function runBottomUpScreener(env: Bindings, runDate?: string | null, options: BottomUpScreenerRunOptions = {}): Promise<{
   hotSectors: SectorHeatScore[]
   candidates: ScreenerCandidate[]
@@ -3730,7 +3776,17 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     throw new Error('screener_regime_hmm_provenance_unverified:expected=' + endDate)
   }
   const adaptiveParams = await getAdaptiveParamsForRegime(env.KV, canonicalRegimeState.family)
-  const screenerPolicy = resolveScreenerPolicy(cfg, adaptiveParams)
+  const {
+    policy: screenerPolicy,
+    freshness: adaptiveFreshness,
+    logLine: adaptiveFreshnessLog,
+  } = resolveMarketScreenerPolicy(cfg, adaptiveParams)
+  if (adaptiveFreshness.status === 'fresh') {
+    console.log(adaptiveFreshnessLog)
+  } else {
+    console.warn(adaptiveFreshnessLog)
+  }
+  debugLog.push(adaptiveFreshnessLog)
   const runId = resolveScreenerProducerRunId(endDate, options.producerRunId)
   const funnelItems: ScreenerFunnelItemInput[] = []
   markScreenerStage('bootstrap_config_and_regime')
@@ -4907,7 +4963,13 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
           missing_identity_symbols: symbols.filter(symbol => !identities.has(symbol)) }
       })
       const newsAgg = newsRead.rows
-      applyScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg)
+      // Wei 2026-12-05 (board#32): TW news sentiment stays fixed off (shadow-only; no KV switch).
+      const newsEvents = applyFormalScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg)
+      for (const event of newsEvents) pushFunnelItem(funnelItems, event)
+      const wouldDelta = newsEvents.reduce((sum, event) => sum + Number(event.evidence?.wouldApplyDelta ?? 0), 0)
+      debugLog.push(`[Step 4a] news sentiment enabled=${SCREENER_NEWS_SENTIMENT_SCORE_ENABLED} candidates=${newsEvents.length}`
+        + ` would_apply_delta_sum=${wouldDelta.toFixed(1)}`
+        + ` would_apply_nonzero=${newsEvents.filter(event => Number(event.evidence?.wouldApplyDelta ?? 0) !== 0).length}`)
     }
   } catch (e) {
     console.warn('[Screener v2] News sentiment failed:', e)
@@ -5692,7 +5754,8 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
           highFreqThreshold: (sc as any).highFreq20dThreshold ?? 12,
           highFreqPenalty: Number((sc as any).highFreqPenalty ?? 6),
           newMoneyBonus: Number((sc as any).newMoneyBonus ?? 2),
-          technicalRowsPerSymbol: 65, recentSessionsMaxExcluded: delistingMonitorMaxSessions },
+          technicalRowsPerSymbol: 65, recentSessionsMaxExcluded: delistingMonitorMaxSessions,
+          newsSentimentScoreEnabled: SCREENER_NEWS_SENTIMENT_SCORE_ENABLED },
       }))
     }
     const l0DropReasonConservation = buildL0DropReasonConservation({

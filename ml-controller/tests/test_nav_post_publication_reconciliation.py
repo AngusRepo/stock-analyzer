@@ -186,19 +186,15 @@ def test_summary_counts_only_verified_non_ev_publications(owner, key, verified):
     assert 'nav_committed=' + (owner if verified else 'none') in summary
 
 
-@pytest.mark.parametrize('owner', ['ensemble', 'l4_alpha_ev', 'opb_arm_prior'])
+@pytest.mark.parametrize('owner', ['l4_alpha_ev', 'opb_arm_prior'])
 @pytest.mark.parametrize('fault', [None, 'transport', 'checksum', 'decision_swap'])
 def test_atomic_rechecks_upstream_without_route_publication(monkeypatch, owner, fault):
     from services import paired_nav_daily_adoption as adoption, worker_config_client
     from test_nav_daily_adoption import acknowledged, publication_response
     from test_nav_adoption_closure import registration_summary
     atomic = inventory()[0]
-    upstream = entry(owner=owner, state='candidate' if owner == 'ensemble' else 'shadowing', token='e')
+    upstream = entry(owner=owner, state='shadowing', token='e')
     switched, calls = False, []
-    async def ensemble(payload, day):
-        nonlocal switched
-        switched = True
-        return {'complete': True, 'owner': 'ensemble', 'pointer_committed': True, 'completion_scope': 'publication'}
     async def fetch(path, **kw):
         nonlocal switched
         calls.append(path)
@@ -208,7 +204,7 @@ def test_atomic_rechecks_upstream_without_route_publication(monkeypatch, owner, 
             result = atomic_reconciliation(kw['json_body'])
             if switched:
                 for row in result['entries']:
-                    row.update(state='baseline_changed', reason='ml_baseline_changed' if owner == 'ensemble' else 'configuration_changed')
+                    row.update(state='baseline_changed', reason='configuration_changed')
                 result['entries_checksum'] = digest(result['entries'])
                 if fault == 'checksum': result['entries_checksum'] = '0' * 64
                 if fault == 'decision_swap':
@@ -224,7 +220,6 @@ def test_atomic_rechecks_upstream_without_route_publication(monkeypatch, owner, 
         if '/api/admin/trigger/opb-arm-prior-refresh' in path:
             return {'success': True, 'result': registration_summary()}
         raise RuntimeError('stale_atomic_must_not_reach_publisher')
-    monkeypatch.setattr(adoption, 'adopt_daily_ensemble', ensemble)
     monkeypatch.setattr(worker_config_client, 'worker_fetch', fetch)
     before = deepcopy([upstream, atomic])
     result = asyncio.run(adoption.run_daily_ev_adoption(candidates=[upstream, atomic], business_date=DAY))
@@ -255,19 +250,15 @@ def test_atomic_already_changed_baseline_reports_wait_on_first_read(monkeypatch)
     assert job._nav_callback_summary({'adoption': result})['adoption']['waiting'] == result['waiting']
 
 
-@pytest.mark.parametrize('owner', ['ensemble', 'l4_alpha_ev', 'opb_arm_prior'])
+@pytest.mark.parametrize('owner', ['l4_alpha_ev', 'opb_arm_prior'])
 @pytest.mark.parametrize('corrupt', [False, True])
 def test_route_rechecks_after_earlier_owner_and_never_hides_invalid_response(monkeypatch, owner, corrupt):
     from services import paired_nav_daily_adoption as adoption, worker_config_client
     from test_nav_daily_adoption import acknowledged, publication_response
     from test_nav_adoption_closure import registration_summary
     route = inventory()[1]
-    upstream = entry(owner=owner, state='candidate' if owner == 'ensemble' else 'shadowing', token='e')
+    upstream = entry(owner=owner, state='shadowing', token='e')
     switched, calls = False, []
-    async def ensemble(payload, day):
-        nonlocal switched
-        switched = True
-        return {'complete': True, 'owner': 'ensemble', 'pointer_committed': True, 'completion_scope': 'publication'}
     async def fetch(path, **kw):
         nonlocal switched
         calls.append(path)
@@ -275,7 +266,7 @@ def test_route_rechecks_after_earlier_owner_and_never_hides_invalid_response(mon
             result = route_reconciliation(kw['json_body'])
             if switched:
                 for row in result['entries']:
-                    row.update(state='baseline_changed', reason='ml_baseline_changed' if owner == 'ensemble' else 'configuration_changed')
+                    row.update(state='baseline_changed', reason='configuration_changed')
                 result['entries_checksum'] = digest(result['entries'])
                 result['reconciliation_checksum'] = digest({k: v for k, v in result.items() if k != 'reconciliation_checksum'})
                 if corrupt: result['entries_checksum'] = '0' * 64
@@ -289,7 +280,6 @@ def test_route_rechecks_after_earlier_owner_and_never_hides_invalid_response(mon
         if '/api/admin/trigger/opb-arm-prior-refresh' in path:
             return {'success': True, 'result': registration_summary()}
         pytest.fail('stale Route must not reach publisher')
-    monkeypatch.setattr(adoption, 'adopt_daily_ensemble', ensemble)
     monkeypatch.setattr(worker_config_client, 'worker_fetch', fetch)
     result = asyncio.run(adoption.run_daily_ev_adoption(candidates=[upstream, route], business_date=DAY))
     assert result['status'] == ('incomplete' if corrupt else 'completed'), result

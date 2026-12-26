@@ -90,14 +90,29 @@ assert(board742RetiredRoots.every(id => manifest.deleteJobIds.includes(id)), 'bo
 assert(!manifest.jobs.some(job => board742RetiredRoots.includes(job.id)), 'board#742 retired roots must not be scheduled')
 // 68 roots (2026-12-18, board#617): + mops-openapi-archive (daily TW 00:40 write-once GCS archive of MOPS OpenAPI + trading-day mopsfin dividend CSVs).
 // 71 roots (2026-12-20, board#788 S1-4): + pg-mirror-catchup (every 15m), pg-mirror-parity-daily (TW 05:00), pg-mirror-parity-weekly (Sat TW 08:30).
-assert(schedulerManifestJobs().length - recoveryJobs.length === 70, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
-assert(manifestTasks.filter(task => task !== 'premarket-evidence-watchdog').length === 53, 'logical inventory excludes retired strategy NAV and other retired jobs')
-assert(summary.physicalRoots === 71, 'summary physical root count mismatch')
-assert(summary.uniqueLogicalTasks === 54 && summary.accountedLogicalTasks === 54, 'logical task accounting must be 54/54')
-assert(summary.reviewedDependencies === 39, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, finlab-taxonomy-refresh, corporate-history-weekly, mops-openapi-archive, pg-mirror-catchup, pg-mirror-parity, finlab-revenue-monthly and finlab-fundamental-quarterly and exclude retired jobs')
+// 74 roots (2026-12-25, board#32 / PR #454): + tw-news-ingest-evening, tw-news-ingest-premarket, tw-news-official-daily (three logical tasks: tw-news-ingest, tw-news-ingest-premarket, tw-news-official-daily).
+// 73 roots (2026-12-26 train, board#626): retired legacy-learning-deletion-readiness -> deleteJobIds (Worker registrations & dead inspector removed);
+// active8-oof-monthly pins query oof_producer=colab while staying PAUSED.
+assert(manifest.deleteJobIds.includes('legacy-learning-deletion-readiness'), 'board#626 retired legacy-learning-deletion-readiness must be an explicit deletion target')
+assert(!manifest.jobs.some(job => job.id === 'legacy-learning-deletion-readiness' || job.task === 'legacy-learning-deletion-readiness'),
+  'board#626 retired legacy-learning-deletion-readiness must not be scheduled')
+assert(schedulerManifestJobs().length - recoveryJobs.length === 72, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
+assert(manifestTasks.filter(task => task !== 'premarket-evidence-watchdog').length === 55, 'logical inventory excludes retired strategy NAV and other retired jobs')
+assert(summary.physicalRoots === 73, 'summary physical root count mismatch')
+assert(summary.uniqueLogicalTasks === 56 && summary.accountedLogicalTasks === 56, 'logical task accounting must be 56/56')
+assert(summary.reviewedDependencies === 41, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, the three tw-news tasks, finlab-taxonomy-refresh, corporate-history-weekly, mops-openapi-archive, pg-mirror-catchup, pg-mirror-parity, finlab-revenue-monthly and finlab-fundamental-quarterly and exclude retired jobs')
 assert(summary.unmappedDependencies === 15 && summary.unmappedTasks.length === 15, 'unreviewed non-daily dependency debt must remain fail-visible (S12 calibration retired 2026-12-02; meta/linucb replay retired 2026-12-17)')
 assert(summary.pausedPhysicalRoots === 11, '17 prior paused roots minus 4 retired with Wei go on 2026-12-17 (board#742: decision-log-backlog, active8-oof-weekly, adaptive-meta-policy-replay, linucb-multiplier-replay), minus the decision-log (board#496) and predictions (board#23) drains enabled 2026-12-20/21')
 assert(summary.internalLogicalSteps === 23, 'internal logical step accounting must preserve caller total')
+
+// Board #626 (2026-12-23): active8-oof-monthly must pin oof_producer=colab and stay PAUSED.
+const active8MonthlyJob = manifest.jobs.find((job: any) => job.id === 'active8-oof-monthly') as {
+  id: string; task: string; query?: string; desiredState?: string
+} | undefined
+assert(active8MonthlyJob, 'active8-oof-monthly must exist in scheduler manifest')
+const active8MonthlyQuery = new URLSearchParams(String(active8MonthlyJob?.query ?? ''))
+assert(active8MonthlyQuery.get('oof_producer') === 'colab', 'active8-oof-monthly query must pin oof_producer=colab (board#626)')
+assert(active8MonthlyJob?.desiredState === 'PAUSED', 'active8-oof-monthly desiredState must remain PAUSED (board#626)')
 
 const paused = manifest.jobs.filter((job) => 'desiredState' in job && job.desiredState === 'PAUSED')
 assert(
@@ -136,7 +151,7 @@ for (const task of [
   'retention-archive-only', 'retention-hot-window-drain', 'data-domain-shadow-backfill-next',
   'legacy-strategy-evidence-migration', 'legacy-hot-data-retirement', 'r2-retention-sweep',
   'orphan-reachability-gc', 'storage-health-check', 'learning-retention-readiness',
-  'legacy-learning-deletion-readiness', 'storage-capacity-report', 'optuna-queue',
+  'storage-capacity-report', 'optuna-queue',
 ]) {
   assert(schedulerJobAccounting(task).accountingClass !== 'unmapped_dependency', `${task} must have a reviewed Daily Operations dependency contract`)
 }

@@ -674,47 +674,282 @@ def _record_d1_commit_unknown_marker(
         )
 
 
-def _extract_single_write_entry(body: Any, data: Any) -> tuple[dict[str, Any] | None, bool]:
+from services.row_image_sql import RowImageSpec, RowImageSql, mark_row_image_sql  # noqa: F401
+
+
+def build_returning_sql(sql: str, spec: RowImageSpec) -> str:
+    """Append `RETURNING ...` for dual-write capture ONLY when dual-write is ON (SPEC 12/25 #2)."""
+    base = sql.rstrip()
+    if base.endswith(";"):
+        base = base[:-1].rstrip()
+    if re.search(r"\bRETURNING\b", base, re.IGNORECASE):
+        return base
+    if spec.op == "delete":
+        ret_cols = spec.pk
+    else:
+        ret_cols = tuple(dict.fromkeys([*spec.pk, *(spec.conflict_keys or ()), *spec.columns]))
+    quoted = ", ".join(f'"{c}"' for c in ret_cols)
+    return f"{base} RETURNING {quoted}"
+
+
+def _extract_returning_rows_from_item(item: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Extract row dicts from either D1 `/query` (`list[dict]`) or `/raw` (`{columns, rows}`)."""
+    raw = item.get("results")
+    if isinstance(raw, list):
+        return [dict(r) for r in raw if isinstance(r, Mapping)]
+    if isinstance(raw, Mapping):
+        cols = raw.get("columns")
+        rows = raw.get("rows")
+        if isinstance(cols, list) and isinstance(rows, list):
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                if isinstance(row, (list, tuple)) and len(row) == len(cols):
+                    out.append(dict(zip(cols, row)))
+            return out
+    return []
+
+
+def _sanitize_returning_result_item(item: dict[str, Any], captured_count: int, *, original_had_returning: bool) -> None:
+    """Restore caller-visible D1 result shape and `meta.changes` when `RETURNING` was injected (SPEC #6)."""
+    if not original_had_returning:
+        if isinstance(item.get("results"), dict):
+            item["results"] = {"columns": [], "rows": []}
+        elif isinstance(item.get("results"), list):
+            item["results"] = []
+    meta = item.get("meta")
+    if isinstance(meta, dict):
+        raw_changes = meta.get("changes")
+        if not isinstance(raw_changes, int) or isinstance(raw_changes, bool) or (raw_changes == 0 and captured_count > 0):
+            meta["changes"] = captured_count
+        if captured_count > 0 and "changed_db" in meta:
+            meta["changed_db"] = True
+    else:
+        item["meta"] = {"changes": captured_count}
+
+
+def _split_row_image_entries(
+    *,
+    spec: RowImageSpec,
+    rows: Sequence[dict[str, Any]],
+    seq_start: int,
+    group: str,
+    max_batch_bytes: int = pg_apply.ROW_IMAGE_MAX_BATCH_BYTES,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Convert captured `RETURNING` rows into <=2 MiB `row_image` entries (SPEC 12/25 #7).
+
+    Returns `(entries, oversized_tables)`. If a single row alone exceeds `max_batch_bytes`,
+    it cannot fit in a single flush -> degrades cleanly to `oversized_tables` (`table_dirty`).
+    """
+    ck_field = {"conflict_keys": list(spec.conflict_keys)} if spec.conflict_keys else {}
+    if not rows:
+        return (
+            [
+                {
+                    "seq": seq_start,
+                    "group": group,
+                    "type": pg_apply.ROW_IMAGE_ENTRY_TYPE,
+                    "op": spec.op,
+                    "table": spec.table,
+                    "pk": list(spec.pk),
+                    "columns": list(spec.columns),
+                    **ck_field,
+                    "rows": [],
+                    "d1_meta": {"changes": 0, "last_row_id": None},
+                }
+            ],
+            [],
+        )
+
+    entries: list[dict[str, Any]] = []
+    oversized_tables: list[str] = []
+    seq = seq_start
+    current_rows: list[dict[str, Any]] = []
+    overhead = len(
+        json.dumps(
+            {
+                "seq": seq,
+                "group": group,
+                "type": pg_apply.ROW_IMAGE_ENTRY_TYPE,
+                "op": spec.op,
+                "table": spec.table,
+                "pk": list(spec.pk),
+                "columns": list(spec.columns),
+                **ck_field,
+                "rows": [],
+                "d1_meta": {"changes": 0, "last_row_id": None},
+            },
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    current_bytes = overhead
+
+    def _flush_chunk() -> None:
+        nonlocal seq, current_rows, current_bytes
+        if not current_rows:
+            return
+        entries.append(
+            {
+                "seq": seq,
+                "group": group,
+                "type": pg_apply.ROW_IMAGE_ENTRY_TYPE,
+                "op": spec.op,
+                "table": spec.table,
+                "pk": list(spec.pk),
+                "columns": list(spec.columns),
+                **ck_field,
+                "rows": current_rows,
+                "d1_meta": {"changes": len(current_rows), "last_row_id": None},
+            }
+        )
+        seq += 1
+        current_rows = []
+        current_bytes = overhead
+
+    for row in rows:
+        row_bytes = len(json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
+        if overhead + row_bytes > max_batch_bytes:
+            if spec.table not in oversized_tables:
+                oversized_tables.append(spec.table)
+            logger.warning(
+                "[pg_mirror] row_image_oversized_single_row table=%s row_bytes=%d max_bytes=%d",
+                spec.table,
+                row_bytes,
+                max_batch_bytes,
+            )
+            continue
+        if current_rows and current_bytes + row_bytes > max_batch_bytes:
+            _flush_chunk()
+        current_rows.append(row)
+        current_bytes += row_bytes
+
+    _flush_chunk()
+    return entries, oversized_tables
+
+
+def _prepare_single_returning_body(
+    body: Any,
+    runtime: _HookRuntime,
+) -> tuple[Any, RowImageSpec | None, bool, tuple[str, bool] | None]:
+    """When `body['sql']` is a `RowImageSql` and dual-write is ON, return a shallow copy
+    with `RETURNING ...` appended. When dual-write is OFF, return `body` untouched."""
+    if not isinstance(body, dict):
+        return body, None, False, None
+    sql = body.get("sql")
+    if not isinstance(sql, RowImageSql):
+        return body, None, False, None
+    mode, read_failed = runtime.routing.current_mode()
+    if read_failed or mode != DUAL_WRITE_MODE:
+        return body, None, False, (mode, read_failed)
+    spec = sql.row_image_spec
+    orig_had_ret = bool(re.search(r"\bRETURNING\b", sql, re.IGNORECASE))
+    exec_body = dict(body)
+    exec_body["sql"] = build_returning_sql(str(sql), spec)
+    return exec_body, spec, orig_had_ret, (mode, read_failed)
+
+
+def _prepare_batch_returning_body(
+    body: Any,
+    runtime: _HookRuntime,
+) -> tuple[Any, dict[int, tuple[RowImageSpec, bool]], tuple[str, bool] | None]:
+    """When any statement in `body['batch']` is a `RowImageSql` and dual-write is ON,
+    return a shallow copy with `RETURNING ...` appended ONLY to marked statements."""
+    if not isinstance(body, dict):
+        return body, {}, None
+    batch = body.get("batch")
+    if not isinstance(batch, list) or not batch:
+        return body, {}, None
+    has_marked = any(isinstance(stmt, dict) and isinstance(stmt.get("sql"), RowImageSql) for stmt in batch)
+    if not has_marked:
+        return body, {}, None
+    mode, read_failed = runtime.routing.current_mode()
+    if read_failed or mode != DUAL_WRITE_MODE:
+        return body, {}, (mode, read_failed)
+    new_batch: list[Any] = []
+    rewritten: dict[int, tuple[RowImageSpec, bool]] = {}
+    for idx, stmt in enumerate(batch):
+        if isinstance(stmt, dict) and isinstance(stmt.get("sql"), RowImageSql):
+            sql_obj: RowImageSql = stmt["sql"]
+            spec = sql_obj.row_image_spec
+            orig_had_ret = bool(re.search(r"\bRETURNING\b", sql_obj, re.IGNORECASE))
+            new_stmt = dict(stmt)
+            new_stmt["sql"] = build_returning_sql(str(sql_obj), spec)
+            new_batch.append(new_stmt)
+            rewritten[idx] = (spec, orig_had_ret)
+        else:
+            new_batch.append(stmt)
+    exec_body = dict(body)
+    exec_body["batch"] = new_batch
+    return exec_body, rewritten, (mode, read_failed)
+
+
+def _extract_single_write_entry(
+    body: Any,
+    data: Any,
+    *,
+    row_image_spec: RowImageSpec | None = None,
+    original_had_returning: bool = False,
+) -> tuple[list[dict[str, Any]], bool, list[str]]:
     if not isinstance(body, dict) or not isinstance(data, dict):
-        return None, False
+        return [], False, []
     sql = body.get("sql")
     if not isinstance(sql, str) or not sql.strip():
-        return None, False
+        return [], False, []
     is_write, is_ddl = pg_apply.classify_sql_verb(sql)
     if is_ddl:
-        return {"sql": sql, "params": list(body.get("params") or []), "d1_meta": {}}, True
+        return [{"sql": str(sql), "params": list(body.get("params") or []), "d1_meta": {}}], True, []
     if not is_write:
-        return None, False
+        return [], False, []
 
     results = data.get("result") or []
     first_item = results[0] if isinstance(results, list) and results and isinstance(results[0], dict) else {}
     if first_item.get("success") is False:
-        return None, False
+        return [], False, []
+    if row_image_spec is not None:
+        captured_rows = _extract_returning_rows_from_item(first_item)
+        _sanitize_returning_result_item(first_item, len(captured_rows), original_had_returning=original_had_returning)
+        ri_entries, oversized = _split_row_image_entries(
+            spec=row_image_spec,
+            rows=captured_rows,
+            seq_start=1,
+            group="g0",
+        )
+        return ri_entries, False, oversized
+
     meta = first_item.get("meta") if isinstance(first_item.get("meta"), dict) else {}
     return (
-        {
-            "seq": 1,
-            "group": "g0",
-            "sql": sql,
-            "params": list(body.get("params") or []),
-            "d1_meta": {
-                "changes": meta.get("changes"),
-                "last_row_id": meta.get("last_row_id"),
-            },
-        },
+        [
+            {
+                "seq": 1,
+                "group": "g0",
+                "sql": str(sql),
+                "params": list(body.get("params") or []),
+                "d1_meta": {
+                    "changes": meta.get("changes"),
+                    "last_row_id": meta.get("last_row_id"),
+                },
+            }
+        ],
         False,
+        [],
     )
 
 
-def _extract_batch_write_entries(body: Any, data: Any) -> tuple[list[dict[str, Any]], list[str]]:
+def _extract_batch_write_entries(
+    body: Any,
+    data: Any,
+    *,
+    rewritten_specs: Mapping[int, tuple[RowImageSpec, bool]] | None = None,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     if not isinstance(body, dict) or not isinstance(data, dict):
-        return [], []
+        return [], [], []
     batch = body.get("batch")
     if not isinstance(batch, list) or not batch:
-        return [], []
+        return [], [], []
     results = data.get("result") or []
     entries: list[dict[str, Any]] = []
     ddl_tables: list[str] = []
+    oversized_tables: list[str] = []
     seq = 0
     for idx, stmt in enumerate(batch):
         if not isinstance(stmt, dict):
@@ -733,13 +968,29 @@ def _extract_batch_write_entries(body: Any, data: Any) -> tuple[list[dict[str, A
             continue
         if not is_write:
             continue
+        if rewritten_specs and idx in rewritten_specs:
+            spec, orig_had_ret = rewritten_specs[idx]
+            captured_rows = _extract_returning_rows_from_item(item)
+            _sanitize_returning_result_item(item, len(captured_rows), original_had_returning=orig_had_ret)
+            ri_entries, oversized = _split_row_image_entries(
+                spec=spec,
+                rows=captured_rows,
+                seq_start=seq + 1,
+                group="batch0",
+            )
+            entries.extend(ri_entries)
+            seq += len(ri_entries)
+            for tbl in oversized:
+                if tbl not in oversized_tables:
+                    oversized_tables.append(tbl)
+            continue
         seq += 1
         meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
         entries.append(
             {
                 "seq": seq,
                 "group": "batch0",
-                "sql": sql,
+                "sql": str(sql),
                 "params": list(stmt.get("params") or []),
                 "d1_meta": {
                     "changes": meta.get("changes"),
@@ -747,7 +998,7 @@ def _extract_batch_write_entries(body: Any, data: Any) -> tuple[list[dict[str, A
                 },
             }
         )
-    return entries, ddl_tables
+    return entries, ddl_tables, oversized_tables
 
 
 def _write_unmirrored_marker(
@@ -807,10 +1058,9 @@ def _write_unmirrored_marker(
 def _record_routing_failure_marker(runtime: _HookRuntime, entries: Sequence[dict[str, Any]], ddl_tables: Sequence[str]) -> None:
     """F5 + F11: write visible `unmirrored_context:routing_kv_read_failed` marker with real tables."""
     touched: list[str] = list(ddl_tables)
-    for entry in entries:
-        for tbl in pg_apply.extract_table_hints(entry.get("sql", "")):
-            if tbl not in touched:
-                touched.append(tbl)
+    for tbl in pg_apply._collect_payload_tables(entries):
+        if tbl not in touched:
+            touched.append(tbl)
     writer = runtime.outbox_writer or pg_apply.write_outbox_entry
     _write_unmirrored_marker(
         writer=writer,
@@ -823,9 +1073,37 @@ def _record_routing_failure_marker(runtime: _HookRuntime, entries: Sequence[dict
     )
 
 
-def _dispatch_mirror(runtime: _HookRuntime, entries: list[dict[str, Any]], ddl_tables: list[str]) -> None:
+def _dispatch_mirror(
+    runtime: _HookRuntime,
+    entries: list[dict[str, Any]],
+    ddl_tables: list[str],
+    *,
+    oversized_tables: Sequence[str] = (),
+) -> None:
     token = _IN_HOOK.set(True)
     try:
+        if oversized_tables:
+            writer = runtime.outbox_writer or pg_apply.write_outbox_entry
+            real_oversized = pg_apply.resolve_real_learning_tables(
+                preferred=oversized_tables,
+                touched=runtime.process_tables,
+                fallback_all=True,
+            )
+            if real_oversized:
+                writer(
+                    flush_id=f"rowimg-oversized-{uuid.uuid4().hex}",
+                    source=runtime.source,
+                    kind="table_dirty",
+                    tables=real_oversized,
+                    entry_count=len(real_oversized),
+                    error_class="budget",
+                    payload=None,
+                )
+            logger.warning(
+                "[pg_mirror] row_image_oversized_fallback source=%s tables=%s",
+                runtime.source,
+                list(real_oversized),
+            )
         if ddl_tables:
             writer = runtime.outbox_writer or pg_apply.write_outbox_entry
             real_ddl_tables = pg_apply.resolve_real_learning_tables(
@@ -866,11 +1144,7 @@ def _dispatch_mirror(runtime: _HookRuntime, entries: list[dict[str, Any]], ddl_t
         # CR r3 Suggestion 2 / F11: missing pg_mirror.translate must record visible unmirrored_context
         # marker (never silently skip mirroring for the whole process).
         logger.error("[pg_mirror] hook_translate_import_failed source=%s", runtime.source)
-        touched = [
-            tbl
-            for entry in entries
-            for tbl in pg_apply.extract_table_hints(entry.get("sql", ""))
-        ]
+        touched = pg_apply._collect_payload_tables(entries)
         writer = runtime.outbox_writer or pg_apply.write_outbox_entry
         _write_unmirrored_marker(
             writer=writer,
@@ -884,11 +1158,7 @@ def _dispatch_mirror(runtime: _HookRuntime, entries: list[dict[str, Any]], ddl_t
     except Exception:
         # Mirror must NEVER disrupt D1 business execution (SPEC §3.2 #4), but must stay visible.
         logger.error("[pg_mirror] hook_dispatch_failed source=%s", runtime.source)
-        touched = [
-            tbl
-            for entry in entries
-            for tbl in pg_apply.extract_table_hints(entry.get("sql", ""))
-        ]
+        touched = pg_apply._collect_payload_tables(entries)
         writer = runtime.outbox_writer or pg_apply.write_outbox_entry
         _write_unmirrored_marker(
             writer=writer,
@@ -1019,12 +1289,29 @@ def install(
             kwargs: dict[str, Any] = {"timeout": timeout, "database_id": database_id}
             if max_attempts is not None:
                 kwargs["max_attempts"] = max_attempts
+            exec_body = body
+            row_image_spec: RowImageSpec | None = None
+            orig_had_ret = False
+            pre_routing: tuple[str, bool] | None = None
+            resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
+            if not _IN_HOOK.get() and resolved_db == runtime.learning_db_id:
+                try:
+                    exec_body, row_image_spec, orig_had_ret, pre_routing = _prepare_single_returning_body(body, runtime)
+                except Exception as prep_exc:
+                    logger.error(
+                        "[pg_mirror] hook_post_row_image_prepare_failed source=%s error_type=%s",
+                        runtime.source,
+                        type(prep_exc).__name__,
+                    )
+                    exec_body = body
+                    row_image_spec = None
+                    orig_had_ret = False
+                    pre_routing = None
             try:
-                data = base_post(body, **kwargs)
+                data = base_post(exec_body, **kwargs)
             except Exception as exc:
                 if not _IN_HOOK.get():
                     try:
-                        resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
                         if resolved_db == runtime.learning_db_id:
                             touched_tables, write_count, is_write = _extract_single_write_intent(body)
                             if is_write and is_d1_commit_outcome_unknown(exc):
@@ -1044,26 +1331,47 @@ def install(
                 raise
             if _IN_HOOK.get():
                 return data
+            consume_prior = getattr(target_mod, "consume_last_post_prior_attempt_unknown", None)
+            had_prior_unknown = bool(consume_prior()) if callable(consume_prior) else False
             try:
-                resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
                 if resolved_db != runtime.learning_db_id:
                     return data
                 # Suggestion 1: classify write BEFORE touching KV routing (reads incur 0 KV calls).
-                entry, is_ddl = _extract_single_write_entry(body, data)
-                if entry is None:
+                entries, is_ddl, oversized = _extract_single_write_entry(
+                    body,
+                    data,
+                    row_image_spec=row_image_spec,
+                    original_had_returning=orig_had_ret,
+                )
+                if not entries and not oversized and not (had_prior_unknown and row_image_spec is not None):
                     return data
-                mode, read_failed = runtime.routing.current_mode()
+                mode, read_failed = pre_routing if pre_routing is not None else runtime.routing.current_mode()
                 if read_failed:
-                    ddl_tbls = list(pg_apply.extract_table_hints(entry["sql"]) or ("__ddl_learning__",)) if is_ddl else []
-                    _record_routing_failure_marker(runtime, [] if is_ddl else [entry], ddl_tbls)
+                    ddl_tbls = (
+                        list(pg_apply.extract_table_hints(entries[0]["sql"]) or ("__ddl_learning__",))
+                        if is_ddl and entries
+                        else []
+                    )
+                    _record_routing_failure_marker(runtime, [] if is_ddl else entries, ddl_tbls)
                     return data
                 if mode != DUAL_WRITE_MODE:
                     return data
-                if is_ddl:
-                    ddl_tables = list(pg_apply.extract_table_hints(entry["sql"]) or ("__ddl_learning__",))
+                if is_ddl and entries:
+                    ddl_tables = list(pg_apply.extract_table_hints(entries[0]["sql"]) or ("__ddl_learning__",))
                     _dispatch_mirror(runtime, [], ddl_tables)
                 else:
-                    _dispatch_mirror(runtime, [entry], [])
+                    if entries or oversized:
+                        _dispatch_mirror(runtime, entries, [], oversized_tables=oversized)
+                    if had_prior_unknown and row_image_spec is not None:
+                        # CR r1 F4: D1 internal retry succeeded after an earlier unknown-outcome
+                        # attempt (e.g. DELETE committed on attempt 1, retry returned 0 rows) ->
+                        # emit table_dirty(d1_commit_unknown) so catch-up reconciles the table.
+                        _record_d1_commit_unknown_marker(
+                            runtime,
+                            touched_tables=[row_image_spec.table],
+                            entry_count=1,
+                            exc=RuntimeError("d1_row_image_prior_attempt_unknown"),
+                        )
             except Exception as hook_exc:
                 logger.error(
                     "[pg_mirror] hook_post_mirror_failed source=%s error_type=%s",
@@ -1082,12 +1390,27 @@ def install(
             kwargs: dict[str, Any] = {"timeout": timeout, "database_id": database_id}
             if max_attempts is not None:
                 kwargs["max_attempts"] = max_attempts
+            exec_body = body
+            rewritten_specs: dict[int, tuple[RowImageSpec, bool]] = {}
+            pre_routing: tuple[str, bool] | None = None
+            resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
+            if not _IN_HOOK.get() and resolved_db == runtime.learning_db_id:
+                try:
+                    exec_body, rewritten_specs, pre_routing = _prepare_batch_returning_body(body, runtime)
+                except Exception as prep_exc:
+                    logger.error(
+                        "[pg_mirror] hook_post_raw_row_image_prepare_failed source=%s error_type=%s",
+                        runtime.source,
+                        type(prep_exc).__name__,
+                    )
+                    exec_body = body
+                    rewritten_specs = {}
+                    pre_routing = None
             try:
-                data = base_post_raw(body, **kwargs)
+                data = base_post_raw(exec_body, **kwargs)
             except Exception as exc:
                 if not _IN_HOOK.get():
                     try:
-                        resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
                         if resolved_db == runtime.learning_db_id:
                             touched_tables, write_count, has_write = _extract_batch_write_intent(body)
                             if has_write and is_d1_commit_outcome_unknown(exc):
@@ -1107,21 +1430,35 @@ def install(
                 raise
             if _IN_HOOK.get():
                 return data
+            consume_prior_raw = getattr(target_mod, "consume_last_post_prior_attempt_unknown", None)
+            had_prior_unknown_raw = bool(consume_prior_raw()) if callable(consume_prior_raw) else False
             try:
-                resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
                 if resolved_db != runtime.learning_db_id:
                     return data
                 # Suggestion 1: extract write entries BEFORE touching KV routing.
-                entries, ddl_tables = _extract_batch_write_entries(body, data)
-                if not entries and not ddl_tables:
+                entries, ddl_tables, oversized = _extract_batch_write_entries(
+                    body,
+                    data,
+                    rewritten_specs=rewritten_specs,
+                )
+                if not entries and not ddl_tables and not oversized and not (had_prior_unknown_raw and rewritten_specs):
                     return data
-                mode, read_failed = runtime.routing.current_mode()
+                mode, read_failed = pre_routing if pre_routing is not None else runtime.routing.current_mode()
                 if read_failed:
                     _record_routing_failure_marker(runtime, entries, ddl_tables)
                     return data
                 if mode != DUAL_WRITE_MODE:
                     return data
-                _dispatch_mirror(runtime, entries, ddl_tables)
+                if entries or ddl_tables or oversized:
+                    _dispatch_mirror(runtime, entries, ddl_tables, oversized_tables=oversized)
+                if had_prior_unknown_raw and rewritten_specs:
+                    ri_tables = list(dict.fromkeys(spec.table for spec, _ in rewritten_specs.values()))
+                    _record_d1_commit_unknown_marker(
+                        runtime,
+                        touched_tables=ri_tables,
+                        entry_count=len(rewritten_specs),
+                        exc=RuntimeError("d1_row_image_prior_attempt_unknown"),
+                    )
             except Exception as hook_exc:
                 logger.error(
                     "[pg_mirror] hook_post_raw_mirror_failed source=%s error_type=%s",

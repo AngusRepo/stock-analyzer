@@ -24,3 +24,15 @@ assert(
   'P9 gate should dynamically discover every worker contract test',
 )
 assert(script.includes('git diff --check'), 'P9 gate should run diff hygiene before release')
+
+// Card #960: worker test failures must NOT short-circuit ml-controller tests; throw combined failures after both finish.
+const workerSectionIdx = script.indexOf('[P9 gate] worker contract tests')
+const controllerSectionIdx = script.indexOf('[P9 gate] ml-controller contract tests')
+const combinedThrowIdx = script.indexOf('throw "P9 gate failed')
+assert(workerSectionIdx >= 0 && controllerSectionIdx > workerSectionIdx, 'P9 gate must run worker tests before controller tests')
+assert(combinedThrowIdx > controllerSectionIdx, 'P9 gate must throw combined failures only after ml-controller contract tests complete')
+const betweenWorkerAndController = script.slice(workerSectionIdx, controllerSectionIdx)
+assert(
+  !betweenWorkerAndController.includes('throw '),
+  'P9 gate must not throw between worker contract tests and ml-controller contract tests',
+)

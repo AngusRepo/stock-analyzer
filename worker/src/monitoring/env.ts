@@ -12,7 +12,7 @@ export type MonitoringEnv = AuthEnv & {
   RESEARCH_DB?: D1Database
   /** Legacy stockvision-db; capacity size probe only. */
   DB?: D1Database
-  /** Main Worker KV; read only for holiday:* and the TWSE closure caches. */
+  /** Main Worker KV; read-only allowlisted keys only (holiday/TWSE closure, serving state, pg-mirror routing & parity summaries). */
   KV: KVNamespace
   /** Optional override of the contract's 18:30 (Taiwan): a trading day with no chain row after it is a missed chain. */
   CHAIN_ROOT_EXPECTED_BY_TW?: string
@@ -49,7 +49,35 @@ export async function memoized<T>(memo: Memo | undefined, key: string, ttlS: num
 
 export const D1_BINDINGS = ['DB', 'CORE_DB', 'MARKET_DB', 'LEARNING_DB', 'OPS_DB', 'EXECUTION_DB', 'PAPER_DB', 'RESEARCH_DB'] as const
 
-/** Same bindings, every D1 wrapped read-only and accounted in one ledger; KV exposes get() only. */
+/** Exact main-Worker KV keys the monitoring Worker is permitted to read (least-privilege allowlist). */
+export const ALLOWED_MONITORING_KV_KEYS = new Set<string>([
+  'trading:config',
+  'expected-return:serving-state:v1',
+  'db:routing:v1:learning',
+  'pg_mirror:parity:v1:daily',
+  'pg_mirror:parity:v1:weekly',
+])
+
+/** Prefix allowlist for date/year-keyed market closure KV entries read by tradingDay / dataQualityMonitor. */
+export const ALLOWED_MONITORING_KV_PREFIXES = [
+  'holiday:',
+  'market:twse_adhoc_closure_check:v1:',
+  'market:twse_holiday_schedule:v2:',
+] as const
+
+export class KvAllowlistViolation extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'KvAllowlistViolation'
+  }
+}
+
+export function isAllowedMonitoringKvKey(key: string): boolean {
+  if (ALLOWED_MONITORING_KV_KEYS.has(key)) return true
+  return ALLOWED_MONITORING_KV_PREFIXES.some((prefix) => key.startsWith(prefix))
+}
+
+/** Same bindings, every D1 wrapped read-only and accounted in one ledger; KV exposes allowlisted get() only. */
 export function readOnlyEnv(env: MonitoringEnv, ledger: ReadLedger): MonitoringEnv {
   const out: Record<string, unknown> = { ...env }
   delete out.MONITORING_CACHE
@@ -58,7 +86,14 @@ export function readOnlyEnv(env: MonitoringEnv, ledger: ReadLedger): MonitoringE
     if (db) out[name] = readOnlyD1(db, name, ledger)
   }
   const kv = env.KV
-  out.KV = { get: (...args: unknown[]) => (kv.get as (...a: unknown[]) => unknown)(...args) } as unknown as KVNamespace
+  out.KV = {
+    get: (key: unknown, ...rest: unknown[]) => {
+      if (typeof key !== 'string' || !isAllowedMonitoringKvKey(key)) {
+        throw new KvAllowlistViolation(`monitoring KV key not allowlisted: ${String(key).slice(0, 64)}`)
+      }
+      return (kv.get as (...a: unknown[]) => unknown)(key, ...rest)
+    },
+  } as unknown as KVNamespace
   return out as MonitoringEnv
 }
 

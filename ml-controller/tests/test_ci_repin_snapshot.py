@@ -95,9 +95,9 @@ def _run_with_sitecustomize(
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     miss_out = tmp_path / 'miss.json'
     env = {
-        'PATH': f'{REPLAY_DIR / "bin"}:{os.environ.get("PATH", "/usr/bin:/bin")}',
+        'PATH': os.pathsep.join([str(REPLAY_DIR / 'bin'), os.environ.get('PATH', '/usr/bin:/bin')]),
         'HOME': str(tmp_path),
-        'PYTHONPATH': f'{REPLAY_DIR}:{ROOT}:{ROOT / "ml-controller"}',
+        'PYTHONPATH': os.pathsep.join([str(REPLAY_DIR), str(ROOT), str(ROOT / 'ml-controller')]),
         'REPIN_SNAPSHOT': str(snap_path),
         'REPIN_MISS_OUT': str(miss_out),
         'REPIN_SANDBOX': '1',
@@ -773,7 +773,8 @@ def test_run_orchestrator_linux_isolation_prepares_and_restores_sandbox_permissi
         assert (repo / rel).stat().st_ino != manifest_inodes_before_commit[rel]
     assert ['sudo', 'useradd', '-M', '-r', snap_mod.SANDBOX_USER] in perm_calls
     assert ['sudo', 'chgrp', snap_mod.SANDBOX_USER, str((out_dir / 'snapshot.json').resolve())] in perm_calls
-    assert (out_dir / 'snapshot.json').stat().st_mode & 0o777 == 0o640
+    if sys.platform != 'win32':
+        assert (out_dir / 'snapshot.json').stat().st_mode & 0o777 == 0o640
     assert any(c[:4] == ['sudo', 'chown', '-hR', f'{snap_mod.SANDBOX_USER}:{snap_mod.SANDBOX_USER}'] and str((out_dir / 'sandbox-runs').resolve()) in c for c in perm_calls)
     manifest_strs = [str((repo / rel).resolve()) for rel in admission.MANIFEST_PATHS]
     chown_to_sandbox = ['sudo', 'chown', '-h', f'{snap_mod.SANDBOX_USER}:{snap_mod.SANDBOX_USER}', *manifest_strs]

@@ -1219,8 +1219,11 @@ class TestVmLostMidPollF3AndIdleAlert:
         status_seq: list[dict[str, Any] | Exception] = [TransportError("mac_offline")] * 10 + [
             {"state": "completed", "completed_tasks": ["done"], "outbox_files": []}
         ]
-        # Pre-create list_sessions returns [] once, then 9 consecutive network failures while offline, then alive.
-        list_seq: list[list[str] | Exception] = [[]] + [TransportError("mac_offline")] * 9 + [[]]
+        # Pre-create list_sessions returns [] once, then fails throughout the 10 offline polls
+        # (10 per-poll checks + 9 error-streak liveness checks = 19 failures), then Poll 11 sees own session, then teardown [].
+        list_seq: list[list[str] | Exception] = (
+            [[]] + [TransportError("mac_offline")] * 19 + [["sv-offline-50m"], []]
+        )
         transport = FakeColabTransport(
             status_seq=status_seq,
             list_sessions_seq=list_seq,
@@ -1348,7 +1351,14 @@ class TestCuCapMonthlyBudgetAndCleanup:
         r2 = R33ColabRunner(cfg, t2, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
         with pytest.raises(SessionCleanupError):
             r2.run(auth_grant=_make_grant(cfg, "g2"), stage_items=stage_items, session_name="sv-stuck")
-        assert [s for s, _ in t2.stop_calls] == ["sv-stuck"]
+        # Card #924 CR r1 F3: retries `colab stop` up to `stop_max_attempts`, keeps `active_session`,
+        # and marks `unconfirmed` so the next startup never clears ownership or opens a second VM.
+        assert [s for s, _ in t2.stop_calls] == ["sv-stuck"] * cfg.stop_max_attempts
+        stuck_state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert stuck_state["active_session"] is not None
+        assert stuck_state["active_session"]["session_name"] == "sv-stuck"
+        assert stuck_state["vm_verification_status"] == "unconfirmed"
+        assert stuck_state["unconfirmed_vm"]["path"] == "teardown"
 
     def test_idle_alert_fires_after_45_minutes_without_task_progress(self, tmp_path: Path) -> None:
         repo, sha = _make_mini_git_repo(tmp_path)
@@ -1406,8 +1416,11 @@ class TestMacOffline30MinReconnectVersionFreezeAndS3Retry:
                 ],
             },
         ]
-        # Session stays alive during Mac offline; list_sessions returns [] pre-create then fails while Mac offline.
-        list_seq: list[list[str] | Exception] = [[]] + [TransportError("mac_offline")] * 5 + [[]]
+        # Session stays alive during Mac offline; list_sessions returns [] pre-create, fails throughout the
+        # 6 offline polls (6 per-poll checks + 5 error-streak liveness checks = 11 failures), then sees own session, then [].
+        list_seq: list[list[str] | Exception] = (
+            [[]] + [TransportError("mac_offline")] * 11 + [["sv-offline-30m"], []]
+        )
         transport = FakeColabTransport(
             status_seq=status_seq,
             list_sessions_seq=list_seq,

@@ -2133,3 +2133,121 @@ def test_activate_end_to_end_readback_verification_for_nested_add(tmp_path, monk
         _run_world('s1_resume_wrong_member_rules', at=1, to='1', worker_replies=[
             {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(wrong_worker_risk)}},
         ] + [{'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(wrong_worker_risk)}}] * 30)
+
+
+def test_card939_circuit_dead_fields_removes_bull_alignment_threshold_and_preserves_legacy_replay():
+    from copy import deepcopy
+    from services.l4_policy_activation import (
+        CIRCUIT_DEAD_FIELDS,
+        CIRCUIT_DEAD_FIELDS_SCHEMA,
+        LIVE_FLAGS,
+        circuit_dead_fields_change_document,
+        expected_configuration,
+        validate_activation_chain,
+    )
+    from services.l4_release_packet import prepare_policy_circuit_dead_fields_packet
+    from services.paired_nav_journal import digest
+
+    assert 'bullAlignmentThreshold' in CIRCUIT_DEAD_FIELDS
+
+    # 1. Production post-board#134 state: highVolReducedPosPct & lossStreak already removed; only bullAlignmentThreshold remains.
+    raw, merged, risk = _v2_world()
+    raw['circuit']['lossGuard'] = {'scale': 0.5, 'trigger': 3}
+    merged['circuit']['lossGuard'] = {'scale': 0.5, 'trigger': 3}
+    del raw['circuit']['highVolReducedPosPct']
+    del merged['circuit']['highVolReducedPosPct']
+    del raw['circuit']['positionScales']['lossStreak']
+    del merged['circuit']['positionScales']['lossStreak']
+    raw['circuit']['bullAlignmentThreshold'] = 20
+    merged['circuit']['bullAlignmentThreshold'] = 20
+
+    pkt_only_bull = prepare_policy_circuit_dead_fields_packet(
+        raw_config=raw,
+        merged_config=merged,
+        risk_config=risk,
+        engineering_receipt={'card': 939},
+        source_reference='board#939',
+    )
+    assert pkt_only_bull['activation']['schema_version'] == CIRCUIT_DEAD_FIELDS_SCHEMA
+    assert pkt_only_bull['activation']['removed_circuit_paths'] == ['bullAlignmentThreshold']
+    assert 'bullAlignmentThreshold' not in pkt_only_bull['next_config']['circuit']
+    assert 'bullAlignmentThreshold' not in pkt_only_bull['next_merged_config']['circuit']
+    assert pkt_only_bull['write_order'] == ['trading:config']
+    assert pkt_only_bull['rollback_config']['circuit']['bullAlignmentThreshold'] == 20
+
+    # Chain validation accepts the removal.
+    native = {'variables': {flag: 'false' for flag in LIVE_FLAGS}}
+    before = {'trading_config': merged, 'risk_config': risk, 'native_execution_policy': native}
+    after = {'trading_config': pkt_only_bull['next_merged_config'], 'risk_config': pkt_only_bull['next_risk_config'],
+             'native_execution_policy': native}
+    validate_activation_chain(before, after, [pkt_only_bull['activation']])
+
+    # Running again after removal raises circuit_dead_fields_nothing_to_remove.
+    with pytest.raises(ValueError, match='circuit_dead_fields_nothing_to_remove'):
+        circuit_dead_fields_change_document(
+            pkt_only_bull['next_merged_config'],
+            engineering_receipt_checksum='a' * 64,
+            source_reference='board#939-again',
+        )
+
+    # Guard: raw missing bullAlignmentThreshold while merged carries it must fail closed.
+    raw_missing = deepcopy(raw)
+    del raw_missing['circuit']['bullAlignmentThreshold']
+    with pytest.raises(ValueError, match='l4_policy_circuit_dead_fields_raw_missing:bullAlignmentThreshold'):
+        prepare_policy_circuit_dead_fields_packet(
+            raw_config=raw_missing,
+            merged_config=merged,
+            risk_config=risk,
+            engineering_receipt={'card': 939},
+            source_reference='board#939-missing',
+        )
+
+    # Guard: tampered activation trying to delete an active circuit field (maxPositionPct) is rejected.
+    tampered_act = deepcopy(pkt_only_bull['activation'])
+    tampered_act['removed_circuit_paths'] = ['maxPositionPct']
+    with pytest.raises(ValueError, match='circuit_dead_fields_change'):
+        expected_configuration(before, tampered_act)
+
+    # 2. Historical replay compatibility: a board#134 activation recorded when bullAlignmentThreshold was still in KV
+    #    must still validate identically without unexpectedly removing bullAlignmentThreshold at that earlier step.
+    hist_raw, hist_merged, hist_risk = _v2_world()
+    hist_raw['circuit']['lossGuard'] = {'scale': 0.5, 'trigger': 3}
+    hist_merged['circuit']['lossGuard'] = {'scale': 0.5, 'trigger': 3}
+    hist_raw['circuit']['bullAlignmentThreshold'] = 20
+    hist_merged['circuit']['bullAlignmentThreshold'] = 20
+    hist_next = deepcopy(hist_merged)
+    del hist_next['circuit']['highVolReducedPosPct']
+    del hist_next['circuit']['positionScales']['lossStreak']
+    hist_activation = {
+        'schema_version': CIRCUIT_DEAD_FIELDS_SCHEMA,
+        'scope': 'paper',
+        'maturity_transfer': False,
+        'account_reset': False,
+        'removed_circuit_paths': ['highVolReducedPosPct', 'positionScales.lossStreak'],
+        'previous_policy_checksum': digest(hist_merged['l4Distribution']),
+        'next_policy_checksum': digest(hist_merged['l4Distribution']),
+        'next_policy_identity': hist_merged['l4Distribution']['opb']['approved_policy_identity'],
+        'previous_circuit_checksum': digest(hist_merged['circuit']),
+        'next_circuit_checksum': digest(hist_next['circuit']),
+        'engineering_receipt_checksum': 'b' * 64,
+        'source_reference': 'board#134-historical',
+    }
+    validate_activation_chain(
+        {'trading_config': hist_merged, 'risk_config': hist_risk, 'native_execution_policy': native},
+        {'trading_config': hist_next, 'risk_config': hist_risk, 'native_execution_policy': native},
+        [hist_activation],
+    )
+    # And the follow-up Card #939 step can chain right after it!
+    pkt_step2 = prepare_policy_circuit_dead_fields_packet(
+        raw_config={**deepcopy(hist_raw), 'circuit': deepcopy(hist_next['circuit'])},
+        merged_config=hist_next,
+        risk_config=hist_risk,
+        engineering_receipt={'card': 939},
+        source_reference='board#939-after-134',
+    )
+    assert pkt_step2['activation']['removed_circuit_paths'] == ['bullAlignmentThreshold']
+    validate_activation_chain(
+        {'trading_config': hist_merged, 'risk_config': hist_risk, 'native_execution_policy': native},
+        {'trading_config': pkt_step2['next_merged_config'], 'risk_config': hist_risk, 'native_execution_policy': native},
+        [hist_activation, pkt_step2['activation']],
+    )

@@ -1184,6 +1184,27 @@ function pickBalancedNews(items: any[], limit: number) {
   return picked
 }
 
+const TW_NEWS_OGDL_LICENSE_URL = 'https://data.gov.tw/license'
+
+function formatNewsSourceLabel(source: unknown): string {
+  const text = String(source ?? '').trim()
+  if (!text) return '新聞'
+  if (text.includes('data.gov.tw 18415')) return '上市重大訊息（金管會證期局）'
+  if (text.includes('data.gov.tw 18418')) return '上櫃重大訊息（金管會證期局）'
+  return text
+}
+
+function officialNewsOgdlHeader(rows: any[]): string | null {
+  const hasTwse = rows.some((item) => String(item?.source ?? '').includes('data.gov.tw 18415'))
+  const hasTpex = rows.some((item) => String(item?.source ?? '').includes('data.gov.tw 18418'))
+  if (!hasTwse && !hasTpex) return null
+  const datasets = [
+    ...(hasTwse ? ['上市公司每日重大訊息（data.gov.tw 18415）'] : []),
+    ...(hasTpex ? ['上櫃公司每日重大訊息（data.gov.tw 18418）'] : []),
+  ]
+  return `金融監督管理委員會證券期貨局 2026 ${datasets.join('、')}`
+}
+
 function NewsBlock({ embedded = false }: { embedded?: boolean }) {
   // No catch here: a failed request must surface as an error, not as an empty news list.
   const { data, isLoading, isError, error, refetch } = useQuery({
@@ -1194,6 +1215,7 @@ function NewsBlock({ embedded = false }: { embedded?: boolean }) {
   })
   const newsItems = asArray<any>(data)
   const rows = embedded ? pickBalancedNews(newsItems, EMBEDDED_NEWS_LIMIT) : newsItems.slice(0, 12)
+  const ogdlHeader = officialNewsOgdlHeader(rows)
   const sectionClass = embedded
     ? 'sv-home-glass-panel flex min-h-0 flex-col overflow-hidden rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-1)]'
     : panelClass('overflow-hidden')
@@ -1223,29 +1245,49 @@ function NewsBlock({ embedded = false }: { embedded?: boolean }) {
           className="px-5 py-6"
         />
       ) : rows.length ? (
-        <div className={gridClass}>
-          {rows.map((item: any, index: number) => (
-            <a
-              key={`${item.url ?? item.title}-${index}`}
-              href={safeExternalUrl(item.url)}
-              target={safeExternalUrl(item.url) ? '_blank' : undefined}
-              rel="noopener noreferrer"
-              className={cx(
-                embedded
-                  ? 'min-h-0 border-b border-[var(--border-subtle)] px-4 py-2.5 last:border-b-0'
-                  : 'min-h-[126px] p-4',
-                'bg-[var(--bg-1)] transition-colors hover:bg-[var(--bg-2)]',
-              )}
-            >
-              <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-                <span className="truncate font-semibold">{item.source ?? '新聞'}</span>
-                <span className="shrink-0 tabular-nums">{formatDateShort(item.published_at ?? item.publishedAt, '')}</span>
-              </div>
-              <p className={cx('font-semibold text-slate-100', embedded ? 'mt-1 text-sm leading-[1.45]' : 'mt-3 text-sm leading-6')}>{item.title}</p>
-              {item.stock_symbol && <p className="mt-1 text-xs text-sky-300">{item.stock_symbol} {item.stock_name ?? ''}</p>}
-            </a>
-          ))}
-        </div>
+        <>
+          <div className={gridClass}>
+            {rows.map((item: any, index: number) => (
+              <a
+                key={`${item.url ?? item.title}-${index}`}
+                href={safeExternalUrl(item.url)}
+                target={safeExternalUrl(item.url) ? '_blank' : undefined}
+                rel="noopener noreferrer"
+                className={cx(
+                  embedded
+                    ? 'min-h-0 border-b border-[var(--border-subtle)] px-4 py-2.5 last:border-b-0'
+                    : 'min-h-[126px] p-4',
+                  'bg-[var(--bg-1)] transition-colors hover:bg-[var(--bg-2)]',
+                )}
+              >
+                <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+                  <span className="truncate font-semibold" title={item.source ?? undefined}>{formatNewsSourceLabel(item.source)}</span>
+                  <span className="shrink-0 tabular-nums">{formatDateShort(item.published_at ?? item.publishedAt, '')}</span>
+                </div>
+                <p className={cx('font-semibold text-slate-100', embedded ? 'mt-1 text-sm leading-[1.45]' : 'mt-3 text-sm leading-6')}>{item.title}</p>
+                {item.stock_symbol && <p className="mt-1 text-xs text-sky-300">{item.stock_symbol} {item.stock_name ?? ''}</p>}
+              </a>
+            ))}
+          </div>
+          {ogdlHeader && (
+            <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-1)] px-4 py-2 text-xs leading-4 text-muted-foreground">
+              <p>{ogdlHeader}</p>
+              <p>
+                此開放資料依政府資料開放授權條款 (Open Government Data License) 進行公眾釋出，使用者於遵守本條款各項規定之前提下，得利用之。
+                {' '}
+                政府資料開放授權條款：{' '}
+                <a
+                  href={TW_NEWS_OGDL_LICENSE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline hover:text-slate-200"
+                >
+                  {TW_NEWS_OGDL_LICENSE_URL}
+                </a>
+              </p>
+            </footer>
+          )}
+        </>
       ) : (
         <DataState kind="empty" title="目前沒有股票相關新聞" className="px-5 py-6" />
       )}

@@ -209,6 +209,9 @@ def collect_ensemble_allocations(*, snapshot_id, query, writer):
     selection = rec_context.get('l3_candidate_selection')
     if isinstance(selection, dict) and selection.get('status') == 'failed':
         raise ValueError('paired_nav_l3_candidate_selection_failed:' + str(selection.get('reason')))
+    strategy_context = context.get('strategy_bundle_context')
+    if isinstance(strategy_context, dict) and strategy_context.get('status') == 'failed':
+        raise ValueError('paired_nav_strategy_context_failed')
     if selection is None:
         return {**empty, 'status': 'legacy_context_without_l3_selection'}
     if (selection.get('schema_version') not in {'paired-nav-l3-candidate-selection-v1', 'paired-nav-l3-candidate-selection-v2'}

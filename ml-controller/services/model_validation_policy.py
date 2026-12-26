@@ -44,6 +44,7 @@ MODEL_FAMILY_BY_NAME.update(
     ModernNCA_MKT16O=MODEL_FAMILY_BY_NAME["ModernNCA"],
     MASTER_MKT16O=MODEL_FAMILY_BY_NAME["MASTER"],
     MASTER_RESID3_MKT16O=MODEL_FAMILY_BY_NAME["MASTER"],
+    LightGBM_NOETF_CRASH=MODEL_FAMILY_BY_NAME["LightGBM"],
 )
 
 _RESEARCH_STAGE_NAMES = {"research", "research_benchmark", "benchmark", "model_upgrade"}

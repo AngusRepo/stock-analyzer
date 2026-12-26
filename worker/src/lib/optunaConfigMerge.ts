@@ -28,12 +28,14 @@ export const LIQUIDITY_BAN_KEYS = new Set(['liquidityPoolMedianRatio', 'liquidit
 // owned by trading:config (Phase 2 migrates to trading:risk_config), never overwritten by Optuna push.
 export const DRAWDOWN_HALT_KEYS = new Set(['drawdownHalt', 'drawdown_halt'])
 export const MAX_POSITION_PCT_KEYS = new Set(['maxPositionPct', 'max_position_pct'])
+// Retired P4 bull-alignment trigger threshold (Card #213 D12 / #939): never written back by Optuna push.
+export const BULL_ALIGNMENT_THRESHOLD_KEYS = new Set(['bullAlignmentThreshold', 'bull_alignment_threshold'])
 
 export interface SkippedOptunaField {
   field: string
   reason: 'l4_distribution_owns_allocation_params' | 'trading_config_owns_extreme_vol_admission'
     | 'trading_config_owns_liquidity_ban' | 'trading_config_owns_drawdown_halt'
-    | 'trading_config_owns_max_position_pct'
+    | 'trading_config_owns_max_position_pct' | 'retired_circuit_bull_alignment_threshold'
 }
 
 export const COMPOSITE_OPTUNA_CONFIG_SOURCES = [
@@ -141,6 +143,9 @@ export function mergeOptunaConfigSource(
       }
       if (paramKeys.some((key) => MAX_POSITION_PCT_KEYS.has(key))) {
         skippedFields.push({ field: 'circuit.maxPositionPct', reason: 'trading_config_owns_max_position_pct' })
+      }
+      if (paramKeys.some((key) => BULL_ALIGNMENT_THRESHOLD_KEYS.has(key))) {
+        skippedFields.push({ field: 'circuit.bullAlignmentThreshold', reason: 'retired_circuit_bull_alignment_threshold' })
       }
       const exit = {
         ...current.exit,
@@ -277,6 +282,7 @@ export function mergeOptunaConfigSource(
       const pL2 = (params && typeof params.L2_formula === 'object' && params.L2_formula) || {}
       let strippedDrawdownHalt = false
       let strippedMaxPositionPct = false
+      let strippedBullAlignmentThreshold = false
       for (const key of Object.keys(pcircuit)) {
         if (DRAWDOWN_HALT_KEYS.has(key)) {
           delete pcircuit[key]
@@ -284,6 +290,9 @@ export function mergeOptunaConfigSource(
         } else if (MAX_POSITION_PCT_KEYS.has(key)) {
           delete pcircuit[key]
           strippedMaxPositionPct = true
+        } else if (BULL_ALIGNMENT_THRESHOLD_KEYS.has(key)) {
+          delete pcircuit[key]
+          strippedBullAlignmentThreshold = true
         }
       }
       if (strippedDrawdownHalt) {
@@ -291,6 +300,9 @@ export function mergeOptunaConfigSource(
       }
       if (strippedMaxPositionPct) {
         skippedFields.push({ field: 'circuit.maxPositionPct', reason: 'trading_config_owns_max_position_pct' })
+      }
+      if (strippedBullAlignmentThreshold) {
+        skippedFields.push({ field: 'circuit.bullAlignmentThreshold', reason: 'retired_circuit_bull_alignment_threshold' })
       }
       const circuit = { ...current.circuit, ...pcircuit }
       const L2_formula = { ...current.L2_formula, ...pL2 }

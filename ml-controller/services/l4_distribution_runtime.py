@@ -13,7 +13,7 @@ from services.l4_l3_baseline import native_baseline, attach_baseline
 from services.similarity_evidence import ledoit_wolf_covariance
 from services.l4_numeric_contract import DAILY_VOL_FLOOR, MIN_RETURN_OBSERVATIONS, WEIGHT_SUPPORT
 from services.l4_opb_selection import (POLICY_SCHEMA, arm_policies, context_identity, decision_inputs_digest, is_v2,
-    is_v3, min_weight_for_value, objective_costs, risk_envelope, select_arm, validate_arms, validate_constraints)
+    is_v3, market_proxy, min_weight_for_value, objective_costs, risk_envelope, select_arm, validate_arms, validate_constraints)
 
 PLAN_SCHEMA = 'l4-portfolio-plan-v1'
 # Card #927: plans carrying compact `excluded_pairs_v2` use v2 schema_version so pre-927 Workers
@@ -232,7 +232,9 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
     # Held names outside the routed pool have no alpha on the legacy path, so they
     # stay locked there. Missing alpha is never fake zero.
     held_outside = set(holdings)-set(by_symbol)
-    locked = set(account.get('locked_symbols') or []) | (set() if r33_bundle else held_outside)
+    halted_holdings = account.get('halted_holdings') or []
+    halted_locked = {str(item['symbol']) for item in halted_holdings if isinstance(item, dict) and item.get('symbol') in holdings}
+    locked = set(account.get('locked_symbols') or []) | halted_locked | (set() if r33_bundle else held_outside)
     symbols = sorted(set(by_symbol)|set(holdings))
     predictions = runtime['predictions']
     r33_evidence = r33_projection = None
@@ -307,7 +309,7 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
         if return_history.get('checksum') != digest({k:v for k,v in return_history.items() if k!='checksum'}):
             raise ValueError('l4_risk_packet_checksum_invalid')
         dated_risk=estimate_risk(return_history,symbols) if symbols else None
-        if any(dated_risk['coverage'][s]['observations']<MIN_RETURN_OBSERVATIONS for s in holdings):
+        if any(dated_risk['coverage'][s]['observations']<MIN_RETURN_OBSERVATIONS for s in holdings if s not in halted_locked):
             raise ValueError('l4_risk_held_observations_insufficient')
     else:
         for symbol in symbols:
@@ -315,7 +317,10 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
             if len(history)<MIN_RETURN_OBSERVATIONS or any(not math.isfinite(float(v)) for v in history):
                 raise ValueError('l4_distribution_risk_history_missing:'+symbol)
     from services.l4_allocation_contract import risk_groups,full_l3_attribution
-    constraints,groups,pressure,horizon,risk_evidence = risk_groups(symbols,return_history,by_symbol,holdings,constraints,dated_covariance_packet=dated_risk)
+    beta_ref = market_proxy(policy) if (v2 or isinstance(policy.get('opb'), dict)) else None
+    constraints,groups,pressure,horizon,risk_evidence = risk_groups(
+        symbols,return_history,by_symbol,holdings,constraints,
+        dated_covariance_packet=dated_risk,beta_reference=beta_ref)
     covariance = np.asarray((dated_risk or ledoit_wolf_covariance(symbols,return_history,daily_vol_floor=DAILY_VOL_FLOOR))['covariance']).reshape(len(symbols),len(symbols))*horizon
     if dated_risk is not None:
         risk_evidence['dated_history']={k:v for k,v in dated_risk.items() if k not in ('covariance','graph_correlation')}
@@ -335,6 +340,11 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                 or row.get('risk_skip') is True
                 or isinstance(overlay, dict) and overlay.get('skip') is True):
             forbidden.add(symbol)
+    beta_ev = risk_evidence.get('beta')
+    if beta_ev:
+        if beta_ev.get('halt'):
+            forbidden.update(symbols)
+        forbidden.update(beta_ev.get('forbidden_due_to_beta') or ())
     from services.l4_position_constraints import position_constraints
     membership_groups,excluded_pairs=position_constraints(symbols,by_symbol,holdings,return_history,hard)
     from services.l4_sealed_execution import execution_inputs,seal_execution_evidence,aligned_covariance
@@ -350,7 +360,7 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                                   policy['constraints']['cost_objective'])
     if horizon_evidence is not None:
         horizon_forbidden=set(horizon_evidence.get('forbidden_buys',[]))
-        if horizon_forbidden & set(holdings):raise ValueError('l4_five_session_held_observations_insufficient')
+        if horizon_forbidden & (set(holdings) - halted_locked):raise ValueError('l4_five_session_held_observations_insufficient')
         forbidden.update(horizon_forbidden)
         risk_evidence['measured_covariance_horizon']=horizon_evidence
     result = allocate(symbols=symbols,expected_gross=gross,covariance=covariance,
@@ -401,6 +411,8 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
             'pool_mean_owner':'complete_native_pool_before_routing','promotion_allowed':False}
     if runtime.get('hmm_lineage') is not None:
         plan['hmm_lineage'] = dict(runtime['hmm_lineage'])
+    if halted_holdings:
+        plan['halted_holdings'] = deepcopy(halted_holdings)
     plan['plan_id']=digest(plan)
     if r2_shadow is not None:
         plan.update(strategy_role='B',strategy_mode='r2_shadow_private_v1')

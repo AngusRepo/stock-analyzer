@@ -16,5 +16,6 @@
     "enabled": false,
     "daily_loss_pct": null,
     "cumulative_drawdown_pct": null
-  }
+  },
+  "day_trade_eligible_account": false
 }

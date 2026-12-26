@@ -16,6 +16,7 @@
 | `freshness.max_packet_age_seconds`／`max_broker_truth_age_seconds` | 正整數，安全防呆範圍皆為 `1`–`10` 秒（非預設值，超出或缺失一律拒絕）。實際使用值 ＝ min(KV, env)。env `LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS`／`LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS` 只是絕對上限：沒設就用 KV；有設但不是正整數，一律擋下。報價時效不放這裡，單一 owner 為 `trading:config.position.executionQuoteMaxAgeMs`（Wei 12/22 決議，卡 #236） | contract、shadow |
 | `pause.enabled` | 布林（種子值 `false`）。卡 #963 已實作實盤買單送出前停買檢查（與卡 #926 試單授權同位置），設 `true` 時須至少填寫 `daily_loss_pct` 或 `cumulative_drawdown_pct` 之一（皆為 `null` 一律拒絕 `live_config_pause_thresholds_missing`）；到線或前一個交易日快照缺失／過期／SHA 驗證失敗／讀不到時只擋買單，賣單與停損照常，並於首頁與 `/bot` 顯示原因碼 | R21、gateway、intake |
 | `pause.daily_loss_pct`／`cumulative_drawdown_pct` | `null`，或 −1 到 0 之間（不含兩端）；不設程式預設門檻，正式數值待 Wei 檢視紙上淨值重播後決定 | R21、gateway、intake |
+| `day_trade_eligible_account` | 選填布林（種子值 `false`；省略視同 `false`）。決定每日現金對帳是否套用現股當沖 `0.15%` 證交稅（僅限同日同標的整股 1,000 股倍數，零股一律 `0.3%`）。1/11 由 M1-c 向券商確認前一律維持 `false`（一般 `0.3%`），絕不猜測 | 每日帳本現金對帳（Card #963 F4） |
 
 - 不接受未知欄位，也不補預設值。KV 缺值或格式錯時，loader 回 `None`，validator 回 `live_config_unavailable`，買賣一律停止並發告警（同原因每天一次，下一輪讀到即恢復，Wei 12/25 AQ）。
 - 報價時效單一 owner：`trading:config.position.executionQuoteMaxAgeMs`（`book`、`l5Board`、`l5OddLot`、`signal`）。Live intake 與 Worker 皆由此讀取四個上限並簽進封包 `execution_quote_max_age_ms`，讀不到就不送單；gateway 環境變數 `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` 不得壓過封包簽入的上限。

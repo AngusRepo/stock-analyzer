@@ -21,9 +21,16 @@ import json
 import math
 import re
 import threading
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
+
+from services.live_position_alignment import (
+    ALIGNMENT_EVENT_SOURCE,
+    ALIGNMENT_EVENT_STATUS,
+    ALIGNMENT_EVENT_TYPE,
+    align_ledger_with_broker,
+)
 
 
 SCHEMA_VERSION = "live-daily-snapshot-v1"
@@ -86,6 +93,107 @@ def _run_with_timeout(fn: Callable[[], Any], timeout_seconds: float) -> Any:
 
 def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _parse_utc_ts(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def events_digest(records: Iterable[Mapping[str, Any]]) -> str:
+    """Deterministic SHA-256 digest over sorted event IDs for snapshot concurrency guards (CR r3 F3)."""
+    ids = sorted(
+        str(rec.get("event_id") or rec.get("confirmation_id") or rec.get("alignment_id") or "").strip()
+        for rec in records
+        if isinstance(rec, Mapping)
+    )
+    return hashlib.sha256(_canonical(ids).encode("utf-8")).hexdigest()
+
+
+EMPTY_EVENTS_DIGEST = events_digest(())
+
+
+def corporate_action_confirmations_digest(records: Iterable[Mapping[str, Any]]) -> str:
+    return events_digest(records)
+
+
+def position_alignments_digest(records: Iterable[Mapping[str, Any]]) -> str:
+    return events_digest(records)
+
+
+def _parse_position_alignment_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    if "payload_json" in row:
+        try:
+            payload = json.loads(str(row.get("payload_json") or "{}"))
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        return {
+            "event_id": row.get("event_id"),
+            "event_time": row.get("event_time"),
+            "alignment_id": row.get("exchange_sequence") or payload.get("alignment_id"),
+            **dict(payload),
+        }
+    return dict(row)
+
+
+def filter_position_alignments_for_window(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    account_scope: str | None = None,
+    business_date: str,
+    after_date: str | None = None,
+    previous_created_at: Any = None,
+    now_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Filter broker_holdings_alignment records belonging to (after_date, business_date]."""
+    day = _iso_day(business_date, "business_date")
+    after_day = _iso_day(after_date, "after") if after_date else None
+    prev_created = _parse_utc_ts(previous_created_at) if previous_created_at is not None else None
+    matched: list[dict[str, Any]] = []
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        parsed = _parse_position_alignment_row(raw)
+        if not parsed:
+            continue
+        rec_scope = str(parsed.get("account_scope") or "").strip()
+        if account_scope and rec_scope and rec_scope != account_scope:
+            continue
+        rec_bdate = str(parsed.get("business_date") or "").strip()
+        if rec_bdate and len(rec_bdate) == 10 and rec_bdate[4] == "-" and rec_bdate[7] == "-":
+            if after_day is not None:
+                if not (after_day < rec_bdate <= day):
+                    continue
+            elif rec_bdate > day:
+                continue
+            matched.append(parsed)
+            continue
+        ev_dt = _parse_utc_ts(parsed.get("aligned_at") or parsed.get("event_time"))
+        if ev_dt is None:
+            continue
+        if now_utc is not None and ev_dt > now_utc:
+            continue
+        ev_tw_day = ev_dt.astimezone(TW).date().isoformat()
+        if ev_tw_day > day:
+            continue
+        if prev_created is not None:
+            if ev_dt <= prev_created:
+                continue
+        elif after_day is not None:
+            if ev_tw_day <= after_day:
+                continue
+        matched.append(parsed)
+    return matched
 
 
 def _observation_canonical(value: Any) -> str:
@@ -486,6 +594,76 @@ class LiveLedger:
         )
         return _filter_corporate_action_confirmations(rows, scope=scope, business_date=day, after_date=after_day)
 
+    def list_position_alignments(
+        self,
+        account_scope: str,
+        business_date: str,
+        *,
+        after: str | None = None,
+        previous_created_at: Any = None,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        after_day = _iso_day(after, "after") if after is not None else None
+        rows = self._query(
+            "SELECT event_id, event_time, exchange_sequence, payload_json "
+            "FROM broker_execution_events "
+            "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+            "AND event_type=? AND source=? AND event_status=? "
+            "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+            [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
+            self._read_timeout,
+        )
+        return filter_position_alignments_for_window(
+            rows,
+            account_scope=scope,
+            business_date=day,
+            after_date=after_day,
+            previous_created_at=previous_created_at,
+            now_utc=now_utc,
+        )
+
+    def record_position_alignment(
+        self,
+        *,
+        account_scope: str,
+        business_date: str,
+        broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]],
+        actor: str,
+        reason: str,
+        request_id: str | None = None,
+        evidence_sha256: str | None = None,
+        wei_approval: Mapping[str, Any] | None = None,
+        alignment_kind: str | None = None,
+        net_proceeds_twd: float | int | None = None,
+        expected_deltas: Mapping[str, int] | None = None,
+        allow_adopt_unbought: bool = False,
+        resolve_prior_day_legs: bool = True,
+    ) -> dict[str, Any]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        return align_ledger_with_broker(
+            self._query,
+            self._execute,
+            broker_holdings,
+            actor=actor,
+            reason=reason,
+            request_id=request_id,
+            evidence_sha256=evidence_sha256,
+            wei_approval=wei_approval,
+            allow_adopt_unbought=allow_adopt_unbought,
+            alignment_kind=alignment_kind,
+            net_proceeds_twd=net_proceeds_twd,
+            business_date=day,
+            account_scope=scope,
+            enforce_unclosed_snapshot=True,
+            expected_deltas=expected_deltas,
+            resolve_prior_day_legs=resolve_prior_day_legs,
+            today=day,
+            now=self._now().astimezone(timezone.utc),
+        )
+
     def _flow(self, flow_id: str) -> dict[str, Any] | None:
         rows = self._query("SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
                            "FROM live_cash_flows_v1 WHERE flow_id=?", [flow_id], 5.0)
@@ -609,30 +787,174 @@ class LiveLedger:
         rows = self._query("SELECT 1 AS present FROM live_daily_snapshots_v1 LIMIT 1", [], 5.0)
         return bool(rows)
 
-    def append_snapshot(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    def append_snapshot(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        expected_cash_dividends: float = 0.0,
+        expected_commission_rebates: float = 0.0,
+        expected_corporate_action_confirmations_digest: str | None = None,
+        expected_position_alignments_digest: str | None = None,
+    ) -> dict[str, Any]:
         body = {key: value for key, value in snapshot.items() if key != "payload_sha256"}
         if (snapshot.get("schema_version") != SCHEMA_VERSION
                 or hashlib.sha256(_canonical(body).encode()).hexdigest() != snapshot.get("payload_sha256")):
             raise ValueError("live_snapshot_integrity_failed")
         scope, day = snapshot["account_scope"], snapshot["business_date"]
         after = snapshot.get("previous_business_date") or ""
+        exp_div = _finite(expected_cash_dividends, "expected_cash_dividends")
+        exp_rebate = _finite(expected_commission_rebates, "expected_commission_rebates")
+
+        existing = self._query(
+            "SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date=?",
+            [scope, day],
+            5.0,
+        )
+        if existing:
+            if existing[0]["payload_sha256"] != snapshot["payload_sha256"]:
+                raise RuntimeError("live_snapshot_conflict")
+            return dict(snapshot)
+
+        # CR r3 F3: Re-verify ALL FIVE concurrent-write invariants before INSERT:
+        # 1. net_external_flow (deposit/withdrawal), 2. cash_dividend, 3. commission_rebate,
+        # 4. corporate action confirmations digest/count, 5. position alignments digest/count.
+        check_events = True
+        seen_total_ca_count = 0
+        seen_total_align_count = 0
+        try:
+            prev_created = None
+            if after:
+                prev_rows = self._query(
+                    "SELECT created_at FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date=? LIMIT 1",
+                    [scope, after],
+                    5.0,
+                )
+                if prev_rows:
+                    prev_created = prev_rows[0].get("created_at")
+            ca_rows = self._query(
+                "SELECT event_id, event_time, exchange_sequence, payload_json "
+                "FROM broker_execution_events "
+                "WHERE event_type=? AND source=? AND event_status=? "
+                "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                [
+                    CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                    CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                    CORPORATE_ACTION_CONFIRMATION_STATUS,
+                ],
+                5.0,
+            )
+            align_rows = self._query(
+                "SELECT event_id, event_time, exchange_sequence, payload_json "
+                "FROM broker_execution_events "
+                "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+                "AND event_type=? AND source=? AND event_status=? "
+                "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
+                5.0,
+            )
+            seen_total_ca_count = len(ca_rows)
+            seen_total_align_count = len(align_rows)
+            matched_ca = _filter_corporate_action_confirmations(
+                ca_rows, scope=scope, business_date=day, after_date=(after or None)
+            )
+            matched_align = filter_position_alignments_for_window(
+                align_rows,
+                account_scope=scope,
+                business_date=day,
+                after_date=(after or None),
+                previous_created_at=prev_created,
+            )
+            exp_ca_digest = (
+                expected_corporate_action_confirmations_digest
+                if expected_corporate_action_confirmations_digest is not None
+                else EMPTY_EVENTS_DIGEST
+            )
+            exp_align_digest = (
+                expected_position_alignments_digest
+                if expected_position_alignments_digest is not None
+                else EMPTY_EVENTS_DIGEST
+            )
+            if corporate_action_confirmations_digest(matched_ca) != exp_ca_digest:
+                raise RuntimeError("live_snapshot_flow_changed")
+            if position_alignments_digest(matched_align) != exp_align_digest:
+                raise RuntimeError("live_snapshot_flow_changed")
+        except Exception as exc:
+            if (
+                expected_corporate_action_confirmations_digest is None
+                and expected_position_alignments_digest is None
+                and "no such table" in str(exc).lower()
+                and "broker_execution_events" in str(exc).lower()
+            ):
+                check_events = False
+            else:
+                raise
+
         values = [snapshot["account_scope"], snapshot["business_date"], snapshot["observation_sha256"],
                   snapshot["cash"], snapshot["unsettled_net"], snapshot["positions_value"], snapshot["nav"],
                   snapshot["net_external_flow"], snapshot["return_index"], snapshot["peak_return_index"],
                   snapshot["drawdown"], _canonical(snapshot["marks"]), snapshot["payload_sha256"],
                   self._now().isoformat()]
-        self._execute(
-            "INSERT INTO live_daily_snapshots_v1 (account_scope,business_date,observation_sha256,cash,unsettled_net,"
-            "positions_value,nav,net_external_flow,return_index,peak_return_index,drawdown,marks_json,payload_sha256,"
-            "created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COALESCE(SUM(amount),0) "
-            "FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
-            "AND kind IN ('deposit','withdrawal'))=? "
-            "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>?) "
-            "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
-            "ORDER BY business_date DESC LIMIT 1) IS ? "
-            "ON CONFLICT(account_scope,business_date) DO NOTHING",
-            [*values, scope, day, after, snapshot["net_external_flow"], scope, day, scope, day,
-             snapshot.get("previous_payload_sha256")], 5.0)
+        if check_events:
+            self._execute(
+                "INSERT INTO live_daily_snapshots_v1 (account_scope,business_date,observation_sha256,cash,unsettled_net,"
+                "positions_value,nav,net_external_flow,return_index,peak_return_index,drawdown,marks_json,payload_sha256,"
+                "created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COALESCE(SUM(amount),0) "
+                "FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+                "AND kind IN ('deposit','withdrawal'))=? "
+                "AND (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+                "AND kind='cash_dividend')=? "
+                "AND (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+                "AND kind='commission_rebate')=? "
+                "AND (SELECT COUNT(*) FROM broker_execution_events WHERE event_type=? AND source=? AND event_status=?)=? "
+                "AND (SELECT COUNT(*) FROM broker_execution_events WHERE broker_order_id IS NULL AND leg_id IS NULL "
+                "AND event_type=? AND source=? AND event_status=?)=? "
+                "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>?) "
+                "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
+                "ORDER BY business_date DESC LIMIT 1) IS ? "
+                "ON CONFLICT(account_scope,business_date) DO NOTHING",
+                [
+                    *values,
+                    scope, day, after, snapshot["net_external_flow"],
+                    scope, day, after, exp_div,
+                    scope, day, after, exp_rebate,
+                    CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                    CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                    CORPORATE_ACTION_CONFIRMATION_STATUS,
+                    seen_total_ca_count,
+                    ALIGNMENT_EVENT_TYPE,
+                    ALIGNMENT_EVENT_SOURCE,
+                    ALIGNMENT_EVENT_STATUS,
+                    seen_total_align_count,
+                    scope, day,
+                    scope, day, snapshot.get("previous_payload_sha256"),
+                ],
+                5.0,
+            )
+        else:
+            self._execute(
+                "INSERT INTO live_daily_snapshots_v1 (account_scope,business_date,observation_sha256,cash,unsettled_net,"
+                "positions_value,nav,net_external_flow,return_index,peak_return_index,drawdown,marks_json,payload_sha256,"
+                "created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COALESCE(SUM(amount),0) "
+                "FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+                "AND kind IN ('deposit','withdrawal'))=? "
+                "AND (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+                "AND kind='cash_dividend')=? "
+                "AND (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+                "AND kind='commission_rebate')=? "
+                "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>?) "
+                "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
+                "ORDER BY business_date DESC LIMIT 1) IS ? "
+                "ON CONFLICT(account_scope,business_date) DO NOTHING",
+                [
+                    *values,
+                    scope, day, after, snapshot["net_external_flow"],
+                    scope, day, after, exp_div,
+                    scope, day, after, exp_rebate,
+                    scope, day,
+                    scope, day, snapshot.get("previous_payload_sha256"),
+                ],
+                5.0,
+            )
         rows = self._query("SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date=?",
                            [scope, day], 5.0)
         if rows:
@@ -644,7 +966,7 @@ class LiveLedger:
             raise RuntimeError("live_snapshot_out_of_order")
         if (latest or {}).get("payload_sha256") != snapshot.get("previous_payload_sha256"):
             raise RuntimeError("live_snapshot_previous_mismatch")
-        # A flow was recorded after this snapshot read its window: rebuild it.
+        # A cash flow, dividend, rebate, confirmation, or alignment landed after read: rebuild it.
         raise RuntimeError("live_snapshot_flow_changed")
 
 
@@ -726,27 +1048,34 @@ def _whole_number(value: float) -> bool:
 def compute_fills_cash_impact_and_rounding_tolerance(
     fills: Iterable[Mapping[str, Any]],
     fees: Mapping[str, Any] | None,
+    *,
+    day_trade_eligible_account: bool = False,
 ) -> dict[str, Any]:
     """Compute today's net cash impact from filled broker legs and exact integer rounding tolerance.
 
-    Formula & source (Card #963 W3):
+    Formula & source (Card #963 W3 + CR r3 F4):
     - Commission per filled leg follows worker/src/lib/paperTradeMath.ts (`calcCommission`,
       contract `tw-equity-per-leg-floor-v1`):
         min_comm_i = min(1, fees.minCommission) if odd_lot else fees.minCommission
         raw_comm_i = V_i * fees.commission
         comm_i = max(floor(raw_comm_i), min_comm_i)
       Rounding bound: +1 NT$ per leg where raw_comm_i > min_comm_i and raw_comm_i is non-integer.
-    - Securities transaction tax (sell legs only, Taiwan Securities Transaction Tax Act Art. 2;
-      note worker/src/lib/paperTradeMath.ts `calcTax` uses `Math.round(value * rate)` while
-      statutory broker settlement floors integer NT$):
-        raw_tax_i = V_i * (fees.dayTradeTax if is_day_trade else fees.tax)
-        tax_i = floor(raw_tax_i)
-      Rounding bound: +1 NT$ per sell leg where raw_tax_i is non-integer (covers floor vs round/ceil).
+    - Securities transaction tax (sell legs only, Taiwan Securities Transaction Tax Act Art. 2 & 2-2):
+      * Default ``day_trade_eligible_account=False``: ALL sells pay regular ``fees.tax`` (0.3%)
+        until M1-c confirms day-trade eligibility with broker; never guesses.
+      * When ``day_trade_eligible_account=True``: compute per-(trade_date, symbol) round-lot
+        day-trade quota = ``min(same_day_round_lot_buy_shares, same_day_round_lot_sell_shares)``
+        where round-lot shares are multiples of 1,000 shares on non-odd-lot legs (odd lots < 1,000
+        NEVER qualify for day-trade and always pay regular ``fees.tax``). Apply ``fees.dayTradeTax``
+        (0.15%) to the day-traded share portion and ``fees.tax`` (0.3%) to the remaining/odd-lot
+        portion.
+      Rounding bound: +1 NT$ per non-zero tax portion whose raw tax is non-integer.
     - Fractional notional (e.g. odd-lot shares * fractional tick price):
       Rounding bound: +1 NT$ per leg where V_i is non-integer.
     - Zero fills => tolerance is strictly 0 NT$ (never an arbitrary threshold).
     """
     filled_list = [dict(f) for f in fills if int(f.get("filled_shares") or 0) > 0]
+    day_trade_enabled = bool(day_trade_eligible_account)
     if not filled_list:
         return {
             "fills_net_cash": 0.0,
@@ -756,6 +1085,8 @@ def compute_fills_cash_impact_and_rounding_tolerance(
             "gross_sell_twd": 0.0,
             "commission_twd": 0,
             "tax_twd": 0,
+            "day_trade_eligible_account": day_trade_enabled,
+            "day_trade_shares_by_symbol": {},
             "rounding_formula": "tw-equity-per-leg-floor-v1:sum(I[V_i not int] + I[c_i>min_i and c_i not int] + I[sell_i and tax_i not int])",
         }
     if not isinstance(fees, Mapping):
@@ -767,13 +1098,10 @@ def compute_fills_cash_impact_and_rounding_tolerance(
     if comm_rate < 0 or min_comm_cfg < 0 or tax_rate < 0 or day_trade_tax_rate < 0:
         raise ValueError("live_ledger_fees_invalid")
 
-    fills_net_cash = 0.0
-    tolerance_twd = 0
-    gross_buy = 0.0
-    gross_sell = 0.0
-    total_comm = 0
-    total_tax = 0
-
+    # Pass 1: validate legs and compute per-(trade_date, symbol) round-lot buy & sell totals.
+    parsed_legs: list[dict[str, Any]] = []
+    round_lot_buys: dict[tuple[str, str], int] = {}
+    round_lot_sells: dict[tuple[str, str], int] = {}
     for leg in filled_list:
         side = str(leg.get("side") or "").strip().lower()
         if side not in {"buy", "sell"}:
@@ -782,7 +1110,56 @@ def compute_fills_cash_impact_and_rounding_tolerance(
         price = _finite(leg.get("average_fill_price"), "fill_price")
         if shares <= 0 or price <= 0:
             raise ValueError("live_ledger_fill_invalid")
-        lot_type = str(leg.get("lot_type") or ("odd_lot" if shares < 1000 and shares % 1000 != 0 else "board_lot")).strip().lower()
+        raw_lot_type = str(leg.get("lot_type") or "").strip().lower()
+        if raw_lot_type:
+            lot_type = raw_lot_type
+        else:
+            lot_type = "odd_lot" if (shares < 1000 or shares % 1000 != 0) else "board_lot"
+        # TWSE day-trade tax reduction applies strictly to round-lot multiples of 1,000 shares;
+        # odd-lot legs (< 1,000 shares or lot_type == 'odd_lot') NEVER qualify.
+        is_odd_lot = (lot_type == "odd_lot") or (shares < 1000)
+        round_lot_shares = 0 if is_odd_lot else (shares // 1000) * 1000
+        sym = str(leg.get("symbol") or "").strip()
+        tdate = str(leg.get("trade_date") or "").strip()
+        key = (tdate, sym)
+        if day_trade_enabled and round_lot_shares > 0:
+            if side == "buy":
+                round_lot_buys[key] = round_lot_buys.get(key, 0) + round_lot_shares
+            else:
+                round_lot_sells[key] = round_lot_sells.get(key, 0) + round_lot_shares
+        parsed_legs.append({
+            "side": side,
+            "shares": shares,
+            "price": price,
+            "lot_type": lot_type,
+            "is_odd_lot": is_odd_lot,
+            "round_lot_shares": round_lot_shares,
+            "key": key,
+            "symbol": sym,
+        })
+
+    day_trade_remaining: dict[tuple[str, str], int] = {}
+    day_trade_shares_by_symbol: dict[str, int] = {}
+    if day_trade_enabled:
+        for key in set(round_lot_buys.keys()) & set(round_lot_sells.keys()):
+            quota = min(round_lot_buys[key], round_lot_sells[key])
+            if quota > 0:
+                day_trade_remaining[key] = quota
+                sym_label = key[1] or "_default"
+                day_trade_shares_by_symbol[sym_label] = day_trade_shares_by_symbol.get(sym_label, 0) + quota
+
+    fills_net_cash = 0.0
+    tolerance_twd = 0
+    gross_buy = 0.0
+    gross_sell = 0.0
+    total_comm = 0
+    total_tax = 0
+
+    for leg in parsed_legs:
+        side = leg["side"]
+        shares = leg["shares"]
+        price = leg["price"]
+        lot_type = leg["lot_type"]
         notional = shares * price
         min_comm = min(1.0, min_comm_cfg) if lot_type == "odd_lot" else min_comm_cfg
         raw_comm = notional * comm_rate
@@ -798,23 +1175,41 @@ def compute_fills_cash_impact_and_rounding_tolerance(
             gross_buy += notional
             fills_net_cash -= (notional + comm_int)
         else:
-            is_day_trade = bool(leg.get("is_day_trade"))
-            raw_tax = notional * (day_trade_tax_rate if is_day_trade else tax_rate)
-            tax_int = int(math.floor(raw_tax))
+            key = leg["key"]
+            if day_trade_enabled and not leg["is_odd_lot"] and leg["round_lot_shares"] > 0:
+                avail = day_trade_remaining.get(key, 0)
+                dt_shares = min(leg["round_lot_shares"], avail)
+                if dt_shares > 0:
+                    day_trade_remaining[key] = avail - dt_shares
+            else:
+                dt_shares = 0
+            regular_shares = shares - dt_shares
+
+            tax_int = 0
+            if dt_shares > 0:
+                raw_dt_tax = (dt_shares * price) * day_trade_tax_rate
+                tax_int += int(math.floor(raw_dt_tax))
+                if not _whole_number(raw_dt_tax):
+                    tolerance_twd += 1
+            if regular_shares > 0:
+                raw_reg_tax = (regular_shares * price) * tax_rate
+                tax_int += int(math.floor(raw_reg_tax))
+                if not _whole_number(raw_reg_tax):
+                    tolerance_twd += 1
             total_tax += tax_int
-            if not _whole_number(raw_tax):
-                tolerance_twd += 1
             gross_sell += notional
             fills_net_cash += (notional - comm_int - tax_int)
 
     return {
         "fills_net_cash": fills_net_cash,
         "tolerance_twd": int(tolerance_twd),
-        "filled_leg_count": len(filled_list),
+        "filled_leg_count": len(parsed_legs),
         "gross_buy_twd": gross_buy,
         "gross_sell_twd": gross_sell,
         "commission_twd": total_comm,
         "tax_twd": total_tax,
+        "day_trade_eligible_account": day_trade_enabled,
+        "day_trade_shares_by_symbol": day_trade_shares_by_symbol,
         "rounding_formula": "tw-equity-per-leg-floor-v1:sum(I[V_i not int] + I[c_i>min_i and c_i not int] + I[sell_i and tax_i not int])",
     }
 
@@ -1026,6 +1421,72 @@ def _classify_corporate_actions(
     return day_events, has_dividend, has_ex_rights
 
 
+def _extract_alignment_cash_proceeds(
+    alignment_list: list[dict[str, Any]],
+) -> tuple[float, float, bool]:
+    """Extract verified trade/capital-action proceeds from broker alignment records (CR r3 F1).
+
+    Returns ``(manual_sell_proceeds_twd, capital_reduction_proceeds_twd, manual_sell_proceeds_missing)``.
+    Direction check: ONLY share-reducing alignments (``delta_shares < 0`` and zero share-increasing
+    adjustments) qualify as manual-sell or capital-reduction cash proceeds; a share-increase
+    alignment (``delta_shares > 0``) is NEVER treated as manual-sell proceeds.
+    """
+    manual_sell_proceeds = 0.0
+    capital_reduction_proceeds = 0.0
+    manual_sell_missing = False
+
+    def _valid_positive_proceeds(val: Any) -> float | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(num) or num <= 0:
+            return None
+        return num
+
+    for rec in alignment_list:
+        rec_kind = str(rec.get("alignment_kind") or "").strip().lower()
+        adjs = [adj for adj in (rec.get("adjustments") or []) if isinstance(adj, Mapping)]
+        reducing_adjs = [adj for adj in adjs if int(adj.get("delta_shares") or 0) < 0]
+        increasing_adjs = [adj for adj in adjs if int(adj.get("delta_shares") or 0) > 0]
+
+        # Strict share-reduction direction check: share-increase alignments NEVER produce sell proceeds.
+        if increasing_adjs or not reducing_adjs:
+            if rec_kind == "manual_sell" and not increasing_adjs and not adjs:
+                if _valid_positive_proceeds(rec.get("net_proceeds_twd")) is None:
+                    manual_sell_missing = True
+            continue
+
+        adj_kinds = {str(adj.get("alignment_kind") or "").strip().lower() for adj in reducing_adjs if adj.get("alignment_kind")}
+        is_manual_sell = rec_kind == "manual_sell" or ("manual_sell" in adj_kinds)
+        is_capital_reduction = (not is_manual_sell) and (rec_kind == "capital_reduction" or ("capital_reduction" in adj_kinds))
+
+        top_proceeds = _valid_positive_proceeds(rec.get("net_proceeds_twd"))
+        if top_proceeds is None:
+            adj_proceeds_vals = [_valid_positive_proceeds(adj.get("net_proceeds_twd")) for adj in reducing_adjs]
+            if adj_proceeds_vals and all(v is not None for v in adj_proceeds_vals):
+                top_proceeds = float(sum(v for v in adj_proceeds_vals if v is not None))
+
+        if is_manual_sell:
+            if top_proceeds is None:
+                manual_sell_missing = True
+            else:
+                manual_sell_proceeds += top_proceeds
+        elif is_capital_reduction:
+            if top_proceeds is not None:
+                capital_reduction_proceeds += top_proceeds
+        elif rec_kind == "":
+            # Legacy untagged share-reduction alignment: require explicit net_proceeds_twd, never blanket-bypass.
+            if top_proceeds is None:
+                manual_sell_missing = True
+            else:
+                manual_sell_proceeds += top_proceeds
+
+    return manual_sell_proceeds, capital_reduction_proceeds, manual_sell_missing
+
+
 def reconcile_live_day_one(
     *,
     observation: Mapping[str, Any],
@@ -1038,8 +1499,9 @@ def reconcile_live_day_one(
     uncovered_corporate_action_symbols: Iterable[str] | None = None,
     recorded_cash_dividends: float = 0.0,
     recorded_commission_rebates: float = 0.0,
+    day_trade_eligible_account: bool = False,
 ) -> dict[str, Any]:
-    """F6 + CR r2 R2/R3/R5 Day-1 Cash/Unsettled Reconciliation (when no previous snapshot exists).
+    """F6 + CR r2 R2/R3/R5 + CR r3 F4 Day-1 Cash/Unsettled Reconciliation (when no previous snapshot exists).
 
     On Day 1 after close, compute each fill's TW T+2 settlement date (skipping weekends & holidays)
     and compare ONLY unsettled fills (`settlement_date > business_date`) against broker unsettled
@@ -1068,7 +1530,11 @@ def reconcile_live_day_one(
         else:
             settled_excluded_count += 1
 
-    fill_math = compute_fills_cash_impact_and_rounding_tolerance(unsettled_fills, fees)
+    fill_math = compute_fills_cash_impact_and_rounding_tolerance(
+        unsettled_fills,
+        fees,
+        day_trade_eligible_account=day_trade_eligible_account,
+    )
     expected_unsettled = float(fill_math["fills_net_cash"])
     diff = today_unsettled - expected_unsettled
     tolerance_twd = int(fill_math["tolerance_twd"])
@@ -1095,6 +1561,7 @@ def reconcile_live_day_one(
         "tolerance_twd": tolerance_twd,
         "filled_leg_count": fill_math["filled_leg_count"],
         "settled_excluded_fill_count": settled_excluded_count,
+        "day_trade_eligible_account": bool(day_trade_eligible_account),
         "rounding_formula": fill_math["rounding_formula"],
         "corporate_action_events": day_events,
         "confirmed_corporate_actions": confirmed_ex_rights,
@@ -1171,13 +1638,19 @@ def reconcile_live_cash(
     corporate_action_confirmations: Iterable[Mapping[str, Any]] | None = None,
     uncovered_corporate_action_symbols: Iterable[str] | None = None,
     broker_alignments: Iterable[Mapping[str, Any]] | None = None,
+    day_trade_eligible_account: bool = False,
 ) -> dict[str, Any]:
-    """W3 + CR r2 Cash Reconciliation: today's broker cash vs
-    (prev cash + fills + settlement + external flows + cash dividends + commission rebates).
+    """W3 + CR r2 + CR r3 F1/F4 Cash Reconciliation: today's broker cash vs
+    (prev cash + fills + manual-sell/cap-reduction proceeds + settlement + external flows + dividends + rebates).
 
     Conservation identity for T+2 Taiwan equities over (prev_snapshot_date, business_date]:
-        expected_cash_t = prev_cash + fills_net_cash + (prev_unsettled - today_unsettled)
+        expected_cash_t = prev_cash + fills_net_cash + manual_sell_proceeds_twd
+                          + capital_reduction_proceeds_twd + (prev_unsettled - today_unsettled)
                           + recorded_cashflows + recorded_cash_dividends + recorded_commission_rebates
+
+    CR r3 F1: NEVER blanket-bypass cash reconciliation when a manual-sell alignment exists; exact
+    ``net_proceeds_twd`` from share-reducing ``alignment_kind=='manual_sell'`` records must match
+    broker cash/unsettled within the normal tight rounding tolerance.
     """
     _iso_day(business_date, "business_date")
     prev_date = str(previous_snapshot.get("business_date") or "").strip() or None
@@ -1189,11 +1662,22 @@ def reconcile_live_cash(
     recorded_dividends = _finite(recorded_cash_dividends, "recorded_cash_dividends")
     recorded_rebates = _finite(recorded_commission_rebates, "recorded_commission_rebates")
 
-    fill_math = compute_fills_cash_impact_and_rounding_tolerance(today_fills, fees)
+    alignment_list = [dict(a) for a in (broker_alignments or ()) if isinstance(a, Mapping)]
+    manual_sell_proceeds_twd, capital_reduction_proceeds_twd, manual_sell_proceeds_missing = (
+        _extract_alignment_cash_proceeds(alignment_list)
+    )
+
+    fill_math = compute_fills_cash_impact_and_rounding_tolerance(
+        today_fills,
+        fees,
+        day_trade_eligible_account=day_trade_eligible_account,
+    )
     settlement_delta = prev_unsettled - today_unsettled
     expected_cash = (
         prev_cash
         + fill_math["fills_net_cash"]
+        + manual_sell_proceeds_twd
+        + capital_reduction_proceeds_twd
         + settlement_delta
         + recorded_flow
         + recorded_dividends
@@ -1210,13 +1694,6 @@ def reconcile_live_cash(
         day_events, corporate_action_confirmations, business_date=business_date
     )
     uncovered = sorted({str(s).strip() for s in (uncovered_corporate_action_symbols or ()) if str(s).strip()})
-    alignment_list = [dict(a) for a in (broker_alignments or ()) if isinstance(a, Mapping)]
-    has_manual_sell_alignment = any(
-        int(adj.get("delta_shares") or 0) < 0
-        for rec in alignment_list
-        for adj in (rec.get("adjustments") or [])
-        if isinstance(adj, Mapping)
-    )
 
     base = {
         "business_date": business_date,
@@ -1226,6 +1703,8 @@ def reconcile_live_cash(
         "today_unsettled": today_unsettled,
         "settlement_delta": settlement_delta,
         "fills_net_cash": fill_math["fills_net_cash"],
+        "manual_sell_proceeds_twd": manual_sell_proceeds_twd,
+        "capital_reduction_proceeds_twd": capital_reduction_proceeds_twd,
         "recorded_cashflows": recorded_flow,
         "recorded_cash_dividends": recorded_dividends,
         "recorded_commission_rebates": recorded_rebates,
@@ -1233,6 +1712,7 @@ def reconcile_live_cash(
         "diff_twd": diff,
         "tolerance_twd": tolerance_twd,
         "filled_leg_count": fill_math["filled_leg_count"],
+        "day_trade_eligible_account": bool(day_trade_eligible_account),
         "rounding_formula": fill_math["rounding_formula"],
         "corporate_action_events": day_events,
         "confirmed_corporate_actions": confirmed_ex_rights,
@@ -1240,6 +1720,15 @@ def reconcile_live_cash(
         "uncovered_corporate_action_symbols": uncovered,
         "broker_alignments": alignment_list,
     }
+
+    # CR r3 F1: manual-sell alignment missing net_proceeds_twd MUST refuse to close ("手動賣出金額待補").
+    if manual_sell_proceeds_missing:
+        return {
+            **base,
+            "matched": False,
+            "close_allowed": False,
+            "reason": "live_ledger_manual_sell_proceeds_required",
+        }
 
     if day_events:
         if has_ex_rights:
@@ -1279,15 +1768,6 @@ def reconcile_live_cash(
             }
 
     if not within_tolerance:
-        # W1: After an explicit broker-holdings alignment for an emergency manual sell (delta_shares < 0),
-        # positive cash/unsettled proceeds from the manual sell reconcile without being treated as external deposit.
-        if has_manual_sell_alignment and diff >= -tolerance_twd - 1e-9:
-            return {
-                **base,
-                "matched": True,
-                "close_allowed": True,
-                "reason": "live_ledger_cash_reconciliation_broker_alignment_reconciled",
-            }
         if uncovered:
             return {
                 **base,
@@ -1300,6 +1780,14 @@ def reconcile_live_cash(
             "matched": False,
             "close_allowed": False,
             "reason": "live_ledger_cash_reconciliation_mismatch",
+        }
+
+    if manual_sell_proceeds_twd > 0 or capital_reduction_proceeds_twd > 0:
+        return {
+            **base,
+            "matched": True,
+            "close_allowed": True,
+            "reason": "live_ledger_cash_reconciliation_broker_alignment_reconciled",
         }
 
     return {**base, "matched": True, "close_allowed": True, "reason": None}
@@ -1655,6 +2143,76 @@ class PgLiveLedger:
         cols = [desc[0] for desc in cur.description]
         return dict(zip(cols, row))
 
+    def list_position_alignments(
+        self,
+        account_scope: str,
+        business_date: str,
+        *,
+        after: str | None = None,
+        previous_created_at: Any = None,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        after_day = _iso_day(after, "after") if after is not None else None
+        rows = self._query(
+            "SELECT event_id, event_time, exchange_sequence, payload_json "
+            "FROM broker_execution_events "
+            "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+            "AND event_type=? AND source=? AND event_status=? "
+            "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+            [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
+            self._read_timeout,
+        )
+        return filter_position_alignments_for_window(
+            rows,
+            account_scope=scope,
+            business_date=day,
+            after_date=after_day,
+            previous_created_at=previous_created_at,
+            now_utc=now_utc,
+        )
+
+    def record_position_alignment(
+        self,
+        *,
+        account_scope: str,
+        business_date: str,
+        broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]],
+        actor: str,
+        reason: str,
+        request_id: str | None = None,
+        evidence_sha256: str | None = None,
+        wei_approval: Mapping[str, Any] | None = None,
+        alignment_kind: str | None = None,
+        net_proceeds_twd: float | int | None = None,
+        expected_deltas: Mapping[str, int] | None = None,
+        allow_adopt_unbought: bool = False,
+        resolve_prior_day_legs: bool = True,
+    ) -> dict[str, Any]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        return align_ledger_with_broker(
+            self._query,
+            self._execute,
+            broker_holdings,
+            actor=actor,
+            reason=reason,
+            request_id=request_id,
+            evidence_sha256=evidence_sha256,
+            wei_approval=wei_approval,
+            allow_adopt_unbought=allow_adopt_unbought,
+            alignment_kind=alignment_kind,
+            net_proceeds_twd=net_proceeds_twd,
+            business_date=day,
+            account_scope=scope,
+            enforce_unclosed_snapshot=True,
+            expected_deltas=expected_deltas,
+            resolve_prior_day_legs=resolve_prior_day_legs,
+            today=day,
+            now=self._now().astimezone(timezone.utc),
+        )
+
     def _flow(self, flow_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -1890,6 +2448,94 @@ class PgLiveLedger:
                 rows = [self._row_dict(cur, row) for row in cur.fetchall()]
                 return _filter_corporate_action_confirmations(rows, scope=scope, business_date=day, after_date=after_day)
 
+    def list_position_alignments(
+        self,
+        account_scope: str,
+        business_date: str,
+        *,
+        after: str | None = None,
+        previous_created_at: Any = None,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        after_day = _iso_day(after, "after") if after is not None else None
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT event_id, event_time, exchange_sequence, payload_json "
+                    "FROM broker_execution_events "
+                    "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+                    "AND event_type=%s AND source=%s AND event_status=%s "
+                    "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                    (ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS),
+                )
+                rows = [self._row_dict(cur, row) for row in cur.fetchall()]
+                return filter_position_alignments_for_window(
+                    rows,
+                    account_scope=scope,
+                    business_date=day,
+                    after_date=after_day,
+                    previous_created_at=previous_created_at,
+                    now_utc=now_utc,
+                )
+
+    def record_position_alignment(
+        self,
+        *,
+        account_scope: str,
+        business_date: str,
+        broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]],
+        actor: str,
+        reason: str,
+        request_id: str | None = None,
+        evidence_sha256: str | None = None,
+        wei_approval: Mapping[str, Any] | None = None,
+        alignment_kind: str | None = None,
+        net_proceeds_twd: float | int | None = None,
+        expected_deltas: Mapping[str, int] | None = None,
+        allow_adopt_unbought: bool = False,
+        resolve_prior_day_legs: bool = True,
+    ) -> dict[str, Any]:
+        """Append-only broker position alignment under pg_advisory_xact_lock(account_scope) + 5s lock_timeout (CR r3 F3)."""
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._acquire_xact_lock(cur, scope, "record_position_alignment")
+
+                def _tx_query(sql: str, params: list[Any] | None, timeout: float) -> list[dict[str, Any]]:
+                    cur.execute(sql.replace("?", "%s"), tuple(params or ()))
+                    return [self._row_dict(cur, r) for r in cur.fetchall()]
+
+                def _tx_execute(sql: str, params: list[Any] | None, timeout: float) -> dict[str, Any]:
+                    cur.execute(sql.replace("?", "%s"), tuple(params or ()))
+                    return {"ok": True}
+
+                res = align_ledger_with_broker(
+                    _tx_query,
+                    _tx_execute,
+                    broker_holdings,
+                    actor=actor,
+                    reason=reason,
+                    request_id=request_id,
+                    evidence_sha256=evidence_sha256,
+                    wei_approval=wei_approval,
+                    allow_adopt_unbought=allow_adopt_unbought,
+                    alignment_kind=alignment_kind,
+                    net_proceeds_twd=net_proceeds_twd,
+                    business_date=day,
+                    account_scope=scope,
+                    enforce_unclosed_snapshot=True,
+                    expected_deltas=expected_deltas,
+                    resolve_prior_day_legs=resolve_prior_day_legs,
+                    today=day,
+                    now=self._now().astimezone(timezone.utc),
+                )
+                conn.commit()
+                return res
+
     def net_flow(self, account_scope: str, business_date: str, *, after: str | None) -> float:
         business_date = _iso_day(business_date, "business_date")
         if after is not None and _iso_day(after, "after") >= business_date:
@@ -2005,7 +2651,15 @@ class PgLiveLedger:
                 cur.execute("SELECT 1 FROM live_daily_snapshots_v1 LIMIT 1")
                 return cur.fetchone() is not None
 
-    def append_snapshot(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    def append_snapshot(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        expected_cash_dividends: float = 0.0,
+        expected_commission_rebates: float = 0.0,
+        expected_corporate_action_confirmations_digest: str | None = None,
+        expected_position_alignments_digest: str | None = None,
+    ) -> dict[str, Any]:
         body = {key: value for key, value in snapshot.items() if key != "payload_sha256"}
         if (
             snapshot.get("schema_version") != SCHEMA_VERSION
@@ -2014,6 +2668,18 @@ class PgLiveLedger:
             raise ValueError("live_snapshot_integrity_failed")
         scope, day = snapshot["account_scope"], snapshot["business_date"]
         after = snapshot.get("previous_business_date") or ""
+        exp_div = _finite(expected_cash_dividends, "expected_cash_dividends")
+        exp_rebate = _finite(expected_commission_rebates, "expected_commission_rebates")
+        exp_ca_digest = (
+            expected_corporate_action_confirmations_digest
+            if expected_corporate_action_confirmations_digest is not None
+            else EMPTY_EVENTS_DIGEST
+        )
+        exp_align_digest = (
+            expected_position_alignments_digest
+            if expected_position_alignments_digest is not None
+            else EMPTY_EVENTS_DIGEST
+        )
         values = (
             snapshot["account_scope"],
             snapshot["business_date"],
@@ -2033,6 +2699,70 @@ class PgLiveLedger:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 self._acquire_xact_lock(cur, scope, "append_snapshot")
+                # Check idempotent same-day replay first under the advisory lock.
+                cur.execute(
+                    "SELECT payload_sha256 FROM live_daily_snapshots_v1 "
+                    "WHERE account_scope=%s AND business_date=%s",
+                    (scope, day),
+                )
+                existing_row = cur.fetchone()
+                if existing_row is not None:
+                    if existing_row[0] != snapshot["payload_sha256"]:
+                        raise RuntimeError("live_snapshot_conflict")
+                    conn.commit()
+                    return dict(snapshot)
+
+                # CR r3 F3: Re-verify ALL FIVE concurrent-write invariants inside pg_advisory_xact_lock:
+                # 1. net_external_flow (deposit/withdrawal), 2. cash_dividend, 3. commission_rebate,
+                # 4. corporate action confirmations digest, 5. position alignments digest.
+                prev_created = None
+                if after:
+                    cur.execute(
+                        "SELECT created_at FROM live_daily_snapshots_v1 "
+                        "WHERE account_scope=%s AND business_date=%s LIMIT 1",
+                        (scope, after),
+                    )
+                    prev_row = cur.fetchone()
+                    if prev_row is not None:
+                        prev_created = prev_row[0]
+
+                cur.execute(
+                    "SELECT event_id, event_time, exchange_sequence, payload_json "
+                    "FROM broker_execution_events "
+                    "WHERE event_type=%s AND source=%s AND event_status=%s "
+                    "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                    (
+                        CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                        CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                        CORPORATE_ACTION_CONFIRMATION_STATUS,
+                    ),
+                )
+                ca_rows = [self._row_dict(cur, r) for r in cur.fetchall()]
+                matched_ca = _filter_corporate_action_confirmations(
+                    ca_rows, scope=scope, business_date=day, after_date=(after or None)
+                )
+                if corporate_action_confirmations_digest(matched_ca) != exp_ca_digest:
+                    raise RuntimeError("live_snapshot_flow_changed")
+
+                cur.execute(
+                    "SELECT event_id, event_time, exchange_sequence, payload_json "
+                    "FROM broker_execution_events "
+                    "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+                    "AND event_type=%s AND source=%s AND event_status=%s "
+                    "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                    (ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS),
+                )
+                align_rows = [self._row_dict(cur, r) for r in cur.fetchall()]
+                matched_align = filter_position_alignments_for_window(
+                    align_rows,
+                    account_scope=scope,
+                    business_date=day,
+                    after_date=(after or None),
+                    previous_created_at=prev_created,
+                )
+                if position_alignments_digest(matched_align) != exp_align_digest:
+                    raise RuntimeError("live_snapshot_flow_changed")
+
                 cur.execute(
                     "INSERT INTO live_daily_snapshots_v1 "
                     "(account_scope,business_date,observation_sha256,cash,unsettled_net,positions_value,nav,"
@@ -2041,6 +2771,12 @@ class PgLiveLedger:
                     "WHERE (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 "
                     "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s "
                     "AND kind IN ('deposit','withdrawal'))=%s "
+                    "AND (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 "
+                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s "
+                    "AND kind='cash_dividend')=%s "
+                    "AND (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 "
+                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s "
+                    "AND kind='commission_rebate')=%s "
                     "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>%s) "
                     "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date<%s "
                     "ORDER BY business_date DESC LIMIT 1) IS NOT DISTINCT FROM %s "
@@ -2051,6 +2787,14 @@ class PgLiveLedger:
                         day,
                         after,
                         snapshot["net_external_flow"],
+                        scope,
+                        day,
+                        after,
+                        exp_div,
+                        scope,
+                        day,
+                        after,
+                        exp_rebate,
                         scope,
                         day,
                         scope,

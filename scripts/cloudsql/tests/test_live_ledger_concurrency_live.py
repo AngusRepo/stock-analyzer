@@ -45,7 +45,9 @@ if str(ML_CONTROLLER_DIR) not in sys.path:
 from services.live_ledger import (  # noqa: E402
     PgLiveLedger,
     build_daily_snapshot,
+    corporate_action_confirmations_digest,
     live_ledger_advisory_lock_key,
+    position_alignments_digest,
 )
 
 SCOPE_A = "live:sinopac:" + "1" * 64
@@ -130,6 +132,28 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
                       created_at TEXT NOT NULL,
                       PRIMARY KEY (account_scope, business_date)
                     );
+                    CREATE TABLE "{TEST_SCHEMA}".broker_execution_intents (
+                      intent_id TEXT PRIMARY KEY,
+                      idempotency_key TEXT NOT NULL UNIQUE,
+                      trade_date TEXT NOT NULL,
+                      symbol TEXT NOT NULL,
+                      side TEXT NOT NULL,
+                      status TEXT NOT NULL,
+                      packet_json TEXT NOT NULL DEFAULT '{{}}',
+                      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    CREATE TABLE "{TEST_SCHEMA}".broker_execution_legs (
+                      leg_id TEXT PRIMARY KEY,
+                      intent_id TEXT NOT NULL,
+                      client_tag TEXT,
+                      requested_shares INTEGER NOT NULL,
+                      filled_shares INTEGER NOT NULL DEFAULT 0,
+                      status TEXT NOT NULL,
+                      broker_order_id TEXT,
+                      completed_at TEXT,
+                      last_error TEXT,
+                      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
                     CREATE TABLE "{TEST_SCHEMA}".broker_execution_events (
                       event_id TEXT PRIMARY KEY,
                       intent_id TEXT,
@@ -160,8 +184,244 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
                 cur.execute(
                     f'TRUNCATE "{TEST_SCHEMA}".live_cash_flows_v1, '
                     f'"{TEST_SCHEMA}".live_daily_snapshots_v1, '
+                    f'"{TEST_SCHEMA}".broker_execution_intents, '
+                    f'"{TEST_SCHEMA}".broker_execution_legs, '
                     f'"{TEST_SCHEMA}".broker_execution_events'
                 )
+
+    def _seed_bought_position(self, symbol: str = "2330", shares: int = 1000, trade_date: str = "2026-12-10") -> None:
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f'INSERT INTO "{TEST_SCHEMA}".broker_execution_intents '
+                    f"(intent_id, idempotency_key, trade_date, symbol, side, status, packet_json) "
+                    f"VALUES (%s, %s, %s, %s, 'buy', 'FILLED', '{{}}')",
+                    (f"intent-seed-{symbol}", f"idem-seed-{symbol}", trade_date, symbol),
+                )
+                cur.execute(
+                    f'INSERT INTO "{TEST_SCHEMA}".broker_execution_legs '
+                    f"(leg_id, intent_id, client_tag, requested_shares, filled_shares, status, broker_order_id) "
+                    f"VALUES (%s, %s, %s, %s, %s, 'FILLED', %s)",
+                    (f"leg-seed-{symbol}", f"intent-seed-{symbol}", f"tag-{symbol}", shares, shares, f"BO-SEED-{symbol}"),
+                )
+
+    def _run_two_conn_race(
+        self,
+        *,
+        record_first: bool,
+        run_record_fn,
+        expected_late_record_error: str,
+        day: str = "2026-12-14",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Execute a deterministic 2-connection READ COMMITTED race on real PG 16.
+
+        Proves the first connection acquires pg_advisory_xact_lock(SCOPE_A), blocks the second
+        connection until commit, and the latecomer ALWAYS fails (never both succeed!).
+        """
+        first_locked = threading.Event()
+        release_first = threading.Event()
+        snap_outcome: dict[str, Any] = {}
+        rec_outcome: dict[str, Any] = {}
+
+        def hook_first(_op: str) -> None:
+            first_locked.set()
+            release_first.wait(timeout=4.0)
+
+        snap = _snapshot(SCOPE_A, day, 100_000.0, net_flow=0.0)
+        if record_first:
+            ledger_rec = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA, after_lock_hook=hook_first)
+            ledger_snap = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+        else:
+            ledger_snap = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA, after_lock_hook=hook_first)
+            ledger_rec = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+
+        def _snap_worker() -> None:
+            try:
+                ledger_snap.append_snapshot(snap)
+                snap_outcome["ok"] = True
+            except Exception as exc:
+                snap_outcome["error"] = exc
+
+        def _rec_worker() -> None:
+            try:
+                run_record_fn(ledger_rec)
+                rec_outcome["ok"] = True
+            except Exception as exc:
+                rec_outcome["error"] = exc
+
+        t_first = threading.Thread(target=_rec_worker if record_first else _snap_worker)
+        t_second = threading.Thread(target=_snap_worker if record_first else _rec_worker)
+        second_outcome = snap_outcome if record_first else rec_outcome
+        first_outcome = rec_outcome if record_first else snap_outcome
+
+        t_first.start()
+        self.assertTrue(first_locked.wait(timeout=3.0), "first tx must acquire pg_advisory_xact_lock")
+        t_second.start()
+        threading.Event().wait(0.15)
+        # Second connection MUST still be waiting on the advisory lock!
+        self.assertNotIn("ok", second_outcome)
+        self.assertNotIn("error", second_outcome)
+        release_first.set()
+        t_first.join(timeout=5.0)
+        t_second.join(timeout=5.0)
+
+        self.assertTrue(first_outcome.get("ok"), f"first tx unexpectedly failed: {first_outcome}")
+        self.assertIn("error", second_outcome, f"latecomer MUST fail, got: {second_outcome}")
+        if record_first:
+            self.assertEqual(str(second_outcome["error"]), "live_snapshot_flow_changed")
+            self.assertIsNone(ledger_snap.snapshot_for_date(SCOPE_A, day))
+        else:
+            self.assertEqual(str(second_outcome["error"]), expected_late_record_error)
+            self.assertIsNotNone(ledger_snap.snapshot_for_date(SCOPE_A, day))
+        return snap_outcome, rec_outcome
+
+    # ------------------------------------------------------------------
+    # CR r3 F3: ALL 5 record types x BOTH orderings = 10 real PG16 races
+    # ------------------------------------------------------------------
+
+    def test_f3_race_cash_dividend_both_orderings(self) -> None:
+        # Ordering A: snapshot first -> concurrent cash_dividend fails with live_cash_flow_date_already_closed
+        self._run_two_conn_race(
+            record_first=False,
+            run_record_fn=lambda ldg: ldg.record_cash_flow(
+                flow_id="cf-race-div-a",
+                account_scope=SCOPE_A,
+                flow_date="2026-12-14",
+                kind="cash_dividend",
+                amount=2_500.0,
+                source="broker_statement",
+                evidence_sha256=EVIDENCE,
+            ),
+            expected_late_record_error="live_cash_flow_date_already_closed",
+        )
+        self.setUp()
+        # Ordering B: cash_dividend first -> concurrent stale snapshot fails with live_snapshot_flow_changed
+        self._run_two_conn_race(
+            record_first=True,
+            run_record_fn=lambda ldg: ldg.record_cash_flow(
+                flow_id="cf-race-div-b",
+                account_scope=SCOPE_A,
+                flow_date="2026-12-14",
+                kind="cash_dividend",
+                amount=2_500.0,
+                source="broker_statement",
+                evidence_sha256=EVIDENCE,
+            ),
+            expected_late_record_error="live_cash_flow_date_already_closed",
+        )
+        check_ledger = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+        self.assertEqual(check_ledger.cash_dividends_total(SCOPE_A, "2026-12-14", after=None), 2_500.0)
+
+    def test_f3_race_commission_rebate_both_orderings(self) -> None:
+        # Ordering A: snapshot first -> concurrent commission_rebate fails with live_cash_flow_date_already_closed
+        self._run_two_conn_race(
+            record_first=False,
+            run_record_fn=lambda ldg: ldg.record_cash_flow(
+                flow_id="cf-race-rebate-a",
+                account_scope=SCOPE_A,
+                flow_date="2026-12-14",
+                kind="commission_rebate",
+                amount=534.0,
+                source="broker_statement",
+                evidence_sha256=EVIDENCE,
+            ),
+            expected_late_record_error="live_cash_flow_date_already_closed",
+        )
+        self.setUp()
+        # Ordering B: commission_rebate first -> concurrent stale snapshot fails with live_snapshot_flow_changed
+        self._run_two_conn_race(
+            record_first=True,
+            run_record_fn=lambda ldg: ldg.record_cash_flow(
+                flow_id="cf-race-rebate-b",
+                account_scope=SCOPE_A,
+                flow_date="2026-12-14",
+                kind="commission_rebate",
+                amount=534.0,
+                source="broker_statement",
+                evidence_sha256=EVIDENCE,
+            ),
+            expected_late_record_error="live_cash_flow_date_already_closed",
+        )
+        check_ledger = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+        self.assertEqual(check_ledger.commission_rebates_total(SCOPE_A, "2026-12-14", after=None), 534.0)
+
+    def test_f3_race_corporate_action_confirmation_both_orderings(self) -> None:
+        # Ordering A: snapshot first -> concurrent confirmation fails with live_corporate_action_confirmation_date_already_closed
+        self._run_two_conn_race(
+            record_first=False,
+            run_record_fn=lambda ldg: ldg.record_corporate_action_confirmation(
+                confirmation_id="ca-race-a",
+                account_scope=SCOPE_A,
+                business_date="2026-12-14",
+                symbol="2330",
+                event_type="stock_dividend",
+                wei_approval_text="Wei 核准 2026-12-14 2330 配股確認",
+                evidence_sha256=EVIDENCE,
+                actor="m1-c",
+            ),
+            expected_late_record_error="live_corporate_action_confirmation_date_already_closed",
+        )
+        self.setUp()
+        # Ordering B: confirmation first -> concurrent stale snapshot fails with live_snapshot_flow_changed
+        self._run_two_conn_race(
+            record_first=True,
+            run_record_fn=lambda ldg: ldg.record_corporate_action_confirmation(
+                confirmation_id="ca-race-b",
+                account_scope=SCOPE_A,
+                business_date="2026-12-14",
+                symbol="2330",
+                event_type="stock_dividend",
+                wei_approval_text="Wei 核准 2026-12-14 2330 配股確認",
+                evidence_sha256=EVIDENCE,
+                actor="m1-c",
+            ),
+            expected_late_record_error="live_corporate_action_confirmation_date_already_closed",
+        )
+        check_ledger = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+        self.assertEqual(len(check_ledger.list_corporate_action_confirmations(SCOPE_A, "2026-12-14")), 1)
+
+    def test_f3_race_position_alignment_both_orderings(self) -> None:
+        # Ordering A: snapshot first -> concurrent position alignment fails with live_position_alignment_date_already_closed
+        self._seed_bought_position("2330", 1000)
+        self._run_two_conn_race(
+            record_first=False,
+            run_record_fn=lambda ldg: ldg.record_position_alignment(
+                account_scope=SCOPE_A,
+                business_date="2026-12-14",
+                broker_holdings={},
+                actor="m1-c",
+                reason="Wei manual sell 2330",
+                request_id="align-race-a",
+                evidence_sha256=EVIDENCE,
+                wei_approval={"approved_by": "Wei", "verbatim_text": "Wei 核准手動賣出對齊"},
+                alignment_kind="manual_sell",
+                net_proceeds_twd=99_557.0,
+                expected_deltas={"2330": -1000},
+            ),
+            expected_late_record_error="live_position_alignment_date_already_closed",
+        )
+        self.setUp()
+        self._seed_bought_position("2330", 1000)
+        # Ordering B: position alignment first -> concurrent stale snapshot fails with live_snapshot_flow_changed
+        self._run_two_conn_race(
+            record_first=True,
+            run_record_fn=lambda ldg: ldg.record_position_alignment(
+                account_scope=SCOPE_A,
+                business_date="2026-12-14",
+                broker_holdings={},
+                actor="m1-c",
+                reason="Wei manual sell 2330",
+                request_id="align-race-b",
+                evidence_sha256=EVIDENCE,
+                wei_approval={"approved_by": "Wei", "verbatim_text": "Wei 核准手動賣出對齊"},
+                alignment_kind="manual_sell",
+                net_proceeds_twd=99_557.0,
+                expected_deltas={"2330": -1000},
+            ),
+            expected_late_record_error="live_position_alignment_date_already_closed",
+        )
+        check_ledger = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+        self.assertEqual(len(check_ledger.list_position_alignments(SCOPE_A, "2026-12-14")), 1)
 
     def _connect(self):
         return psycopg.connect(self.dsn)
@@ -409,9 +669,18 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0]["symbol"], "2330")
 
-        # Close Day 1.
+        # Close Day 1 passing all 5 F3 invariants (deposit, cash_dividend, commission_rebate, confirmation, alignment).
         snap = _snapshot(SCOPE_A, "2026-12-14", 103_034.0, net_flow=100_000.0)
-        ledger.append_snapshot(snap)
+        # Stale digest / missing expected dividend MUST fail closed before passing exact invariants!
+        with self.assertRaisesRegex(RuntimeError, "live_snapshot_flow_changed"):
+            ledger.append_snapshot(snap)
+        ledger.append_snapshot(
+            snap,
+            expected_cash_dividends=2_500.0,
+            expected_commission_rebates=534.0,
+            expected_corporate_action_confirmations_digest=corporate_action_confirmations_digest(listed),
+            expected_position_alignments_digest=position_alignments_digest([]),
+        )
 
         # R5: cash_dividend, commission_rebate, AND corporate action confirmation on closed 2026-12-14 MUST be refused!
         for kind in ("cash_dividend", "commission_rebate"):

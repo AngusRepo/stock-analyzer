@@ -25,8 +25,8 @@
   },
   "totals": {
     "domains": 7,
-    "total_tables": 367,
-    "single_writer_tables": 190,
+    "total_tables": 368,
+    "single_writer_tables": 191,
     "multi_writer_tables": 125,
     "trigger_only_tables": 1,
     "unwritten_tables": 51
@@ -117,8 +117,8 @@
       "owner_matrix_csv": "scripts/cloudsql/owner_matrix_research.csv"
     },
     "execution": {
-      "total_tables": 12,
-      "single_writer_tables": 9,
+      "total_tables": 13,
+      "single_writer_tables": 10,
       "multi_writer_tables": 3,
       "trigger_only_tables": 0,
       "unwritten_tables": 0,
@@ -3849,6 +3849,7 @@
       "multi_writer_pattern": "cross_path:controller_client+controller_direct_rest+controller_proxy+node_runner+worker_binding",
       "writer_files": [
         "ml-controller/services/finlab_canonical_materializer.py",
+        "ml-controller/services/live_intake_alerts.py",
         "ml-controller/services/modal_app_inventory.py",
         "ml-controller/services/pipeline_prediction_recovery.py",
         "ml-controller/services/r33_serving_inputs.py",

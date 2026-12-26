@@ -578,11 +578,12 @@ def test_cumulative_buy_cap_blocks_excess_buy_without_shrinking_and_still_allows
         auth=auth,
         broker=broker,
     )
-    assert out["relayed"] == ["paper_orders:2", "paper_orders:4"]
+    # Sell orders are prioritized before buy orders so slow buys never starve a stop-loss sell.
+    assert out["relayed"] == ["paper_orders:4", "paper_orders:2"]
     assert out["blocked"] == ["paper_orders:3"]
     assert "trial_cumulative_buy_cap_exceeded" in repo.get("paper_orders:3")["status_reason"]
-    assert [c["intent"]["symbol"] for c in gw.calls] == ["2317", "2330"]
-    assert [c["intent"]["side"] for c in gw.calls] == ["buy", "sell"]
+    assert [c["intent"]["symbol"] for c in gw.calls] == ["2330", "2317"]
+    assert [c["intent"]["side"] for c in gw.calls] == ["sell", "buy"]
 
 
 def test_max_concurrent_symbols_blocks_third_symbol_but_allows_existing_symbol():
@@ -1236,17 +1237,14 @@ def test_gateway_live_market_builds_trial_packet_and_rejects_expired_buy(monkeyp
     assert sell_packet["approval"]["kind"] == "trial" and sell_sig
 
 
-def test_router_resume_trial_removed_and_gateway_submission_state_hide_approval_values(monkeypatch):
-    """CR r4 F3: HTTP route POST /finlab/execution/resume-trial is removed in PR #914 (returns 404);
-    internal D1SubmissionControl.resume_trial() and gateway submission_state hide approval values."""
+def test_router_resume_trial_hmac_and_gateway_submission_state_hide_approval_values(monkeypatch):
+    """PR #917 re-introduces POST /finlab/execution/resume-trial accepting ONLY Worker HMAC
+    (rejecting forged/raw SHA with 422); gateway submission_state hides approval values."""
     import execution_gateway_app as gw_app
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from routers import finlab as finlab_router
 
-    # F3: HTTP route MUST NOT exist on PR #914 (returns 404).
-    assert not hasattr(finlab_router, "resume_trial_live_route")
-    assert not hasattr(finlab_router, "resume_trial_live")
     app = FastAPI()
     app.include_router(finlab_router.router)
     client = TestClient(app)
@@ -1259,18 +1257,60 @@ def test_router_resume_trial_removed_and_gateway_submission_state_hide_approval_
             "trial_authorization_sha256": "a" * 64,
         },
     )
-    assert resp.status_code == 404
+    assert resp.status_code == 422
 
     auth = _trial_auth(wei_approval_text="SUPER_SECRET_APPROVAL_TEXT")
     sha = trial.trial_authorization_sha256(auth)
-    env = _trial_env(auth)
+    code = trial.trial_authorization_confirmation_code(auth)
+    worker_secret = "dedicated-worker-hmac-secret-test"
+    env = {
+        **_trial_env(auth),
+        "ML_CONTROLLER_SECRET": "controller-service-token-test",
+        "LIVE_TRIAL_RESUME_WORKER_SECRET": worker_secret,
+    }
     now_ref = {"now": _tw(START_DAY, "09:30").astimezone(timezone.utc)}
-    ctrl, _ = _control_db(env, now_ref)
-    opened = ctrl.resume_trial(
-        request_id="internal-trial-1",
-        actor="admin:wei",
-        reason="open trial",
-        trial_authorization_sha256=sha,
+    ctrl, db = _control_db(env, now_ref)
+    ctrl._broker_state_reader = lambda: {"holdings": {}, "open_orders": []}
+    monkeypatch.setattr(finlab_router, "D1SubmissionControl", lambda env=None: ctrl)
+
+    with pytest.raises(HTTPException) as bad:
+        finlab_router.resume_trial_live(b"{bad json", env=env, now=now_ref["now"])
+    assert bad.value.status_code == 422
+
+    # R1 + SA Ruling #1: raw trial_authorization_sha256 over HTTP MUST return 422 with 0 control rows written!
+    rows_before = db.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0]
+    with pytest.raises(HTTPException) as raw_sha_exc:
+        finlab_router.resume_trial_live(
+            json.dumps({
+                "request_id": "router-trial-raw-sha",
+                "actor": "admin:wei",
+                "reason": "raw sha must be forbidden",
+                "trial_authorization_sha256": sha,
+            }).encode(),
+            headers={},
+            env=env,
+            now=now_ref["now"],
+        )
+    assert raw_sha_exc.value.status_code == 422
+    assert db.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows_before
+
+    sig_headers = trial.sign_trial_resume_worker_request(
+        secret=worker_secret,
+        request_id="router-trial-1",
+        confirmation_code=code,
+        timestamp=int(now_ref["now"].timestamp()),
+    )
+    opened = finlab_router.resume_trial_live(
+        json.dumps({
+            "request_id": "router-trial-1",
+            "actor": "admin:wei",
+            "reason": "open trial",
+            "use_deployed_authorization": True,
+            "confirmation_code": code,
+        }).encode(),
+        headers=sig_headers,
+        env=env,
+        now=now_ref["now"],
     )
     assert opened["status"] == OPEN and opened["authorization_kind"] == "trial"
     assert "SUPER_SECRET_APPROVAL_TEXT" not in repr(opened)
@@ -1280,10 +1320,14 @@ def test_router_resume_trial_removed_and_gateway_submission_state_hide_approval_
     monkeypatch.setattr(gw_app, "SERVICE_TOKEN", "unit-tok")
     monkeypatch.setenv("LIVE_TRIAL_ENABLED", "1")
     monkeypatch.setenv("LIVE_TRIAL_AUTHORIZATION_JSON", env["LIVE_TRIAL_AUTHORIZATION_JSON"])
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", auth["gateway_release_sha"])
     monkeypatch.setattr(gw_app.gateway, "submission_control", ctrl)
     state_out = gw_app.submission_state(authorization="Bearer unit-tok")
     assert state_out["live_trial_enabled"] is True
     assert state_out["trial_authorization_present"] is True
+    assert state_out["trial_authorization"]["trial_enabled"] is True
+    assert state_out["trial_authorization"]["release_sha_match"] is True
+    assert state_out["trial_authorization"]["confirmation_code"] == code or state_out["trial_authorization"]["reason"] in {"trial_authorization_not_started", "trial_authorization_expired"}
     assert "SUPER_SECRET_APPROVAL_TEXT" not in repr(state_out)
     assert sha not in repr(state_out)
 

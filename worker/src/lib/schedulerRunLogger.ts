@@ -136,6 +136,8 @@ const TASK_NAMES: Record<string, string> = {
   'data-domain-shadow-backfill': 'Data Domain Shadow Backfill',
   'data-domain-shadow-backfill-next': 'Multi-D1 Sequential Backfill',
   'intraday-check': 'Limit Buy + SL/TP',
+  'live-intake': 'Live Intake (09:00-13:30)',
+  'live-intake-close': 'Live Intake Close (13:35)',
   'intraday-rescore': '出場規則檢查',
   'rescore-10': '出場規則檢查 10:00',
   'rescore-11': '出場規則檢查 11:00',

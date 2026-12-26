@@ -58,6 +58,8 @@
     { "id": "hmm-maintenance", "schedule": "0 6,12 * * *", "task": "hmm-maintenance", "query": "sync=1", "description": "TW 14:00/20:00 bounded HMM maintenance including holidays; dispatch only, no L4 wait" },
     { "id": "intraday-check", "schedule": "* 1-4 * * 1-5", "task": "intraday-check", "description": "TW 09:00-12:59 intraday paper trading heartbeat" },
     { "id": "intraday-check-close-window", "schedule": "0-30 5 * * 1-5", "task": "intraday-check", "description": "TW 13:00-13:30 intraday paper trading heartbeat" },
+    { "id": "live-intake", "schedule": "* 9-13 * * 1-5", "timeZone": "Asia/Taipei", "task": "live-intake", "query": "sync=1", "attemptDeadline": "60s", "desiredState": "PAUSED", "description": "TW Mon-Fri 09:00-13:30 per-minute Live intake submit and reconcile pass (Card #964 W2; 13:31-13:59 skipped; created PAUSED)" },
+    { "id": "live-intake-close", "schedule": "35,37,40 13 * * 1-5", "timeZone": "Asia/Taipei", "task": "live-intake-close", "query": "sync=1", "attemptDeadline": "60s", "desiredState": "PAUSED", "description": "TW Mon-Fri 13:35 post-close Live intake reconcile-only and waiting-buy closure pass with 13:37/13:40 idempotent retries; 0 new orders (Card #964 W2/F1; created PAUSED)" },
     { "id": "rescore-10", "schedule": "0 2-4 * * 1-5", "task": "intraday-rescore", "query": "sync=1", "description": "TW 10:00/11:00/12:00; retain independent rescore slot receipts" },
     { "id": "rescore-1230", "schedule": "30 4 * * 1-5", "task": "intraday-rescore", "query": "sync=1&cron=30%204%20%2A%20%2A%201-5", "description": "TW 12:30 intraday ML re-score" },
     { "id": "eod-exit", "schedule": "20 5 * * 1-5", "task": "eod-exit", "description": "TW 13:20 EOD exit (before the 13:25 end of continuous trading)" },

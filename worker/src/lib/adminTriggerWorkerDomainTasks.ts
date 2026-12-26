@@ -929,12 +929,19 @@ export function buildAdminWorkerDomainTaskMap(
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
       return ensurePremarketEventChain(c.env,twToday())
     },
-    'intraday-check': () => {
+    'intraday-check': async () => {
       const h = (new Date().getUTCHours() + 8) % 24
       const m = new Date().getUTCMinutes()
       const open = h >= 9 && (h < 13 || (h === 13 && m <= 30))
-      if (!open && !c.req.query('force')) return Promise.resolve('SKIPPED: 非台股盤中時段，請加 force=1')
-      return deps.runIntradayCheck()
+      if (!open && !c.req.query('force')) return 'SKIPPED: 非台股盤中時段，請加 force=1'
+      try {
+        return await deps.runIntradayCheck()
+      } finally {
+        // Card #964 W3: independent intraday heartbeat monitor for live-intake (runs even if intraday-check fails; non-fatal).
+        await import('./liveIntakeHeartbeat')
+          .then((mod) => mod.checkLiveIntakeIntradayHeartbeat(c.env))
+          .catch((error) => console.warn('[live-intake-heartbeat] check failed:', error))
+      }
     },
     'eod-exit': () => {
       // AUD-4: the window starts at the manifest's scheduled minute (single owner) and spans 10 minutes.

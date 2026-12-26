@@ -83,6 +83,10 @@ const domainMigrationTransientTables = new Set([
   // Card #755 PR-B: retired debate tables unregistered before PR-C (#756) drops them.
   'debate_ab_log',
   'debate_memory',
+  // Card #964 (W1, execution/0010): execution-DB distributed lease read/written by controller
+  // DomainD1Client(EXECUTION) and Worker liveIntakeHeartbeat via databaseForDataDomain(env,'execution')
+  // so dataDomainRegistry.ts (a native bundle input) stays reuse; register at the next re-pin.
+  'live_intake_lease_v1',
 ])
 const productionSqlFiles = [
   'schema.sql',

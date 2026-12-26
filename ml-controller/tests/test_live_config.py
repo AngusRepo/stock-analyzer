@@ -225,7 +225,10 @@ _ALLOWED = {
         30: "TWSE continuous session close guardrail minute (13:30, never default)",
         1000: "TW board lot size (shares per lot)",
     },
-    "services/live_trial.py": {},
+    "services/live_trial.py": {
+        24: "UI confirmation_code digest prefix length (F5)",
+        300: "Worker HMAC signature timestamp skew bound seconds (F5)",
+    },
     "services/live_intake.py": {
         2: "bounded 1 same-pass re-sign on expired sell packet & 2-decimal ms rounding",
         6: "CR r4 F1(2/3) bounded same-day retry cap for post-reserve rejected / partial-leg sells",

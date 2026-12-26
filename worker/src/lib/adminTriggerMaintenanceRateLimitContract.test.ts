@@ -21,7 +21,7 @@ test('the broader admin trigger bucket remains 100 per hour', () => {
 })
 
 test('minute trading tasks have separate bounded hourly budgets', () => {
-  assert.match(source, /minuteTask = task === 'intraday-check' \|\| task === 'paired-native-execution'/)
+  assert.match(source, /minuteTask = task === 'intraday-check' \|\| task === 'live-intake' \|\| task === 'paired-native-execution'/)
   assert.match(source, /minuteTask \? `admin-minute:\$\{task\}` : 'admin'/)
   assert.match(source, /minuteTask \? 90 : 100/)
 })

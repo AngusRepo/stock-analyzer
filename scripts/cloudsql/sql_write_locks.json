@@ -45,7 +45,7 @@
         "PIPELINE_BATCH_PROGRESS_LOCK_PG_SQL",
         "PIPELINE_BATCH_PROGRESS_GUARD_FOR_SHARE_PG_SQL"
       ],
-      "rationale": "Card #956 956-b3 (SPEC #2-#4): recordPipelineBatchProgress inspects parent (business_date, 'pipeline_execution') row before upserting batch progress; shares per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) + FOR SHARE guard with pipelineL3SealAcceptance.ts (956-b3), pipelineStageLease.ts (956-batch1 PR #904), and pipelineProgress.ts (956-b4)."
+      "rationale": "Card #956 956-b3 (SPEC #2-#4): recordPipelineBatchProgress inspects parent (business_date, 'pipeline_execution') row before upserting batch progress; shares per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) + FOR SHARE guard with pipelineL3SealAcceptance.ts (956-b3) and future pipelineProgress.ts (956-b4). Concurrent pipelineStageLease.ts (PR #904) does not take this advisory lock and serializes via row-level locks on the same (business_date, 'pipeline_execution') row."
     },
     {
       "file": "worker/src/lib/pipelineL3SealAcceptance.ts",

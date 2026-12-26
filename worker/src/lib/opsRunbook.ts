@@ -204,16 +204,19 @@ export function buildOpsRunbook(): OpsRunbookReport {
   }
 }
 
-// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants for storage page/dead-tuple audit
-// (D1 runtime untouched). Preserves exact result column names (`page_count`, `freelist_count`)
-// consumed by `firstNumber()` in `buildOpsResourceAudit()`.
-export const OPS_RUNBOOK_PG_SQL = {
+// Card #956 (P3 ops 956-b3 r2): Explicit legacy-D1-only exemption metadata (D1 runtime untouched).
+// `PRAGMA page_count` and `PRAGMA freelist_count` ONLY inspect the frozen legacy D1 database via
+// `optionalLegacyDatabase(env)` and return null once the legacy binding is removed. They MUST NOT
+// be translated to PG (`n_dead_tup / relpages` mixes tuple and page units and would false-alarm).
+export const OPS_RUNBOOK_LEGACY_D1_EXEMPT_SQL = {
   readDatabasePageCount: {
     statementKey: 'system_meta:read:56376e883ee0a16e',
-    pgSql: `SELECT (pg_database_size(current_database()) / NULLIF(current_setting('block_size')::bigint, 0))::bigint AS page_count`,
+    status: 'legacy_d1_only_exempt',
+    reason: 'Frozen legacy D1 bloat probe via optionalLegacyDatabase(env); returns null once legacy binding is removed (no PG equivalent).',
   },
   readDatabaseFreelistCount: {
     statementKey: 'system_meta:read:08ec8984e7e5f0b3',
-    pgSql: `SELECT COALESCE(SUM(n_dead_tup), 0)::bigint AS freelist_count FROM pg_stat_user_tables`,
+    status: 'legacy_d1_only_exempt',
+    reason: 'Frozen legacy D1 freelist probe via optionalLegacyDatabase(env); returns null once legacy binding is removed (no PG equivalent).',
   },
 } as const

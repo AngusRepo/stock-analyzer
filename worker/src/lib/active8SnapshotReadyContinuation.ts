@@ -401,8 +401,11 @@ export function buildFindActive8SnapshotChildTicketsPgSql(hasTicketIdentity: boo
  WHERE task = 'active8-oof-daily'
    AND business_date = $1
    AND ticket_kind = 'logical_child'
-   AND sv_compat.json_valid(metadata_json)
-   AND metadata_json::jsonb @> jsonb_build_object('origin', $2::text, 'active8_callback_run_id', $3::text)${identityClause}
+   AND CASE
+         WHEN sv_compat.json_valid(metadata_json)
+         THEN metadata_json::jsonb @> jsonb_build_object('origin', $2::text, 'active8_callback_run_id', $3::text)
+         ELSE FALSE
+       END${identityClause}
  ORDER BY legacy_rowid ASC
  LIMIT 2`
 }
@@ -456,8 +459,11 @@ export const ACTIVE8_SNAPSHOT_READY_CONTINUATION_PG_SQL = {
    AND business_date = $1
    AND ticket_kind = 'logical_child'
    AND status = 'triggered'
-   AND sv_compat.json_valid(metadata_json)
-   AND metadata_json::jsonb @> jsonb_build_object('origin', $2::text, 'active8_callback_run_id', $3::text)
+   AND CASE
+         WHEN sv_compat.json_valid(metadata_json)
+         THEN metadata_json::jsonb @> jsonb_build_object('origin', $2::text, 'active8_callback_run_id', $3::text)
+         ELSE FALSE
+       END
  ORDER BY updated_at DESC NULLS LAST, legacy_rowid ASC
  LIMIT 2`,
   },

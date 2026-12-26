@@ -1061,7 +1061,7 @@ export function buildFundamentalAnchorEligibilityPgSql(cutoffDate: string): stri
          AND newer.source = canonical_fundamental_features.source
          AND newer.available_date < '${cutoffDate}'
          AND newer.as_of_date < '${cutoffDate}'
-       ORDER BY newer.available_date DESC NULLS LAST, newer.legacy_rowid ASC
+       ORDER BY newer.available_date DESC
        LIMIT 1 OFFSET 179
     )`
 }
@@ -1069,7 +1069,7 @@ export function buildFundamentalAnchorEligibilityPgSql(cutoffDate: string): stri
 export function buildFundamentalAnchorScanEligibilityPgSql(cutoffDate: string): string {
   if (!PG_DATE_RE.test(cutoffDate)) throw new Error('retention_cutoff_invalid')
   return `canonical_fundamental_features.as_of_date < '${cutoffDate}'
-    AND canonical_fundamental_features.available_date < (
+    AND canonical_fundamental_features.legacy_rowid IN (
       WITH RECURSIVE fundamental_stocks(stock_id) AS (
         SELECT MIN(first_s.stock_id) FROM market.canonical_fundamental_features AS first_s
         UNION ALL
@@ -1096,14 +1096,17 @@ export function buildFundamentalAnchorScanEligibilityPgSql(cutoffDate: string): 
            WHERE newer.stock_id = p.stock_id
              AND newer.source = p.source
              AND newer.available_date < '${cutoffDate}' AND newer.as_of_date < '${cutoffDate}'
-           ORDER BY newer.available_date DESC NULLS LAST, newer.legacy_rowid ASC LIMIT 1 OFFSET 179
+           ORDER BY newer.available_date DESC LIMIT 1 OFFSET 179
         ) AS oldest_protected_date
         FROM fundamental_pairs AS p
         WHERE p.stock_id IS NOT NULL AND p.source IS NOT NULL
       )
-      SELECT oldest_protected_date FROM fundamental_anchors
-       WHERE fundamental_anchors.stock_id = canonical_fundamental_features.stock_id
-         AND fundamental_anchors.source = canonical_fundamental_features.source
+      SELECT c.legacy_rowid
+        FROM fundamental_anchors AS a
+        JOIN market.canonical_fundamental_features AS c
+          ON c.stock_id = a.stock_id
+         AND c.source = a.source
+         AND c.available_date < a.oldest_protected_date
     )`
 }
 

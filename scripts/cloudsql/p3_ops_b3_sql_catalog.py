@@ -98,6 +98,90 @@ class OpsB3DualSql:
     pg_sql: str
 
 
+@dataclass(frozen=True)
+class OpsB3NonPgSql:
+    statement_key: str
+    file: str
+    export_const: str
+    entry_name: str
+    status: str          # "design_change_required" | "legacy_d1_only_exempt"
+    reason: str
+    replacement: str | None = None
+
+
+_TS_NON_PG_SQL_EXPORT_RE = re.compile(
+    r"export\s+const\s+([A-Z0-9_]+(?:_EXEMPT|_DESIGN_CHANGE)_SQL)\s*=\s*\{([\s\S]*?)\n\}\s*as\s+const",
+)
+_TS_NON_PG_ENTRY_RE = re.compile(
+    r"^\s{2}([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\{([\s\S]*?)\n\s{2}\}",
+    re.MULTILINE,
+)
+
+
+def load_ops_b3_non_pg_sql(repo_root: Path = REPO_ROOT) -> dict[str, OpsB3NonPgSql]:
+    """Extract explicitly exempted legacy-D1-only and design_change_required statements
+    (zero fake PG SQL allowed)."""
+    out: dict[str, OpsB3NonPgSql] = {}
+    for rel in OPS_B3_FILES:
+        if not rel.endswith(".ts"):
+            continue
+        txt = (repo_root / rel).read_text(encoding="utf-8-sig")
+        for block_m in _TS_NON_PG_SQL_EXPORT_RE.finditer(txt):
+            export_const = block_m.group(1)
+            body = block_m.group(2)
+            for entry_m in _TS_NON_PG_ENTRY_RE.finditer(body):
+                entry_name = entry_m.group(1)
+                entry_body = entry_m.group(2)
+                if re.search(r"\bpgSql\s*:", entry_body):
+                    raise ValueError(
+                        f"Non-PG entry `{export_const}.{entry_name}` in `{rel}` MUST NOT define fake pgSql"
+                    )
+                kv = dict(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*'([^']*)'", entry_body))
+                stmt_key = kv["statementKey"]
+                if stmt_key in out:
+                    raise ValueError(f"Duplicate non-PG statement_key `{stmt_key}` in `{rel}`")
+                out[stmt_key] = OpsB3NonPgSql(
+                    statement_key=stmt_key,
+                    file=rel,
+                    export_const=export_const,
+                    entry_name=entry_name,
+                    status=kv["status"],
+                    reason=kv["reason"],
+                    replacement=kv.get("replacement"),
+                )
+    return out
+
+
+def load_ops_b3_restore_schema_map(repo_root: Path = REPO_ROOT) -> dict[str, str]:
+    """Resolve ALL 47 archive tables through `resolveRetentionRestoreSchemaSql(domain, table)`
+    directly from live `worker/src/lib/retentionHotWindowDrain.ts`."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise RuntimeError("`node` is required to load PG_RETENTION_RESTORE_SCHEMA_BODY_BY_TABLE")
+    hot_drain_path = (repo_root / "worker/src/lib/retentionHotWindowDrain.ts").resolve()
+    eval_code = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const mod = require('node:module');
+const src = fs.readFileSync({json.dumps(str(hot_drain_path))}, 'utf8');
+const start = src.indexOf('export const PG_RETENTION_RESTORE_SCHEMA_BODY_BY_TABLE');
+const slice = src.slice(start).replace(/\\bexport\\s+/g, '');
+const js = mod.stripTypeScriptTypes(slice, {{ mode: 'strip' }}) + '\\nmodule.exports = {{ PG_RETENTION_RESTORE_SCHEMA_BODY_BY_TABLE, resolveRetentionRestoreSchemaSql }};';
+const sb = {{ module: {{ exports: {{}} }}, Error }};
+vm.runInNewContext(js, sb);
+const out = {{}};
+for (const key of Object.keys(sb.module.exports.PG_RETENTION_RESTORE_SCHEMA_BODY_BY_TABLE)) {{
+  const [dom, tbl] = key.split('.');
+  out[key] = sb.module.exports.resolveRetentionRestoreSchemaSql(dom, tbl);
+}}
+process.stdout.write(JSON.stringify(out));
+"""
+    proc = subprocess.run([node_bin, "-e", eval_code], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to load restore schema map: {proc.stderr}")
+    return json.loads(proc.stdout)
+
+
 _TS_PG_SQL_EXPORT_RE = re.compile(
     r"export\s+const\s+([A-Z0-9_]+_PG_SQL)\s*=\s*\{([\s\S]*?)\n\}\s*as\s+const",
 )
@@ -946,18 +1030,23 @@ def load_all_ops_b3_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, OpsB3Dual
 
 if __name__ == "__main__":
     cat = load_all_ops_b3_dual_sql()
+    non_pg = load_ops_b3_non_pg_sql()
     locks = load_ops_b3_lock_sql()
     guards = load_ops_b3_guard_lock_sql()
+    restore_map = load_ops_b3_restore_schema_map()
     unique_keys = {s.statement_key for s in cat.values()}
     print(
         json.dumps(
             {
                 "files": len(OPS_B3_FILES),
                 "excluded_new_grant_files": list(OPS_B3_EXCLUDED_NEW_GRANT_FILES),
-                "unique_statement_keys": len(unique_keys),
+                "unique_pg_statement_keys": len(unique_keys),
+                "non_pg_statement_keys": len(non_pg),
+                "total_accounted_statement_keys": len(unique_keys | set(non_pg.keys())),
                 "total_cases": len(cat),
                 "lock_pairs": len(locks),
                 "guard_row_locks": len(guards),
+                "restore_schema_tables": len(restore_map),
             },
             indent=2,
         )

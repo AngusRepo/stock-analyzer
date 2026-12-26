@@ -71,11 +71,13 @@ export async function acceptEveningRootL3Wait(
 }
 
 // Card #956 (P3 ops 956-b3): Additive PG-native SQL & concurrency lock contract (D1 runtime untouched).
-// Shared writers across batches on `ops.pipeline_stage_runs` `stage='pipeline_execution'` per `business_date`:
+// Shared advisory-lock writers on `ops:pipeline_execution_stage:<business_date>`:
 //   - worker/src/lib/pipelineBatchProgress.ts (956-b3): recordPipelineBatchProgress
 //   - worker/src/lib/pipelineL3SealAcceptance.ts (956-b3): acceptPipelineL3Seal, acceptEveningRootL3Wait
-//   - worker/src/lib/pipelineStageLease.ts (956-batch1 / PR #904): pipeline_execution lease transitions
-//   - worker/src/lib/pipelineProgress.ts (956-b4): pipeline progress stage writes
+//   - worker/src/lib/pipelineProgress.ts (956-b4): coordinate on same advisory lock when migrated
+// Note: worker/src/lib/pipelineStageLease.ts (956-batch1 / PR #904) does NOT acquire this advisory
+// lock; concurrent access against `pipeline_execution` serializes via row-level locks on the same
+// `(business_date, 'pipeline_execution')` row.
 // Every PG transaction executing `acceptPipelineL3Seal` or `acceptEveningRootL3Wait` MUST run as
 // standalone statements BEFORE the UPDATE:
 //   1. `PIPELINE_L3_SEAL_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)

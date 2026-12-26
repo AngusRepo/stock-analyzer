@@ -485,8 +485,11 @@ const RELEASE_VERIFIED_AT_PG = `(
     FROM ops.data_retention_run_items AS i
    WHERE i.status = 'success'
      AND i.deleted_rows = a.row_count
-     AND sv_compat.json_valid(i.evidence_json)
-     AND i.evidence_json::jsonb @> jsonb_build_object('artifact_id', a.artifact_id, 'checksum', a.checksum)
+     AND CASE
+           WHEN sv_compat.json_valid(i.evidence_json)
+           THEN i.evidence_json::jsonb @> jsonb_build_object('artifact_id', a.artifact_id, 'checksum', a.checksum)
+           ELSE FALSE
+         END
 )`
 const MANIFEST_COLUMNS_PG = `a.artifact_id, a.domain, a.business_date, a.producer_run_id, a.canonical_run_id, a.r2_key, a.checksum,
        a.schema_version, a.row_count, a.byte_size, a.retain_until, a.metadata_json, ${RELEASE_VERIFIED_AT_PG} AS release_verified_at`
@@ -583,11 +586,14 @@ VALUES (
      WHERE prev.retention_class = 'superseded_run'
        AND prev.status = 'ready'
        AND prev.payload_deleted_at IS NULL
-       AND sv_compat.json_valid(prev.metadata_json)
-       AND prev.metadata_json::jsonb @> jsonb_build_object(
-         'superseded_by', $1::text,
-         'superseded_reason', '${RETENTION_COLD_RESTAMP_SCHEMA}'
-       )
+       AND CASE
+             WHEN sv_compat.json_valid(prev.metadata_json)
+             THEN prev.metadata_json::jsonb @> jsonb_build_object(
+               'superseded_by', $1::text,
+               'superseded_reason', '${RETENTION_COLD_RESTAMP_SCHEMA}'
+             )
+             ELSE FALSE
+           END
   ) = 1 THEN 'ready' ELSE 'superseded_chunk_not_retired' END,
   $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, 0, 0, $13, $14,
   to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')

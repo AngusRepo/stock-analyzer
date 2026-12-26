@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import sys
 import unittest
 from collections import Counter
@@ -53,6 +54,8 @@ from p3_ops_b3_sql_catalog import (  # noqa: E402
     load_all_ops_b3_dual_sql,
     load_ops_b3_guard_lock_sql,
     load_ops_b3_lock_sql,
+    load_ops_b3_non_pg_sql,
+    load_ops_b3_restore_schema_map,
 )
 from pg_native_parity import verify_parity_sha_lockfile  # noqa: E402
 import test_p3_ops_b3_parity_live as live_mod  # noqa: E402
@@ -87,8 +90,11 @@ def _max_pg_placeholder(pg_sql: str) -> int:
 _SYSTEM_META_SCHEMA_PARAM_KEYS: frozenset[str] = frozenset(
     {
         "system_meta:read:706685f2288ccb2e",
-        "system_meta:read:ea8df28197d9b3b4",
     }
+)
+_UNGUARDED_JSON_VALID_AND_CAST_RE = re.compile(
+    r"sv_compat\.json_valid\s*\(([^)]+)\)\s+AND\s+(?:sv_compat\.json_valid\s*\([^)]+\)\s+AND\s+)?(?:EXISTS\s*\([\s\S]{0,160})?[A-Za-z_][A-Za-z0-9_.]*::jsonb\b",
+    re.IGNORECASE,
 )
 
 
@@ -146,6 +152,11 @@ def audit_pair_structural_parity(spec: OpsB3DualSql) -> list[str]:
     if "_archive_bound" in pg_stripped and "IS NULL THEN NULL" not in pg_stripped:
         errors.append("missing_null_propagating_min_guard_for_archive_bound")
 
+    # 9. Malformed JSON guard (CR r1 Merge-Prep #2): `sv_compat.json_valid(x) AND x::jsonb` does NOT
+    #    guarantee short-circuit evaluation in PG; MUST wrap in `CASE WHEN sv_compat.json_valid(x) THEN ...`.
+    if _UNGUARDED_JSON_VALID_AND_CAST_RE.search(pg_stripped):
+        errors.append("unguarded_json_valid_and_jsonb_cast_must_use_case_when")
+
     return errors
 
 
@@ -153,6 +164,8 @@ class TestP3OpsB3CoverageOffline(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.catalog = load_all_ops_b3_dual_sql(REPO_ROOT)
+        cls.non_pg = load_ops_b3_non_pg_sql(REPO_ROOT)
+        cls.restore_schemas = load_ops_b3_restore_schema_map(REPO_ROOT)
         cls.locks = load_ops_b3_lock_sql(REPO_ROOT)
         cls.guards = load_ops_b3_guard_lock_sql(REPO_ROOT)
         cls.inventory = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8"))
@@ -165,8 +178,19 @@ class TestP3OpsB3CoverageOffline(unittest.TestCase):
             if s["file"] in b3_file_set
         }
         cat_keys = {spec.statement_key for spec in self.catalog.values()}
+        non_pg_keys = set(self.non_pg.keys())
+        self.assertEqual(cat_keys & non_pg_keys, set(), f"Overlap between PG and non-PG keys: {cat_keys & non_pg_keys}")
         self.assertEqual(len(inv_keys), 96, f"Expected 96 inventory keys across 26 reuse files, got {len(inv_keys)}")
-        self.assertEqual(cat_keys, inv_keys, f"Missing={inv_keys - cat_keys}, Extra={cat_keys - inv_keys}")
+        self.assertEqual(len(cat_keys), 93, f"Expected 93 PG-translated inventory keys, got {len(cat_keys)}")
+        self.assertEqual(
+            {k: v.status for k, v in self.non_pg.items()},
+            {
+                "system_meta:read:ea8df28197d9b3b4": "design_change_required",
+                "system_meta:read:56376e883ee0a16e": "legacy_d1_only_exempt",
+                "system_meta:read:08ec8984e7e5f0b3": "legacy_d1_only_exempt",
+            },
+        )
+        self.assertEqual(cat_keys | non_pg_keys, inv_keys, f"Missing={inv_keys - (cat_keys | non_pg_keys)}, Extra={(cat_keys | non_pg_keys) - inv_keys}")
         self.assertEqual(
             live_mod.COVERED_CASE_KEYS,
             set(self.catalog.keys()),
@@ -266,6 +290,18 @@ class TestP3OpsB3CoverageOffline(unittest.TestCase):
             any("missing_null_propagating_min_guard_for_archive_bound" in e for e in audit_pair_structural_parity(mut_least))
         )
 
+        # Mutation 5: unguarded `sv_compat.json_valid(x) AND x::jsonb` (CR r1 Merge-Prep #2)
+        mut_json_and = OpsB3DualSql(
+            **{
+                **sample.__dict__,
+                "d1_sql": "SELECT 1 FROM run_artifacts WHERE artifact_id = ?",
+                "pg_sql": "SELECT 1 FROM ops.run_artifacts WHERE artifact_id = $1 AND sv_compat.json_valid(metadata_json) AND metadata_json::jsonb @> '{}'::jsonb",
+            }
+        )
+        self.assertTrue(
+            any("unguarded_json_valid_and_jsonb_cast_must_use_case_when" in e for e in audit_pair_structural_parity(mut_json_and))
+        )
+
     def test_07_live_verified_sha_lockfile_matches_100pct(self) -> None:
         self.assertTrue(
             P3_OPS_B3_SHA_LOCK_PATH.is_file(),
@@ -279,6 +315,39 @@ class TestP3OpsB3CoverageOffline(unittest.TestCase):
             entries[f"guard:{g_name}"] = ("", g_sql)
         diffs = verify_parity_sha_lockfile(P3_OPS_B3_SHA_LOCK_PATH, entries)
         self.assertEqual(diffs, [], f"SHA-256 lockfile drift detected (re-run live PG16 parity!): {diffs}")
+
+    def test_08_f1_restore_schema_map_matches_domain_schemas_and_p1_join_rewrite(self) -> None:
+        # F1: Every entry in PG_RETENTION_RESTORE_SCHEMA_SQL_BY_TABLE matches exact SQLite replay
+        # of worker/domain-schemas/<domain>.sql (unqualified CREATE TABLE, PRIMARY KEY & NOT NULL intact).
+        self.assertEqual(len(self.restore_schemas), 47, f"Expected all 47 archive tables, got {len(self.restore_schemas)}")
+        scons: dict[str, sqlite3.Connection] = {}
+        try:
+            for key, ddl in sorted(self.restore_schemas.items()):
+                dom, tbl = key.split(".", 1)
+                if dom not in scons:
+                    c = sqlite3.connect(":memory:")
+                    c.executescript((REPO_ROOT / "worker" / "domain-schemas" / f"{dom}.sql").read_text(encoding="utf-8"))
+                    scons[dom] = c
+                row = scons[dom].execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+                ).fetchone()
+                self.assertIsNotNone(row, f"Table {key} missing from worker/domain-schemas/{dom}.sql")
+                self.assertEqual(ddl, row[0], f"Restore schema DDL drift for {key} vs worker/domain-schemas/{dom}.sql")
+                self.assertRegex(
+                    ddl,
+                    rf"^CREATE\s+TABLE\s+{re.escape(tbl)}\s*\(",
+                    f"Restore schema DDL for {key} must use unqualified table name",
+                )
+        finally:
+            for c in scons.values():
+                c.close()
+
+        # P1: Fundamental anchor scan uses set-based `legacy_rowid IN (WITH RECURSIVE ... JOIN)` (Fix A),
+        # never correlated `available_date < (SELECT oldest_protected_date FROM fundamental_anchors ...)`.
+        fund_pg = self.catalog["multi_domain:read:e963dd1121f4c000::canonical_fundamental_features"].pg_sql
+        self.assertIn("canonical_fundamental_features.legacy_rowid IN (", fund_pg)
+        self.assertIn("JOIN market.canonical_fundamental_features AS c", fund_pg)
+        self.assertNotIn("SELECT oldest_protected_date FROM fundamental_anchors", fund_pg)
 
 
 if __name__ == "__main__":

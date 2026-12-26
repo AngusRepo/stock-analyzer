@@ -368,7 +368,6 @@ export interface UpdateQueueMsg {
     | 'finlab_sequence_refresh'
     | 'strategy_learning_materialize'
     | 'strategy_decision_prefill'
-    | 'meta_learning_shadow_closure'
     | 's12_replay_backfill_chunk'
     | 'ga_optimizer_shadow_closure'
     | 's12_research_recovery'

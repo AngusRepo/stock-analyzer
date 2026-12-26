@@ -49,6 +49,7 @@ import {
   getTradingConfig,
   resolveSltpForRegime,
   type ExecutionQuoteMaxAgeMs,
+  type ResolvedExecutionQuoteMaxAgeMs,
   type TradingConfig,
 } from './tradingConfig'
 import { assessOr15VwapHolding } from './or15VwapHolding'
@@ -231,7 +232,7 @@ function resolveExitSellFill(
  * #710 T1 / PAPER-EXEC-FILL-GAP E3: exit never waits on an invalid trading:config.position.executionQuoteMaxAgeMs;
  * fall back to the full EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT bundle (book / l5Board / l5OddLot / signal together).
  */
-export function resolveExitExecutionQuoteMaxAgeMs(cfg: Pick<TradingConfig, 'position'>): ExecutionQuoteMaxAgeMs {
+export function resolveExitExecutionQuoteMaxAgeMs(cfg: Pick<TradingConfig, 'position'>): ResolvedExecutionQuoteMaxAgeMs {
   try {
     return executionQuoteMaxAgeMs(cfg)
   } catch (error) {
@@ -274,6 +275,9 @@ function buildSellShadowSnapshots(
             sessionEpoch: quote.sessionEpoch ?? null,
             confirmationMode: quote.confirmationMode ?? null,
             streamHeartbeatAgeMs: quote.streamHeartbeatAgeMs ?? null,
+            oddLotConnectionAlive: quote.oddLotConnectionAlive ?? null,
+            boardTradePrice: quote.boardTradePrice ?? null,
+            boardTradeSourceTime: quote.boardTradeSourceTime ?? null,
             timingReceipt: quote.timingReceipt,
           }]
         : [],
@@ -311,7 +315,7 @@ export function resolvePositionExitSellFill(
   const unfilled: Array<{ lot_type: 'board_lot' | 'odd_lot'; shares: number; reason: string; limit_price?: number; snapshot?: AuthoritativeExecutionSnapshot }> = []
   for (const leg of legs) {
     const quote = leg.lotType === 'odd_lot' ? books.oddLot : books.boardLot
-    if (!quote || quote.lotType !== leg.lotType) {
+    if (!quote || quote.lotType !== leg.lotType || quote.bookUsable === false) {
       unfilled.push({
         lot_type: leg.lotType,
         shares: leg.shares,
@@ -365,6 +369,9 @@ export function resolvePositionExitSellFill(
         sessionEpoch: quote.sessionEpoch ?? null,
         confirmationMode: quote.confirmationMode ?? null,
         streamHeartbeatAgeMs: quote.streamHeartbeatAgeMs ?? null,
+        oddLotConnectionAlive: quote.oddLotConnectionAlive ?? null,
+        boardTradePrice: quote.boardTradePrice ?? null,
+        boardTradeSourceTime: quote.boardTradeSourceTime ?? null,
         timingReceipt: quote.timingReceipt,
       }],
     })
@@ -607,7 +614,13 @@ export function buildExitIntentKey(input: {
 async function fetchFreshPositionExitBooks(
   symbol: string,
   shares: number,
-  env: { SHIOAJI_PROXY_URL?: string; PROXY_SERVICE_TOKEN?: string },
+  env: {
+    SHIOAJI_PROXY_URL?: string
+    PROXY_SERVICE_TOKEN?: string
+    oddLotBookMaxAgeMs?: number
+    oddLotConnectionAliveMaxAgeMs?: number
+    oddLotStaleBoardPriceMaxTicks?: number
+  },
 ): Promise<{ boardLot: IntradayOHLC | null; oddLot: IntradayOHLC | null }> {
   const normalizedShares = Math.max(0, Math.floor(Number(shares)))
   const [boardLotMap, oddLotMap] = await Promise.all([
@@ -1287,20 +1300,25 @@ export async function pollIntradayStopLoss(
     const seen = holdingQuoteDiagnostics.get(symbol) ?? []
     if (!seen.includes(diagnostic) && seen.length < 8) holdingQuoteDiagnostics.set(symbol, [...seen, diagnostic])
   }
-  const quoteEnv = {
-    SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
-    PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
-    requireBrokerQuote: true,
-    onOrderbookDiagnostic: noteHoldingQuoteDiagnostic,
-    onMonitoringQuoteDiagnostic: noteHoldingQuoteDiagnostic,
-  }
-  // PAPER-EXEC-FILL-GAP E3 / #710 T1: one owner with the entry path. An exit never waits on a config error: an invalid
-  // KV value (rejected at write by validateTradingConfig) falls back to the full default bundle and is logged.
+  // PAPER-EXEC-FILL-GAP E3 / #710 T1 / board#816: one owner with the entry path. An exit never waits on a config error:
+  // an invalid KV value (rejected at write by validateTradingConfig) falls back to the full default bundle and is logged.
   const executionQuoteAges = resolveExitExecutionQuoteMaxAgeMs(cfg)
   const executionMaxAgeMs = executionQuoteAges.book
   const exitSourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = {
     boardLot: executionQuoteAges.l5Board,
     oddLot: executionQuoteAges.l5OddLot,
+    oddLotConnectionAlive: executionQuoteAges.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: executionQuoteAges.oddLotStaleBoardPriceMaxTicks,
+  }
+  const quoteEnv = {
+    SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
+    PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
+    requireBrokerQuote: true,
+    oddLotBookMaxAgeMs: executionQuoteAges.l5OddLot,
+    oddLotConnectionAliveMaxAgeMs: executionQuoteAges.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: executionQuoteAges.oddLotStaleBoardPriceMaxTicks,
+    onOrderbookDiagnostic: noteHoldingQuoteDiagnostic,
+    onMonitoringQuoteDiagnostic: noteHoldingQuoteDiagnostic,
   }
   const [boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
     batchGetIntradayOHLC(boardLotSymbols, { ...quoteEnv, marketDataLotType: 'board_lot' }),
@@ -1334,7 +1352,15 @@ export async function pollIntradayStopLoss(
   const confirmedHaltedMap = intradayHaltedResult.halted
   const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
   const haltedQuotePositions = rawMissingQuotePositions.filter((pos: any) => confirmedHaltedSymbols.has(String(pos.symbol)))
-  const missingQuotePositions = rawMissingQuotePositions.filter((pos: any) => !confirmedHaltedSymbols.has(String(pos.symbol)))
+  // board#816 CR r3 F1: dead-connection read-only quotes (connectionAlive === false) stay in quoteMap so
+  // stop-loss / TP / P9 / NAV still evaluate with the last same-day board trade price, while ALSO counting
+  // as missingQuotePositions so status='partial', missing_symbols, and holding_authoritative_market_data_unavailable
+  // accurately surface the disconnect. Confirmed halted holdings (Card #208) remain excluded.
+  const missingQuotePositions = positions.filter((pos: any) => {
+    const quote = quoteMap.get(pos.symbol)
+    if (!quote) return !confirmedHaltedSymbols.has(String(pos.symbol))
+    return quote.connectionAlive === false
+  })
   if (haltedQuotePositions.length > 0) {
     await Promise.all(haltedQuotePositions.map((pos: any) => recordHaltedHoldingNoOrderEventOnce(env, {
       tradeDate: intradayToday,
@@ -1345,7 +1371,11 @@ export async function pollIntradayStopLoss(
     })))
   }
   const effectivePriceMap = new Map<string, number>()
-  for (const [symbol, quote] of quoteMap) effectivePriceMap.set(symbol, Number(quote.last))
+  for (const [symbol, quote] of quoteMap) {
+    if (Number.isFinite(quote.last) && quote.last > 0) {
+      effectivePriceMap.set(symbol, Number(quote.last))
+    }
+  }
   for (const [symbol, record] of confirmedHaltedMap) effectivePriceMap.set(symbol, record.last_close)
   // Card #208 (r2 F2 / SPEC Appendix #12): on a resumption day when the holding has no live quote yet
   // and no previous-session close because it was halted yesterday, mark at prior halted last close
@@ -1411,6 +1441,9 @@ export async function pollIntradayStopLoss(
     })
   }
   const atrMap = await batchGetAtrByDomain(env, symbols)
+  // Early-return ONLY when NO position has a usable price at all (do not short-circuit when positions
+  // have dead-connection read-only prices, confirmed halted last closes, or resume-day valuation marks,
+  // so stop-loss / TP / P9 evaluation still runs).
   if (effectivePriceMap.size === 0) {
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
@@ -2023,11 +2056,15 @@ export async function pollIntradayStopLoss(
     console.warn(`[Intraday] partial holding quote coverage: missing=${missingQuotePositions.map((pos: any) => pos.symbol).join(',')}`)
   }
 
-  console.log(`[Intraday] checked ${positions.length} positions with ${quoteMap.size} quotes`)
+  const liveQuotedCount = positions.filter((pos: any) => {
+    const quote = quoteMap.get(pos.symbol)
+    return quote != null && quote.connectionAlive !== false
+  }).length
+  console.log(`[Intraday] checked ${positions.length} positions with ${quoteMap.size} quotes (live=${liveQuotedCount})`)
   return {
     status: missingQuotePositions.length > 0 ? 'partial' : 'ok',
     positions: positions.length,
-    quoted: quoteMap.size,
+    quoted: liveQuotedCount,
     missing_symbols: missingQuotePositions.map((pos: any) => String(pos.symbol)),
   }
 }

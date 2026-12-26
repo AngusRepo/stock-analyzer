@@ -106,7 +106,18 @@ POSITION_BOOL_FIELDS = frozenset({'l4SecondWaitingDeadlineFill'})
 # board#802 B: one whole block, all three knobs written out. Ranges mirror tradingConfig.ts
 # L4_UNFILLABLE_FEEDBACK_BOUNDS; the Worker degrades a bad field silently, so a link refuses it here.
 UNFILLABLE_FEEDBACK_BOUNDS = {'consecutiveSessions': (1, 5), 'blockSessions': (1, 10)}
-POSITION_FIELDS = POSITION_BOOL_FIELDS | {'l4UnfillableFeedback'}
+# board#816 F3: trading:config.position.executionQuoteMaxAgeMs ranges mirror tradingConfig.ts
+# EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS and config/kv/manifest.json.
+EXECUTION_QUOTE_MAX_AGE_REQUIRED_KEYS = frozenset({'book', 'l5Board', 'l5OddLot', 'signal'})
+EXECUTION_QUOTE_MAX_AGE_BOUNDS = {
+    'book': (500, 10_000),
+    'l5Board': (500, 30_000),
+    'l5OddLot': (500, 1_800_000),
+    'signal': (5_000, 180_000),
+    'oddLotConnectionAlive': (5_000, 300_000),
+    'oddLotStaleBoardPriceMaxTicks': (1, 20),
+}
+POSITION_FIELDS = POSITION_BOOL_FIELDS | {'l4UnfillableFeedback', 'executionQuoteMaxAgeMs'}
 # alphaFramework.allocation copies of the allocator knobs that policy v2 owns in l4Distribution.constraints
 # (NEW-H1f). Only these aliases are removable; allocation.{controller,opbArmPrior} are runtime-owned (E-7).
 V2_OWNED_ALLOCATION_ALIASES = {'alpha_strength': ('alphaStrength', 'alpha_strength'),
@@ -771,8 +782,8 @@ def swing_entry_value_change_document(trading_config, *, swing_entry_changes, en
 
 
 def validate_position_fields(fields):
-    """{key: value} a position link adds: whitelisted switches (a real bool; 1, 0, "true" fail) or the
-    complete l4UnfillableFeedback block."""
+    """{key: value} a position link adds: whitelisted switches (a real bool; 1, 0, "true" fail),
+    the complete l4UnfillableFeedback block, or the executionQuoteMaxAgeMs block."""
     if not isinstance(fields, dict) or not fields or set(fields) - POSITION_FIELDS:
         raise _fail('position_fields')
     if any(type(value) is not bool for key, value in fields.items() if key in POSITION_BOOL_FIELDS):
@@ -784,6 +795,16 @@ def validate_position_fields(fields):
                 or any(type(block[key]) is not int or not low <= block[key] <= high
                        for key, (low, high) in UNFILLABLE_FEEDBACK_BOUNDS.items())):
             raise _fail('position_unfillable_feedback')
+    if 'executionQuoteMaxAgeMs' in fields:
+        block = fields['executionQuoteMaxAgeMs']
+        if (type(block) is not dict
+                or not (EXECUTION_QUOTE_MAX_AGE_REQUIRED_KEYS <= set(block) <= set(EXECUTION_QUOTE_MAX_AGE_BOUNDS))
+                or any(type(block[key]) is not int
+                       or not EXECUTION_QUOTE_MAX_AGE_BOUNDS[key][0] <= block[key] <= EXECUTION_QUOTE_MAX_AGE_BOUNDS[key][1]
+                       for key in block)
+                or block['book'] > block['l5Board']
+                or block['book'] > block['l5OddLot']):
+            raise _fail('position_execution_quote_max_age')
     return fields
 
 

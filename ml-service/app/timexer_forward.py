@@ -32,8 +32,9 @@ def predict_forward(*, bucket, prep, sequence, rows, source, train_end):
     torch.set_float32_matmul_precision("high")
     model, settings = load_checkpoint(bucket.blob(source["artifact_path"]).download_as_bytes(),
         expected_checksum=source["checksum"], expected_variant=config["variant"], device="cuda")
+    from .sequence_training import canonical_session_calendar
     histories = {s: (r["dates"], r["close"]) for s, r in sequence.items()}
-    calendar = sorted({d for r in sequence.values() for d in r["dates"]})
+    calendar = canonical_session_calendar(list(sequence.values()))
     days, symbols = rows["dates"].astype(str), rows["symbols"].astype(str)
     scores = np.full(len(days), np.nan)
     seen = set()

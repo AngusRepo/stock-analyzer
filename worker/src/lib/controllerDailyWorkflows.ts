@@ -170,6 +170,21 @@ export async function runHmmMaintenance(env: Bindings): Promise<string> {
   const status = result.maintenance === 'dispatched' ? 'triggered' : result.maintenance === 'running' ? 'running' : 'success'
   return `status=${status} hmm=${result.maintenance} coverage=${result.ready} call=${result.maintenance_call_id ?? 'none'}`
 }
+/** Board #733 S6 thin trigger passthrough for HMM v4 shadow dual-run (GCS-only; zero Worker reads/writes). */
+export async function runRegimeShadowV4Daily(env: Bindings, runDate?: string): Promise<string> {
+  requireController(env)
+  const targetDate = runDate || new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const response = await controllerFetch(env, '/regime/shadow-v4/run', {
+    method: 'POST',
+    jsonBody: { run_date: targetDate },
+    timeoutMs: 120_000,
+  })
+  if (!response.ok) {
+    throw new Error(`HMM_SHADOW_V4_HTTP_${response.status}:${(await response.text()).slice(0, 200)}`)
+  }
+  const result = await response.json() as any
+  return `status=${result.status ?? 'ok'} date=${result.run_date ?? targetDate} maint=${result.maintenance ?? 'none'}`
+}
 export async function runModelIcFullCheck(env: Bindings, runDate?: string,
   context: {schedulerTicketId?: string; schedulerRunId?: string} = {}) {
   requireController(env)

@@ -25,19 +25,19 @@
   },
   "totals": {
     "domains": 7,
-    "total_tables": 360,
-    "single_writer_tables": 183,
+    "total_tables": 361,
+    "single_writer_tables": 179,
     "multi_writer_tables": 125,
     "trigger_only_tables": 1,
-    "unwritten_tables": 51
+    "unwritten_tables": 56
   },
   "domains": {
     "learning": {
       "total_tables": 145,
-      "single_writer_tables": 76,
+      "single_writer_tables": 71,
       "multi_writer_tables": 54,
       "trigger_only_tables": 1,
-      "unwritten_tables": 14,
+      "unwritten_tables": 19,
       "multi_writer_pattern_counts": {
         "business(controller_client)+retention_only(worker_binding)": 2,
         "business(worker_binding)+retention_only(node_runner)": 1,
@@ -94,8 +94,8 @@
       "owner_matrix_csv": "scripts/cloudsql/owner_matrix_core.csv"
     },
     "paper": {
-      "total_tables": 41,
-      "single_writer_tables": 35,
+      "total_tables": 42,
+      "single_writer_tables": 36,
       "multi_writer_tables": 4,
       "trigger_only_tables": 0,
       "unwritten_tables": 2,

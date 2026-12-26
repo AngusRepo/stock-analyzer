@@ -154,3 +154,184 @@ test('a pending batch inside L4 keeps the continuous keep %', () => {
   assert.equal(pending.drop, 2)
   assert.equal(funnelKeepText(pending, segments[segments.indexOf(pending) - 1]), '67%')
 })
+
+test('Card #231: L4 breakdown splits forbidden buys by reason and non-forbidden by plan decision cost rate (12/21 replay)', () => {
+  // 12/21 shape: 638 candidates, buy_cost=0.001425, sell_cost=0.004425 (sum = 0.00585)
+  // 339 forbidden: 316 liquidity (307 + 9 overlap), 17 extreme_volatility, 1 risk_history_insufficient, 5 held_no_add (4 kept, 1 unkept)
+  // 299 non-forbidden: 3 allocated (added), 36 above cost but unallocated (39 non-forbidden pass cost - 3 added), 260 at or below cost
+  const targets: Record<string, { weight: number; current_weight: number; expected_return_gross: number | null }> = {}
+  const forbidden: string[] = []
+  const reasons: Record<string, string> = {}
+
+  // 4 kept holdings + 1 unkept holding (all 5 in forbidden_buys as held_no_add)
+  for (let i = 0; i < 4; i += 1) {
+    const s = `H_KEEP_${i}`
+    targets[s] = { weight: 0.1, current_weight: 0.1, expected_return_gross: 0.02 }
+    forbidden.push(s); reasons[s] = 'held_no_add'
+  }
+  targets['H_DROP'] = { weight: 0, current_weight: 0.08, expected_return_gross: -0.01 }
+  forbidden.push('H_DROP'); reasons['H_DROP'] = 'held_no_add'
+
+  // 316 liquidity (47 of forbidden pass cost, still classified under forbidden reason)
+  for (let i = 0; i < 316; i += 1) {
+    const s = `LIQ_${i}`
+    targets[s] = { weight: 0, current_weight: 0, expected_return_gross: i < 47 ? 0.015 : 0.002 }
+    forbidden.push(s); reasons[s] = 'liquidity'
+  }
+  // 17 extreme_volatility
+  for (let i = 0; i < 17; i += 1) {
+    const s = `EV_${i}`
+    targets[s] = { weight: 0, current_weight: 0, expected_return_gross: 0.003 }
+    forbidden.push(s); reasons[s] = 'extreme_volatility'
+  }
+  // 1 risk_history_insufficient (3718)
+  targets['3718'] = { weight: 0, current_weight: 0, expected_return_gross: 0.001 }
+  forbidden.push('3718'); reasons['3718'] = 'risk_history_insufficient'
+
+  // 3 newly allocated
+  for (let i = 0; i < 3; i += 1) {
+    targets[`ADD_${i}`] = { weight: 0.15, current_weight: 0, expected_return_gross: 0.03 }
+  }
+  // 36 non-forbidden passing cost (> 0.00585) but unallocated
+  for (let i = 0; i < 36; i += 1) {
+    targets[`ABOVE_${i}`] = { weight: 0, current_weight: 0, expected_return_gross: 0.00586 + i * 0.0001 }
+  }
+  // 260 non-forbidden <= cost (including exact equality boundary 0.00585)
+  for (let i = 0; i < 260; i += 1) {
+    targets[`BELOW_${i}`] = { weight: 0, current_weight: 0, expected_return_gross: i === 0 ? 0.00585 : 0.00584 - i * 0.0001 }
+  }
+
+  const plan = {
+    targets,
+    forbidden_buys: forbidden,
+    forbidden_buy_reasons: reasons,
+    opb: { effective_constraints: { buy_cost: 0.001425, sell_cost: 0.004425 } },
+  }
+  const breakdown = l4AllocationBreakdown(plan)
+  assert.equal(breakdown.kept, 4)
+  assert.equal(breakdown.added, 3)
+  assert.deepEqual(breakdown.reasonCounts, {
+    l4_held_not_kept: 1,
+    l4_forbidden_liquidity: 316,
+    l4_forbidden_extreme_volatility: 17,
+    l4_forbidden_risk_history_insufficient: 1,
+    l4_above_cost_unallocated: 36,
+    l4_below_cost: 260,
+  })
+  const totalDrop = Object.values(breakdown.reasonCounts!).reduce((a, b) => a + b, 0)
+  assert.equal(totalDrop, 638 - 7)
+
+  const { segments } = buildConvergenceSegments([
+    ...funnelSteps(layers1127()).steps,
+    ...downstreamSteps({ l4Pool: 638, l4Selected: 7, l4ReasonCounts: breakdown.reasonCounts, batchCount: null, batchReasonCounts: null }),
+  ])
+  const l4 = segments.find((s) => s.key === 'l4')!
+  assert.equal(l4.drop, 631)
+  assert.deepEqual(l4.reasons?.map((r) => [r.label, r.count]), [
+    ['禁買：流動性不足', 316],
+    ['Ê 不足成本', 260],
+    ['過成本但未配置', 36],
+    ['禁買：極端波動', 17],
+    ['禁買：風險歷史不足', 1],
+    ['既有持股，L4 未續配', 1],
+  ])
+})
+
+test('Card #231: custom outbox veto reasons, disposition_precursor, unfillable, cooldown labels and legacy fallbacks', () => {
+  const plan = {
+    targets: {
+      A: { weight: 0, current_weight: 0, expected_return_gross: 0.01 },
+      B: { weight: 0, current_weight: 0, expected_return_gross: 0.01 },
+      C: { weight: 0, current_weight: 0, expected_return_gross: 0.01 },
+      D: { weight: 0, current_weight: 0, expected_return_gross: 0.01 },
+      E: { weight: 0, current_weight: 0, expected_return_gross: null },
+      F: { weight: 0, current_weight: 0, expected_return_gross: 0.01 },
+    },
+    forbidden_buys: ['A', 'B', 'C', 'D'],
+    forbidden_buy_reasons: {
+      A: 'execution_hard_risk_veto',
+      B: 'disposition_precursor',
+      C: 'post_exit_cooldown',
+      D: 'unfillable',
+    },
+    opb: { effective_constraints: { buy_cost: 0.002, sell_cost: 0.005 } },
+  }
+  const breakdown = l4AllocationBreakdown(plan)
+  assert.deepEqual(breakdown.reasonCounts, {
+    l4_forbidden_execution_hard_risk_veto: 1,
+    l4_forbidden_disposition_precursor: 1,
+    l4_forbidden_post_exit_cooldown: 1,
+    l4_forbidden_unfillable: 1,
+    l4_not_allocated: 1,            // E has null expected_return_gross
+    l4_above_cost_unallocated: 1,   // F: 0.01 > 0.007
+  })
+  assert.equal(dropReasonLabel('l4_forbidden_execution_hard_risk_veto'), '禁買：execution_hard_risk_veto')
+  assert.equal(dropReasonLabel('l4_forbidden_disposition_precursor'), '禁買：處置前兆')
+  assert.equal(dropReasonLabel('l4_forbidden_post_exit_cooldown'), '禁買：出場冷卻期')
+  assert.equal(dropReasonLabel('l4_forbidden_unfillable'), '禁買：連續買不到')
+  assert.equal(dropReasonLabel('l4_below_cost'), 'Ê 不足成本')
+  assert.equal(dropReasonLabel('l4_above_cost_unallocated'), '過成本但未配置')
+
+  // Partial/malformed forbidden_buy_reasons falls back to l4_forbidden_buy instead of mixing
+  const partialPlan = {
+    ...plan,
+    forbidden_buy_reasons: { A: 'execution_hard_risk_veto' },
+    opb: undefined,
+  }
+  assert.deepEqual(l4AllocationBreakdown(partialPlan).reasonCounts, {
+    l4_forbidden_buy: 4,
+    l4_not_allocated: 2,
+  })
+})
+
+test('Card #231 CR r1 F1: beta_reference_halt, beta_unavailable, halted_holding, and unknown_source render Chinese labels (not veto)', () => {
+  assert.equal(dropReasonLabel('l4_forbidden_beta_reference_halt'), '禁買：Beta 參考資料不可用')
+  assert.equal(dropReasonLabel('l4_forbidden_halted_holding'), '禁買：停牌持股')
+  assert.equal(dropReasonLabel('l4_forbidden_beta_unavailable'), '禁買：個股無法計算 Beta')
+  assert.equal(dropReasonLabel('l4_forbidden_unknown_source'), '禁買：來源未標')
+
+  const plan = {
+    targets: {
+      A: { weight: 0, current_weight: 0, expected_return_gross: 0.02 },
+      B: { weight: 0, current_weight: 0, expected_return_gross: 0.02 },
+      C: { weight: 0, current_weight: 0, expected_return_gross: 0.02 },
+      D: { weight: 0, current_weight: 0, expected_return_gross: 0.02 },
+    },
+    forbidden_buys: ['A', 'B', 'C', 'D'],
+    forbidden_buy_reasons: {
+      A: 'beta_reference_halt',
+      B: 'beta_unavailable',
+      C: 'halted_holding',
+      D: 'unknown_source',
+    },
+    opb: { effective_constraints: { buy_cost: 0.001425, sell_cost: 0.004425 } },
+  }
+  const breakdown = l4AllocationBreakdown(plan)
+  assert.deepEqual(breakdown.reasonCounts, {
+    l4_forbidden_beta_reference_halt: 1,
+    l4_forbidden_beta_unavailable: 1,
+    l4_forbidden_halted_holding: 1,
+    l4_forbidden_unknown_source: 1,
+  })
+  const { segments } = buildConvergenceSegments([
+    ...funnelSteps(layers1127()).steps,
+    ...downstreamSteps({ l4Pool: 4, l4Selected: 0, l4ReasonCounts: breakdown.reasonCounts, batchCount: null, batchReasonCounts: null }),
+  ])
+  const l4 = segments.find((s) => s.key === 'l4')!
+  assert.deepEqual(l4.reasons?.map((r) => [r.code, r.label, r.count]), [
+    ['l4_forbidden_beta_reference_halt', '禁買：Beta 參考資料不可用', 1],
+    ['l4_forbidden_beta_unavailable', '禁買：個股無法計算 Beta', 1],
+    ['l4_forbidden_halted_holding', '禁買：停牌持股', 1],
+    ['l4_forbidden_unknown_source', '禁買：來源未標', 1],
+  ])
+  assert.equal(l4.reasons?.some((r) => r.label === '禁買：風控否決'), false)
+})
+
+test('Card #231: pipelineConvergence.ts never hardcodes fee thresholds', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const src = fs.readFileSync(path.join(process.cwd(), 'src', 'lib', 'pipelineConvergence.ts'), 'utf8')
+  for (const literal of ['0.001425', '0.004425', '0.00585']) {
+    assert.equal(src.includes(literal), false, `pipelineConvergence.ts must read cost from plan, not hardcode ${literal}`)
+  }
+})

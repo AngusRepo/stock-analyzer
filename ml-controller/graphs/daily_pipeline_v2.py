@@ -77,6 +77,7 @@ from services.model_artifact_registry import (
 )
 from services.model_ic_tracker import IC_EVALUATION_SEMANTIC_VERSION
 from services.market_regime_state import resolve_market_regime_contract
+from services.market_segment_policy import normalize_segment
 from services.prediction_dispersion import build_prediction_dispersion_report
 from services.screener_sizing_policy import resolve_controller_screener_sizing
 from services.state_space_series import (
@@ -1337,6 +1338,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         "sequence_input_owner": "node_prepare_sequence_inputs",
         "sequence_dataset": sequence_dataset_meta,
         "gnn_result_summary": gnn_result_summary,
+        "serving_calendar_receipts": {
+            model_name: raw_stage.get("receipt")
+            for model_name, raw_stage in (("TimeXer", timexer_raw), ("ALSTM", alstm_raw))
+            if isinstance(raw_stage, dict) and isinstance(raw_stage.get("receipt"), dict)
+        },
         "n_input": n,
     }
     logger.info("[Pipeline V2] Modal wait telemetry: %s", wait_telemetry)
@@ -1494,6 +1500,22 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
                 )
             else:
                 logger.info(f"[Pipeline V2] {name}: {len(out)}/{len(series)} succeeded")
+            receipt = raw.get("receipt")
+            if isinstance(receipt, dict) and "calendar_status" in receipt:
+                cal_status = str(receipt.get("calendar_status") or "ok")
+                cal_log = {
+                    "calendar_status": cal_status,
+                    "calendar_sessions": receipt.get("calendar_sessions"),
+                    "dropped_sessions": receipt.get("dropped_sessions") or [],
+                    "missing_sessions": receipt.get("missing_sessions") or [],
+                    "reason_counts": receipt.get("reason_counts") or {},
+                }
+                if cal_status != "ok":
+                    logger.error("[Pipeline V2] %s serving calendar unavailable: %s", name, cal_log)
+                elif cal_log["dropped_sessions"] or cal_log["reason_counts"]:
+                    logger.warning("[Pipeline V2] %s serving calendar receipt: %s", name, cal_log)
+                else:
+                    logger.info("[Pipeline V2] %s serving calendar receipt: %s", name, cal_log)
         elif isinstance(raw, dict) and raw.get("results") == []:
             if required:
                 raise RuntimeError(f"{name} active model skipped unexpectedly: {raw.get('error')}")
@@ -1552,7 +1574,31 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         logger.error(f"[Pipeline V2] Feature batch_predict failed: {results}")
         return {"predictions": {}}
 
+    alt_model_errors: dict[str, list[str]] = {}
+    for _alt_name, _alt_raw in (("TimeXer", timexer_raw), ("ALSTM", alstm_raw)):
+        if not isinstance(_alt_raw, dict):
+            continue
+        for _alt_row in _alt_raw.get("results") or []:
+            if not isinstance(_alt_row, dict):
+                continue
+            _alt_sym = str(_alt_row.get("symbol") or "").strip()
+            if not _alt_sym:
+                continue
+            _alt_err = _alt_row.get("error")
+            if not _alt_err and _alt_row.get("available") is False:
+                _alt_err = _alt_row.get("reason")
+            if _alt_err:
+                alt_model_errors.setdefault(_alt_sym, []).append(f"{_alt_name}: {_alt_err}")
+
     def _attach_alt_sources(row: dict, sym: str) -> None:
+        if sym in alt_model_errors:
+            existing_errors = row.get("model_errors")
+            if not isinstance(existing_errors, list):
+                existing_errors = []
+                row["model_errors"] = existing_errors
+            for _err_entry in alt_model_errors[sym]:
+                if _err_entry not in existing_errors:
+                    existing_errors.append(_err_entry)
         if sym in timexer_map:
             row["timexer"] = timexer_map[sym]
         if sym in dlinear_map:
@@ -2225,14 +2271,8 @@ def _require_model_pool_required_contract(pool: dict, stage: str) -> None:
 
 
 def _normalize_market_segment(segment: Any) -> str | None:
-    value = str(segment or "").strip().upper()
-    if value in {"TWSE", "TSE", "LISTED"}:
-        return "LISTED"
-    if value in {"TPEX", "OTC"}:
-        return "OTC"
-    if value in {"ESB", "EMERGING"}:
-        return "EMERGING"
-    return None
+    normalized = normalize_segment(segment)
+    return None if normalized == "UNKNOWN" else normalized
 
 
 def _prediction_market_segment(pred: dict) -> str | None:
@@ -4924,6 +4964,45 @@ async def _attach_pipeline_modal_serving_context(state: PipelineStateV2) -> dict
     return context
 
 
+def _serving_expected_sessions(state: dict) -> list[str] | None:
+    """Return verified full-market trading sessions <= run_date from the same sealed daily
+    price capture (`price_session_dates(close.parquet)` + `official_calendar_sha256`, Card #649 F3).
+
+    Fail-closed: returns None when `official_calendar_sha256` is absent/empty or
+    `reference_sessions` is absent/empty so TimeXer and ALSTM return
+    `serving_calendar_reference_missing`. Never substitutes another source.
+    """
+    run_date = str(state.get("run_date") or "")[:10]
+    explicit = state.get("serving_expected_sessions")
+    if isinstance(explicit, list):
+        sessions = sorted(
+            {
+                str(d)[:10]
+                for d in explicit
+                if str(d or "").strip() and (not run_date or str(d)[:10] <= run_date)
+            }
+        )
+        return sessions or None
+    packet = state.get("payload_source_observations")
+    binding = packet.get("single_capture_binding") if isinstance(packet, dict) else None
+    price_capture = binding.get("price_capture") if isinstance(binding, dict) else None
+    if not isinstance(price_capture, dict):
+        return None
+    if not str(price_capture.get("official_calendar_sha256") or "").strip():
+        return None
+    raw = price_capture.get("reference_sessions")
+    if not isinstance(raw, list) or not raw:
+        return None
+    sessions = sorted(
+        {
+            str(d)[:10]
+            for d in raw
+            if str(d or "").strip() and (not run_date or str(d)[:10] <= run_date)
+        }
+    )
+    return sessions or None
+
+
 def _pit_feature_source_sets(state, semantics, *, research_only: bool) -> dict:
     """Request key for PIT-trained TimeXers; absent on legacy days and for research requests."""
     sources = ((state.get("timexer_pit_feature_sources") or {}).get("sources") or {})
@@ -5118,6 +5197,7 @@ async def _build_pipeline_modal_prediction_payload(state: PipelineStateV2, *, st
         "run_date": state["run_date"],
         "run_id": state.get("producer_run_id"),
         "state_gcs_uri": state_gcs_uri,
+        "expected_sessions": _serving_expected_sessions(state),
         # Borrow frozen inputs only until the request is synchronously sealed.
         # The runner never mutates them between construction and upload.
         "payloads": payloads,

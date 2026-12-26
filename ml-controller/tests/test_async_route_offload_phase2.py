@@ -25,7 +25,6 @@ from routers import (
     backtest,
     config_pool,
     finlab,
-    meta_learning,
     model_pool,
     opb_arm_prior,
     paper_challenger,
@@ -1433,31 +1432,6 @@ async def test_p2_43_strategy_similarity_hdbscan_lag(monkeypatch):
     )
     assert res["status"] == "ok"
     assert max_gap < MAX_ALLOWED_TICK_GAP, f"#43 blocked loop: max_gap={max_gap:.3f}s"
-
-
-# ── #44: routers/meta_learning.py ───────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_p2_44_meta_learning_neural_shadow_train_lag(monkeypatch):
-    orig_fit = meta_learning._fit_arm_models
-
-    def slow_fit(*args, **kwargs):
-        time.sleep(LAG_SLEEP_SECONDS)
-        return orig_fit(*args, **kwargs)
-
-    monkeypatch.setattr(meta_learning, "_fit_arm_models", slow_fit)
-    req = meta_learning.NeuralShadowTrainRequest(
-        policy_id="NeuralUCB",
-        business_date="2026-12-01",
-        contexts=[[0.1, 0.2], [0.3, 0.4]],
-        arms=[0, 1],
-        rewards=[0.01, 0.02],
-        arm_names=["a", "b"],
-    )
-    res, max_gap = await _measure_loop_lag(meta_learning.train_neural_shadow(req))
-    assert res["status"] == "ok"
-    assert max_gap < MAX_ALLOWED_TICK_GAP, f"#44 blocked loop: max_gap={max_gap:.3f}s"
 
 
 # ── #45: routers/verify.py ──────────────────────────────────────────────────

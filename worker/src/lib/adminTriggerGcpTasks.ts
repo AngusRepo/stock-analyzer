@@ -8,6 +8,7 @@ import {
   runFinLabTaxonomyRefresh,
   runRegimeCompute,
   runHmmMaintenance,
+  runRegimeShadowV4Daily,
   runVerifyV2Repair,
   runMonthlyStrategyMining,
   runExternalEvidenceMaterialize,
@@ -35,6 +36,7 @@ export function buildAdminGcpTriggerTaskMap(
   return {
     'regime-compute': async () => runRegimeCompute(c.env, requestedRunDate()),
     'hmm-maintenance': async () => runHmmMaintenance(c.env),
+    'regime-shadow-v4-daily': async () => runRegimeShadowV4Daily(c.env, requestedRunDate()),
     'model-ic-full-check': async () => runModelIcFullCheck(c.env, requestedRunDate(), schedulerContext),
     'finlab-v4-backfill': async () => {
       const continueEveningChain = c.req.query('continue_evening_chain') === '1'
@@ -94,18 +96,6 @@ export function buildAdminGcpTriggerTaskMap(
     },
     'active8-oof-weekly': () => runActive8OofLifecycle(c.env, requestedRunDate(), 'weekly', schedulerContext),
     'active8-oof-monthly': () => runActive8OofLifecycle(c.env, requestedRunDate(), 'monthly', schedulerContext),
-    'meta-learning-shadow': async () => {
-      const runDate = requestedRunDate() || twToday()
-      const runId = `meta-learning-shadow-${runDate}-${Date.now()}`
-      await c.env.UPDATE_QUEUE.send({
-        type: 'meta_learning_shadow_closure',
-        cursor: 0,
-        triggerTime: runDate,
-        runId,
-        force: false,
-      })
-      return `triggered meta-learning-shadow queue run_date=${runDate} run_id=${runId}`
-    },
     'allocator-ev-readiness': async () => {
       const { runDailyAllocatorEvReadiness } = await import('./updateOrchestrator')
       return runDailyAllocatorEvReadiness(c.env, requestedRunDate() || twToday())

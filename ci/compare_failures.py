@@ -1,18 +1,18 @@
 """Gate: fail on failures the head has and the base does not, and on any head failure
-inside the P9 scope.
+inside the critical scope.
 
-usage: compare_failures.py [--today YYYY-MM-DD] <artifacts-dir> <scripts/p9_gate.ps1> [<main-cache-dir> <main-label>]
+usage: compare_failures.py [--today YYYY-MM-DD] [--repo-root DIR] <artifacts-dir> <ci/critical_controller_tests.txt> [<main-cache-dir> <main-label>]
 
 Input: a directory of downloaded artifacts failures-<suite>-<side>/failures.txt.
 A missing head artifact means the suite did not run and fails the gate; a
 missing base artifact is treated as an empty baseline (strictest choice).
 
-P9 scope = what scripts/p9_gate.ps1 runs on Windows: the worker, frontend and hygiene
-suites, the worker tests that drive controller Python, and the controller test files the
-script names. There a failure blocks even when the base has it too. The script stays the
-owner of the controller file list; a list that cannot be read blocks the gate. The service
-(ml-service), shioaji (shioaji-proxy/research), and r33_colab (scripts/r33_colab)
-suites are outside P9: only their new or unlisted pre-existing failures block.
+Critical scope = the worker, frontend and hygiene suites, the worker tests that drive
+controller Python, and the controller test files listed in ci/critical_controller_tests.txt.
+There a failure blocks even when the base has it too. A missing, blank, malformed, duplicate,
+or stale (non-existent test file) critical list blocks the gate. The service (ml-service),
+shioaji (shioaji-proxy/research), and r33_colab (scripts/r33_colab) suites are outside the
+critical scope: only their new or unlisted pre-existing failures block.
 
 Every entry in ci/known_failures.txt must carry `# board#<n> <reason>` and a valid
 `remove after YYYY-MM-DD` date. Any entry whose expiry date is strictly before today
@@ -40,6 +40,7 @@ FENCE_RE = re.compile(r'^\s*(```|~~~)')
 KNOWN_LINE_RE = re.compile(r'^(.+?)\s+#\s+board#(\d+)\s+(\S.*)$')
 REMOVE_AFTER_RE = re.compile(r'\bremove after(?:\s+([^\s;,)]+))?', re.IGNORECASE)
 ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+CRITICAL_TEST_PATH_RE = re.compile(r'^ml-controller/tests/(test_[A-Za-z0-9_]+)\.py$')
 
 try:
     TAIPEI_TZ = ZoneInfo('Asia/Taipei')
@@ -115,14 +116,54 @@ def find_expired_entries(known_entries, today):
     )
 
 
-def in_p9_scope(suite, failure, p9_modules):
-    """Controller ids outside the P9 file list keep the head-vs-base rule, and so do service
-    (ml-service), shioaji (shioaji-proxy/research), and r33_colab (scripts/r33_colab) tests,
-    which P9 does not run; an id without a test module (dependency install, missing report) is in scope."""
+def read_critical_controller_tests(path, repo_root=None):
+    """Parse ci/critical_controller_tests.txt into (module_names, errors).
+
+    Every non-blank, non-comment line must be a repo-relative POSIX path matching
+    `ml-controller/tests/test_<name>.py`, have no duplicates, and point to an
+    existing file under `repo_root`. A missing, empty, malformed, or stale list
+    returns errors so the CI gate fails closed.
+    """
+    if path is None:
+        return set(), ['critical controller test list path not provided']
+    list_path = Path(path)
+    if not list_path.is_file():
+        return set(), [f'file not found: `{list_path}`']
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parent.parent
+
+    modules, errors = set(), []
+    for lineno, raw in enumerate(list_path.read_text(encoding='utf-8').splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        match = CRITICAL_TEST_PATH_RE.fullmatch(stripped)
+        if not match:
+            errors.append(
+                f'line {lineno}: invalid path `{stripped}` (expected `ml-controller/tests/test_<name>.py`)'
+            )
+            continue
+        module = match.group(1)
+        if module in modules:
+            errors.append(f'line {lineno}: duplicate entry `{stripped}`')
+            continue
+        if not (root / stripped).is_file():
+            errors.append(f'line {lineno}: missing test file `{stripped}`')
+            continue
+        modules.add(module)
+
+    if not modules and not errors:
+        errors.append(f'empty list in `{list_path}` (no controller test files listed)')
+    return modules, errors
+
+
+def in_critical_scope(suite, failure, critical_modules):
+    """Controller ids outside the critical file list keep the head-vs-base rule, and so do service
+    (ml-service), shioaji (shioaji-proxy/research), and r33_colab (scripts/r33_colab) tests;
+    an id without a test module (dependency install, missing report) is in scope."""
     if suite not in ('controller', 'service', 'shioaji', 'r33_colab') or not failure.startswith(f'{suite}: '):
         return True
     module = re.search(r'\btest_\w+', failure)
-    return module is None or (suite == 'controller' and module.group(0) in p9_modules)
+    return module is None or (suite == 'controller' and module.group(0) in critical_modules)
 
 
 def read(root, suite, side):
@@ -377,7 +418,7 @@ def evaluate_counts(root, head_present, removed_tests):
 
 def evaluate_gate(
     root,
-    p9_script=None,
+    critical_tests_file=None,
     main_dir=None,
     main_label='',
     known_path=None,
@@ -385,9 +426,12 @@ def evaluate_gate(
     check_counts=False,
     pr_body_path=None,
     pr_body_text=None,
+    repo_root=None,
 ):
-    p9_modules = set(re.findall(r'tests\\(test_\w+)\.py', p9_script.read_text(encoding='utf-8'))) \
-        if p9_script and p9_script.exists() else set()
+    critical_modules, critical_errors = read_critical_controller_tests(
+        critical_tests_file,
+        repo_root=repo_root,
+    )
     if known_path is None:
         known_path = Path(os.environ['CI_KNOWN_FAILURES']) if os.environ.get('CI_KNOWN_FAILURES') \
             else (Path(__file__).resolve().parent / 'known_failures.txt')
@@ -397,11 +441,12 @@ def evaluate_gate(
     known_failures = set(known_entries)
     expired = find_expired_entries(known_entries, check_date)
 
-    lines = ['| suite | head failures | pre-existing | **new** | **P9 scope** | **unlisted** | flaky | fixed |',
+    lines = ['| suite | head failures | pre-existing | **new** | **critical** | **unlisted** | flaky | fixed |',
              '|---|---|---|---|---|---|---|---|']
-    blocked, details = (not p9_modules) or bool(known_errors) or bool(expired), []
-    if not p9_modules:
-        details.append(f'### P9 scope: no controller test files read from `{p9_script}`')
+    blocked, details = bool(critical_errors) or (not critical_modules) or bool(known_errors) or bool(expired), []
+    if critical_errors:
+        details.append(f'### critical scope: invalid controller test list `{critical_tests_file}` (blocking)\n'
+                       + '\n'.join(f'- {err}' for err in critical_errors))
     if known_errors:
         details.append(f'### allowlist: invalid format in `{known_path}` (blocking)\n'
                        + '\n'.join(f'- {err}' for err in known_errors))
@@ -421,17 +466,17 @@ def evaluate_gate(
         stale = (head - base - flaky) & read_rerun(root, suite, 'stale')
         new, fixed = sorted(head - base - flaky - stale), sorted(base - head)
         preexisting = (head & base) | stale
-        # Pre-existing failures (stale ones included) inside the P9 scope; new ones are already counted above.
-        p9 = sorted(f for f in preexisting if in_p9_scope(suite, f, p9_modules))
+        # Pre-existing failures (stale ones included) inside the critical scope; new ones are already counted above.
+        critical = sorted(f for f in preexisting if in_critical_scope(suite, f, critical_modules))
         unlisted = sorted(preexisting - known_failures)
         now_passing = sorted(k for k in known_failures if k.startswith(f'{suite}: ') and k not in head)
         all_now_passing.update(now_passing)
-        blocked |= bool(new) or bool(p9) or bool(unlisted)
-        lines.append(f'| {suite} | {len(head)} | {len(head & base) + len(stale)} | **{len(new)}** | **{len(p9)}** | **{len(unlisted)}** | {len(flaky)} | {len(fixed)} |')
+        blocked |= bool(new) or bool(critical) or bool(unlisted)
+        lines.append(f'| {suite} | {len(head)} | {len(head & base) + len(stale)} | **{len(new)}** | **{len(critical)}** | **{len(unlisted)}** | {len(flaky)} | {len(fixed)} |')
         if new:
             suite_details.append(f'### {suite}: new failures\n' + '\n'.join(item(n) for n in new))
-        if p9:
-            suite_details.append(f'### {suite}: failures in the P9 scope (also on base; blocking)\n' + '\n'.join(item(n) for n in p9))
+        if critical:
+            suite_details.append(f'### {suite}: failures in the critical scope (also on base; blocking)\n' + '\n'.join(item(n) for n in critical))
         if unlisted:
             suite_details.append(f'### {suite}: pre-existing failures not in ci/known_failures.txt (blocking)\n'
                                  + '\n'.join(item(u) for u in unlisted))
@@ -464,7 +509,7 @@ def evaluate_gate(
     details.extend(suite_details)
 
     report = '\n'.join([
-        '## CI gate: ' + ('❌ blocked' if blocked else '✅ no new failures, P9 scope clean'),
+        '## CI gate: ' + ('❌ blocked' if blocked else '✅ no new failures, critical scope clean'),
         '',
         *lines,
         '',
@@ -477,9 +522,15 @@ def evaluate_gate(
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='Compare head vs base CI failure lists.')
     parser.add_argument('artifacts_dir', type=Path)
-    parser.add_argument('p9_script', nargs='?', type=Path, default=None)
+    parser.add_argument('critical_tests_file', nargs='?', type=Path, default=None)
     parser.add_argument('main_dir', nargs='?', type=Path, default=None)
     parser.add_argument('main_label', nargs='?', default='')
+    parser.add_argument(
+        '--repo-root',
+        type=Path,
+        default=None,
+        help='Repository root for verifying critical controller test files exist on disk.',
+    )
     parser.add_argument(
         '--today',
         default=None,
@@ -519,12 +570,13 @@ def main(argv=None):
     args, today = parse_args(argv)
     blocked, report = evaluate_gate(
         args.artifacts_dir,
-        p9_script=args.p9_script,
+        critical_tests_file=args.critical_tests_file,
         main_dir=args.main_dir,
         main_label=args.main_label,
         today=today,
         check_counts=args.check_counts,
         pr_body_path=args.pr_body,
+        repo_root=args.repo_root,
     )
     print(report)
     summary = os.environ.get('GITHUB_STEP_SUMMARY')

@@ -2820,7 +2820,6 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
         forward_shadow_coverage = None
         serving_forward_guard = None
         candidate_forward_evaluation = None
-        ipo_shadow_maturity = None
         paired_nav_maturity = None
         if req.persist_forward_shadow_coverage:
             paired_nav_maturity = _materialize_nav_with_reviews(
@@ -3221,7 +3220,6 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
             "shadow_evaluation_packets": shadow_evaluation_packets,
             "serving_forward_guard": serving_forward_guard,
             "candidate_forward_evaluation": candidate_forward_evaluation,
-            "ipo_shadow_maturity": ipo_shadow_maturity,
             "paired_nav_maturity": paired_nav_maturity,
             "candidate_forward_promotion_response": candidate_forward_promotion_response,
             "candidate_forward_promotion_error": candidate_forward_promotion_error,
@@ -4418,10 +4416,35 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 "promotion_attempted": False}
     r33_active_models: tuple[str, ...] | None = None
     if req.model_profile_schema_version == R33_PROFILE and not req.continuation_only:
+        from services.r33_roster_selection import (
+            parse_selection_excluded,
+            planned_r33_training_models,
+            serving_snapshot,
+            validate_selection_excluded,
+        )
         try:
             r33_active_models = _r33_active_training_model_set()
+            r33_excluded = parse_selection_excluded()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if r33_excluded:
+            try:
+                serving = await asyncio.to_thread(serving_snapshot, LEARNING_D1_CLIENT.query)
+            except Exception as exc:  # noqa: BLE001 - fail closed before training dispatch
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"r33_selection_excluded_invalid:serving_snapshot_unreadable:{exc}",
+                ) from exc
+            planned = planned_r33_training_models(active_families=r33_active_models)
+            try:
+                validate_selection_excluded(
+                    r33_excluded,
+                    serving_models=serving.get("model_order") if isinstance(serving, dict) else None,
+                    trained_models=planned,
+                    candidates=planned,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
     cohort_version = OOF_COHORT_ID_VERSION
     if req.model_profile_schema_version != MODEL_PROFILE_SCHEMA_VERSION:
         cohort_version += "-" + req.model_profile_schema_version.removeprefix("active8-release-model-profiles-")
@@ -5148,6 +5171,14 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
         }
         if req.expected_cohort_id:
             env_overrides["OOF_MATERIALIZE_EXPECTED_COHORT_ID"] = req.expected_cohort_id
+        if cadence == "monthly" and req.model_profile_schema_version == R33_PROFILE:
+            # Card #968 F1: propagate normalized 4-env parity snapshot to the Cloud Run Job so any
+            # divergence between controller service and active8-oof-materialize fails closed before prep/training.
+            from services.r33_roster_selection import (
+                EXPECTED_R33_ENV_VAR,
+                serialize_expected_r33_env,
+            )
+            env_overrides[EXPECTED_R33_ENV_VAR] = serialize_expected_r33_env()
         from services.external_producer import load_cohort_dispatch, resolve_persisted_producers
 
         pre_oof = req.oof_producer

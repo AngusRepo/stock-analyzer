@@ -68,17 +68,38 @@ def test_full_fill_is_terminal_against_late_order_callback() -> None:
 
 def test_resolve_quote_max_age_accepts_signed_packet_and_camel_aliases() -> None:
     limits, errors = resolve_execution_quote_max_age_ms(
-        {"execution_quote_max_age_ms": {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}},
+        {"execution_quote_max_age_ms": {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000}},
         env={"LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "500"},
     )
     assert errors == []
-    assert limits == {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}
+    assert limits == {
+        "book": 1500,
+        "l5_board": 3000,
+        "l5_odd_lot": 600_000,
+        "odd_lot_connection_alive": 60_000,
+        "odd_lot_stale_board_price_max_ticks": 5,
+    }
 
     alias_limits, alias_errors = resolve_execution_quote_max_age_ms(
-        {"execution_quote_max_age_ms": {"book": 1500, "l5Board": 3000, "l5OddLot": 10_000, "signal": 90_000}},
+        {
+            "execution_quote_max_age_ms": {
+                "book": 1500,
+                "l5Board": 3000,
+                "l5OddLot": 600_000,
+                "signal": 90_000,
+                "oddLotConnectionAlive": 45_000,
+                "oddLotStaleBoardPriceMaxTicks": 3,
+            }
+        },
     )
     assert alias_errors == []
-    assert alias_limits == {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}
+    assert alias_limits == {
+        "book": 1500,
+        "l5_board": 3000,
+        "l5_odd_lot": 600_000,
+        "odd_lot_connection_alive": 45_000,
+        "odd_lot_stale_board_price_max_ticks": 3,
+    }
 
 
 def test_resolve_quote_max_age_fails_closed_on_hard_cap_and_missing_sources() -> None:
@@ -90,15 +111,20 @@ def test_resolve_quote_max_age_fails_closed_on_hard_cap_and_missing_sources() ->
     invalid_payloads = [
         None,
         "1500",
-        {"book": 499, "l5_board": 3000, "l5_odd_lot": 10_000},      # below min 500
+        {"book": 499, "l5_board": 3000, "l5_odd_lot": 600_000},      # below min 500
         {"book": 10_001, "l5_board": 12_000, "l5_odd_lot": 15_000}, # above hard cap 10_000
-        {"book": 1500, "l5_board": 30_001, "l5_odd_lot": 10_000},   # l5_board above 30_000
-        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 60_001},     # l5_odd_lot above 60_000
-        {"book": 4000, "l5_board": 3000, "l5_odd_lot": 10_000},     # cross-field: book > l5_board
-        {"book": 4000, "l5_board": 5000, "l5_odd_lot": 3000},       # cross-field: book > l5_odd_lot
-        {"book": True, "l5_board": 3000, "l5_odd_lot": 10_000},     # bool rejected
-        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000, "extra": 1},
-        {"book": 1500, "l5_board": 3000, "l5Board": 4000, "l5_odd_lot": 10_000},
+        {"book": 1500, "l5_board": 30_001, "l5_odd_lot": 600_000},   # l5_board above 30_000
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 1_800_001},   # l5_odd_lot above 1_800_000 (board#816)
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "oddLotConnectionAlive": 4_999},
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "odd_lot_connection_alive": 300_001},
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "oddLotConnectionAlive": 30_000, "odd_lot_connection_alive": 60_000},
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "oddLotStaleBoardPriceMaxTicks": 0},
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "odd_lot_stale_board_price_max_ticks": 21},
+        {"book": 4000, "l5_board": 3000, "l5_odd_lot": 600_000},     # cross-field: book > l5_board
+        {"book": 4000, "l5_board": 5000, "l5_odd_lot": 3000},        # cross-field: book > l5_odd_lot
+        {"book": True, "l5_board": 3000, "l5_odd_lot": 600_000},     # bool rejected
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "extra": 1},
+        {"book": 1500, "l5_board": 3000, "l5Board": 4000, "l5_odd_lot": 600_000},
     ]
     for bad in invalid_payloads:
         bad_limits, bad_errors = resolve_execution_quote_max_age_ms(

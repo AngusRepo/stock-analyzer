@@ -1023,14 +1023,8 @@ def test_allocator_ev_feature_snapshot_backfill_reuses_l4_but_removes_candidate_
     assert result["skip_reasons"] == {}
 
 
-def test_allocator_ev_feature_snapshot_backfill_keeps_raw_features_when_l4_cannot_fit(monkeypatch):
-    import services.ipo_shadow as ipo
+def test_allocator_ev_feature_snapshot_backfill_keeps_raw_features_when_l4_cannot_fit():
     published_readback = []
-
-    def forbidden_freeze(**kwargs):
-        pytest.fail('historical backfill must not own prospective IPO evidence')
-
-    monkeypatch.setattr(ipo, "freeze_daily", forbidden_freeze)
     candidate = {
         "stock_id": 1,
         "symbol": "2330",

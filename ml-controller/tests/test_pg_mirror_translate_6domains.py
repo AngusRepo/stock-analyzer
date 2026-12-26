@@ -195,7 +195,7 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
             "market": 51,
             "ops": 64,
             "core": 14,  # 15 tables in core.sql minus excluded stock_analysis_reports
-            "paper": 41,
+            "paper": 42,
             "research": 38,
             "execution": 6,
         }

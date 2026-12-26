@@ -107,6 +107,7 @@ const TASK_NAMES: Record<string, string> = {
   'obsidian-daily': 'Obsidian Notes',
   'obsidian-sync': 'Obsidian Sync',
   'regime-compute': 'HMM Regime',
+  'regime-shadow-v4-daily': 'HMM v4 Shadow Daily',
   'verify-v2': 'Verify (V2 LangGraph)',
   'twse-holiday-sync': 'TWSE Holiday Sync',
   'mops-openapi-archive': 'MOPS OpenAPI Daily Archive',

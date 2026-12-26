@@ -165,7 +165,8 @@ def test_serving_windows_equal_the_training_windows():
     train_win.set_norm(stats["median"], stats["scale"])
     expected = fam.predict(model, train_win, np.arange(N_SYM))
     symbols = [f"{1000 + j}" for j in range(N_SYM)]
-    results, receipt = fam.predict_payloads(model, stats, _payloads(f, symbols), signal_date=_dates()[-1])
+    results, receipt = fam.predict_payloads(model, stats, _payloads(f, symbols), signal_date=_dates()[-1],
+                                            expected_sessions=_dates().tolist())
     assert receipt["signal_session_present"] and receipt["scored"] == N_SYM
     assert [r["symbol"] for r in results] == symbols
     got = np.array([r["raw_score"] for r in results], dtype=np.float32)
@@ -179,12 +180,14 @@ def test_serving_errors_without_the_signal_day_bar_or_session():
     model = fam.build_model(TINY)
     stats = {"median": [0.0] * 360, "scale": [1.0] * 360}
     results, _ = fam.predict_payloads(model, stats, _payloads(f, symbols, drop=("1002", _dates()[-1])),
-                                      signal_date=_dates()[-1])
+                                      signal_date=_dates()[-1], expected_sessions=_dates().tolist())
     assert results[2] == {"symbol": "1002", "error": "alstm_signal_day_bar_missing", "available": False}
     assert all("raw_score" in r for i, r in enumerate(results) if i != 2)
-    results, receipt = fam.predict_payloads(model, stats, _payloads(f, symbols), signal_date="2027-01-01")
-    assert {r.get("error") for r in results} == {"alstm_signal_session_missing"} and not receipt["signal_session_present"]
+    results, receipt = fam.predict_payloads(model, stats, _payloads(f, symbols), signal_date="2027-01-01",
+                                            expected_sessions=[*_dates().tolist(), "2027-01-01"])
+    assert {r.get("error") for r in results} == {"serving_calendar_session_missing"} and not receipt["signal_session_present"]
     # A payload without the capture fields is reported, never scored on partial prices.
     bare = [{"symbol": "1000", "prices": [{"date": _dates()[-1], "close": 10.0}]}]
-    results, receipt = fam.predict_payloads(model, stats, bare, signal_date=_dates()[-1])
-    assert results[0]["error"] == "alstm_signal_session_missing" and receipt["missing_capture_field_symbols"] == 1
+    results, receipt = fam.predict_payloads(model, stats, bare, signal_date=_dates()[-1],
+                                            expected_sessions=_dates().tolist())
+    assert results[0]["error"] == "serving_calendar_session_missing" and receipt["missing_capture_field_symbols"] == 1

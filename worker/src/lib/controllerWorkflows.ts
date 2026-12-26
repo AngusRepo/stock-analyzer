@@ -34,6 +34,7 @@ export {
   runPaperActivePostmarketPromotion,
   runRegimeCompute,
   runHmmMaintenance,
+  runRegimeShadowV4Daily,
   runVerifyV2,
   runVerifyV2Repair,
   expectedVerifyProducerRunId,

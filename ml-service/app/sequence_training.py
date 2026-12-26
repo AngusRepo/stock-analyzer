@@ -21,6 +21,11 @@ RANK_IC_SEMANTIC_VERSION = "same-date-average-rank-tie-neutral-spearman-v2"
 CANONICAL_ROUNDTRIP_COST_BPS = 18.0
 
 
+SERVING_CALENDAR_LOOKBACK_SESSIONS = 60
+SERVING_CALENDAR_REFERENCE_MISSING = "serving_calendar_reference_missing"
+SERVING_CALENDAR_SESSION_MISSING = "serving_calendar_session_missing"
+
+
 def canonical_session_calendar(records: list[dict[str, Any]]) -> list[str]:
     """Return the shared exchange-session calendar represented by the panel."""
 
@@ -33,6 +38,69 @@ def canonical_session_calendar(records: list[dict[str, Any]]) -> list[str]:
     minimum_observations = 1 if len(records) < 10 else 10
     threshold = max(minimum_observations, int(max_coverage * 0.20))
     return sorted(date for date, count in counts.items() if count >= threshold)
+
+
+def validate_serving_calendar(
+    *,
+    calendar: Iterable[str],
+    expected_sessions: Iterable[str] | None,
+    signal_date: str,
+    lookback_sessions: int = SERVING_CALENDAR_LOOKBACK_SESSIONS,
+) -> dict[str, Any]:
+    """Fail-closed check that serving's canonical calendar covers all recent 0050 sessions.
+
+    - Missing/empty `expected_sessions` or 0050 missing `signal_date` ->
+      `serving_calendar_reference_missing` (never substitute another source).
+    - Any session in 0050's recent `lookback_sessions` (60) missing from `calendar` ->
+      `serving_calendar_session_missing` with exact `missing_sessions`.
+    """
+    sig = str(signal_date or "")[:10]
+    cal_dates = sorted({str(d)[:10] for d in (calendar or []) if str(d or "").strip()})
+    cal_set = set(cal_dates)
+    if expected_sessions is None or isinstance(expected_sessions, (str, bytes)):
+        return {
+            "ok": False,
+            "reason": SERVING_CALENDAR_REFERENCE_MISSING,
+            "missing_sessions": [],
+            "expected_window_sessions": 0,
+            "reference_signal_date_present": False,
+            "calendar_sessions": len(cal_dates),
+        }
+    expected = sorted(
+        {
+            str(d)[:10]
+            for d in expected_sessions
+            if str(d or "").strip() and (not sig or str(d)[:10] <= sig)
+        }
+    )
+    if not expected or not sig or expected[-1] != sig:
+        return {
+            "ok": False,
+            "reason": SERVING_CALENDAR_REFERENCE_MISSING,
+            "missing_sessions": [],
+            "expected_window_sessions": 0,
+            "reference_signal_date_present": False,
+            "calendar_sessions": len(cal_dates),
+        }
+    window = expected[-max(1, int(lookback_sessions)) :]
+    missing = [day for day in window if day not in cal_set]
+    if missing:
+        return {
+            "ok": False,
+            "reason": SERVING_CALENDAR_SESSION_MISSING,
+            "missing_sessions": missing,
+            "expected_window_sessions": len(window),
+            "reference_signal_date_present": True,
+            "calendar_sessions": len(cal_dates),
+        }
+    return {
+        "ok": True,
+        "reason": None,
+        "missing_sessions": [],
+        "expected_window_sessions": len(window),
+        "reference_signal_date_present": True,
+        "calendar_sessions": len(cal_dates),
+    }
 
 
 @dataclass(frozen=True)

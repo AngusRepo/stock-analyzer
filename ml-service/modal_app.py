@@ -2473,17 +2473,22 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
     stage_journal = SCOPE.get()
     stage_namespace = namespace(payload) if stage_journal is not None else None
 
+    _timexer_receipts: dict[bool, dict] = {}
+
     def _timexer_predict(*, shadow: bool = False, **kwargs):
         # The validated research recipe is CUDA/high precision. Keep the
         # expensive GPU allocation separate from CPU feature/graph stages.
         # A shadow candidate waits for the GPU only up to its shorter limit.
         gpu_input = {**kwargs, "feature_source": payload.get("timexer_feature_source"),
-            "signal_date": payload["run_date"]}
+            "signal_date": payload["run_date"],
+            "expected_sessions": payload.get("expected_sessions")}
         if payload.get("timexer_pit_feature_sources"):
             # Only on days with a PIT-trained TimeXer, so legacy stage digests are unchanged.
             gpu_input["pit_feature_sources"] = payload["timexer_pit_feature_sources"]
         result = (stage_journal.gpu(gpu_input, shadow=shadow) if stage_journal is not None
                   else timexer_universal_predict.remote(gpu_input))
+        if isinstance(result, dict) and isinstance(result.get("receipt"), dict):
+            _timexer_receipts[shadow] = result["receipt"]
         return result["results"]
 
     def _timexer() -> dict:
@@ -2492,8 +2497,10 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             return _sequence_skip("TimeXer")
         results = _timexer_predict(series_list=series, horizon_used=5,
             version=active_versions["TimeXer"], artifact_identity=_artifact_identity("TimeXer"))
+        receipt = _timexer_receipts.get(False)
         return {"results":results, "n_input":len(series),
-                "n_success":sum(row.get("available") is True for row in results)}
+                "n_success":sum(row.get("available") is True for row in results),
+                **({"receipt": receipt} if isinstance(receipt, dict) else {})}
 
     def _dlinear() -> dict:
         series = _sequence_input("DLinear")
@@ -2542,7 +2549,12 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         identity = _artifact_identity("ALSTM")
         if str(entry.get("version") or "") != str(identity.get("version") or ""):
             raise ValueError("pipeline_modal_alstm_pool_identity_mismatch")
-        return alstm_batch_predict(payloads, signal_date=str(payload["run_date"]), entry=entry)
+        return alstm_batch_predict(
+            payloads,
+            signal_date=str(payload["run_date"]),
+            entry=entry,
+            expected_sessions=payload.get("expected_sessions"),
+        )
 
     def _modernnca(alias: str = "ModernNCA") -> dict:
         if not _is_active(alias):
@@ -6139,23 +6151,31 @@ def fastapi_app():
 def timexer_universal_predict(payload: dict) -> dict:
     """Immutable official TimeXer inference; no fit or publication side effects."""
     _setup_env()
+    import sys
     from app.timexer_inference import batch_predict
     from app.pipeline_prediction_stages import GPU_SCHEMA, GCSStore, run_gpu_stage
+    _batch_with_receipt = getattr(sys.modules.get("app.timexer_inference"), "batch_predict_with_receipt", None)
+    def _call_timexer(source):
+        if callable(_batch_with_receipt):
+            return _batch_with_receipt(**source)
+        return batch_predict(**source), None
     def predict(source):
         if payload.get('schema_version') == GPU_SCHEMA:
             expected = payload['reference'].get('expected_source_sha')
             if not expected or os.environ.get('STOCKVISION_SOURCE_SHA') != expected:
                 raise ValueError('pipeline_stage_gpu_source_sha_mismatch')
-        rows = batch_predict(**source)
+        rows, receipt = _call_timexer(source)
         return {"results": rows, "n_input": len(source["series_list"]),
-                "n_success": sum(row.get("available") is True for row in rows)}
+                "n_success": sum(row.get("available") is True for row in rows),
+                **({"receipt": receipt} if isinstance(receipt, dict) else {})}
     if payload.get('schema_version') == GPU_SCHEMA:
         from google.cloud import storage
         return run_gpu_stage(GCSStore(storage.Client().bucket(_get_gcs_bucket_name())), payload,
             predict=predict, resume=pipeline_prediction_bundle.spawn)
-    results = batch_predict(**payload)
+    results, receipt = _call_timexer(payload)
     return {"results":results, "n_input":len(payload["series_list"]),
-            "n_success":sum(row.get("available") is True for row in results)}
+            "n_success":sum(row.get("available") is True for row in results),
+            **({"receipt": receipt} if isinstance(receipt, dict) else {})}
 
 
 # Steps replay on device-resident windows from one Python thread: the R33 run used 1 of 8 requested cores.

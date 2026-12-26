@@ -288,12 +288,15 @@ def test_cr_r2_f5_system_sellable_shares_sql_ledger_exact_accounting() -> None:
         source="deal_callback",
     )
     ledger = repo.system_position_ledger("2330")
-    assert ledger == {
+    assert {k: ledger[k] for k in ("filled_buy_shares", "filled_sell_shares", "open_sell_shares", "sellable_shares")} == {
         "filled_buy_shares": 500,
         "filled_sell_shares": 80,
         "open_sell_shares": 120,
         "sellable_shares": 300,
     }
+    assert ledger["has_system_buy"] is True
+    assert ledger["ledger_shares"] == 420
+    assert ledger["ledger_untrustworthy"] is False
     # Excluding sell-1 itself (for replay) restores full 500 sellable.
     assert repo.system_sellable_shares("2330", exclude_key="sell-1") == 500
 
@@ -303,7 +306,8 @@ def test_cr_r2_f5_system_sellable_shares_sql_ledger_exact_accounting() -> None:
         {"broker_order_id": "S-ORD-1", "quantity": 120, "price": 101, "exchange_sequence": "s2"},
         source="deal_callback",
     )
-    assert repo.system_position_ledger("2330") == {
+    ledger2 = repo.system_position_ledger("2330")
+    assert {k: ledger2[k] for k in ("filled_buy_shares", "filled_sell_shares", "open_sell_shares", "sellable_shares")} == {
         "filled_buy_shares": 500,
         "filled_sell_shares": 200,
         "open_sell_shares": 0,

@@ -192,7 +192,8 @@ class MemoryRepository:
 
     def open_sell_shares(self, trade_date: str, symbol: str, *, exclude_key: str) -> int:
         open_states = {"RESERVED", "SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "UNKNOWN"}
-        return sum(int(leg["requested_shares"]) for key, row in self.intents.items()
+        return sum(max(0, int(leg["requested_shares"]) - int(leg.get("filled_shares") or 0))
+                   for key, row in self.intents.items()
                    if key != exclude_key and row["trade_date"] == trade_date and row["side"] == "sell"
                    and row["symbol"] == symbol
                    for leg in self.legs[row["intent_id"]] if leg["status"] in open_states)
@@ -891,29 +892,34 @@ def _sell_packet(shares: int, *, key: str = "live-sell-f5-001", symbol: str = "4
 
 
 def test_cr_r2_f5_gateway_rejects_sell_exceeding_system_ledger_even_when_broker_holds_more(tmp_path: Path) -> None:
-    """Wei 12/26 AQ: gateway MUST reject any sell > ledger sellable shares (never sell personal holdings)."""
-    # 1) Broker has 3,000 personal shares, system bought 0 -> REJECTED!
+    """Wei 12/26 AQ (dedicated algo account):
+    1) Zero system buy record -> REJECTED with system_ledger_no_buy_record_at_submit.
+    2) System has buy record -> sell cap uses broker actual minus open sells (under-counted ledger never blocks stop-loss!).
+    """
+    # 1) Broker has 3,000 shares, system bought 0 -> REJECTED!
     repo_empty = MemoryRepository(seeded_buys={})
     gw_empty = _Position(3000)
     res_empty = _run(tmp_path, repo_empty, gw_empty, _sell_packet(500, key="live-intake:f5-sell-empty-001"))
     assert res_empty["status"] == "blocked"
-    assert res_empty["blocked_reasons"] == ["system_ledger_position_insufficient_at_submit"]
+    assert res_empty["blocked_reasons"] == ["system_ledger_no_buy_record_at_submit"]
     assert gw_empty.calls == []
 
-    # 2) System bought 500 (filled with broker_order_id), broker has 3,500 -> sell 501 rejected, sell 500 succeeds.
+    # 2) System bought 500 (filled with broker_order_id), broker has 500 -> sell 501 rejected by broker cap, sell 500 succeeds.
     repo_500 = MemoryRepository(seeded_buys={})
     repo_500.seed_filled_buy("4953", 500, broker_order_id="BUY-500")
-    gw_over = _Position(3500)
+    gw_over = _Position(500)
     res_over = _run(tmp_path, repo_500, gw_over, _sell_packet(501, key="live-intake:f5-sell-over-001"))
-    assert res_over["blocked_reasons"] == ["system_ledger_position_insufficient_at_submit"]
+    assert res_over["blocked_reasons"] == ["broker_position_insufficient_at_submit"]
     assert gw_over.calls == []
 
-    gw_ok = _Position(3500)
+    gw_ok = _Position(500)
     res_ok = _run(tmp_path, repo_500, gw_ok, _sell_packet(500, key="live-intake:f5-sell-ok-001"))
     assert res_ok["status"] == "submitted"
     assert len(gw_ok.calls) == 1 and gw_ok.calls[0]["quantity"] == 500
+    assert res_ok["sign_to_submit_ms"] is not None and res_ok["sign_to_submit_ms"] >= 0.0
+    assert res_ok["submitted_orders"][0]["sign_to_submit_ms"] >= 0.0
 
-    # 3) Partially filled earlier sell (requested 200, filled 80 -> remaining open 120, total used 200) -> 300 left.
+    # 3) Partially filled earlier sell (requested 200, filled 80 -> remaining open 120); broker holds 420 (500 - 80) -> 300 free.
     repo_part = MemoryRepository(seeded_buys={})
     repo_part.seed_filled_buy("4953", 500, broker_order_id="BUY-P")
     earlier = _sell_packet(200, key="live-intake:f5-sell-earlier-001")
@@ -924,10 +930,10 @@ def test_cr_r2_f5_gateway_rejects_sell_exceeding_system_ledger_even_when_broker_
     leg["filled_shares"] = 80
     assert repo_part.system_sellable_shares("4953", exclude_key="live-intake:f5-sell-next-001") == 300
     assert _run(
-        tmp_path, repo_part, _Position(3500), _sell_packet(301, key="live-intake:f5-sell-next-over-001")
-    )["blocked_reasons"] == ["system_ledger_position_insufficient_at_submit"]
+        tmp_path, repo_part, _Position(420), _sell_packet(301, key="live-intake:f5-sell-next-over-001")
+    )["blocked_reasons"] == ["broker_position_insufficient_at_submit"]
     assert _run(
-        tmp_path, repo_part, _Position(3500), _sell_packet(300, key="live-intake:f5-sell-next-ok-001")
+        tmp_path, repo_part, _Position(420), _sell_packet(300, key="live-intake:f5-sell-next-ok-001")
     )["status"] == "submitted"
 
 

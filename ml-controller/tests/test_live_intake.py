@@ -2699,7 +2699,8 @@ def test_cr_r2_f1_already_reached_broker_sell_never_retries(legs):
 
 
 def test_cr_r2_f2_slow_control_read_holds_pass_and_next_minute_submits_cleanly():
-    """CR r2 F2(2): control read taking 8s burns packet TTL -> hold (0 orders sent), next minute submits cleanly (1 order)."""
+    """Card #162 11:42 TW + CR r2 F2(2): control read runs BEFORE signing so slow control does NOT burn 5s TTL;
+    if signing itself produces an expired/insufficient-TTL packet, intake alerts & holds (0 relayed) until fresh."""
     repo, _ = _repo()
     gw = Gateway(repo)
     orders = [_order(1, "buy", 2000, 100.0, day="2026-12-09"), _order(2, "sell", 1000, 100.0)]
@@ -2717,7 +2718,7 @@ def test_cr_r2_f2_slow_control_read_holds_pass_and_next_minute_submits_cleanly()
     def slow_then_fast_control():
         control_reads["count"] += 1
         if control_reads["count"] == 2:
-            # Simulate D1 taking 8s on pre-submit check after signing (5s TTL expired!).
+            # Control read runs BEFORE signing: taking 8s does NOT burn the 5s packet TTL!
             clock["now"] = clock["now"] + timedelta(seconds=8)
         return OPEN
 
@@ -2728,22 +2729,51 @@ def test_cr_r2_f2_slow_control_read_holds_pass_and_next_minute_submits_cleanly()
         paper_portfolio_value=lambda o: 2_000_000.0, now=clock["now"], clock=lambda: clock["now"],
         system_sellable_shares=lambda s: 600,
     )
-    assert gw.calls == [], "slow control read burning TTL must hold with 0 orders sent"
-    assert repo.get("paper_orders:2")["status"] == "RECEIVED"
-    assert "paper_orders:2:packet_ttl_insufficient_before_relay" in out1["errors"]
-
-    # Next minute: fast control read -> re-signs fresh packet and submits cleanly (total 1 order).
-    clock["now"] = _tw(DAY, "10:02")
-    out2 = li.run_live_intake(
-        paper_orders=orders, live_config=_config(), trading_day_confirmed=True,
-        submission_state=lambda: OPEN, market=broker, repository=repo, relay=gw.relay,
-        status=lambda key: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
-        paper_portfolio_value=lambda o: 2_000_000.0, now=clock["now"], clock=lambda: clock["now"],
-        system_sellable_shares=lambda s: 600,
-    )
-    assert out2["relayed"] == ["paper_orders:2"]
+    assert out1["relayed"] == ["paper_orders:2"]
     assert repo.get("paper_orders:2")["status"] == "RELAYED"
     assert len(gw.calls) == 1
+    assert out1["submit_latencies"][0]["sign_to_submit_ms"] >= 0.0
+
+    # Separate check: if signed_packet itself returns an expired TTL (< MIN_PACKET_TTL_MARGIN_SECONDS),
+    # intake emits SELL_PACKET_EXPIRED_ALERT, does NOT relay, and next minute submits cleanly.
+    repo2, _ = _repo()
+    gw2 = Gateway(repo2)
+    clock2 = {"now": _tw(DAY, "10:01"), "stale": True}
+    warned2: list[tuple[str, dict]] = []
+
+    class StaleSignBroker(FakeBroker):
+        def signed_packet(self, intent, key, trade_date):
+            packet, sig = super().signed_packet(intent, key, trade_date)
+            ttl = 0.2 if clock2["stale"] else 5.0
+            packet["expires_at"] = (clock2["now"] + timedelta(seconds=ttl)).astimezone(UTC).isoformat()
+            return packet, sig
+
+    broker2 = StaleSignBroker(holdings={"2330": 600})
+    out_stale = li.run_live_intake(
+        paper_orders=orders, live_config=_config(), trading_day_confirmed=True,
+        submission_state=lambda: OPEN, market=broker2, repository=repo2, relay=gw2.relay,
+        status=lambda key: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
+        paper_portfolio_value=lambda o: 2_000_000.0, now=clock2["now"], clock=lambda: clock2["now"],
+        warn=lambda e, d: warned2.append((e, dict(d))),
+        system_sellable_shares=lambda s: 600,
+    )
+    assert gw2.calls == [], "expired packet before relay must hold with 0 orders sent"
+    assert repo2.get("paper_orders:2")["status"] == "RECEIVED"
+    assert "paper_orders:2:packet_ttl_insufficient_before_relay" in out_stale["errors"]
+    assert any(e == li.SELL_PACKET_EXPIRED_ALERT for e, _ in warned2)
+
+    clock2["now"] = _tw(DAY, "10:02")
+    clock2["stale"] = False
+    out_ok = li.run_live_intake(
+        paper_orders=orders, live_config=_config(), trading_day_confirmed=True,
+        submission_state=lambda: OPEN, market=broker2, repository=repo2, relay=gw2.relay,
+        status=lambda key: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
+        paper_portfolio_value=lambda o: 2_000_000.0, now=clock2["now"], clock=lambda: clock2["now"],
+        system_sellable_shares=lambda s: 600,
+    )
+    assert out_ok["relayed"] == ["paper_orders:2"]
+    assert repo2.get("paper_orders:2")["status"] == "RELAYED"
+    assert len(gw2.calls) == 1
 
 
 def test_cr_r2_f2_gateway_pre_reserve_expired_packet_retries_same_day_not_next_day():
@@ -2764,14 +2794,15 @@ def test_cr_r2_f2_gateway_pre_reserve_expired_packet_retries_same_day_not_next_d
     row1 = repo.get("paper_orders:2")
     assert row1["status"] == "DEFERRED"
     assert json.loads(row1["status_reason"])["same_day_retry"] is True
-    assert len(gw.calls) == 1
+    # Card #162 11:42 TW: bounded 1 immediate re-sign in same pass (2 attempts total), then retries next minute.
+    assert len(gw.calls) == 2
 
     # Next minute on the SAME trading day -> retries and succeeds immediately!
     gw.answer = "submitted"
     out2 = _run(repo, broker, gw, orders, _tw(DAY, "10:02"))
     assert out2["relayed"] == ["paper_orders:2"]
     assert repo.get("paper_orders:2")["status"] == "RELAYED"
-    assert len(gw.calls) == 2
+    assert len(gw.calls) == 3
 
 
 def test_cr_r2_f2_retry_alert_runs_after_relay_never_between_sign_and_relay():
@@ -2971,28 +3002,35 @@ def _seed_ledger_row(conn: sqlite3.Connection, *, key: str, symbol: str, side: s
 
 
 def test_cr_r2_f5_only_sells_system_bought_shares_full_exit_partial_trim_retry_and_corp_action():
-    """Wei 12/26 AQ: NEVER sell personal holdings; enforce ledger sellable across full exit, partial trim, :retry, topup, corp action."""
-    # Case 1: Broker has 3,000 personal shares, system bought 0 -> 0 sent (SKIPPED).
+    """Wei 12/26 AQ (dedicated algo account):
+    - Zero system buy record -> NEVER sell (SKIPPED), block buys + alert.
+    - Has system buy record -> sell cap uses broker actual minus open sells (so under-counted ledger
+      never blocks stop-loss), while ANY ledger != broker mismatch blocks buys + emits alert!
+    """
+    # Case 1: Broker has 3,000 shares, system bought 0 -> 0 sent (SKIPPED) + mismatch alert.
     repo1, _ = _repo()
     gw1 = Gateway(repo1)
+    warned1: list[tuple[str, dict]] = []
     orders_full = [_order(1, "buy", 1000, 100.0, day="2026-12-09"), _order(2, "sell", 1000, 100.0)]
     li.run_live_intake(
         paper_orders=orders_full, live_config=_config(), trading_day_confirmed=True,
         submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 3000}), repository=repo1,
         relay=gw1.relay, status=lambda k: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
         paper_portfolio_value=lambda o: 2_000_000.0, now=_tw(DAY, "10:01"), clock=lambda: _tw(DAY, "10:01"),
+        warn=lambda e, d: warned1.append((e, dict(d))),
     )
     assert repo1.get("paper_orders:2")["status"] == "SKIPPED"
     assert repo1.get("paper_orders:2")["live_shares"] == 0 and gw1.calls == []
+    assert any(e == li.SELL_LEDGER_MISMATCH_ALERT and d["symbol"] == "2330" for e, d in warned1)
 
-    # Case 2: System bought 500, broker has 3,500 -> full exit max sell 500; partial 40% trim sells 200 (40% of 500).
+    # Case 2: Dedicated account — system bought 500, broker has 500 -> full exit sells 500; partial 40% trim sells 200.
     repo2, conn2 = _repo()
     _seed_ledger_row(conn2, key="b-500", symbol="2330", side="buy", requested=500, filled=500,
                      status="FILLED", broker_order_id="B-500")
     gw2 = Gateway(repo2)
     li.run_live_intake(
         paper_orders=orders_full, live_config=_config(), trading_day_confirmed=True,
-        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 3500}), repository=repo2,
+        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 500}), repository=repo2,
         relay=gw2.relay, status=lambda k: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
         paper_portfolio_value=lambda o: 2_000_000.0, now=_tw(DAY, "10:01"), clock=lambda: _tw(DAY, "10:01"),
     )
@@ -3006,14 +3044,14 @@ def test_cr_r2_f5_only_sells_system_bought_shares_full_exit_partial_trim_retry_a
     orders_trim = [_order(1, "buy", 1000, 100.0, day="2026-12-09"), _order(2, "sell", 400, 100.0)]
     li.run_live_intake(
         paper_orders=orders_trim, live_config=_config(), trading_day_confirmed=True,
-        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 3500}), repository=repo2p,
+        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 500}), repository=repo2p,
         relay=gw2p.relay, status=lambda k: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
         paper_portfolio_value=lambda o: 2_000_000.0, now=_tw(DAY, "10:01"), clock=lambda: _tw(DAY, "10:01"),
     )
     assert repo2p.get("paper_orders:2")["live_shares"] == 200
     assert gw2p.calls[0]["intent"]["requestedShares"] == 200
 
-    # Case 3: System bought 500, sold 200 -> max sell 300.
+    # Case 3: System bought 500, sold 200, broker holds 300 -> max sell 300.
     repo3, conn3 = _repo()
     _seed_ledger_row(conn3, key="b-500-3", symbol="2330", side="buy", requested=500, filled=500,
                      status="FILLED", broker_order_id="B-500-3")
@@ -3022,34 +3060,42 @@ def test_cr_r2_f5_only_sells_system_bought_shares_full_exit_partial_trim_retry_a
     gw3 = Gateway(repo3)
     li.run_live_intake(
         paper_orders=orders_full, live_config=_config(), trading_day_confirmed=True,
-        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 3300}), repository=repo3,
+        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 300}), repository=repo3,
         relay=gw3.relay, status=lambda k: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
         paper_portfolio_value=lambda o: 2_000_000.0, now=_tw(DAY, "10:01"), clock=lambda: _tw(DAY, "10:01"),
     )
     assert gw3.calls[0]["intent"]["requestedShares"] == 300
 
-    # Case 4: System buy of 500 only filled 300 -> max sell 300.
+    # Case 4: System buy of 500 under-counted at 300 (late fill) while broker holds 500:
+    # Wei 12/26 AQ -> stop-loss sells full 500 (broker actual), blocks new buys + emits mismatch alert!
     repo4, conn4 = _repo()
     _seed_ledger_row(conn4, key="b-500-part", symbol="2330", side="buy", requested=500, filled=300,
-                     status="CANCELLED", broker_order_id="B-500-PART")
+                     status="PARTIALLY_FILLED", broker_order_id="B-500-PART")
     gw4 = Gateway(repo4)
+    warned4: list[tuple[str, dict]] = []
+    orders_with_buy = orders_full + [_order(3, "buy", 500, 100.0, symbol="2317")]
     li.run_live_intake(
-        paper_orders=orders_full, live_config=_config(), trading_day_confirmed=True,
-        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 3300}), repository=repo4,
+        paper_orders=orders_with_buy, live_config=_config(), trading_day_confirmed=True,
+        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 500}), repository=repo4,
         relay=gw4.relay, status=lambda k: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
         paper_portfolio_value=lambda o: 2_000_000.0, now=_tw(DAY, "10:01"), clock=lambda: _tw(DAY, "10:01"),
+        warn=lambda e, d: warned4.append((e, dict(d))),
     )
-    assert gw4.calls[0]["intent"]["requestedShares"] == 300
+    assert [c["intent"]["symbol"] for c in gw4.calls] == ["2330"], "sell proceeds while new buy 2317 is blocked"
+    assert gw4.calls[0]["intent"]["requestedShares"] == 500
+    assert any(
+        e == li.SELL_LEDGER_MISMATCH_ALERT and d["symbol"] == "2330" and d["diff_shares"] == 200
+        for e, d in warned4
+    )
 
-    # Case 5: :retry path caps at system ledger (500) even when broker holds 3,500;
-    # and if system ledger drops to 0 while broker still holds Wei's 3,000, :retry is NOT sent!
+    # Case 5: :retry path sells broker actual (500) when system bought 500.
     repo5, conn5 = _repo()
     _seed_ledger_row(conn5, key="b-500-5", symbol="2330", side="buy", requested=500, filled=500,
                      status="FILLED", broker_order_id="B-500-5")
     gw5 = Gateway(repo5, answer=TimeoutError("timeout"))
     li.run_live_intake(
         paper_orders=orders_full, live_config=_config(), trading_day_confirmed=True,
-        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 3500}), repository=repo5,
+        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 500}), repository=repo5,
         relay=gw5.relay, status=lambda k: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
         paper_portfolio_value=lambda o: 2_000_000.0, now=_tw(DAY, "10:01"), clock=lambda: _tw(DAY, "10:01"),
     )
@@ -3057,14 +3103,14 @@ def test_cr_r2_f5_only_sells_system_bought_shares_full_exit_partial_trim_retry_a
     gw5.answer = "submitted"
     li.run_live_intake(
         paper_orders=orders_full, live_config=_config(), trading_day_confirmed=True,
-        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 3500}), repository=repo5,
+        submission_state=lambda: OPEN, market=FakeBroker(holdings={"2330": 500}), repository=repo5,
         relay=gw5.relay, status=lambda k: dict(NOT_FOUND_404), fees=FEES, risk_config=RISK,
         paper_portfolio_value=lambda o: 2_000_000.0, now=_tw(NEXT, "09:05"), clock=lambda: _tw(NEXT, "09:05"),
     )
     assert repo5.get("paper_orders:2:retry")["status"] == "RELAYED"
-    assert gw5.calls[1]["intent"]["requestedShares"] == 500, ":retry must cap at system 500, NEVER broker 3500"
+    assert gw5.calls[1]["intent"]["requestedShares"] == 500
 
-    # Case 6: Corporate action (reverse split: ledger=1000 > broker=500) -> alert + cap at 500.
+    # Case 6: Corporate action (reverse split: ledger=1000 > broker=500) -> alert + cap at broker 500 + block buys.
     repo6, conn6 = _repo()
     _seed_ledger_row(conn6, key="b-1000-6", symbol="2330", side="buy", requested=1000, filled=1000,
                      status="FILLED", broker_order_id="B-1000-6")
@@ -3078,7 +3124,7 @@ def test_cr_r2_f5_only_sells_system_bought_shares_full_exit_partial_trim_retry_a
         warn=lambda e, d: warned6.append((e, dict(d))),
     )
     assert gw6.calls[0]["intent"]["requestedShares"] == 500
-    assert any(e == li.SELL_LEDGER_MISMATCH_ALERT for e, _ in warned6)
+    assert any(e == li.SELL_LEDGER_MISMATCH_ALERT and d["diff_shares"] == -500 for e, d in warned6)
 
 
 def test_cr_r2_f5_unreadable_ledger_holds_sell_and_emits_alert_never_falls_back_to_broker():

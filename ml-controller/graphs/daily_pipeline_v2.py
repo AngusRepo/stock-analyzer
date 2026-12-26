@@ -4970,36 +4970,42 @@ async def _attach_pipeline_modal_serving_context(state: PipelineStateV2) -> dict
 
 
 def _serving_expected_sessions(state: dict) -> list[str] | None:
-    """Return 0050 trading sessions <= run_date from the same sealed daily price capture (Card #649).
+    """Return verified full-market trading sessions <= run_date from the same sealed daily
+    price capture (`price_session_dates(close.parquet)` + `official_calendar_sha256`, Card #649 F3).
 
-    Never substitutes another symbol or external source; returns None/[] when absent so
-    TimeXer and ALSTM fail closed with `serving_calendar_reference_missing`.
+    Fail-closed: returns None when `official_calendar_sha256` is absent/empty or
+    `reference_sessions` is absent/empty so TimeXer and ALSTM return
+    `serving_calendar_reference_missing`. Never substitutes another source.
     """
     run_date = str(state.get("run_date") or "")[:10]
     explicit = state.get("serving_expected_sessions")
     if isinstance(explicit, list):
-        return sorted(
+        sessions = sorted(
             {
                 str(d)[:10]
                 for d in explicit
                 if str(d or "").strip() and (not run_date or str(d)[:10] <= run_date)
             }
         )
+        return sessions or None
     packet = state.get("payload_source_observations")
     binding = packet.get("single_capture_binding") if isinstance(packet, dict) else None
     price_capture = binding.get("price_capture") if isinstance(binding, dict) else None
-    if not isinstance(price_capture, dict) or "reference_sessions_0050" not in price_capture:
+    if not isinstance(price_capture, dict):
         return None
-    raw = price_capture.get("reference_sessions_0050")
-    if not isinstance(raw, list):
+    if not str(price_capture.get("official_calendar_sha256") or "").strip():
         return None
-    return sorted(
+    raw = price_capture.get("reference_sessions")
+    if not isinstance(raw, list) or not raw:
+        return None
+    sessions = sorted(
         {
             str(d)[:10]
             for d in raw
             if str(d or "").strip() and (not run_date or str(d)[:10] <= run_date)
         }
     )
+    return sessions or None
 
 
 def _pit_feature_source_sets(state, semantics, *, research_only: bool) -> dict:

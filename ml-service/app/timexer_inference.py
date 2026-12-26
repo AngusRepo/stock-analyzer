@@ -14,6 +14,7 @@ import numpy as np
 from .sequence_training import (
     SERVING_CALENDAR_LOOKBACK_SESSIONS,
     canonical_session_calendar,
+    dropped_window_sessions,
     validate_serving_calendar,
 )
 from .timexer_contract import metadata_contract, SCORE_SEMANTIC, canonical_checksum
@@ -125,7 +126,12 @@ def batch_predict(*, series_list, artifact_identity, feature_source, signal_date
         histories[symbol] = (row['dates'], row['prices'])
     union_calendar = sorted({str(d)[:10] for dates, _ in histories.values() for d in dates if d})
     calendar = canonical_session_calendar([{'dates': dates} for dates, _ in histories.values()])
-    dropped_sessions = sorted(set(union_calendar) - set(calendar))
+    window_len = int((config.get('architecture') or {}).get('seq_len') or 168)
+    dropped_sessions = dropped_window_sessions(
+        union_calendar=union_calendar,
+        canonical_calendar=calendar,
+        window_sessions=window_len,
+    )
     cal_check = validate_serving_calendar(
         calendar=calendar,
         expected_sessions=expected_sessions,

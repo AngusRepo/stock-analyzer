@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import sys
@@ -24,13 +25,17 @@ from typing import Any
 import numpy as np
 
 ML_SERVICE_ROOT = Path(__file__).resolve().parents[1]
-if str(ML_SERVICE_ROOT) not in sys.path:
-    sys.path.insert(0, str(ML_SERVICE_ROOT))
+REPO_ROOT = ML_SERVICE_ROOT.parent
+ML_CONTROLLER_ROOT = REPO_ROOT / "ml-controller"
+for _p in (ML_SERVICE_ROOT, ML_CONTROLLER_ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from app import alstm_family as alstm_fam  # noqa: E402
 from app.sequence_training import (  # noqa: E402
     SERVING_CALENDAR_LOOKBACK_SESSIONS,
     canonical_session_calendar,
+    dropped_window_sessions,
     validate_serving_calendar,
 )
 
@@ -44,28 +49,25 @@ def _load_json_file(path: Path) -> dict[str, Any]:
     return json.loads(raw.decode("utf-8"))
 
 
-def load_0050_sessions_from_capture_dir(capture_dir: Path, *, signal_date: str) -> list[str]:
-    """Read 0050 valid trading sessions <= signal_date from local close.parquet & adj_close.parquet."""
-    import polars as pl
+def load_market_sessions_from_capture_dir(capture_dir: Path, *, signal_date: str) -> list[str] | None:
+    """Read full-market trading sessions <= signal_date from local close.parquet via
+    `training_session_calendar.price_session_dates`, requiring a non-empty
+    `official_calendar_sha256` in manifest.json (fail-closed: returns None if absent)."""
+    from services.training_session_calendar import price_session_dates
 
+    manifest_path = capture_dir / "manifest.json"
     close_path = capture_dir / "close.parquet"
-    adj_path = capture_dir / "adj_close.parquet"
-    if not close_path.exists() or not adj_path.exists():
-        return []
-    sets: list[set[str]] = []
-    for parquet_path in (close_path, adj_path):
-        frame = pl.read_parquet(parquet_path)
-        if "date" not in frame.columns or "0050" not in frame.columns:
-            return []
-        valid = (
-            frame.select(
-                pl.col("date").cast(pl.String).str.slice(0, 10).alias("date"),
-                pl.col("0050").cast(pl.Float64, strict=False).alias("_v"),
-            )
-            .filter((pl.col("date") <= signal_date) & pl.col("_v").is_finite() & (pl.col("_v") > 0))
-        )
-        sets.append(set(valid["date"].to_list()))
-    return sorted(sets[0] & sets[1])
+    if not manifest_path.exists() or not close_path.exists():
+        return None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not str(manifest.get("official_calendar_sha256") or "").strip():
+        return None
+    raw = close_path.read_bytes()
+    expected_close_sha = (manifest.get("checksums") or {}).get("close")
+    if expected_close_sha and hashlib.sha256(raw).hexdigest() != expected_close_sha:
+        raise ValueError("replay_price_capture_close_checksum_mismatch")
+    sessions = [d for d in price_session_dates(raw) if d <= signal_date]
+    return sessions or None
 
 
 def _resolve_capture_dir(price_capture_root: Path | None, signal_date: str) -> Path | None:
@@ -80,7 +82,7 @@ def _resolve_capture_dir(price_capture_root: Path | None, signal_date: str) -> P
         price_capture_root,
     ]
     for candidate in candidates:
-        if (candidate / "close.parquet").exists() and (candidate / "adj_close.parquet").exists():
+        if (candidate / "close.parquet").exists() and (candidate / "manifest.json").exists():
             return candidate
     return None
 
@@ -215,7 +217,11 @@ def _replay_timexer_day(
             histories[sym] = dates
     union_calendar = sorted({d for dates in histories.values() for d in dates})
     canonical_calendar = canonical_session_calendar([{"dates": dates} for dates in histories.values()])
-    dropped_sessions = sorted(set(union_calendar) - set(canonical_calendar))
+    dropped_sessions = dropped_window_sessions(
+        union_calendar=union_calendar,
+        canonical_calendar=canonical_calendar,
+        window_sessions=TIMEXER_SEQ_LEN,
+    )
     cal_check = validate_serving_calendar(
         calendar=canonical_calendar,
         expected_sessions=expected_sessions,
@@ -276,8 +282,12 @@ def replay_request_file(
     if expected is None:
         capture_dir = _resolve_capture_dir(price_capture_root, signal_date)
         if capture_dir is not None:
-            expected = load_0050_sessions_from_capture_dir(capture_dir, signal_date=signal_date)
-            expected_source = f"local_capture:{capture_dir}"
+            expected = load_market_sessions_from_capture_dir(capture_dir, signal_date=signal_date)
+            expected_source = (
+                f"local_capture:{capture_dir}"
+                if expected is not None
+                else f"local_capture_unverified:{capture_dir}"
+            )
         else:
             expected_source = "missing"
     payloads = req.get("payloads") or []
@@ -327,8 +337,10 @@ def replay_requests(
     days.sort(key=lambda r: (r["signal_date"], r["file"]))
     totals = {}
     for model_name in ("ALSTM", "TimeXer"):
+        counts = [d[model_name]["n_symbols"] for d in days]
         totals[model_name] = {
             "days": len(days),
+            "min_n_symbols": min(counts) if counts else 0,
             "total_dropped_sessions": sum(d[model_name]["dropped_sessions_count"] for d in days),
             "total_missing_sessions": sum(d[model_name]["missing_sessions_count"] for d in days),
             "total_batch_unavailable": sum(d[model_name]["batch_unavailable"] for d in days),
@@ -378,8 +390,8 @@ def main(argv: list[str] | None = None) -> int:
         "--price-capture-dir",
         type=Path,
         default=None,
-        help="Optional local directory containing daily_price_full_vintage/{close,adj_close}.parquet "
-        "(either directly or under <signal_date>/...) for 0050 expected_sessions on pre-#649 requests.",
+        help="Optional local directory containing daily_price_full_vintage/{manifest.json,close.parquet} "
+        "(either directly or under <signal_date>/...) for verified full-market expected_sessions on pre-#649 requests.",
     )
     parser.add_argument(
         "--alstm-checkpoint",
@@ -401,13 +413,13 @@ def main(argv: list[str] | None = None) -> int:
         alstm_checkpoint=args.alstm_checkpoint,
     )
     print(f"Card #649 Replay ({report['days_replayed']} day(s)) -> {report['go_no_go']}")
-    print("date       | model   | dropped | missing | batch_unavail | score_diff | status")
-    print("-----------+---------+---------+---------+---------------+------------+-------")
+    print("date       | model   | n_sym | dropped | missing | batch_unavail | score_diff | status")
+    print("-----------+---------+-------+---------+---------+---------------+------------+-------")
     for day in report["days"]:
         for model_name in ("ALSTM", "TimeXer"):
             m = day[model_name]
             print(
-                f"{day['signal_date']:10s} | {model_name:7s} | {m['dropped_sessions_count']:7d} | "
+                f"{day['signal_date']:10s} | {model_name:7s} | {m['n_symbols']:5d} | {m['dropped_sessions_count']:7d} | "
                 f"{m['missing_sessions_count']:7d} | {m['batch_unavailable']:13d} | "
                 f"{m['score_diff_stocks']:10d} | {m['calendar_status']}"
             )

@@ -39,6 +39,7 @@ from app.sequence_training import (  # noqa: E402
     SERVING_CALENDAR_REFERENCE_MISSING,
     SERVING_CALENDAR_SESSION_MISSING,
     canonical_session_calendar,
+    dropped_window_sessions,
     validate_serving_calendar,
 )
 
@@ -594,6 +595,127 @@ def test_alstm_batch_predict_forwards_expected_sessions_fail_closed(monkeypatch)
 # ===================================================================== Shared helper & replay script tests
 
 
+def test_timexer_suspended_stock_old_dates_outside_168_window_produce_empty_dropped_sessions(monkeypatch):
+    """Card #649 F2: suspended stock with long history reaching years before the last 168
+    canonical sessions must NOT pollute dropped_sessions; rogue date INSIDE the 168-session
+    window MUST be reported identically by both inference and replay."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "replay_649_f2", Path(__file__).resolve().parents[1] / "scripts" / "replay_serving_calendar_649.py"
+    )
+    replay_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(replay_mod)
+
+    old_pre_history = _trading_days(120, start="2023-01-03")
+    recent_days = _trading_days(180, start="2025-01-02")
+    symbols = [f"{2000 + i}" for i in range(N_STOCKS)]
+
+    bucket, series_list, identity, feature_source, signal_date = _timexer_fixture(
+        monkeypatch, days=recent_days, symbols=symbols
+    )
+    # Give stock 2000 an extra 120 older pre-2025 trading days (mimicking a suspended stock whose
+    # 1024-bar lookback reaches older dates where <20% of today's universe has bars).
+    series_list[0]["dates"] = old_pre_history + series_list[0]["dates"]
+    series_list[0]["prices"] = [45.0] * len(old_pre_history) + series_list[0]["prices"]
+
+    rows, receipt = timexer_inference.batch_predict_with_receipt(
+        series_list=series_list,
+        artifact_identity=identity,
+        feature_source=feature_source,
+        signal_date=signal_date,
+        version="v-test",
+        bucket=bucket,
+        expected_sessions=recent_days,
+    )
+    assert receipt["calendar_status"] == "ok"
+    assert receipt["dropped_sessions"] == []
+    assert all(r["available"] is True for r in rows)
+
+    replay_res = replay_mod._replay_timexer_day(
+        series_list, signal_date=signal_date, expected_sessions=recent_days
+    )
+    assert replay_res["dropped_sessions"] == []
+    assert replay_res["dropped_sessions_count"] == 0
+    assert replay_res["score_diff_stocks"] == 0
+
+    # Now add a rogue date INSIDE the recent 168-session window -> BOTH inference & replay report it.
+    idx_fri = next(
+        i for i in range(130, 175)
+        if (np.datetime64(recent_days[i + 1]) - np.datetime64(recent_days[i])).astype(int) >= 3
+    )
+    rogue_in_window = _weekend_between(recent_days[idx_fri], recent_days[idx_fri + 1])
+    series_with_rogue = [dict(r) for r in series_list]
+    series_with_rogue[0]["dates"] = sorted(set(series_with_rogue[0]["dates"]) | {rogue_in_window})
+    series_with_rogue[0]["prices"] = [50.0] * len(series_with_rogue[0]["dates"])
+
+    rows_rogue, receipt_rogue = timexer_inference.batch_predict_with_receipt(
+        series_list=series_with_rogue,
+        artifact_identity=identity,
+        feature_source=feature_source,
+        signal_date=signal_date,
+        version="v-test",
+        bucket=bucket,
+        expected_sessions=recent_days,
+    )
+    assert receipt_rogue["dropped_sessions"] == [rogue_in_window]
+    by_sym = {r["symbol"]: r for r in rows_rogue}
+    assert by_sym["2000"]["available"] is False
+    assert by_sym["2000"]["reason"] == "timexer_window_session_not_canonical"
+
+    replay_rogue = replay_mod._replay_timexer_day(
+        series_with_rogue, signal_date=signal_date, expected_sessions=recent_days
+    )
+    assert replay_rogue["dropped_sessions"] == [rogue_in_window]
+    assert replay_rogue["non_canonical_window_stocks"] == 1
+
+
+def test_f3_0050_halted_5_days_while_market_trades_scores_normally_for_both_models(monkeypatch):
+    """Card #649 F3 (Claude Option A): reference calendar comes from full-market
+    `training_session_calendar.price_session_dates(close.parquet)` (not 0050).
+    When 0050 alone is halted for 5 consecutive trading days while >=100 market symbols
+    trade normally, both TimeXer and ALSTM MUST score normally."""
+    from services.training_session_calendar import price_session_dates
+
+    days = _trading_days(180)
+    # Build 110-column full-market close.parquet where 0050 is null for the last 5 sessions!
+    cols: dict[str, list] = {"date": days}
+    cols["0050"] = [180.0] * (len(days) - 5) + [None] * 5
+    for i in range(109):
+        cols[f"{2000 + i}"] = [50.0 + i * 0.1] * len(days)
+    buf = io.BytesIO()
+    pl.DataFrame(cols).write_parquet(buf)
+    expected_sessions = price_session_dates(buf.getvalue())
+    assert expected_sessions == days  # 0050 5-day halt does NOT drop those 5 market sessions!
+
+    symbols = [f"{2000 + i}" for i in range(N_STOCKS)]
+    bucket, series_list, identity, feature_source, signal_date = _timexer_fixture(
+        monkeypatch, days=days, symbols=symbols
+    )
+    tx_rows, tx_receipt = timexer_inference.batch_predict_with_receipt(
+        series_list=series_list,
+        artifact_identity=identity,
+        feature_source=feature_source,
+        signal_date=signal_date,
+        version="v-test",
+        bucket=bucket,
+        expected_sessions=expected_sessions,
+    )
+    assert tx_receipt["calendar_status"] == "ok"
+    assert tx_receipt["scored"] == N_STOCKS
+    assert all(r["available"] is True for r in tx_rows)
+
+    alstm_days = days[-90:]
+    payloads = _alstm_payloads(alstm_days, symbols)
+    model, stats = _alstm_model_and_stats()
+    al_rows, al_receipt = alstm_fam.predict_payloads(
+        model, stats, payloads, signal_date=signal_date, expected_sessions=expected_sessions
+    )
+    assert al_receipt["calendar_status"] == "ok"
+    assert al_receipt["scored"] == N_STOCKS
+    assert all(r["available"] is True for r in al_rows)
+
+
 def test_validate_serving_calendar_only_checks_recent_60_sessions():
     days = _trading_days(90)
     # Missing day at index 5 (85 sessions ago, outside last 60) -> ok
@@ -616,11 +738,25 @@ def test_replay_script_reports_go_on_clean_and_hold_on_fault(tmp_path):
 
     days = _trading_days(180)
     symbols = [f"{4000 + i}" for i in range(N_STOCKS)]
-    # Write local 0050 capture parquets
+    # Write local full-market close.parquet (>=100 stocks; 0050 halted last 5 days!) + manifest with official_calendar_sha256
     cap_dir = tmp_path / "capture" / "daily_price_full_vintage"
     cap_dir.mkdir(parents=True)
-    for name in ("close", "adj_close"):
-        pl.DataFrame({"date": days, "0050": [150.0] * len(days)}).write_parquet(cap_dir / f"{name}.parquet")
+    close_cols: dict[str, list] = {"date": days, "0050": [150.0] * (len(days) - 5) + [None] * 5}
+    for i in range(105):
+        close_cols[f"{4000 + i}"] = [100.0 + i * 0.1] * len(days)
+    close_path = cap_dir / "close.parquet"
+    pl.DataFrame(close_cols).write_parquet(close_path)
+    close_sha = hashlib.sha256(close_path.read_bytes()).hexdigest()
+    (cap_dir / "manifest.json").write_text(
+        json.dumps({
+            "schema_version": "finlab-adjusted-price-single-capture-v1",
+            "capture_id": "cap-replay",
+            "end_date": days[-1],
+            "official_calendar_sha256": "c" * 64,
+            "checksums": {"close": close_sha},
+        }),
+        encoding="utf-8",
+    )
 
     payloads = _alstm_payloads(days, symbols)
     series = [{"symbol": s, "dates": days, "prices": [100.0] * len(days)} for s in symbols]
@@ -632,13 +768,26 @@ def test_replay_script_reports_go_on_clean_and_hold_on_fault(tmp_path):
     report = mod.replay_requests([clean_req], price_capture_root=tmp_path / "capture")
     assert report["go_no_go"] == "GO"
     assert report["totals"]["ALSTM"] == {
-        "days": 1, "total_dropped_sessions": 0, "total_missing_sessions": 0,
+        "days": 1, "min_n_symbols": N_STOCKS, "total_dropped_sessions": 0, "total_missing_sessions": 0,
         "total_batch_unavailable": 0, "total_score_diff_stocks": 0,
     }
     assert report["totals"]["TimeXer"] == {
-        "days": 1, "total_dropped_sessions": 0, "total_missing_sessions": 0,
+        "days": 1, "min_n_symbols": N_STOCKS, "total_dropped_sessions": 0, "total_missing_sessions": 0,
         "total_batch_unavailable": 0, "total_score_diff_stocks": 0,
     }
+
+    # Missing official_calendar_sha256 in capture manifest -> fail-closed HOLD_ASK_CLAUDE_WEI!
+    unverified_dir = tmp_path / "unverified" / "daily_price_full_vintage"
+    unverified_dir.mkdir(parents=True)
+    (unverified_dir / "close.parquet").write_bytes(close_path.read_bytes())
+    (unverified_dir / "manifest.json").write_text(
+        json.dumps({"schema_version": "finlab-adjusted-price-single-capture-v1", "checksums": {"close": close_sha}}),
+        encoding="utf-8",
+    )
+    unverified_report = mod.replay_requests([clean_req], price_capture_root=tmp_path / "unverified")
+    assert unverified_report["go_no_go"] == "HOLD_ASK_CLAUDE_WEI"
+    assert unverified_report["days"][0]["ALSTM"]["calendar_status"] == SERVING_CALENDAR_REFERENCE_MISSING
+    assert unverified_report["days"][0]["TimeXer"]["calendar_status"] == SERVING_CALENDAR_REFERENCE_MISSING
 
     # Inject a 3% weird date -> HOLD_ASK_CLAUDE_WEI with exact counts
     idx_fri = next(

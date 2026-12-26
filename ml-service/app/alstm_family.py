@@ -27,7 +27,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from .sequence_training import canonical_session_calendar, validate_serving_calendar
+from .sequence_training import canonical_session_calendar, dropped_window_sessions, validate_serving_calendar
 
 MODEL_NAME = "ALSTM"
 PAD = 60
@@ -381,9 +381,11 @@ def serving_panel_from_payloads(payloads: list[dict], *, signal_date: str) -> tu
         sessions.update(bars)
     union_calendar = sorted(sessions)
     calendar = canonical_session_calendar([{"dates": sorted(bars)} for bars in per_symbol])
-    window_start = calendar[max(0, len(calendar) - SEQ_LEN)] if calendar else None
-    all_dropped = sorted(set(union_calendar) - set(calendar))
-    dropped_sessions = [d for d in all_dropped if window_start is None or d >= window_start]
+    dropped_sessions = dropped_window_sessions(
+        union_calendar=union_calendar,
+        canonical_calendar=calendar,
+        window_sessions=SEQ_LEN,
+    )
     day_index = {d: i for i, d in enumerate(calendar)}
     fields = {name: np.full((len(calendar), len(symbols)), np.nan, dtype=np.float64) for name in CAPTURE_FIELDS}
     for j, bars in enumerate(per_symbol):

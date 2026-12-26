@@ -1,5 +1,6 @@
-"""Card #649 controller tests: 0050 reference sessions from sealed capture, Modal dispatch,
-calendar receipt logging, and existing R33 model-unavailable alerting on whole-batch failure."""
+"""Card #649 controller tests: full-market reference sessions (`price_session_dates(close.parquet)`
++ `official_calendar_sha256`), Modal dispatch, calendar receipt logging, and existing R33
+model-unavailable alerting on whole-batch failure."""
 from __future__ import annotations
 
 import asyncio
@@ -37,7 +38,14 @@ class _Bucket:
         return _Blob()
 
 
-def _capture_bucket(*, dates, values_0050=None):
+def _capture_bucket(
+    *,
+    dates,
+    n_market_symbols: int = 105,
+    values_0050=None,
+    official_calendar_sha256: str | None = "c" * 64,
+    market_missing_day_idx: int | None = None,
+):
     bucket = _Bucket()
     root = "capture/raw/daily_price_full_vintage"
     checksums = {}
@@ -53,9 +61,15 @@ def _capture_bucket(*, dates, values_0050=None):
         "adj_open": [50.0 + i * 0.5 for i in range(n)],
     }
     for field in PRICE_FIELDS:
-        cols = {"date": dates, "3004": base_vals[field]}
+        cols: dict[str, list] = {"date": dates, "3004": list(base_vals[field])}
+        for s_i in range(n_market_symbols):
+            sym = f"{5000 + s_i}"
+            vals = list(base_vals[field])
+            if market_missing_day_idx is not None and field == "close":
+                vals[market_missing_day_idx] = None
+            cols[sym] = vals
         if values_0050 is not None:
-            cols["0050"] = values_0050
+            cols["0050"] = list(values_0050)
         buf = io.BytesIO()
         pl.DataFrame(cols).write_parquet(buf)
         raw = buf.getvalue()
@@ -66,6 +80,7 @@ def _capture_bucket(*, dates, values_0050=None):
         "capture_id": "capture-649",
         "end_date": dates[-1],
         "checksums": checksums,
+        **({"official_calendar_sha256": official_calendar_sha256} if official_calendar_sha256 is not None else {}),
     }
     bucket.data[f"{root}/manifest.json"] = json.dumps(manifest).encode()
     seq = {
@@ -90,63 +105,88 @@ def _capture_bucket(*, dates, values_0050=None):
     return bucket
 
 
-def test_load_training_price_capture_extracts_0050_reference_sessions_and_never_substitutes():
-    dates = ["2026-09-25", "2026-09-28", "2026-09-29"]
-    # Normal 0050 present on all dates
-    _, _, proof_ok = load_training_price_capture(
-        _capture_bucket(dates=dates, values_0050=[180.0, 181.0, 182.0]),
+def test_load_training_price_capture_uses_full_market_sessions_and_requires_official_calendar_sha():
+    dates = ["2025-06-10", "2025-06-11", "2025-06-12", "2025-06-13", "2025-06-16", "2025-06-17"]
+    # 1. Normal full-market capture with official_calendar_sha256 + 0050 halted 5 consecutive days -> all 6 sessions kept!
+    _, _, proof_0050_halted = load_training_price_capture(
+        _capture_bucket(dates=dates, values_0050=[180.0, None, None, None, None, None]),
         sequence_gcs_prefix="seq",
         stock_rows=[{"id": 1, "symbol": "3004"}],
         prices_lookback=100,
-        run_date="2026-09-29",
+        run_date=dates[-1],
         prior_prices={},
         prior_indicators={},
     )
-    assert proof_ok["reference_sessions_0050"] == dates
+    assert proof_0050_halted["official_calendar_sha256"] == "c" * 64
+    assert proof_0050_halted["reference_sessions"] == dates
 
-    # 0050 missing today's value (None) -> today NOT in reference_sessions_0050 (never falls back to 3004!)
-    _, _, proof_stale = load_training_price_capture(
-        _capture_bucket(dates=dates, values_0050=[180.0, 181.0, None]),
+    # 2. Entire market missing a day (all market columns null on index 3) -> that day omitted from reference_sessions!
+    _, _, proof_mkt_gap = load_training_price_capture(
+        _capture_bucket(dates=dates, market_missing_day_idx=3),
         sequence_gcs_prefix="seq",
         stock_rows=[{"id": 1, "symbol": "3004"}],
         prices_lookback=100,
-        run_date="2026-09-29",
+        run_date=dates[-1],
         prior_prices={},
         prior_indicators={},
     )
-    assert proof_stale["reference_sessions_0050"] == ["2026-09-25", "2026-09-28"]
+    assert proof_mkt_gap["reference_sessions"] == [d for i, d in enumerate(dates) if i != 3]
 
-    # 0050 column completely absent -> [] (never falls back to 3004!)
-    _, _, proof_absent = load_training_price_capture(
-        _capture_bucket(dates=dates, values_0050=None),
-        sequence_gcs_prefix="seq",
-        stock_rows=[{"id": 1, "symbol": "3004"}],
-        prices_lookback=100,
-        run_date="2026-09-29",
-        prior_prices={},
-        prior_indicators={},
-    )
-    assert proof_absent["reference_sessions_0050"] == []
+    # 3. Missing or blank official_calendar_sha256 -> fail-closed (reference_sessions == [], sha == None)!
+    for bad_sha in (None, "", "   "):
+        _, _, proof_unverified = load_training_price_capture(
+            _capture_bucket(dates=dates, official_calendar_sha256=bad_sha),
+            sequence_gcs_prefix="seq",
+            stock_rows=[{"id": 1, "symbol": "3004"}],
+            prices_lookback=100,
+            run_date=dates[-1],
+            prior_prices={},
+            prior_indicators={},
+        )
+        assert proof_unverified["official_calendar_sha256"] is None
+        assert proof_unverified["reference_sessions"] == []
 
 
-def test_serving_expected_sessions_helper_reads_sealed_capture_and_never_substitutes():
+def test_serving_expected_sessions_helper_requires_official_calendar_sha_and_never_substitutes():
     dates = ["2026-09-25", "2026-09-28", "2026-09-29", "2026-09-30"]
-    state = {
+    state_ok = {
         "run_date": "2026-09-29",
         "payload_source_observations": {
             "single_capture_binding": {
-                "price_capture": {"reference_sessions_0050": dates}
+                "price_capture": {
+                    "official_calendar_sha256": "c" * 64,
+                    "reference_sessions": dates,
+                }
             }
         },
     }
-    assert graph._serving_expected_sessions(state) == ["2026-09-25", "2026-09-28", "2026-09-29"]
+    assert graph._serving_expected_sessions(state_ok) == ["2026-09-25", "2026-09-28", "2026-09-29"]
 
-    # Missing reference_sessions_0050 -> None (fail closed)
-    state_missing = {
+    # Missing or empty official_calendar_sha256 -> None (fail closed even if reference_sessions present!)
+    for bad_sha in (None, "", "   "):
+        state_no_sha = {
+            "run_date": "2026-09-29",
+            "payload_source_observations": {
+                "single_capture_binding": {
+                    "price_capture": {
+                        **({"official_calendar_sha256": bad_sha} if bad_sha is not None else {}),
+                        "reference_sessions": dates,
+                    }
+                }
+            },
+        }
+        assert graph._serving_expected_sessions(state_no_sha) is None
+
+    # Empty or missing reference_sessions -> None (fail closed)
+    state_empty = {
         "run_date": "2026-09-29",
-        "payload_source_observations": {"single_capture_binding": {"price_capture": {}}},
+        "payload_source_observations": {
+            "single_capture_binding": {
+                "price_capture": {"official_calendar_sha256": "c" * 64, "reference_sessions": []}
+            }
+        },
     }
-    assert graph._serving_expected_sessions(state_missing) is None
+    assert graph._serving_expected_sessions(state_empty) is None
 
 
 @pytest.mark.parametrize("target_model,bundle_key,reason", [
@@ -289,7 +329,8 @@ def test_r33_whole_batch_calendar_failure_triggers_existing_model_unavailable_al
     }
     packet = {k: v for k, v in state["payload_source_observations"].items() if k != "source_checksum"}
     packet["single_capture_binding"]["feature_source_digest"] = digest(state["timexer_feature_source"])
-    packet["single_capture_binding"]["price_capture"]["reference_sessions_0050"] = [day]
+    packet["single_capture_binding"]["price_capture"]["official_calendar_sha256"] = "c" * 64
+    packet["single_capture_binding"]["price_capture"]["reference_sessions"] = [day]
     packet["source_checksum"] = digest(packet)
     state["payload_source_observations"] = packet
     frozen = {k: v for k, v in state["pipeline_sequence_observations"].items() if k != "source_checksum"}

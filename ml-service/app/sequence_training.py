@@ -40,6 +40,29 @@ def canonical_session_calendar(records: list[dict[str, Any]]) -> list[str]:
     return sorted(date for date, count in counts.items() if count >= threshold)
 
 
+def dropped_window_sessions(
+    *,
+    union_calendar: Iterable[str],
+    canonical_calendar: Iterable[str],
+    window_sessions: int,
+) -> list[str]:
+    """Return non-canonical sessions on or after the start of the last `window_sessions`
+    canonical trading sessions (168 for TimeXer, 60 for ALSTM).
+
+    Older low-coverage dates (e.g. from suspended stocks whose long lookback reaches years
+    back) never enter the active inference window and are excluded.
+    """
+    canonical = sorted({str(d)[:10] for d in (canonical_calendar or []) if str(d or "").strip()})
+    union = sorted({str(d)[:10] for d in (union_calendar or []) if str(d or "").strip()})
+    all_dropped = sorted(set(union) - set(canonical))
+    if not all_dropped:
+        return []
+    if not canonical:
+        return all_dropped
+    window_start = canonical[max(0, len(canonical) - max(1, int(window_sessions)))]
+    return [d for d in all_dropped if d >= window_start]
+
+
 def validate_serving_calendar(
     *,
     calendar: Iterable[str],
@@ -47,11 +70,12 @@ def validate_serving_calendar(
     signal_date: str,
     lookback_sessions: int = SERVING_CALENDAR_LOOKBACK_SESSIONS,
 ) -> dict[str, Any]:
-    """Fail-closed check that serving's canonical calendar covers all recent 0050 sessions.
+    """Fail-closed check that serving's canonical calendar covers all recent full-market
+    trading sessions (`price_session_dates(close.parquet)` from the same sealed capture).
 
-    - Missing/empty `expected_sessions` or 0050 missing `signal_date` ->
+    - Missing/empty `expected_sessions` or reference missing `signal_date` ->
       `serving_calendar_reference_missing` (never substitute another source).
-    - Any session in 0050's recent `lookback_sessions` (60) missing from `calendar` ->
+    - Any session in the recent `lookback_sessions` (60) missing from `calendar` ->
       `serving_calendar_session_missing` with exact `missing_sessions`.
     """
     sig = str(signal_date or "")[:10]

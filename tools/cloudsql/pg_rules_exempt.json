@@ -1,0 +1,12 @@
+{
+  "schema_version": "stockvision-pg-rules-exempt-v1",
+  "spec_ref": "output/cloudsql-pg-native-cutover-20261225/SPEC.md",
+  "policy": "Per-statement exemptions ONLY. Every entry MUST specify non-empty rule, statement_key (never '*' or whole-file), and reason.",
+  "exemptions": [
+    {
+      "rule": "PG006",
+      "statement_key": "learning:read:1c89644e5c187828",
+      "reason": "worker/src/lib/datasetSnapshots.ts::getDatasetSnapshotManifest filters by PRIMARY KEY (WHERE snapshot_id = $1 LIMIT 1); at most 1 row can match so result order is strictly deterministic."
+    }
+  ]
+}

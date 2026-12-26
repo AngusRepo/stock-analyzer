@@ -50,6 +50,26 @@ export async function publishedAlphaModelOrder(db: RosterDb): Promise<string[]> 
  *  whole ensemble payload: for polling readers such as /obs. `->` keeps both as JSON text (json_extract would
  *  unquote a string, so a string-encoded array would parse into an array the full read refuses). */
 export const PUBLISHED_ALPHA_MODEL_ORDER_PROJECTED_SQL = `SELECT a.payload_json -> '$.model_order' AS model_order_json, a.payload_json -> '$.payload_checksum' AS inner_payload_checksum_json, a.state, a.production_effect, a.payload_checksum, p.payload_checksum AS pointer_checksum FROM active8_ensemble_pointer_v1 p LEFT JOIN active8_ensemble_artifacts_v1 a ON a.artifact_id=p.artifact_id WHERE p.singleton_id=1`
+export const PUBLISHED_ALPHA_MODEL_ORDER_PG_SQL =
+  'SELECT a.payload_json, a.state, a.production_effect, a.payload_checksum, p.payload_checksum AS pointer_checksum ' +
+  'FROM learning.active8_ensemble_pointer_v1 p ' +
+  'LEFT JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id ' +
+  'WHERE p.singleton_id = 1'
+
+/** PG-native single-parse counterpart of PUBLISHED_ALPHA_MODEL_ORDER_PROJECTED_SQL (Card #979 PG001 compliant). */
+export const PUBLISHED_ALPHA_MODEL_ORDER_PROJECTED_PG_SQL = `
+WITH src AS MATERIALIZED (
+  SELECT CASE WHEN a.payload_json IS JSON OBJECT THEN a.payload_json::jsonb END AS pj,
+         a.state, a.production_effect, a.payload_checksum, p.payload_checksum AS pointer_checksum
+  FROM learning.active8_ensemble_pointer_v1 p
+  LEFT JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id
+  WHERE p.singleton_id = 1
+)
+SELECT (pj -> 'model_order')::text AS model_order_json,
+       (pj -> 'payload_checksum')::text AS inner_payload_checksum_json,
+       state, production_effect, payload_checksum, pointer_checksum
+FROM src`
+
 export async function publishedAlphaModelOrderProjected(db: RosterDb): Promise<string[]> {
   const row = await db.prepare(PUBLISHED_ALPHA_MODEL_ORDER_PROJECTED_SQL)
     .first<PublishedPointerRow & {model_order_json:string|null;inner_payload_checksum_json:string|null}>()

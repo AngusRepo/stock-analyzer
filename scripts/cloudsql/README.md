@@ -29,7 +29,8 @@ Offline migration tooling, schema verification, dialect audit, and formal Cloud 
 ### Stage 0b (M1-c Executed, Wei Go Required)
 1. Provision formal Cloud SQL PG 16 instance (`cloudsql_formal_runbook.sh create` + `readback` + `create-db` with `LC_COLLATE='C'` + apply `roles.sql`).
 2. Run weekend-whitelisted keyset export (`export_d1_domain.py`, order: `learning` -> `market` -> `ops`/`core`/`paper`/`research`/`execution`), offline `scan_types.py` (G4), and `load_pg_domain.py` (G5/G8).
-3. Run `pg_catalog_diff.py` (G1), trigger & constraint live tests (G2/G3), and `measure_working_set.py` (G10) -> submit 2c8g vs 4c16g AQ to Wei.
+   - **PG-only performance indexes (`PG_ONLY_INDEXES`)**: `build_pg_ddl.py` automatically appends PG-only indexes (such as Card #979 `learning.idx_pred_p7_r33_valid_pg` on `learning.predictions`) into `20_indexes.sql`, so every `load_pg_domain.py` load/reload installs them automatically. For online zero-downtime apply on an already-loaded instance, run `scripts/cloudsql/pg_migrations/pg_only/0001_learning_p7_r33_partial_index.sql` outside a transaction (`autocommit=True`), which drops any leftover `NOT indisvalid` index before running `CREATE INDEX CONCURRENTLY` and asserts `indisvalid = true`.
+3. Run `pg_catalog_diff.py` (G1 — also verifies every `PG_ONLY_INDEXES` entry exists and `pg_index.indisvalid = true`), trigger & constraint live tests (G2/G3), and `measure_working_set.py` (G10) -> submit 2c8g vs 4c16g AQ to Wei.
 
 ---
 

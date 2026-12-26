@@ -347,3 +347,17 @@ def collect_ensemble_allocations(*, snapshot_id, query, writer):
     transitions = prepare_comparison_transitions(plans=plans, signal_date=manifest['signal_date'], query=query)
     return {**empty, 'status': 'allocation_pairs_frozen', 'plans': plans,
             'lifecycle_transition_plan': transitions, 'lifecycle_transitions': []}
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants (Card #954-ng, Phase 1 unwired) ----
+# D1 SQL above remains 100% untouched.
+LOAD_CANDIDATE_ENSEMBLES_PG_SQL = (
+    "SELECT artifact_id, cohort_id, training_run_id, knowledge_cutoff_date, schema_version, "
+    "payload_json, payload_checksum, base_artifact_set_checksum, validation_decision, "
+    "validation_json, archive_uri, state, production_effect, created_at, updated_at "
+    "FROM learning.active8_ensemble_artifacts_v1 "
+    "WHERE state = 'candidate' AND production_effect = 0 "
+    "AND sv_compat.julianday(created_at) <= sv_compat.julianday($1) "
+    "AND knowledge_cutoff_date <= $2 "
+    "ORDER BY created_at ASC, artifact_id ASC"
+)

@@ -196,3 +196,82 @@ def close_changed_comparisons(*, plans, signal_date, query, writer, now=None):
         if confirmed != body:
             raise RuntimeError('paired_nav_lifecycle_write_readback_failed')
     return pending
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants (Card #954-ng, Phase 1 unwired) ----
+# Shared writers across batches on `learning.paired_nav_lifecycle_closures_v1`:
+#   - ml-controller/services/paired_nav_lifecycle.py::close_changed_comparisons (sole writer, single_row PK + immutability triggers)
+# D1 SQL above remains 100% untouched.
+_LIFECYCLE_CLOSURE_PG_COLUMNS = (
+    "pair_id, root_pair_id, successor_pair_id, successor_snapshot_id, "
+    "transition_signal_date, final_session_date, payload_json, payload_checksum, recorded_at"
+)
+LIFECYCLE_VALIDATE_SCHEMA_PG_SQL = (
+    "SELECT 'table'::text AS kind, tablename::text AS name, ''::text AS tgenabled, 0::integer AS tgtype, ''::text AS fn_def "
+    "FROM pg_catalog.pg_tables "
+    "WHERE schemaname = 'learning' AND tablename = $1 "
+    "UNION ALL "
+    "SELECT 'trigger'::text AS kind, t.tgname::text AS name, t.tgenabled::text AS tgenabled, t.tgtype::integer AS tgtype, "
+    "pg_catalog.pg_get_functiondef(t.tgfoid)::text AS fn_def "
+    "FROM pg_catalog.pg_trigger t "
+    "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE NOT t.tgisinternal AND n.nspname = 'learning' AND c.relname = $1 "
+    "ORDER BY kind ASC, name ASC"
+)
+
+
+def validate_schema_pg(query):
+    """PG16 counterpart of `validate_schema`: inspects `pg_trigger` catalog flags directly (no trigger-text regex)."""
+    rows = query(LIFECYCLE_VALIDATE_SCHEMA_PG_SQL, [TABLE])
+    has_table = any(r.get('kind') == 'table' and r.get('name') == TABLE for r in rows)
+    if not has_table:
+        raise RuntimeError('paired_nav_migration_0043_missing')
+    triggers = {r['name']: r for r in rows if r.get('kind') == 'trigger'}
+    # PG pg_trigger.tgtype bitmasks: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16
+    for suffix, event_bit in (('update', 16), ('delete', 8), ('replace', 4)):
+        trg = triggers.get('paired_nav_lifecycle_no_' + suffix + '_v1')
+        if not trg:
+            raise RuntimeError('paired_nav_lifecycle_immutability_missing')
+        tgtype = int(trg.get('tgtype') or 0)
+        enabled = str(trg.get('tgenabled') or '')
+        fn_def_lower = str(trg.get('fn_def') or '').lower()
+        if (enabled not in ('O', 'A')
+                or (tgtype & 1) == 0
+                or (tgtype & 2) == 0
+                or (tgtype & event_bit) == 0
+                or 'raise exception' not in fn_def_lower
+                or 'paired_nav_immutable_lifecycle' not in fn_def_lower
+                or (suffix == 'replace' and 'return null' not in fn_def_lower)):
+            raise RuntimeError('paired_nav_lifecycle_immutability_missing')
+LIFECYCLE_CLOSURE_FOR_PAIR_PG_SQL = (
+    f"SELECT {_LIFECYCLE_CLOSURE_PG_COLUMNS} FROM learning.paired_nav_lifecycle_closures_v1 "
+    "WHERE pair_id = $1 AND transition_signal_date <= $2"
+)
+LIFECYCLE_RESOLVE_PAIR_ID_PG_SQL = (
+    f"SELECT {_LIFECYCLE_CLOSURE_PG_COLUMNS} FROM learning.paired_nav_lifecycle_closures_v1 "
+    "WHERE root_pair_id = $1 AND transition_signal_date <= $2 "
+    "ORDER BY pair_id ASC"
+)
+LIFECYCLE_REGISTERED_PAIRS_PG_SQL = (
+    "SELECT m.snapshot_id FROM learning.paired_nav_frozen_manifests_v1 m "
+    "JOIN (SELECT source_run_id, MAX(signal_date) AS day FROM learning.paired_nav_frozen_manifests_v1 "
+    "WHERE snapshot_kind = 'execution_pair' AND prospective = 1 AND signal_date < $1 "
+    "GROUP BY source_run_id) latest "
+    "ON m.source_run_id = latest.source_run_id AND m.signal_date = latest.day "
+    "WHERE m.snapshot_kind = 'execution_pair' "
+    "ORDER BY m.source_run_id ASC"
+)
+LIFECYCLE_CLOSURES_BY_SUCCESSOR_PG_SQL = (
+    f"SELECT {_LIFECYCLE_CLOSURE_PG_COLUMNS} FROM learning.paired_nav_lifecycle_closures_v1 "
+    "WHERE successor_snapshot_id = $1"
+)
+LIFECYCLE_CHECK_REGISTERED_MANIFEST_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+LIFECYCLE_INSERT_CLOSURE_PG_SQL = (
+    "INSERT INTO learning.paired_nav_lifecycle_closures_v1 "
+    "(pair_id, root_pair_id, successor_pair_id, successor_snapshot_id, "
+    "transition_signal_date, final_session_date, payload_json, payload_checksum, recorded_at) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING"
+)

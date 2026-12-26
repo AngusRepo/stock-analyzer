@@ -136,3 +136,18 @@ def run(*,bucket,config,observation,shadow,day,query,writer):
     return dict(status='registered',plan=plan,registration=registration,promotion_allowed=False,
         engine='original_native_paper_both_arms',independent_account_state=True,
         verified_paired_sessions=len(daily),journal_report=report)
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants (Card #954-ng, Phase 1 unwired) ----
+# D1 SQL above remains 100% untouched.
+# Note: SQLite `NOT LIKE 'l4-r2:%'` is ASCII case-insensitive -> PG uses `NOT ILIKE 'l4-r2:%'`.
+# `ORDER BY frozen_at DESC, legacy_rowid ASC` matches SQLite's exact rowid tie-break order on tied frozen_at.
+L4_R2_PAIRED_EXISTING_MANIFEST_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+L4_R2_PAIRED_FORMAL_CONTEXTS_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 "
+    "WHERE snapshot_kind = 'allocation_context' AND signal_date = $1 "
+    "AND prospective = 1 AND source_run_id NOT ILIKE 'l4-r2:%' "
+    "ORDER BY frozen_at DESC, legacy_rowid ASC"
+)

@@ -275,6 +275,45 @@ async def _push_to_github(
 
 # ── ObsidianWriter ───────────────────────────────────────────────────────────
 
+# Card #957 (P4 paper Batch 2): PG-native SQL constants (additive only; D1 runtime untouched).
+PG_OBSIDIAN_LATEST_MARKET_RISK_SQL = (
+    "SELECT * FROM core.market_risk ORDER BY date DESC LIMIT 1"
+)
+PG_OBSIDIAN_DAILY_RECS_SQL = (
+    "SELECT * FROM core.daily_recommendations WHERE date = $1 ORDER BY score DESC"
+)
+PG_OBSIDIAN_DAILY_SNAPSHOT_SQL = (
+    "SELECT * FROM paper.paper_daily_snapshots WHERE account_id = 1 AND date = $1 LIMIT 1"
+)
+PG_OBSIDIAN_DAILY_ORDERS_SQL = (
+    "SELECT * FROM paper.paper_orders "
+    "WHERE account_id = 1 "
+    "AND substr(sv_compat.sqlite_datetime(created_at, '+8 hours'), 1, 10) = $1 "
+    "ORDER BY created_at ASC, id DESC"
+)
+PG_OBSIDIAN_POSITIONS_SQL = (
+    "SELECT symbol, name, shares, avg_cost, entry_price "
+    "FROM paper.paper_positions "
+    "WHERE account_id = 1 AND shares > 0 "
+    "ORDER BY symbol ASC"
+)
+PG_OBSIDIAN_DECISION_LOGS_SQL = (
+    "SELECT * FROM paper.decision_logs "
+    "WHERE date = $1 "
+    "ORDER BY total_score DESC NULLS LAST"
+)
+PG_OBSIDIAN_LATEST_WEEKLY_AUDIT_SQL = (
+    "SELECT * FROM ops.weekly_audit_reports ORDER BY report_date DESC LIMIT 1"
+)
+PG_OBSIDIAN_WEEKLY_TRADES_SQL = (
+    "SELECT side, symbol, signal, price, shares, created_at "
+    "FROM paper.paper_orders "
+    "WHERE account_id = 1 "
+    "AND substr(sv_compat.sqlite_datetime(created_at, '+8 hours'), 1, 10) >= $1 "
+    "AND substr(sv_compat.sqlite_datetime(created_at, '+8 hours'), 1, 10) <= $2 "
+    "ORDER BY created_at ASC, id DESC"
+)
+
 class ObsidianWriter:
 
     async def generate_daily(self, date: str = None) -> dict:

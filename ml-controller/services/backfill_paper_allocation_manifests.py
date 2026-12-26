@@ -32,6 +32,58 @@ _BACKFILL_INSERT_SQL = (
     ") VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(snapshot_id) DO NOTHING"
 )
 
+# Card #957 (P4 paper Batch 2): PG-native SQL constants & builders (additive only; D1 runtime untouched).
+PG_BACKFILL_INSERT_SQL = (
+    "INSERT INTO paper.allocation_context_manifests_v1 ("
+    "snapshot_id, signal_date, source_run_id, snapshot_kind, manifest_checksum, "
+    "cold_locator, payload_bytes, part_count, prospective, frozen_at"
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "
+    "ON CONFLICT (snapshot_id) DO NOTHING"
+)
+
+_PG_LOAD_LEARNING_ALLOCATION_MANIFESTS_TEMPLATE = (
+    "SELECT "
+    "m.snapshot_id, m.signal_date, m.source_run_id, m.frozen_at, "
+    "m.payload_checksum, m.part_count, m.prospective, m.snapshot_kind, "
+    "c.object_key AS cold_locator, c.payload_checksum AS cold_checksum, "
+    "c.payload_bytes, c.original_part_count "
+    "FROM learning.paired_nav_frozen_manifests_v1 AS m "
+    "LEFT JOIN learning.paired_nav_cold_objects_v1 AS c ON c.snapshot_id = m.snapshot_id "
+    "WHERE {where_sql} "
+    "ORDER BY m.signal_date ASC, m.snapshot_id ASC"
+)
+
+_PG_FETCH_PAPER_MANIFESTS_BY_IDS_TEMPLATE = (
+    "SELECT snapshot_id, signal_date, source_run_id, snapshot_kind, "
+    "manifest_checksum, cold_locator, payload_bytes, part_count, prospective, frozen_at "
+    "FROM paper.allocation_context_manifests_v1 "
+    "WHERE snapshot_id IN ({placeholders})"
+)
+
+
+def build_pg_load_learning_allocation_manifests_sql(
+    *,
+    has_min_date: bool = False,
+    has_max_date: bool = False,
+) -> str:
+    clauses = ["m.snapshot_kind = 'allocation_context'"]
+    param_idx = 1
+    if has_min_date:
+        clauses.append(f"m.signal_date >= ${param_idx}")
+        param_idx += 1
+    if has_max_date:
+        clauses.append(f"m.signal_date <= ${param_idx}")
+    return _PG_LOAD_LEARNING_ALLOCATION_MANIFESTS_TEMPLATE.format(
+        where_sql=" AND ".join(clauses)
+    )
+
+
+def build_pg_fetch_paper_manifests_by_ids_sql(count: int) -> str:
+    if not isinstance(count, int) or count <= 0:
+        raise ValueError("count must be a positive integer")
+    placeholders = ", ".join(f"${i}" for i in range(1, count + 1))
+    return _PG_FETCH_PAPER_MANIFESTS_BY_IDS_TEMPLATE.format(placeholders=placeholders)
+
 
 def _assert_batch_ack(ack: Any, expected_count: int) -> None:
     if (

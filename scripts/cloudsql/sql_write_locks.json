@@ -32,6 +32,178 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "ml-controller/graphs/weekly_audit_graph.py",
+      "sql_contains": "INSERT OR REPLACE INTO weekly_audit_reports",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on UNIQUE(report_date) in ops.weekly_audit_reports; does not inspect other rows or tables."
+    },
+    {
+      "file": "ml-controller/services/backfill_paper_allocation_manifests.py",
+      "sql_contains": "INSERT INTO allocation_context_manifests_v1(",
+      "lock": "single_row",
+      "rationale": "Single-row PK-idempotent ON CONFLICT(snapshot_id) DO NOTHING insert into paper.allocation_context_manifests_v1; does not inspect other rows or tables."
+    },
+    {
+      "file": "worker/src/lib/retentionExactRows.ts",
+      "sql_contains": "WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)), matched AS MATERIALIZED (",
+      "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "row_lock": "SELECT <id|legacy_rowid> FROM <domain>.<table> WHERE <key> IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY <key> ASC FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "RETENTION_EXACT_DELETE_LOCK_TIMEOUT_PG_SQL",
+        "RETENTION_EXACT_DELETE_ADVISORY_LOCK_PG_SQL",
+        "buildExactRetentionDeleteRowLockPg",
+        "rowLockSql",
+        "FOR UPDATE",
+        "buildExactRetentionDeletePg"
+      ],
+      "rationale": "Multi-row CAS retention delete inspects COUNT(*) across matched/expected CTEs and cross-row eligibilitySql anchors; serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout) AND standalone row-level SELECT <id|legacy_rowid> ... ORDER BY <key> ASC FOR UPDATE (rowLockSql) before DELETE so PG READ COMMITTED EvalPlanQual cannot delete rows updated concurrently by non-retention writers."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "VALUES (?, ?, ?, 'buy', ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_INSERT_BUY_ORDER_PG_SQL"
+      ],
+      "rationale": "Manual buy writes directly to paper_orders after inspecting available cash, daily buy limit, and paper_positions; serialized with plan swaps, buy intents, and exits via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "INSERT INTO paper_positions (account_id, symbol, name, shares, avg_cost, updated_at,",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_UPSERT_BUY_POSITION_PG_SQL"
+      ],
+      "rationale": "Manual buy upserts paper_positions using prior shares/avg_cost read; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date) VALUES (?, ?, ?, 'buy', ?, ?, ?)",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_INSERT_BUY_SETTLEMENT_PG_SQL"
+      ],
+      "rationale": "Manual buy settlement references last inserted paper_orders.id and updates T+2 available cash; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_INSERT_SELL_ORDER_PG_SQL"
+      ],
+      "rationale": "Manual sell writes directly to paper_orders after inspecting paper_positions shares; serialized with plan swaps, buy intents, and exits via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "UPDATE paper_positions SET shares=?, updated_at=datetime('now') WHERE account_id=? AND symbol=?",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_UPDATE_SELL_POSITION_PG_SQL"
+      ],
+      "rationale": "Partial manual sell decrements paper_positions.shares from prior read; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "DELETE FROM paper_positions WHERE account_id=? AND symbol=?",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_DELETE_SELL_POSITION_PG_SQL"
+      ],
+      "rationale": "Full manual sell deletes paper_positions row after inspecting remaining shares; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date) VALUES (?, ?, ?, 'sell', ?, ?, ?)",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_INSERT_SELL_SETTLEMENT_PG_SQL"
+      ],
+      "rationale": "Manual sell settlement references last inserted paper_orders.id; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "UPDATE paper_accounts SET cash=1000000.0, updated_at=datetime('now') WHERE id=?",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_RESET_ACCOUNT_PG_SQL"
+      ],
+      "rationale": "Account reset atomically resets cash alongside positions/orders/snapshots; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "DELETE FROM paper_positions WHERE account_id=?",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_RESET_DELETE_POSITIONS_PG_SQL"
+      ],
+      "rationale": "Account reset deletes all paper_positions for account_id; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "DELETE FROM paper_orders WHERE account_id=?",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_RESET_DELETE_ORDERS_PG_SQL"
+      ],
+      "rationale": "Account reset deletes all paper_orders for account_id; serialized with order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/routes/paper.ts",
+      "sql_contains": "DELETE FROM paper_daily_snapshots WHERE account_id=?",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ROUTE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ROUTE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_RESET_DELETE_SNAPSHOTS_PG_SQL"
+      ],
+      "rationale": "Account reset deletes all paper_daily_snapshots for account_id; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     }
   ]
 }

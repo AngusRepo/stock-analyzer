@@ -25,6 +25,71 @@ LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 HORIZONS = (3, 5, 10)
 
+# Card #957 (P4 paper Batch 2): PG-native SQL constants & builders (additive only; D1 runtime untouched).
+PG_PORTFOLIO_ML_LOAD_TRAINING_ROWS_SQL = (
+    "SELECT a.snapshot_date, a.symbol, a.score, a.alpha_allocation, "
+    "a.market_heat_expected_return, a.market_segment, "
+    "o.horizon_days, o.residual_return_net, o.outcome_known_date "
+    "FROM learning.allocator_ev_feature_snapshots a "
+    "JOIN learning.selection_reference_snapshots_v1 r "
+    "ON r.signal_date = a.snapshot_date "
+    "AND r.symbol = a.symbol "
+    "AND r.feature_available = 1 "
+    "JOIN learning.canonical_selection_outcomes_v1 o "
+    "ON o.signal_date = r.signal_date "
+    "AND o.symbol = r.symbol "
+    "AND o.producer_run_id = r.producer_run_id "
+    "WHERE sv_compat.sqlite_date(o.outcome_known_date) <= sv_compat.sqlite_date($1) "
+    "AND sv_compat.sqlite_date(a.snapshot_date) >= substr(sv_compat.sqlite_datetime($2, $3), 1, 10) "
+    "AND a.generation_mode = 'native' "
+    "AND a.as_of_guard IS NOT NULL "
+    "AND o.horizon_days IN (3, 5, 10) "
+    "ORDER BY a.snapshot_date ASC, a.symbol ASC, o.horizon_days ASC "
+    "LIMIT 12000"
+)
+
+PG_PORTFOLIO_ML_PAPER_POSITIONS_SQL = (
+    "SELECT symbol, shares, avg_cost "
+    "FROM paper.paper_positions "
+    "WHERE account_id = $1 AND shares > 0"
+)
+
+PG_PORTFOLIO_ML_PAPER_ACCOUNT_SQL = (
+    "SELECT cash, initial_cash "
+    "FROM paper.paper_accounts "
+    "WHERE id = $1 LIMIT 1"
+)
+
+_PG_PORTFOLIO_ML_STOCK_IDENTITIES_TEMPLATE = (
+    "SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders})"
+)
+
+_PG_PORTFOLIO_ML_LATEST_PRICES_TEMPLATE = (
+    "SELECT stock_id, close FROM ("
+    "SELECT stock_id, close, "
+    "ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn "
+    "FROM market.stock_prices "
+    "WHERE stock_id IN ({id_placeholders}) AND date <= ${date_param} AND close > 0"
+    ") AS sub WHERE rn = 1"
+)
+
+
+def build_pg_portfolio_ml_stock_identities_sql(count: int) -> str:
+    if not isinstance(count, int) or count <= 0:
+        raise ValueError("count must be a positive integer")
+    placeholders = ", ".join(f"${i}" for i in range(1, count + 1))
+    return _PG_PORTFOLIO_ML_STOCK_IDENTITIES_TEMPLATE.format(placeholders=placeholders)
+
+
+def build_pg_portfolio_ml_latest_prices_sql(count: int) -> str:
+    if not isinstance(count, int) or count <= 0:
+        raise ValueError("count must be a positive integer")
+    id_placeholders = ", ".join(f"${i}" for i in range(1, count + 1))
+    return _PG_PORTFOLIO_ML_LATEST_PRICES_TEMPLATE.format(
+        id_placeholders=id_placeholders,
+        date_param=count + 1,
+    )
+
 
 def _finite(value: Any) -> float | None:
     try:

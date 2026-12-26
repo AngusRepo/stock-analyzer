@@ -11,15 +11,17 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3377,
-    "total_reads": 2405,
-    "total_writes": 972,
-    "total_files": 563,
+    "total_statements": 3389,
+    "total_reads": 2418,
+    "total_writes": 971,
+    "total_files": 565,
     "machine_translatable_yes": 2383,
-    "machine_translatable_no": 994,
-    "pg_native_migrated_verified": 80,
+    "machine_translatable_no": 1006,
+    "pg_native_migrated_verified": 84,
     "pg_native_offline_tool_exempt": 1,
-    "pg_native_pending": 3296,
+    "pg_native_local_sqlite_exempt": 6,
+    "pg_native_design_change_required": 1,
+    "pg_native_pending": 3297,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -37,24 +39,28 @@
         "writes_translatable_yes": 235,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
+        "pg_native_local_sqlite_exempt": 0,
+        "pg_native_design_change_required": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
         "writes_missing_lock": 54
       },
       "market": {
-        "total": 569,
-        "reads": 462,
-        "writes": 107,
-        "files": 148,
+        "total": 576,
+        "reads": 470,
+        "writes": 106,
+        "files": 150,
         "machine_translatable_yes": 388,
-        "machine_translatable_no": 181,
+        "machine_translatable_no": 188,
         "reads_translatable_yes": 306,
         "writes_translatable_yes": 82,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 569,
-        "writes_requiring_lock": 15,
-        "writes_missing_lock": 15
+        "pg_native_local_sqlite_exempt": 0,
+        "pg_native_design_change_required": 0,
+        "pg_native_pending": 576,
+        "writes_requiring_lock": 14,
+        "writes_missing_lock": 14
       },
       "ops": {
         "total": 736,
@@ -67,6 +73,8 @@
         "writes_translatable_yes": 255,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
+        "pg_native_local_sqlite_exempt": 0,
+        "pg_native_design_change_required": 0,
         "pg_native_pending": 736,
         "writes_requiring_lock": 48,
         "writes_missing_lock": 48
@@ -82,22 +90,26 @@
         "writes_translatable_yes": 36,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
+        "pg_native_local_sqlite_exempt": 0,
+        "pg_native_design_change_required": 0,
         "pg_native_pending": 240,
         "writes_requiring_lock": 2,
         "writes_missing_lock": 2
       },
       "paper": {
-        "total": 450,
-        "reads": 319,
+        "total": 451,
+        "reads": 320,
         "writes": 131,
-        "files": 114,
+        "files": 115,
         "machine_translatable_yes": 388,
-        "machine_translatable_no": 62,
+        "machine_translatable_no": 63,
         "reads_translatable_yes": 286,
         "writes_translatable_yes": 102,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 450,
+        "pg_native_local_sqlite_exempt": 0,
+        "pg_native_design_change_required": 0,
+        "pg_native_pending": 451,
         "writes_requiring_lock": 25,
         "writes_missing_lock": 25
       },
@@ -112,21 +124,25 @@
         "writes_translatable_yes": 14,
         "pg_native_migrated_verified": 50,
         "pg_native_offline_tool_exempt": 1,
+        "pg_native_local_sqlite_exempt": 0,
+        "pg_native_design_change_required": 0,
         "pg_native_pending": 0,
         "writes_requiring_lock": 2,
         "writes_missing_lock": 0
       },
       "execution": {
-        "total": 29,
-        "reads": 14,
+        "total": 33,
+        "reads": 18,
         "writes": 15,
-        "files": 5,
+        "files": 6,
         "machine_translatable_yes": 28,
-        "machine_translatable_no": 1,
+        "machine_translatable_no": 5,
         "reads_translatable_yes": 14,
         "writes_translatable_yes": 14,
-        "pg_native_migrated_verified": 29,
+        "pg_native_migrated_verified": 33,
         "pg_native_offline_tool_exempt": 0,
+        "pg_native_local_sqlite_exempt": 0,
+        "pg_native_design_change_required": 0,
         "pg_native_pending": 0,
         "writes_requiring_lock": 2,
         "writes_missing_lock": 0
@@ -142,9 +158,11 @@
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 92,
+        "pg_native_local_sqlite_exempt": 4,
+        "pg_native_design_change_required": 0,
+        "pg_native_pending": 88,
         "writes_requiring_lock": 4,
-        "writes_missing_lock": 4
+        "writes_missing_lock": 3
       },
       "system_meta": {
         "total": 87,
@@ -157,7 +175,9 @@
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 1,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 86,
+        "pg_native_local_sqlite_exempt": 2,
+        "pg_native_design_change_required": 1,
+        "pg_native_pending": 83,
         "writes_requiring_lock": 0,
         "writes_missing_lock": 0
       },
@@ -172,13 +192,15 @@
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
+        "pg_native_local_sqlite_exempt": 0,
+        "pg_native_design_change_required": 0,
         "pg_native_pending": 0,
         "writes_requiring_lock": 0,
         "writes_missing_lock": 0
       }
     },
     "top_untranslatable_reasons": {
-      "dynamic_sql_template": 733,
+      "dynamic_sql_template": 745,
       "sqlite_system_meta": 65,
       "table_valued_function_manual_rewrite:json_each": 31,
       "function_not_whitelisted": 23,
@@ -6030,6 +6052,96 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:13a399151c99ff8a",
+      "file": "worker/src/lib/retentionSourceProtection.ts",
+      "function": "resolvedIntent",
+      "runtime": "worker",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "broker_execution_intents",
+        "broker_execution_legs"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:26a83023dc10f081",
+      "file": "worker/src/lib/retentionSourceProtection.ts",
+      "function": "resolvedIntent",
+      "runtime": "worker",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "broker_execution_events",
+        "broker_execution_legs"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:35218768c2c3f068",
+      "file": "worker/src/lib/retentionSourceProtection.ts",
+      "function": "resolvedIntent",
+      "runtime": "worker",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "broker_execution_legs"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:7128f8f8c15ec827",
+      "file": "worker/src/lib/retentionSourceProtection.ts",
+      "function": "resolvedIntent",
+      "runtime": "worker",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
       "lock": null,
@@ -38791,7 +38903,7 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "market:write:e20a27488ee2b721",
+      "statement_key": "market:read:f1969be691d9cb38",
       "file": "worker/src/lib/marketScreener.ts",
       "function": "mergePatch",
       "runtime": "worker",
@@ -38799,8 +38911,8 @@
       "domains": [
         "market"
       ],
-      "direction": "write",
-      "verb": "--",
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
       "tables": [
         "sector_flow",
         "sector_flow_stocks"
@@ -38809,8 +38921,8 @@
       "machine_translatable": "no",
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
-      "requires_lock": true,
-      "lock": "",
+      "requires_lock": false,
+      "lock": null,
       "lock_rationale": null
     },
     {
@@ -39852,6 +39964,106 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "market:read:2fae1ad32cdaebaf",
+      "file": "worker/src/lib/retentionMarketScan.ts",
+      "function": "recentMarketRowsArchiveDateBound",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "chip_data",
+        "margin_data",
+        "stock_prices",
+        "technical_indicators"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:935be8e9ca3d7986",
+      "file": "worker/src/lib/retentionMarketScan.ts",
+      "function": "recentMarketRowsArchiveScan",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "chip_data",
+        "margin_data",
+        "stock_prices",
+        "technical_indicators"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:4ece388c6346a045",
+      "file": "worker/src/lib/retentionMarketScan.ts",
+      "function": "recentMarketRowsScan",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "chip_data",
+        "margin_data",
+        "stock_prices",
+        "technical_indicators"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:fd3a6295b8a40cc5",
+      "file": "worker/src/lib/retentionMarketScan.ts",
+      "function": "retentionMarketDates",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "chip_data",
+        "margin_data",
+        "stock_prices",
+        "technical_indicators"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "market:read:3a4085423650f0da",
       "file": "worker/src/lib/retentionSessionCutoff.ts",
       "function": "<module>",
@@ -39868,6 +40080,75 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:a7a2d6ca27b88f69",
+      "file": "worker/src/lib/retentionSourceProtection.ts",
+      "function": "fundamentalAnchorEligibility",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "canonical_fundamental_features"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:5dbaf2bf985d14ab",
+      "file": "worker/src/lib/retentionSourceProtection.ts",
+      "function": "fundamentalAnchorScanEligibility",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "canonical_fundamental_features"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:9b08d67dd62bf8a5",
+      "file": "worker/src/lib/retentionSourceProtection.ts",
+      "function": "recentMarketRows",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "chip_data",
+        "margin_data",
+        "stock_prices",
+        "technical_indicators"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,
@@ -44134,7 +44415,7 @@
       "dynamic": true,
       "machine_translatable": "no",
       "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -44206,7 +44487,7 @@
       "dynamic": true,
       "machine_translatable": "no",
       "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": "single_row",
       "lock_rationale": "single_row_predicate_only"
@@ -44278,7 +44559,7 @@
       "dynamic": true,
       "machine_translatable": "no",
       "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -44350,7 +44631,7 @@
       "dynamic": true,
       "machine_translatable": "no",
       "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": "single_row",
       "lock_rationale": "single_row_predicate_only"
@@ -46235,8 +46516,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row CAS retention delete inspects COUNT(*) across matched/expected CTEs and cross-row eligibilitySql anchors; serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout) AND standalone row-level SELECT <id|legacy_rowid> ... ORDER BY <key> ASC FOR UPDATE (rowLockSql) before DELETE so PG READ COMMITTED EvalPlanQual cannot delete rows updated concurrently by non-retention writers."
     },
     {
       "statement_key": "multi_domain:read:77c0d8996c54cf83",
@@ -46937,7 +47218,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row upsert keyed on UNIQUE(report_date) in ops.weekly_audit_reports; does not inspect other rows or tables."
     },
     {
       "statement_key": "ops:write:7f512b45c6c0b495",
@@ -63412,7 +63693,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row PK-idempotent ON CONFLICT(snapshot_id) DO NOTHING insert into paper.allocation_context_manifests_v1; does not inspect other rows or tables."
     },
     {
       "statement_key": "paper:read:b192034c2cee9b5a",
@@ -71932,6 +72213,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "paper:read:904fa90d78fa2de7",
+      "file": "worker/src/lib/retentionArchiveOnly.ts",
+      "function": "retentionSourceAtCutoff",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SQL_FRAGMENT",
+      "tables": [
+        "pending_buy_runs"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "paper:read:23e9ce972430b430",
       "file": "worker/src/lib/retentionArchivedDisplay.ts",
       "function": "loadArchivedPendingBuyItemIds",
@@ -72833,8 +73136,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Manual buy upserts paper_positions using prior shares/avg_cost read; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:487700935965d598",
@@ -72855,8 +73158,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Account reset atomically resets cash alongside positions/orders/snapshots; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:5d0203546af33254",
@@ -72877,8 +73180,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Manual buy settlement references last inserted paper_orders.id and updates T+2 available cash; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:64283345b45d9d99",
@@ -72899,8 +73202,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Account reset deletes all paper_orders for account_id; serialized with order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:8e4e736adfcb6701",
@@ -72921,8 +73224,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Account reset deletes all paper_positions for account_id; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:97ebbbc7f9d5c15c",
@@ -72943,8 +73246,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Manual sell settlement references last inserted paper_orders.id; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:99a532256f5b0ec6",
@@ -72965,8 +73268,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Manual buy writes directly to paper_orders after inspecting available cash, daily buy limit, and paper_positions; serialized with plan swaps, buy intents, and exits via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:bd9a3b6f8055efdd",
@@ -72987,8 +73290,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Partial manual sell decrements paper_positions.shares from prior read; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:d9e5b47583b37986",
@@ -73009,8 +73312,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Account reset deletes all paper_daily_snapshots for account_id; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:f23e2bebcf0f6087",
@@ -73031,8 +73334,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Manual sell writes directly to paper_orders after inspecting paper_positions shares; serialized with plan swaps, buy intents, and exits via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:fe65b7defe29d325",
@@ -73053,8 +73356,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Full manual sell deletes paper_positions row after inspecting remaining shares; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:01acabbee0c5dd57",
@@ -74950,7 +75253,7 @@
       "dynamic": false,
       "machine_translatable": "no",
       "untranslatable_reason": "sqlite_system_meta",
-      "pg_native_status": "pending",
+      "pg_native_status": "design_change_required",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -74968,7 +75271,7 @@
       "dynamic": true,
       "machine_translatable": "no",
       "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -74986,7 +75289,7 @@
       "dynamic": false,
       "machine_translatable": "no",
       "untranslatable_reason": "sqlite_system_meta",
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null

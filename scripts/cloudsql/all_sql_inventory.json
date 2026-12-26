@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 51
       },
       "market": {
         "total": 569,
@@ -9344,8 +9344,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6/F4b unified pointer lock: candidate forward-gate state transition mutates model_artifact_registry with CAS predicates on state/checksum/version; serialized with model_artifact_registry.py (954 Batch 1), opbNavPublication.ts (954 Batch 1), opbNavRetirement.ts (954 Batch 1), and expectedReturnServingRegistry.ts (954-b6) via shared 64-bit learning:model_champion_pointer:<model_name> advisory lock."
     },
     {
       "statement_key": "learning:write:58f1902a1f650208",
@@ -25594,50 +25594,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "learning:read:3a056d230dafa422",
-      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "function": "<module>",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "strategy_spec_registry"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:f27d995c2bdecf9e",
-      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "function": "<module>",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "strategy_production_policy_history_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "learning:read:2ecf74105cb02889",
       "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
       "function": "adoptNavAtomicStrategy",
@@ -25792,6 +25748,50 @@
       "requires_lock": false,
       "lock": "single_row",
       "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "learning:read:40985e0e5fff254f",
+      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
+      "function": "contract",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_production_policy_history_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:b81c6c0c019f5384",
+      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
+      "function": "contract",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_spec_registry"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
     },
     {
       "statement_key": "learning:read:baed01eaf7b6a6db",
@@ -26172,8 +26172,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_evidence_metric_snapshot:' || $1::text, 0))",
+      "lock_rationale": "Cross-table EXISTS write checks strategy_evidence_metric_snapshot_runs_v1 for matching snapshot_run_id/regime/source_checksum before upserting strategy_evidence_metrics_v1; serialized per snapshot_run_id via 64-bit advisory lock with 5s lock_timeout."
     },
     {
       "statement_key": "learning:read:8951045a03e318b3",
@@ -26641,8 +26641,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "Stale daily reward cleanup by reward_refresh_run_id/date range; serialized via shared 64-bit learning:decision_log_released_floor advisory lock with head refresh and concurrent reward refresh runs."
     },
     {
       "statement_key": "learning:write:be62a945f9b345d1",
@@ -26663,8 +26663,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "Stale reward ledger cleanup by refresh_run_id/date_end; serialized via shared 64-bit learning:decision_log_released_floor advisory lock so concurrent reward refresh runs cannot delete each other's newly written rows."
     },
     {
       "statement_key": "learning:read:1ccfa62b27a60951",
@@ -26840,8 +26840,8 @@
       "untranslatable_reason": "function_not_whitelisted",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_rationale": "F4b shared per-date writer on strategy_decision_log (V5 rebuild decision log update ffd47caf6331857a); serialized with grid repair, direct decision upsert, strategyNeutralRelabel.ts (954-b3, 2 stmts), and legacyStrategyEvidenceMigration.ts (954-b6) via shared 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock."
     },
     {
       "statement_key": "learning:read:1c5617938aff0fff",
@@ -27425,8 +27425,8 @@
       "untranslatable_reason": "function_not_whitelisted",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Scalar 2-arg MIN(100.0, MAX(0.0, ...)) on single row keyed by (signal_date, symbol, strategy_id, strategy_version); does not inspect other rows or tables."
     },
     {
       "statement_key": "learning:write:a9df8884cc9f99c8",
@@ -27581,8 +27581,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "F4b shared lock: resets strategy_learning_daily_stats for a date guarded by NOT EXISTS on learning_retention_releases_v1 released floor; serialized via 64-bit learning:decision_log_released_floor advisory lock with learningReleasedDateFloor.ts:70 (954-b6), retentionColdRestamp.ts:256 (956-b3), and strategyLearning.ts daily stats/head/reward writers."
     },
     {
       "statement_key": "learning:write:844180c253746c12",
@@ -27603,8 +27603,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "F4b shared lock: upserts strategy_learning_daily_stats via SELECT ... WHERE NOT EXISTS(learning_retention_releases_v1); serialized via 64-bit learning:decision_log_released_floor advisory lock with learningReleasedDateFloor.ts:70 (954-b6), retentionColdRestamp.ts:256 (956-b3), reset UPDATE, head refresh, and reward writers."
     },
     {
       "statement_key": "learning:read:24ab2246e8759d43",
@@ -27670,8 +27670,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_rationale": "F4b shared per-date writers on strategy_decision_log: direct upsert (f9eb0c50db79dea9), cross-table INSERT ... SELECT grid repair (a7ff8d5dae93b236), V5 rebuild decision update (ffd47caf6331857a), strategyNeutralRelabel.ts (954-b3, 2 stmts), and legacyStrategyEvidenceMigration.ts (954-b6) share 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock."
     },
     {
       "statement_key": "learning:write:246b4bbd507966c2",
@@ -27736,8 +27736,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "Shared writer on strategy_learning_daily_stats with stale reward cleanup (8e10bbf85aa70a96), decision reset/upsert, and head refresh; serialized via shared 64-bit learning:decision_log_released_floor advisory lock."
     },
     {
       "statement_key": "learning:write:4cd96675d3af33b8",
@@ -27758,8 +27758,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "Shared writer on strategy_reward_ledger with stale reward ledger cleanup (be62a945f9b345d1); serialized via shared 64-bit learning:decision_log_released_floor advisory lock so concurrent refresh and cleanup never race."
     },
     {
       "statement_key": "learning:read:3543cf21af15687f",
@@ -27868,8 +27868,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "Select-then-write aggregation from strategy_learning_daily_stats into strategy_learning_head; serialized via shared 64-bit learning:decision_log_released_floor advisory lock so head projection never reads partial reset/reward-cleanup state."
     },
     {
       "statement_key": "learning:read:6bdea9dd2d6514e3",
@@ -27934,8 +27934,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6/F4b shared lock: retiring legacy or generated discovery strategy specs mutates strategy_spec_registry; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyMarginalEdgeV4.ts (954-b5, 2 stmts) via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:write:b4ce09a24da947d1",
@@ -27956,8 +27956,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6/F4b shared lock: retiring legacy or generated discovery strategy specs mutates strategy_spec_registry; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyMarginalEdgeV4.ts (954-b5, 2 stmts) via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:write:e23ee6fbbd05c18c",
@@ -27978,8 +27978,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6/F4b shared lock: seeding default strategy specs updates strategy_spec_registry; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyMarginalEdgeV4.ts (954-b5, 2 stmts) via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:read:406cf939ff06f3c0",
@@ -28023,8 +28023,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_rationale": "F4b shared per-date writers on strategy_decision_log: direct upsert (f9eb0c50db79dea9), cross-table INSERT ... SELECT grid repair (a7ff8d5dae93b236), V5 rebuild decision update (ffd47caf6331857a), strategyNeutralRelabel.ts (954-b3, 2 stmts), and legacyStrategyEvidenceMigration.ts (954-b6) share 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock."
     },
     {
       "statement_key": "learning:read:ffbe0411895e121c",
@@ -29333,8 +29333,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6/F4b shared lock: production policy history insert + content-match commit guard modifies strategy_production_policy_history_v1; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyLearning.ts (954-b2), and strategyMarginalEdgeV4.ts (954-b5, 2 stmts updating strategy_spec_registry) via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:read:1c91ffe9b50cf7e2",

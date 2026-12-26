@@ -120,3 +120,50 @@ export async function evidenceClocksReport(
     details: Object.fromEntries(clocks.map((clock) => [clock.mechanism, clock.details])),
   }
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+export const EVIDENCE_CLOCKS_SHADOW_A_MAX_DATE_PG_SQL = `
+SELECT MAX(as_of_date) AS d
+  FROM learning.strategy_route_calibration_runs_v1
+`.trim()
+
+export const EVIDENCE_CLOCKS_SHADOW_A_RUNS_FOR_DATE_PG_SQL = `
+SELECT ${SHADOW_A_COLUMNS}
+  FROM learning.strategy_route_calibration_runs_v1
+ WHERE as_of_date = $1
+`.trim()
+
+export const EVIDENCE_CLOCKS_SHADOW_A_PREV_DATE_PG_SQL = `
+SELECT MAX(as_of_date) AS d
+  FROM learning.strategy_route_calibration_runs_v1
+ WHERE as_of_date < $1
+`.trim()
+
+export const EVIDENCE_CLOCKS_RFS_LATEST_PG_SQL = `
+SELECT plan_id, policy_identity, signal_date, status, packet_checksum,
+       sv_compat.json_extract(payload_json, '$.model_checksum') AS model_checksum,
+       sv_compat.json_extract(payload_json, '$.validation_blockers') AS blockers,
+       CASE
+         WHEN sv_compat.json_valid(payload_json)
+          AND jsonb_typeof(payload_json::jsonb -> 'source_expected_return_candidate_count') = 'number'
+         THEN (payload_json::jsonb ->> 'source_expected_return_candidate_count')::bigint
+         ELSE NULL
+       END AS candidate_count
+  FROM learning.rfs_sparse_comparisons_v1
+ WHERE observed_at = (SELECT MAX(observed_at) FROM learning.rfs_sparse_comparisons_v1)
+ ORDER BY plan_id DESC
+ LIMIT 1
+`.trim()
+
+export const EVIDENCE_CLOCKS_RFS_PAPER_HEAD_PG_SQL = `
+SELECT plan_id
+  FROM paper.l4_portfolio_head_v1
+ WHERE account_id = 1
+`.trim()
+
+export const EVIDENCE_CLOCKS_PAPER_PARITY_INTENTS_PG_SQL = `
+SELECT trade_date, symbol, LOWER(side) AS side, status
+  FROM paper.paper_order_intents
+ WHERE trade_date >= $1
+`.trim()

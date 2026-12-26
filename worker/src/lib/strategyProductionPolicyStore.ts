@@ -786,3 +786,113 @@ export async function loadLegacyStrategyProductionWeightsBefore(
   }
   return loaded
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
+
+// Shared 64-bit advisory lock (`learning:nav_adoption`) across:
+//   - worker/src/lib/strategyProductionPolicyStore.ts (954-b2)
+//   - worker/src/lib/strategyLearning.ts (954-b2: strategy_spec_registry seed/retire)
+//   - worker/src/lib/strategyAtomicNavAdoption.ts (954 Batch 1)
+//   - worker/src/lib/strategyRouteNavAdoption.ts (954 Batch 1)
+//   - worker/src/lib/strategyRouteCalibration.ts (954 Batch 1)
+//   - worker/src/lib/strategyMarginalEdgeV4.ts (954-b5: 2 stmts updating strategy_spec_registry)
+export const STRATEGY_PRODUCTION_POLICY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const STRATEGY_PRODUCTION_POLICY_LOCK_NAV_ADOPTION_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))"
+
+// F6: On PG16, domain DDL owns `strategy_production_policy_history_v1` and its cutoff index.
+// Skip runtime CREATE TABLE / CREATE INDEX DDL and verify both objects exist via pg_catalog.
+export const STRATEGY_PRODUCTION_POLICY_REQUIRED_PG_OBJECTS = [
+  'strategy_production_policy_history_v1',
+  'idx_strategy_production_policy_history_v1_cutoff',
+] as const
+
+export const STRATEGY_PRODUCTION_POLICY_PG_SCHEMA_CHECK_SQL = `
+SELECT c.relname AS name
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'learning'
+   AND c.relkind IN ('r', 'p', 'i', 'I')
+   AND c.relname IN ($1, $2)
+`.trim()
+
+export type StrategyProductionPolicyPgQueryFn = (
+  sql: string,
+  params: readonly unknown[],
+) => Promise<Array<{ name?: unknown }>>
+
+export async function ensureStrategyProductionPolicyHistoryTablePg(
+  queryPg: StrategyProductionPolicyPgQueryFn,
+): Promise<{ verifiedObjects: number }> {
+  const rows = await queryPg(
+    STRATEGY_PRODUCTION_POLICY_PG_SCHEMA_CHECK_SQL,
+    STRATEGY_PRODUCTION_POLICY_REQUIRED_PG_OBJECTS,
+  )
+  const present = new Set(rows.map((row) => String(row.name ?? '')))
+  const missing = STRATEGY_PRODUCTION_POLICY_REQUIRED_PG_OBJECTS.filter((name) => !present.has(name))
+  if (missing.length > 0) {
+    throw new Error(`strategy_production_policy_pg_schema_missing:${missing.join(',')}`)
+  }
+  return { verifiedObjects: STRATEGY_PRODUCTION_POLICY_REQUIRED_PG_OBJECTS.length }
+}
+
+export const STRATEGY_PRODUCTION_POLICY_POINT_IN_TIME_PG_SQL = `
+SELECT policy_id, knowledge_cutoff_date, version, status,
+       strategy_weights_json, quarantined_strategy_ids_json,
+       candidate_ready_strategy_ids_json, base_weight_source,
+       base_weight_run_id, evidence_json, canonical_payload,
+       checksum, created_at
+  FROM learning.strategy_production_policy_history_v1
+ WHERE policy_id = $1
+   AND status = 'active'
+   AND knowledge_cutoff_date < $2
+ ORDER BY knowledge_cutoff_date DESC, created_at DESC, checksum DESC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_PRODUCTION_POLICY_SERVING_PG_SQL = STRATEGY_PRODUCTION_POLICY_POINT_IN_TIME_PG_SQL.replace(
+  'ORDER BY knowledge_cutoff_date',
+  "AND sv_compat.sqlite_datetime(created_at) < sv_compat.sqlite_datetime($3, '-8 hours')\n ORDER BY knowledge_cutoff_date",
+)
+
+// Explicit 13 columns avoid PG legacy_rowid mismatch against SQLite SELECT *.
+export const STRATEGY_PRODUCTION_POLICY_READ_STORED_PG_SQL = `
+SELECT policy_id, knowledge_cutoff_date, version, status,
+       strategy_weights_json, quarantined_strategy_ids_json,
+       candidate_ready_strategy_ids_json, base_weight_source,
+       base_weight_run_id, evidence_json, canonical_payload,
+       checksum, created_at
+  FROM learning.strategy_production_policy_history_v1
+ WHERE policy_id = $1
+   AND knowledge_cutoff_date = $2
+   AND checksum = $3
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_PRODUCTION_POLICY_INSERT_PG_SQL = `
+INSERT INTO learning.strategy_production_policy_history_v1 (
+  policy_id, knowledge_cutoff_date, version, status, strategy_weights_json,
+  quarantined_strategy_ids_json, candidate_ready_strategy_ids_json, base_weight_source,
+  base_weight_run_id, evidence_json, canonical_payload, checksum
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+ON CONFLICT DO NOTHING
+`.trim()
+
+export const STRATEGY_PRODUCTION_POLICY_COMMIT_GUARD_PG_SQL = `
+SELECT CASE WHEN EXISTS (
+  SELECT 1 FROM learning.strategy_production_policy_history_v1
+   WHERE policy_id IS NOT DISTINCT FROM $1::text
+     AND knowledge_cutoff_date IS NOT DISTINCT FROM $2::text
+     AND version IS NOT DISTINCT FROM $3::bigint
+     AND status IS NOT DISTINCT FROM $4::text
+     AND strategy_weights_json IS NOT DISTINCT FROM $5::text
+     AND quarantined_strategy_ids_json IS NOT DISTINCT FROM $6::text
+     AND candidate_ready_strategy_ids_json IS NOT DISTINCT FROM $7::text
+     AND base_weight_source IS NOT DISTINCT FROM $8::text
+     AND base_weight_run_id IS NOT DISTINCT FROM $9::text
+     AND evidence_json IS NOT DISTINCT FROM $10::text
+     AND canonical_payload IS NOT DISTINCT FROM $11::text
+     AND checksum IS NOT DISTINCT FROM $12::text
+     AND ($13::text IS NULL OR created_at IS NOT DISTINCT FROM $14::text)
+) THEN 1 ELSE CAST(('strategy_production_policy_commit_content_mismatch' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`.trim()

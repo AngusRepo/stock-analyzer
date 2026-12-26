@@ -32,6 +32,209 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "ml-controller/services/expected_return_candidate_forward_evaluator.py",
+      "sql_contains": "UPDATE model_artifact_registry SET state=?, live_gate_status=?, live_evidence_json=?, promotion_decision=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "CANDIDATE_FORWARD_LOCK_TIMEOUT_PG_SQL",
+        "CANDIDATE_FORWARD_LOCK_OWNER_PG_SQL"
+      ],
+      "rationale": "F6/F4b unified pointer lock: candidate forward-gate state transition mutates model_artifact_registry with CAS predicates on state/checksum/version; serialized with model_artifact_registry.py (954 Batch 1), opbNavPublication.ts (954 Batch 1), opbNavRetirement.ts (954 Batch 1), and expectedReturnServingRegistry.ts (954-b6) via shared 64-bit learning:model_champion_pointer:<model_name> advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyEvidenceMetrics.ts",
+      "sql_contains": "INSERT INTO strategy_evidence_metrics_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_evidence_metric_snapshot:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_evidence_metric_snapshot:' || $1::text, 0))",
+        "STRATEGY_EVIDENCE_METRICS_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_EVIDENCE_METRICS_LOCK_SNAPSHOT_PG_SQL"
+      ],
+      "rationale": "Cross-table EXISTS write checks strategy_evidence_metric_snapshot_runs_v1 for matching snapshot_run_id/regime/source_checksum before upserting strategy_evidence_metrics_v1; serialized per snapshot_run_id via 64-bit advisory lock with 5s lock_timeout."
+    },
+    {
+      "file": "worker/src/lib/strategyProductionPolicyStore.ts",
+      "sql_contains": "INSERT OR IGNORE INTO strategy_production_policy_history_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "STRATEGY_PRODUCTION_POLICY_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_PRODUCTION_POLICY_LOCK_NAV_ADOPTION_PG_SQL"
+      ],
+      "rationale": "F6/F4b shared lock: production policy history insert + content-match commit guard modifies strategy_production_policy_history_v1; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyLearning.ts (954-b2), and strategyMarginalEdgeV4.ts (954-b5, 2 stmts updating strategy_spec_registry) via shared 64-bit learning:nav_adoption advisory lock."
+    },
+    {
+      "file": "worker/src/lib/pairedNavPromotionContext.ts",
+      "sql_contains": "nav_promotion_serving_context_changed",
+      "lock": "FOR SHARE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAIRED_NAV_PROMOTION_GUARD_LOCK_TIMEOUT_PG_SQL",
+        "PAIRED_NAV_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "PAIRED_NAV_PROMOTION_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL",
+        "FROM learning.active8_ensemble_pointer_v1",
+        "FROM learning.model_champion_pointers"
+      ],
+      "rationale": "F4a guard row locks: buildNavPointerCompareAndSwapGuardPgSql (called by opbNavPublication.ts, strategyAtomicNavAdoption.ts, strategyRouteNavAdoption.ts — all 954 Batch 1) reads active8_ensemble_pointer_v1 (singleton_id=1) and model_champion_pointers (owner + l4_alpha_ev); acquires standalone SELECT ... FOR SHARE on both before guard evaluation so concurrent learning:active8_bundle_promotion swaps cannot commit mid-transaction."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "INSERT INTO strategy_spec_registry",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_NAV_ADOPTION_PG_SQL"
+      ],
+      "rationale": "F6/F4b shared lock: seeding default strategy specs updates strategy_spec_registry; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyMarginalEdgeV4.ts (954-b5, 2 stmts) via shared 64-bit learning:nav_adoption advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "UPDATE strategy_spec_registry SET status='retired'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_NAV_ADOPTION_PG_SQL"
+      ],
+      "rationale": "F6/F4b shared lock: retiring legacy or generated discovery strategy specs mutates strategy_spec_registry; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyMarginalEdgeV4.ts (954-b5, 2 stmts) via shared 64-bit learning:nav_adoption advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "SET decisions=0, evaluable_decisions=0, unavailable_decisions=0, matched=0",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL"
+      ],
+      "rationale": "F4b shared lock: resets strategy_learning_daily_stats for a date guarded by NOT EXISTS on learning_retention_releases_v1 released floor; serialized via 64-bit learning:decision_log_released_floor advisory lock with learningReleasedDateFloor.ts:70 (954-b6), retentionColdRestamp.ts:256 (956-b3), and strategyLearning.ts daily stats/head/reward writers."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "INSERT INTO strategy_learning_daily_stats ( date, strategy_id, strategy_version, decisions, evaluable_decisions, unavailable_decisions, matched, decision_contract_version, projection_version, updated_at ) SELECT",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL"
+      ],
+      "rationale": "F4b shared lock: upserts strategy_learning_daily_stats via SELECT ... WHERE NOT EXISTS(learning_retention_releases_v1); serialized via 64-bit learning:decision_log_released_floor advisory lock with learningReleasedDateFloor.ts:70 (954-b6), retentionColdRestamp.ts:256 (956-b3), reset UPDATE, head refresh, and reward writers."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "INSERT INTO strategy_learning_head",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL"
+      ],
+      "rationale": "Select-then-write aggregation from strategy_learning_daily_stats into strategy_learning_head; serialized via shared 64-bit learning:decision_log_released_floor advisory lock so head projection never reads partial reset/reward-cleanup state."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "DELETE FROM strategy_reward_ledger WHERE (refresh_run_id IS NULL OR refresh_run_id <> ?)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL"
+      ],
+      "rationale": "Stale reward ledger cleanup by refresh_run_id/date_end; serialized via shared 64-bit learning:decision_log_released_floor advisory lock so concurrent reward refresh runs cannot delete each other's newly written rows."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "UPDATE strategy_learning_daily_stats SET reward_samples=0",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL"
+      ],
+      "rationale": "Stale daily reward cleanup by reward_refresh_run_id/date range; serialized via shared 64-bit learning:decision_log_released_floor advisory lock with head refresh and concurrent reward refresh runs."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "INSERT INTO strategy_learning_daily_stats ( date, strategy_id, strategy_version, reward_samples",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL"
+      ],
+      "rationale": "Shared writer on strategy_learning_daily_stats with stale reward cleanup (8e10bbf85aa70a96), decision reset/upsert, and head refresh; serialized via shared 64-bit learning:decision_log_released_floor advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "INSERT INTO strategy_reward_ledger",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL"
+      ],
+      "rationale": "Shared writer on strategy_reward_ledger with stale reward ledger cleanup (be62a945f9b345d1); serialized via shared 64-bit learning:decision_log_released_floor advisory lock so concurrent refresh and cleanup never race."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "INSERT INTO strategy_decision_log",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_GRID_REPAIR_PG_SQL"
+      ],
+      "rationale": "F4b shared per-date writers on strategy_decision_log: direct upsert (f9eb0c50db79dea9), cross-table INSERT ... SELECT grid repair (a7ff8d5dae93b236), V5 rebuild decision update (ffd47caf6331857a), strategyNeutralRelabel.ts (954-b3, 2 stmts), and legacyStrategyEvidenceMigration.ts (954-b6) share 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "UPDATE strategy_decision_log SET evaluable=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+        "STRATEGY_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_LOCK_GRID_REPAIR_PG_SQL"
+      ],
+      "rationale": "F4b shared per-date writer on strategy_decision_log (V5 rebuild decision log update ffd47caf6331857a); serialized with grid repair, direct decision upsert, strategyNeutralRelabel.ts (954-b3, 2 stmts), and legacyStrategyEvidenceMigration.ts (954-b6) via shared 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "UPDATE strategy_label_matrix_v4 SET production_owner=?",
+      "lock": "single_row",
+      "rationale": "Scalar 2-arg MIN(100.0, MAX(0.0, ...)) on single row keyed by (signal_date, symbol, strategy_id, strategy_version); does not inspect other rows or tables."
     }
   ]
 }

@@ -422,3 +422,30 @@ async def backfill_allocator_ev_feature_snapshots_route(req: AllocatorEvFeatureS
     """
     async with _ALLOCATOR_EV_BACKFILL_LOCK:
         return await asyncio.to_thread(_backfill_allocator_ev_feature_snapshots_sync, req)
+
+
+# ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+ALLOCATOR_EV_FUSION_LATEST_MATURE_FEATURE_DATE_PG_SQL = """
+SELECT MAX(sv_compat.sqlite_date(fs.snapshot_date)) AS end_date
+  FROM learning.allocator_ev_feature_snapshots fs
+ WHERE fs.snapshot_source = $1
+   AND fs.as_of_guard = $2
+   AND sv_compat.sqlite_date(fs.snapshot_date) <= sv_compat.sqlite_date($3)
+""".strip()
+
+ALLOCATOR_EV_FUSION_LATEST_READY_OOF_COHORT_PG_SQL = """
+SELECT c.cohort_id
+  FROM learning.active8_oof_cohorts c
+  JOIN learning.active8_oof_materialized_artifacts a
+    ON a.cohort_id = c.cohort_id
+   AND a.source_manifest_checksum = c.artifact_manifest_checksum
+ WHERE c.status = 'ready'
+   AND c.generation_mode = 'purged_oof'
+   AND c.prediction_storage_mode = 'gcs_indexed_v1'
+   AND a.artifact_kind IN ('allocator_ev_snapshots', 'l4_predictions')
+ GROUP BY c.cohort_id, c.ready_at, c.updated_at
+HAVING COUNT(DISTINCT a.artifact_kind) = 2
+ ORDER BY COALESCE(c.ready_at, c.updated_at) DESC NULLS LAST, c.cohort_id DESC
+ LIMIT 1
+""".strip()

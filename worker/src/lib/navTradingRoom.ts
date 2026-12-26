@@ -160,3 +160,25 @@ export async function readNavComparison(db: D1Database, pairId: string, asOf: st
     return { ...empty, status: 'unavailable', blockers: ['paired_nav_journal_read_or_integrity_failed'] }
   }
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+// Explicit 9 columns avoid PG legacy_rowid mismatch against SQLite SELECT *.
+export const NAV_TRADING_ROOM_RECEIPT_MANIFEST_PG_SQL = `
+SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
+       part_count, prospective, snapshot_kind, parent_snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_kind = 'execution_receipt'
+   AND parent_snapshot_id = $1
+   AND signal_date = $2
+ LIMIT 2
+`.trim()
+
+export const NAV_TRADING_ROOM_JOURNAL_HISTORY_PG_SQL = `
+SELECT pair_id, session_date, snapshot_id, previous_checksum, payload_json, payload_checksum
+  FROM learning.paired_nav_daily_journal_v1
+ WHERE pair_id = $1
+   AND session_date <= $2
+ ORDER BY session_date DESC
+ LIMIT 91
+`.trim()

@@ -362,3 +362,11 @@ export async function readCurrentExpectedReturnServingState(
     forwardGuard,
   })
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+export const EXPECTED_RETURN_NEW_L4_POINTER_PG_SQL = `
+SELECT artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+`.trim()

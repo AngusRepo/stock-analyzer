@@ -1048,6 +1048,12 @@ def test_f1_f2_f3_real_c3_runner_contract_when_installed_or_strict_fallback(
             def list_sessions(self) -> list[str]:
                 return []
 
+            def list_session_entries(self) -> list[Any]:
+                return []
+
+            def query_usage(self) -> Any:
+                return real_c3.ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0)
+
         rc_rec = execute_job_spec(
             reconnect_spec_path,
             runner_module_loader=lambda: real_c3,

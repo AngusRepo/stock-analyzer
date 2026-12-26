@@ -63,6 +63,7 @@ from scripts.r33_colab.runner.runner import (
     RunnerConfig,
     ShimVerificationError,
     StageItem,
+    UnconfirmedVmError,
     build_frozen_shim_tar,
     build_producer_code_tar,
     compute_env_tree_sha256,
@@ -104,8 +105,18 @@ class TestF1MutualExclusionAndOrphanOwnership:
         )
         entries = parse_colab_sessions_entries(raw)
         assert entries == [
-            ColabSessionEntry(identifier="g5-stage1", is_unnamed_orphan=False, endpoint="m-s-research111"),
-            ColabSessionEntry(identifier="m-s-orphan998877", is_unnamed_orphan=True, endpoint="m-s-orphan998877"),
+            ColabSessionEntry(
+                identifier="g5-stage1",
+                is_unnamed_orphan=False,
+                endpoint="m-s-research111",
+                hardware="L4",
+            ),
+            ColabSessionEntry(
+                identifier="m-s-orphan998877",
+                is_unnamed_orphan=True,
+                endpoint="m-s-orphan998877",
+                hardware="L4",
+            ),
         ]
 
         # Real ColabTransport.list_session_entries() preserves exact flags through _cli().
@@ -116,14 +127,15 @@ class TestF1MutualExclusionAndOrphanOwnership:
         assert transport.list_session_entries() == entries
 
     def test_ra_d9_readback_does_not_stop_unrelated_research_session(self, tmp_path: Path) -> None:
-        """CR r2 Repro RA: D9 round-2 sees `g5-stage1` -> consumes grant, alerts, raises, NEVER stops `g5-stage1`."""
+        """CR r2 Repro RA (+ Card #924 CR r3 F3): D9 round-2 sees `g5-stage1` (unknown hardware) ->
+        consumes grant, alerts, raises D9RetryReadbackViolationError, NEVER stops `g5-stage1`."""
         repo, sha = _make_mini_git_repo(tmp_path)
         cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-ra-1")
         clock = FakeClock()
         grant = _make_grant(cfg, "g-ra-1")
         received_alerts = []
 
-        # Pre-flight: empty. Round 1 L4Unavailable readback: empty. Round 2 L4Unavailable readback: `g5-stage1`!
+        # Pre-flight: empty. Round 1 L4Unavailable readback: empty. Round 2 sees `g5-stage1` (no Hardware field -> unknown -> block!).
         transport = FakeColabTransport(
             create_session_seq=[
                 L4UnavailableError("HTTP 503 capacity temporarily unavailable"),
@@ -132,7 +144,7 @@ class TestF1MutualExclusionAndOrphanOwnership:
             list_sessions_seq=[
                 [],              # pre-flight
                 [],              # round 1 readback (clean -> sleeps 30m)
-                ["g5-stage1"],   # round 2 readback (research VM appeared!)
+                ["g5-stage1"],   # pre-retry before attempt 2 (unknown hardware -> block!)
             ],
             usage_seq=[ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=0)],
             default_shim_sha256=cfg.shim_sha256,
@@ -150,7 +162,7 @@ class TestF1MutualExclusionAndOrphanOwnership:
         with pytest.raises(D9RetryReadbackViolationError, match="d9_l4_retry_blocked_session_present"):
             runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-ra")
 
-        # Critical Wei 12/16 AQ assertion: NEVER stop unrelated research VM `g5-stage1`!
+        # Critical Wei 12/16 + 12/24 assertion: NEVER stop unrelated VM `g5-stage1`, and block unknown-hw/L4!
         assert transport.stop_calls == []
         assert grant.consumed is True
         assert any(a.code == "d9_l4_retry_blocked_session_present" for a in received_alerts)
@@ -252,10 +264,11 @@ class TestF1MutualExclusionAndOrphanOwnership:
         assert preflight_alerts[0].details.get("action") == "warn_and_continue"
         assert (cfg.outbox_dir / rel_oof).read_bytes() == oof_bytes
 
-    def test_orphan_cleanup_stops_new_unnamed_orphan_but_never_foreign_named_or_preexisting_orphan(
+    def test_orphan_cleanup_never_stops_unnamed_or_foreign_and_marks_unconfirmed(
         self, tmp_path: Path
     ) -> None:
-        """Retains `[?]` orphan cleanup while protecting `g5-stage1` and any pre-existing `[?]` snapshot entry."""
+        """Card #924 (replaces legacy post-snapshot `[?]` auto-stop): NEVER stops unowned `[?]` or `g5-stage1`;
+        records new `[?]` as `unconfirmed` in state & ledger and raises `UnconfirmedVmError`."""
         repo, sha = _make_mini_git_repo(tmp_path)
         cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha)
         clock = FakeClock()
@@ -264,8 +277,7 @@ class TestF1MutualExclusionAndOrphanOwnership:
             create_session_seq=[SessionCreationTimeoutError("colab_new_timeout")],
             list_sessions_seq=[
                 [],                                      # pre-flight (snapshot empty)
-                ["g5-stage1", "m-s-orphan998877"],       # post-timeout: foreign named + new `[?]` orphan!
-                ["g5-stage1"],                           # post-cleanup verify
+                ["g5-stage1", "m-s-orphan998877"],       # post-timeout: foreign named + unowned `[?]`!
             ],
             default_shim_sha256=cfg.shim_sha256,
             default_producer_sha=sha,
@@ -277,26 +289,35 @@ class TestF1MutualExclusionAndOrphanOwnership:
             cfg, transport, on_alert=received_alerts.append,
             sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc,
         )
-        with pytest.raises(SessionCreationTimeoutError):
+        with pytest.raises(UnconfirmedVmError) as exc_info:
             runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-timeout")
 
-        # ONLY the newly appeared `[?]` orphan endpoint is stopped; `g5-stage1` is untouched!
-        assert [s for s, _ in transport.stop_calls] == ["m-s-orphan998877"]
+        # Card #924: NEITHER `g5-stage1` NOR unowned `[?]` `m-s-orphan998877` is stopped!
+        assert transport.stop_calls == []
         assert "g5-stage1" in transport.active_sessions
+        assert "m-s-orphan998877" in transport.active_sessions
+        assert exc_info.value.verification_status == "unconfirmed"
+        assert exc_info.value.unconfirmed_endpoints == ("m-s-orphan998877",)
         assert any(a.code == "foreign_session_detected_not_stopped" for a in received_alerts)
+        assert any(a.code == "unconfirmed_unnamed_vm_detected" for a in received_alerts)
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["vm_verification_status"] == "unconfirmed"
+        assert state["unconfirmed_vm"]["endpoints"] == ["m-s-orphan998877"]
 
-        # Direct snapshot check: a pre-existing `[?]` endpoint in snapshot is NOT stopped.
-        own, foreign = R33ColabRunner._select_own_orphan_targets(
+        # Direct ownership check: ONLY exact `session_name` or explicitly recorded `own_endpoints` are stoppable!
+        own, untouched = R33ColabRunner._select_own_orphan_targets(
             "sv-r33-x",
             [
                 ColabSessionEntry("m-s-preexisting", is_unnamed_orphan=True, endpoint="m-s-preexisting"),
                 ColabSessionEntry("m-s-brandnew", is_unnamed_orphan=True, endpoint="m-s-brandnew"),
+                ColabSessionEntry("m-s-ownrecorded", is_unnamed_orphan=True, endpoint="m-s-ownrecorded"),
                 ColabSessionEntry("g5-stage1", is_unnamed_orphan=False, endpoint="m-s-res"),
             ],
             pre_create_snapshot=frozenset({"m-s-preexisting"}),
+            own_endpoints=("m-s-ownrecorded",),
         )
-        assert own == ["m-s-brandnew"]
-        assert foreign == ["m-s-preexisting", "g5-stage1"]
+        assert own == ["m-s-ownrecorded"]
+        assert untouched == ["m-s-preexisting", "g5-stage1", "m-s-brandnew"]
 
 
 class TestF2CalendarMonthCuBudgetAcrossAllStages:
@@ -524,11 +545,17 @@ class TestF3MacCrashCuReconciliationAndPersistence:
         runner = R33ColabRunner(
             cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc,
         )
-        res = runner.reconnect(code_tar_sha256=code_tar.tar_sha256)
-        assert res.status == "session_lost"
-        assert res.cu_summary["total_effective_cu"] == pytest.approx(10 * 2.73, abs=1e-3)
+        from scripts.r33_colab.runner import UnconfirmedVmError
+
+        with pytest.raises(UnconfirmedVmError):
+            runner.reconnect(code_tar_sha256=code_tar.tar_sha256)
+        # Card #924 CR r2 F1: When `colab usage` is offline during reconnect liveness check,
+        # conservatively book wall-clock CU (10h + 10s liveness rechecks = ~27.308 CU),
+        # KEEP `active_session`, and mark `unconfirmed`!
         saved = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
-        assert saved["cumulative_cu"] == pytest.approx(27.3, abs=1e-3)
+        assert saved["cumulative_cu"] == pytest.approx(27.307583, abs=1e-2)
+        assert saved["active_session"] is not None
+        assert saved["vm_verification_status"] == "unconfirmed"
 
     def test_per_poll_cu_persisted_and_live_reconnect_never_double_counts(self, tmp_path: Path) -> None:
         """Each poll writes `cumulative_cu` + `monthly_cu`; live reconnect uses `prior_cumulative_cu` so 0 double count."""

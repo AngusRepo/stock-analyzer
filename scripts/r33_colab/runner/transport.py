@@ -17,6 +17,7 @@ Security invariants:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -30,7 +31,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB raw (~44.7 MB base64, < 100 MB proxy cap)
 UPLOAD_KEEPALIVE_INTERVAL_S = 180.0  # Periodic kernel ping during multi-chunk upload to prevent >20m idle recycle
@@ -135,7 +136,7 @@ _L4_UNAVAILABLE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _SESSION_NOT_FOUND_RE = re.compile(r"(?i)session\s+['\"]?[^'\"]+['\"]?\s+not\s+found")
 _COLAB_SESSION_LINE_RE = re.compile(
-    r"^\[([^\]]+)\]\s+(\S+)(?:\s+\|\s+Hardware:\s+.*)?$"
+    r"^\[([^\]]+)\]\s+(\S+)(?:\s+\|\s+.*)?$"
 )
 _UNNAMED_ENDPOINT_RE = re.compile(r"^m-s-[A-Za-z0-9_-]+$")
 
@@ -150,6 +151,33 @@ class L4UnavailableError(TransportError):
 
 class SessionCreationTimeoutError(TransportError):
     """Raised when `colab new` times out (server assignment state unknown; must read back)."""
+
+
+class SessionCreationInterruptedError(TransportError):
+    """Raised when SIGTERM/SIGHUP/SIGINT interrupts `create_session` after signal-safe await & cleanup."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        session_name: str,
+        endpoint: str | None = None,
+        signal_detail: str = "",
+        colab_new_completed: bool = False,
+        colab_new_returncode: int | None = None,
+        colab_new_timed_out: bool = False,
+        own_targets_stopped: Sequence[str] = (),
+        stop_error: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.session_name = session_name
+        self.endpoint = endpoint
+        self.signal_detail = signal_detail
+        self.colab_new_completed = bool(colab_new_completed)
+        self.colab_new_returncode = colab_new_returncode
+        self.colab_new_timed_out = bool(colab_new_timed_out)
+        self.own_targets_stopped = tuple(own_targets_stopped)
+        self.stop_error = stop_error
 
 
 class SessionCleanupError(TransportError):
@@ -380,13 +408,51 @@ def parse_colab_usage_output(stdout: str) -> ColabUsageSnapshot:
     raise TransportError(f"colab_usage_unparseable:{redacted[-300:]}")
 
 
+_COLAB_SESSION_HARDWARE_RE = re.compile(r"(?i)\|\s*Hardware\s*:\s*([^|\r\n]+)")
+_COLAB_SESSION_VARIANT_RE = re.compile(r"(?i)\|\s*Variant\s*:\s*([^|\r\n]+)")
+
+
+def _normalize_session_hardware(raw_hw: Any, *, raw_variant: Any = None) -> str | None:
+    """Normalize hardware accelerator/type from `colab sessions` (CR r3 F3).
+
+    Returns normalized uppercase string (e.g. `"L4"`, `"T4"`, `"CPU"`) or `None` when unknown.
+    """
+    hw = str(raw_hw or "").strip().upper()
+    variant = str(raw_variant or "").strip().upper()
+    if hw in ("", "NONE", "N/A", "NA", "-", "NULL", "UNKNOWN", "?"):
+        if variant == "CPU":
+            return "CPU"
+        return None
+    if hw == "NONE" and variant == "CPU":
+        return "CPU"
+    return hw
+
+
+def _extract_hardware_from_session_line(line: str) -> str | None:
+    """Extract normalized `Hardware` (or `CPU` when `Variant: CPU` & empty hardware) from a `colab sessions` line."""
+    hw_match = _COLAB_SESSION_HARDWARE_RE.search(line)
+    var_match = _COLAB_SESSION_VARIANT_RE.search(line)
+    raw_hw = hw_match.group(1).strip() if hw_match else None
+    raw_var = var_match.group(1).strip() if var_match else None
+    return _normalize_session_hardware(raw_hw, raw_variant=raw_var)
+
+
 @dataclass(frozen=True)
 class ColabSessionEntry:
-    """Structured session entry parsed from `colab sessions` preserving `[?]` orphan identity (F1)."""
+    """Structured session entry parsed from `colab sessions` preserving `[?]` orphan identity & hardware (F1/CR r3 F3)."""
 
     identifier: str
     is_unnamed_orphan: bool = False
     endpoint: str | None = None
+    hardware: str | None = None
+
+    @property
+    def is_non_l4_known_hardware(self) -> bool:
+        """True ONLY when hardware is explicitly known AND is NOT L4 (e.g. CPU, T4). Unknown or L4 -> False."""
+        hw = _normalize_session_hardware(self.hardware)
+        if hw is None:
+            return False
+        return "L4" not in hw
 
 
 def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
@@ -432,6 +498,7 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
                             identifier=ep if is_orphan else bname,
                             is_unnamed_orphan=is_orphan,
                             endpoint=ep,
+                            hardware=_extract_hardware_from_session_line(s),
                         )
                     )
                 else:
@@ -439,6 +506,10 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
             elif isinstance(item, dict):
                 raw_name = str(item.get("name") or item.get("session_name") or "").strip()
                 raw_ep = str(item.get("endpoint") or item.get("id") or "").strip() or None
+                hw = _normalize_session_hardware(
+                    item.get("hardware") or item.get("accelerator") or item.get("gpu"),
+                    raw_variant=item.get("variant"),
+                )
                 explicit_orphan = bool(item.get("is_unnamed_orphan")) or raw_name == "?"
                 if explicit_orphan or (not raw_name and raw_ep):
                     ident = raw_ep or raw_name
@@ -448,6 +519,7 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
                                 identifier=ident,
                                 is_unnamed_orphan=explicit_orphan,
                                 endpoint=raw_ep,
+                                hardware=hw,
                             )
                         )
                 elif raw_name:
@@ -456,6 +528,7 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
                             identifier=raw_name,
                             is_unnamed_orphan=False,
                             endpoint=raw_ep,
+                            hardware=hw,
                         )
                     )
         return entries
@@ -483,7 +556,8 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
             bracket_name = m.group(1).strip()
             endpoint = m.group(2).strip()
             is_orphan = bracket_name in ("", "?")
-            # Orphaned server-side assignment uses `[?]` -> return endpoint so `colab stop -s <endpoint>` works.
+            # Unnamed server-side assignment uses `[?]`: preserve endpoint and `is_unnamed_orphan=True`
+            # so ownership checks can distinguish own recorded endpoints from unconfirmed `[?]` VMs.
             ident = endpoint if is_orphan else bracket_name
             if ident:
                 sessions.append(
@@ -491,6 +565,7 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
                         identifier=ident,
                         is_unnamed_orphan=is_orphan,
                         endpoint=endpoint,
+                        hardware=_extract_hardware_from_session_line(line),
                     )
                 )
             continue
@@ -571,6 +646,123 @@ def _killpg_and_drain(
     t_err.join(timeout=2.0)
 
 
+_TERM_TRAP_DEPTH = 0
+_ENDPOINT_INLINE_RE = re.compile(r"\b(m-s-[A-Za-z0-9_-]+)\b")
+
+
+def _extract_endpoint_from_text(text: str) -> str | None:
+    """Extract a Colab server endpoint token (`m-s-...`) from CLI stdout if present."""
+    if not text:
+        return None
+    m = _ENDPOINT_INLINE_RE.search(text)
+    return m.group(1).strip() if m else None
+
+
+def _termination_signals() -> list[int]:
+    return [
+        sig
+        for sig in (
+            getattr(signal, "SIGINT", None),
+            getattr(signal, "SIGTERM", None),
+            getattr(signal, "SIGHUP", None),
+        )
+        if sig is not None
+    ]
+
+
+@contextmanager
+def shield_termination_signals() -> Iterator[None]:
+    """Ignore SIGINT/SIGTERM/SIGHUP on main thread during critical await/teardown, then restore."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    sigs = _termination_signals()
+    prev_handlers = {sig: signal.getsignal(sig) for sig in sigs}
+    for sig in sigs:
+        signal.signal(sig, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        for sig, handler in prev_handlers.items():
+            if handler is not None:
+                signal.signal(sig, handler)
+
+
+@contextmanager
+def convert_termination_signals_to_keyboard_interrupt() -> Iterator[None]:
+    """Convert SIGTERM/SIGHUP/SIGINT into KeyboardInterrupt while masking follow-up signals (Card #924).
+
+    Re-entrant on the main thread: nested callers reuse the outermost trap so once the first
+    termination signal fires, all follow-up SIGINT/SIGTERM/SIGHUP stay `SIG_IGN` across the entire
+    unwind, `colab new` wait, own-VM stop, and state/ledger persistence until the outermost context exits.
+    """
+    global _TERM_TRAP_DEPTH
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    if _TERM_TRAP_DEPTH > 0:
+        yield
+        return
+
+    all_sigs = _termination_signals()
+    if not all_sigs:
+        yield
+        return
+
+    sigint_num = getattr(signal, "SIGINT", None)
+    sigterm_num = getattr(signal, "SIGTERM", None)
+    sighup_num = getattr(signal, "SIGHUP", None)
+    prev_all: dict[int, Any] = {sig: signal.getsignal(sig) for sig in all_sigs}
+
+    def _handle_term_signal(signum: int, _frame: Any) -> None:
+        # Immediately mask all follow-up termination signals during await & teardown.
+        for sig in all_sigs:
+            signal.signal(sig, signal.SIG_IGN)
+        if sighup_num is not None and signum == sighup_num:
+            raise KeyboardInterrupt(f"received_sighup:{signum}")
+        if sigterm_num is not None and signum == sigterm_num:
+            raise KeyboardInterrupt(f"received_sigterm:{signum}")
+        if sigint_num is not None and signum == sigint_num:
+            raise KeyboardInterrupt(f"received_sigint:{signum}")
+        raise KeyboardInterrupt(f"received_signal:{signum}")
+
+    installed = False
+    for sig in all_sigs:
+        if prev_all.get(sig) == signal.SIG_IGN:
+            continue
+        signal.signal(sig, _handle_term_signal)
+        installed = True
+    _TERM_TRAP_DEPTH += 1
+    try:
+        yield
+    finally:
+        _TERM_TRAP_DEPTH = max(0, _TERM_TRAP_DEPTH - 1)
+        if installed:
+            for sig, prev in prev_all.items():
+                if prev is not None:
+                    signal.signal(sig, prev)
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate an isolated child process group cleanly after timeout."""
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.communicate(timeout=5.0)
+    except Exception:
+        pass
+
+
 @dataclass
 class ColabTransport:
     """Official Colab CLI transport with chunked transfers, session lifecycle, and watchdog exec.
@@ -635,8 +827,149 @@ class ColabTransport:
             raise TransportError(f"colab_{op}_failed:{proc.returncode}:{detail}")
         return proc.stdout
 
+    def _run_colab_new_isolated(
+        self,
+        cli_args: list[str],
+        *,
+        timeout: float | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str] | None, BaseException | None, bool]:
+        """Run `colab new` in its own session so SIGTERM/SIGHUP/Ctrl-C never kill it mid-allocation (Card #924).
+
+        F2 signal-race guard: blocks SIGINT/SIGTERM/SIGHUP across `subprocess.Popen(...)` using
+        `signal.pthread_sigmask(SIG_BLOCK)` (POSIX main thread) and unblocks immediately inside `try:`
+        so a signal arriving during `Popen` is delivered inside `try:` and ALWAYS awaits `colab new`
+        instead of escaping before the `try:` block.
+
+        Returns `(completed_proc, interrupt_exc, timed_out)`:
+        - Normal completion: `(CompletedProcess, None, False)`
+        - Normal timeout: `(None, None, True)`
+        - Interrupted (`KeyboardInterrupt` / `BaseException`): shields follow-up SIGINT/SIGTERM/SIGHUP,
+          DOES NOT kill `colab new`, waits up to remaining `timeout` for `colab new` to finish and
+          register its session name, and only kills its process group if remaining timeout expires.
+        """
+        cmd = [self.colab_bin, *cli_args]
+        t0 = self.monotonic_fn()
+        deadline = (t0 + float(timeout)) if timeout is not None else None
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+
+        can_sigmask = (
+            os.name != "nt"
+            and hasattr(signal, "pthread_sigmask")
+            and threading.current_thread() is threading.main_thread()
+        )
+        sigs_to_block = set(_termination_signals()) if can_sigmask else set()
+        prev_mask: set[int] | None = None
+        proc: subprocess.Popen[str] | None = None
+        try:
+            if sigs_to_block:
+                prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs_to_block)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        finally:
+            if proc is None and prev_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+
+        assert proc is not None
+        try:
+            if prev_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+                prev_mask = None
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr), None, False
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(proc)
+            return None, None, True
+        except BaseException as interrupt_exc:
+            with shield_termination_signals():
+                if prev_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+                    prev_mask = None
+                remaining = (
+                    max(0.0, deadline - self.monotonic_fn())
+                    if deadline is not None
+                    else None
+                )
+                try:
+                    stdout, stderr = proc.communicate(timeout=remaining)
+                    return (
+                        subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr),
+                        interrupt_exc,
+                        False,
+                    )
+                except subprocess.TimeoutExpired:
+                    _terminate_process_group(proc)
+                    return None, interrupt_exc, True
+
+    def _stop_own_on_create_interrupt(
+        self,
+        session_name: str,
+        *,
+        endpoint: str | None,
+        colab_new_succeeded: bool,
+    ) -> tuple[list[str], str | None]:
+        """Stop ONLY our own VM (`session_name` or recorded `endpoint`) under signal shielding."""
+        stopped: list[str] = []
+        stop_err: str | None = None
+        own_ep = str(endpoint or "").strip() or None
+
+        with shield_termination_signals():
+            if colab_new_succeeded:
+                try:
+                    self.stop_session(session_name, ignore_not_found=True)
+                    stopped.append(session_name)
+                except Exception as exc:
+                    stop_err = self.redact(f"{type(exc).__name__}:{exc}")
+
+            # Verify via `colab sessions` and stop ONLY exact own name or recorded own endpoint
+            # (NEVER touch foreign named sessions or unowned `[?]` VMs).
+            try:
+                live_entries = self.list_session_entries()
+            except Exception as list_exc:
+                if own_ep and own_ep not in stopped and (colab_new_succeeded or stop_err is not None):
+                    try:
+                        self.stop_session(own_ep, ignore_not_found=True)
+                        stopped.append(own_ep)
+                        stop_err = None
+                    except Exception as ep_exc:
+                        stop_err = self.redact(f"{type(ep_exc).__name__}:{ep_exc}")
+                elif stop_err is None and not colab_new_succeeded:
+                    stop_err = self.redact(f"list_sessions_failed:{type(list_exc).__name__}:{list_exc}")
+                return stopped, stop_err
+
+            remaining_own_targets: list[str] = []
+            for entry in live_entries:
+                ident = str(entry.identifier or "").strip()
+                ep = str(entry.endpoint or "").strip() or None
+                is_own_named = (not entry.is_unnamed_orphan) and (ident == session_name)
+                is_own_ep = bool(own_ep) and (ep == own_ep or ident == own_ep)
+                if is_own_named or is_own_ep:
+                    target = ident if is_own_named else (ep or ident)
+                    if target and target not in remaining_own_targets:
+                        remaining_own_targets.append(target)
+
+            for target in remaining_own_targets:
+                try:
+                    self.stop_session(target, ignore_not_found=True)
+                    if target not in stopped:
+                        stopped.append(target)
+                    stop_err = None
+                except Exception as exc:
+                    stop_err = self.redact(f"{type(exc).__name__}:{exc}")
+
+        return stopped, stop_err
+
     def create_session(self, session_name: str, *, gpu_type: str = ALLOWED_GPU_TYPE) -> dict[str, Any]:
-        """Run `colab new -s <session_name> --gpu L4` strictly for L4 GPU (D9 forbids A100 fallback)."""
+        """Run `colab new -s <session_name> --gpu L4` strictly for L4 GPU (D9 forbids A100 fallback).
+
+        Signal-safe (Card #924): on SIGTERM/SIGHUP/SIGINT during `colab new`, does NOT kill the
+        `colab new` child; waits for it to return or time out under signal shielding, stops ONLY
+        our own VM (`session_name` or recorded `endpoint`), and raises `SessionCreationInterruptedError`.
+        """
         clean_gpu = str(gpu_type or "").strip().upper()
         if clean_gpu != ALLOWED_GPU_TYPE:
             raise ValueError(
@@ -645,14 +978,100 @@ class ColabTransport:
         clean_name = str(session_name or "").strip()
         if not clean_name or any(ch in clean_name for ch in ("/", "\\", "..", " ")):
             raise ValueError(f"invalid_session_name:{session_name!r}")
-        try:
-            proc = self._cli(
-                ["new", "-s", clean_name, "--gpu", ALLOWED_GPU_TYPE],
-                timeout=self.cli_timeout_s,
-            )
-        except subprocess.TimeoutExpired as exc:
-            detail = self.redact(f"colab_new_timeout:{clean_name}:timeout_s={self.cli_timeout_s}:{exc}")
-            raise SessionCreationTimeoutError(detail) from exc
+
+        cli_args = ["new", "-s", clean_name, "--gpu", ALLOWED_GPU_TYPE]
+        cli_overridden = ("_cli" in self.__dict__) or (type(self)._cli is not ColabTransport._cli)
+
+        with convert_termination_signals_to_keyboard_interrupt():
+            if not cli_overridden:
+                proc_res, interrupt_exc, was_timeout = self._run_colab_new_isolated(
+                    cli_args,
+                    timeout=self.cli_timeout_s,
+                )
+                if interrupt_exc is not None:
+                    with shield_termination_signals():
+                        stdout_raw = (proc_res.stdout or "") if proc_res is not None else ""
+                        parsed_intr = _parse_last_json_obj(stdout_raw) or {}
+                        endpoint = (
+                            str(parsed_intr.get("endpoint") or "").strip()
+                            or _extract_endpoint_from_text(stdout_raw)
+                        )
+                        succeeded_intr = proc_res is not None and proc_res.returncode == 0
+                        if succeeded_intr and not endpoint:
+                            try:
+                                for entry in self.list_session_entries():
+                                    if (not entry.is_unnamed_orphan) and entry.identifier == clean_name and entry.endpoint:
+                                        endpoint = entry.endpoint
+                                        break
+                            except Exception:
+                                pass
+                        stopped, stop_err = self._stop_own_on_create_interrupt(
+                            clean_name,
+                            endpoint=endpoint,
+                            colab_new_succeeded=succeeded_intr,
+                        )
+                        raw_intr_out = (
+                            f"{(proc_res.stderr or '')}\n{(proc_res.stdout or '')}".strip()
+                            if proc_res is not None
+                            else ""
+                        )
+                        backend_timed_out = bool(
+                            raw_intr_out
+                            and re.search(r"(?i)allocation\s+request\s+for\s+\S+\s+timed\s+out", raw_intr_out)
+                        )
+                        sig_detail = self.redact(f"{type(interrupt_exc).__name__}:{interrupt_exc}")
+                        raise SessionCreationInterruptedError(
+                            self.redact(
+                                f"colab_new_interrupted:{clean_name}:signal={sig_detail}"
+                                f":completed={proc_res is not None}:rc={proc_res.returncode if proc_res is not None else None}"
+                                f":timed_out={was_timeout or backend_timed_out}:stopped={stopped}:stop_error={stop_err}"
+                            ),
+                            session_name=clean_name,
+                            endpoint=endpoint,
+                            signal_detail=sig_detail,
+                            colab_new_completed=(proc_res is not None),
+                            colab_new_returncode=(proc_res.returncode if proc_res is not None else None),
+                            colab_new_timed_out=(was_timeout or backend_timed_out),
+                            own_targets_stopped=stopped,
+                            stop_error=stop_err,
+                        ) from interrupt_exc
+                if was_timeout or proc_res is None:
+                    detail = self.redact(
+                        f"colab_new_timeout:{clean_name}:timeout_s={self.cli_timeout_s}"
+                    )
+                    raise SessionCreationTimeoutError(detail)
+                proc = proc_res
+            else:
+                try:
+                    proc = self._cli(cli_args, timeout=self.cli_timeout_s)
+                except subprocess.TimeoutExpired as exc:
+                    detail = self.redact(
+                        f"colab_new_timeout:{clean_name}:timeout_s={self.cli_timeout_s}:{exc}"
+                    )
+                    raise SessionCreationTimeoutError(detail) from exc
+                except KeyboardInterrupt as intr_exc:
+                    with shield_termination_signals():
+                        stopped, stop_err = self._stop_own_on_create_interrupt(
+                            clean_name,
+                            endpoint=None,
+                            colab_new_succeeded=False,
+                        )
+                        sig_detail = self.redact(f"{type(intr_exc).__name__}:{intr_exc}")
+                        raise SessionCreationInterruptedError(
+                            self.redact(
+                                f"colab_new_interrupted:{clean_name}:signal={sig_detail}"
+                                f":stopped={stopped}:stop_error={stop_err}"
+                            ),
+                            session_name=clean_name,
+                            endpoint=None,
+                            signal_detail=sig_detail,
+                            colab_new_completed=False,
+                            colab_new_returncode=None,
+                            colab_new_timed_out=False,
+                            own_targets_stopped=stopped,
+                            stop_error=stop_err,
+                        ) from intr_exc
+
         if proc.returncode != 0:
             raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
             detail = self.redact(raw_err)[-1000:]
@@ -662,27 +1081,43 @@ class ColabTransport:
                 raise L4UnavailableError(f"colab_new_l4_unavailable:{detail}")
             raise TransportError(f"colab_new_failed:{proc.returncode}:{detail}")
         parsed = _parse_last_json_obj(proc.stdout or "") or {}
-        return {
+        endpoint = (
+            str(parsed.get("endpoint") or "").strip()
+            or _extract_endpoint_from_text(proc.stdout or "")
+        )
+        if not endpoint and not cli_overridden:
+            try:
+                for entry in self.list_session_entries():
+                    if (not entry.is_unnamed_orphan) and entry.identifier == clean_name and entry.endpoint:
+                        endpoint = entry.endpoint
+                        break
+            except Exception:
+                pass
+        result: dict[str, Any] = {
             "session_name": clean_name,
             "gpu_type": ALLOWED_GPU_TYPE,
             "raw": self.redact(proc.stdout or "").strip(),
             **{k: self.redact(v) if isinstance(v, str) else v for k, v in parsed.items()},
         }
+        if endpoint:
+            result["endpoint"] = self.redact(endpoint)
+        return result
 
     def stop_session(self, session_name: str, *, ignore_not_found: bool = False) -> None:
-        """Stop a Colab session via `colab stop -s <session_name>`."""
-        try:
-            proc = self._cli(["stop", "-s", session_name], timeout=min(120.0, self.cli_timeout_s))
-        except Exception as exc:
-            raise SessionCleanupError(self.redact(f"colab_stop_failed:{session_name}:{exc}")) from exc
-        if proc.returncode != 0:
-            raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
-            if ignore_not_found and _is_session_not_found_detail(raw_err):
-                return
-            detail = self.redact(raw_err)[-1000:]
-            raise SessionCleanupError(
-                self.redact(f"colab_stop_failed:{session_name}:rc={proc.returncode}:{detail}")
-            )
+        """Stop a Colab session via `colab stop -s <session_name>` (signal-shielded)."""
+        with shield_termination_signals():
+            try:
+                proc = self._cli(["stop", "-s", session_name], timeout=min(120.0, self.cli_timeout_s))
+            except Exception as exc:
+                raise SessionCleanupError(self.redact(f"colab_stop_failed:{session_name}:{exc}")) from exc
+            if proc.returncode != 0:
+                raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+                if ignore_not_found and _is_session_not_found_detail(raw_err):
+                    return
+                detail = self.redact(raw_err)[-1000:]
+                raise SessionCleanupError(
+                    self.redact(f"colab_stop_failed:{session_name}:rc={proc.returncode}:{detail}")
+                )
 
     def list_sessions(self) -> list[str]:
         """List active Colab sessions via `colab sessions`."""
@@ -722,6 +1157,7 @@ class ColabTransport:
                         identifier=ep if is_orphan else bname,
                         is_unnamed_orphan=is_orphan,
                         endpoint=ep,
+                        hardware=_extract_hardware_from_session_line(s),
                     )
                 )
             elif _UNNAMED_ENDPOINT_RE.fullmatch(s):

@@ -909,6 +909,36 @@ class DetachedC3RunnerAdapter:
                 errors.append("runner_busy")
         except RunnerLockProbeError:
             errors.append("runner_lock_probe_failed")
+        # Card #924 CR r2 F4: Block BEFORE verifying/consuming Wei's TOTP if ANY run under
+        # `runs_root` has an unresolved `unconfirmed_vm`, so the confirmation card stays open
+        # instead of burning TOTP and letting poller permanently mark the monthly run `failed`.
+        runs_root_path = Path(self._config.runs_root)
+        if runs_root_path.is_dir():
+            try:
+                children = sorted(runs_root_path.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                state_path = child / "session_state.json"
+                if not state_path.is_file():
+                    continue
+                try:
+                    raw_state = read_verified_private_json(
+                        state_path,
+                        expected_mode=None,
+                        forbid_group_other_write=True,
+                        label="c3_preflight_session_state",
+                    )
+                except PrivateFileIsolationError:
+                    errors.append(f"unconfirmed_vm_state_isolation_error:{child.name}")
+                    continue
+                except Exception:
+                    continue
+                if isinstance(raw_state, Mapping) and raw_state.get("unconfirmed_vm"):
+                    blocking_key = str(raw_state.get("run_key") or child.name).strip() or child.name
+                    errors.append(f"unconfirmed_vm_present:{blocking_key}")
         if request is not None:
             _, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
             errors.extend(stage_errs)

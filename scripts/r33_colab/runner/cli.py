@@ -22,8 +22,13 @@ from .ledger import (
     resolve_stage_cu_cap,
     to_taipei_year_month,
 )
-from .runner import AuthGrant, R33ColabRunner, RunnerConfig, RunnerError, StageItem
-from .transport import ColabTransport, TransportError, _redact_secrets
+from .runner import AuthGrant, R33ColabRunner, RunnerConfig, RunnerError, StageItem, UnconfirmedVmError
+from .transport import (
+    ColabTransport,
+    SessionCreationInterruptedError,
+    TransportError,
+    _redact_secrets,
+)
 
 
 def add_sibling_runs_root_argument(parser: argparse.ArgumentParser) -> None:
@@ -95,6 +100,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to stage items JSON manifest (`[{rel_path, local_path, sha256, category}]` or `{items: [...]}`).",
     )
     parser.add_argument("--session-name", default=None, help="Colab session name for `colab new -s`.")
+    parser.add_argument(
+        "--create-settle-polls",
+        type=int,
+        default=None,
+        help="Optional settle-poll count after uncertain `colab new` (default: 6).",
+    )
+    parser.add_argument(
+        "--create-settle-interval-s",
+        type=float,
+        default=None,
+        help="Optional settle-poll interval in seconds after uncertain `colab new` (default: 10.0).",
+    )
+    parser.add_argument(
+        "--stop-max-attempts",
+        type=int,
+        default=None,
+        help="Optional max retry attempts for verified `colab stop` (default: 3).",
+    )
     return parser
 
 
@@ -116,6 +139,14 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
     if missing:
         raise ValueError(f"runner_cli_missing_required_args:{','.join(missing)}")
 
+    extra_cfg: dict[str, Any] = {}
+    if getattr(args, "create_settle_polls", None) is not None:
+        extra_cfg["create_uncertain_settle_polls"] = int(args.create_settle_polls)
+    if getattr(args, "create_settle_interval_s", None) is not None:
+        extra_cfg["create_uncertain_settle_interval_s"] = float(args.create_settle_interval_s)
+    if getattr(args, "stop_max_attempts", None) is not None:
+        extra_cfg["stop_max_attempts"] = int(args.stop_max_attempts)
+
     return RunnerConfig(
         run_key=str(args.run_key),
         cohort_id=str(args.cohort_id),
@@ -135,6 +166,7 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         stage_list_path=Path(args.stage_list_path) if args.stage_list_path else None,
         gcs_bucket_name=args.gcs_bucket_name,
         sibling_runs_roots=tuple(Path(p) for p in (args.sibling_runs_roots or ())),
+        **extra_cfg,
     )
 
 
@@ -257,6 +289,29 @@ def main(
             stage_items=stage_items,
             session_name=str(args.session_name),
         )
+    except UnconfirmedVmError as exc:
+        err_doc = {
+            "ok": False,
+            "status": "unconfirmed",
+            "verification_status": "unconfirmed",
+            "unconfirmed_endpoints": list(exc.unconfirmed_endpoints),
+            "path": exc.path,
+            "reason": _redact_secrets(exc.reason, extra_secrets=extra_secrets),
+            "error_type": type(exc).__name__,
+            "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+        }
+        print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
+        return 1
+    except SessionCreationInterruptedError as exc:
+        err_doc = {
+            "ok": False,
+            "status": "interrupted",
+            "own_targets_stopped": list(exc.own_targets_stopped),
+            "error_type": type(exc).__name__,
+            "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+        }
+        print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
+        return 1
     except (
         MonthlyCuBudgetExceededError,
         SiblingRunsRootError,
@@ -272,6 +327,15 @@ def main(
         }
         print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
         return 1
+    except KeyboardInterrupt as exc:
+        err_doc = {
+            "ok": False,
+            "status": "interrupted",
+            "error_type": "KeyboardInterrupt",
+            "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+        }
+        print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
+        return 130
 
     print(
         json.dumps(

@@ -1348,7 +1348,14 @@ class TestCuCapMonthlyBudgetAndCleanup:
         r2 = R33ColabRunner(cfg, t2, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
         with pytest.raises(SessionCleanupError):
             r2.run(auth_grant=_make_grant(cfg, "g2"), stage_items=stage_items, session_name="sv-stuck")
-        assert [s for s, _ in t2.stop_calls] == ["sv-stuck"]
+        # Card #924 CR r1 F3: retries `colab stop` up to `stop_max_attempts`, keeps `active_session`,
+        # and marks `unconfirmed` so the next startup never clears ownership or opens a second VM.
+        assert [s for s, _ in t2.stop_calls] == ["sv-stuck"] * cfg.stop_max_attempts
+        stuck_state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert stuck_state["active_session"] is not None
+        assert stuck_state["active_session"]["session_name"] == "sv-stuck"
+        assert stuck_state["vm_verification_status"] == "unconfirmed"
+        assert stuck_state["unconfirmed_vm"]["path"] == "teardown"
 
     def test_idle_alert_fires_after_45_minutes_without_task_progress(self, tmp_path: Path) -> None:
         repo, sha = _make_mini_git_repo(tmp_path)

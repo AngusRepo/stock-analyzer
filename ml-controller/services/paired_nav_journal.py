@@ -1273,3 +1273,163 @@ def mature_staged_pairs(*, business_date: str, query: Query, writer: Writer,
             'pair_count': coverage['pairs'], 'latest_nav_session': coverage['latest'],
             'allocation_context_dates': contexts['dates'], 'latest_allocation_context_date': contexts['latest'],
             'promotion_allowed': False, 'ev_prediction_dates_added': 0}
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants, builders & locks (Card #954-ng, Phase 1 unwired) ----
+# Shared writers across batches:
+#   - `learning.paired_nav_daily_journal_v1`:
+#       * ml-controller/services/paired_nav_journal.py::materialize_pair (954-ng, INSERT with NOT EXISTS + predecessor check, requires_lock=True)
+#       * ml-controller/services/learning_write_outbox.py::_replay_daily_journal (other batch, INSERT with same hash-chain guard, requires_lock=True)
+#     Both serialize per `pair_id` via 64-bit advisory lock `learning:paired_nav_daily_journal:<pair_id>` with `SET LOCAL lock_timeout = '5s'`.
+#   - `learning.paired_nav_frozen_parts_v1`:
+#       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng, INSERT)
+#       * ml-controller/services/paired_nav_cold.py::release_hot_copy (954-ng, DELETE, requires_lock=True)
+#       * ml-controller/services/paired_nav_orphan_archive.py::release_orphan (other batch, DELETE)
+#     All serialize per `snapshot_id` via shared 64-bit advisory lock `learning:paired_nav_frozen_parts:<snapshot_id>` with `SET LOCAL lock_timeout = '5s'`.
+#   - `learning.paired_nav_frozen_manifests_v1`:
+#       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng, single_row PK/UNIQUE + immutability triggers)
+#       * ml-controller/services/learning_write_outbox.py::_replay_allocation_context_projection (other batch, single_row)
+#   - `paper.allocation_context_manifests_v1`:
+#       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng, single_row PK)
+#       * ml-controller/services/backfill_paper_allocation_manifests.py (other batch, single_row PK)
+# D1 SQL above remains 100% untouched.
+
+PAIRED_NAV_JOURNAL_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+PAIRED_NAV_JOURNAL_LOCK_DAILY_PAIR_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+)
+PAIRED_NAV_JOURNAL_LOCK_FROZEN_PARTS_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))"
+)
+
+_JOURNAL_MANIFEST_PG_COLUMNS = (
+    "snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+    "part_count, prospective, snapshot_kind, parent_snapshot_id"
+)
+_PAPER_MANIFEST_PG_COLUMNS = (
+    "snapshot_id, signal_date, source_run_id, snapshot_kind, manifest_checksum, "
+    "cold_locator, payload_bytes, part_count, prospective, frozen_at, created_at"
+)
+
+JOURNAL_PARTS_PG_SQL = (
+    "SELECT part_no, payload_text FROM learning.paired_nav_frozen_parts_v1 "
+    "WHERE snapshot_id = $1 ORDER BY part_no ASC"
+)
+READ_SNAPSHOT_PUBLISHED_MANIFEST_PG_SQL = (
+    f"SELECT {_JOURNAL_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+READ_SNAPSHOT_MANIFEST_PG_SQL = (
+    f"SELECT {_JOURNAL_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+READ_INVENTORY_SNAPSHOT_MANIFEST_PG_SQL = (
+    f"SELECT {_JOURNAL_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+READ_CONTEXT_PROJECTION_MANIFEST_PG_SQL = (
+    f"SELECT {_JOURNAL_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+READ_ALLOCATION_CONTEXT_FROM_PAPER_PG_SQL = (
+    f"SELECT {_PAPER_MANIFEST_PG_COLUMNS} FROM paper.allocation_context_manifests_v1 WHERE snapshot_id = $1"
+)
+PAPER_ALLOCATION_MANIFEST_ROW_PG_SQL = (
+    f"SELECT {_PAPER_MANIFEST_PG_COLUMNS} FROM paper.allocation_context_manifests_v1 WHERE snapshot_id = $1"
+)
+FREEZE_INSERT_PAPER_MANIFEST_PG_SQL = (
+    "INSERT INTO paper.allocation_context_manifests_v1 ("
+    "snapshot_id, signal_date, source_run_id, snapshot_kind, manifest_checksum, "
+    "cold_locator, payload_bytes, part_count, prospective, frozen_at"
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (snapshot_id) DO NOTHING"
+)
+FREEZE_INSERT_LEARNING_PROJECTION_MANIFEST_PG_SQL = (
+    "INSERT INTO learning.paired_nav_frozen_manifests_v1 ("
+    "snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+    "part_count, prospective, snapshot_kind, parent_snapshot_id"
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (snapshot_id) DO NOTHING"
+)
+FREEZE_READBACK_PROJECTION_MANIFEST_PG_SQL = (
+    f"SELECT {_JOURNAL_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+FREEZE_EXISTING_MANIFEST_PG_SQL = (
+    f"SELECT {_JOURNAL_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+FREEZE_EXISTING_PARTS_PROBE_PG_SQL = (
+    "SELECT part_no FROM learning.paired_nav_frozen_parts_v1 "
+    "WHERE snapshot_id = $1 ORDER BY part_no ASC LIMIT 1"
+)
+FREEZE_INSERT_COLD_MANIFEST_PG_SQL = (
+    "INSERT INTO learning.paired_nav_frozen_manifests_v1 ("
+    "snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+    "part_count, prospective, snapshot_kind, parent_snapshot_id"
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING"
+)
+FREEZE_READBACK_COLD_MANIFEST_PG_SQL = (
+    f"SELECT {_JOURNAL_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+FREEZE_INSERT_HOT_PART_PG_SQL = (
+    "INSERT INTO learning.paired_nav_frozen_parts_v1 (snapshot_id, part_no, payload_text) "
+    "VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
+)
+FREEZE_INSERT_HOT_MANIFEST_PG_SQL = (
+    "INSERT INTO learning.paired_nav_frozen_manifests_v1 ("
+    "snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+    "part_count, prospective, snapshot_kind, parent_snapshot_id"
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING"
+)
+MATERIALIZE_PAIR_PREVIOUS_JOURNAL_PG_SQL = (
+    "SELECT session_date, payload_json, payload_checksum FROM learning.paired_nav_daily_journal_v1 "
+    "WHERE pair_id = $1 AND session_date < $2 ORDER BY session_date DESC LIMIT 1"
+)
+MATERIALIZE_PAIR_FUTURE_JOURNAL_PG_SQL = (
+    "SELECT session_date FROM learning.paired_nav_daily_journal_v1 "
+    "WHERE pair_id = $1 AND session_date > $2 ORDER BY session_date ASC LIMIT 1"
+)
+MATERIALIZE_PAIR_EXISTING_JOURNAL_PG_SQL = (
+    "SELECT payload_json, payload_checksum FROM learning.paired_nav_daily_journal_v1 "
+    "WHERE pair_id = $1 AND session_date = $2"
+)
+MATERIALIZE_PAIR_INSERT_JOURNAL_PG_SQL = (
+    "INSERT INTO learning.paired_nav_daily_journal_v1 ("
+    "pair_id, session_date, snapshot_id, previous_checksum, payload_json, payload_checksum"
+    ") SELECT $1, $2, $3, $4, $5, $6 "
+    "WHERE NOT EXISTS ("
+    "  SELECT 1 FROM learning.paired_nav_daily_journal_v1 WHERE pair_id = $7 AND session_date > $8"
+    ") AND COALESCE(("
+    "  SELECT payload_checksum FROM learning.paired_nav_daily_journal_v1 "
+    "  WHERE pair_id = $9 AND session_date < $10 ORDER BY session_date DESC LIMIT 1"
+    "), '') = $11 "
+    "ON CONFLICT DO NOTHING"
+)
+MATERIALIZE_PAIR_READBACK_JOURNAL_PG_SQL = (
+    "SELECT payload_json, payload_checksum FROM learning.paired_nav_daily_journal_v1 "
+    "WHERE pair_id = $1 AND session_date = $2"
+)
+
+
+def build_materialize_staged_receipts_pending_pg_sql(*, scoped_pair: bool = False) -> str:
+    scope = (
+        " AND m.parent_snapshot_id IN ("
+        "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 "
+        "WHERE snapshot_kind = 'execution_pair' AND source_run_id = $2)"
+        if scoped_pair
+        else ""
+    )
+    return (
+        "SELECT m.snapshot_id, m.signal_date, m.parent_snapshot_id "
+        "FROM learning.paired_nav_frozen_manifests_v1 m "
+        "LEFT JOIN learning.paired_nav_daily_journal_v1 j ON j.snapshot_id = m.parent_snapshot_id "
+        "WHERE m.snapshot_kind = 'execution_receipt' AND m.signal_date <= $1 AND j.snapshot_id IS NULL"
+        f"{scope} ORDER BY m.signal_date ASC, m.snapshot_id ASC LIMIT 100"
+    )
+
+
+MATURE_STAGED_PAIRS_EXPECTED_PG_SQL = (
+    "SELECT m.snapshot_id FROM learning.paired_nav_frozen_manifests_v1 m "
+    "LEFT JOIN learning.paired_nav_daily_journal_v1 j ON j.snapshot_id = m.snapshot_id "
+    "WHERE m.snapshot_kind = 'execution_pair' AND m.prospective = 1 "
+    "AND m.signal_date < $1 AND m.snapshot_id > $2 AND j.snapshot_id IS NULL "
+    "ORDER BY m.snapshot_id ASC LIMIT 100"
+)
+MATURE_STAGED_PAIRS_CONTEXTS_PG_SQL = (
+    "SELECT COUNT(DISTINCT signal_date) AS dates, MAX(signal_date) AS latest "
+    "FROM learning.paired_nav_frozen_manifests_v1 "
+    "WHERE snapshot_kind = 'allocation_context' AND signal_date <= $1"
+)

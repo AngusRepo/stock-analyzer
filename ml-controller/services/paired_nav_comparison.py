@@ -178,3 +178,16 @@ def _resolve_allocation_comparison(*, query, allocation, parent):
     return {**extra, 'schema_version': 'paired-nav-comparison-v1', 'owner': owner, 'kind': kind,
             'baseline_kind': baseline_kind, 'candidate_checksum': plan['candidate_checksum'],
             'baseline_checksum': plan['baseline_checksum']}
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants (Card #954-ng, Phase 1 unwired) ----
+# D1 SQL above remains 100% untouched.
+RESOLVE_ALLOCATION_COMPARISON_PARENT_MANIFEST_PG_SQL = (
+    "SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+    "part_count, prospective, snapshot_kind, parent_snapshot_id "
+    "FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+RESOLVE_ALLOCATION_COMPARISON_REFERENCES_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 "
+    "WHERE snapshot_kind = 'allocation_pair' AND prospective = 1 AND signal_date = $1"
+)

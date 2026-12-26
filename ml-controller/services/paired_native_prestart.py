@@ -259,3 +259,51 @@ def replace_unstarted_registration(*, snapshot_id, new_owner, query, writer, obj
     if succession(query, old_snapshot_id=snapshot_id) != body:
         raise RuntimeError('paired_native_prestart_publication_failed')
     return body
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants & builders (Card #954-ng, Phase 1 unwired) ----
+# Shared writers across batches on `learning.paired_native_prestart_successions_v1`:
+#   - ml-controller/services/paired_native_prestart.py::replace_unstarted_registration (sole writer, single_row PK/UNIQUE + immutability triggers)
+# D1 SQL above remains 100% untouched.
+_PRESTART_SUCCESSION_PG_COLUMNS = (
+    "old_snapshot_id, new_snapshot_id, old_pair_id, new_pair_id, "
+    "payload_json, payload_checksum, recorded_at"
+)
+PRESTART_AVAILABLE_PG_SQL = (
+    "SELECT tablename AS name FROM pg_catalog.pg_tables "
+    "WHERE schemaname = 'learning' AND tablename = $1"
+)
+PRESTART_SCHEMA_TRIGGERS_PG_SQL = (
+    "SELECT t.tgname AS name, "
+    "(pg_catalog.pg_get_triggerdef(t.oid) || ' ' || pg_catalog.pg_get_functiondef(t.tgfoid)) AS sql "
+    "FROM pg_catalog.pg_trigger t "
+    "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE NOT t.tgisinternal AND n.nspname = 'learning' AND c.relname = $1 "
+    "ORDER BY t.tgname ASC"
+)
+
+
+def build_prestart_succession_lookup_pg_sql(*, field: str) -> str:
+    if field not in ("old_snapshot_id", "new_snapshot_id"):
+        raise ValueError(f"paired_native_prestart_pg_invalid_lookup_field:{field}")
+    return f"SELECT {_PRESTART_SUCCESSION_PG_COLUMNS} FROM learning.paired_native_prestart_successions_v1 WHERE {field} = $1"
+
+
+PRESTART_SUCCESSION_MANIFEST_CHECK_PG_SQL = (
+    "SELECT payload_checksum, frozen_at FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+PRESTART_VERIFIED_SOURCE_JOURNAL_EXISTS_PG_SQL = (
+    "SELECT session_date FROM learning.paired_nav_daily_journal_v1 "
+    "WHERE pair_id = $1 ORDER BY session_date ASC LIMIT 1"
+)
+PRESTART_VERIFIED_SOURCE_RECEIPT_EXISTS_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 "
+    "WHERE snapshot_kind = 'execution_receipt' AND parent_snapshot_id = $1 "
+    "ORDER BY legacy_rowid ASC LIMIT 1"
+)
+PRESTART_INSERT_SUCCESSION_PG_SQL = (
+    "INSERT INTO learning.paired_native_prestart_successions_v1 "
+    "(old_snapshot_id, new_snapshot_id, old_pair_id, new_pair_id, payload_json, payload_checksum, recorded_at) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING"
+)

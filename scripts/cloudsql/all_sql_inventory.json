@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 52
       },
       "market": {
         "total": 569,
@@ -13032,8 +13032,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "954-ng hot-copy retirement deletes selected part_no rows from learning.paired_nav_frozen_parts_v1 (guarded by BEFORE DELETE trigger checking paired_nav_hot_releases_v1); serialized per snapshot_id via 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout plus standalone SELECT ... ORDER BY part_no ASC FOR UPDATE row-lock before DELETE; symmetric with paired_nav_journal.py::freeze_snapshot (954-ng) and paired_nav_orphan_archive.py::release_orphan (other batch)."
     },
     {
       "statement_key": "learning:write:34a4fd6a9550303b",
@@ -13494,8 +13494,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "954-ng symmetric lock on learning.paired_nav_frozen_parts_v1 hot-part insertion; serialized per snapshot_id with paired_nav_cold.py::release_hot_copy (954-ng) and paired_nav_orphan_archive.py::release_orphan (other batch) via shared 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout."
     },
     {
       "statement_key": "learning:read:03d7e77f52a83739",
@@ -13604,8 +13604,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
+      "lock_rationale": "954-ng daily journal hash-chain append inspects NOT EXISTS(session_date > $8) and predecessor payload_checksum (ORDER BY session_date DESC LIMIT 1) on learning.paired_nav_daily_journal_v1; serialized per pair_id via 64-bit advisory lock learning:paired_nav_daily_journal:<pair_id> with 5s lock_timeout; symmetric with learning_write_outbox.py::_replay_daily_journal (other batch)."
     },
     {
       "statement_key": "learning:read:54914228a1a70370",

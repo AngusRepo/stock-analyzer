@@ -115,7 +115,9 @@ def validate_source_release(approval, admission, *, now):
             raise fail()
         prefix = chain[:len(named)]
         if any(a.get('schema_version') in SCHEMAS for a in prefix):
-            validate_activation_chain(before, after, prefix)
+            from services.r33_cutover import cutover_evidence
+            validate_activation_chain(before, after, prefix,
+                                      cutover_evidence=cutover_evidence(approval, admission))
         elif len(prefix) == 1:
             _validate_execution_policy_change(before, after, prefix[0])
         else:

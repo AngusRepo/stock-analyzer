@@ -1767,9 +1767,11 @@ def _r33_serving_inputs(state, *, payloads, predictions, ensemble, serving_manif
     from services.paired_nav_collection import baseline_model_identity
     from services.r33_rank_pool import build_rank_pool, load_serving_pool
     pool = load_serving_pool(ops_query, signal_date=run_date, screener_run_id=str(state.get('screener_run_id') or ''))
+    opb_cfg = (((state.get('trading_config') or {}).get('l4Distribution') or {}).get('opb') or {})
     rank_pool = build_rank_pool(signal_date=run_date, pool=pool, predictions=predictions,
         holdings=state.get('r33_holdings') or [], ensemble=ensemble,
-        l3_identity=baseline_model_identity(serving_manifest), stale=stale)
+        l3_identity=baseline_model_identity(serving_manifest), stale=stale,
+        score_weighting_calibrations=opb_cfg.get('score_weighting_calibrations'))
     cost = round_trip_cost((state.get('trading_config') or {})['fees'])
     logger.info("[Pipeline V2] R33 rank pool: %s", rank_pool['coverage'] | {'unscored': len(rank_pool['coverage']['unscored'])})
     from services.r33_serving_inputs import require_full_day_coverage, write_coverage_log
@@ -1777,6 +1779,72 @@ def _r33_serving_inputs(state, *, payloads, predictions, ensemble, serving_manif
     require_full_day_coverage(write_coverage_log(ops_execute, rank_pool, row_errors=dict(row_errors or {}), logger=logger,
                                                  model_errors=model_errors))
     return r33, staleness, rank_pool, cost
+
+
+def _sync_selected_arm_ehat_to_predictions(plan: dict, predictions: dict, *,
+                                           score_weighting_calibrations: dict | None = None) -> None:
+    """Propagate the selected OPB score_weighting arm's E-hat and derived ensemble_v2 fields
+    (after the base allocation snapshot is frozen, before D1 writes) so downstream D1 readers
+    (P7 p7Streak.ts, signalStrengthBuckets, daily_recommendations) and the L4 plan share one
+    E-hat and consistent derived metadata per symbol (SPEC §4.2 & §8 #8 / CR r1 F8).
+    Does not touch r33_rank_evidence so validate_rank_pool remains intact."""
+    r33_proj = plan.get('r33_projection') or {}
+    scheme = r33_proj.get('score_weighting')
+    if not scheme:
+        return
+    from services.r33_crossfit_serving import score_position, serving_range
+    from services.r33_isotonic_calibration import family_equal_weights
+    scheme_cal = (score_weighting_calibrations or {}).get(scheme) if isinstance(score_weighting_calibrations, dict) else None
+    cal_checksum = r33_proj.get('weighting_calibration_checksum')
+    low = high = None
+    if isinstance(scheme_cal, dict):
+        low, high = serving_range(scheme_cal)
+    for symbol, target in (plan.get('targets') or {}).items():
+        pred = predictions.get(symbol)
+        if not isinstance(pred, dict) or not isinstance(pred.get('ensemble_v2'), dict):
+            continue
+        ev2 = pred['ensemble_v2']
+        ehat = target.get('expected_return_gross')
+        ev2['forecast_pct'] = ehat
+        ev2['forecast_return_5bar'] = ehat
+        ev2['score_weighting'] = scheme
+        if isinstance(cal_checksum, str) and cal_checksum:
+            ev2['calibration_checksum'] = cal_checksum
+        if isinstance(target.get('r33'), dict):
+            ev2['r33'] = dict(target['r33'])
+        ev2['lineage_status'] = 'complete' if ehat is not None else 'unscored'
+        if ehat is not None:
+            ev2['lineage_blockers'] = []
+        else:
+            missing_reason = target.get('ehat_missing_reason')
+            ev2['lineage_blockers'] = [missing_reason] if missing_reason else list(ev2.get('lineage_blockers') or [])
+        cost = (ev2.get('signal_policy') or {}).get('round_trip_cost')
+        if ehat is None:
+            sig = 'NO_SIGNAL'
+        elif isinstance(cost, (int, float)) and cost > 0:
+            sig = 'BUY' if ehat > cost else 'SELL' if ehat <= 0 else 'HOLD'
+        else:
+            sig = ev2.get('signal')
+        if sig is not None:
+            ev2['signal'] = sig
+            ev2['unqualified_signal'] = sig
+            ev2['advisory_signal'] = sig
+            ev2['signal_status'] = 'unscored' if ehat is None else 'market_hold' if sig == 'HOLD' else 'qualified'
+        if scheme == 'family_equal' and isinstance(ev2.get('model_order'), list) and ev2['model_order']:
+            w = family_equal_weights(ev2['model_order'])
+            ev2['weights'] = {m: round(float(w[i]), 8) for i, m in enumerate(ev2['model_order'])}
+            ev2['weight_semantic'] = 'r33_family_equal_weight_denominator_roster'
+        if isinstance(scheme_cal, dict):
+            position = None if ehat is None else (0.5 if high == low else (ehat - low) / (high - low))
+            ev2['ehat_range_position'] = None if position is None else round(min(1.0, max(0.0, position)), 6)
+            arm_score = (target.get('r33') or {}).get('score') if isinstance(target.get('r33'), dict) else None
+            score_cdf = None if (ehat is None or arm_score is None) else score_position(scheme_cal, [arm_score])
+            if score_cdf is not None:
+                ev2['edge_position'] = round(min(1.0, max(0.0, float(score_cdf[0]))), 6)
+                ev2['edge_position_semantic'] = 'r33_score_in_oof_pool_distribution'
+            else:
+                ev2['edge_position'] = ev2['ehat_range_position']
+                ev2['edge_position_semantic'] = None if position is None else 'ehat_in_serving_range'
 
 
 def _attach_formal_ensemble(row, ensemble, pool_models, *, r33, r33_cost, nav_authority):
@@ -2989,6 +3057,11 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     # Atomic allocations run once, after formal D1 writes, inside
     # node_paired_nav_setup (collect_atomic_allocations). Running them here
     # duplicated that work and decoded the sealed parent inside the L4 phase.
+    if l4_pending_plan is not None and (l4_pending_plan.get('r33_projection') or {}).get('score_weighting'):
+        opb_cals = ((distribution_policy or {}).get('opb') or {}).get('score_weighting_calibrations')
+        _sync_selected_arm_ehat_to_predictions(
+            l4_pending_plan, state.get('predictions') or {}, score_weighting_calibrations=opb_cals,
+        )
     for row in final:
         allocation = row.get("alpha_allocation")
         if isinstance(allocation, dict):

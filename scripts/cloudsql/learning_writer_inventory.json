@@ -951,7 +951,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 153,
+      "line": 162,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_v1",
       "context": "C1/C2",
@@ -968,7 +968,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 567,
+      "line": 578,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_verdicts_v1",
       "context": "C1/C2",
@@ -985,7 +985,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 582,
+      "line": 593,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_v2",
       "context": "C1/C2",
@@ -1002,7 +1002,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 776,
+      "line": 787,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1019,7 +1019,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 782,
+      "line": 793,
       "verb": "DELETE FROM",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1034,7 +1034,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 785,
+      "line": 796,
       "verb": "DELETE FROM",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1049,7 +1049,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 790,
+      "line": 801,
       "verb": "DELETE FROM",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1064,7 +1064,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1079,
+      "line": 1183,
       "verb": "UPDATE",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1081,7 +1081,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1082,
+      "line": 1186,
       "verb": "UPDATE",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1099,7 +1099,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1091,
+      "line": 1195,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1117,7 +1117,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1096,
+      "line": 1200,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1135,7 +1135,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1273,
+      "line": 1377,
       "verb": "DELETE FROM",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1150,7 +1150,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1464,
+      "line": 1568,
       "verb": "UPDATE",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -2122,7 +2122,7 @@
     },
     {
       "file": "tools/r33_cutover_switch.py",
-      "line": 521,
+      "line": 535,
       "verb": "INSERT INTO",
       "table": "active8_ensemble_artifacts_v1",
       "context": "T1",
@@ -2139,7 +2139,7 @@
     },
     {
       "file": "tools/r33_cutover_switch.py",
-      "line": 650,
+      "line": 664,
       "verb": "DELETE FROM",
       "table": "active8_ensemble_artifacts_v1",
       "context": "T1",
@@ -6171,7 +6171,7 @@
     {
       "kind": "static",
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 782,
+      "line": 793,
       "verb": "DELETE FROM",
       "tables": [
         "l4_opb_arm_replay_retry_v1"
@@ -6181,7 +6181,7 @@
     {
       "kind": "static",
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 785,
+      "line": 796,
       "verb": "DELETE FROM",
       "tables": [
         "l4_opb_arm_replay_retry_v1"
@@ -6191,7 +6191,7 @@
     {
       "kind": "static",
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 790,
+      "line": 801,
       "verb": "DELETE FROM",
       "tables": [
         "l4_opb_arm_replay_retry_v1"

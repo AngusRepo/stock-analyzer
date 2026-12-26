@@ -34,8 +34,17 @@ BACKFILL_DATES_PER_RUN = 10
 BACKFILL_DATES_PER_RUN_V3 = 8
 # The allocator's two certification failures (l4_portfolio.allocate): a challenger arm that
 # raises one is booked STATUS_SOLVE_FAILED for the day instead of failing every arm.
-ARM_SOLVE_FAILURES = frozenset({'l4_portfolio_optimality_not_certified', 'l4_portfolio_invalid_bound'})
+ARM_SOLVE_FAILURES = frozenset({
+    'l4_portfolio_optimality_not_certified',
+    'l4_portfolio_invalid_bound',
+    'l4_distribution_opb_max_per_sector_out_of_range',
+})
 STATUS_SOLVE_FAILED = 'solve_failed'
+
+
+def _is_challenger_solve_failure(exc: ValueError) -> bool:
+    from services.l3_equal_weight_bundle import is_scheme_unavailable_error
+    return str(exc) in ARM_SOLVE_FAILURES or is_scheme_unavailable_error(exc)
 COLUMNS = ('context_identity', 'signal_date', 'arm_digest', 'arm_id', 'schema_version', 'known_date',
            'arm_return', 'base_return', 'delta', 'effective_digest', 'arm_inert', 'status', 'snapshot_id',
            'plan_id', 'replay_plan_id', 'consistency', 'payload_checksum', 'materialized_at')
@@ -335,7 +344,7 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
             # solve_failed outcome (never selection evidence) so the other arms still book and
             # the day is not re-read every night. Base (every delta's pair) and the arm the
             # live plan chose (tonight's verification) still fail the day, as does any other error.
-            if (arm_id == 'base' or str(exc) not in ARM_SOLVE_FAILURES
+            if (arm_id == 'base' or not _is_challenger_solve_failure(exc)
                     or (kind == ROW_LIVE and arm_id == chosen)):
                 raise
             logger.warning('[L4 OPB replay] %s arm %s %s: booked solve_failed', signal_date, arm_id, exc)
@@ -351,7 +360,9 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
         # The arm's limits as the runtime resolves them (same policy, same frozen account).
         from services.l4_opb_selection import arm_policies, risk_envelope
         account = runtime['account']
-        resolved = {a['id']: a['effective_digest'] for a in arm_policies(policy, risk_envelope(account, float(account['nav'])))}
+        resolved = {a['id']: a['effective_digest'] for a in arm_policies(
+            policy, risk_envelope(account, float(account['nav'])),
+            risk_limits=account.get('risk_limits'), strict_sector_range=False)}
         base_current = solved[dict(arms)['base']]['current']
         for arm_id, arm_digest in arms:
             if arm_digest in failed:

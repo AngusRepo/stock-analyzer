@@ -37,7 +37,7 @@
         "ml-controller/services/rfs_comparison_store.py"
       ],
       "services_imports_checked_count": 95,
-      "call_graph_reachable_symbols_count": 237,
+      "call_graph_reachable_symbols_count": 241,
       "services_imports_with_d1_write": [],
       "opaque_services_module_refs": [],
       "mounted_scope_writer_modules_audit": [

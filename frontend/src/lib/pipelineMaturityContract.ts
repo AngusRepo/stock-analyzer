@@ -247,7 +247,7 @@ export type PipelineDecisionMaturityPacket = {
     /** 不可新買的檔（風控 veto＋既有持股不加碼）；舊計畫可能沒有。 */
     forbidden_buys?: string[];
     constraints: { max_positions: number | null; exposure_cap: number };
-    opb: { status: string; arm_id: string; samples?: number };
+    opb: { status: string; arm_id: string; samples?: number; decision_reason?: string };
   } | null }
 
   paired_nav_shadow?: PairedNavShadowReadModel

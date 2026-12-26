@@ -31,13 +31,13 @@ def validate_admission(admission, *, artifact, now=None):
     identity = {'schema_version':'paired-nav-formal-ml-baseline-v1',
         'artifact_id':ensemble_artifact_id(artifact),
         **{k:artifact[k] for k in ('cohort_id','payload_checksum','base_artifact_set_checksum')}}
+    from services.r33_ensemble import is_r33
     bundle = validate_strategy_bundle(admission['strategy_bundle'], candidate_identity=identity,
-        signal_date=admission['business_date'])
+        signal_date=admission['business_date'], ensemble=artifact if is_r33(artifact) else None)
     tag=validate_tag(bundle.get('strategy_ab'))
     from services.paper_strategy_mode import single_b_policy
     from services.strategy_ab import TABPACK_SCHEMA, MLP_MEDIAN_SCHEMA, R33_SCHEMA
     from services.paper_strategy_mode import MODE, MLP_MODE, TABPACK_MEDIAN_MODE, R33_MODE
-    from services.r33_ensemble import is_r33
     mode=single_b_policy(bundle['candidate_trading_config'],signal_date=admission['business_date'])
     matching_b=mode and tag['role']=='B' and ((mode['mode'] in (MODE,TABPACK_MEDIAN_MODE) and tag['schema_version']==TABPACK_SCHEMA)
         or (mode['mode']==MLP_MODE and tag['schema_version']==MLP_MEDIAN_SCHEMA)

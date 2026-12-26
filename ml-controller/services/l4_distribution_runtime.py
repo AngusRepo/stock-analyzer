@@ -172,15 +172,94 @@ def choose_opb(policy, ledger, identity, signal_date):
     return policies[selected], {**evidence,'status':'learned_policy','arm_id':selected}
 
 
-def validate_opb_policy(policy, identity, signal_date):
-    """Release-time validation for either policy shape; reads no rewards."""
+def validate_opb_policy(policy, identity, signal_date, *, ensemble=None):
+    """Release-time validation for either policy shape; reads no rewards.
+
+    When `opb.score_weighting_calibrations` is present (SPEC §8 #6 / CR r2 N2),
+    requires the live `ensemble` matching `policy['artifact']` and fails closed if any
+    calibration's roster, variant, or source checksum disagrees.
+    """
     if not is_v2(policy):
         choose_opb(policy, [], identity, signal_date)
         return
     validate_constraints(policy['constraints'])
     validate_arms(policy)
-    if policy['opb'].get('enabled') and policy['opb'].get('approved_policy_identity') != identity:
+    opb = policy['opb']
+    if opb.get('enabled') and opb.get('approved_policy_identity') != identity:
         raise ValueError('l4_distribution_opb_policy_identity_missing')
+    if 'score_weighting_calibrations' in opb:
+        from services.l3_equal_weight_bundle import is_r33_bundle
+        from services.l4_opb_selection import check_score_weighting_calibrations_against_ensemble
+        artifact = policy.get('artifact')
+        if artifact is not None and not is_r33_bundle(artifact):
+            raise ValueError('l4_distribution_opb_v3_score_weighting_requires_r33')
+        if not isinstance(ensemble, dict):
+            raise ValueError('l4_distribution_opb_v3_score_weighting_ensemble_required')
+        if artifact is not None:
+            model = artifact.get('model') or {}
+            l3_id = artifact.get('l3_identity') or {}
+            if (ensemble.get('payload_checksum') != model.get('ensemble_payload_checksum')
+                    or ensemble.get('artifact_id') != l3_id.get('artifact_id')
+                    or ensemble.get('cohort_id') != l3_id.get('cohort_id')
+                    or ensemble.get('base_artifact_set_checksum') != l3_id.get('base_artifact_set_checksum')
+                    or list(ensemble.get('model_order') or ()) != list(model.get('model_order') or ())
+                    or (ensemble.get('serving_calibration') or {}).get('payload_checksum') != model.get('calibration_checksum')):
+                raise ValueError('l4_distribution_opb_v3_score_weighting_ensemble_mismatch')
+        exp_source = (ensemble.get('source_bundle') or {}).get('source_calibration_checksum')
+        exp_variant = ensemble.get('variant')
+        exp_roster = list(ensemble.get('model_order') or ())
+        if not exp_roster or not exp_source or not exp_variant:
+            raise ValueError('l4_distribution_opb_v3_score_weighting_ensemble_required')
+        check_score_weighting_calibrations_against_ensemble(
+            opb['score_weighting_calibrations'],
+            model_order=exp_roster,
+            source_calibration_checksum=exp_source,
+            variant=exp_variant,
+        )
+
+
+def _redecide_extreme_vol_for_arm(rows, *, outputs, predictions, alpha_policy=None):
+    """Re-evaluate extreme-vol admission using the selected arm's E-hat (SPEC §8 #8 / CR r1 F8).
+
+    Only called when a non-base `score_weighting` arm is selected (base keeps its upstream
+    decision byte-identically). Updates `alpha_context.risk_overlay.{extreme_vol_admission,skip}`
+    and matching `risk_skip` on the copied recommendation rows so both `forbidden` and downstream
+    pipeline outputs reflect the selected arm's single E-hat.
+    """
+    from services.l4_extreme_vol_admission import decide, policy_params_or_none
+    params = policy_params_or_none(alpha_policy) if alpha_policy is not None else None
+    for row in rows:
+        context = row.get('alpha_context')
+        overlay = context.get('risk_overlay') if isinstance(context, dict) else None
+        if not isinstance(overlay, dict) or overlay.get('volatility_level') != 'extreme':
+            continue
+        symbol = row['symbol']
+        arm_ehat = (outputs.get(symbol) or {}).get('expected_return_gross')
+        old_skip = overlay.get('skip')
+        view = (predictions.get(symbol) or {}).get('extreme_vol_admission') if isinstance(predictions, dict) else None
+        if alpha_policy is not None and isinstance(view, dict):
+            record = decide(view, ehat=arm_ehat, policy_params=params)
+        else:
+            prev = overlay.get('extreme_vol_admission')
+            if (isinstance(prev, dict)
+                    and prev.get('status') in ('admitted', 'blocked_below_floor', 'blocked_ehat_missing')
+                    and isinstance(prev.get('ehat_floor'), (int, float))
+                    and not isinstance(prev.get('ehat_floor'), bool)
+                    and math.isfinite(prev['ehat_floor'])):
+                finite_ehat = (isinstance(arm_ehat, (int, float))
+                               and not isinstance(arm_ehat, bool) and math.isfinite(arm_ehat))
+                ehat_val = float(arm_ehat) if finite_ehat else None
+                status = ('blocked_ehat_missing' if ehat_val is None
+                          else 'admitted' if ehat_val >= prev['ehat_floor']
+                          else 'blocked_below_floor')
+                record = {**prev, 'ehat': ehat_val, 'status': status}
+            else:
+                continue
+        overlay['extreme_vol_admission'] = record
+        new_skip = overlay.get('liquidity_level') == 'low' or record['status'] != 'admitted'
+        overlay['skip'] = new_skip
+        if 'risk_skip' in row and row['risk_skip'] == old_skip:
+            row['risk_skip'] = new_skip
 
 
 def _ehat_missing_reason(evidence, scored):
@@ -280,14 +359,70 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
         # The explicit private packet grants this isolated policy identity only;
         # existing formal rewards do not acquire a new-model identity.
         policy={**policy,'opb':{**(policy.get('opb') or {}),'approved_policy_identity':policy_identity}}
+    arm_max_per_sector = None
+    arm_score_weighting = None
     if v2:
         # Risk owns the envelope; the arm only scales it. No clip, no fallback.
         validate_constraints(policy['constraints'])
         envelope=risk_envelope(account,nav)
         hard=account['risk_limits']
-        constraints, opb = select_arm(policy,arm_policies(policy,envelope),reward_ledger,
-            identity=policy_identity,context=context_identity(policy,identity),
-            signal_date=signal_date,envelope=envelope,forced_arm=forced_arm)
+        # Live plan enforces maxPerSectorRange strictly across all arms; replay (forced_arm)
+        # only rejects the out-of-range arm itself so pre-OT-3 snapshots still replay base & other arms (F7).
+        resolved_arms = arm_policies(policy, envelope, risk_limits=hard, strict_sector_range=(forced_arm is None))
+        unavailable_arms = {}
+        if forced_arm is None and r33_bundle:
+            from services.l3_equal_weight_bundle import scheme_availability
+            calibrations = (policy.get('opb') or {}).get('score_weighting_calibrations')
+            rank_pool_snap = runtime.get('r33_rank_pool') or {}
+            scheme_cache = {}
+            for arm in resolved_arms:
+                scheme = (arm.get('definition') or {}).get('score_weighting')
+                if scheme is None:
+                    continue
+                if scheme not in scheme_cache:
+                    scheme_cache[scheme] = scheme_availability(
+                        rank_pool_snap, score_weighting=scheme,
+                        score_weighting_calibrations=calibrations,
+                        models=bundle['model']['model_order'])
+                avail, reason = scheme_cache[scheme]
+                if not avail:
+                    unavailable_arms[arm['id']] = reason
+        ctx_id = context_identity(policy, identity)
+        # Selection + optional score_weighting projection; if a chosen weighting arm fails
+        # projection due to scheme unavailability (SPEC §8 #5 / F3), exclude ONLY that arm
+        # and re-select so base and other available arms still produce a valid daily plan.
+        from services.l3_equal_weight_bundle import is_scheme_unavailable_error, project
+        for _ in range(len(resolved_arms) + 1):
+            constraints, opb = select_arm(
+                policy, resolved_arms, reward_ledger,
+                identity=policy_identity, context=ctx_id,
+                signal_date=signal_date, envelope=envelope, forced_arm=forced_arm,
+                unavailable_arms=unavailable_arms or None)
+            arm_max_per_sector = constraints.pop('max_per_sector', None)
+            arm_score_weighting = constraints.pop('score_weighting', None)
+            if arm_score_weighting is None:
+                break
+            if not r33_bundle:
+                raise ValueError('l4_distribution_score_weighting_requires_r33')
+            try:
+                feature_rows, outputs, r33_unscored, r33_evidence, r33_projection = project(
+                    runtime.get('r33_rank_pool') or {}, bundle=bundle, identity=identity, signal_date=signal_date,
+                    candidates=by_symbol, holdings=holdings, predictions=predictions,
+                    score_weighting=arm_score_weighting,
+                    score_weighting_calibrations=(policy.get('opb') or {}).get('score_weighting_calibrations'))
+            except ValueError as exc:
+                if forced_arm is not None or opb['arm_id'] == 'base' or not is_scheme_unavailable_error(exc):
+                    raise
+                unavailable_arms[opb['arm_id']] = str(exc)
+                continue
+            unavailable = {s: reasons for s, reasons in r33_unscored.items() if s in by_symbol}
+            held_outside_projected = {s for s in held_outside & set(outputs)
+                                      if outputs[s].get('role') == 'holding_outside_pool'}
+            locked = set(account.get('locked_symbols') or []) | (held_outside - held_outside_projected) | (set(unavailable) & set(holdings))
+            modeled = sorted(set(by_symbol) - set(unavailable))
+            _redecide_extreme_vol_for_arm(rows, outputs=outputs, predictions=predictions,
+                                          alpha_policy=runtime.get('alpha_policy'))
+            break
     else:
         constraints, opb = choose_opb(policy,reward_ledger,policy_identity,signal_date)
         # v1 is reachable from frozen v1 contexts only; it keeps the knob defaults it was solved with.
@@ -336,7 +471,8 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                 or isinstance(overlay, dict) and overlay.get('skip') is True):
             forbidden.add(symbol)
     from services.l4_position_constraints import position_constraints
-    membership_groups,excluded_pairs=position_constraints(symbols,by_symbol,holdings,return_history,hard)
+    effective_hard = {**hard, 'max_per_sector': arm_max_per_sector} if arm_max_per_sector is not None else hard
+    membership_groups,excluded_pairs=position_constraints(symbols,by_symbol,holdings,return_history,effective_hard)
     from services.l4_sealed_execution import execution_inputs,seal_execution_evidence,aligned_covariance
     execution_config,trade_uncertainty,buy_extra,sell_extra=execution_inputs(policy,runtime,symbols,allocation_model_checksum,signal_date,horizon)
     if execution_config and execution_config.get('require_matched_risk_horizon') and 'five_session_risk_evidence' not in runtime:

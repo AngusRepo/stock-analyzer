@@ -34,7 +34,7 @@ def _shared(config, *, r33):
     return shared
 
 
-def validate_strategy_bundle(bundle, *, candidate_identity=None, signal_date):
+def validate_strategy_bundle(bundle, *, candidate_identity=None, signal_date, ensemble=None):
     from services.l4_distribution import validate_bundle
     if (not isinstance(bundle, dict) or bundle.get('schema_version') != SCHEMA
             or bundle.get('comparison_unit') != 'complete_l3_l4_strategy'
@@ -81,7 +81,7 @@ def validate_strategy_bundle(bundle, *, candidate_identity=None, signal_date):
             or abs(constraints.get('sell_cost',0)-baseline['fees']['commission']-baseline['fees']['tax'])>1e-12
             or any(constraints.get(k)!=v for k,v in inherited_sparse_controls(baseline).items())):
         raise ValueError('paired_nav_strategy_constraint_mismatch')
-    validate_opb_policy(policy,distribution_policy_identity(policy,identity),signal_date)
+    validate_opb_policy(policy,distribution_policy_identity(policy,identity),signal_date,ensemble=ensemble)
     date.fromisoformat(bundle['declared_signal_date'])
     if bundle['declared_signal_date'] > signal_date:
         raise ValueError('paired_nav_strategy_future_declaration')

@@ -293,12 +293,16 @@ def past_only_curve(table, day):
                    'train_last': train[-1], 'label_known_date': calendar[known]}
 
 
-def warm_rank_pool(*, day, scores, pool, holdings, ensemble, l3_identity, curve, ehat_receipt):
+def warm_rank_pool(*, day, scores, pool, holdings, ensemble, l3_identity, curve, ehat_receipt,
+                   scheme_curves=None):
     """An attested rank pool for `day` from fold scores and the past-only hinge.
 
     Same construction as r33_rank_pool.build_rank_pool (pool z, insertion z for
     held names outside the pool, equal-weight score); only the raw scores and the
     E-hat curve differ, and the snapshot says so in `warm_start`.
+    When `scheme_curves` (`{scheme: (curve, ehat_receipt)}`) is provided (SPEC §8 #7 / F4),
+    each weighting scheme uses its OWN past-only purged hinge curve and stores it under
+    `snapshot['weighting_schemes'][scheme]` with `ehat_source=EHAT_SOURCE`.
     pool: (sorted members, receipt) from r33_rank_pool.load_serving_pool.
     """
     symbols, receipt = pool
@@ -331,7 +335,8 @@ def warm_rank_pool(*, day, scores, pool, holdings, ensemble, l3_identity, curve,
                               'membership_sha256': receipt['membership_sha256']})
     calibration_checksum = calibration['payload_checksum']
     rows, evidence = [], {}
-    for symbol in sorted(in_pool | set(outside)):
+    all_symbols = sorted(in_pool | set(outside))
+    for symbol in all_symbols:
         if symbol in computed:
             zs, avail, value, expected = computed[symbol]
             row = dict(z={m: float(zs[i]) for i, m in enumerate(models)},
@@ -356,6 +361,71 @@ def warm_rank_pool(*, day, scores, pool, holdings, ensemble, l3_identity, curve,
                       unscored={r['symbol']: r['unscored_reason'] for r in rows if r['unscored_reason']}),
         warm_start=dict(schema_version=WARM_SCHEMA, score_source='fold_oof', ehat=dict(ehat_receipt, curve=curve)),
         predictions_checksum=checksum(evidence))
+    if scheme_curves:
+        from services.r33_isotonic_calibration import family_equal_weights
+        from services.r33_rank_pool import _is_scheme_data_unavailable
+        weighting_schemes = {}
+        for scheme, pair in sorted(scheme_curves.items()):
+            if scheme != 'family_equal':
+                raise ValueError('l4_opb_warm_start_score_weighting_unknown:' + str(scheme))
+            weights = family_equal_weights(models)
+            if pair is None:
+                weighting_schemes[scheme] = {
+                    'score_weighting': scheme,
+                    'available': False,
+                    'unavailable_reason': 'past_only_curve_unavailable',
+                    'ehat_source': EHAT_SOURCE,
+                    'weights': {m: float(weights[i]) for i, m in enumerate(models)},
+                    'calibration_checksum': None,
+                    'rows': {},
+                }
+                continue
+            s_curve, s_receipt = pair
+            w_vec = np.asarray(weights, dtype=float)
+            s_ehat_meta = dict(s_receipt, curve=s_curve)
+            s_cal_cs = checksum(s_ehat_meta)
+            try:
+                s_score, _, _ = pool_scores(pool_raw, pool_available, variant=variant, models=models,
+                                            weights=w_vec, require_all_families=True)
+                s_out = out_z @ w_vec
+                if variant == 'mean_z_restandardized' and len(out_scored):
+                    plain_s = z @ w_vec
+                    spread_s = plain_s.std()
+                    if not spread_s > 0:
+                        raise ValueError('r33_pool_no_score_dispersion')
+                    s_out = (s_out - plain_s.mean()) / spread_s
+            except ValueError as exc:
+                if not _is_scheme_data_unavailable(exc):
+                    raise
+                weighting_schemes[scheme] = {
+                    'score_weighting': scheme,
+                    'available': False,
+                    'unavailable_reason': str(exc),
+                    'ehat_source': EHAT_SOURCE,
+                    'ehat': s_ehat_meta,
+                    'weights': {m: float(weights[i]) for i, m in enumerate(models)},
+                    'calibration_checksum': s_cal_cs,
+                    'rows': {},
+                }
+                continue
+            s_ehat = hinge_value(s_curve, np.r_[s_score, s_out])
+            s_comp = {s: (float(s_score[i]), float(s_ehat[i])) for i, s in enumerate(scored)}
+            s_comp.update({s: (float(s_out[i]), float(s_ehat[len(scored) + i])) for i, s in enumerate(out_scored)})
+            weighting_schemes[scheme] = {
+                'score_weighting': scheme,
+                'available': True,
+                'unavailable_reason': None,
+                'ehat_source': EHAT_SOURCE,
+                'ehat': s_ehat_meta,
+                'weights': {m: float(weights[i]) for i, m in enumerate(models)},
+                'calibration_checksum': s_cal_cs,
+                'rows': {
+                    s: ({'score': s_comp[s][0], 'expected_excess': s_comp[s][1]}
+                        if s in s_comp else {'score': None, 'expected_excess': None})
+                    for s in all_symbols
+                },
+            }
+        snapshot['weighting_schemes'] = weighting_schemes
     snapshot['checksum'] = checksum(snapshot)
     return validate_rank_pool(snapshot), evidence
 
@@ -569,7 +639,8 @@ def rebuild_five_session_risk_evidence(market_query, symbols, *, day, lookback, 
 
 def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, ehat_receipt, alpha_policy=None,
                     round_trip_cost=None, market_query=None, load_pool=None, load_latest=None,
-                    risk_lookback=None, minimum_covariance_windows=None, market_proxy=None):
+                    risk_lookback=None, minimum_covariance_windows=None, market_proxy=None,
+                    scheme_curves=None):
     """runtime/recommendations of the frozen day -> the same day under the new L3.
 
     The rank pool is built against the frozen day's own holdings, and the frozen
@@ -613,7 +684,7 @@ def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, eha
             holdings = [h['symbol'] for h in runtime['account']['holdings']]
             snapshot, evidence = warm_rank_pool(day=day, scores=scores, pool=active_pool, holdings=holdings,
                                                 ensemble=ensemble, l3_identity=l3_identity, curve=curve,
-                                                ehat_receipt=ehat_receipt)
+                                                ehat_receipt=ehat_receipt, scheme_curves=scheme_curves)
             pool_proof = 'membership_match'
         else:
             active_pool = pool
@@ -625,7 +696,7 @@ def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, eha
             holdings = [h['symbol'] for h in runtime['account']['holdings']]
             snapshot, evidence = warm_rank_pool(day=day, scores=scores, pool=active_pool, holdings=holdings,
                                                 ensemble=ensemble, l3_identity=l3_identity, curve=curve,
-                                                ehat_receipt=ehat_receipt)
+                                                ehat_receipt=ehat_receipt, scheme_curves=scheme_curves)
             fp = frozen_pool or {}
             if (runtime['signal_date'] != day or fp.get('screener_run_id') != snapshot['screener_run_id']
                     or fp.get('pool_membership_sha256') != snapshot['pool_membership_sha256']):
@@ -714,7 +785,8 @@ def _exec_horizon(live, raw_config=None, exit_window=None):
 def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, table, ensemble, clients, pool=None,
                     load_pool=None, load_latest=None, run=None, alpha_policy=None, round_trip_cost=None,
                     raw_config=None, raw_risk_config=None, bucket=None, research_fetch=None, usage_fetch=None,
-                    cli_runner=None, session_counter=None, exit_window=None, snapshot_loader=None):
+                    cli_runner=None, session_counter=None, exit_window=None, snapshot_loader=None,
+                    scheme_tables=None):
     """One pre-cutover day under the new context (row_kind cutover_warm_start); see hold_status."""
     from services.l4_opb_arm_replay import replay_day_v3
     from services.l4_opb_selection import ROW_CUTOVER_WARM_START, is_exec_aware_reward, market_proxy
@@ -730,6 +802,10 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
     risk_lookback = int((live.get('constraints') or {}).get('return_history_lookback_sessions', 252)) if rebuild_risk else None
     min_cov_windows = int(sealed['minimum_covariance_windows']) if rebuild_risk else None
     proxy_sym = market_proxy(live)
+    declared_schemes = sorted({
+        arm['score_weighting'] for arm in (live.get('opb') or {}).get('arms') or ()
+        if isinstance(arm, dict) and arm.get('score_weighting')
+    })
 
     def _warm_override(target_day, *, use_ops_day_loaders: bool = False):
         day_scores = fold_scores(oof_rows, target_day, windows, models)
@@ -737,6 +813,20 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
         fold_trained_before(windows, day_fids, target_day, table)
         day_curve, day_receipt = past_only_curve(table, target_day)
         day_known = day_receipt['label_known_date']
+        day_scheme_curves = None
+        if declared_schemes and scheme_tables:
+            day_scheme_curves = {}
+            for scheme in declared_schemes:
+                stbl = scheme_tables.get(scheme)
+                if stbl is None:
+                    day_scheme_curves[scheme] = None
+                    continue
+                try:
+                    sc, sr = past_only_curve(stbl, target_day)
+                    day_scheme_curves[scheme] = (sc, sr)
+                    day_known = max(day_known, sr['label_known_date'])
+                except ValueError:
+                    day_scheme_curves[scheme] = None
         day_attested = [
             windows[f]['train_label_known_max'] for f in day_fids
             if (windows[f].get('label_known_attested') is True
@@ -760,7 +850,7 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
                              l3_identity=identity, curve=day_curve, ehat_receipt=day_receipt, alpha_policy=alpha_policy,
                              round_trip_cost=round_trip_cost, market_query=clients['market'].query,
                              risk_lookback=risk_lookback, minimum_covariance_windows=min_cov_windows,
-                             market_proxy=proxy_sym)
+                             market_proxy=proxy_sym, scheme_curves=day_scheme_curves)
         return ov, day_known
 
     override, label_known_max = _warm_override(day, use_ops_day_loaders=False)
@@ -816,7 +906,7 @@ def admission_inputs(raw_config):
     return dict(alpha_policy=raw_alpha_framework(raw_config), round_trip_cost=round_trip_cost(raw_config['fees']))
 
 
-def load_warm_inputs(bundle, *, bucket, ops_query):
+def load_warm_inputs(bundle, *, bucket, ops_query, score_weighting_schemes=()):
     """The new bundle's fold-OOF rows, fold windows and pool score table (one load per run)."""
     from services.active8_oof_cohort_materializer import load_verified_oof_manifest
     from services.alpha_model_roster import R33_CHALLENGER_BASE
@@ -824,6 +914,14 @@ def load_warm_inputs(bundle, *, bucket, ops_query):
     from services.r33_crossfit_serving import load_bundle_inputs
     source, oof, pool_by_date = load_bundle_inputs(bundle, bucket=bucket, ops_query=ops_query)
     table = pool_score_table(oof, pool_by_date, models=source['model_order'], variant=source['variant'])
+    scheme_tables = {}
+    for scheme in sorted(set(score_weighting_schemes or ())):
+        try:
+            scheme_tables[scheme] = pool_score_table(
+                oof, pool_by_date, models=source['model_order'], variant=source['variant'],
+                score_weighting=scheme)
+        except ValueError:
+            scheme_tables[scheme] = None
     manifest, _ = load_verified_oof_manifest(bundle['manifest_path'], bucket=bucket, require_formal_lineage=True)
     roster_models = tuple(source.get('model_order') or ())
     has_challengers = any(m in R33_CHALLENGER_BASE for m in roster_models)
@@ -849,7 +947,7 @@ def load_warm_inputs(bundle, *, bucket, ops_query):
             'label_known_attested': actual_known is not None,
         }
     oof_rows = oof.select('prediction_date', 'symbol', 'model_name', 'raw_score', 'fold_id').to_dicts()
-    return {'table': table, 'windows': windows, 'oof_rows': oof_rows,
+    return {'table': table, 'scheme_tables': scheme_tables, 'windows': windows, 'oof_rows': oof_rows,
             'oof_days': sorted({r['prediction_date'] for r in oof_rows})}
 
 
@@ -867,6 +965,7 @@ def book_warm_day(*, live, day, cutover_signal_date, inputs, ensemble, clients, 
                            load_pool=lambda run_id: load_serving_pool(clients['ops'].query, signal_date=day,
                                                                       screener_run_id=run_id),
                            load_latest=lambda: load_latest_pool(clients['ops'].query, day),
+                           scheme_tables=inputs.get('scheme_tables'),
                            **admission, **exec_kwargs)
 
 
@@ -925,12 +1024,11 @@ def live_ensemble(learning_query, l3_identity):
     return ensemble
 
 
-def live_bundle(ensemble, *, bucket):
-    """The sealed monthly bundle the ensemble was built from, byte-checked against the ensemble."""
+def verify_live_bundle_bytes(raw, ensemble):
+    """Verify raw bundle bytes against the live R33 ensemble's sealed source_bundle (sha256 + identity)."""
     import hashlib
     import json
     source = ensemble['source_bundle']
-    raw = bucket.blob(source['path']).download_as_bytes()
     if hashlib.sha256(raw).hexdigest() != source['sha256']:
         raise ValueError('l4_opb_warm_start_bundle_checksum_mismatch')
     bundle = json.loads(raw)
@@ -938,6 +1036,12 @@ def live_bundle(ensemble, *, bucket):
             or (bundle.get('calibration') or {}).get('payload_checksum') != source['source_calibration_checksum']):
         raise ValueError('l4_opb_warm_start_bundle_identity_mismatch')
     return bundle
+
+
+def live_bundle(ensemble, *, bucket):
+    """The sealed monthly bundle the ensemble was built from, byte-checked against the ensemble."""
+    raw = bucket.blob(ensemble['source_bundle']['path']).download_as_bytes()
+    return verify_live_bundle_bytes(raw, ensemble)
 
 
 def _cutover_plan_with_digests(paper_query, l3_identity, *, through, scan_days, cover_days=None):
@@ -1513,5 +1617,10 @@ def _load_live_inputs(live, *, clients, raw_config=None, bucket=None):
         clients['ops'] = client_proxy_for_domain('ops')
     ensemble = live_ensemble(clients['learning'].query, live['artifact']['l3_identity'])
     bundle = live_bundle(ensemble, bucket=bucket)
+    schemes = sorted({
+        arm['score_weighting'] for arm in (live.get('opb') or {}).get('arms') or ()
+        if isinstance(arm, dict) and arm.get('score_weighting')
+    })
     return {'ensemble': ensemble, 'admission': admission_inputs(raw_config), 'clients': clients,
-            'inputs': load_warm_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query)}
+            'inputs': load_warm_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query,
+                                       score_weighting_schemes=schemes)}

@@ -11,6 +11,7 @@ import { paperDomainDatabase } from './paperDomainDatabase'
 import { validateEntryAuthorization, type L4EntryContinuation } from './l4EntryContinuation'
 import { WEIGHT_SUPPORT } from './l4NumericContract'
 import { decodeExcludedPairs, type ExcludedPairsV2 } from './l4ExcludedPairs'
+import { resolvedMaxPerSectorRange, type RiskConfig } from './riskConfig'
 
 /**
  * Cloudflare D1 single-row / single-string platform limit is 2,000,000 UTF-8 bytes.
@@ -194,7 +195,31 @@ export interface L4PortfolioPlan {
   constraints: { exposure_cap: number; name_cap: number; min_weight: number; max_positions: number | null; name_caps?: Record<string,number>; exposure_groups?: Record<string,{symbols:string[];cap:number;effective_cap:number;locked_inherited_weight:number}>;
     membership_groups?:Record<string,{symbols:string[];max_count:number;effective_count:number;inherited_count:number}>;excluded_pairs?:string[][];excluded_pairs_v2?:ExcludedPairsV2 }
   proof: { within_tolerance: boolean; absolute_objective_gap: number; tolerance: number; evaluated_candidate_count: number; preselection: boolean }
-  opb: { enabled: boolean; status: string; arm_id: string; effective_digest?: string; arm_inert?: boolean }
+  opb: {
+    enabled: boolean; status: string; arm_id: string; effective_digest?: string; arm_inert?: boolean
+    decision_reason?: string; prior?: Record<string, unknown>
+    effective_constraints?: { max_per_sector?: number; score_weighting?: string; [key: string]: unknown }
+  }
+}
+
+/** OT-3 (#871): resolve the day's sealed max_per_sector from the L4 plan (when an OPB arm overrides it),
+ * bounded strictly by trading:risk_config.position.maxPerSectorRange (absent range => current maxPerSector only). */
+export function planEffectiveMaxPerSector(
+  plan: Pick<L4PortfolioPlan, 'opb'> | null | undefined,
+  riskCfg: Pick<RiskConfig, 'position'>,
+): number {
+  const armCap = plan?.opb?.effective_constraints?.max_per_sector
+  if (armCap !== undefined) {
+    if (!Number.isSafeInteger(armCap) || armCap < 1) {
+      throw new Error('l4_plan_max_per_sector_invalid')
+    }
+    const [lo, hi] = resolvedMaxPerSectorRange(riskCfg.position)
+    if (armCap < lo || armCap > hi) {
+      throw new Error('l4_plan_max_per_sector_out_of_range')
+    }
+    return armCap
+  }
+  return riskCfg.position.maxPerSector
 }
 
 function amount(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) }
@@ -278,13 +303,18 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
       || Math.abs(group.effective_cap-Math.max(group.cap,locked))>1e-8
       || exposure>group.effective_cap+1e-8) throw new Error('l4_plan_group_limit_exceeded')
   }
-  for(const group of Object.values(c.membership_groups ?? {})) {
+  for(const [groupId, group] of Object.entries(c.membership_groups ?? {})) {
     if(!Array.isArray(group.symbols) || !group.symbols.length || new Set(group.symbols).size!==group.symbols.length
       || group.symbols.some(s=>!plan.targets[s]) || !Number.isSafeInteger(group.max_count) || group.max_count<1)
       throw new Error('l4_membership_group_invalid')
     const inherited=group.symbols.filter(s=>plan.targets[s].locked && plan.targets[s].current_weight>0).length
     if(group.inherited_count!==inherited || group.effective_count!==Math.max(group.max_count,inherited)
       || group.symbols.filter(s=>plan.weights[s]>WEIGHT_SUPPORT).length>group.effective_count) throw new Error('l4_membership_limit_exceeded')
+    const armMaxPerSector = plan.opb?.effective_constraints?.max_per_sector
+    if (armMaxPerSector !== undefined) {
+      if (!Number.isSafeInteger(armMaxPerSector) || armMaxPerSector < 1) throw new Error('l4_plan_max_per_sector_invalid')
+      if (groupId.startsWith('sector:') && group.max_count !== armMaxPerSector) throw new Error('l4_plan_max_per_sector_mismatch')
+    }
   }
   const targetSymbols = entries.map(([symbol]) => symbol)
   if (plan.schema_version === 'l4-portfolio-plan-v2'

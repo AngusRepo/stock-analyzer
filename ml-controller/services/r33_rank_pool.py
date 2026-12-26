@@ -20,7 +20,7 @@ from services.active8_score_semantics import MODEL_SCORE_LINEAGE_SCHEMA_VERSION,
 from services.r33_calibration_job import POOL_SOURCE, load_l2_pool
 from services.r33_crossfit_serving import serving_expected_excess
 from services.r33_ensemble import EVIDENCE_KEY, validate_ensemble
-from services.r33_isotonic_calibration import checksum, pool_scores
+from services.r33_isotonic_calibration import checksum, family_equal_weights, pool_scores
 
 SNAPSHOT_SCHEMA = "r33-attested-rank-pool-v1"
 EVIDENCE_SCHEMA = "r33-rank-evidence-v1"
@@ -99,8 +99,68 @@ def _evidence(row: dict, *, signal_date: str, pool_checksum: str, calibration_ch
 IDENTITY_FIELDS = ("artifact_id", "cohort_id", "payload_checksum", "base_artifact_set_checksum")
 
 
+def _is_scheme_data_unavailable(exc: ValueError) -> bool:
+    msg = str(exc)
+    return msg.startswith("r33_family_equal_family_absent:") or msg == "r33_pool_no_score_dispersion"
+
+
+def _scheme_rows(*, scheme: str, scheme_cal: dict, models: tuple[str, ...], variant: str, source_checksum: str,
+                 pool_raw, pool_available, z, out_z, scored: list[str], out_scored: list[str],
+                 all_symbols: list[str]) -> dict:
+    if scheme != "family_equal":
+        raise ValueError("r33_rank_pool_score_weighting_unknown:" + str(scheme))
+    if not isinstance(scheme_cal, dict) or scheme_cal.get("variant") != variant or tuple(scheme_cal.get("model_order") or ()) != models:
+        raise ValueError("r33_rank_pool_weighting_calibration_mismatch:" + scheme)
+    if (scheme_cal.get("inputs") or {}).get("score_weighting") != scheme:
+        raise ValueError("r33_rank_pool_weighting_calibration_mismatch:" + scheme)
+    # Always validate serving calibration contract & source_checksum up front (config mismatch fails closed).
+    from services.r33_crossfit_serving import validate_serving
+    validate_serving(scheme_cal, source_checksum=source_checksum)
+    weights = family_equal_weights(models)
+    w_vec = np.asarray(weights, dtype=float)
+    try:
+        scheme_score, _, _ = pool_scores(pool_raw, pool_available, variant=variant, models=models,
+                                         weights=w_vec, require_all_families=True)
+        scheme_out = out_z @ w_vec
+        if variant == "mean_z_restandardized" and len(out_scored):
+            plain = z @ w_vec
+            spread = plain.std()
+            if not spread > 0:
+                raise ValueError("r33_pool_no_score_dispersion")
+            scheme_out = (scheme_out - plain.mean()) / spread
+    except ValueError as exc:
+        if not _is_scheme_data_unavailable(exc):
+            raise
+        # SPEC §8 #5 / CR r1 F3: scheme unavailability (e.g. single-member family absent/uninformative)
+        # marks ONLY this scheme unavailable in the snapshot so base and other arms still run cleanly.
+        return {
+            "score_weighting": scheme,
+            "available": False,
+            "unavailable_reason": str(exc),
+            "weights": {m: float(weights[i]) for i, m in enumerate(models)},
+            "calibration_checksum": scheme_cal["payload_checksum"],
+            "rows": {},
+        }
+    scheme_ehat = serving_expected_excess(scheme_cal, np.r_[scheme_score, scheme_out], source_checksum=source_checksum)
+    computed = {s: (float(scheme_score[i]), float(scheme_ehat[i])) for i, s in enumerate(scored)}
+    computed.update({s: (float(scheme_out[i]), float(scheme_ehat[len(scored) + i])) for i, s in enumerate(out_scored)})
+    return {
+        "score_weighting": scheme,
+        "available": True,
+        "unavailable_reason": None,
+        "weights": {m: float(weights[i]) for i, m in enumerate(models)},
+        "calibration_checksum": scheme_cal["payload_checksum"],
+        "rows": {
+            s: ({"score": computed[s][0], "expected_excess": computed[s][1]}
+                if s in computed else {"score": None, "expected_excess": None})
+            for s in all_symbols
+        },
+    }
+
+
 def build_rank_pool(*, signal_date: str, pool: tuple[list[str], dict], predictions: dict[str, dict],
-                    holdings, ensemble: dict, l3_identity: dict, stale: dict[str, str] | None = None) -> dict:
+                    holdings, ensemble: dict, l3_identity: dict, stale: dict[str, str] | None = None,
+                    score_weighting_calibrations: dict[str, dict] | None = None) -> dict:
     """Attach r33_rank_evidence to every pool and holding prediction; return the attested snapshot.
 
     l3_identity is the pipeline's baseline_model_identity; it must name this ensemble."""
@@ -178,6 +238,15 @@ def build_rank_pool(*, signal_date: str, pool: tuple[list[str], dict], predictio
                       by_model={m: int(pool_available[:, i].sum()) for i, m in enumerate(models)},
                       unscored={r["symbol"]: r["unscored_reason"] for r in rows if r["unscored_reason"]}),
         predictions_checksum=checksum(evidence))
+    if score_weighting_calibrations:
+        all_symbols = sorted(in_pool | set(outside))
+        snapshot["weighting_schemes"] = {
+            scheme: _scheme_rows(
+                scheme=scheme, scheme_cal=scheme_cal, models=models, variant=variant,
+                source_checksum=source_checksum, pool_raw=pool_raw, pool_available=pool_available,
+                z=z, out_z=out_z, scored=scored, out_scored=out_scored, all_symbols=all_symbols)
+            for scheme, scheme_cal in sorted(score_weighting_calibrations.items())
+        }
     snapshot["checksum"] = checksum(snapshot)
     return snapshot
 
@@ -187,6 +256,28 @@ def validate_rank_pool(snapshot: dict, predictions: dict[str, dict] | None = Non
     body = {k: v for k, v in snapshot.items() if k != "checksum"}
     if snapshot.get("schema_version") != SNAPSHOT_SCHEMA or snapshot.get("checksum") != checksum(body):
         raise ValueError("r33_rank_pool_checksum_invalid")
+    if "weighting_schemes" in snapshot:
+        schemes = snapshot["weighting_schemes"]
+        expected_symbols = {row["symbol"] for row in snapshot["rows"]}
+        if not isinstance(schemes, dict) or not schemes:
+            raise ValueError("r33_rank_pool_weighting_schemes_invalid")
+        for scheme, entry in schemes.items():
+            if (scheme != "family_equal" or not isinstance(entry, dict)
+                    or entry.get("score_weighting") != scheme
+                    or not isinstance(entry.get("weights"), dict)
+                    or set(entry["weights"]) != set(snapshot["model_order"])
+                    or not isinstance(entry.get("rows"), dict)):
+                raise ValueError("r33_rank_pool_weighting_schemes_invalid")
+            avail = entry.get("available", True)
+            if type(avail) is not bool:
+                raise ValueError("r33_rank_pool_weighting_schemes_invalid")
+            if avail:
+                if set(entry["rows"]) != expected_symbols:
+                    raise ValueError("r33_rank_pool_weighting_schemes_invalid")
+            else:
+                reason = entry.get("unavailable_reason")
+                if not isinstance(reason, str) or not reason.strip() or entry["rows"]:
+                    raise ValueError("r33_rank_pool_weighting_schemes_invalid")
     evidence = {row["symbol"]: _evidence(row, signal_date=snapshot["signal_date"], pool_checksum=snapshot["pool_checksum"],
                                          calibration_checksum=snapshot["calibration_checksum"])
                 for row in snapshot["rows"]}

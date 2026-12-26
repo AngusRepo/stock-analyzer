@@ -151,7 +151,6 @@ COVERED_STATEMENT_IDS: frozenset[str] = frozenset(
         "market.other.canonical_microstructure",
         "market.other.canonical_chip_credit_detail",
         "market.other.futures_inst_summary",
-        "market.other.world_index_change",
         "market.other.canonical_twoii_series",
         "market.other.canonical_txf_day_series",
         "market.other.canonical_txf_night_series",
@@ -624,13 +623,8 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
         self._run_case("core.other.chat_session_owner_msgs", (1,))
         self._run_case("core.other.chat_messages_before", (1, 3, 10))
         self._run_case("core.other.chat_messages_latest", (1, 10))
-        self._run_case(
-            "core.other.chat_session_insert",
-            ("1", 30, "ETF Notes"),
-            verify_full_row_table="chat_sessions",
-            verify_full_row_order_by="id ASC",
-            clock_columns=("created_at", "updated_at"),
-        )
+        # CR r1 F1: verify PG RETURNING id matches SQLite last_row_id + full-row table parity
+        self._verify_chat_session_insert_returning_id(("1", 30, "ETF Notes"))
         self._run_case("core.other.chat_session_owner_post", (1,))
         self._run_case(
             "core.other.chat_message_insert",
@@ -935,7 +929,7 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
         self._run_case("market.chip_reconcile.load_price_rows", (d0,), ordered=False)
         self._run_case("market.chip_reconcile.load_canonical_rows", (d0,), ordered=False)
         self._run_case("market.lineage_guard.next_session_date", (d2,))
-        self._run_case("market.news_buzz.detect_recent", (self.now_ts, self.now_ts, self.now_ts))
+        self._run_case("market.news_buzz.detect_recent", (self.now_ts, self.now_ts, self.now_ts, self.now_ts))
         self._run_case("market.paper_etf_benchmarks.marks", (d1, d0, 10, 20))
         self._run_case("market.or_range_audit.load_daily", (d0, "2330", "2317"), ordered=False)
         self._run_case("market.rec_evidence.external_items", (d0, d0, '%"2330"%', '%"2317"%'))
@@ -972,7 +966,6 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
         self._run_case("market.other.canonical_microstructure", aggregate_float_columns=("turnover_amount", "market_value", "trade_count", "bid_ask_spread_bps", "adjusted_ohlc_coverage_pct"))
         self._run_case("market.other.canonical_chip_credit_detail", aggregate_float_columns=("margin_usage_ratio", "short_usage_ratio"))
         self._run_case("market.other.futures_inst_summary")
-        self._run_case("market.other.world_index_change", aggregate_float_columns=("world_adj_close_change_pct",))
         self._run_case("market.other.canonical_twoii_series", ("TWOII", "OTC", "TPEX"))
         self._run_case("market.other.canonical_txf_day_series", ("TXF", "TX"))
         self._run_case("market.other.canonical_txf_night_series", ("TXF", "TX"))
@@ -1287,7 +1280,7 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
                     with psycopg.RawCursor(con) as cur:
                         if use_lock:
                             cur.execute(timeout_sql)
-                            cur.execute(lock_sql, ("refresh",))
+                            cur.execute(lock_sql)
                         if is_first:
                             cur.execute(del_sql)
                             cur.execute(ins_sql, ("Semiconductor", 1, 10 if sym == "2330" else 20, sym, 1.0e10, "2026-12-26T00:00:00Z"))
@@ -1487,7 +1480,292 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
         n_nolock, _ = self._run_auth_approval_race(use_lock=False, first_action="approve", uid_a=3, uid_b=3)
         self.assertEqual(n_nolock, 2, f"Mutation proof failed: expected 2 concurrent transitions without FOR UPDATE, got {n_nolock}")
 
-    def test_99_all_162_catalog_statements_executed_live_and_sha_locked(self) -> None:
+    def _verify_chat_session_insert_returning_id(
+        self,
+        params: tuple[Any, ...],
+        *,
+        pg_sql_override: str | None = None,
+    ) -> int:
+        import psycopg  # type: ignore[import-not-found]
+        from pg_native_parity import compare_result_sets
+
+        spec = CATALOG["core.other.chat_session_insert"]
+        scon = self.scons["core"]
+        pg = self.pg_conn
+        pg_sql = pg_sql_override if pg_sql_override is not None else spec.pg_sql
+
+        scur = scon.execute(spec.d1_sql, params)
+        s_last_id = scur.lastrowid
+        s_rc = scur.rowcount
+        scon.commit()
+
+        with psycopg.RawCursor(pg) as pcur:
+            pcur.execute(pg_sql, params)
+            p_rc = pcur.rowcount
+            p_cols = [d.name for d in pcur.description] if pcur.description else []
+            p_rows = pcur.fetchall() if p_cols else []
+        pg.commit()
+
+        self.assertEqual(s_rc, 1)
+        self.assertEqual(p_rc, 1)
+        self.assertEqual(p_cols, ["id"], f"PG chat_session_insert MUST return ['id'] via RETURNING id, got {p_cols}")
+        self.assertEqual(len(p_rows), 1)
+        self.assertEqual(
+            p_rows[0][0],
+            s_last_id,
+            f"PG RETURNING id ({p_rows[0][0]}) != SQLite last_row_id ({s_last_id})",
+        )
+
+        # Full-row all-column verification across core.chat_sessions
+        s_all = scon.execute("SELECT * FROM chat_sessions ORDER BY id ASC")
+        s_all_cols = [d[0] for d in s_all.description]
+        s_all_rows = s_all.fetchall()
+        with pg.cursor() as chk:
+            chk.execute("SELECT * FROM core.chat_sessions ORDER BY id ASC")
+            p_all_cols = [d.name for d in chk.description]
+            p_all_rows = chk.fetchall()
+        rep = compare_result_sets(
+            "core.other.chat_session_insert",
+            s_all_cols,
+            s_all_rows,
+            p_all_cols,
+            p_all_rows,
+            ordered=True,
+            clock_columns=("created_at", "updated_at"),
+        )
+        self.assertTrue(rep.ok, f"Full-row parity failed for chat_session_insert: {rep.to_dict()}")
+        if pg_sql_override is None:
+            self.executed_ids.add("core.other.chat_session_insert")
+        return int(p_rows[0][0])
+
+    def test_07_f1_chat_session_insert_returning_id_and_mutation(self) -> None:
+        """CR r1 F1: PG INSERT INTO core.chat_sessions returns exact id matching SQLite last_row_id;
+        stripping RETURNING id MUST fail RED!
+        """
+        import psycopg  # type: ignore[import-not-found]
+
+        spec = CATALOG["core.other.chat_session_insert"]
+        mutated_pg_sql = spec.pg_sql.replace(" RETURNING id", "")
+        self.assertNotEqual(mutated_pg_sql, spec.pg_sql)
+
+        # Run mutated PG SQL inside a rolled-back savepoint/transaction so DB stays clean
+        with psycopg.connect(self.dsn, autocommit=False) as con:
+            with psycopg.RawCursor(con) as cur:
+                cur.execute(mutated_pg_sql, ("1", 30, "Mutated No Returning"))
+                p_cols = [d.name for d in cur.description] if cur.description else []
+            con.rollback()
+        self.assertEqual(p_cols, [], "Expected mutated INSERT without RETURNING id to return 0 columns")
+        with self.assertRaises(AssertionError):
+            self.assertEqual(p_cols, ["id"])
+
+    def test_08_f2_news_buzz_millisecond_dup_url_and_legacy_cnyes_parity(self) -> None:
+        """CR r1 F2: Verify DETECT_NEWS_BUZZ_PG_SQL 100% matches main's NEWS_BUZZ_SQL on:
+        1) millisecond cutoff (`...01:00:00.500Z`, proving `julianday($2) - 1` vs broken `sqlite_datetime`),
+        2) duplicate `url` across multiple stocks (both rows projected with `id, title, url, sentiment`),
+        3) legacy `鉅亨網%` exclusion + NULL source preservation.
+        """
+        import psycopg  # type: ignore[import-not-found]
+
+        scon = self.scons["market"]
+        pg = self.pg_conn
+        cutoff = "2026-12-26T01:00:00.500Z"
+
+        # Seed isolated high-ID rows in a fixed historical window cleanly separated from test_02's live UTC rows
+        f2_rows = [
+            # 1a. 100ms BEFORE exact 24h boundary (2026-12-25T01:00:00.500Z) -> MUST BE EXCLUDED
+            (9001, 10, "Too early by 100ms", "s", "https://f2/early", "udn", "positive", "2026-12-25T01:00:00.400Z", "2026-12-25T01:00:00.450Z"),
+            # 1b. 100ms AFTER exact 24h boundary -> MUST BE INCLUDED
+            (9002, 10, "Inside 24h by 100ms", "s", "https://f2/inside-ms", "udn", "positive", "2026-12-25T01:00:00.600Z", "2026-12-25T01:00:00.650Z"),
+            # 1c. After upper cutoff -> MUST BE EXCLUDED
+            (9003, 10, "After cutoff by 100ms", "s", "https://f2/after", "udn", "positive", "2026-12-26T01:00:00.600Z", "2026-12-26T01:00:00.610Z"),
+            # 2a/2b. Duplicate URL across 2 stocks at identical timestamp -> BOTH returned in id DESC order
+            (9004, 10, "AI chip rally multi-stock", "s", "https://f2/dup-url", "udn", "positive", "2026-12-25T15:00:00.000Z", "2026-12-25T15:01:00.000Z"),
+            (9005, 20, "AI chip rally multi-stock", "s", "https://f2/dup-url", "udn", "positive", "2026-12-25T15:00:00.000Z", "2026-12-25T15:01:00.000Z"),
+            # 3a/3b. Legacy CNYES rows -> MUST BE EXCLUDED
+            (9006, 10, "Legacy cnyes exact", "s", "https://f2/cnyes1", "鉅亨網", "positive", "2026-12-25T20:00:00.000Z", "2026-12-25T20:01:00.000Z"),
+            (9007, 10, "Legacy cnyes prefix", "s", "https://f2/cnyes2", "鉅亨網新聞", "negative", "2026-12-25T21:00:00.000Z", "2026-12-25T21:01:00.000Z"),
+            # 3c. NULL source -> MUST BE INCLUDED via COALESCE(source, '') NOT LIKE '鉅亨網%'
+            (9008, 10, "Null source news", "s", None, None, "neutral", "2026-12-25T22:00:00.000Z", "2026-12-25T22:01:00.000Z"),
+        ]
+        _seed_both(
+            scon, pg, "market", "news",
+            ["id", "stock_id", "title", "summary", "url", "source", "sentiment", "published_at", "created_at"],
+            f2_rows,
+        )
+        try:
+            spec = CATALOG["market.news_buzz.detect_recent"]
+            params = (cutoff, cutoff, cutoff, cutoff)
+            rep = self.runners["market"].run_case(
+                ParityCase(
+                    case_id="market.news_buzz.detect_recent:f2_edge_cases",
+                    domain="market",
+                    direction="read",
+                    d1_sql=spec.d1_sql,
+                    pg_sql=spec.pg_sql,
+                    params=params,
+                    ordered=True,
+                )
+            )
+            self.assertTrue(rep.ok, f"F2 newsBuzz parity FAILED: {rep.to_dict()}")
+
+            # Verify exact expected IDs: [9008, 9005, 9004, 9002] (9001 excluded by ms, 9003 after cutoff, 9006/9007 excluded by 鉅亨網%)
+            with psycopg.RawCursor(pg) as cur:
+                cur.execute(spec.pg_sql, params)
+                got_ids = [r[0] for r in cur.fetchall() if r[0] >= 9000]
+            self.assertEqual(got_ids, [9008, 9005, 9004, 9002])
+
+            # Mutation proof: reverting `julianday($2) - 1` back to `julianday(sqlite_datetime($2, '-1 day'))`
+            # truncates `.500Z` -> `.000Z`, wrongly including 9001 (`.400Z`) and failing parity RED!
+            broken_pg_sql = spec.pg_sql.replace(
+                "sv_compat.julianday($2) - 1",
+                "sv_compat.julianday(sv_compat.sqlite_datetime($2, '-1 day'))",
+            )
+            self.assertNotEqual(broken_pg_sql, spec.pg_sql)
+            broken_rep = self.runners["market"].run_case(
+                ParityCase(
+                    case_id="market.news_buzz.detect_recent:f2_ms_mutation",
+                    domain="market",
+                    direction="read",
+                    d1_sql=spec.d1_sql,
+                    pg_sql=broken_pg_sql,
+                    params=params,
+                    ordered=True,
+                )
+            )
+            self.assertFalse(broken_rep.ok, "Mutation proof failed: broken sqlite_datetime(-1 day) unexpectedly passed ms parity!")
+        finally:
+            scon.execute("DELETE FROM news WHERE id >= 9000")
+            scon.commit()
+            with pg.cursor() as cur:
+                cur.execute("DELETE FROM market.news WHERE id >= 9000")
+            pg.commit()
+
+    def test_09_f3_same_day_deterministic_order_after_update_and_mutation(self) -> None:
+        """CR r1 F3: All 4 same-day multi-row queries in other.ts MUST stay deterministic and pick the
+        preferred FinLab primary source even after UPDATE moves a tuple's heap ctid under seq scan
+        (`enable_indexscan = off`), and stripping the tie-breakers MUST flip the picked row (RED)!
+        """
+        import psycopg  # type: ignore[import-not-found]
+
+        scon = self.scons["market"]
+        pg = self.pg_conn
+        test_date = "2099-01-15"  # Strictly newest date so it is first in date DESC
+
+        def _pg_seqscan_query(sql: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+            with psycopg.connect(self.dsn, autocommit=False) as con:
+                with psycopg.RawCursor(con) as cur:
+                    cur.execute("SET LOCAL enable_indexscan = off")
+                    cur.execute("SET LOCAL enable_bitmapscan = off")
+                    cur.execute(sql, params)
+                    rows = cur.fetchall()
+                con.rollback()
+            return rows
+
+        # Seed same-day multi-source rows across all 3 canonical tables
+        _seed_both(
+            scon, pg, "market", "canonical_regime_context_daily",
+            ["date", "dataset", "field", "category", "value", "text_value", "source", "lineage_json", "as_of_date"],
+            [
+                (test_date, "tw_business_indicators", "business_signal_score", "market", 34.0, None, "finlab.tw_business_indicators", "{}", test_date),
+                (test_date, "tw_business_indicators", "business_signal_score", "market", 28.0, None, "ndc.fallback", "{}", test_date),
+            ],
+        )
+        _seed_both(
+            scon, pg, "market", "canonical_market_index_daily",
+            ["symbol", "date", "close", "source", "lineage_json", "as_of_date"],
+            [
+                ("TWOII", test_date, 250.10, "tpex.openapi.tpex_index", "{}", test_date),
+                ("TWOII", test_date, 251.25, "finlab.etl.finlab_tw_stock_market_ind", "{}", test_date),
+            ],
+        )
+        _seed_both(
+            scon, pg, "market", "canonical_futures_daily",
+            ["symbol", "date", "contract_month", "session", "close", "change", "change_pct", "source", "lineage_json", "as_of_date"],
+            [
+                ("TXF", test_date, "209901", "day", 22300.0, 50.0, 0.22, "taifex.fallback", "{}", test_date),
+                ("TXF", test_date, "209901", "day", 22480.0, 120.0, 0.54, "finlab.futures_price", "{}", test_date),
+                ("TXF", test_date, "209901", "night", 22310.0, 10.0, 0.04, "taifex.fallback", "{}", test_date),
+                ("TXF", test_date, "209901", "night", 22495.0, 15.0, 0.07, "finlab.futures_price", "{}", test_date),
+            ],
+        )
+        try:
+            # 1. canonical_regime_context: UPDATE primary finlab row to move its heap ctid AFTER ndc.fallback
+            rc_spec = CATALOG["market.other.canonical_regime_context"]
+            rc_params = ("tw_taifex_futures_large_trader", "tw_taifex_futures_large_trader", "%臺股期貨%", "%台股期貨%")
+            before_rc = [r for r in _pg_seqscan_query(rc_spec.pg_sql, rc_params) if r[0] == test_date]
+            with pg.cursor() as cur:
+                cur.execute(
+                    "UPDATE market.canonical_regime_context_daily SET lineage_json = '{\"touched\":1}' "
+                    "WHERE date = %s AND source = 'finlab.tw_business_indicators'",
+                    (test_date,),
+                )
+            pg.commit()
+            after_rc = [r for r in _pg_seqscan_query(rc_spec.pg_sql, rc_params) if r[0] == test_date]
+            self.assertEqual(before_rc, after_rc)
+            self.assertEqual(after_rc[0][6], "finlab.tw_business_indicators")  # businessRows[0] picks primary
+            self.assertEqual(after_rc[0][4], 34.0)
+            # Mutation proof: stripping tie-breaker flips businessRows[0] to ndc.fallback (28.0)!
+            rc_mut_sql = rc_spec.pg_sql.split("ORDER BY")[0] + "ORDER BY date DESC LIMIT 720"
+            mut_rc = [r for r in _pg_seqscan_query(rc_mut_sql, rc_params) if r[0] == test_date]
+            self.assertEqual(mut_rc[0][6], "ndc.fallback", f"Expected mutated regime_context heap flip, got {mut_rc}")
+
+            # 2. canonical_twoii_series: UPDATE fallback tpex row so its heap ctid moves AFTER finlab
+            twoii_spec = CATALOG["market.other.canonical_twoii_series"]
+            twoii_params = ("TWOII", "OTC", "TPEX")
+            before_twoii = [r for r in _pg_seqscan_query(twoii_spec.pg_sql, twoii_params) if r[0] == test_date]
+            with pg.cursor() as cur:
+                cur.execute(
+                    "UPDATE market.canonical_market_index_daily SET lineage_json = '{\"touched\":1}' "
+                    "WHERE date = %s AND symbol = 'TWOII' AND source = 'tpex.openapi.tpex_index'",
+                    (test_date,),
+                )
+            pg.commit()
+            after_twoii = [r for r in _pg_seqscan_query(twoii_spec.pg_sql, twoii_params) if r[0] == test_date]
+            self.assertEqual(before_twoii, after_twoii)
+            # Caller buildIndexSnapshot() uses byDate.set(date, point) -> LAST row per date wins!
+            self.assertEqual(after_twoii[-1][1], 251.25)
+            twoii_mut_sql = twoii_spec.pg_sql.split("ORDER BY")[0] + "ORDER BY date DESC LIMIT 30"
+            mut_twoii = [r for r in _pg_seqscan_query(twoii_mut_sql, twoii_params) if r[0] == test_date]
+            self.assertEqual(mut_twoii[-1][1], 250.10, f"Expected mutated TWOII heap flip to fallback, got {mut_twoii}")
+
+            # 3 & 4. canonical_txf_day_series & canonical_txf_night_series: UPDATE fallback taifex row
+            for sid, session, expected_primary, expected_fallback in (
+                ("market.other.canonical_txf_day_series", "day", 22480.0, 22300.0),
+                ("market.other.canonical_txf_night_series", "night", 22495.0, 22310.0),
+            ):
+                txf_spec = CATALOG[sid]
+                txf_params = ("TXF", "TX")
+                before_txf = [r for r in _pg_seqscan_query(txf_spec.pg_sql, txf_params) if r[0] == test_date]
+                with pg.cursor() as cur:
+                    cur.execute(
+                        "UPDATE market.canonical_futures_daily SET lineage_json = '{\"touched\":1}' "
+                        "WHERE date = %s AND session = %s AND source = 'taifex.fallback'",
+                        (test_date, session),
+                    )
+                pg.commit()
+                after_txf = [r for r in _pg_seqscan_query(txf_spec.pg_sql, txf_params) if r[0] == test_date]
+                self.assertEqual(before_txf, after_txf)
+                # Caller buildIndexSnapshot() -> LAST row per date wins!
+                self.assertEqual(after_txf[-1][1], expected_primary)
+                txf_mut_sql = txf_spec.pg_sql.split("ORDER BY")[0] + "ORDER BY date DESC, contract_month ASC LIMIT 30"
+                mut_txf = [r for r in _pg_seqscan_query(txf_mut_sql, txf_params) if r[0] == test_date]
+                self.assertEqual(
+                    mut_txf[-1][1],
+                    expected_fallback,
+                    f"Expected mutated TXF {session} heap flip to fallback, got {mut_txf}",
+                )
+        finally:
+            scon.execute("DELETE FROM canonical_regime_context_daily WHERE date = ?", (test_date,))
+            scon.execute("DELETE FROM canonical_market_index_daily WHERE date = ?", (test_date,))
+            scon.execute("DELETE FROM canonical_futures_daily WHERE date = ?", (test_date,))
+            scon.commit()
+            with pg.cursor() as cur:
+                cur.execute("DELETE FROM market.canonical_regime_context_daily WHERE date = %s", (test_date,))
+                cur.execute("DELETE FROM market.canonical_market_index_daily WHERE date = %s", (test_date,))
+                cur.execute("DELETE FROM market.canonical_futures_daily WHERE date = %s", (test_date,))
+            pg.commit()
+
+    def test_99_all_161_catalog_statements_executed_live_and_sha_locked(self) -> None:
         missing = sorted(set(CATALOG.keys()) - self.executed_ids)
         self.assertEqual(missing, [], f"Catalog statements NOT executed live: {missing}")
         self.assertEqual(len(self.executed_ids), len(CATALOG))

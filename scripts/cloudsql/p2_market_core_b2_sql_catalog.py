@@ -21,6 +21,13 @@ Release-identity (`identity=reuse`) discipline:
   `screener_seed_domain_shadow.py`, `sector_flow_pit_history.py` — 12 statements / 1 write).
   Those 4 files are cleanly excluded in `EXCLUDED_NEW_GRANT_FILES` and deferred to `955-ng`
   so this PR remains 100% `identity=reuse` (matching approved Batch 1 precedent).
+
+Known display-only numeric rounding difference (CR r1 S1):
+  PostgreSQL `ROUND(x::numeric, n)` uses banker's rounding (round half to even), whereas
+  SQLite `ROUND(x, n)` rounds half away from zero (e.g. `61/80 = 0.7625` -> 3 dp: PG `0.762`,
+  SQLite `0.763`; at 6 dp, max half-ULP boundary delta is `1e-6`). All `ROUND(...)` outputs
+  in `955-b2` (`other.ts` market breadth / summary / display aggregates) are UI display-only
+  and never feed trading decisions or gate thresholds.
 """
 from __future__ import annotations
 
@@ -224,7 +231,7 @@ def _eval_ts_string_expr(expr: str, env: dict[str, str]) -> str:
 
 
 _TS_CONST_DECL_RE = re.compile(
-    r"^(?:export\s+)?const\s+([A-Z][A-Z0-9_]*(?:_PG_SQL|_PG|_WHERE))\s*=\s*([\s\S]*?)(?=\n\n|\n(?:export\s+)?(?:const|function|type|interface)\b|\Z)",
+    r"^(?:export\s+)?const\s+([A-Z][A-Z0-9_]*(?:_PG_SQL|_PG|_WHERE))\s*=\s*([\s\S]*?)(?=\n\n|\n//|\n(?:export\s+)?(?:const|function|type|interface)\b|\Z)",
     re.MULTILINE,
 )
 
@@ -737,7 +744,7 @@ def load_all_batch2_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch2Sq
     add(
         "market.news_buzz.detect_recent",
         rel,
-        "market:read:fd5a2eb7f94e7c44",
+        "market:read:652227011bc8e3fe",
         "DETECT_NEWS_BUZZ_PG_SQL",
         ts_c["DETECT_NEWS_BUZZ_PG_SQL"],
     )
@@ -951,7 +958,6 @@ def load_all_batch2_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch2Sq
         ("market.other.canonical_microstructure", "market:read:359567d108f890e0", "OTHER_CANONICAL_MICROSTRUCTURE_PG_SQL"),
         ("market.other.canonical_chip_credit_detail", "market:read:8f4cb3d366b87382", "OTHER_CANONICAL_CHIP_CREDIT_DETAIL_PG_SQL"),
         ("market.other.futures_inst_summary", "market:read:9820bdf8c487ee19", "OTHER_FUTURES_INSTITUTIONAL_SUMMARY_PG_SQL"),
-        ("market.other.world_index_change", "market:read:794d34e5b1dba586", "OTHER_WORLD_INDEX_CHANGE_PG_SQL"),
         ("market.other.canonical_twoii_series", "market:read:62715ff6bc583826", "OTHER_CANONICAL_TWOII_SERIES_PG_SQL"),
         ("market.other.canonical_txf_day_series", "market:read:b80686067c764842", "OTHER_CANONICAL_TXF_DAY_SERIES_PG_SQL"),
         ("market.other.canonical_txf_night_series", "market:read:be396384a113fc93", "OTHER_CANONICAL_TXF_NIGHT_SERIES_PG_SQL"),

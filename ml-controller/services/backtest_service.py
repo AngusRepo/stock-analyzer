@@ -114,7 +114,8 @@ LOAD_TRADABLE_UNIVERSE_STOCKS_PG_SQL = (
     "SELECT DISTINCT s.id, s.symbol, s.name "
     "FROM core.stocks s "
     "WHERE (s.delisted_date IS NULL OR s.delisted_date >= '2023-01-01') "
-    "AND (s.listed_date IS NULL OR s.listed_date <= to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD'))"
+    "AND (s.listed_date IS NULL OR s.listed_date <= to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD')) "
+    "ORDER BY s.id ASC"
 )
 
 def _d1_api(domain: D1DataDomain) -> str:

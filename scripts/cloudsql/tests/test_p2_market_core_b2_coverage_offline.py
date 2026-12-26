@@ -6,11 +6,11 @@ non-wiring guard, and mutation guard tests (runs in CI WITHOUT PostgreSQL).
 Catches offline (without needing live PG16):
   1. 100% inventory accounting: EVERY `statement_key` in `scripts/cloudsql/all_sql_inventory.json`
      belonging to the 19 `identity=reuse` Batch 2 files is EITHER in the verified parity
-     catalog (146/146 verifiable pending), tracked in `ALREADY_VERIFIED_P0_STATEMENTS` (1/1 in
+     catalog (145/145 verifiable pending), tracked in `ALREADY_VERIFIED_P0_STATEMENTS` (1/1 in
      `backtest_service.py`), OR explicitly tracked in `DESIGN_CHANGE_REQUIRED_STATEMENTS`
-     (6/6: 1 `dbstat` + 5 retired legacy D1 fallback probes in `other.ts`; total 153/153,
+     (6/6: 1 `dbstat` + 5 retired legacy D1 fallback probes in `other.ts`; total 152/152,
      missing = 0, extra = 0, overlap = 0).
-  2. 100% live parity suite coverage: EVERY verified catalog `statement_id` (162/162) MUST
+  2. 100% live parity suite coverage: EVERY verified catalog `statement_id` (161/161) MUST
      appear in `test_p2_market_core_b2_parity_live.COVERED_STATEMENT_IDS` and be invoked in
      the live test source.
   3. SPEC concurrency rule #7 (SHA-256 lockfile): `p2_market_core_b2_parity_sha_lock.json`
@@ -20,7 +20,7 @@ Catches offline (without needing live PG16):
      belonging to the 19 Batch 2 files (20/20 writes) MUST have a non-empty `lock` and
      `lock_rationale` (0 blank), and all 3 non-`single_row` locks MUST exist verbatim in
      production code with `SET LOCAL lock_timeout = '5s'`.
-  5. Structural & semantic SQL parity across all 162 verified Batch 2 pairs.
+  5. Structural & semantic SQL parity across all 161 verified Batch 2 pairs.
   6. Offline mutation guards (including SHA lockfile drift mutation!).
   7. Phase 1 non-wiring guard: Batch 2 files (excluding P0-wired `backtest_service.py`) MUST
      NOT wire into `pgNativeRouting` / `pg_native_routing`.
@@ -87,13 +87,15 @@ def _parse_order_items(sql: str) -> list[tuple[str, str, str | None]]:
     if not matches:
         return []
     clause = matches[-1].group(1)
-    # Skip CASE WHEN ... ORDER BY expressions where commas aren't split cleanly
-    if re.search(r"\bCASE\b", clause, re.IGNORECASE):
-        return []
+    # Split top-level comma items (respecting parentheses / CASE ... END blocks)
+    # so trailing CASE source-priority tie-breakers don't suppress leading ORDER BY validation.
     items: list[tuple[str, str, str | None]] = []
     for raw in clause.split(","):
         s = " ".join(raw.strip().split())
         if not s:
+            continue
+        if re.search(r"\bCASE\b", s, re.IGNORECASE):
+            items.append(("__case_expr__", "ASC", None))
             continue
         nulls: str | None = None
         m_nulls = re.search(r"\bNULLS\s+(FIRST|LAST)\b$", s, re.IGNORECASE)
@@ -153,6 +155,8 @@ def validate_batch2_sql_pair(spec: Batch2SqlPair, schemas: dict[str, Any]) -> li
             errors.append(f"order_by_arity_mismatch: d1={d1_order} vs pg={pg_order}")
         else:
             for (d_col, d_dir, _), (p_col, p_dir, _) in zip(d1_order, pg_order):
+                if d_col == "__case_expr__" and p_col == "__case_expr__":
+                    continue
                 d_norm = d_col.replace(".rowid", ".legacy_rowid")
                 p_norm = p_col.replace("learning.strategy_label_matrix_v4.", "strategy_label_matrix_v4.")
                 if d_norm != p_norm or d_dir != p_dir:
@@ -169,6 +173,8 @@ def validate_batch2_sql_pair(spec: Batch2SqlPair, schemas: dict[str, Any]) -> li
                             is_nullable = not (cmeta.not_null or cmeta.pk_order > 0)
                             ref_cols_nullable[cname] = ref_cols_nullable.get(cname, False) or is_nullable
             for p_col, p_dir, p_nulls in pg_order:
+                if p_col == "__case_expr__":
+                    continue
                 bare_col = p_col.split(".")[-1]
                 if ref_cols_nullable.get(bare_col):
                     expected_nulls = "NULLS LAST" if p_dir == "DESC" else "NULLS FIRST"
@@ -214,7 +220,7 @@ class TestP2MarketCoreBatch2CoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(sorted(verified_keys & dcr_keys), [])
         self.assertEqual(sorted(verified_keys & p0_keys), [])
         self.assertEqual(sorted(dcr_keys & p0_keys), [])
-        self.assertEqual(len(verified_keys), 146)
+        self.assertEqual(len(verified_keys), 145)
         self.assertEqual(len(p0_keys), 1)
         self.assertEqual(len(dcr_keys), 6)
         self.assertEqual(len(BATCH2_FILES), 19)
@@ -229,7 +235,7 @@ class TestP2MarketCoreBatch2CoverageAndGuardsOffline(unittest.TestCase):
         covered_ids = set(live_mod.COVERED_STATEMENT_IDS)
         self.assertEqual(sorted(catalog_ids - covered_ids), [])
         self.assertEqual(sorted(covered_ids - catalog_ids), [])
-        self.assertEqual(len(catalog_ids), 162)
+        self.assertEqual(len(catalog_ids), 161)
 
         live_src = (TESTS_DIR / "test_p2_market_core_b2_parity_live.py").read_text(encoding="utf-8")
         for stmt_id in sorted(catalog_ids):
@@ -274,13 +280,32 @@ class TestP2MarketCoreBatch2CoverageAndGuardsOffline(unittest.TestCase):
         mut_errs = verify_parity_sha_lockfile(SHA_LOCK_PATH, mutated_pairs)
         self.assertEqual(mut_errs, ["sha_drift:market.regime.latest_finlab_macro_quality"])
 
-    def test_all_162_pairs_pass_offline_structural_and_semantic_guards(self) -> None:
+    def test_all_161_pairs_pass_offline_structural_and_semantic_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}
         for stmt_id, spec in sorted(self.catalog.items()):
             errs = validate_batch2_sql_pair(spec, self.schemas)
             if errs:
                 all_errors[stmt_id] = errs
         self.assertEqual(all_errors, {}, f"Offline Batch 2 SQL parity violations: {all_errors}")
+
+        # CR r1 F1 guard: OTHER_CHAT_SESSION_INSERT_PG_SQL MUST return id for PG caller (replaces last_row_id)
+        self.assertRegex(
+            self.catalog["core.other.chat_session_insert"].pg_sql,
+            r"(?i)\bRETURNING\s+id\b",
+        )
+        # CR r1 F2 guard: DETECT_NEWS_BUZZ_PG_SQL MUST use julianday($2) - 1 (exact ms precision) & exclude legacy CNYES
+        nb_pg = self.catalog["market.news_buzz.detect_recent"].pg_sql
+        self.assertIn("sv_compat.julianday($2) - 1", nb_pg)
+        self.assertNotIn("sqlite_datetime($1, '-1 day')", nb_pg)
+        self.assertIn("鉅亨網%", nb_pg)
+        # CR r1 F3 guard: all 4 same-day multi-row queries MUST include source priority + full PK tie-breakers
+        self.assertIn("source LIKE 'finlab.%' THEN 0 ELSE 1 END", self.catalog["market.other.canonical_regime_context"].pg_sql)
+        for sid in (
+            "market.other.canonical_twoii_series",
+            "market.other.canonical_txf_day_series",
+            "market.other.canonical_txf_night_series",
+        ):
+            self.assertIn("source LIKE 'finlab.%' THEN 1 ELSE 0 END", self.catalog[sid].pg_sql)
 
     def test_offline_mutation_guards_fail_red(self) -> None:
         # Mutation 1: break ON CONFLICT EXCLUDED column alignment on watchlist upsert

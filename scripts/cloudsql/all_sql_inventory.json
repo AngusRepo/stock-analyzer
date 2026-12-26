@@ -40355,8 +40355,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:' || $1::text, 0))",
-      "lock_rationale": "computeSectorLeaders performs a full-table wipe (DELETE) + batched INSERT refresh on market.sector_leaders; serialized with 64-bit advisory xact lock ('refresh') under 5s lock_timeout."
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
+      "lock_rationale": "computeSectorLeaders performs a full-table wipe (DELETE) + batched INSERT refresh on market.sector_leaders; serialized with 64-bit advisory xact lock ('market:sector_leaders:refresh') under 5s lock_timeout."
     },
     {
       "statement_key": "market:write:77f7dd1b9ea68b5c",
@@ -40377,7 +40377,7 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:' || $1::text, 0))",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
       "lock_rationale": "Paired with DELETE FROM market.sector_leaders inside the same computeSectorLeaders transaction under SECTOR_LEADERS_REFRESH_LOCK_PG_SQL and 5s lock_timeout."
     },
     {

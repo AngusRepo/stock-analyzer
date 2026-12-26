@@ -36,23 +36,23 @@
     {
       "file": "worker/src/lib/sectorCorrelation.ts",
       "sql_contains": "DELETE FROM sector_leaders",
-      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:' || $1::text, 0))",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
         "SECTOR_LEADERS_REFRESH_LOCK_PG_SQL"
       ],
-      "rationale": "computeSectorLeaders performs a full-table wipe (DELETE) + batched INSERT refresh on market.sector_leaders; serialized with 64-bit advisory xact lock ('refresh') under 5s lock_timeout."
+      "rationale": "computeSectorLeaders performs a full-table wipe (DELETE) + batched INSERT refresh on market.sector_leaders; serialized with 64-bit advisory xact lock ('market:sector_leaders:refresh') under 5s lock_timeout."
     },
     {
       "file": "worker/src/lib/sectorCorrelation.ts",
       "sql_contains": "INSERT INTO sector_leaders (sector, rank, stock_id, symbol, avg_turnover_60d, computed_at)",
-      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:' || $1::text, 0))",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
         "SECTOR_LEADERS_REFRESH_LOCK_PG_SQL"
       ],
       "rationale": "Paired with DELETE FROM market.sector_leaders inside the same computeSectorLeaders transaction under SECTOR_LEADERS_REFRESH_LOCK_PG_SQL and 5s lock_timeout."

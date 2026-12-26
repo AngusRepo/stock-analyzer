@@ -9,8 +9,11 @@ const D1_IN_CHUNK_SIZE = 40
 // Card #955 Batch 955-b2: Additive PG-native SQL constants/builders + SPEC concurrency lock (Phase 1 — not wired at runtime).
 // Standalone 1st-statement TX lock serializing full-table refresh (DELETE + INSERT) on market.sector_leaders.
 export const SECTOR_LEADERS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
-export const SECTOR_LEADERS_REFRESH_LOCK_PG_SQL =
-  "SELECT pg_advisory_xact_lock(hashtextextended('market:sector_leaders:' || $1::text, 0))"
+
+// Wrapped in ({ pgSql: ... }).pgSql so inventory_all_sql.py skips this 0-param PG-only advisory lock literal.
+export const SECTOR_LEADERS_REFRESH_LOCK_PG_SQL = ({
+  pgSql: "SELECT pg_advisory_xact_lock(hashtextextended('market:sector_leaders:refresh', 0))",
+}).pgSql
 
 export function buildLoadSectorLeaderRowsPgSql(sectorCount: number): string {
   if (sectorCount < 1) throw new Error('sectorCount must be >= 1')

@@ -23,7 +23,7 @@ export const LOAD_PAPER_OR_RANGE_AUDIT_ROWS_PG_SQL =
 export function buildLoadPaperOrRangeDailyPgSql(symbolCount: number): string {
   if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
   const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 2}`).join(',')
-  return `SELECT stock_id, open, high, low, source FROM market.canonical_market_daily WHERE date = $1 AND stock_id IN (${placeholders})`
+  return `SELECT stock_id, open, high, low, source FROM market.canonical_market_daily WHERE date = $1 AND stock_id IN (${placeholders}) ORDER BY stock_id ASC, source ASC`
 }
 export type OrRangeAuditRow = {
   symbol: string; or_high: number; or_low: number; source: string; revisions_json: string; subscribed_at: string | null

@@ -5158,7 +5158,9 @@ export function buildOtherCanonicalRegimeContextPgSql(scopeD1Predicate: string):
        'margin_context'
      )
        AND ${pgPredicate}
-     ORDER BY date DESC
+     ORDER BY date DESC,
+              CASE WHEN source LIKE 'finlab.%' THEN 0 ELSE 1 END ASC,
+              dataset ASC, field ASC, category ASC, source ASC
      LIMIT 720
   `
 }
@@ -5252,34 +5254,17 @@ export const OTHER_FUTURES_INSTITUTIONAL_SUMMARY_PG_SQL = `
    ORDER BY CASE tx.participant_id WHEN 'dealer' THEN 1 WHEN 'trust' THEN 2 WHEN 'foreign' THEN 3 ELSE 4 END
 `
 
-export const OTHER_WORLD_INDEX_CHANGE_PG_SQL = `
-  WITH latest_date AS (
-    SELECT MAX(date) AS date FROM market.canonical_regime_context_daily
-     WHERE dataset = 'world_index' AND field = 'world_adj_close'
-  ), previous_date AS (
-    SELECT MAX(date) AS date FROM market.canonical_regime_context_daily
-     WHERE dataset = 'world_index' AND field = 'world_adj_close'
-       AND date < (SELECT date FROM latest_date)
-  )
-  SELECT (SELECT date FROM latest_date) AS date,
-         AVG(CASE WHEN prev.value IS NOT NULL AND prev.value <> 0 THEN ((cur.value - prev.value) / prev.value) * 100.0 ELSE NULL END)::double precision AS world_adj_close_change_pct,
-         COUNT(*)::bigint AS world_index_count
-    FROM market.canonical_regime_context_daily cur
-    LEFT JOIN market.canonical_regime_context_daily prev
-      ON prev.dataset = cur.dataset
-     AND prev.field = cur.field
-     AND prev.category = cur.category
-     AND prev.date = (SELECT date FROM previous_date)
-   WHERE cur.date = (SELECT date FROM latest_date)
-     AND cur.dataset = 'world_index'
-     AND cur.field = 'world_adj_close'
-`
-
+// Caller buildIndexSnapshot() iterates in row order and calls byDate.set(date, point) (last row per date wins),
+// so preferred FinLab primary source and canonical symbol sort LAST, followed by full PK tie-breakers.
 export const OTHER_CANONICAL_TWOII_SERIES_PG_SQL = `
   SELECT date, close
     FROM market.canonical_market_index_daily
    WHERE symbol IN ($1, $2, $3) AND close > 10 AND close < 10000
-   ORDER BY date DESC
+   ORDER BY date DESC,
+            CASE WHEN source LIKE 'finlab.%' THEN 1 ELSE 0 END ASC,
+            CASE WHEN symbol = 'TWOII' THEN 1 ELSE 0 END ASC,
+            symbol ASC,
+            source ASC
    LIMIT 30
 `
 
@@ -5287,7 +5272,13 @@ export const OTHER_CANONICAL_TXF_DAY_SERIES_PG_SQL = `
   SELECT date, close, change, change_pct
     FROM market.canonical_futures_daily
    WHERE symbol IN ($1, $2) AND session = 'day' AND close > 1000
-   ORDER BY date DESC, contract_month ASC
+   ORDER BY date DESC,
+            contract_month ASC,
+            CASE WHEN source LIKE 'finlab.%' THEN 1 ELSE 0 END ASC,
+            CASE WHEN symbol = 'TXF' THEN 1 ELSE 0 END ASC,
+            symbol ASC,
+            session ASC,
+            source ASC
    LIMIT 30
 `
 
@@ -5295,7 +5286,13 @@ export const OTHER_CANONICAL_TXF_NIGHT_SERIES_PG_SQL = `
   SELECT date, close, change, change_pct
     FROM market.canonical_futures_daily
    WHERE symbol IN ($1, $2) AND session = 'night' AND close > 1000
-   ORDER BY date DESC, contract_month ASC
+   ORDER BY date DESC,
+            contract_month ASC,
+            CASE WHEN source LIKE 'finlab.%' THEN 1 ELSE 0 END ASC,
+            CASE WHEN symbol = 'TXF' THEN 1 ELSE 0 END ASC,
+            symbol ASC,
+            session ASC,
+            source ASC
    LIMIT 30
 `
 
@@ -5431,11 +5428,11 @@ export function buildOtherChatSessionsListPgSql(hasStockId: boolean): string {
   const stockClause = hasStockId ? 'AND cs.stock_id = $2' : ''
   return `
     SELECT cs.*, s.symbol, s.name AS stock_name,
-           (SELECT content FROM core.chat_messages WHERE session_id = cs.id ORDER BY created_at DESC LIMIT 1) AS last_message
+           (SELECT content FROM core.chat_messages WHERE session_id = cs.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_message
       FROM core.chat_sessions cs
       LEFT JOIN core.stocks s ON cs.stock_id = s.id
      WHERE cs.user_id = $1 ${stockClause}
-     ORDER BY cs.updated_at DESC
+     ORDER BY cs.updated_at DESC, cs.id DESC
      LIMIT 20
   `
 }
@@ -5449,8 +5446,9 @@ export const OTHER_CHAT_MESSAGES_BEFORE_PG_SQL =
 export const OTHER_CHAT_MESSAGES_LATEST_PG_SQL =
   'SELECT id, role, content, created_at FROM core.chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT $2'
 
+// PG does not expose SQLite's result.meta.last_row_id; PG caller reads rows[0].id via RETURNING id.
 export const OTHER_CHAT_SESSION_INSERT_PG_SQL =
-  'INSERT INTO core.chat_sessions (user_id, stock_id, title) VALUES ($1, $2, $3)'
+  'INSERT INTO core.chat_sessions (user_id, stock_id, title) VALUES ($1, $2, $3) RETURNING id'
 
 export const OTHER_CHAT_MESSAGE_INSERT_PG_SQL =
   'INSERT INTO core.chat_messages (session_id, role, content) VALUES ($1, $2, $3)'

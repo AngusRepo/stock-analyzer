@@ -87,3 +87,69 @@ export function predictionColdStatsStatement(db: D1Database, rows: Record<string
     columns: ['stock_id', 'model_name', ...names, 'archived_rows', 'updated_at'],
   })
 }
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// Shared writers on `learning.prediction_cold_stats_v1` and `learning.predictions`:
+//   - worker/src/lib/retentionPredictionColdStats.ts (954-b3): aggregates deleted rows
+//     into `learning.prediction_cold_stats_v1` inside the exact-delete transaction
+//   - worker/src/lib/retentionExactRows.ts (957-b2): exact DELETE on `learning.predictions`
+//   - worker/src/lib/retentionColdRestamp.ts (956-b3 / PR #934): restamps `learning.prediction_cold_stats_v1`
+//     (Note: this module acquires `retention_exact_delete:'learning':'predictions'` and does NOT
+//     acquire `learning:decision_log_released_floor`; both cold-stats aggregation and PR #934
+//     restamp are additive/commutative, and `ORDER BY p.stock_id ASC, p.model_name ASC` aligns
+//     PK row-lock acquisition order with PR #934 to prevent lock-order deadlocks.)
+//
+// Transaction lock sequence (READ COMMITTED — aligned byte-for-byte with `retentionExactRows.ts`):
+//   1. RETENTION_PREDICTION_COLD_STATS_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. RETENTION_PREDICTION_COLD_STATS_ADVISORY_LOCK_PG_SQL (`retention_exact_delete:'learning':'predictions'`)
+//   3. RETENTION_PREDICTION_COLD_STATS_ROW_LOCK_PG_SQL (`SELECT id FROM learning.predictions ... ORDER BY id ASC FOR UPDATE`)
+//   4. PREDICTION_COLD_STATS_UPSERT_PG_SQL (`ORDER BY p.stock_id ASC, p.model_name ASC`; uses `GREATEST`/`LEAST` with explicit NULL guards matching SQLite 2-arg `MAX`/`MIN`)
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const RETENTION_PREDICTION_COLD_STATS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const RETENTION_PREDICTION_COLD_STATS_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
+
+export const RETENTION_PREDICTION_COLD_STATS_ROW_LOCK_PG_SQL = `
+SELECT id
+  FROM learning.predictions
+ WHERE id IN (
+   SELECT value::bigint
+     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+ )
+ ORDER BY id ASC
+   FOR UPDATE
+`.trim()
+
+function mergePg(name: string, kind: 'count' | 'sum' | 'max' | 'min'): string {
+  const col = `prediction_cold_stats_v1.${name}`
+  if (kind === 'count') return `${name} = ${col} + EXCLUDED.${name}`
+  const both = kind === 'sum'
+    ? `${col} + EXCLUDED.${name}`
+    : kind === 'max'
+      ? `GREATEST(${col}, EXCLUDED.${name})`
+      : `LEAST(${col}, EXCLUDED.${name})`
+  return `${name} = CASE WHEN ${col} IS NULL THEN EXCLUDED.${name} WHEN EXCLUDED.${name} IS NULL THEN ${col} ELSE ${both} END`
+}
+
+export const PREDICTION_COLD_STATS_UPSERT_PG_SQL = (() => {
+  const names = PREDICTION_COLD_STATS_COLUMNS.map(([name]) => name)
+  return `
+INSERT INTO learning.prediction_cold_stats_v1 (stock_id, model_name, ${names.join(', ')}, archived_rows)
+SELECT p.stock_id, p.model_name, ${PREDICTION_COLD_STATS_COLUMNS.map(([, , sql]) => sql).join(', ')}, COUNT(*)
+  FROM learning.predictions p
+ WHERE p.id IN (
+   SELECT value::bigint
+     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+ )
+ GROUP BY p.stock_id, p.model_name
+ ORDER BY p.stock_id ASC, p.model_name ASC
+ON CONFLICT (stock_id, model_name) DO UPDATE SET
+  ${PREDICTION_COLD_STATS_COLUMNS.map(([name, kind]) => mergePg(name, kind)).join(',\n  ')},
+  archived_rows = prediction_cold_stats_v1.archived_rows + EXCLUDED.archived_rows,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+})()

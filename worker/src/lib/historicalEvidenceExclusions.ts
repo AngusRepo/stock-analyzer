@@ -39,3 +39,21 @@ export function validHistoricalEvidenceExclusion(row: HistoricalEvidenceExclusio
     && Number(row.source_rows) === 0
 }
 
+// ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+// Read-only module (1 SELECT statement, 0 writes). Explicit 9-column projection
+// avoids A10 `SELECT d.*` on legacy_rowid table `learning.strategy_evidence_gap_dispositions_v1`.
+
+export const LOAD_HISTORICAL_EVIDENCE_EXCLUSIONS_PG_SQL = `
+SELECT d.signal_date, d.status, d.reason, d.approval_ref, d.evidence_ref,
+       d.evidence_sha256, d.approved_at, d.created_at, d.updated_at,
+       (SELECT COUNT(*) FROM learning.strategy_label_matrix_runs_v4 m WHERE m.signal_date = d.signal_date)
+       + (SELECT COUNT(*) FROM learning.strategy_label_matrix_v4 m WHERE m.signal_date = d.signal_date)
+       + (SELECT COUNT(*) FROM learning.selection_reference_snapshots_v1 r WHERE r.signal_date = d.signal_date)
+       + (SELECT COUNT(*) FROM learning.canonical_selection_labels_v4 l WHERE l.signal_date = d.signal_date)
+       + (SELECT COUNT(*) FROM learning.strategy_evidence_rebuild_runs_v5 e WHERE e.signal_date = d.signal_date)
+       AS source_rows
+  FROM learning.strategy_evidence_gap_dispositions_v1 d
+ WHERE d.signal_date BETWEEN $1 AND $2
+   AND d.status = 'excluded_missing_source'
+`.trim()
+

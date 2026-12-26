@@ -32,6 +32,289 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "ml-controller/services/ga_production_shadow_service.py",
+      "sql_contains": "UPDATE ga_optimizer_shadow_candidates_v1 SET last_evidence_business_date=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:ga_production_shadow', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:ga_production_shadow', 0))",
+        "GA_SHADOW_LOCK_TIMEOUT_PG_SQL",
+        "GA_SHADOW_ADVISORY_LOCK_PG_SQL",
+        "GA_SHADOW_ROW_LOCK_CANDIDATE_PG_SQL"
+      ],
+      "rationale": "Content-checked UPDATE on ga_optimizer_shadow_candidates_v1 WHERE shadow_id=? AND status='ACTIVE' executed atomically with daily evidence insert and run receipt upsert; serialized with worker/src/lib/gaProductionShadow.ts (954-b4) via shared 64-bit learning:ga_production_shadow advisory lock + standalone SELECT shadow_id ... FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/l4_oof_lifecycle.py",
+      "sql_contains": "UPDATE active8_oof_cohorts SET status='ready'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+        "L4_OOF_LIFECYCLE_LOCK_TIMEOUT_PG_SQL",
+        "L4_OOF_LIFECYCLE_ADVISORY_LOCK_PG_SQL",
+        "L4_OOF_LIFECYCLE_ROW_LOCK_COHORT_PG_SQL"
+      ],
+      "rationale": "Cohort lifecycle writes across active8_oof_cohorts and active8_oof_fold_artifacts shared with active8_oof_cohort_materializer.py (954-b5); serialized per cohort_id via 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/paired_nav_orphan_archive.py",
+      "sql_contains": "INSERT INTO {TABLE} ({EXPR}) VALUES ({EXPR})",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+        "PAIRED_NAV_ORPHAN_LOCK_TIMEOUT_PG_SQL",
+        "PAIRED_NAV_ORPHAN_ADVISORY_LOCK_PG_SQL",
+        "PAIRED_NAV_ORPHAN_INSERT_ARCHIVE_PG_SQL"
+      ],
+      "rationale": "Orphan archive INSERT into learning.paired_nav_orphan_archives_v1 runs BEFORE INSERT trigger paired_nav_orphan_archive_guard checking paired_nav_frozen_parts_v1 count/range and absence of paired_nav_frozen_manifests_v1; serialized per snapshot_id with paired_nav_journal.py (954-ng / PR #935), paired_nav_cold.py (954-ng / PR #935), and learning_write_outbox.py via shared 64-bit learning:paired_nav_frozen_parts:<snapshot_id> advisory lock."
+    },
+    {
+      "file": "ml-controller/services/paired_nav_orphan_archive.py",
+      "sql_contains": "DELETE FROM paired_nav_frozen_parts_v1 WHERE snapshot_id=? AND part_no>=? AND part_no<?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+        "PAIRED_NAV_ORPHAN_LOCK_TIMEOUT_PG_SQL",
+        "PAIRED_NAV_ORPHAN_ADVISORY_LOCK_PG_SQL",
+        "PAIRED_NAV_ORPHAN_GUARD_ARCHIVE_FOR_SHARE_PG_SQL",
+        "PAIRED_NAV_ORPHAN_ROW_LOCK_PARTS_PG_SQL"
+      ],
+      "rationale": "Content-checked DELETE on paired_nav_frozen_parts_v1 after verifying paired_nav_orphan_archives_v1 and absence of paired_nav_frozen_manifests_v1; serialized with paired_nav_cold.py (954-ng / PR #935), paired_nav_journal.py (954-ng / PR #935), and learning_write_outbox.py per snapshot_id via shared 64-bit learning:paired_nav_frozen_parts:<snapshot_id> advisory lock + FOR SHARE archive guard + SELECT legacy_rowid ... ORDER BY part_no ASC, legacy_rowid ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/pairedNavJournalFrontier.ts",
+      "sql_contains": "nav_promotion_journal_frontier_changed",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
+        "FOR SHARE",
+        "PAIRED_NAV_JOURNAL_FRONTIER_LOCK_TIMEOUT_PG_SQL",
+        "PAIRED_NAV_JOURNAL_FRONTIER_ADVISORY_LOCK_PG_SQL",
+        "PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "F4a promotion CAS guard inspecting learning.paired_nav_daily_journal_v1; callers (opbNavPublication.ts, strategyAtomicNavAdoption.ts, strategyRouteNavAdoption.ts, expectedReturnServingRegistry.ts) acquire per-pair_id learning:paired_nav_daily_journal:<pair_id> advisory lock (aligned byte-for-byte with paired_nav_journal.py 954-ng / PR #935 and learning_write_outbox.py) and FOR SHARE row locks in ascending (pair_id, session_date) order before running NAV_JOURNAL_FRONTIER_GUARD_PG_SQL."
+    },
+    {
+      "file": "worker/src/lib/retentionPredictionColdStats.ts",
+      "sql_contains": "INSERT INTO prediction_cold_stats_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+        "RETENTION_PREDICTION_COLD_STATS_LOCK_TIMEOUT_PG_SQL",
+        "RETENTION_PREDICTION_COLD_STATS_ADVISORY_LOCK_PG_SQL",
+        "RETENTION_PREDICTION_COLD_STATS_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Multi-row aggregate INSERT ... SELECT FROM predictions ON CONFLICT DO UPDATE into prediction_cold_stats_v1 inside exact-delete transaction; aligned byte-for-byte with retentionExactRows.ts (957-b2) and retentionColdRestamp.ts (956-b3) via retention_exact_delete:'learning':'predictions' advisory lock + standalone SELECT id FROM learning.predictions ... ORDER BY id ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "INSERT INTO selection_evidence_staging_runs_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_LOCK_TIMEOUT_PG_SQL",
+        "SELECTION_EVIDENCE_ADVISORY_LOCK_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL"
+      ],
+      "rationale": "Cross-table staging lease acquisition inspects strategy_label_matrix_runs_v4 ready state and existing staging status/updated_at; serialized per producer_run_id via 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header row locks."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "DELETE FROM selection_reference_snapshots_staging_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_REFS_PG_SQL"
+      ],
+      "rationale": "Content-checked staging reference cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging reference rows."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "DELETE FROM strategy_label_matrix_staging_v4",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_MATRIX_PG_SQL"
+      ],
+      "rationale": "Content-checked staging matrix cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging matrix rows."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "INSERT INTO strategy_label_matrix_staging_v4",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL"
+      ],
+      "rationale": "Bulk staging matrix insert via jsonb_array_elements into strategy_label_matrix_staging_v4; serialized per producer_run_id via shared advisory lock + FOR UPDATE row lock on staging run."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "DELETE FROM strategy_label_matrix_v4",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_MATRIX_CELLS_PG_SQL"
+      ],
+      "rationale": "Atomic cutover/relabel DELETE on strategy_label_matrix_v4 gated by EXISTS (validatedAttempt); serialized per producer_run_id via shared advisory lock (with selectionReferenceRepair.ts 954-b4, strategyLabelMatrixRunSummary.ts 954-b5, strategyLearningCutoverContinuity.ts 954-b6) + standalone SELECT legacy_rowid ... ORDER BY legacy_rowid ASC FOR UPDATE row lock before DELETE."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "DELETE FROM selection_reference_snapshots_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_REFERENCE_ROWS_PG_SQL"
+      ],
+      "rationale": "Atomic cutover DELETE on selection_reference_snapshots_v1 gated by EXISTS (validatedAttempt); serialized per producer_run_id via shared advisory lock + standalone SELECT legacy_rowid ... ORDER BY legacy_rowid ASC FOR UPDATE row lock before DELETE."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "INSERT INTO selection_reference_snapshots_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL"
+      ],
+      "rationale": "Atomic cutover INSERT ... SELECT from staging tables into selection_reference_snapshots_v1 gated by NOT EXISTS (ready); serialized per producer_run_id via shared advisory lock + FOR UPDATE header locks."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "INSERT INTO strategy_label_matrix_v4",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL"
+      ],
+      "rationale": "Atomic cutover/relabel INSERT ... SELECT from staging tables into strategy_label_matrix_v4; serialized per producer_run_id via shared advisory lock + FOR UPDATE header locks."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "INSERT INTO strategy_label_matrix_runs_v4",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL"
+      ],
+      "rationale": "Atomic cutover INSERT ... SELECT ON CONFLICT DO UPDATE into strategy_label_matrix_runs_v4 WHERE status <> 'ready'; serialized per producer_run_id via shared advisory lock + FOR UPDATE header locks."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "UPDATE selection_reference_snapshots_v1 SET strategy_labeler_version=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_REFERENCE_ROWS_PG_SQL"
+      ],
+      "rationale": "Relabel cutover UPDATE on selection_reference_snapshots_v1 gated by EXISTS (validatedAttempt); serialized per producer_run_id via shared advisory lock + standalone SELECT legacy_rowid ... ORDER BY legacy_rowid ASC FOR UPDATE row lock before UPDATE."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "UPDATE strategy_label_matrix_runs_v4 SET labeler_version=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL"
+      ],
+      "rationale": "Relabel cutover UPDATE on strategy_label_matrix_runs_v4 advancing labeler_version/payload_checksum/updated_at gated by EXISTS (validatedAttempt); serialized per producer_run_id via shared advisory lock + standalone SELECT producer_run_id ... FOR UPDATE row lock before UPDATE."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "UPDATE selection_evidence_staging_runs_v1 AS s SET status='promoted'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL",
+        "SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL"
+      ],
+      "rationale": "Cutover/relabel promotion receipt UPDATE on selection_evidence_staging_runs_v1 gated by EXISTS (ready); serialized per producer_run_id via shared advisory lock + FOR UPDATE header row locks."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "sql_contains": "UPDATE selection_reference_snapshots_v1 SET ml_evaluated=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_EVIDENCE_ROW_LOCK_SINGLE_REF_PG_SQL"
+      ],
+      "rationale": "Shared writer on selection_reference_snapshots_v1 (decision reconciliation) serialized per producer_run_id with persistSelectionEvidenceV4 / replaceSelectionEvidenceV4ForRelabel via learning:selection_evidence_run:<producer_run_id> advisory lock + single-row FOR UPDATE lock."
+    },
+    {
+      "file": "worker/src/lib/strategyNeutralRelabel.ts",
+      "sql_contains": "UPDATE strategy_decision_log SET evaluable = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+        "STRATEGY_NEUTRAL_RELABEL_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_NEUTRAL_RELABEL_LOCK_GRID_REPAIR_PG_SQL",
+        "STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_DECISION_LOG_PG_SQL"
+      ],
+      "rationale": "F4b cross-batch shared per-date writer on strategy_decision_log (2 UPDATE stmts: relabel json_patch + restore): MUST match PR #930 (954-b2, worker/src/lib/strategyLearning.ts) byte-for-byte via 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock + standalone SELECT decision_id ... ORDER BY decision_id ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/strategyNeutralRelabel.ts",
+      "sql_contains": "UPDATE strategy_evidence_rebuild_runs_v5 SET status = 'pending'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+        "STRATEGY_NEUTRAL_RELABEL_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_NEUTRAL_RELABEL_LOCK_GRID_REPAIR_PG_SQL",
+        "STRATEGY_NEUTRAL_RELABEL_ROW_LOCK_REBUILD_RUN_PG_SQL"
+      ],
+      "rationale": "Shared per-date writer on strategy_evidence_rebuild_runs_v5 with strategyLearning.ts (954-b2); serialized under the same per-date learning:strategy_decision_grid_repair:<signal_date> advisory lock + standalone SELECT signal_date ... FOR UPDATE row lock."
     }
   ]
 }

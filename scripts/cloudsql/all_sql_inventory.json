@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 32
       },
       "market": {
         "total": 569,
@@ -9674,8 +9674,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:ga_production_shadow', 0))",
+      "lock_rationale": "Content-checked UPDATE on ga_optimizer_shadow_candidates_v1 WHERE shadow_id=? AND status='ACTIVE' executed atomically with daily evidence insert and run receipt upsert; serialized with worker/src/lib/gaProductionShadow.ts (954-b4) via shared 64-bit learning:ga_production_shadow advisory lock + standalone SELECT shadow_id ... FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:8259582ab7109735",
@@ -10249,8 +10249,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_rationale": "Cohort lifecycle writes across active8_oof_cohorts and active8_oof_fold_artifacts shared with active8_oof_cohort_materializer.py (954-b5); serialized per cohort_id via 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:af1ddab5fbf37fb6",
@@ -14200,8 +14200,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "Orphan archive INSERT into learning.paired_nav_orphan_archives_v1 runs BEFORE INSERT trigger paired_nav_orphan_archive_guard checking paired_nav_frozen_parts_v1 count/range and absence of paired_nav_frozen_manifests_v1; serialized per snapshot_id with paired_nav_journal.py (954-ng / PR #935), paired_nav_cold.py (954-ng / PR #935), and learning_write_outbox.py via shared 64-bit learning:paired_nav_frozen_parts:<snapshot_id> advisory lock."
     },
     {
       "statement_key": "learning:read:447c3bd2d6b5fabc",
@@ -14288,8 +14288,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "Content-checked DELETE on paired_nav_frozen_parts_v1 after verifying paired_nav_orphan_archives_v1 and absence of paired_nav_frozen_manifests_v1; serialized with paired_nav_cold.py (954-ng / PR #935), paired_nav_journal.py (954-ng / PR #935), and learning_write_outbox.py per snapshot_id via shared 64-bit learning:paired_nav_frozen_parts:<snapshot_id> advisory lock + FOR SHARE archive guard + SELECT legacy_rowid ... ORDER BY part_no ASC, legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:36b3f1b17c31dc24",
@@ -22862,8 +22862,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row aggregate INSERT ... SELECT FROM predictions ON CONFLICT DO UPDATE into prediction_cold_stats_v1 inside exact-delete transaction; aligned byte-for-byte with retentionExactRows.ts (957-b2) and retentionColdRestamp.ts (956-b3) via retention_exact_delete:'learning':'predictions' advisory lock + standalone SELECT id FROM learning.predictions ... ORDER BY id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:641a230db4f227d3",
@@ -24204,8 +24204,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Bulk staging matrix insert via jsonb_array_elements into strategy_label_matrix_staging_v4; serialized per producer_run_id via shared advisory lock + FOR UPDATE row lock on staging run."
     },
     {
       "statement_key": "learning:write:0a86f96aafabf334",
@@ -24227,8 +24227,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Content-checked staging reference cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging reference rows."
     },
     {
       "statement_key": "learning:write:0db65616e1f63120",
@@ -24252,8 +24252,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Atomic cutover INSERT ... SELECT from staging tables into selection_reference_snapshots_v1 gated by NOT EXISTS (ready); serialized per producer_run_id via shared advisory lock + FOR UPDATE header locks."
     },
     {
       "statement_key": "learning:write:103b8234763ea77d",
@@ -24299,8 +24299,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Atomic cutover/relabel INSERT ... SELECT from staging tables into strategy_label_matrix_v4; serialized per producer_run_id via shared advisory lock + FOR UPDATE header locks."
     },
     {
       "statement_key": "learning:write:2034e4335ea9ac92",
@@ -24322,8 +24322,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Cutover/relabel promotion receipt UPDATE on selection_evidence_staging_runs_v1 gated by EXISTS (ready); serialized per producer_run_id via shared advisory lock + FOR UPDATE header row locks."
     },
     {
       "statement_key": "learning:write:2a31198018b0b999",
@@ -24345,8 +24345,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Content-checked staging matrix cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging matrix rows."
     },
     {
       "statement_key": "learning:write:385723c38a8bf2b6",
@@ -24389,8 +24389,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Atomic cutover/relabel DELETE on strategy_label_matrix_v4 gated by EXISTS (validatedAttempt); serialized per producer_run_id via shared advisory lock (with selectionReferenceRepair.ts 954-b4, strategyLabelMatrixRunSummary.ts 954-b5, strategyLearningCutoverContinuity.ts 954-b6) + standalone SELECT legacy_rowid ... ORDER BY legacy_rowid ASC FOR UPDATE row lock before DELETE."
     },
     {
       "statement_key": "learning:write:5316003d0106b7a9",
@@ -24411,8 +24411,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Content-checked staging matrix cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging matrix rows."
     },
     {
       "statement_key": "learning:write:58f5ab68d9e58908",
@@ -24434,8 +24434,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Content-checked staging reference cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging reference rows."
     },
     {
       "statement_key": "learning:write:59ce581eef6924c0",
@@ -24457,8 +24457,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Content-checked staging matrix cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging matrix rows."
     },
     {
       "statement_key": "learning:write:5d75199604edb336",
@@ -24479,8 +24479,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Content-checked staging reference cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging reference rows."
     },
     {
       "statement_key": "learning:write:5e58c00c63447b88",
@@ -24524,8 +24524,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Cutover/relabel promotion receipt UPDATE on selection_evidence_staging_runs_v1 gated by EXISTS (ready); serialized per producer_run_id via shared advisory lock + FOR UPDATE header row locks."
     },
     {
       "statement_key": "learning:write:68a5f4449211e1a1",
@@ -24546,8 +24546,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Atomic cutover/relabel DELETE on strategy_label_matrix_v4 gated by EXISTS (validatedAttempt); serialized per producer_run_id via shared advisory lock (with selectionReferenceRepair.ts 954-b4, strategyLabelMatrixRunSummary.ts 954-b5, strategyLearningCutoverContinuity.ts 954-b6) + standalone SELECT legacy_rowid ... ORDER BY legacy_rowid ASC FOR UPDATE row lock before DELETE."
     },
     {
       "statement_key": "learning:write:6963270978ccc508",
@@ -24591,8 +24591,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Content-checked staging matrix cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging matrix rows."
     },
     {
       "statement_key": "learning:write:7bd41ee08d56e700",
@@ -24636,8 +24636,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Atomic cutover INSERT ... SELECT ON CONFLICT DO UPDATE into strategy_label_matrix_runs_v4 WHERE status <> 'ready'; serialized per producer_run_id via shared advisory lock + FOR UPDATE header locks."
     },
     {
       "statement_key": "learning:write:a8de1d16cd5e1841",
@@ -24658,8 +24658,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Relabel cutover UPDATE on selection_reference_snapshots_v1 gated by EXISTS (validatedAttempt); serialized per producer_run_id via shared advisory lock + standalone SELECT legacy_rowid ... ORDER BY legacy_rowid ASC FOR UPDATE row lock before UPDATE."
     },
     {
       "statement_key": "learning:write:b69de55e0ac34c32",
@@ -24683,8 +24683,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Atomic cutover/relabel INSERT ... SELECT from staging tables into strategy_label_matrix_v4; serialized per producer_run_id via shared advisory lock + FOR UPDATE header locks."
     },
     {
       "statement_key": "learning:write:b823bab2ee2d1d5a",
@@ -24706,8 +24706,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Cross-table staging lease acquisition inspects strategy_label_matrix_runs_v4 ready state and existing staging status/updated_at; serialized per producer_run_id via 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header row locks."
     },
     {
       "statement_key": "learning:write:ba1752849c989250",
@@ -24728,8 +24728,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Atomic cutover DELETE on selection_reference_snapshots_v1 gated by EXISTS (validatedAttempt); serialized per producer_run_id via shared advisory lock + standalone SELECT legacy_rowid ... ORDER BY legacy_rowid ASC FOR UPDATE row lock before DELETE."
     },
     {
       "statement_key": "learning:write:bff0b6ef4fae9141",
@@ -24750,8 +24750,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Bulk staging matrix insert via jsonb_array_elements into strategy_label_matrix_staging_v4; serialized per producer_run_id via shared advisory lock + FOR UPDATE row lock on staging run."
     },
     {
       "statement_key": "learning:write:c397e6f87baceb0f",
@@ -24773,8 +24773,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Content-checked staging matrix cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging matrix rows."
     },
     {
       "statement_key": "learning:write:c3a97750587f208b",
@@ -24818,8 +24818,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Cross-table staging lease acquisition inspects strategy_label_matrix_runs_v4 ready state and existing staging status/updated_at; serialized per producer_run_id via 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header row locks."
     },
     {
       "statement_key": "learning:write:eced301b3ab74d3d",
@@ -24862,8 +24862,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Relabel cutover UPDATE on strategy_label_matrix_runs_v4 advancing labeler_version/payload_checksum/updated_at gated by EXISTS (validatedAttempt); serialized per producer_run_id via shared advisory lock + standalone SELECT producer_run_id ... FOR UPDATE row lock before UPDATE."
     },
     {
       "statement_key": "learning:write:f346ce16691452be",
@@ -24972,8 +24972,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Shared writer on selection_reference_snapshots_v1 (decision reconciliation) serialized per producer_run_id with persistSelectionEvidenceV4 / replaceSelectionEvidenceV4ForRelabel via learning:selection_evidence_run:<producer_run_id> advisory lock + single-row FOR UPDATE lock."
     },
     {
       "statement_key": "learning:read:3d0a172638ecbcad",
@@ -28981,8 +28981,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_rationale": "F4b cross-batch shared per-date writer on strategy_decision_log (2 UPDATE stmts: relabel json_patch + restore): MUST match PR #930 (954-b2, worker/src/lib/strategyLearning.ts) byte-for-byte via 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock + standalone SELECT decision_id ... ORDER BY decision_id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:f80592014a00f13a",
@@ -29157,8 +29157,8 @@
       "untranslatable_reason": "function_not_whitelisted",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_rationale": "F4b cross-batch shared per-date writer on strategy_decision_log (2 UPDATE stmts: relabel json_patch + restore): MUST match PR #930 (954-b2, worker/src/lib/strategyLearning.ts) byte-for-byte via 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock + standalone SELECT decision_id ... ORDER BY decision_id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:0f85cae7a4ee294a",
@@ -29179,8 +29179,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_rationale": "Shared per-date writer on strategy_evidence_rebuild_runs_v5 with strategyLearning.ts (954-b2); serialized under the same per-date learning:strategy_decision_grid_repair:<signal_date> advisory lock + standalone SELECT signal_date ... FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:ff5d9174a1881d2b",

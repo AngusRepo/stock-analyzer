@@ -751,7 +751,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // PAPER-EXEC-FILL-GAP E1/E3: one entry deadline and one set of quote ages from trading:config, read once per tick.
   const entryDeadlineMs = l4EntryDeadlineMs(today, cfg)
   const quoteMaxAgeMs = executionQuoteMaxAgeMs(cfg)
-  const sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = { boardLot: quoteMaxAgeMs.l5Board, oddLot: quoteMaxAgeMs.l5OddLot }
+  const sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = {
+    boardLot: quoteMaxAgeMs.l5Board,
+    oddLot: quoteMaxAgeMs.l5OddLot,
+    oddLotConnectionAlive: quoteMaxAgeMs.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+  }
   const minDepthLevelsCfg = l5MinDepthLevels(cfg)
   const secondWaitingDeadlineFill = l4SecondWaitingDeadlineFillEnabled(cfg)
   const swingEntryAssessor = paperSwingOwner
@@ -1943,6 +1948,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       const odd = (await batchGetExecutionOrderbooks([pending.symbol], {
         SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL, PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
         marketDataLotType: 'odd_lot',
+        oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
+        oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+        oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
       })).get(pending.symbol)
       const validated = !odd
         ? { quote: null, reason: 'no_book' as const }
@@ -2451,10 +2459,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         `limit=${limitPrice};max_buy=${or15PricePlan.maxBuyPrice}`)
       continue
     }
+    const executionLotType = currentOhlc.lotType ?? 'board_lot'
     const executionBook = (await batchGetExecutionOrderbooks([pending.symbol], {
       SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL,
       PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
-      marketDataLotType: currentOhlc.lotType ?? 'board_lot',
+      marketDataLotType: executionLotType,
+      ...(executionLotType === 'odd_lot'
+        ? {
+          oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
+          oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+          oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+        }
+        : {}),
     })).get(pending.symbol)
     if (!executionBook || executionBook.source !== 'shioaji') {
       recordActiveExecutionStatus(pending.symbol, 'quote_unavailable', 'execution_book_unavailable')

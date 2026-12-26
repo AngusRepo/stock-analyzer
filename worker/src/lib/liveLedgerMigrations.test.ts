@@ -109,9 +109,13 @@ for (const file of fs.readdirSync(path.join('domain-migrations', 'paper'))) {
   throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'deposit', 0, 'wei_manual', ev, 't'], /CHECK/)
   throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'cash_dividend', 0, 'broker_statement', ev, 't'], /CHECK/)
   throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'cash_dividend', -100, 'broker_statement', ev, 't'], /CHECK/)
+  throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'commission_rebate', 0, 'broker_statement', ev, 't'], /CHECK/)
+  throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'commission_rebate', -100, 'broker_statement', ev, 't'], /CHECK/)
+  throwsSql(db, flow, ['f0', 'live:sinopac:x', '2026-12-09', 'commission_rebate', 12.5, 'broker_statement', ev, 't'], /CHECK/)
   throwsSql(db, flow, ['f0', 'paper:1', '2026-12-09', 'deposit', 1, 'wei_manual', ev, 't'], /CHECK/)
   db.prepare(flow).run('f1', 'live:sinopac:x', '2026-12-09', 'deposit', 100000, 'wei_manual', ev, 't')
   db.prepare(flow).run('f2', 'live:sinopac:x', '2026-12-09', 'cash_dividend', 5000, 'broker_statement', ev, 't')
+  db.prepare(flow).run('f3', 'live:sinopac:x', '2026-12-09', 'commission_rebate', 350, 'broker_statement', ev, 't')
   throwsSql(db, 'UPDATE live_cash_flows_v1 SET amount=1', [], /immutable/)
   throwsSql(db, 'DELETE FROM live_cash_flows_v1', [], /immutable/)
 

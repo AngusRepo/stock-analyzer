@@ -25,11 +25,11 @@
   },
   "totals": {
     "domains": 7,
-    "total_tables": 361,
-    "single_writer_tables": 179,
+    "total_tables": 367,
+    "single_writer_tables": 183,
     "multi_writer_tables": 125,
     "trigger_only_tables": 1,
-    "unwritten_tables": 56
+    "unwritten_tables": 58
   },
   "domains": {
     "learning": {
@@ -117,11 +117,11 @@
       "owner_matrix_csv": "scripts/cloudsql/owner_matrix_research.csv"
     },
     "execution": {
-      "total_tables": 6,
-      "single_writer_tables": 3,
+      "total_tables": 12,
+      "single_writer_tables": 7,
       "multi_writer_tables": 3,
       "trigger_only_tables": 0,
-      "unwritten_tables": 0,
+      "unwritten_tables": 2,
       "multi_writer_pattern_counts": {
         "business(controller_client)+retention_only(worker_binding)": 3
       },

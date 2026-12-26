@@ -30,6 +30,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
@@ -59,7 +60,9 @@ UI_STATUS_READ_TIMEOUT_SECONDS = 3.0  # Bounded read for 20s UI polling (below W
 UI_STATUS_MAX_ATTEMPTS = 1  # Avoid D1 429 Retry-After sleeps piling up across 20s polls
 SUBMIT_READ_TIMEOUT_SECONDS = 1.5  # F2: 1 attempt, 1-2s total cap on order submission path
 ALERT_DEDUPE_WINDOW_SECONDS = 600.0  # Wei 12/25 AQ: once per 10 minutes per trading day per reason per side
-ALERT_HTTP_TIMEOUT_SECONDS = 2.0
+ALERT_HTTP_TIMEOUT_SECONDS = 2.0  # Hard total wall-clock timeout cap (not per-phase)
+ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS = 1.5  # Bounded gateway close() flush wait (1-2s max)
+ALERT_DISPATCH_QUEUE_MAXSIZE = 2048
 UNREADABLE_CONTROL_PREFIX = "live_submission_control_"
 TW = ZoneInfo("Asia/Taipei")
 
@@ -130,24 +133,211 @@ def build_unreadable_control_alert_payload(
     }
 
 
-def _send_discord_webhook(payload: dict[str, Any], *, env: Mapping[str, str] | None = None) -> bool:
+def _send_discord_webhook(
+    payload: dict[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+    total_timeout_seconds: float = ALERT_HTTP_TIMEOUT_SECONDS,
+    reason: str | None = None,
+    trading_date: str | None = None,
+    buy_count: int = 0,
+    sell_count: int = 0,
+) -> bool:
     values = env if env is not None else os.environ
     webhook_url = str(values.get("DISCORD_WEBHOOK_URL") or "").strip()
+    safe_reason = str(reason or "unknown")
+    safe_day = str(trading_date or "unknown")
+    buys = max(0, int(buy_count))
+    sells = max(0, int(sell_count))
     if not webhook_url:
-        logger.error("[LiveSubmissionControl] Discord alert not sent: DISCORD_WEBHOOK_URL is not configured")
+        logger.error(
+            "[LiveSubmissionControl] Discord alert not sent: DISCORD_WEBHOOK_URL is not configured "
+            "(reason=%s, trading_date=%s, buys=%d, sells=%d)",
+            safe_reason,
+            safe_day,
+            buys,
+            sells,
+        )
         return False
     if httpx is None:
-        logger.error("[LiveSubmissionControl] Discord alert not sent: httpx is unavailable")
+        logger.error(
+            "[LiveSubmissionControl] Discord alert not sent: httpx is unavailable "
+            "(reason=%s, trading_date=%s, buys=%d, sells=%d)",
+            safe_reason,
+            safe_day,
+            buys,
+            sells,
+        )
         return False
-    try:
-        resp = httpx.post(webhook_url, json=payload, timeout=ALERT_HTTP_TIMEOUT_SECONDS)
-        if 200 <= int(resp.status_code) < 300:
+
+    cap = max(0.05, float(total_timeout_seconds))
+    deadline = time.monotonic() + cap
+    done = threading.Event()
+    cancelled = threading.Event()
+    outcome: dict[str, Any] = {"ok": False, "status_code": None, "error": None}
+
+    def _run() -> None:
+        try:
+            if hasattr(httpx, "Client"):
+                timeout = httpx.Timeout(connect=cap, read=cap, write=cap, pool=cap)
+                with httpx.Client(timeout=timeout) as client:
+                    with client.stream("POST", webhook_url, json=payload) as resp:
+                        if cancelled.is_set() or time.monotonic() >= deadline:
+                            outcome["error"] = "TimeoutError"
+                            return
+                        status_code = int(resp.status_code)
+                        outcome["status_code"] = status_code
+                        for _chunk in resp.iter_bytes():
+                            if cancelled.is_set() or time.monotonic() >= deadline:
+                                outcome["error"] = "TimeoutError"
+                                return
+                        outcome["ok"] = 200 <= status_code < 300
+            else:
+                resp = httpx.post(webhook_url, json=payload, timeout=cap)
+                if cancelled.is_set() or time.monotonic() >= deadline:
+                    outcome["error"] = "TimeoutError"
+                    return
+                status_code = int(resp.status_code)
+                outcome["status_code"] = status_code
+                outcome["ok"] = 200 <= status_code < 300
+        except Exception as exc:
+            outcome["error"] = exc.__class__.__name__
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_run, name="discord-alert-http", daemon=True)
+    worker.start()
+    remaining = max(0.0, deadline - time.monotonic())
+    if not done.wait(timeout=remaining):
+        cancelled.set()
+        logger.error(
+            "[LiveSubmissionControl] Discord alert timed out after %.2fs "
+            "(reason=%s, trading_date=%s, buys=%d, sells=%d)",
+            cap,
+            safe_reason,
+            safe_day,
+            buys,
+            sells,
+        )
+        return False
+    if outcome["ok"]:
+        return True
+    if outcome["error"] is not None:
+        logger.error(
+            "[LiveSubmissionControl] Discord alert send failed: %s "
+            "(reason=%s, trading_date=%s, buys=%d, sells=%d)",
+            outcome["error"],
+            safe_reason,
+            safe_day,
+            buys,
+            sells,
+        )
+        return False
+    logger.error(
+        "[LiveSubmissionControl] Discord webhook returned HTTP %s "
+        "(reason=%s, trading_date=%s, buys=%d, sells=%d)",
+        outcome["status_code"],
+        safe_reason,
+        safe_day,
+        buys,
+        sells,
+    )
+    return False
+
+
+class AsyncSubmissionControlAlertDispatcher:
+    """Dedicated background thread dispatcher for non-blocking gateway Discord alerts.
+
+    CR r3 F1:
+    - Gateway order submission paths (`submit_leg` / `run_finlab_live_submit`) only
+      enqueue alerts without waiting on Discord HTTP while holding locks.
+    - Single FIFO worker preserves dedup ordering, count accumulation, and failure
+      restoration semantics inside `SubmissionControlAlerter`.
+    - `close(timeout=...)` drains remaining queued alerts with a bounded 1-2s cap.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_queue: int = ALERT_DISPATCH_QUEUE_MAXSIZE,
+        flush_timeout_seconds: float = ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS,
+    ) -> None:
+        self._max_queue = max(16, int(max_queue))
+        self._flush_timeout_seconds = max(0.1, min(float(flush_timeout_seconds), 2.0))
+        self._cond = threading.Condition()
+        self._pending: deque[Callable[[], Any]] = deque()
+        self._thread: threading.Thread | None = None
+        self._closed = False
+        self._close_deadline: float | None = None
+        self._dropped = 0
+
+    def _ensure_worker_locked(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(
+                target=self._worker_loop,
+                name="submission-control-alerter",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending and not self._closed:
+                    self._cond.wait(timeout=0.5)
+                if not self._pending and self._closed:
+                    return
+                if self._closed and self._close_deadline is not None and time.monotonic() >= self._close_deadline:
+                    return
+                task = self._pending.popleft()
+            try:
+                task()
+            except Exception:
+                logger.exception("[LiveSubmissionControl] async alert dispatch task failed")
+
+    def enqueue(self, task: Callable[[], Any]) -> bool:
+        with self._cond:
+            if self._closed:
+                return False
+            if len(self._pending) >= self._max_queue:
+                self._dropped += 1
+                return False
+            self._ensure_worker_locked()
+            self._pending.append(task)
+            self._cond.notify()
             return True
-        logger.error("[LiveSubmissionControl] Discord webhook returned HTTP %s", resp.status_code)
-        return False
-    except Exception as exc:
-        logger.error("[LiveSubmissionControl] Discord alert send failed: %s", exc.__class__.__name__)
-        return False
+
+    def flush(self, timeout: float | None = None) -> bool:
+        wait_seconds = self._flush_timeout_seconds if timeout is None else max(0.0, float(timeout))
+        done = threading.Event()
+        with self._cond:
+            if self._thread is None or not self._thread.is_alive():
+                return len(self._pending) == 0
+            self._pending.append(done.set)
+            self._cond.notify()
+        return done.wait(timeout=wait_seconds)
+
+    def close(self, timeout: float | None = None) -> bool:
+        wait_seconds = self._flush_timeout_seconds if timeout is None else max(0.0, min(float(timeout), 2.0))
+        deadline = time.monotonic() + wait_seconds
+        with self._cond:
+            self._closed = True
+            self._close_deadline = deadline
+            thread = self._thread
+            self._cond.notify_all()
+        if thread is None:
+            return True
+        remaining = max(0.0, deadline - time.monotonic())
+        thread.join(timeout=remaining)
+        return not thread.is_alive()
+
+    def pending_count(self) -> int:
+        with self._cond:
+            return len(self._pending)
+
+    def worker_alive(self) -> bool:
+        with self._cond:
+            return bool(self._thread and self._thread.is_alive())
 
 
 class SubmissionControlAlerter:
@@ -225,13 +415,26 @@ class SubmissionControlAlerter:
                 channels_to_reserve.append(other_key)
 
             if not channels_to_reserve:
-                return False
+                suppressed_buys, suppressed_sells = total_buys, total_sells
+                should_emit = False
+            else:
+                # Atomically drain accumulated counts and reserve dedup slots before I/O.
+                emit_buys, emit_sells = self._pending_counts.pop(reason_key, (0, 0))
+                previous_stamps = {key: self._last_sent.get(key) for key in channels_to_reserve}
+                for key in channels_to_reserve:
+                    self._last_sent[key] = current
+                should_emit = True
 
-            # Atomically drain accumulated counts and reserve dedup slots before I/O.
-            emit_buys, emit_sells = self._pending_counts.pop(reason_key, (0, 0))
-            previous_stamps = {key: self._last_sent.get(key) for key in channels_to_reserve}
-            for key in channels_to_reserve:
-                self._last_sent[key] = current
+        if not should_emit:
+            logger.warning(
+                "[LiveSubmissionControl] Discord alert suppressed by 10m dedup window "
+                "(reason=%s, trading_date=%s, suppressed_buys=%d, suppressed_sells=%d)",
+                normalized_reason,
+                day,
+                suppressed_buys,
+                suppressed_sells,
+            )
+            return False
 
         payload = build_unreadable_control_alert_payload(
             reason=normalized_reason,
@@ -253,9 +456,23 @@ class SubmissionControlAlerter:
                         emit_sells,
                     )
             else:
-                sent = _send_discord_webhook(payload, env=env if env is not None else self._env)
+                sent = _send_discord_webhook(
+                    payload,
+                    env=env if env is not None else self._env,
+                    reason=normalized_reason,
+                    trading_date=day,
+                    buy_count=emit_buys,
+                    sell_count=emit_sells,
+                )
         except Exception as exc:
-            logger.error("[LiveSubmissionControl] Discord alert sender failed: %s", exc.__class__.__name__)
+            logger.error(
+                "[LiveSubmissionControl] Discord alert sender failed: %s (reason=%s, trading_date=%s, buys=%d, sells=%d)",
+                exc.__class__.__name__,
+                normalized_reason,
+                day,
+                emit_buys,
+                emit_sells,
+            )
             sent = False
 
         if not sent:
@@ -464,6 +681,7 @@ class D1SubmissionControl:
         sell_count: int = 0,
         side: str | None = None,
         trading_date: str | None = None,
+        now: datetime | None = None,
     ) -> bool:
         """Emit a deduplicated Discord alert when an unreadable control record blocked orders."""
         if unreadable_control_reason(closed_reason) is None:
@@ -474,7 +692,7 @@ class D1SubmissionControl:
             sell_count=sell_count,
             side=side,
             trading_date=trading_date,
-            now=self._now(),
+            now=now if now is not None else self._now(),
             env=self._env,
         )
 

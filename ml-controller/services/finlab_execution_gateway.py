@@ -18,6 +18,8 @@ from typing import Any, Callable, Mapping
 from services.broker_execution_contract import parse_time
 from services.broker_execution_repository import BrokerExecutionRepository
 from services.execution_submission_control import (
+    ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS,
+    AsyncSubmissionControlAlertDispatcher,
     D1SubmissionControl,
     notify_control_unreadable_blocked,
     unreadable_control_reason,
@@ -93,6 +95,9 @@ class PersistentFinlabExecutionGateway:
         self._events: queue.Queue[tuple[str, dict[str, Any], str]] = queue.Queue(maxsize=size)
         self._event_thread: threading.Thread | None = None
         self._reconcile_thread: threading.Thread | None = None
+        self._alert_dispatcher = AsyncSubmissionControlAlertDispatcher(
+            flush_timeout_seconds=ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS,
+        )
 
     def _runtime_guard(self) -> None:
         if str(self.env.get("LIVE_EXECUTION_GATEWAY_MODE") or "") != "persistent_singleton":
@@ -313,6 +318,46 @@ class PersistentFinlabExecutionGateway:
             raise BrokerOrderRejected("broker_order_rejected")
         return str(_field(status, "id", "") or _field(_field(trade, "order", {}), "id", ""))
 
+    def _dispatch_unreadable_block_alert(
+        self,
+        reason: str,
+        *,
+        side: str | None = None,
+        buy_count: int = 0,
+        sell_count: int = 0,
+        trading_date: str | None = None,
+        occurred_at: datetime | None = None,
+    ) -> None:
+        notifier = getattr(self.submission_control, "notify_blocked_if_unreadable", None)
+        if callable(notifier):
+            try:
+                notifier(
+                    reason,
+                    buy_count=buy_count,
+                    sell_count=sell_count,
+                    side=side,
+                    trading_date=trading_date,
+                    now=occurred_at,
+                )
+            except TypeError:
+                notifier(
+                    reason,
+                    buy_count=buy_count,
+                    sell_count=sell_count,
+                    side=side,
+                    trading_date=trading_date,
+                )
+        else:
+            notify_control_unreadable_blocked(
+                reason=reason,
+                buy_count=buy_count,
+                sell_count=sell_count,
+                side=side,
+                trading_date=trading_date,
+                now=occurred_at if occurred_at is not None else self._now(),
+                env=self.env,
+            )
+
     def _notify_unreadable_block(
         self,
         reason: str,
@@ -324,19 +369,29 @@ class PersistentFinlabExecutionGateway:
     ) -> None:
         if unreadable_control_reason(reason) is None:
             return
-        notifier = getattr(self.submission_control, "notify_blocked_if_unreadable", None)
-        if callable(notifier):
-            notifier(reason, buy_count=buy_count, sell_count=sell_count, side=side, trading_date=trading_date)
-        else:
-            notify_control_unreadable_blocked(
-                reason=reason,
+        occurred_at = self._now()
+        enqueued = self._alert_dispatcher.enqueue(
+            lambda: self._dispatch_unreadable_block_alert(
+                reason,
+                side=side,
                 buy_count=buy_count,
                 sell_count=sell_count,
-                side=side,
                 trading_date=trading_date,
-                now=self._now(),
-                env=self.env,
+                occurred_at=occurred_at,
             )
+        )
+        if not enqueued:
+            logger.warning(
+                "[ExecutionGateway] async alert queue unavailable or full (reason=%s, side=%s, buys=%d, sells=%d)",
+                unreadable_control_reason(reason),
+                side or "unknown",
+                max(0, int(buy_count)),
+                max(0, int(sell_count)),
+            )
+
+    def flush_alerts(self, timeout: float = ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS) -> bool:
+        """Wait up to ``timeout`` seconds for queued unreadable-control alerts to finish dispatching."""
+        return self._alert_dispatcher.flush(timeout=timeout)
 
     def assert_live_submission_allowed(
         self,
@@ -524,3 +579,4 @@ class PersistentFinlabExecutionGateway:
             self._account = None
             self._started = False
             self._connected = False
+        self._alert_dispatcher.close(timeout=ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS)

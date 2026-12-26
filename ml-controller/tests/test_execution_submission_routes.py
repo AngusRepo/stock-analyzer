@@ -41,9 +41,12 @@ def test_pause_route_needs_no_approval_and_lost_write_is_unconfirmed(monkeypatch
     req = finlab.FinLabPaperReturnRequest(request_id="r1", actor="admin:1", reason="return")
     assert finlab.return_to_paper_route(req)["status"] == "live_submission_paused"
     assert control.calls == [("pause", {"request_id": "r1", "actor": "admin:1", "reason": "return"})]
-    _use(monkeypatch, FakeControl(fail=TimeoutError("d1")))
+    failed_control = FakeControl(fail=TimeoutError("d1"))
+    _use(monkeypatch, failed_control)
     result = finlab.return_to_paper_route(req)
     assert result["pause_confirmed"] is False and result["status"] == "live_submission_paused"
+    # Fallback state read on pause error must use the same fast-fail bounded timeout/attempts as submission-state.
+    assert failed_control.calls[-1] == ("state", {"timeout": 3.0, "max_attempts": 1})
 
 
 def test_resume_route_maps_conflicts_to_409_and_forwards_every_approval_field(monkeypatch):

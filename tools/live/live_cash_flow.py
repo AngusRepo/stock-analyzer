@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Card #963 W2: Live external cash-flow CLI (dry-run by default; --apply writes).
+"""Card #963 W2 / CR r1 F3: Live cash-flow & cash-dividend CLI (dry-run by default; --apply writes).
 
 Operator: M1-c (every write requires Wei go).
 Fields follow docs/live/LIVE_LEDGER_RUNBOOK.md §2:
   - flow_id         (1..128 chars, unique; idempotent on exact match, conflict on mismatch)
   - account_scope   (live:sinopac:<64-hex>)
-  - flow_date       (YYYY-MM-DD, actual broker posting date; already-closed dates are rejected)
-  - kind            (deposit | withdrawal)
-  - amount          (whole-NT$ integer; >0 for deposit, <0 for withdrawal)
+  - flow_date       (YYYY-MM-DD, actual broker posting date; already-closed dates rejected for deposit/withdrawal)
+  - kind            (deposit | withdrawal | cash_dividend)
+  - amount          (whole-NT$ integer; >0 for deposit/cash_dividend, <0 for withdrawal)
   - source          (wei_manual | broker_statement)
   - evidence_sha256 (64-hex SHA-256 of broker statement / transfer receipt; or --evidence-file)
 
-Backends:
-  - Default: execution D1 (via DomainD1Client(D1DataDomain.EXECUTION))
-  - --pg-dsn <dsn> (or CLOUDSQL_EXECUTION_PG_DSN): PostgreSQL 16 with W5 pg_advisory_xact_lock
-    keyed on account_scope and 5s lock_timeout
+Backends (explicit --target required unless --sqlite-path is provided):
+  - --target d1: execution D1 (via DomainD1Client(D1DataDomain.EXECUTION)); never auto-switches to PG
+  - --target pg: PostgreSQL 16 with W5 pg_advisory_xact_lock keyed on account_scope and 5s lock_timeout
+    (reads --pg-dsn or CLOUDSQL_EXECUTION_PG_DSN)
   - --sqlite-path <path>: local SQLite file (offline tests / dry-run rehearsals)
 """
 
@@ -36,6 +36,8 @@ if str(ML_CONTROLLER_DIR) not in sys.path:
     sys.path.insert(0, str(ML_CONTROLLER_DIR))
 
 from services.live_ledger import (  # noqa: E402
+    CASH_FLOW_KINDS,
+    EXTERNAL_CASH_FLOW_KINDS,
     LIVE_LEDGER_LOCK_TIMEOUT,
     LiveLedger,
     PgLiveLedger,
@@ -69,7 +71,7 @@ def _validate_inputs(
     scope = _scope(account_scope)
     clean_date = _iso_day(flow_date, "flow_date")
     clean_kind = str(kind or "").strip()
-    if clean_kind not in {"deposit", "withdrawal"}:
+    if clean_kind not in CASH_FLOW_KINDS:
         raise ValueError("live_cash_flow_sign_invalid")
     if isinstance(amount, bool):
         raise ValueError("live_cash_flow_amount_not_whole_twd")
@@ -82,7 +84,12 @@ def _validate_inputs(
         parsed_amount = float(amount)
         if not parsed_amount.is_integer():
             raise ValueError("live_cash_flow_amount_not_whole_twd")
-    if parsed_amount == 0 or (clean_kind == "deposit") != (parsed_amount > 0):
+    valid_sign = (
+        (clean_kind == "deposit" and parsed_amount > 0)
+        or (clean_kind == "withdrawal" and parsed_amount < 0)
+        or (clean_kind == "cash_dividend" and parsed_amount > 0)
+    )
+    if not valid_sign:
         raise ValueError("live_cash_flow_sign_invalid")
     clean_source = str(source or "").strip()
     clean_sha = str(evidence_sha256 or "").strip().lower()
@@ -101,11 +108,14 @@ def _validate_inputs(
 
 def _open_ledger(
     *,
+    target: str | None = None,
     sqlite_path: str | None = None,
     pg_dsn: str | None = None,
     pg_schema: str | None = "execution",
 ) -> tuple[Any, Any]:
     if sqlite_path:
+        if target and target != "sqlite":
+            raise ValueError("live_cash_flow_target_conflict")
         conn = sqlite3.connect(sqlite_path)
         conn.row_factory = sqlite3.Row
 
@@ -119,8 +129,14 @@ def _open_ledger(
 
         return LiveLedger(query=query, execute=execute), conn
 
-    resolved_dsn = (pg_dsn or os.environ.get("CLOUDSQL_EXECUTION_PG_DSN") or "").strip()
-    if resolved_dsn:
+    resolved_target = str(target or "").strip().lower()
+    if resolved_target not in {"d1", "pg"}:
+        raise ValueError("live_cash_flow_target_required")
+
+    if resolved_target == "pg":
+        resolved_dsn = (pg_dsn or os.environ.get("CLOUDSQL_EXECUTION_PG_DSN") or "").strip()
+        if not resolved_dsn:
+            raise ValueError("live_cash_flow_pg_dsn_required")
         import psycopg
 
         return (
@@ -132,6 +148,7 @@ def _open_ledger(
             None,
         )
 
+    # Explicit --target d1: NEVER implicitly switch to PG even when CLOUDSQL_EXECUTION_PG_DSN is set.
     return LiveLedger(), None
 
 
@@ -140,7 +157,11 @@ def _dry_run_check(ledger: Any, validated: dict[str, Any]) -> dict[str, Any]:
     flow_date = validated["flow_date"]
     latest = ledger.previous_snapshot(scope, "9999-12-31")
     latest_closed_date = str(latest["business_date"]) if latest is not None else None
-    if latest_closed_date is not None and latest_closed_date >= flow_date:
+    if (
+        validated["kind"] in EXTERNAL_CASH_FLOW_KINDS
+        and latest_closed_date is not None
+        and latest_closed_date >= flow_date
+    ):
         return {
             "ok": False,
             "mode": "dry_run",
@@ -192,14 +213,20 @@ def run_cli(argv: Sequence[str] | None = None, *, ledger: Any = None) -> tuple[i
     parser.add_argument("--flow-id", required=True, help="Unique flow ID (1..128 chars)")
     parser.add_argument("--account-scope", required=True, help="live:sinopac:<64-hex>")
     parser.add_argument("--flow-date", required=True, help="Actual posting date (YYYY-MM-DD)")
-    parser.add_argument("--kind", required=True, choices=["deposit", "withdrawal"])
-    parser.add_argument("--amount", required=True, help="Whole NT$ integer (>0 deposit, <0 withdrawal)")
+    parser.add_argument("--kind", required=True, choices=["deposit", "withdrawal", "cash_dividend"])
+    parser.add_argument("--amount", required=True, help="Whole NT$ integer (>0 deposit/cash_dividend, <0 withdrawal)")
     parser.add_argument("--source", required=True, choices=["wei_manual", "broker_statement"])
     parser.add_argument("--evidence-sha256", default="", help="64-hex SHA-256 of receipt/statement")
     parser.add_argument("--evidence-file", default="", help="Optional local file to hash as evidence_sha256")
     parser.add_argument("--apply", action="store_true", help="Write to ledger (default is dry-run check only)")
+    parser.add_argument(
+        "--target",
+        choices=["d1", "pg"],
+        default="",
+        help="Explicit backend target (d1 or pg); required unless --sqlite-path is set",
+    )
     parser.add_argument("--sqlite-path", default="", help="Optional local SQLite DB path (offline testing)")
-    parser.add_argument("--pg-dsn", default="", help="Optional PostgreSQL DSN (uses W5 advisory lock)")
+    parser.add_argument("--pg-dsn", default="", help="Optional PostgreSQL DSN (requires --target pg)")
     parser.add_argument("--pg-schema", default="execution", help="PostgreSQL schema name (default: execution)")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -236,6 +263,7 @@ def run_cli(argv: Sequence[str] | None = None, *, ledger: Any = None) -> tuple[i
         active_ledger = ledger
         if active_ledger is None:
             active_ledger, close_conn = _open_ledger(
+                target=args.target or None,
                 sqlite_path=args.sqlite_path or None,
                 pg_dsn=args.pg_dsn or None,
                 pg_schema=args.pg_schema or None,

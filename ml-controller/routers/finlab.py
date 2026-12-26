@@ -1371,6 +1371,7 @@ def submission_state_route() -> dict:
         state["drawdown_pause"] = get_live_ledger_status()
     except Exception:
         state["drawdown_pause"] = {
+            "status": "unreadable",
             "enabled": False,
             "buy_paused": False,
             "reason": "live_ledger_status_unavailable",

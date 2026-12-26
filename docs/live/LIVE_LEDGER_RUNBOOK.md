@@ -15,7 +15,7 @@
 |---|---|
 | `flow_id` | 自己取的唯一編號，最長 128 字。同一個編號重送，內容一樣就是同一筆（冪等）；內容不一樣會被拒絕（`live_cash_flow_conflict`）。 |
 | `flow_date` | `YYYY-MM-DD`，券商實際入帳日。 |
-| `kind`／`amount` | 入金是 `deposit`、正數；出金是 `withdrawal`、負數。單位是新台幣**整數元**，不可以是 0 或有小數。 |
+| `kind`／`amount` | 入金是 `deposit`、正數；出金是 `withdrawal`、負數；現金股利是 `cash_dividend`、正數（不計入 `net_external_flow`，計入報酬與現金對帳）。單位是新台幣**整數元**，不可以是 0 或有小數。 |
 | `source` | `wei_manual` 或 `broker_statement`。 |
 | `evidence_sha256` | 對帳單或轉帳憑證檔案的 sha256（64 位 hex）。原始檔自己保存，不放進 repo。 |
 
@@ -43,17 +43,23 @@ snapshot 寫入時會檢查下面幾件事，任何一件不成立就不寫入�
   - 實盤尚未啟用（`mode='paper'` 且未開試單，或尚無任何實盤委託與歷史 snapshot）時回 `not_started`，不寫、不告警。試單期間自第一筆試單委託日起即開始記錄。
   - 同日重跑：既有紀錄驗證通過且內容相同則冪等不重寫；內容不同回報 `live_snapshot_conflict`，絕不覆蓋。
   - 失敗重試至 TW `21:00`：仍失敗時發送 Discord 告警，列明缺報價標的代號或失敗檢查碼（不含帳號或餘額）。
-- **出入金 CLI（W2）**：`tools/live/live_cash_flow.py`（預設 dry-run 只印檢查結果，加 `--apply` 才寫入；執行者 M1-c，每筆須 Wei go）。
+- **出入金與現金股利 CLI（W2）**：`tools/live/live_cash_flow.py`（預設 dry-run 只印檢查結果，加 `--apply` 才寫入；必須明確指定 `--target d1` 或 `--target pg`，不會因環境變數 `CLOUDSQL_EXECUTION_PG_DSN` 存在而隱式切換 PG；執行者 M1-c，每筆須 Wei go）。
   ```sh
-  # Dry-run 檢查（不寫入）
+  # Dry-run 檢查（不寫入；指定 --target d1 或 --target pg）
   python3 tools/live/live_cash_flow.py \
-    --flow-id dep-20270115-01 --account-scope live:sinopac:<64-hex> \
+    --target d1 --flow-id dep-20270115-01 --account-scope live:sinopac:<64-hex> \
     --flow-date 2027-01-15 --kind deposit --amount 100000 \
     --source wei_manual --evidence-sha256 <64-hex>
-  # 確認無誤並獲 Wei go 後加 --apply 寫入（已關帳日期一律拒絕 live_cash_flow_date_already_closed）
+  # 現金股利入帳補記（不算出入金、計入報酬與現金對帳）
+  python3 tools/live/live_cash_flow.py \
+    --target d1 --flow-id div-2330-20270715 --account-scope live:sinopac:<64-hex> \
+    --flow-date 2027-07-15 --kind cash_dividend --amount 2500 \
+    --source broker_statement --evidence-sha256 <64-hex> --apply
+  # 確認無誤並獲 Wei go 後加 --apply 寫入（deposit/withdrawal 已關帳日期一律拒絕 live_cash_flow_date_already_closed）
   ```
-- **現金對帳告警（W3）**：每次關帳前比對今日券商現金與 `昨日現金 + 今日成交淨額 + (昨日未交割 - 今日未交割) + 已記錄出入金`。
-  - 容許差額僅涵蓋台股整數手續費與交易稅捨入（公式來源：`worker/src/lib/paperTradeMath.ts` `tw-equity-per-leg-floor-v1` 與證交稅無條件捨去；0 筆成交日容許差額嚴格為 `0` 元）。超過即**不關帳**並發 Discord 告警（`live_ledger_cash_reconciliation_mismatch`）。
-  - 股利入帳、除權息日分開列原因（`live_ledger_cash_reconciliation_dividend_event`／`live_ledger_cash_reconciliation_ex_rights_event`／`live_ledger_corporate_action_*`），不併入出入金，也不靜默放過。
-- **PG 同時寫入鎖（W5）**：PG 路徑（`PgLiveLedger`）在 `READ COMMITTED` transaction 第一步即設定 `SET LOCAL lock_timeout = '5s'` 並呼叫 `SELECT pg_advisory_xact_lock(key(account_scope))`，確保寫淨值與記出入金完全序列化（清冊見 `scripts/cloudsql/execution_live_ledger_sql_inventory.json`）。
+- **現金對帳告警（W3）**：每次關帳前比對今日券商現金與 `昨日現金 + (上一筆後至今日)成交淨額 + (昨日未交割 - 今日未交割) + 已記錄出入金 + 已記錄現金股利`；首日（尚無上一筆 snapshot）亦會比對當日成交淨額與券商未交割清單，若券商未交割尚未更新則先不關帳，30 分鐘後重試。
+  - 容許差額僅涵蓋台股整數手續費與交易稅捨入（公式來源：`worker/src/lib/paperTradeMath.ts` 手續費 `tw-equity-per-leg-floor-v1` 逐筆無條件捨去，證交稅 `calcTax` 以 `Math.round` 四捨五入；0 筆成交日容許差額嚴格為 `0` 元）。超過即**不關帳**並發 Discord 告警（`live_ledger_cash_reconciliation_mismatch`）。
+  - 公司行為資料由 `market:corporate_actions:v1:<date>` 讀取；讀不到時回報 `live_ledger_corporate_actions_unavailable`（絕不靜默當成空事件）。股利入帳未補記前不關帳（`live_ledger_cash_reconciliation_dividend_event`）；透過 `--kind cash_dividend` 補記且金額對齊後即可關帳並保留股利事件原因，報酬計入股利且 `net_external_flow = 0`。除權息日另列原因（`live_ledger_corporate_action_ex_rights_review_required`）。
+- **回撤停買啟用前置條件（W4）**：`trading:live_config.pause.enabled=true` **絕不可在第一筆每日 snapshot 寫入之前開啟**；否則會形成死鎖（尚無上一日 snapshot → 全面擋新買單 → 無實盤委託 → 永遠不會產生第一筆 snapshot）。須待首筆每日 snapshot 關帳完成並由 Wei 核准暫停線數字後，才可啟用 `pause.enabled=true`。
+- **PG 同時寫入鎖（W5）**：PG 路徑（`PgLiveLedger`）在 `READ COMMITTED` transaction 第一步即設定 `SET LOCAL lock_timeout = '5s'` 並呼叫 `SELECT pg_advisory_xact_lock(key(account_scope))`，確保寫淨值與記出入金／現金股利完全序列化（清冊見 `scripts/cloudsql/execution_live_ledger_sql_inventory.json`）。
 - migration 0005–0009 尚未套用到 prod execution D1；上線後由 M1-c 依序套用並驗證首日讀回。

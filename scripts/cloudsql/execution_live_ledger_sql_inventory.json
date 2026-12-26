@@ -64,7 +64,20 @@
         "live_cash_flows_v1"
       ],
       "lock": "read_only",
-      "rationale": "Read-only flow aggregation; final write re-verifies SUM under pg_advisory_xact_lock(account_scope)."
+      "rationale": "Read-only external flow aggregation (deposit/withdrawal only); final write re-verifies SUM under pg_advisory_xact_lock(account_scope)."
+    },
+    {
+      "id": "execution.live_cash_flows_v1.select_cash_dividends",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.cash_dividends_total",
+      "table": "live_cash_flows_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_cash_flows_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only cash_dividend aggregation for cash reconciliation; excluded from net_external_flow so TWR treats dividends as portfolio return."
     },
     {
       "id": "execution.live_daily_snapshots_v1.select_previous",

@@ -43,6 +43,7 @@ from services.live_config import (
 )
 from services.live_intake_alerts import compute_order_telemetry
 from services.live_ledger import (
+    PAUSE_CHECK_TIMEOUT_SECONDS,
     account_holdings,
     account_nav,
     evaluate_live_drawdown_pause,
@@ -1433,6 +1434,24 @@ def run_live_intake(
             return "outside_continuous_session_at_send"
         return None
 
+    # CR r1 F5: Evaluate drawdown buy-pause ONCE per pass (bounded 1.5s timeout) and share
+    # across all buys in this pass so buys never repeatedly wait on D1 or stall sells.
+    pass_pause_cache: dict[str, dict[str, Any]] = {}
+
+    def read_drawdown_pause(account_scope: str | None, current_nav: float | None) -> dict[str, Any]:
+        if "result" not in pass_pause_cache:
+            pass_pause_cache["result"] = evaluate_live_drawdown_pause(
+                live_config=live_config,
+                ledger=live_ledger,
+                today=today,
+                side="buy",
+                is_holiday=is_holiday or (lambda _day: False),
+                account_scope=account_scope,
+                current_nav=current_nav,
+                total_timeout_seconds=PAUSE_CHECK_TIMEOUT_SECONDS,
+            )
+        return pass_pause_cache["result"]
+
     ctx = {"market": market, "repository": repository, "relay": relay, "today": today, "account": account,
            "summary": summary, "hold_reason": hold_reason, "reserved_split": reserved_split,
            "fees": fees, "read_control": read_control, "read_clock": read_clock,
@@ -1442,7 +1461,8 @@ def run_live_intake(
            "paper_orders": paper_orders, "emit": emit, "trial_mode": trial_mode, "env": env or {},
            "trial_authorization_loader": trial_authorization_loader,
            "dispatch_degraded_alert": dispatch_degraded_alert,
-           "live_config": live_config, "live_ledger": live_ledger, "is_holiday": is_holiday}
+           "live_config": live_config, "live_ledger": live_ledger, "is_holiday": is_holiday,
+           "read_drawdown_pause": read_drawdown_pause}
 
     if open_ and can_release and not close_pass and control.get("last_pause_at") is not None:
         _liquidation_topups(
@@ -2455,7 +2475,8 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
           dispatch_degraded_alert: Callable[..., None] | None = None,
           live_config: Mapping[str, Any] | None = None,
           live_ledger: Any = None,
-          is_holiday: Callable[[str], bool] | None = None) -> None:
+          is_holiday: Callable[[str], bool] | None = None,
+          read_drawdown_pause: Callable[[str | None, float | None], Mapping[str, Any]] | None = None) -> None:
     ref, expected, symbol = row["paper_order_ref"], row["status"], str(row["symbol"])
     conversion = json.loads(row["conversion_json"])
     converted = shares = int(row["live_shares"])
@@ -2601,18 +2622,23 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                 {"day": today, "paper_order_ref": ref, "symbol": symbol, "shares": shares},
             )
             return _hold(ref, summary, trial_err)
-    # Card #963 W4: Buy-pause check at the exact same pre-buy gate as Card #926 trial authorization.
-    # Sells & stop-losses (side == 'sell') are NEVER blocked by this check.
+    # Card #963 W4 + CR r1 F5: Buy-pause check uses the per-pass cached bounded evaluation
+    # (1 attempt, 1.5s cap) so buys never stall sells. Sells & stop-losses NEVER enter this check.
     if row["side"] == "buy" and isinstance(live_config, Mapping) and (live_config.get("pause") or {}).get("enabled") is True:
-        pause_eval = evaluate_live_drawdown_pause(
-            live_config=live_config,
-            ledger=live_ledger,
-            today=today,
-            side="buy",
-            is_holiday=is_holiday or (lambda _day: False),
-            account_scope=str((account.observation or {}).get("account_scope") or "") or None,
-            current_nav=account.nav,
-        )
+        pause_scope = str((account.observation or {}).get("account_scope") or "") or None
+        if read_drawdown_pause is not None:
+            pause_eval = read_drawdown_pause(pause_scope, account.nav)
+        else:
+            pause_eval = evaluate_live_drawdown_pause(
+                live_config=live_config,
+                ledger=live_ledger,
+                today=today,
+                side="buy",
+                is_holiday=is_holiday or (lambda _day: False),
+                account_scope=pause_scope,
+                current_nav=account.nav,
+                total_timeout_seconds=PAUSE_CHECK_TIMEOUT_SECONDS,
+            )
         if not pause_eval["allowed"]:
             return _block(
                 repository,

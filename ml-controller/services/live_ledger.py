@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import re
+import threading
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
@@ -33,9 +34,32 @@ EXTERNAL_CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal"})
 CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal", "cash_dividend", "commission_rebate"})
 LIVE_LEDGER_LOCK_TIMEOUT = "5s"
 LIVE_LEDGER_ADVISORY_LOCK_NAMESPACE = "execution:live_ledger"
+PAUSE_CHECK_TIMEOUT_SECONDS = 1.5
 _PG_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DIVIDEND_EVENT_TYPES = frozenset({"cash_dividend", "ex_dividend", "dividend"})
 _EX_RIGHTS_EVENT_TYPES = frozenset({"ex_rights", "stock_dividend", "rights_issue"})
+
+
+def _run_with_timeout(fn: Callable[[], Any], timeout_seconds: float) -> Any:
+    """Run fn in a daemon thread and return within timeout_seconds even if fn blocks."""
+    done = threading.Event()
+    box: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:
+            box["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    if not done.wait(timeout=max(0.01, float(timeout_seconds))):
+        raise TimeoutError("live_pause_ledger_timeout")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
 
 
 def _canonical(value: Any) -> str:
@@ -257,15 +281,30 @@ def build_daily_snapshot(
 
 
 class LiveLedger:
-    def __init__(self, *, query: Callable | None = None, execute: Callable | None = None,
-                 now: Callable[[], datetime] | None = None):
+    def __init__(
+        self,
+        *,
+        query: Callable | None = None,
+        execute: Callable | None = None,
+        now: Callable[[], datetime] | None = None,
+        fast_fail: bool = False,
+        read_timeout: float = 5.0,
+    ):
         if (query is None) != (execute is None):
             raise ValueError("both_live_ledger_transports_required")
+        self._fast_fail = bool(fast_fail)
+        self._read_timeout = max(0.1, float(read_timeout))
         if query is None:
             from services.d1_domain_client import D1DataDomain, DomainD1Client
 
             client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
-            query, execute = client.query, client.execute
+            if self._fast_fail:
+                def _fast_query(sql: str, params: list[Any], timeout: float) -> list[dict[str, Any]]:
+                    return client.query(sql, params, timeout=min(float(timeout), self._read_timeout), max_attempts=1)
+
+                query, execute = _fast_query, client.execute
+            else:
+                query, execute = client.query, client.execute
         self._query, self._execute = query, execute
         self._now = now or (lambda: datetime.now(TW))
 
@@ -345,7 +384,7 @@ class LiveLedger:
         rows = self._query("SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
                            "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
                            "AND kind IN ('deposit','withdrawal')",
-                           [_scope(account_scope), business_date, after or ""], 5.0)
+                           [_scope(account_scope), business_date, after or ""], self._read_timeout)
         return _finite(rows[0]["total"] if rows else 0, "flow_total")
 
     def cash_dividends_total(self, account_scope: str, business_date: str, *, after: str | None = None) -> float:
@@ -421,13 +460,13 @@ class LiveLedger:
                 "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
                 "ORDER BY business_date DESC LIMIT 2",
                 [scope, _iso_day(before_date, "business_date")],
-                5.0,
+                self._read_timeout,
             )
         else:
             rows = self._query(
                 "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=? ORDER BY business_date DESC LIMIT 2",
                 [scope],
-                5.0,
+                self._read_timeout,
             )
         return [dict(row) for row in rows]
 
@@ -437,13 +476,13 @@ class LiveLedger:
                 "SELECT account_scope FROM live_daily_snapshots_v1 WHERE business_date<? "
                 "ORDER BY business_date DESC, created_at DESC LIMIT 1",
                 [_iso_day(before_date, "business_date")],
-                5.0,
+                self._read_timeout,
             )
         else:
             rows = self._query(
                 "SELECT account_scope FROM live_daily_snapshots_v1 ORDER BY business_date DESC, created_at DESC LIMIT 1",
                 [],
-                5.0,
+                self._read_timeout,
             )
         return str(rows[0]["account_scope"]) if rows and rows[0].get("account_scope") else None
 
@@ -578,11 +617,12 @@ def compute_fills_cash_impact_and_rounding_tolerance(
         raw_comm_i = V_i * fees.commission
         comm_i = max(floor(raw_comm_i), min_comm_i)
       Rounding bound: +1 NT$ per leg where raw_comm_i > min_comm_i and raw_comm_i is non-integer.
-    - Securities transaction tax (sell legs only, Taiwan Securities Transaction Tax Act Art. 2 &
-      worker/src/lib/paperTradeMath.ts `calcTax`):
+    - Securities transaction tax (sell legs only, Taiwan Securities Transaction Tax Act Art. 2;
+      note worker/src/lib/paperTradeMath.ts `calcTax` uses `Math.round(value * rate)` while
+      statutory broker settlement floors integer NT$):
         raw_tax_i = V_i * (fees.dayTradeTax if is_day_trade else fees.tax)
         tax_i = floor(raw_tax_i)
-      Rounding bound: +1 NT$ per sell leg where raw_tax_i is non-integer (floor vs round/ceil).
+      Rounding bound: +1 NT$ per sell leg where raw_tax_i is non-integer (covers floor vs round/ceil).
     - Fractional notional (e.g. odd-lot shares * fractional tick price):
       Rounding bound: +1 NT$ per leg where V_i is non-integer.
     - Zero fills => tolerance is strictly 0 NT$ (never an arbitrary threshold).
@@ -660,6 +700,117 @@ def compute_fills_cash_impact_and_rounding_tolerance(
     }
 
 
+def _classify_corporate_actions(
+    corporate_actions: Iterable[Mapping[str, Any]] | None,
+    *,
+    business_date: str,
+    after_date: str | None = None,
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    day_events: list[dict[str, Any]] = []
+    has_dividend = False
+    has_ex_rights = False
+    for event in corporate_actions or []:
+        if not isinstance(event, Mapping):
+            continue
+        event_date = str(event.get("date") or "").strip()
+        if event_date:
+            if after_date is not None:
+                if not (after_date < event_date <= business_date):
+                    continue
+            elif event_date != business_date:
+                continue
+        event_type = str(event.get("event_type") or event.get("kind") or "").strip().lower()
+        symbol = str(event.get("symbol") or "").strip()
+        resolved_date = event_date or business_date
+        if event_type in _DIVIDEND_EVENT_TYPES:
+            has_dividend = True
+            day_events.append({"symbol": symbol, "event_type": event_type, "date": resolved_date})
+        elif event_type in _EX_RIGHTS_EVENT_TYPES:
+            has_ex_rights = True
+            day_events.append({"symbol": symbol, "event_type": event_type, "date": resolved_date})
+        elif event_type:
+            day_events.append({"symbol": symbol, "event_type": event_type, "date": resolved_date})
+    return day_events, has_dividend, has_ex_rights
+
+
+def reconcile_live_day_one(
+    *,
+    observation: Mapping[str, Any],
+    business_date: str,
+    today_fills: Iterable[Mapping[str, Any]],
+    fees: Mapping[str, Any] | None,
+    corporate_actions: Iterable[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """F6 Day-1 Cash/Unsettled Reconciliation (when no previous snapshot exists).
+
+    On Day 1 after close, today's T+2 fills have not settled in the bank yet and MUST appear
+    in the broker's unsettled receivables/payables list (`settlements` with `date > business_date`)
+    within exact integer fee/tax rounding tolerance (`0` NT$ tolerance when 0 fills).
+    If broker settlements do not yet reflect today's fills, returns matched=False so Day 1 does
+    not close prematurely and retries on the next 30-min pass.
+    """
+    _iso_day(business_date, "business_date")
+    today_cash = _finite(observation.get("bank_balance"), "cash")
+    today_unsettled = pending_settlement_total(observation, business_date)
+    fill_math = compute_fills_cash_impact_and_rounding_tolerance(today_fills, fees)
+    expected_unsettled = float(fill_math["fills_net_cash"])
+    diff = today_unsettled - expected_unsettled
+    tolerance_twd = int(fill_math["tolerance_twd"])
+    within_tolerance = abs(diff) <= tolerance_twd + 1e-9
+
+    day_events, has_dividend, has_ex_rights = _classify_corporate_actions(
+        corporate_actions, business_date=business_date, after_date=None
+    )
+
+    base = {
+        "business_date": business_date,
+        "day_one": True,
+        "today_cash": today_cash,
+        "today_unsettled": today_unsettled,
+        "expected_unsettled": expected_unsettled,
+        "fills_net_cash": fill_math["fills_net_cash"],
+        "diff_twd": diff,
+        "tolerance_twd": tolerance_twd,
+        "filled_leg_count": fill_math["filled_leg_count"],
+        "rounding_formula": fill_math["rounding_formula"],
+        "corporate_action_events": day_events,
+    }
+
+    if day_events:
+        if within_tolerance and has_dividend and not has_ex_rights:
+            return {
+                **base,
+                "matched": True,
+                "close_allowed": True,
+                "reason": "live_ledger_cash_reconciliation_dividend_event_reconciled",
+            }
+        if has_ex_rights and not has_dividend:
+            reason = (
+                "live_ledger_cash_reconciliation_ex_rights_event"
+                if not within_tolerance
+                else "live_ledger_corporate_action_ex_rights_review_required"
+            )
+        elif has_dividend and not has_ex_rights:
+            reason = "live_ledger_cash_reconciliation_dividend_event"
+        else:
+            reason = (
+                "live_ledger_cash_reconciliation_dividend_and_ex_rights_event"
+                if not within_tolerance
+                else "live_ledger_corporate_action_review_required"
+            )
+        return {**base, "matched": False, "close_allowed": False, "reason": reason}
+
+    if not within_tolerance:
+        return {
+            **base,
+            "matched": False,
+            "close_allowed": False,
+            "reason": "live_ledger_day1_unsettled_mismatch",
+        }
+
+    return {**base, "matched": True, "close_allowed": True, "reason": None}
+
+
 def reconcile_live_cash(
     *,
     previous_snapshot: Mapping[str, Any],
@@ -669,52 +820,44 @@ def reconcile_live_cash(
     today_fills: Iterable[Mapping[str, Any]],
     fees: Mapping[str, Any] | None,
     corporate_actions: Iterable[Mapping[str, Any]] | None = None,
+    recorded_cash_dividends: float = 0.0,
 ) -> dict[str, Any]:
-    """W3 Cash Reconciliation: today's broker cash vs (yesterday cash + fills + settlement + recorded flows).
+    """W3 Cash Reconciliation: today's broker cash vs (prev cash + fills + settlement + external flows + cash dividends).
 
-    Conservation identity for T+2 Taiwan equities:
-        expected_cash_t = prev_cash + fills_net_cash_t + (prev_unsettled - today_unsettled) + recorded_cashflows
+    Conservation identity for T+2 Taiwan equities over (prev_snapshot_date, business_date]:
+        expected_cash_t = prev_cash + fills_net_cash + (prev_unsettled - today_unsettled)
+                          + recorded_cashflows + recorded_cash_dividends
     Equivalently:
-        (today_cash + today_unsettled) - (prev_cash + prev_unsettled + fills_net_cash_t + recorded_cashflows) == 0
+        (today_cash + today_unsettled)
+        - (prev_cash + prev_unsettled + fills_net_cash + recorded_cashflows + recorded_cash_dividends) == 0
 
-    Rules (SPEC §3 W3):
+    Rules (SPEC §3 W3 + CR r1 F2/F3):
     - Mismatch exceeding integer fee/tax rounding tolerance => close_allowed=False + alert.
-    - Dividend payout / ex-rights days are NEVER classified as external cash flows and NEVER
-      silently ignored: they return a separate corporate-action reason and prevent auto-close.
+    - Dividend payouts are NEVER classified as external cash flows (`recorded_cashflows` excludes them
+      so TWR treats cash dividends as portfolio return). When a cash dividend event exists and
+      cash reconciles after recording `kind='cash_dividend'`, closing succeeds cleanly while
+      retaining the dividend event reason and metadata.
+    - Ex-rights / stock-dividend events remain blocked for manual review.
     """
     _iso_day(business_date, "business_date")
+    prev_date = str(previous_snapshot.get("business_date") or "").strip() or None
     prev_cash = _finite(previous_snapshot.get("cash"), "previous_cash")
     prev_unsettled = _finite(previous_snapshot.get("unsettled_net"), "previous_unsettled")
     today_cash = _finite(observation.get("bank_balance"), "cash")
     today_unsettled = pending_settlement_total(observation, business_date)
     recorded_flow = _finite(recorded_cashflows, "recorded_cashflows")
+    recorded_dividends = _finite(recorded_cash_dividends, "recorded_cash_dividends")
 
     fill_math = compute_fills_cash_impact_and_rounding_tolerance(today_fills, fees)
     settlement_delta = prev_unsettled - today_unsettled
-    expected_cash = prev_cash + fill_math["fills_net_cash"] + settlement_delta + recorded_flow
+    expected_cash = prev_cash + fill_math["fills_net_cash"] + settlement_delta + recorded_flow + recorded_dividends
     diff = today_cash - expected_cash
     tolerance_twd = int(fill_math["tolerance_twd"])
     within_tolerance = abs(diff) <= tolerance_twd + 1e-9
 
-    day_events: list[dict[str, Any]] = []
-    has_dividend = False
-    has_ex_rights = False
-    for event in corporate_actions or []:
-        if not isinstance(event, Mapping):
-            continue
-        event_date = str(event.get("date") or "").strip()
-        if event_date and event_date != business_date:
-            continue
-        event_type = str(event.get("event_type") or event.get("kind") or "").strip().lower()
-        symbol = str(event.get("symbol") or "").strip()
-        if event_type in _DIVIDEND_EVENT_TYPES:
-            has_dividend = True
-            day_events.append({"symbol": symbol, "event_type": event_type, "date": business_date})
-        elif event_type in _EX_RIGHTS_EVENT_TYPES:
-            has_ex_rights = True
-            day_events.append({"symbol": symbol, "event_type": event_type, "date": business_date})
-        elif event_type:
-            day_events.append({"symbol": symbol, "event_type": event_type, "date": business_date})
+    day_events, has_dividend, has_ex_rights = _classify_corporate_actions(
+        corporate_actions, business_date=business_date, after_date=prev_date
+    )
 
     base = {
         "business_date": business_date,
@@ -725,6 +868,7 @@ def reconcile_live_cash(
         "settlement_delta": settlement_delta,
         "fills_net_cash": fill_math["fills_net_cash"],
         "recorded_cashflows": recorded_flow,
+        "recorded_cash_dividends": recorded_dividends,
         "expected_cash": expected_cash,
         "diff_twd": diff,
         "tolerance_twd": tolerance_twd,
@@ -735,6 +879,13 @@ def reconcile_live_cash(
 
     if day_events:
         # Never misclassify dividend/ex-rights as external cashflow, and never silently ignore them.
+        if within_tolerance and has_dividend and not has_ex_rights:
+            return {
+                **base,
+                "matched": True,
+                "close_allowed": True,
+                "reason": "live_ledger_cash_reconciliation_dividend_event_reconciled",
+            }
         if has_ex_rights and not has_dividend:
             reason = (
                 "live_ledger_cash_reconciliation_ex_rights_event"
@@ -742,11 +893,7 @@ def reconcile_live_cash(
                 else "live_ledger_corporate_action_ex_rights_review_required"
             )
         elif has_dividend and not has_ex_rights:
-            reason = (
-                "live_ledger_cash_reconciliation_dividend_event"
-                if not within_tolerance
-                else "live_ledger_corporate_action_dividend_review_required"
-            )
+            reason = "live_ledger_cash_reconciliation_dividend_event"
         else:
             reason = (
                 "live_ledger_cash_reconciliation_dividend_and_ex_rights_event"
@@ -794,16 +941,17 @@ def evaluate_live_drawdown_pause(
     is_holiday: Callable[[str], bool],
     account_scope: str | None = None,
     current_nav: float | None = None,
+    total_timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """W4 Buy-Pause Check (runs at the same pre-buy gate as Card #926 trial authorization).
 
-    Rules (SPEC §3 W4):
+    Rules (SPEC §3 W4 + CR r1 F5):
     - pause.enabled == False: never blocks buys or sells.
     - pause.enabled == True:
-      * Sells & stop-losses (side == 'sell'): NEVER blocked by this check.
+      * Sells & stop-losses (side == 'sell'): NEVER blocked and NEVER incur any DB/KV wait.
       * Buys (side != 'sell'): blocked when daily loss or cumulative drawdown hits the configured
         line, OR when the previous trading day's snapshot is missing, stale, SHA-invalid, corrupt,
-        or unreadable.
+        unreadable, or exceeds total_timeout_seconds.
     - Zero hardcoded threshold numbers: thresholds come strictly from live_config['pause'].
     """
     side_lower = str(side or "").strip().lower()
@@ -821,15 +969,63 @@ def evaluate_live_drawdown_pause(
             "drawdown": None,
         }
 
+    # CR r1 F5: sells & stop-losses NEVER block or wait on ledger/KV reads.
+    if side_lower == "sell":
+        return {
+            "allowed": True,
+            "pause_enabled": True,
+            "buy_paused": False,
+            "reason": None,
+            "latest_business_date": None,
+            "expected_previous_trading_date": None,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    def _evaluate_buy() -> dict[str, Any]:
+        return _evaluate_live_drawdown_pause_buy(
+            pause_cfg=pause_cfg,
+            ledger=ledger,
+            today=today,
+            is_holiday=is_holiday,
+            account_scope=account_scope,
+            current_nav=current_nav,
+        )
+
+    if total_timeout_seconds is not None and float(total_timeout_seconds) > 0:
+        try:
+            return _run_with_timeout(_evaluate_buy, float(total_timeout_seconds))
+        except TimeoutError:
+            return {
+                "allowed": False,
+                "pause_enabled": True,
+                "buy_paused": True,
+                "reason": "live_pause_ledger_timeout",
+                "latest_business_date": None,
+                "expected_previous_trading_date": None,
+                "daily_return": None,
+                "drawdown": None,
+            }
+    return _evaluate_buy()
+
+
+def _evaluate_live_drawdown_pause_buy(
+    *,
+    pause_cfg: Mapping[str, Any] | None,
+    ledger: Any,
+    today: str,
+    is_holiday: Callable[[str], bool],
+    account_scope: str | None = None,
+    current_nav: float | None = None,
+) -> dict[str, Any]:
     daily_loss_line = pause_cfg.get("daily_loss_pct") if isinstance(pause_cfg, Mapping) else None
     cum_dd_line = pause_cfg.get("cumulative_drawdown_pct") if isinstance(pause_cfg, Mapping) else None
     if daily_loss_line is None and cum_dd_line is None:
-        reason = "live_pause_thresholds_missing"
         return {
-            "allowed": side_lower == "sell",
+            "allowed": False,
             "pause_enabled": True,
             "buy_paused": True,
-            "reason": reason,
+            "reason": "live_pause_thresholds_missing",
             "latest_business_date": None,
             "expected_previous_trading_date": None,
             "daily_return": None,
@@ -840,7 +1036,7 @@ def evaluate_live_drawdown_pause(
         expected_prev = previous_tw_trading_day(today, is_holiday)
     except Exception:
         return {
-            "allowed": side_lower == "sell",
+            "allowed": False,
             "pause_enabled": True,
             "buy_paused": True,
             "reason": "live_pause_calendar_unavailable",
@@ -852,7 +1048,7 @@ def evaluate_live_drawdown_pause(
 
     if ledger is None:
         return {
-            "allowed": side_lower == "sell",
+            "allowed": False,
             "pause_enabled": True,
             "buy_paused": True,
             "reason": "live_pause_ledger_unreadable",
@@ -866,7 +1062,7 @@ def evaluate_live_drawdown_pause(
         scope = account_scope or ledger.latest_account_scope(before_date=today)
         if not scope:
             return {
-                "allowed": side_lower == "sell",
+                "allowed": False,
                 "pause_enabled": True,
                 "buy_paused": True,
                 "reason": "live_pause_previous_snapshot_missing",
@@ -878,7 +1074,7 @@ def evaluate_live_drawdown_pause(
         recent = list(ledger.latest_two_snapshots(scope, before_date=today))
     except Exception:
         return {
-            "allowed": side_lower == "sell",
+            "allowed": False,
             "pause_enabled": True,
             "buy_paused": True,
             "reason": "live_pause_ledger_unreadable",
@@ -890,7 +1086,7 @@ def evaluate_live_drawdown_pause(
 
     if not recent:
         return {
-            "allowed": side_lower == "sell",
+            "allowed": False,
             "pause_enabled": True,
             "buy_paused": True,
             "reason": "live_pause_previous_snapshot_missing",
@@ -906,7 +1102,7 @@ def evaluate_live_drawdown_pause(
 
     if latest_date < expected_prev:
         return {
-            "allowed": side_lower == "sell",
+            "allowed": False,
             "pause_enabled": True,
             "buy_paused": True,
             "reason": "live_pause_previous_snapshot_stale",
@@ -917,7 +1113,7 @@ def evaluate_live_drawdown_pause(
         }
     if latest_date > expected_prev:
         return {
-            "allowed": side_lower == "sell",
+            "allowed": False,
             "pause_enabled": True,
             "buy_paused": True,
             "reason": "live_pause_snapshot_date_invalid",
@@ -930,7 +1126,7 @@ def evaluate_live_drawdown_pause(
     valid, verify_err = verify_snapshot_row(latest, prev_prev)
     if not valid:
         return {
-            "allowed": side_lower == "sell",
+            "allowed": False,
             "pause_enabled": True,
             "buy_paused": True,
             "reason": verify_err or "live_pause_snapshot_sha_mismatch",
@@ -965,7 +1161,7 @@ def evaluate_live_drawdown_pause(
             today_flow = float(ledger.net_flow(scope, today, after=latest_date))
         except Exception:
             return {
-                "allowed": side_lower == "sell",
+                "allowed": False,
                 "pause_enabled": True,
                 "buy_paused": True,
                 "reason": "live_pause_ledger_unreadable",
@@ -993,7 +1189,7 @@ def evaluate_live_drawdown_pause(
 
     buy_paused = pause_reason is not None
     return {
-        "allowed": True if side_lower == "sell" else (not buy_paused),
+        "allowed": not buy_paused,
         "pause_enabled": True,
         "buy_paused": buy_paused,
         "reason": pause_reason,
@@ -1097,7 +1293,12 @@ class PgLiveLedger:
         amount = _finite(amount, "flow_amount")
         if not amount.is_integer():
             raise ValueError("live_cash_flow_amount_not_whole_twd")
-        if kind not in {"deposit", "withdrawal"} or (kind == "deposit") != (amount > 0) or amount == 0:
+        valid_sign = (
+            (kind == "deposit" and amount > 0)
+            or (kind == "withdrawal" and amount < 0)
+            or (kind == "cash_dividend" and amount > 0)
+        )
+        if kind not in CASH_FLOW_KINDS or not valid_sign:
             raise ValueError("live_cash_flow_sign_invalid")
         if source not in {"wei_manual", "broker_statement"} or not _SHA256.fullmatch(str(evidence_sha256 or "")):
             raise ValueError("live_cash_flow_evidence_invalid")
@@ -1122,30 +1323,46 @@ class PgLiveLedger:
                 found = cur.fetchone()
                 existing = self._row_dict(cur, found) if found is not None else None
                 if existing is None:
-                    cur.execute(
-                        "INSERT INTO live_cash_flows_v1 "
-                        "(flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at) "
-                        "SELECT %s,%s,%s,%s,%s,%s,%s,%s WHERE NOT EXISTS ("
-                        "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>=%s) "
-                        "ON CONFLICT(flow_id) DO NOTHING",
-                        (*row.values(), self._now().isoformat(), scope, flow_date),
-                    )
-                    cur.execute(
-                        "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
-                        "FROM live_cash_flows_v1 WHERE flow_id=%s",
-                        (flow_id,),
-                    )
-                    found = cur.fetchone()
-                    existing = self._row_dict(cur, found) if found is not None else None
-                    if existing is None:
+                    if kind in EXTERNAL_CASH_FLOW_KINDS:
                         cur.execute(
-                            "SELECT business_date FROM live_daily_snapshots_v1 "
-                            "WHERE account_scope=%s ORDER BY business_date DESC LIMIT 1",
-                            (scope,),
+                            "INSERT INTO live_cash_flows_v1 "
+                            "(flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at) "
+                            "SELECT %s,%s,%s,%s,%s,%s,%s,%s WHERE NOT EXISTS ("
+                            "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>=%s) "
+                            "ON CONFLICT(flow_id) DO NOTHING",
+                            (*row.values(), self._now().isoformat(), scope, flow_date),
                         )
-                        latest = cur.fetchone()
-                        if latest is not None and str(latest[0]) >= flow_date:
-                            raise ValueError("live_cash_flow_date_already_closed")
+                        cur.execute(
+                            "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+                            "FROM live_cash_flows_v1 WHERE flow_id=%s",
+                            (flow_id,),
+                        )
+                        found = cur.fetchone()
+                        existing = self._row_dict(cur, found) if found is not None else None
+                        if existing is None:
+                            cur.execute(
+                                "SELECT business_date FROM live_daily_snapshots_v1 "
+                                "WHERE account_scope=%s ORDER BY business_date DESC LIMIT 1",
+                                (scope,),
+                            )
+                            latest = cur.fetchone()
+                            if latest is not None and str(latest[0]) >= flow_date:
+                                raise ValueError("live_cash_flow_date_already_closed")
+                    else:
+                        cur.execute(
+                            "INSERT INTO live_cash_flows_v1 "
+                            "(flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at) "
+                            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                            "ON CONFLICT(flow_id) DO NOTHING",
+                            (*row.values(), self._now().isoformat()),
+                        )
+                        cur.execute(
+                            "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+                            "FROM live_cash_flows_v1 WHERE flow_id=%s",
+                            (flow_id,),
+                        )
+                        found = cur.fetchone()
+                        existing = self._row_dict(cur, found) if found is not None else None
                 if existing is None or any(existing[key] != value for key, value in row.items()):
                     raise ValueError("live_cash_flow_conflict")
                 conn.commit()
@@ -1160,11 +1377,28 @@ class PgLiveLedger:
                 self._set_search_path(cur)
                 cur.execute(
                     "SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
-                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s",
+                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s "
+                    "AND kind IN ('deposit','withdrawal')",
                     (_scope(account_scope), business_date, after or ""),
                 )
                 row = cur.fetchone()
                 return _finite(row[0] if row else 0, "flow_total")
+
+    def cash_dividends_total(self, account_scope: str, business_date: str, *, after: str | None = None) -> float:
+        business_date = _iso_day(business_date, "business_date")
+        if after is not None and _iso_day(after, "after") >= business_date:
+            raise ValueError("live_ledger_flow_window_invalid")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
+                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s "
+                    "AND kind='cash_dividend'",
+                    (_scope(account_scope), business_date, after or ""),
+                )
+                row = cur.fetchone()
+                return _finite(row[0] if row else 0, "cash_dividend_total")
 
     def previous_snapshot(self, account_scope: str, business_date: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -1267,7 +1501,8 @@ class PgLiveLedger:
                     "net_external_flow,return_index,peak_return_index,drawdown,marks_json,payload_sha256,created_at) "
                     "SELECT %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s "
                     "WHERE (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 "
-                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s)=%s "
+                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s "
+                    "AND kind IN ('deposit','withdrawal'))=%s "
                     "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>%s) "
                     "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date<%s "
                     "ORDER BY business_date DESC LIMIT 1) IS NOT DISTINCT FROM %s "

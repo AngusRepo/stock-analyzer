@@ -229,9 +229,12 @@ def run_live_intake_pass(
     active_live_ledger = live_ledger
     if active_live_ledger is None and (live_config.get("pause") or {}).get("enabled") is True:
         try:
-            from services.live_ledger import LiveLedger
+            from services.live_ledger import PAUSE_CHECK_TIMEOUT_SECONDS, LiveLedger
 
-            active_live_ledger = LiveLedger()
+            active_live_ledger = LiveLedger(
+                fast_fail=True,
+                read_timeout=PAUSE_CHECK_TIMEOUT_SECONDS,
+            )
         except Exception:
             active_live_ledger = None
 

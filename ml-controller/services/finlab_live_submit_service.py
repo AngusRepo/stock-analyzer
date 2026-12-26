@@ -28,7 +28,7 @@ from services.execution_snapshot_revalidator import revalidate_authoritative_sna
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
 from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
 from services.live_config import buy_cash_required, live_limits, load_live_config, load_trading_fees
-from services.live_ledger import LiveLedger, TW, evaluate_live_drawdown_pause
+from services.live_ledger import PAUSE_CHECK_TIMEOUT_SECONDS, LiveLedger, TW, evaluate_live_drawdown_pause
 from services.live_trial import (
     DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
@@ -385,6 +385,38 @@ def _submit(
     def _assert_allowed_in_lock() -> None:
         _call_assert_allowed()
 
+    # Card #963 W4 + CR r1 F5: Drawdown buy-pause check runs OUTSIDE _SUBMIT_LOCK with fast_fail=True
+    # and a bounded 1.5s total timeout so a slow/busy ledger DB NEVER stalls stop-loss sells waiting
+    # on _SUBMIT_LOCK. Sells & stop-losses (side == 'sell') NEVER enter this check.
+    if side == "buy" and validated_live_config["pause"]["enabled"] is True:
+        active_ledger = live_ledger
+        if active_ledger is None:
+            try:
+                active_ledger = LiveLedger(
+                    fast_fail=True,
+                    read_timeout=PAUSE_CHECK_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                active_ledger = None
+        holiday_fn = is_holiday
+        if holiday_fn is None:
+            from services import kv_client
+
+            def holiday_fn(day_str: str) -> bool:
+                return bool(kv_client.get(f"holiday:{day_str}", timeout=1.0, strict=True))
+
+        pause_day = trade_date or current_now().astimezone(TW).date().isoformat()
+        pause_eval = evaluate_live_drawdown_pause(
+            live_config=validated_live_config,
+            ledger=active_ledger,
+            today=pause_day,
+            side="buy",
+            is_holiday=holiday_fn,
+            total_timeout_seconds=PAUSE_CHECK_TIMEOUT_SECONDS,
+        )
+        if not pause_eval["allowed"]:
+            return _blocked(packet, str(pause_eval["reason"] or "live_pause_buy_blocked"), env_status=env_status)
+
     with _SUBMIT_LOCK:
         if trial_mode:
             # SPEC 附錄：試單 Rule 3 + Wei 12/25 & 12/26 AQ (CR r2 F1/F2):
@@ -484,32 +516,6 @@ def _submit(
                             )
                             if cap_err:
                                 return _blocked(packet, cap_err, env_status=env_status)
-        # Card #963 W4: Drawdown buy-pause gate at the exact same pre-buy lock as Card #926 trial check.
-        # Sells and stop-losses (side == 'sell') are NEVER blocked by this check.
-        if side == "buy" and validated_live_config["pause"]["enabled"] is True:
-            active_ledger = live_ledger
-            if active_ledger is None:
-                try:
-                    active_ledger = LiveLedger()
-                except Exception:
-                    active_ledger = None
-            holiday_fn = is_holiday
-            if holiday_fn is None:
-                from services import kv_client
-
-                def holiday_fn(day_str: str) -> bool:
-                    return bool(kv_client.get(f"holiday:{day_str}", timeout=3.0, strict=True))
-
-            pause_day = trade_date or current_now().astimezone(TW).date().isoformat()
-            pause_eval = evaluate_live_drawdown_pause(
-                live_config=validated_live_config,
-                ledger=active_ledger,
-                today=pause_day,
-                side="buy",
-                is_holiday=holiday_fn,
-            )
-            if not pause_eval["allowed"]:
-                return _blocked(packet, str(pause_eval["reason"] or "live_pause_buy_blocked"), env_status=env_status)
         if side == "sell":
             exclude_key = str(packet.get("idempotency_key") or "")
             requested_shares = int(packet_intent.get("requestedShares") or 0)

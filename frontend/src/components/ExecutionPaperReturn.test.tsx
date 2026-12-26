@@ -128,8 +128,36 @@ test('Card #963 W4: surfaces drawdown buy-pause reason code inline when buy_paus
     />,
   )
   assert.ok(html.includes('data-testid="execution-drawdown-pause-status"'), 'must show drawdown buy-pause line')
+  assert.ok(html.includes('text-fail'), 'must use approved fail color token (F7)')
+  assert.ok(!html.includes('text-rose-'), 'must NOT use forbidden raw rose palette class (F7)')
   assert.ok(html.includes('live_pause_daily_loss_breached'), 'must show exact reason code')
   assert.ok(html.includes('賣單與停損照常'), 'must clarify sells and stop-losses remain active')
+})
+
+test('Card #963 CR r1: surfaces 讀不到 when drawdown pause config is unreadable', () => {
+  const html = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={{
+        status: 'live_submission_open',
+        durable_pause: false,
+        drawdown_pause: {
+          status: 'unreadable',
+          enabled: false,
+          buy_paused: false,
+          reason: 'live_config_unavailable',
+        },
+      }}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-25T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(html.includes('data-testid="execution-drawdown-pause-unreadable"'), 'must render unreadable state line')
+  assert.ok(html.includes('實盤回撤停買：讀不到'), 'must display 讀不到 instead of 沒有停買')
+  assert.ok(html.includes('live_config_unavailable'), 'must show exact unreadable reason code')
 })
 
 test('F1: read failure NEVER displays 已停止 even when cache still holds stale paused data', () => {

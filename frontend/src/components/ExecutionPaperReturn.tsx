@@ -41,6 +41,7 @@ export type TrialConfirmationSnapshot = {
 }
 
 export type ExecutionDrawdownPauseState = {
+  status?: string | null
   enabled?: boolean
   buy_paused?: boolean
   reason?: string | null
@@ -253,8 +254,17 @@ export function ExecutionPaperReturnBody({
     <div className="mt-3 rounded-lg border border-amber-400/30 p-3 text-sm">
       <p data-testid="execution-submission-status">Live 委託控制：{statusLabel}</p>
       {!isError && data?.drawdown_pause?.buy_paused === true && (
-        <p data-testid="execution-drawdown-pause-status" className="mt-1 text-xs font-medium text-rose-300">
+        <p data-testid="execution-drawdown-pause-status" className="mt-1 text-xs font-medium text-fail">
           實盤回撤停買：已暫停新買單（原因碼：{data.drawdown_pause.reason ?? 'live_pause_buy_blocked'}；賣單與停損照常）
+        </p>
+      )}
+      {!isError
+        && data?.drawdown_pause?.buy_paused !== true
+        && (data?.drawdown_pause?.status === 'unreadable'
+          || data?.drawdown_pause?.status === 'unknown'
+          || (Boolean(data?.drawdown_pause?.reason) && data?.drawdown_pause?.enabled === false)) && (
+        <p data-testid="execution-drawdown-pause-unreadable" className="mt-1 text-xs font-medium text-warn">
+          實盤回撤停買：讀不到（原因碼：{data.drawdown_pause.reason ?? 'live_ledger_status_unavailable'}）
         </p>
       )}
       <p data-testid="execution-last-fetched" className="mt-1 text-xs text-muted-foreground">

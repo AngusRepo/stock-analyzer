@@ -2533,8 +2533,11 @@ export class LearningMirrorRecorder {
         }
 
         for (const grp of groups) {
-          const fitsSingleChunk =
-            grp.count <= this.maxBufferEntries && 128 + grp.bytes <= this.maxBufferBytes
+          // Card #961 CR r1 F2: keep any single group (D1 batch) intact in ONE chunk as long
+          // as its byte size is <= maxBufferBytes (2 MiB), even if grp.count > maxBufferEntries
+          // (e.g. normal 250-statement batches in strategyLearning.ts). Between DIFFERENT groups,
+          // still respect both maxBufferEntries (200) and maxBufferBytes (2 MiB).
+          const fitsSingleChunk = 128 + grp.bytes <= this.maxBufferBytes
           if (fitsSingleChunk) {
             if (
               chunkEntries.length > 0 &&
@@ -2551,7 +2554,7 @@ export class LearningMirrorRecorder {
             continue
           }
 
-          // Oversized single group: flush any preceding groups cleanly first.
+          // Oversized single group (> maxBufferBytes): flush any preceding groups cleanly first.
           sealCurrentChunk()
 
           let pendingAlert: PlannedChunk['oversizedAlert']
@@ -2577,11 +2580,7 @@ export class LearningMirrorRecorder {
           for (let i = grp.start; i < grp.end; i += 1) {
             const entry = allEntries[i]
             const entryBytes = allEntryBytes[i] ?? utf8ByteLength(JSON.stringify(entry))
-            if (
-              chunkEntries.length > 0 &&
-              (chunkEntries.length >= this.maxBufferEntries ||
-                chunkBytes + entryBytes > this.maxBufferBytes)
-            ) {
+            if (chunkEntries.length > 0 && chunkBytes + entryBytes > this.maxBufferBytes) {
               sealCurrentChunk(pendingAlert)
               pendingAlert = undefined
             }

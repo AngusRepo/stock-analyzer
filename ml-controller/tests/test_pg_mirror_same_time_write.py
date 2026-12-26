@@ -827,6 +827,46 @@ def test_ci_ratchet_dynamic_write_count_guard_and_extra_returning_date(
     finally:
         fp.write_text(original, encoding="utf-8")
 
+    # (c) Card #961 CR r1 F1: dynamic write placed 2 lines above an existing static write to the SAME
+    # table & SAME verb MUST NOT be masked by the nearby static statement -> MUST turn RED!
+    static_insert_anchor = "INSERT INTO strategy_decision_log ("
+    anchor_pos = original.find(static_insert_anchor)
+    assert anchor_pos != -1, "expected static INSERT INTO strategy_decision_log in strategyLearning.ts"
+    anchor_line_start = original.rfind("\n", 0, anchor_pos) + 1
+    # Find the line containing `db.prepare(` immediately before the static INSERT
+    prep_pos = original.rfind("prepare(", 0, anchor_line_start)
+    assert prep_pos != -1
+    insert_at = original.rfind("\n", 0, prep_pos) + 1
+
+    near_same_verb_snippet = (
+        "  await db.prepare(`INSERT INTO strategy_decision_log (${_probeCols}) VALUES (?)`).bind('x').run()\n"
+        "  // spacer line (2 lines above static INSERT)\n"
+    )
+    try:
+        fp.write_text(original[:insert_at] + near_same_verb_snippet + original[insert_at:], encoding="utf-8")
+        rep_near_same = same_time_check.run_check(tmp_root)
+        assert rep_near_same["ok"] is False, (
+            "Card #961 CR r1 F1 FAIL: dynamic INSERT 2 lines above static INSERT MUST turn RED!"
+        )
+        assert rep_near_same["summary"]["dynamic_count_exceeded"] >= 1
+    finally:
+        fp.write_text(original, encoding="utf-8")
+
+    # (d) Card #961 CR r1 F1: dynamic write placed at the SAME spot (immediately above static INSERT)
+    # with a DIFFERENT verb (UPDATE vs INSERT) MUST NOT match the static INSERT -> MUST turn RED!
+    near_diff_verb_snippet = (
+        "  await db.prepare(`UPDATE strategy_decision_log SET ${_probeSet} WHERE decision_id = ?`).bind('x').run()\n"
+    )
+    try:
+        fp.write_text(original[:insert_at] + near_diff_verb_snippet + original[insert_at:], encoding="utf-8")
+        rep_near_diff = same_time_check.run_check(tmp_root)
+        assert rep_near_diff["ok"] is False, (
+            "Card #961 CR r1 F1 FAIL: dynamic UPDATE next to static INSERT MUST turn RED!"
+        )
+        assert any("strategy_decision_log" in err for err in rep_near_diff["errors"])
+    finally:
+        fp.write_text(original, encoding="utf-8")
+
 
 def test_python_hook_row_image_meta_changes_mismatch_writes_table_dirty_and_warns(
     monkeypatch: pytest.MonkeyPatch,

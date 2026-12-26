@@ -453,16 +453,21 @@ def run_check(
     # 3. Verify 0 unclassified writers across live scan_learning_writers AND measure_static_coverage!
     fresh = slw.scan_learning_writers(repo_root)
     _, extracted_all, _, _ = bcorp.collect_static_dml_statements(repo_root, schema)
-    ext_by_fl: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    ext_by_fl: dict[tuple[str, int], list[tuple[int, str, str]]] = {}
     ext_ok_by_fvt: dict[tuple[str, str, str], int] = {}
     override_file_lines = {(o["file"], int(o["line"])) for o in cov["overrides"]}
-    for e in extracted_all:
-        ext_by_fl.setdefault((e["file"], e["line"]), []).append(e)
+    for ext_idx, e in enumerate(extracted_all):
+        vf = _extract_sql_verb_family(str(e.get("sql") or "")) or _verb_family(str(e.get("verb") or ""))
+        tbl_l = e["table"].lower()
+        ext_by_fl.setdefault((e["file"], int(e["line"])), []).append((ext_idx, vf, tbl_l))
         if (e["file"], int(e["line"])) not in override_file_lines:
-            vf = _extract_sql_verb_family(str(e.get("sql") or "")) or _verb_family(str(e.get("verb") or ""))
-            key_fvt = (e["file"], vf, e["table"].lower())
+            key_fvt = (e["file"], vf, tbl_l)
             ext_ok_by_fvt[key_fvt] = ext_ok_by_fvt.get(key_fvt, 0) + 1
 
+    # Card #961 CR r1 F1: match each static_writer to an extracted static statement strictly
+    # within line delta (-1, 0, +1), with matching DML verb family, and 1-to-1 consumption so
+    # an unregistered dynamic write near an existing static write can NEVER hide in its shadow.
+    consumed_ext_indices: set[int] = set()
     unclassified_static_dynamic: list[str] = []
     live_dynamic_lines_by_ftv: dict[tuple[str, str, str], list[int]] = {}
     truly_dynamic_count = 0
@@ -470,10 +475,17 @@ def run_check(
         if not w.get("writes_learning_db"):
             continue
         f, ln, verb, tbl = w["file"], int(w["line"]), w["verb"].upper(), w["table"].lower()
-        matched_ext = any(
-            e["table"].lower() == tbl for d in range(-8, 9) for e in ext_by_fl.get((f, ln + d), ())
-        )
-        if matched_ext:
+        w_vf = _verb_family(verb)
+        matched_ext_idx: int | None = None
+        for d in (0, -1, 1):
+            for ext_idx, ext_vf, ext_tbl in ext_by_fl.get((f, ln + d), ()):
+                if ext_idx not in consumed_ext_indices and ext_tbl == tbl and ext_vf == w_vf:
+                    matched_ext_idx = ext_idx
+                    break
+            if matched_ext_idx is not None:
+                break
+        if matched_ext_idx is not None:
+            consumed_ext_indices.add(matched_ext_idx)
             continue
         truly_dynamic_count += 1
         live_dynamic_lines_by_ftv.setdefault((f, verb, tbl), []).append(ln)

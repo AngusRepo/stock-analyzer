@@ -4670,51 +4670,132 @@ test('Card #961 #1: chunk splitting respects D1 batch group boundaries at entry 
   assert.equal(flushedB[1].entries[0].group, flushedB[1].entries[1].group)
   assert.equal(splitAlertsB.length, 0)
 
-  // (C) Single group itself exceeds maxBufferEntries -> splits mid-group AND emits warning + sink onAlert!
-  const alertsC: Array<{ event: string; summary: string }> = []
-  const warnsC: string[] = []
-  const sentBodiesC: LearningMirrorFlushPayload[] = []
-  const kvC = createFakeKv({})
-  const opsDbC = createFakeOpsD1()
-  const sinkC = createWorkerHttpMirrorSink({
-    env: {
-      KV: kvC.kv,
-      OPS_DB: opsDbC.db,
-      ML_CONTROLLER_URL: 'https://controller.example',
-      PG_MIRROR_HMAC_KEY: 'test-hmac-secret',
+  // (C1) Card #961 CR r1 F2: single 250-entry batch under 2 MiB (e.g. strategyLearning.ts:529)
+  // MUST flush intact as 1 chunk with 0 oversized alerts!
+  const flushedC1: LearningMirrorFlushPayload[] = []
+  const warnsC1: string[] = []
+  const alertsC1: Array<{ event: string; summary: string }> = []
+  const recorderC1 = new LearningMirrorRecorder({
+    source: 'worker',
+    maxBufferEntries: 200,
+    maxBufferBytes: 2 * 1024 * 1024,
+    logger: { warn: (m) => { warnsC1.push(m) }, error: () => {} },
+    sink: {
+      async sendFlush(payload) {
+        flushedC1.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onOversizedGroupSplit(info) {
+        alertsC1.push({ event: 'batch_group_split_exceeded_cap', summary: `entry_count=${info.entryCount}` })
+      },
     },
-    source: 'worker',
-    logger: { warn: (m) => { warnsC.push(m) }, error: () => {} },
-    onAlert: (event, summary) => { alertsC.push({ event, summary }) },
-    fetchImpl: (async (_url, init) => {
-      sentBodiesC.push(JSON.parse(String(init?.body ?? '{}')) as LearningMirrorFlushPayload)
-      return new Response(JSON.stringify({ status: 'applied' }), { status: 200 })
-    }) as typeof fetch,
   })
-  const recorderC = new LearningMirrorRecorder({
-    source: 'worker',
-    maxBufferEntries: 3,
-    logger: { warn: (m) => { warnsC.push(m) }, error: () => {} },
-    sink: sinkC,
-  })
-  recorderC.recordBatch(
-    Array.from({ length: 5 }, (_, idx) => ({
+  recorderC1.recordBatch(
+    Array.from({ length: 250 }, (_, idx) => ({
       sql: 'INSERT INTO predictions (id, stock_id) VALUES (?, ?)',
       params: [idx + 1, 2330],
       d1Meta: { changes: 1, last_row_id: idx + 1 },
     })),
   )
-  await recorderC.finishInvocation()
+  await recorderC1.finishInvocation()
 
-  assert.equal(sentBodiesC.length, 2, '5-entry single group with maxBufferEntries=3 must split into 2 chunks')
-  assert.deepEqual(sentBodiesC.map((p) => p.entries.length), [3, 2])
+  assert.equal(flushedC1.length, 1, `single 250-entry batch under 2 MiB must flush as 1 intact chunk, got ${flushedC1.length}`)
+  assert.equal(flushedC1[0].entries.length, 250)
+  assert.equal(alertsC1.length, 0, '250-entry batch under 2 MiB must emit 0 oversized alerts')
+  assert.equal(warnsC1.filter((w) => w.includes('batch_group_split_exceeded_cap')).length, 0)
+
+  // (C2) Card #961 CR r1 F2: single 201-entry batch (200 DELETEs + receipt at #201, under 2 MiB)
+  // MUST flush intact as 1 chunk so receipt is NEVER separated from DELETEs, with 0 alerts!
+  const flushedC2: LearningMirrorFlushPayload[] = []
+  const alertsC2: number[] = []
+  const recorderC2 = new LearningMirrorRecorder({
+    source: 'worker',
+    maxBufferEntries: 200,
+    maxBufferBytes: 2 * 1024 * 1024,
+    logger: { warn: () => {}, error: () => {} },
+    sink: {
+      async sendFlush(payload) {
+        flushedC2.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onOversizedGroupSplit(info) {
+        alertsC2.push(info.group)
+      },
+    },
+  })
+  recorderC2.recordBatch([
+    ...Array.from({ length: 200 }, (_, idx) => ({
+      sql: 'DELETE FROM predictions WHERE id = ?',
+      params: [idx + 1],
+      d1Meta: { changes: 1, last_row_id: null },
+    })),
+    {
+      sql: 'INSERT INTO learning_retention_releases_v1 (artifact_id, dataset_id, rows_deleted) VALUES (?, ?, changes())',
+      params: ['art-201', 'predictions'],
+      d1Meta: { changes: 1, last_row_id: 201 },
+    },
+  ])
+  await recorderC2.finishInvocation()
+
+  assert.equal(flushedC2.length, 1, `single 201-entry batch under 2 MiB must flush as 1 intact chunk, got ${flushedC2.length}`)
+  assert.equal(flushedC2[0].entries.length, 201)
+  assert.equal(flushedC2[0].entries[199].group, flushedC2[0].entries[200].group)
   assert.ok(
-    warnsC.some((w) => w.includes('batch_group_split_exceeded_cap') && w.includes('entry_count=5')),
-    `expected batch_group_split_exceeded_cap warning, got ${JSON.stringify(warnsC)}`,
+    flushedC2[0].entries[200].type !== 'row_image' &&
+      flushedC2[0].entries[200].sql.includes('learning_retention_releases_v1'),
+  )
+  assert.equal(alertsC2.length, 0)
+
+  // (D) Single group itself exceeds maxBufferBytes -> splits mid-group AND emits warning + sink onAlert!
+  const alertsD: Array<{ event: string; summary: string }> = []
+  const warnsD: string[] = []
+  const sentBodiesD: LearningMirrorFlushPayload[] = []
+  const kvD = createFakeKv({})
+  const opsDbD = createFakeOpsD1()
+  const sinkD = createWorkerHttpMirrorSink({
+    env: {
+      KV: kvD.kv,
+      OPS_DB: opsDbD.db,
+      ML_CONTROLLER_URL: 'https://controller.example',
+      PG_MIRROR_HMAC_KEY: 'test-hmac-secret',
+    },
+    source: 'worker',
+    logger: { warn: (m) => { warnsD.push(m) }, error: () => {} },
+    onAlert: (event, summary) => { alertsD.push({ event, summary }) },
+    fetchImpl: (async (_url, init) => {
+      sentBodiesD.push(JSON.parse(String(init?.body ?? '{}')) as LearningMirrorFlushPayload)
+      return new Response(JSON.stringify({ status: 'applied' }), { status: 200 })
+    }) as typeof fetch,
+  })
+  const recorderD = new LearningMirrorRecorder({
+    source: 'worker',
+    maxBufferEntries: 200,
+    maxBufferBytes: 900,
+    logger: { warn: (m) => { warnsD.push(m) }, error: () => {} },
+    sink: sinkD,
+  })
+  recorderD.recordBatch(
+    Array.from({ length: 5 }, (_, idx) => ({
+      sql: 'INSERT INTO predictions (id, stock_id) VALUES (?, ?)',
+      params: [idx + 1, 'p'.repeat(180)],
+      d1Meta: { changes: 1, last_row_id: idx + 1 },
+    })),
+  )
+  await recorderD.finishInvocation()
+
+  assert.ok(sentBodiesD.length >= 2, `5-entry single group exceeding maxBufferBytes must split into >=2 chunks, got ${sentBodiesD.length}`)
+  assert.equal(
+    sentBodiesD.reduce((sum, p) => sum + p.entries.length, 0),
+    5,
+    'all 5 entries of oversized byte-split group must still be delivered in order',
   )
   assert.ok(
-    alertsC.some((a) => a.event === 'batch_group_split_exceeded_cap' && a.summary.includes('entry_count=5')),
-    `expected batch_group_split_exceeded_cap onAlert, got ${JSON.stringify(alertsC)}`,
+    warnsD.some((w) => w.includes('batch_group_split_exceeded_cap') && w.includes('entry_count=5')),
+    `expected batch_group_split_exceeded_cap warning, got ${JSON.stringify(warnsD)}`,
+  )
+  assert.ok(
+    alertsD.some((a) => a.event === 'batch_group_split_exceeded_cap' && a.summary.includes('entry_count=5')),
+    `expected batch_group_split_exceeded_cap onAlert, got ${JSON.stringify(alertsD)}`,
   )
 })
 

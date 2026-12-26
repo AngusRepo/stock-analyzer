@@ -497,6 +497,30 @@ export async function riskConfigOwnershipAudit(kv: KVNamespace | undefined): Pro
     : `risk_config_ownership failed config_fields_from_default=${JSON.stringify(fromDefault)} repair_reasons=${JSON.stringify(repairReasons)}` }
 }
 
+/** Parse a raw trading:risk_config object with the exact runtime ownership / fail-closed policy. */
+export function parseRiskConfigObject(raw: unknown): RiskConfig {
+  if (!isRecord(raw)) {
+    console.warn('[RiskConfig] trading:risk_config missing, using fail-closed config')
+    return cloneRiskConfig(FAIL_CLOSED_RISK_CONFIG)
+  }
+  // No portfolio object or a missing KV-owned portfolio field: never score with program values (board#736).
+  const unavailable = marketRiskUnavailableReason(raw)
+  if (unavailable) console.warn(`[RiskConfig] ${unavailable}, market risk fails closed`)
+  return failClosedOwnedPortfolio(failClosedOwnedFields(mergeProgramDefaults(raw)), raw)
+}
+
+/** Parse a raw JSON string of trading:risk_config with the exact runtime parser. */
+export function parseRiskConfigRaw(rawText: string): RiskConfig {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText)
+  } catch {
+    console.warn('[RiskConfig] trading:risk_config invalid JSON, using fail-closed config')
+    return cloneRiskConfig(FAIL_CLOSED_RISK_CONFIG)
+  }
+  return parseRiskConfigObject(parsed)
+}
+
 export async function getRiskConfig(kv: KVNamespace | undefined): Promise<RiskConfig> {
   if (!kv) {
     console.warn('[RiskConfig] KV binding missing, using fail-closed config')
@@ -504,14 +528,7 @@ export async function getRiskConfig(kv: KVNamespace | undefined): Promise<RiskCo
   }
   try {
     const raw = await kv.get(RISK_CONFIG_KV_KEY, 'json')
-    if (!isRecord(raw)) {
-      console.warn('[RiskConfig] trading:risk_config missing, using fail-closed config')
-      return cloneRiskConfig(FAIL_CLOSED_RISK_CONFIG)
-    }
-    // No portfolio object or a missing KV-owned portfolio field: never score with program values (board#736).
-    const unavailable = marketRiskUnavailableReason(raw)
-    if (unavailable) console.warn(`[RiskConfig] ${unavailable}, market risk fails closed`)
-    return failClosedOwnedPortfolio(failClosedOwnedFields(mergeProgramDefaults(raw)), raw)
+    return parseRiskConfigObject(raw)
   } catch (e) {
     console.warn('[RiskConfig] getRiskConfig failed, using fail-closed config:', e)
     return cloneRiskConfig(FAIL_CLOSED_RISK_CONFIG)

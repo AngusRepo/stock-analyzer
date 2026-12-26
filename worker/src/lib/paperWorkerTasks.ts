@@ -344,10 +344,14 @@ export interface RescoreSellParams {
 
 export async function executeRescoreSell(env: Bindings, params: RescoreSellParams): Promise<{ filled: boolean; price?: number; reason?: string }> {
   if (!isPaperContinuousSession()) return { filled: false, reason: 'paper_outside_continuous_session' }
-  const { getTradingConfig } = await import('./tradingConfig')
-  const cfg = await getTradingConfig(env.KV)
+  const { resolvePaperExitRuntime } = await import('./paperKvOutageSnapshot')
+  const tradeDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const runtime = await resolvePaperExitRuntime(env, { today: tradeDate, caller: 'executeRescoreSell' })
+  const exitEnv = runtime.exitEnv
+  const cfg = runtime.tradingConfig
+  const snapshotAudit = runtime.snapshot ? { kv_outage_snapshot: runtime.snapshot.auditMarker } : {}
   const { symbol, shares, price, quote, reason, source } = params
-  const paperDb = paperDomainDatabase(env)
+  const paperDb = paperDomainDatabase(exitEnv)
 
   const fill = resolveMarketSellFill({
     currentPrice: quote?.last ?? price,
@@ -401,7 +405,6 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
   const name = pos?.name ?? symbol
   const entryPrice = pos?.entry_price ?? pos?.avg_cost ?? price
   const daysHeld = pos?.entry_date ? Math.round((paperExecutionNow() - new Date(pos.entry_date).getTime()) / 86400000) : 0
-  const tradeDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const sellOrderIntent = buildStockVisionSellOrderIntent({
     accountId: paperAccountId(),
     tradeDate,
@@ -419,11 +422,11 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
     },
   })
   const sellNote = buildSellOrderNote(
-    { reason, is_day_trade: false, entry_date: pos?.entry_date, days_held: daysHeld, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs },
+    { reason, is_day_trade: false, entry_date: pos?.entry_date, days_held: daysHeld, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, ...snapshotAudit },
     { entryPrice, costBasisPerShare: pos?.avg_cost, exitPrice: sellPrice, shares, commission, tax },
   )
 
-  await executeContinuousPaperBatch(env,[
+  await executeContinuousPaperBatch(exitEnv,[
     shares === Number(pos.shares)
       ? paperDb.prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), symbol)
       : paperDb.prepare('UPDATE paper_positions SET shares=shares-? WHERE account_id=? AND symbol=?')
@@ -445,8 +448,8 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
       sellNote,
     ),
   ])
-  const orderId = await recordSellSettlement(paperDb, env.KV, paperAccountId(), symbol, proceeds)
-  await recordPaperExecutionEvent(env, {
+  const orderId = await recordSellSettlement(paperDb, exitEnv.KV, paperAccountId(), symbol, proceeds)
+  await recordPaperExecutionEvent(exitEnv, {
     symbol,
     side: 'sell',
     eventType: 'paper_order',
@@ -467,6 +470,7 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
       quote_high: quote?.high ?? null,
       quote_time: quote?.quoteTime ?? null,
       quote_source: quote?.source ?? null,
+      ...snapshotAudit,
     },
     orderId,
     source,

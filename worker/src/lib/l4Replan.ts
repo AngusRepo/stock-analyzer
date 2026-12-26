@@ -6,6 +6,7 @@ import { replanPrivateL4 } from './l4PrivateExecution'
 import type { Bindings } from '../types'
 import { controllerFetch } from './controllerClient'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { canExecuteNewBuys } from './paperKvOutageSnapshot'
 
 /** Persist a veto before removing pending buys; delivery may safely retry. */
 export async function requestL4Replan(env: Bindings, planId: string, vetoSymbols: string[], reason: string, weightCaps: Record<string,number> = {}) {
@@ -48,6 +49,7 @@ function mergeRequests(rows: ReplanRow[]): ReplanRequest {
 export async function flushL4Replans(
   env: Bindings, signalDate: string,
 ): Promise<boolean> {
+  if (!canExecuteNewBuys(env)) return false
   const result = await runWithMaintenanceLease(databaseForDataDomain(env, 'ops'), {
     taskName: 'l4-replan-delivery', leaseGroup: `l4-replan:${scopedPaperAccountId() ?? 1}:${signalDate}`, leaseSeconds: 300,
     run: () => flushL4ReplansOwned(env, signalDate),

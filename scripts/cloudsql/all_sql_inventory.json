@@ -64744,9 +64744,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:8034e4181737e499",
+      "statement_key": "paper:read:e261e444220974e4",
       "file": "worker/src/lib/cronOrchestrator.ts",
-      "function": "runIntradayHeartbeat",
+      "function": "failed",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -64766,7 +64766,7 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:e52035988e05a36c",
+      "statement_key": "paper:read:8034e4181737e499",
       "file": "worker/src/lib/cronOrchestrator.ts",
       "function": "runIntradayHeartbeat",
       "runtime": "worker",

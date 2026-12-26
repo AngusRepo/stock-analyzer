@@ -584,8 +584,9 @@ async function runPolicy(
 
         const first = rows[0]
         const last = rows[rows.length - 1]
+        const sourceTable = resolveRetentionArchiveSourceTable(source)
         const schema = await sourceDb.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
-          .bind(source.deleteTable).first<{ sql: string }>()
+          .bind(sourceTable).first<{ sql: string }>()
         if (!schema?.sql) throw new Error(`retention_restore_schema_missing:${source.datasetId}`)
         if (new TextEncoder().encode(JSON.stringify({ rows, source_schema_sql: schema.sql })).length > 7 * 1024 * 1024)
           throw new Error(`retention_archive_envelope_too_large:${source.datasetId}`)
@@ -601,6 +602,7 @@ async function runPolicy(
             schema_version: 'd1-retention-hot-window-drain-v1',
             policy_id: policyId,
             dataset_id: source.datasetId,
+            source_table: sourceTable,
             source_domain: source.sourceDomain,
             cutoff_date: sourceCutoff,
             hot_retention_days: hotDays,
@@ -902,6 +904,22 @@ export function summarizeRetentionHotWindowDrain(
 
 // Card #956 (P3 ops 956-b3): Additive PG-native SQL constants & builders (D1 runtime untouched).
 const PG_HOT_DRAIN_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/**
+ * Card #983: Resolve the physical source table written to the cold archive payload (`source_table`).
+ * Split datasets (e.g. `canonical_regime_context_tw_business_indicators`) archive subsets of a shared
+ * physical table (`canonical_regime_context_daily`); embedding `source_table` in the archive payload
+ * keeps both D1 and PG archives self-describing for `retention_archive.py` restore.
+ */
+export function resolveRetentionArchiveSourceTable(
+  source: Pick<RetentionArchiveSource, 'datasetId' | 'deleteTable' | 'fromSql'>,
+): string {
+  const table = source.deleteTable ?? (PG_HOT_DRAIN_IDENT_RE.test(source.fromSql) ? source.fromSql : '')
+  if (!table || !PG_HOT_DRAIN_IDENT_RE.test(table)) {
+    throw new Error(`retention_restore_source_table_missing:${source.datasetId}`)
+  }
+  return table
+}
 
 export function buildRetentionPilotCutoffPgSql(
   source: RetentionArchiveSource,

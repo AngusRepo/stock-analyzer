@@ -173,7 +173,7 @@ adminReadRoutes.get('/api/admin/gate/predeploy', async (c) => {
   const { buildDeployGateReport } = await import('../lib/deployGate')
   const date = c.req.query('date')
   const includeLiveController = c.req.query('live') === '1'
-  // CD and release callers (p9_gate.ps1 sends live=1) never pass cache=ui, so their gate reads fresh.
+  // CD and release callers (predeploy smoke sends live=1) never pass cache=ui, so their gate reads fresh.
   if (c.req.query('cache') !== 'ui' || includeLiveController) {
     return c.json(await buildDeployGateReport(c.env, { date, includeLiveController }))
   }

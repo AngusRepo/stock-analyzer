@@ -3456,12 +3456,20 @@ def run_active8_ensemble_bundle_promotion_controller(
     model_validation_publication: bool = False,
     confirm: bool = False,
     reason: str = "active8_ensemble_atomic_bundle",
+    reinstate: bool = False,
 ) -> dict[str, Any]:
     """Atomically switch the validated selected subset and its learned ensemble owner."""
     if paper_admission is not None and (evaluation_business_date is None or recovery_only):
         raise ValueError("active8_paper_explicit_date_and_new_admission_required")
+    if reinstate and (recovery_only or model_validation_publication):
+        raise ValueError("active8_reinstate_mode_conflict")
+    if reinstate and evaluation_business_date is None:
+        raise ValueError("active8_reinstate_requires_evaluation_business_date")
     require_existing_commit = recovery_only or (confirm and evaluation_business_date is None and not model_validation_publication)
     exact_identity = ensemble_artifact_id is not None or ensemble_payload_checksum is not None
+    if reinstate and not exact_identity:
+        return {"status": "blocked", "decision": "active8_reinstate_exact_identity_required",
+                "can_promote": False, "training_run_id": training_run_id}
     if exact_identity and (not ensemble_artifact_id or not ensemble_payload_checksum):
         return {"status": "blocked", "decision": "active8_ensemble_exact_identity_required",
                 "can_promote": False, "training_run_id": training_run_id}
@@ -3548,6 +3556,26 @@ def run_active8_ensemble_bundle_promotion_controller(
             "training_run_id": training_run_id,
         }
     release_models = sorted(selected_models)
+    if reinstate:
+        if ensemble_row.get("state") == "rejected":
+            return {"status": "blocked", "decision": "active8_bundle_reinstate_ensemble_rejected",
+                    "can_promote": False, "training_run_id": training_run_id}
+        rejected_bases = [m for m in sorted(expected_models) if str(by_model[m].get("state") or "") == "rejected"]
+        if rejected_bases:
+            return {"status": "blocked", "decision": "active8_bundle_reinstate_base_rejected",
+                    "can_promote": False, "training_run_id": training_run_id, "blockers": rejected_bases}
+        identity_mismatches = [
+            m for m in sorted(expected_models)
+            if (
+                str(by_model[m].get("artifact_id") or "") != str((expected_observation.get(m) or {}).get("artifact_id") or "")
+                or str(by_model[m].get("version") or "") != str((expected_observation.get(m) or {}).get("version") or "")
+                or str(by_model[m].get("checksum") or "").lower() != str((expected_observation.get(m) or {}).get("checksum") or "").lower()
+                or str(by_model[m].get("candidate_type") or "") != str((expected_observation.get(m) or {}).get("candidate_type") or "")
+            )
+        ]
+        if identity_mismatches:
+            return {"status": "blocked", "decision": "active8_bundle_reinstate_identity_changed",
+                    "can_promote": False, "training_run_id": training_run_id, "blockers": identity_mismatches}
     blockers = [
         blocker for model_name in sorted(expected_models)
         if (
@@ -3562,8 +3590,15 @@ def run_active8_ensemble_bundle_promotion_controller(
     from services.active8_bundle_transaction import prepare_bundle_transaction
     transaction, nav_adoption, paper_adoption, paper_ranking_override = None, None, None, None
     if not blockers and (evaluation_business_date is not None or require_existing_commit or (confirm and model_validation_publication)):
-        transaction = prepare_bundle_transaction(query=d1_client.query, by_model=by_model,
-            supplied_pointers=d1_pointers, ensemble_row=ensemble_row, selected_models=release_models)
+        try:
+            transaction = prepare_bundle_transaction(query=d1_client.query, by_model=by_model,
+                supplied_pointers=d1_pointers, ensemble_row=ensemble_row, selected_models=release_models,
+                **({'reinstate': True} if reinstate else {}))
+        except RuntimeError as exc:
+            if reinstate and str(exc).startswith('active8_bundle_reinstate_'):
+                return {'status': 'blocked', 'decision': str(exc), 'can_promote': False,
+                        'training_run_id': training_run_id}
+            raise
         if require_existing_commit and not transaction['recovered_existing_commit']:
             return {'status': 'blocked', 'decision': ('active8_recovery_requires_existing_commit' if recovery_only
                     else 'active8_new_publication_requires_daily_nav'),
@@ -3574,7 +3609,10 @@ def run_active8_ensemble_bundle_promotion_controller(
         # activation. Current inference still checks structure independently.
         if transaction is not None and transaction['recovered_existing_commit']:
             continue
-        if evaluation_business_date is not None and by_model[model_name].get('state') not in {'offline_failed', 'offline_passed', 'offline_strong_pass', 'production'}:
+        if reinstate:
+            if by_model[model_name].get('state') not in {'archived', 'production'}:
+                blockers.append(f'{model_name}:reinstate_never_production')
+        elif evaluation_business_date is not None and by_model[model_name].get('state') not in {'offline_failed', 'offline_passed', 'offline_strong_pass', 'production'}:
             blockers.append(f'{model_name}:nav_candidate_lifecycle_not_adoptable')
         # Use the SAME structural reader as inference, for both legacy offline
         # diagnostics and NAV adoption. Do not reintroduce an offline efficacy
@@ -3623,9 +3661,15 @@ def run_active8_ensemble_bundle_promotion_controller(
             transaction['guards'].extend(nav_adoption['guards'])
     if not confirm:
         return {
-            "status": "dry_run", "decision": "promote_active8_ensemble_atomic_bundle" if (evaluation_business_date or model_validation_publication)
-                else "offline_diagnostic_only", "can_promote": evaluation_business_date is not None or model_validation_publication,
+            "status": "dry_run",
+            "decision": (
+                "reinstate_active8_ensemble_atomic_bundle" if reinstate
+                else "promote_active8_ensemble_atomic_bundle" if (evaluation_business_date or model_validation_publication)
+                else "offline_diagnostic_only"
+            ),
+            "can_promote": evaluation_business_date is not None or model_validation_publication,
             **({'offline_diagnostic_can_promote': True} if evaluation_business_date is None and not model_validation_publication else {}),
+            **({'reinstated': True, 'reinstated_from_effective_at': transaction.get('reinstated_from_effective_at')} if reinstate and transaction else {}),
             "training_run_id": training_run_id, "release_models": release_models,
             "observation_models": sorted(expected_models),
             "ensemble_artifact_id": ensemble_row.get("artifact_id"), "validation": ensemble_payload.get("validation"),
@@ -3636,7 +3680,8 @@ def run_active8_ensemble_bundle_promotion_controller(
 
     if transaction is None:
         transaction = prepare_bundle_transaction(query=d1_client.query, by_model=by_model,
-            supplied_pointers=d1_pointers, ensemble_row=ensemble_row, selected_models=release_models)
+            supplied_pointers=d1_pointers, ensemble_row=ensemble_row, selected_models=release_models,
+            **({'reinstate': True} if reinstate else {}))
     if transaction['recovered_existing_commit']:
         return {
             "status": "ok", "decision": "recovered_active8_ensemble_atomic_bundle", "can_promote": True,
@@ -3685,6 +3730,9 @@ def run_active8_ensemble_bundle_promotion_controller(
     if nav_adoption:
         evidence.update(nav_validation=nav_adoption['nav_validation'], nav_configuration=nav_adoption['configuration'],
                         evaluation_business_date=evaluation_business_date)
+    if reinstate:
+        evidence['reinstated'] = True
+        evidence['reinstated_from_effective_at'] = transaction.get('reinstated_from_effective_at')
     pointer_sql = """
         INSERT INTO model_champion_pointers (
           model_name, champion_version, champion_artifact_id, rollback_version,
@@ -3721,14 +3769,24 @@ def run_active8_ensemble_bundle_promotion_controller(
             raise RuntimeError('active8_bundle_current_base_pointer_version_mismatch')
         rollback_version = pointer.get('rollback_version') if same_base else pointer.get('champion_version')
         rollback_artifact = pointer.get('rollback_artifact_id') if same_base else pointer.get('champion_artifact_id')
+        base_promote_sql = (
+            "UPDATE model_artifact_registry SET state='production', promotion_decision='active8_bundle_promoted', approval_state='not_required', updated_at=CURRENT_TIMESTAMP WHERE artifact_id=? AND training_run_id=? AND state IN ('archived','production')"
+            if reinstate
+            else "UPDATE model_artifact_registry SET state='production', promotion_decision='active8_bundle_promoted', approval_state='not_required', updated_at=CURRENT_TIMESTAMP WHERE artifact_id=? AND training_run_id=?"
+        )
+        history_event_id = (
+            f"champion:{model_name}:{artifact.get('version')}:{training_run_id}:ensemble:{ensemble_row['payload_checksum']}:reinstate:{promoted_at}"
+            if reinstate
+            else f"champion:{model_name}:{artifact.get('version')}:{training_run_id}:ensemble:{ensemble_row['payload_checksum']}"
+        )
         statements.extend([
             ("UPDATE model_artifact_registry SET state='archived', promotion_decision='replaced_by_active8_bundle', updated_at=CURRENT_TIMESTAMP WHERE model_name=? AND state='production' AND artifact_id != ?", [model_name, artifact_id]),
-            ("UPDATE model_artifact_registry SET state='production', promotion_decision='active8_bundle_promoted', approval_state='not_required', updated_at=CURRENT_TIMESTAMP WHERE artifact_id=? AND training_run_id=?", [artifact_id, training_run_id]),
+            (base_promote_sql, [artifact_id, training_run_id]),
             (pointer_sql.format(evidence='?' if model_name == evidence_anchor else evidence_reference),
              [model_name, artifact.get("version"), artifact_id, rollback_version, rollback_artifact, reason,
               evidence_json if model_name == evidence_anchor else evidence_anchor]),
             ("UPDATE model_champion_history SET retired_at=? WHERE model_name=? AND retired_at IS NULL", [promoted_at, model_name]),
-            (history_sql.format(evidence=evidence_reference), [f"champion:{model_name}:{artifact.get('version')}:{training_run_id}:ensemble:{ensemble_row['payload_checksum']}", model_name, artifact.get("version"), artifact_id, promoted_at, evidence_anchor]),
+            (history_sql.format(evidence=evidence_reference), [history_event_id, model_name, artifact.get("version"), artifact_id, promoted_at, evidence_anchor]),
         ])
     ensemble_artifact_id = str(ensemble_row.get("artifact_id") or "")
     ensemble_pointer_sql = """
@@ -3743,9 +3801,14 @@ def run_active8_ensemble_bundle_promotion_controller(
           promoted_at=CURRENT_TIMESTAMP, promotion_reason=excluded.promotion_reason,
           promotion_evidence_json=excluded.promotion_evidence_json
     """
+    ensemble_promote_sql = (
+        "UPDATE active8_ensemble_artifacts_v1 SET state='production', production_effect=1, updated_at=CURRENT_TIMESTAMP WHERE artifact_id=? AND training_run_id=? AND state='archived'"
+        if reinstate
+        else "UPDATE active8_ensemble_artifacts_v1 SET state='production', production_effect=1, updated_at=CURRENT_TIMESTAMP WHERE artifact_id=? AND training_run_id=? AND state IN ('candidate','production')"
+    )
     statements.extend([
         ("UPDATE active8_ensemble_artifacts_v1 SET state='archived', production_effect=0, updated_at=CURRENT_TIMESTAMP WHERE state='production' AND artifact_id != ?", [ensemble_artifact_id]),
-        ("UPDATE active8_ensemble_artifacts_v1 SET state='production', production_effect=1, updated_at=CURRENT_TIMESTAMP WHERE artifact_id=? AND training_run_id=? AND state IN ('candidate','production')", [ensemble_artifact_id, training_run_id]),
+        (ensemble_promote_sql, [ensemble_artifact_id, training_run_id]),
         (ensemble_pointer_sql.format(evidence=evidence_reference), [ensemble_artifact_id, ensemble_row.get("cohort_id"), ensemble_row.get("payload_checksum"), ensemble_row.get("base_artifact_set_checksum"), reason, evidence_anchor]),
     ])
     # The immutable-source and baseline guards are part of this same commit,
@@ -3823,7 +3886,10 @@ def run_active8_ensemble_bundle_promotion_controller(
         verify_active_approval(paper_adoption['admission'])
         verify_current_configuration(paper_adoption['configuration'])
     return {
-        "status": "ok", "decision": "promoted_active8_ensemble_atomic_bundle", "can_promote": True,
+        "status": "ok",
+        "decision": "reinstated_active8_ensemble_atomic_bundle" if reinstate else "promoted_active8_ensemble_atomic_bundle",
+        "can_promote": True,
+        **({"reinstated": True, "reinstated_from_effective_at": transaction.get("reinstated_from_effective_at")} if reinstate else {}),
         "promotion_scope": "paper_experiment" if paper_adoption else "model_validation" if model_validation_publication else "paired_nav", "qualifications": assess_ensemble_qualifications(ensemble_payload),
         "training_run_id": training_run_id, "release_models": release_models,
         "observation_models": sorted(expected_models),

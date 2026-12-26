@@ -1994,7 +1994,9 @@ export async function replaceSelectionEvidenceV4ForRelabel(
 //   - worker/src/lib/selectionReferenceRepair.ts (954-b4)
 //   - worker/src/lib/strategyLabelMatrixRunSummary.ts (954-b5)
 //   - worker/src/lib/strategyLearningCutoverContinuity.ts (954-b6)
-//   - worker/src/lib/strategyLearning.ts (954-b2)
+//   - worker/src/lib/strategyLearning.ts (954-b2 / PR #930): does NOT acquire
+//     `learning:selection_evidence_run:<producer_run_id>` (concurrent relabel vs rebuild
+//     leaves rebuild's conditional UPDATE touching 0 rows, equivalent to rebuild-then-relabel)
 //   - worker/src/lib/retentionExactRows.ts (957-b2) / ml-controller/services/retention_archive.py
 //
 // Transaction lock sequence (READ COMMITTED):

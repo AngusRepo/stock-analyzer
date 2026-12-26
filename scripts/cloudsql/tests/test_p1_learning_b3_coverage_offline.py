@@ -8,6 +8,7 @@ Phase 1 unwired guardrails (runs WITHOUT PG16).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -387,6 +388,16 @@ class TestP1LearningB3CoverageOffline(unittest.TestCase):
             self.locks["retention_cold_stats.advisory_lock"],
             "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
         )
+        # Cross-batch lock alignment check 3 (CR r1 F1): paired_nav_orphan_archive.py MUST match PR #935 paired_nav_journal.py / paired_nav_cold.py
+        self.assertEqual(
+            self.locks["paired_nav_orphan.advisory_lock"],
+            "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+        )
+        # Cross-batch lock alignment check 4 (CR r1 F1): pairedNavJournalFrontier.ts MUST match PR #935 paired_nav_journal.py
+        self.assertEqual(
+            self.locks["paired_nav_journal.advisory_lock"],
+            "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
+        )
         # Verify all 29 standalone lock SQLs are non-empty and valid PG lock statements
         self.assertEqual(len(self.locks), 29)
         for name, sql in self.locks.items():
@@ -411,15 +422,9 @@ class TestP1LearningB3CoverageOffline(unittest.TestCase):
         base_frags = extract_b3_source_fragments(REPO_ROOT)
         with tempfile.TemporaryDirectory(prefix="b3_frag_mut_") as tmpdir:
             tmp_root = Path(tmpdir)
+            shutil.copytree(REPO_ROOT / "worker/src", tmp_root / "worker/src")
+            (tmp_root / "scripts").symlink_to(REPO_ROOT / "scripts")
             for rel in (
-                "worker/src/lib/strategyLabelMatrixRunSummary.ts",
-                "worker/src/lib/strategySpec.ts",
-                "worker/src/lib/strategyAffinity.ts",
-                "worker/src/lib/strategyRouter.ts",
-                "worker/src/lib/eveningChainEvidenceClosure.ts",
-                "worker/src/lib/retentionPredictionColdStats.ts",
-                "worker/src/lib/s12ReplayRewardHistory.ts",
-                "worker/src/lib/selectionReferenceEvidence.ts",
                 "ml-controller/routers/model_pool.py",
                 "ml-controller/services/l4_oof_lifecycle.py",
                 "ml-controller/services/l4_opb_replay_dispatch.py",
@@ -528,6 +533,106 @@ class TestP1LearningB3CoverageOffline(unittest.TestCase):
         self.assertTrue(
             any("unresolved_template_placeholder_found" in e for e in validate_b3_dual_sql_pair(mut_tmpl, self.schemas))
         )
+
+    def test_f2_real_ts_runtime_and_mutation_red_for_cold_stats_and_formal_compat(self) -> None:
+        """CR r1 F2: mutating GREATEST -> LEAST in retentionPredictionColdStats.ts::mergePg OR
+        mutating `=` -> `<>` in selectionReferenceEvidence.ts::buildStrategyFormalMatureCompatibilityPgSql
+        MUST change extracted SQL and trip SHA lockfile verification (in BOTH tsx & fallback modes).
+        """
+        base_cold_pg = self.catalog["learning:write:5b6934987ac87ee5"].pg_sql
+        base_backfill_pg = self.catalog["learning:read:0a70c23c951a7122"].pg_sql
+        self.assertIn("ORDER BY p.stock_id ASC, p.model_name ASC", base_cold_pg)
+        self.assertIn("GREATEST(prediction_cold_stats_v1.t_max, EXCLUDED.t_max)", base_cold_pg)
+
+        # Verify tsx runtime output and pure-Python source fallback agree byte-for-byte on real repo
+        prev_disable = os.environ.get("CLOUDSQL_B3_DISABLE_TSX")
+        try:
+            os.environ["CLOUDSQL_B3_DISABLE_TSX"] = "1"
+            py_cat = load_all_b3_dual_sql(REPO_ROOT)
+            self.assertEqual(py_cat["learning:write:5b6934987ac87ee5"].d1_sql, self.catalog["learning:write:5b6934987ac87ee5"].d1_sql)
+            self.assertEqual(py_cat["learning:write:5b6934987ac87ee5"].pg_sql, base_cold_pg)
+            self.assertEqual(py_cat["learning:read:0a70c23c951a7122"].d1_sql, self.catalog["learning:read:0a70c23c951a7122"].d1_sql)
+            self.assertEqual(py_cat["learning:read:0a70c23c951a7122"].pg_sql, base_backfill_pg)
+        finally:
+            if prev_disable is None:
+                os.environ.pop("CLOUDSQL_B3_DISABLE_TSX", None)
+            else:
+                os.environ["CLOUDSQL_B3_DISABLE_TSX"] = prev_disable
+
+        # Build isolated temp mirror with worker/src copied so BOTH tsx and fallback execute against mutated TS!
+        with tempfile.TemporaryDirectory(prefix="b3_f2_mut_") as tmpdir:
+            tmp_root = Path(tmpdir)
+            shutil.copytree(REPO_ROOT / "worker/src", tmp_root / "worker/src")
+            shutil.copytree(REPO_ROOT / "worker/domain-schemas", tmp_root / "worker/domain-schemas")
+            (tmp_root / "scripts").symlink_to(REPO_ROOT / "scripts")
+            for rel in B3_ALL_FILES:
+                dst = tmp_root / rel
+                if not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(REPO_ROOT / rel, dst)
+
+            # Mutation F2-A (Claude's exact repro): GREATEST -> LEAST in retentionPredictionColdStats.ts::mergePg
+            rp_p = tmp_root / "worker/src/lib/retentionPredictionColdStats.ts"
+            rp_orig = rp_p.read_text(encoding="utf-8-sig")
+            rp_mut = rp_orig.replace("`GREATEST(${col}, EXCLUDED.${name})`", "`LEAST(${col}, EXCLUDED.${name})`", 1)
+            self.assertNotEqual(rp_mut, rp_orig)
+            rp_p.write_text(rp_mut, encoding="utf-8")
+
+            for disable_flag in ("0", "1"):
+                if disable_flag == "1":
+                    os.environ["CLOUDSQL_B3_DISABLE_TSX"] = "1"
+                else:
+                    os.environ.pop("CLOUDSQL_B3_DISABLE_TSX", None)
+                try:
+                    mut_cat = load_all_b3_dual_sql(tmp_root)
+                    mut_pg = mut_cat["learning:write:5b6934987ac87ee5"].pg_sql
+                    self.assertNotEqual(mut_pg, base_cold_pg, f"F2-A mutation undetected (disable_tsx={disable_flag})")
+                    self.assertIn("LEAST(prediction_cold_stats_v1.t_max, EXCLUDED.t_max)", mut_pg)
+                finally:
+                    os.environ.pop("CLOUDSQL_B3_DISABLE_TSX", None)
+            rp_p.write_text(rp_orig, encoding="utf-8")
+
+            # Mutation F2-B: mutate `=` -> `<>` in selectionReferenceEvidence.ts::buildStrategyFormalMatureCompatibilityPgSql
+            sre_p = tmp_root / "worker/src/lib/selectionReferenceEvidence.ts"
+            sre_orig = sre_p.read_text(encoding="utf-8-sig")
+            sre_mut = sre_orig.replace(
+                "(${tableAlias}.reference_contract_version = ${pContract} AND",
+                "(${tableAlias}.reference_contract_version <> ${pContract} AND",
+                1,
+            )
+            self.assertNotEqual(sre_mut, sre_orig)
+            sre_p.write_text(sre_mut, encoding="utf-8")
+
+            for disable_flag in ("0", "1"):
+                if disable_flag == "1":
+                    os.environ["CLOUDSQL_B3_DISABLE_TSX"] = "1"
+                else:
+                    os.environ.pop("CLOUDSQL_B3_DISABLE_TSX", None)
+                try:
+                    mut_cat = load_all_b3_dual_sql(tmp_root)
+                    mut_pg = mut_cat["learning:read:0a70c23c951a7122"].pg_sql
+                    self.assertNotEqual(mut_pg, base_backfill_pg, f"F2-B mutation undetected (disable_tsx={disable_flag})")
+                    self.assertIn("mr.reference_contract_version <> $4", mut_pg)
+                finally:
+                    os.environ.pop("CLOUDSQL_B3_DISABLE_TSX", None)
+            sre_p.write_text(sre_orig, encoding="utf-8")
+
+    def test_s1_live_parity_dsn_guard_rejects_non_test_database(self) -> None:
+        """CR r1 S1: test_p1_learning_b3_parity_live._require_pg_dsn MUST reject non-test DB names."""
+        import test_p1_learning_b3_parity_live as live_mod
+
+        prev = os.environ.get("CLOUDSQL_TEST_PG_DSN")
+        try:
+            os.environ["CLOUDSQL_TEST_PG_DSN"] = "postgresql://postgres@127.0.0.1:55484/postgres"
+            with self.assertRaises(RuntimeError):
+                live_mod._require_pg_dsn()
+            os.environ["CLOUDSQL_TEST_PG_DSN"] = "postgresql://postgres@127.0.0.1:55484/sv_b3_test"
+            self.assertEqual(live_mod._require_pg_dsn(), "postgresql://postgres@127.0.0.1:55484/sv_b3_test")
+        finally:
+            if prev is None:
+                os.environ.pop("CLOUDSQL_TEST_PG_DSN", None)
+            else:
+                os.environ["CLOUDSQL_TEST_PG_DSN"] = prev
 
     def test_spec7_parity_sha_lockfile_matches_live_catalog(self) -> None:
         self.assertTrue(

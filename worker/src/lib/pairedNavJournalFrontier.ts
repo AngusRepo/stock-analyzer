@@ -60,21 +60,24 @@ export function navJournalFrontierStatement(db: D1Database, rows: NavJournalFron
 //   - worker/src/lib/strategyAtomicNavAdoption.ts (954 Batch 1)
 //   - worker/src/lib/strategyRouteNavAdoption.ts (954 Batch 1)
 //   - worker/src/lib/expectedReturnServingRegistry.ts (954-b6)
-// Shared writer on `learning.paired_nav_daily_journal_v1`:
-//   - ml-controller/services/paired_nav_journal.py (954-ng)
+// Shared writers on `learning.paired_nav_daily_journal_v1`:
+//   - ml-controller/services/paired_nav_journal.py (954-ng / PR #935)
+//   - ml-controller/services/learning_write_outbox.py (replays daily journal appends)
 //
-// Under PG READ COMMITTED, callers MUST execute in this order inside the promotion
-// transaction BEFORE `NAV_JOURNAL_FRONTIER_GUARD_PG_SQL`:
+// Under PG READ COMMITTED (aligned byte-for-byte with PR #935 `paired_nav_journal.py`),
+// callers MUST execute in this order inside the promotion transaction BEFORE
+// `NAV_JOURNAL_FRONTIER_GUARD_PG_SQL`:
 //   1. PAIRED_NAV_JOURNAL_FRONTIER_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
-//   2. PAIRED_NAV_JOURNAL_FRONTIER_ADVISORY_LOCK_PG_SQL (per pair_id in ascending order;
-//      blocks concurrent `paired_nav_journal.py` INSERT of a new session for a guarded pair)
+//   2. PAIRED_NAV_JOURNAL_FRONTIER_ADVISORY_LOCK_PG_SQL (`learning:paired_nav_daily_journal:<pair_id>`,
+//      acquired per pair_id in ascending order; blocks concurrent `paired_nav_journal.py` /
+//      `learning_write_outbox.py` INSERT of a new session for a guarded pair)
 //   3. PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL (`FOR SHARE` on existing journal rows)
 //   4. NAV_JOURNAL_FRONTIER_GUARD_PG_SQL
 
 export const PAIRED_NAV_JOURNAL_FRONTIER_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
 export const PAIRED_NAV_JOURNAL_FRONTIER_ADVISORY_LOCK_PG_SQL =
-  "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_journal:' || $1::text, 0))"
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
 
 export const PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL = `
 SELECT pair_id, session_date

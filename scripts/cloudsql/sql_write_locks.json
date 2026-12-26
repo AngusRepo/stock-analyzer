@@ -63,33 +63,47 @@
     },
     {
       "file": "ml-controller/services/paired_nav_orphan_archive.py",
-      "sql_contains": "DELETE FROM paired_nav_frozen_parts_v1 WHERE snapshot_id=? AND part_no>=? AND part_no<?",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_snapshot:' || $1::text, 0))",
+      "sql_contains": "INSERT INTO {TABLE} ({EXPR}) VALUES ({EXPR})",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_snapshot:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+        "PAIRED_NAV_ORPHAN_LOCK_TIMEOUT_PG_SQL",
+        "PAIRED_NAV_ORPHAN_ADVISORY_LOCK_PG_SQL",
+        "PAIRED_NAV_ORPHAN_INSERT_ARCHIVE_PG_SQL"
+      ],
+      "rationale": "Orphan archive INSERT into learning.paired_nav_orphan_archives_v1 runs BEFORE INSERT trigger paired_nav_orphan_archive_guard checking paired_nav_frozen_parts_v1 count/range and absence of paired_nav_frozen_manifests_v1; serialized per snapshot_id with paired_nav_journal.py (954-ng / PR #935), paired_nav_cold.py (954-ng / PR #935), and learning_write_outbox.py via shared 64-bit learning:paired_nav_frozen_parts:<snapshot_id> advisory lock."
+    },
+    {
+      "file": "ml-controller/services/paired_nav_orphan_archive.py",
+      "sql_contains": "DELETE FROM paired_nav_frozen_parts_v1 WHERE snapshot_id=? AND part_no>=? AND part_no<?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
         "PAIRED_NAV_ORPHAN_LOCK_TIMEOUT_PG_SQL",
         "PAIRED_NAV_ORPHAN_ADVISORY_LOCK_PG_SQL",
         "PAIRED_NAV_ORPHAN_GUARD_ARCHIVE_FOR_SHARE_PG_SQL",
         "PAIRED_NAV_ORPHAN_ROW_LOCK_PARTS_PG_SQL"
       ],
-      "rationale": "Content-checked DELETE on paired_nav_frozen_parts_v1 after verifying paired_nav_orphan_archives_v1 and absence of paired_nav_frozen_manifests_v1; serialized with paired_nav_cold.py (954-ng) and paired_nav_journal.py (954-ng) per snapshot_id via 64-bit learning:paired_nav_snapshot:<snapshot_id> advisory lock + FOR SHARE archive guard + SELECT legacy_rowid ... ORDER BY part_no ASC, legacy_rowid ASC FOR UPDATE row lock."
+      "rationale": "Content-checked DELETE on paired_nav_frozen_parts_v1 after verifying paired_nav_orphan_archives_v1 and absence of paired_nav_frozen_manifests_v1; serialized with paired_nav_cold.py (954-ng / PR #935), paired_nav_journal.py (954-ng / PR #935), and learning_write_outbox.py per snapshot_id via shared 64-bit learning:paired_nav_frozen_parts:<snapshot_id> advisory lock + FOR SHARE archive guard + SELECT legacy_rowid ... ORDER BY part_no ASC, legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "file": "worker/src/lib/pairedNavJournalFrontier.ts",
       "sql_contains": "nav_promotion_journal_frontier_changed",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_journal:' || $1::text, 0))",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_journal:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
         "FOR SHARE",
         "PAIRED_NAV_JOURNAL_FRONTIER_LOCK_TIMEOUT_PG_SQL",
         "PAIRED_NAV_JOURNAL_FRONTIER_ADVISORY_LOCK_PG_SQL",
         "PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL"
       ],
-      "rationale": "F4a promotion CAS guard inspecting learning.paired_nav_daily_journal_v1; callers (opbNavPublication.ts, strategyAtomicNavAdoption.ts, strategyRouteNavAdoption.ts, expectedReturnServingRegistry.ts) acquire per-pair_id advisory lock (shared with paired_nav_journal.py 954-ng) and FOR SHARE row locks in ascending (pair_id, session_date) order before running NAV_JOURNAL_FRONTIER_GUARD_PG_SQL."
+      "rationale": "F4a promotion CAS guard inspecting learning.paired_nav_daily_journal_v1; callers (opbNavPublication.ts, strategyAtomicNavAdoption.ts, strategyRouteNavAdoption.ts, expectedReturnServingRegistry.ts) acquire per-pair_id learning:paired_nav_daily_journal:<pair_id> advisory lock (aligned byte-for-byte with paired_nav_journal.py 954-ng / PR #935 and learning_write_outbox.py) and FOR SHARE row locks in ascending (pair_id, session_date) order before running NAV_JOURNAL_FRONTIER_GUARD_PG_SQL."
     },
     {
       "file": "worker/src/lib/retentionPredictionColdStats.ts",

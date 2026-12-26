@@ -22,7 +22,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass
@@ -584,13 +587,214 @@ def _extract_prediction_cold_stats_columns(src: str) -> list[tuple[str, str, str
     return cols
 
 
+_REAL_TS_RUNTIME_CACHE: dict[tuple[str, str, str], dict[str, str]] = {}
+
+
+def _find_tsx_bin(repo_root: Path) -> str | None:
+    if os.environ.get("CLOUDSQL_B3_DISABLE_TSX") == "1":
+        return None
+    for cand in (
+        repo_root / "worker/node_modules/.bin/tsx",
+        REPO_ROOT / "worker/node_modules/.bin/tsx",
+    ):
+        if cand.exists():
+            return str(cand)
+    return shutil.which("tsx")
+
+
+def _load_real_ts_dynamic_sql_via_tsx(repo_root: Path) -> dict[str, str] | None:
+    """Execute the REAL production TS modules via `tsx` so F2 dynamic SQLs
+    (`predictionColdStatsStatement`, `PREDICTION_COLD_STATS_UPSERT_PG_SQL`,
+    `buildStrategyFormalMatureCompatibilitySql`, `buildStrategyFormalMatureCompatibilityPgSql`,
+    `buildStrategyRedundancyBackfillDatesSql`, `buildStrategyRedundancyBackfillDatesPgSql`)
+    come directly from live TS execution — ZERO Python re-implementation.
+    """
+    tsx_bin = _find_tsx_bin(repo_root)
+    if not tsx_bin:
+        return None
+    rpcs_path = (repo_root / "worker/src/lib/retentionPredictionColdStats.ts").resolve()
+    sre_path = (repo_root / "worker/src/lib/selectionReferenceEvidence.ts").resolve()
+    if not rpcs_path.exists() or not sre_path.exists():
+        return None
+    cache_key = (
+        str(repo_root.resolve()),
+        hashlib.sha256(rpcs_path.read_bytes()).hexdigest(),
+        hashlib.sha256(sre_path.read_bytes()).hexdigest(),
+    )
+    cached = _REAL_TS_RUNTIME_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    script = f"""
+import {{ PREDICTION_COLD_STATS_UPSERT_PG_SQL, predictionColdStatsStatement }} from {json.dumps(rpcs_path.as_uri())};
+import {{
+  buildStrategyFormalMatureCompatibilitySql,
+  buildStrategyFormalMatureCompatibilityPgSql,
+  buildStrategyRedundancyBackfillDatesSql,
+  buildStrategyRedundancyBackfillDatesPgSql,
+}} from {json.dumps(sre_path.as_uri())};
+
+let capturedColdD1 = '';
+const mockDb = {{
+  prepare(sql: string) {{
+    capturedColdD1 = sql;
+    return {{ bind() {{ return {{}}; }} }};
+  }},
+}} as any;
+predictionColdStatsStatement(mockDb, [{{ __cursor_key: 1 }}]);
+const compatD1 = buildStrategyFormalMatureCompatibilitySql('mr');
+const compatPg = buildStrategyFormalMatureCompatibilityPgSql('mr', 4);
+process.stdout.write(JSON.stringify({{
+  cold_stats_d1_sql: capturedColdD1.trim(),
+  cold_stats_pg_sql: PREDICTION_COLD_STATS_UPSERT_PG_SQL.trim(),
+  formal_mature_compat_d1: compatD1.sql.trim(),
+  formal_mature_compat_pg: compatPg.sql.trim(),
+  redundancy_backfill_d1_sql: buildStrategyRedundancyBackfillDatesSql(compatD1).trim(),
+  redundancy_backfill_pg_sql: buildStrategyRedundancyBackfillDatesPgSql(compatPg).trim(),
+}}));
+"""
+    proc = subprocess.run(
+        [tsx_bin, "-e", script],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"tsx real-TS extraction failed (exit {proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    result = json.loads(proc.stdout)
+    _REAL_TS_RUNTIME_CACHE[cache_key] = result
+    return result
+
+
+def _extract_cold_stats_merge_from_ts_source(rpcs_src: str, rpcs_cols: list[tuple[str, str, str]]) -> tuple[str, str]:
+    """Pure-Python source-derived fallback (ONLY when `tsx` is absent in controller-only CI).
+    Extracts the ACTUAL template literals from `merge()` and `mergePg()` in
+    `retentionPredictionColdStats.ts` so mutating `GREATEST`/`LEAST` or merge expressions in
+    TS source IMMEDIATELY changes the extracted SQL.
+    """
+    d1_body = _extract_ts_function_body(rpcs_src, "merge")
+    pg_body = _extract_ts_function_body(rpcs_src, "mergePg")
+
+    def _scan_backticks(body: str) -> list[str]:
+        out: list[str] = []
+        i = 0
+        while i < len(body):
+            if body[i] == "`":
+                lit, i = _scan_ts_string_literal(body, i)
+                out.append(lit)
+            else:
+                i += 1
+        return out
+
+    d1_lits = _scan_backticks(d1_body)
+    pg_lits = _scan_backticks(pg_body)
+    if len(d1_lits) < 4 or len(pg_lits) < 6:
+        raise ValueError(f"Unexpected template literal structure in merge/mergePg: d1={len(d1_lits)} pg={len(pg_lits)}")
+
+    # d1_lits: [count_tmpl, sum_both_tmpl, minmax_both_tmpl, case_tmpl]
+    d1_count_t, d1_sum_t, d1_minmax_t, d1_case_t = d1_lits[0], d1_lits[1], d1_lits[2], d1_lits[3]
+    # pg_lits: [col_tmpl, count_tmpl, sum_both_tmpl, max_both_tmpl, min_both_tmpl, case_tmpl]
+    pg_col_t, pg_count_t, pg_sum_t, pg_max_t, pg_min_t, pg_case_t = (
+        pg_lits[0],
+        pg_lits[1],
+        pg_lits[2],
+        pg_lits[3],
+        pg_lits[4],
+        pg_lits[5],
+    )
+
+    d1_rows: list[str] = []
+    pg_rows: list[str] = []
+    for name, kind, _ in rpcs_cols:
+        if kind == "count":
+            d1_rows.append(d1_count_t.replace("${name}", name))
+        else:
+            both_d1 = (d1_sum_t if kind == "sum" else d1_minmax_t).replace("${name}", name).replace("${kind}", kind)
+            d1_rows.append(d1_case_t.replace("${name}", name).replace("${both}", both_d1))
+
+        col = pg_col_t.replace("${name}", name)
+        if kind == "count":
+            pg_rows.append(pg_count_t.replace("${name}", name).replace("${col}", col))
+        else:
+            if kind == "sum":
+                both_pg = pg_sum_t.replace("${name}", name).replace("${col}", col)
+            elif kind == "max":
+                both_pg = pg_max_t.replace("${name}", name).replace("${col}", col)
+            else:
+                both_pg = pg_min_t.replace("${name}", name).replace("${col}", col)
+            pg_rows.append(pg_case_t.replace("${name}", name).replace("${col}", col).replace("${both}", both_pg))
+
+    return ",\n      ".join(d1_rows), ",\n  ".join(pg_rows)
+
+
+def _extract_formal_mature_compat_from_ts_source(sre_src: str) -> tuple[str, str, list[int]]:
+    """Pure-Python source-derived fallback (ONLY when `tsx` is absent in controller-only CI).
+    Extracts the ACTUAL clause templates verbatim from `buildStrategyFormalMatureCompatibilitySql`
+    and `buildStrategyFormalMatureCompatibilityPgSql` in `selectionReferenceEvidence.ts`.
+    """
+    m_compat = re.search(
+        r"export\s+const\s+SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY\s*=\s*\[([\s\S]*?)\]\s*as\s+const",
+        sre_src,
+    )
+    if not m_compat:
+        raise ValueError("Could not extract SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY")
+    pair_counts: list[int] = []
+    for entry_m in re.finditer(r"\{([\s\S]*?)\}", m_compat.group(1)):
+        m_lv = re.search(r"labelerVersions\s*:\s*\[([\s\S]*?)\]", entry_m.group(1))
+        if not m_lv:
+            continue
+        lv_tokens = [t.strip() for t in m_lv.group(1).split(",") if t.strip()]
+        pair_counts.append(len(lv_tokens))
+    if not pair_counts:
+        raise ValueError("Parsed 0 pairs in SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY")
+
+    def _find_clause_tmpl(fn_name: str) -> str:
+        body = _extract_ts_function_body(sre_src, fn_name)
+        i = 0
+        while i < len(body):
+            if body[i] == "`":
+                lit, i = _scan_ts_string_literal(body, i)
+                if "reference_contract_version" in lit:
+                    return lit
+            else:
+                i += 1
+        raise ValueError(f"Could not locate reference_contract_version template in {fn_name}")
+
+    d1_tmpl = _find_clause_tmpl("buildStrategyFormalMatureCompatibilitySql")
+    pg_tmpl = _find_clause_tmpl("buildStrategyFormalMatureCompatibilityPgSql")
+
+    d1_clauses: list[str] = []
+    pg_clauses: list[str] = []
+    pg_idx = 4
+    for lv_n in pair_counts:
+        d1_lv = ", ".join("?" for _ in range(lv_n))
+        d1_clauses.append(
+            d1_tmpl.replace("${tableAlias}", "mr").replace("${entry.labelerVersions.map(() => '?').join(', ')}", d1_lv)
+        )
+        p_rc = f"${pg_idx}"
+        pg_idx += 1
+        p_lvs = ", ".join(f"${pg_idx + j}" for j in range(lv_n))
+        pg_idx += lv_n
+        pg_clauses.append(
+            pg_tmpl.replace("${tableAlias}", "mr")
+            .replace("${pContract}", p_rc)
+            .replace("${pLabelers.join(', ')}", p_lvs)
+        )
+    return "(" + " OR ".join(d1_clauses) + ")", "(" + " OR ".join(pg_clauses) + ")", pair_counts
+
+
 # ---------------------------------------------------------------------------
 # 4. Production source fragment extractor (zero hand-copied fragments)
 # ---------------------------------------------------------------------------
 
 def extract_b3_source_fragments(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
-    """Extract every dynamic SQL fragment directly from production source / AST."""
+    """Extract every dynamic SQL fragment directly from production source / runtime TS / AST."""
     frags: dict[str, Any] = {}
+    ts_runtime = _load_real_ts_dynamic_sql_via_tsx(repo_root)
+    if ts_runtime is not None:
+        frags["ts_runtime"] = ts_runtime
 
     # 4a. strategyLabelMatrixRunSummary.ts
     ms_src = (repo_root / "worker/src/lib/strategyLabelMatrixRunSummary.ts").read_text(encoding="utf-8-sig")
@@ -678,33 +882,19 @@ def extract_b3_source_fragments(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     pnoa_cols = tuple(re.findall(r"'([a-z_][a-z0-9_]*)'\s*:", m_row.group(1)))
     frags["paired_nav_orphan.insert_columns"] = pnoa_cols
 
-    # 4f. retentionPredictionColdStats.ts PREDICTION_COLD_STATS_COLUMNS + D1/PG merge builders
+    # 4f. retentionPredictionColdStats.ts — loaded directly from real TS runtime via `tsx`
+    #     (with source-derived template fallback ONLY when `tsx` is absent in pure-Python CI).
     rpcs_src = (repo_root / "worker/src/lib/retentionPredictionColdStats.ts").read_text(encoding="utf-8-sig")
     rpcs_cols = _extract_prediction_cold_stats_columns(rpcs_src)
     frags["retention_cold_stats.columns"] = rpcs_cols
     frags["retention_cold_stats.names"] = [c[0] for c in rpcs_cols]
     frags["retention_cold_stats.select_exprs"] = [c[2] for c in rpcs_cols]
-
-    def _d1_merge(name: str, kind: str) -> str:
-        if kind == "count":
-            return f"{name}={name}+excluded.{name}"
-        both = f"{name}+excluded.{name}" if kind == "sum" else f"{kind}({name},excluded.{name})"
-        return f"{name}=CASE WHEN {name} IS NULL THEN excluded.{name} WHEN excluded.{name} IS NULL THEN {name} ELSE {both} END"
-
-    def _pg_merge(name: str, kind: str) -> str:
-        col = f"prediction_cold_stats_v1.{name}"
-        if kind == "count":
-            return f"{name} = {col} + EXCLUDED.{name}"
-        if kind == "sum":
-            both = f"{col} + EXCLUDED.{name}"
-        elif kind == "max":
-            both = f"GREATEST({col}, EXCLUDED.{name})"
-        else:
-            both = f"LEAST({col}, EXCLUDED.{name})"
-        return f"{name} = CASE WHEN {col} IS NULL THEN EXCLUDED.{name} WHEN EXCLUDED.{name} IS NULL THEN {col} ELSE {both} END"
-
-    frags["retention_cold_stats.d1_merge"] = ",\n      ".join(_d1_merge(n, k) for n, k, _ in rpcs_cols)
-    frags["retention_cold_stats.pg_merge"] = ",\n  ".join(_pg_merge(n, k) for n, k, _ in rpcs_cols)
+    d1_merge_src, pg_merge_src = _extract_cold_stats_merge_from_ts_source(rpcs_src, rpcs_cols)
+    frags["retention_cold_stats.d1_merge"] = d1_merge_src
+    frags["retention_cold_stats.pg_merge"] = pg_merge_src
+    if ts_runtime is not None:
+        frags["retention_cold_stats.real_d1_sql"] = ts_runtime["cold_stats_d1_sql"]
+        frags["retention_cold_stats.real_pg_sql"] = ts_runtime["cold_stats_pg_sql"]
 
     # 4g. s12ReplayRewardHistory.ts
     s12_src = (repo_root / "worker/src/lib/s12ReplayRewardHistory.ts").read_text(encoding="utf-8-sig")
@@ -715,39 +905,18 @@ def extract_b3_source_fragments(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     frags["s12_replay.reward_hot_pg"] = s12_consts["S12_REWARD_HOT_PG_SQL"]
 
     # 4h. selectionReferenceEvidence.ts formal mature compatibility & validatedAttempt fragments
+    #     — loaded directly from real TS runtime via `tsx` (with source-derived fallback if `tsx` absent).
     sre_src = (repo_root / "worker/src/lib/selectionReferenceEvidence.ts").read_text(encoding="utf-8-sig")
-    sre_consts = _extract_ts_const_strings(sre_src, {**spec_consts, **aff_consts})
-    # Count compatibility pairs from SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY in source
-    m_compat = re.search(
-        r"export\s+const\s+SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY\s*=\s*\[([\s\S]*?)\]\s*as\s+const",
-        sre_src,
-    )
-    if not m_compat:
-        raise ValueError("Could not extract SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY")
-    compat_pairs: list[tuple[str, int]] = []
-    for entry_m in re.finditer(r"\{([\s\S]*?)\}", m_compat.group(1)):
-        eb = entry_m.group(1)
-        m_lv = re.search(r"labelerVersions\s*:\s*\[([\s\S]*?)\]", eb)
-        if not m_lv:
-            continue
-        lv_tokens = [t.strip() for t in m_lv.group(1).split(",") if t.strip()]
-        compat_pairs.append(("pair", len(lv_tokens)))
-    if not compat_pairs:
-        raise ValueError("Parsed 0 pairs in SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY")
-    d1_clauses = []
-    pg_clauses = []
-    pg_idx = 4  # $1=json, $2=startDate, $3=endDate
-    for _, lv_n in compat_pairs:
-        d1_lv = ", ".join("?" for _ in range(lv_n))
-        d1_clauses.append(f"(mr.reference_contract_version=? AND mr.labeler_version IN ({d1_lv}))")
-        p_rc = f"${pg_idx}"
-        pg_idx += 1
-        p_lvs = ", ".join(f"${pg_idx + j}" for j in range(lv_n))
-        pg_idx += lv_n
-        pg_clauses.append(f"(mr.reference_contract_version = {p_rc} AND mr.labeler_version IN ({p_lvs}))")
-    frags["selection_ref.formal_mature_compat_d1"] = "(" + " OR ".join(d1_clauses) + ")"
-    frags["selection_ref.formal_mature_compat_pg"] = "(" + " OR ".join(pg_clauses) + ")"
-    frags["selection_ref.formal_mature_compat_pair_counts"] = [n for _, n in compat_pairs]
+    compat_d1_src, compat_pg_src, compat_counts = _extract_formal_mature_compat_from_ts_source(sre_src)
+    if ts_runtime is not None:
+        frags["selection_ref.formal_mature_compat_d1"] = ts_runtime["formal_mature_compat_d1"]
+        frags["selection_ref.formal_mature_compat_pg"] = ts_runtime["formal_mature_compat_pg"]
+        frags["selection_ref.real_backfill_d1_sql"] = ts_runtime["redundancy_backfill_d1_sql"]
+        frags["selection_ref.real_backfill_pg_sql"] = ts_runtime["redundancy_backfill_pg_sql"]
+    else:
+        frags["selection_ref.formal_mature_compat_d1"] = compat_d1_src
+        frags["selection_ref.formal_mature_compat_pg"] = compat_pg_src
+    frags["selection_ref.formal_mature_compat_pair_counts"] = compat_counts
 
     # Extract persist & relabel validatedAttempt subqueries directly from D1 & PG functions
     # In selectionReferenceEvidence.ts, D1 `const validatedAttempt = ...` appears twice: first in persist, second in relabel.
@@ -812,18 +981,21 @@ def _build_all_pg_sql_resolvers(
                 {"matureSummaryUsable": frags["matrix_run_summary.usable_inline_mr"]},
             ).strip()
         elif rel == "worker/src/lib/retentionPredictionColdStats.ts":
-            body = _extract_ts_iife_body(src, "PREDICTION_COLD_STATS_UPSERT_PG_SQL")
-            tmpl = _extract_last_return_template(body)
-            tmpl = tmpl.replace("${names.join(', ')}", ", ".join(frags["retention_cold_stats.names"]))
-            tmpl = tmpl.replace(
-                "${PREDICTION_COLD_STATS_COLUMNS.map(([, , sql]) => sql).join(', ')}",
-                ", ".join(frags["retention_cold_stats.select_exprs"]),
-            )
-            tmpl = tmpl.replace(
-                "${PREDICTION_COLD_STATS_COLUMNS.map(([name, kind]) => mergePg(name, kind)).join(',\\n  ')}",
-                frags["retention_cold_stats.pg_merge"],
-            )
-            consts["PREDICTION_COLD_STATS_UPSERT_PG_SQL"] = _resolve_ts_template(tmpl, consts).strip()
+            if "retention_cold_stats.real_pg_sql" in frags:
+                consts["PREDICTION_COLD_STATS_UPSERT_PG_SQL"] = frags["retention_cold_stats.real_pg_sql"]
+            else:
+                body = _extract_ts_iife_body(src, "PREDICTION_COLD_STATS_UPSERT_PG_SQL")
+                tmpl = _extract_last_return_template(body)
+                tmpl = tmpl.replace("${names.join(', ')}", ", ".join(frags["retention_cold_stats.names"]))
+                tmpl = tmpl.replace(
+                    "${PREDICTION_COLD_STATS_COLUMNS.map(([, , sql]) => sql).join(', ')}",
+                    ", ".join(frags["retention_cold_stats.select_exprs"]),
+                )
+                tmpl = tmpl.replace(
+                    "${PREDICTION_COLD_STATS_COLUMNS.map(([name, kind]) => mergePg(name, kind)).join(',\\n  ')}",
+                    frags["retention_cold_stats.pg_merge"],
+                )
+                consts["PREDICTION_COLD_STATS_UPSERT_PG_SQL"] = _resolve_ts_template(tmpl, consts).strip()
         elif rel == "worker/src/lib/selectionReferenceEvidence.ts":
             consts["PERSIST_VALIDATED_ATTEMPT_PROBE_PG_SQL"] = frags["selection_ref.pg_persist_va_fn"](1)
             consts["RELABEL_VALIDATED_ATTEMPT_PROBE_PG_SQL"] = frags["selection_ref.pg_relabel_va_fn"](1)
@@ -1257,18 +1429,21 @@ def load_all_b3_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B3DualSql]:
     # ------------------------------------------------------------------
     rel = "worker/src/lib/retentionPredictionColdStats.ts"
     c, _ = ts_data[rel]
-    rpcs_d1 = (
-        inv_by_file[rel]["learning:write:5b6934987ac87ee5"]["raw_sql"]
-        .replace("${names.join(', ')}", ", ".join(frags["retention_cold_stats.names"]))
-        .replace(
-            "${PREDICTION_COLD_STATS_COLUMNS.map(([, , sql]) => sql).join(', ')}",
-            ", ".join(frags["retention_cold_stats.select_exprs"]),
+    if "retention_cold_stats.real_d1_sql" in frags:
+        rpcs_d1 = frags["retention_cold_stats.real_d1_sql"]
+    else:
+        rpcs_d1 = (
+            inv_by_file[rel]["learning:write:5b6934987ac87ee5"]["raw_sql"]
+            .replace("${names.join(', ')}", ", ".join(frags["retention_cold_stats.names"]))
+            .replace(
+                "${PREDICTION_COLD_STATS_COLUMNS.map(([, , sql]) => sql).join(', ')}",
+                ", ".join(frags["retention_cold_stats.select_exprs"]),
+            )
+            .replace(
+                "${PREDICTION_COLD_STATS_COLUMNS.map(([name, kind]) => merge(name, kind)).join(',\\n      ')}",
+                frags["retention_cold_stats.d1_merge"],
+            )
         )
-        .replace(
-            "${PREDICTION_COLD_STATS_COLUMNS.map(([name, kind]) => merge(name, kind)).join(',\\n      ')}",
-            frags["retention_cold_stats.d1_merge"],
-        )
-    )
     add(
         rel,
         "learning:write:5b6934987ac87ee5",
@@ -1299,19 +1474,29 @@ def load_all_b3_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B3DualSql]:
     # ------------------------------------------------------------------
     rel = "worker/src/lib/selectionReferenceEvidence.ts"
     c, src = ts_data[rel]
-    add(
-        rel,
-        "learning:read:0a70c23c951a7122",
-        "buildStrategyRedundancyBackfillDatesPgSql(buildStrategyFormalMatureCompatibilityPgSql('mr', 4))",
-        _render_ts_builder(
+    backfill_d1_sql = (
+        frags["selection_ref.real_backfill_d1_sql"]
+        if "selection_ref.real_backfill_d1_sql" in frags
+        else inv_by_file[rel]["learning:read:0a70c23c951a7122"]["raw_sql"].replace(
+            "${formalMatureCompatibility.sql}", frags["selection_ref.formal_mature_compat_d1"]
+        )
+    )
+    backfill_pg_sql = (
+        frags["selection_ref.real_backfill_pg_sql"]
+        if "selection_ref.real_backfill_pg_sql" in frags
+        else _render_ts_builder(
             src,
             c,
             "buildStrategyRedundancyBackfillDatesPgSql",
             {"compatSql": frags["selection_ref.formal_mature_compat_pg"]},
-        ),
-        d1_sql=inv_by_file[rel]["learning:read:0a70c23c951a7122"]["raw_sql"].replace(
-            "${formalMatureCompatibility.sql}", frags["selection_ref.formal_mature_compat_d1"]
-        ),
+        )
+    )
+    add(
+        rel,
+        "learning:read:0a70c23c951a7122",
+        "buildStrategyRedundancyBackfillDatesPgSql(buildStrategyFormalMatureCompatibilityPgSql('mr', 4))",
+        backfill_pg_sql,
+        d1_sql=backfill_d1_sql,
     )
     add(
         rel,

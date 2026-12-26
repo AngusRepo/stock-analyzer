@@ -85,15 +85,19 @@ def release_orphan(*,query,writer,snapshot_id,expected_checksum,approval_id,stor
 
 # ── Card #954 (P1 learning Batch 3): PG-native SQL & locks (additive; D1 unchanged) ──
 #
-# Shared writers on `learning.paired_nav_frozen_parts_v1`:
+# Shared writers on `learning.paired_nav_frozen_parts_v1` / `learning.paired_nav_frozen_manifests_v1` / `learning.paired_nav_orphan_archives_v1`:
 #   - ml-controller/services/paired_nav_orphan_archive.py (954-b3):
 #     PAIRED_NAV_ORPHAN_INSERT_ARCHIVE_PG_SQL, PAIRED_NAV_ORPHAN_DELETE_PARTS_RANGE_PG_SQL
-#   - ml-controller/services/paired_nav_cold.py (954-ng): hot release deletes parts
-#   - ml-controller/services/paired_nav_journal.py (954-ng): freezes parts + manifest
+#   - ml-controller/services/paired_nav_cold.py (954-ng / PR #935): hot release deletes parts
+#   - ml-controller/services/paired_nav_journal.py (954-ng / PR #935): freezes parts + manifest
+#   - ml-controller/services/learning_write_outbox.py: replays manifest writes
 #
-# Transaction lock sequence (READ COMMITTED):
+# Transaction lock sequence (READ COMMITTED — aligned byte-for-byte with PR #935 `paired_nav_journal.py` & `paired_nav_cold.py`):
 #   1. PAIRED_NAV_ORPHAN_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
-#   2. PAIRED_NAV_ORPHAN_ADVISORY_LOCK_PG_SQL (`learning:paired_nav_snapshot:<snapshot_id>`)
+#   2. PAIRED_NAV_ORPHAN_ADVISORY_LOCK_PG_SQL (`learning:paired_nav_frozen_parts:<snapshot_id>`)
+#      - Used in BOTH `archive_orphan` (BEFORE `PAIRED_NAV_ORPHAN_INSERT_ARCHIVE_PG_SQL`, whose
+#        BEFORE INSERT trigger `paired_nav_orphan_archive_guard` counts parts & checks manifest absence)
+#        AND `release_orphan` (BEFORE `PAIRED_NAV_ORPHAN_DELETE_PARTS_RANGE_PG_SQL`).
 #   3. In `release_orphan`:
 #      - PAIRED_NAV_ORPHAN_GUARD_ARCHIVE_FOR_SHARE_PG_SQL (`FOR SHARE` on archive row)
 #      - PAIRED_NAV_ORPHAN_ROW_LOCK_PARTS_PG_SQL (`SELECT legacy_rowid ... ORDER BY part_no ASC, legacy_rowid ASC FOR UPDATE`)
@@ -104,7 +108,7 @@ def release_orphan(*,query,writer,snapshot_id,expected_checksum,approval_id,stor
 PAIRED_NAV_ORPHAN_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
 PAIRED_NAV_ORPHAN_ADVISORY_LOCK_PG_SQL = (
-    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_snapshot:' || $1::text, 0))"
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))"
 )
 
 PAIRED_NAV_ORPHAN_GUARD_ARCHIVE_FOR_SHARE_PG_SQL = """

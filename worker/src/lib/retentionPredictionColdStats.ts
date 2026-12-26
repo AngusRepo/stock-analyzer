@@ -94,13 +94,17 @@ export function predictionColdStatsStatement(db: D1Database, rows: Record<string
 //   - worker/src/lib/retentionPredictionColdStats.ts (954-b3): aggregates deleted rows
 //     into `learning.prediction_cold_stats_v1` inside the exact-delete transaction
 //   - worker/src/lib/retentionExactRows.ts (957-b2): exact DELETE on `learning.predictions`
-//   - worker/src/lib/retentionColdRestamp.ts (956-b3): restamps `learning.prediction_cold_stats_v1`
+//   - worker/src/lib/retentionColdRestamp.ts (956-b3 / PR #934): restamps `learning.prediction_cold_stats_v1`
+//     (Note: this module acquires `retention_exact_delete:'learning':'predictions'` and does NOT
+//     acquire `learning:decision_log_released_floor`; both cold-stats aggregation and PR #934
+//     restamp are additive/commutative, and `ORDER BY p.stock_id ASC, p.model_name ASC` aligns
+//     PK row-lock acquisition order with PR #934 to prevent lock-order deadlocks.)
 //
 // Transaction lock sequence (READ COMMITTED — aligned byte-for-byte with `retentionExactRows.ts`):
 //   1. RETENTION_PREDICTION_COLD_STATS_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
 //   2. RETENTION_PREDICTION_COLD_STATS_ADVISORY_LOCK_PG_SQL (`retention_exact_delete:'learning':'predictions'`)
 //   3. RETENTION_PREDICTION_COLD_STATS_ROW_LOCK_PG_SQL (`SELECT id FROM learning.predictions ... ORDER BY id ASC FOR UPDATE`)
-//   4. PREDICTION_COLD_STATS_UPSERT_PG_SQL (uses `GREATEST`/`LEAST` with explicit NULL guards matching SQLite 2-arg `MAX`/`MIN`)
+//   4. PREDICTION_COLD_STATS_UPSERT_PG_SQL (`ORDER BY p.stock_id ASC, p.model_name ASC`; uses `GREATEST`/`LEAST` with explicit NULL guards matching SQLite 2-arg `MAX`/`MIN`)
 
 const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 
@@ -142,6 +146,7 @@ SELECT p.stock_id, p.model_name, ${PREDICTION_COLD_STATS_COLUMNS.map(([, , sql])
      FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
  )
  GROUP BY p.stock_id, p.model_name
+ ORDER BY p.stock_id ASC, p.model_name ASC
 ON CONFLICT (stock_id, model_name) DO UPDATE SET
   ${PREDICTION_COLD_STATS_COLUMNS.map(([name, kind]) => mergePg(name, kind)).join(',\n  ')},
   archived_rows = prediction_cold_stats_v1.archived_rows + EXCLUDED.archived_rows,

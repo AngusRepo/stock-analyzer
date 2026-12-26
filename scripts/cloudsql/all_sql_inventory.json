@@ -14200,8 +14200,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "Orphan archive INSERT into learning.paired_nav_orphan_archives_v1 runs BEFORE INSERT trigger paired_nav_orphan_archive_guard checking paired_nav_frozen_parts_v1 count/range and absence of paired_nav_frozen_manifests_v1; serialized per snapshot_id with paired_nav_journal.py (954-ng / PR #935), paired_nav_cold.py (954-ng / PR #935), and learning_write_outbox.py via shared 64-bit learning:paired_nav_frozen_parts:<snapshot_id> advisory lock."
     },
     {
       "statement_key": "learning:read:447c3bd2d6b5fabc",
@@ -14288,8 +14288,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_snapshot:' || $1::text, 0))",
-      "lock_rationale": "Content-checked DELETE on paired_nav_frozen_parts_v1 after verifying paired_nav_orphan_archives_v1 and absence of paired_nav_frozen_manifests_v1; serialized with paired_nav_cold.py (954-ng) and paired_nav_journal.py (954-ng) per snapshot_id via 64-bit learning:paired_nav_snapshot:<snapshot_id> advisory lock + FOR SHARE archive guard + SELECT legacy_rowid ... ORDER BY part_no ASC, legacy_rowid ASC FOR UPDATE row lock."
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "Content-checked DELETE on paired_nav_frozen_parts_v1 after verifying paired_nav_orphan_archives_v1 and absence of paired_nav_frozen_manifests_v1; serialized with paired_nav_cold.py (954-ng / PR #935), paired_nav_journal.py (954-ng / PR #935), and learning_write_outbox.py per snapshot_id via shared 64-bit learning:paired_nav_frozen_parts:<snapshot_id> advisory lock + FOR SHARE archive guard + SELECT legacy_rowid ... ORDER BY part_no ASC, legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:36b3f1b17c31dc24",

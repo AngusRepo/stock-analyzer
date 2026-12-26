@@ -52,6 +52,7 @@ from p1_learning_b3_sql_catalog import (  # noqa: E402
     load_b3_lock_sql,
     load_b3_secondary_variants,
 )
+import pg_catalog_diff as pcd  # noqa: E402
 from pg_mirror.translate import load_domain_schema  # noqa: E402
 from pg_native_parity import (  # noqa: E402
     DualDbParityRunner,
@@ -80,6 +81,9 @@ def _require_pg_dsn() -> str:
         if pytest is not None:
             pytest.fail(msg)
         raise AssertionError(msg)
+    # S1: Fail closed before connecting or running DROP SCHEMA ... CASCADE unless DSN is
+    # strictly local AND targets an explicit *test* database (guards against local Cloud SQL proxy).
+    pcd.assert_safe_local_test_dsn(dsn)
     return dsn
 
 
@@ -1814,6 +1818,272 @@ class TestP1LearningB3ParityLive(unittest.TestCase):
             unprotected_b_sql=[
                 ("SELECT payload_checksum FROM learning.paired_nav_daily_journal_v1 WHERE pair_id = $1 AND session_date = $2", ("pair-1", "2026-12-18")),
             ],
+        )
+
+    def test_05b_cr_r1_f1_cross_pr935_real_constants_and_lock_revert_mutation_red(self) -> None:
+        """CR r1 F1 verification: 2-connection PG16 race tests in BOTH orderings (A->B & B->A)
+        against PR #935 (`540d8566b`) REAL production PG constants + REAL triggers, plus
+        lock-name-revert mutation RED proofs (reproducing exact Claude CR r1 F1(a) & F1(b)).
+        """
+        import psycopg  # type: ignore[import-not-found]
+
+        # Exact production PG constants from PR #935 (`540d8566b`, ml-controller/services/paired_nav_journal.py)
+        pr935_timeout = "SET LOCAL lock_timeout = '5s'"
+        pr935_lock_frozen_parts = (
+            "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))"
+        )
+        pr935_lock_daily_pair = (
+            "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+        )
+        pr935_insert_part = (
+            "INSERT INTO learning.paired_nav_frozen_parts_v1 (snapshot_id, part_no, payload_text) "
+            "VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
+        )
+        pr935_insert_manifest = (
+            "INSERT INTO learning.paired_nav_frozen_manifests_v1 ("
+            "snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+            "part_count, prospective, snapshot_kind, parent_snapshot_id"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING"
+        )
+        pr935_insert_journal = (
+            "INSERT INTO learning.paired_nav_daily_journal_v1 ("
+            "pair_id, session_date, snapshot_id, previous_checksum, payload_json, payload_checksum"
+            ") SELECT $1, $2, $3, $4, $5, $6 "
+            "WHERE NOT EXISTS ("
+            "  SELECT 1 FROM learning.paired_nav_daily_journal_v1 WHERE pair_id = $7 AND session_date > $8"
+            ") AND COALESCE(("
+            "  SELECT payload_checksum FROM learning.paired_nav_daily_journal_v1 "
+            "  WHERE pair_id = $9 AND session_date < $10 ORDER BY session_date DESC LIMIT 1"
+            "), '') = $11 "
+            "ON CONFLICT DO NOTHING"
+        )
+        b3_orphan_insert_sql = CATALOG["learning:write:2143e23fcf382de5"].pg_sql
+        b3_journal_guard_sql = CATALOG["learning:read:291fa5d8c0d13cc4"].pg_sql
+
+        def _seed_pg_only_parts(sid: str) -> None:
+            with psycopg.RawCursor(self.pg_conn) as cur:
+                cur.execute(pr935_insert_part, (sid, 0, '{"p":0}'))
+                cur.execute(pr935_insert_part, (sid, 1, '{"p":1}'))
+            self.pg_conn.commit()
+
+        def _run_two_conn_expect(
+            label: str,
+            ops_a: list[tuple[str, tuple[Any, ...]]],
+            ops_b: list[tuple[str, tuple[Any, ...]]],
+            *,
+            expect_b_blocks: bool,
+            expect_b_error_substr: str | None = None,
+        ) -> None:
+            c1 = psycopg.connect(self.pg_dsn)
+            c2 = psycopg.connect(self.pg_dsn)
+            try:
+                with psycopg.RawCursor(c1) as cur1:
+                    for sql, params in ops_a:
+                        cur1.execute(sql, params or None)
+                        if cur1.description:
+                            cur1.fetchall()
+
+                b_started = threading.Event()
+                b_finished = threading.Event()
+                b_err: list[BaseException] = []
+
+                def _worker_b() -> None:
+                    try:
+                        with psycopg.RawCursor(c2) as cur2:
+                            b_started.set()
+                            for sql, params in ops_b:
+                                cur2.execute(sql, params or None)
+                                if cur2.description:
+                                    cur2.fetchall()
+                            c2.commit()
+                    except BaseException as exc:  # noqa: BLE001
+                        c2.rollback()
+                        b_err.append(exc)
+                    finally:
+                        b_finished.set()
+
+                t = threading.Thread(target=_worker_b, daemon=True)
+                t.start()
+                self.assertTrue(b_started.wait(timeout=3.0), f"{label}: worker B failed to start")
+                finished_early = b_finished.wait(timeout=0.25)
+                if expect_b_blocks:
+                    self.assertFalse(finished_early, f"{label}: Conn B did NOT block while Conn A held lock (b_err={b_err})")
+                    c1.commit()
+                    self.assertTrue(b_finished.wait(timeout=5.0), f"{label}: Conn B did not unblock after Conn A committed")
+                else:
+                    self.assertTrue(finished_early, f"{label}: mutation-RED Conn B unexpectedly blocked")
+                    c1.commit()
+                if expect_b_error_substr is not None:
+                    self.assertEqual(len(b_err), 1, f"{label}: expected error containing {expect_b_error_substr!r}, got {b_err}")
+                    self.assertIn(expect_b_error_substr, str(b_err[0]))
+                else:
+                    self.assertEqual(b_err, [], f"{label}: unexpected Conn B error: {b_err}")
+            finally:
+                c1.close()
+                c2.close()
+
+        # --- F1(a) Scenario 1 (A->B): PR #935 manifest write blocks 954-b3 orphan archive -> trigger aborts B ---
+        sid_a1 = _h64("1")[:-2] + "a1"
+        _seed_pg_only_parts(sid_a1)
+        _run_two_conn_expect(
+            "f1a_manifest_then_orphan_archive",
+            [
+                (pr935_timeout, ()),
+                (pr935_lock_frozen_parts, (sid_a1,)),
+                (pr935_insert_manifest, (sid_a1, "2026-12-20", "run-f1a-1", "2026-12-20 15:00:00", _h64("a"), 2, 1, "allocation_pair", None)),
+            ],
+            [
+                (LOCKS["paired_nav_orphan.lock_timeout"], ()),
+                (LOCKS["paired_nav_orphan.advisory_lock"], (sid_a1,)),
+                (b3_orphan_insert_sql, (sid_a1, _h64("1"), "orphans/a1.jsonl.gz", 128, 2, "2026-12-20 15:00:00", "2037-12-20 15:00:00", "apr-a1")),
+            ],
+            expect_b_blocks=True,
+            expect_b_error_substr="paired_nav_orphan_source_changed",
+        )
+
+        # --- F1(a) Scenario 2 (A->B): PR #935 part append blocks 954-b3 orphan archive -> trigger aborts B ---
+        sid_a2 = _h64("2")[:-2] + "a2"
+        _seed_pg_only_parts(sid_a2)
+        _run_two_conn_expect(
+            "f1a_part_append_then_orphan_archive",
+            [
+                (pr935_timeout, ()),
+                (pr935_lock_frozen_parts, (sid_a2,)),
+                (pr935_insert_part, (sid_a2, 2, '{"p":2}')),
+            ],
+            [
+                (LOCKS["paired_nav_orphan.lock_timeout"], ()),
+                (LOCKS["paired_nav_orphan.advisory_lock"], (sid_a2,)),
+                (b3_orphan_insert_sql, (sid_a2, _h64("2"), "orphans/a2.jsonl.gz", 128, 2, "2026-12-20 15:00:00", "2037-12-20 15:00:00", "apr-a2")),
+            ],
+            expect_b_blocks=True,
+            expect_b_error_substr="paired_nav_orphan_source_changed",
+        )
+
+        # --- F1(a) Scenario 3 (Reverse B->A): 954-b3 orphan archive blocks PR #935 manifest write -> trigger aborts B ---
+        sid_a3 = _h64("3")[:-2] + "a3"
+        _seed_pg_only_parts(sid_a3)
+        _run_two_conn_expect(
+            "f1a_orphan_archive_then_manifest",
+            [
+                (LOCKS["paired_nav_orphan.lock_timeout"], ()),
+                (LOCKS["paired_nav_orphan.advisory_lock"], (sid_a3,)),
+                (b3_orphan_insert_sql, (sid_a3, _h64("3"), "orphans/a3.jsonl.gz", 128, 2, "2026-12-20 15:00:00", "2037-12-20 15:00:00", "apr-a3")),
+            ],
+            [
+                (pr935_timeout, ()),
+                (pr935_lock_frozen_parts, (sid_a3,)),
+                (pr935_insert_manifest, (sid_a3, "2026-12-20", "run-f1a-3", "2026-12-20 15:00:00", _h64("3"), 2, 1, "allocation_pair", None)),
+            ],
+            expect_b_blocks=True,
+            expect_b_error_substr="paired_nav_orphan_cannot_become_snapshot",
+        )
+
+        # --- F1(a) Mutation RED Proof: reverting lock name to old `learning:paired_nav_snapshot:` fails to block & leaves contradictory state ---
+        sid_mut = _h64("4")[:-2] + "a4"
+        _seed_pg_only_parts(sid_mut)
+        broken_orphan_lock = "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_snapshot:' || $1::text, 0))"
+        _run_two_conn_expect(
+            "f1a_mutation_red_reverted_lock_name",
+            [
+                (pr935_timeout, ()),
+                (pr935_lock_frozen_parts, (sid_mut,)),
+                (pr935_insert_manifest, (sid_mut, "2026-12-20", "run-f1a-mut", "2026-12-20 15:00:00", _h64("4"), 2, 1, "allocation_pair", None)),
+            ],
+            [
+                (LOCKS["paired_nav_orphan.lock_timeout"], ()),
+                (broken_orphan_lock, (sid_mut,)),
+                (b3_orphan_insert_sql, (sid_mut, _h64("4"), "orphans/mut.jsonl.gz", 128, 2, "2026-12-20 15:00:00", "2037-12-20 15:00:00", "apr-mut")),
+            ],
+            expect_b_blocks=False,
+            expect_b_error_substr=None,
+        )
+        # Prove contradictory rows exist when the old mismatched lock name is used
+        with psycopg.RawCursor(self.pg_conn) as cur:
+            cur.execute("SELECT COUNT(*) FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1", (sid_mut,))
+            m_cnt = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM learning.paired_nav_orphan_archives_v1 WHERE snapshot_id = $1", (sid_mut,))
+            a_cnt = cur.fetchone()[0]
+        self.pg_conn.commit()
+        self.assertEqual((m_cnt, a_cnt), (1, 1), "F1(a) mutation RED failed: broken lock must reproduce contradictory manifest+archive!")
+
+        # --- F1(b) Scenario 1 (A->B): PR #935 daily journal append blocks 954-b3 frontier guard -> guard aborts B ---
+        pair_ab = "pair-f1b-ab"
+        with psycopg.RawCursor(self.pg_conn) as cur:
+            cur.execute(
+                pr935_insert_journal,
+                (pair_ab, "2026-12-17", "snap-ab-1", None, '{"net_return_delta":0.01}', _h64("a"), pair_ab, "2026-12-17", pair_ab, "2026-12-17", ""),
+            )
+        self.pg_conn.commit()
+        stale_frontier_ab = json.dumps([{"pair_id": pair_ab, "accounted_sessions": 1, "last_session_date": "2026-12-17", "last_journal_checksum": _h64("a")}])
+        _run_two_conn_expect(
+            "f1b_journal_append_then_frontier_guard",
+            [
+                (pr935_timeout, ()),
+                (pr935_lock_daily_pair, (pair_ab,)),
+                (pr935_insert_journal, (pair_ab, "2026-12-18", "snap-ab-2", _h64("a"), '{"net_return_delta":0.02}', _h64("b"), pair_ab, "2026-12-18", pair_ab, "2026-12-18", _h64("a"))),
+            ],
+            [
+                (LOCKS["paired_nav_journal.lock_timeout"], ()),
+                (LOCKS["paired_nav_journal.advisory_lock"], (pair_ab,)),
+                (LOCKS["paired_nav_journal.lock_for_share"], (stale_frontier_ab,)),
+                (b3_journal_guard_sql, (stale_frontier_ab,)),
+            ],
+            expect_b_blocks=True,
+            expect_b_error_substr="nav_promotion_journal_frontier_changed",
+        )
+
+        # --- F1(b) Scenario 2 (Reverse B->A): 954-b3 frontier guard blocks PR #935 journal append until promotion commits ---
+        pair_ba = "pair-f1b-ba"
+        with psycopg.RawCursor(self.pg_conn) as cur:
+            cur.execute(
+                pr935_insert_journal,
+                (pair_ba, "2026-12-17", "snap-ba-1", None, '{"net_return_delta":0.01}', _h64("c"), pair_ba, "2026-12-17", pair_ba, "2026-12-17", ""),
+            )
+        self.pg_conn.commit()
+        valid_frontier_ba = json.dumps([{"pair_id": pair_ba, "accounted_sessions": 1, "last_session_date": "2026-12-17", "last_journal_checksum": _h64("c")}])
+        _run_two_conn_expect(
+            "f1b_frontier_guard_then_journal_append",
+            [
+                (LOCKS["paired_nav_journal.lock_timeout"], ()),
+                (LOCKS["paired_nav_journal.advisory_lock"], (pair_ba,)),
+                (LOCKS["paired_nav_journal.lock_for_share"], (valid_frontier_ba,)),
+                (b3_journal_guard_sql, (valid_frontier_ba,)),
+            ],
+            [
+                (pr935_timeout, ()),
+                (pr935_lock_daily_pair, (pair_ba,)),
+                (pr935_insert_journal, (pair_ba, "2026-12-18", "snap-ba-2", _h64("c"), '{"net_return_delta":0.02}', _h64("d"), pair_ba, "2026-12-18", pair_ba, "2026-12-18", _h64("c"))),
+            ],
+            expect_b_blocks=True,
+            expect_b_error_substr=None,
+        )
+
+        # --- F1(b) Mutation RED Proof: reverting lock name to old `learning:paired_nav_journal:` fails to wait & passes stale guard ---
+        pair_mut = "pair-f1b-mut"
+        with psycopg.RawCursor(self.pg_conn) as cur:
+            cur.execute(
+                pr935_insert_journal,
+                (pair_mut, "2026-12-17", "snap-mut-1", None, '{"net_return_delta":0.01}', _h64("e"), pair_mut, "2026-12-17", pair_mut, "2026-12-17", ""),
+            )
+        self.pg_conn.commit()
+        stale_frontier_mut = json.dumps([{"pair_id": pair_mut, "accounted_sessions": 1, "last_session_date": "2026-12-17", "last_journal_checksum": _h64("e")}])
+        broken_journal_lock = "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_journal:' || $1::text, 0))"
+        _run_two_conn_expect(
+            "f1b_mutation_red_reverted_lock_name",
+            [
+                (pr935_timeout, ()),
+                (pr935_lock_daily_pair, (pair_mut,)),
+                (pr935_insert_journal, (pair_mut, "2026-12-18", "snap-mut-2", _h64("e"), '{"net_return_delta":0.02}', _h64("f"), pair_mut, "2026-12-18", pair_mut, "2026-12-18", _h64("e"))),
+            ],
+            [
+                (LOCKS["paired_nav_journal.lock_timeout"], ()),
+                (broken_journal_lock, (pair_mut,)),
+                (LOCKS["paired_nav_journal.lock_for_share"], (stale_frontier_mut,)),
+                (b3_journal_guard_sql, (stale_frontier_mut,)),
+            ],
+            expect_b_blocks=False,
+            expect_b_error_substr=None,
         )
 
     # ------------------------------------------------------------------

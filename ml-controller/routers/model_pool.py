@@ -1179,6 +1179,15 @@ async def workbench():
 # tables (`model_artifact_registry`, `active8_ensemble_artifacts_v1`) are expanded
 # to explicit columns. `_load_weekly_ic_rows` parses `forecast_data` ONCE in a
 # `MATERIALIZED` CTE (Card #979 / duplicate JSON parsing rule).
+#
+# Known minor PG vs SQLite edge-case differences on malformed/non-production JSON:
+#   - `fd_rank_score`: if JSON `rank_score` is boolean `true`, SQLite `json_extract`
+#     returns `1` whereas PG `jsonb_typeof(...) = 'number'` returns `NULL` (production
+#     writes numeric floats or null).
+#   - `fd_artifact_version`: if JSON `artifact_version` is a JSON number, SQLite returns
+#     a numeric value whereas PG `#>>` returns text (production writes string versions).
+#   - Floating-point aggregates (SUM/AVG) across batch queries may differ at the 16th
+#     decimal digit (ULP / SQLite Kahan-compensated summation vs PG IEEE-754 summation).
 
 MODEL_POOL_ARTIFACT_REGISTRY_COLUMNS_PG = (
     "artifact_id, model_name, version, candidate_type, state, artifact_path, "

@@ -50,6 +50,21 @@ from scripts.r33_colab.shim.run_job import (
     has_alpha_model_roster,
     load_alpha_model_roster,
 )
+from .boot_ledger import (
+    BootAbuseBlockedError,
+    BootLedgerError,
+    DEFAULT_BOOT_COOLDOWN_S,
+    DEFAULT_DAILY_BOOT_CAP,
+    HARD_DAILY_BOOT_CAP,
+    MIN_BOOT_COOLDOWN_S,
+    ReservedBootAttempt,
+    check_boot_allowed,
+    detect_boot_abuse_signal,
+    record_boot_abuse_block,
+    record_boot_attempt_outcome,
+    reserve_boot_attempt,
+    resolve_boot_attempts_ledger_path,
+)
 from .ledger import (
     CuCheckResult,
     DualCuMeter,
@@ -143,11 +158,18 @@ def _is_public_api_runtime_gone_exc(exc: BaseException) -> bool:
 
 
 def _is_explicit_public_api_4xx_rejection(exc: BaseException) -> bool:
-    """Return True ONLY on explicit HTTP 4xx server rejection EXCLUDING 409 ALREADY_EXISTS (CR r1 F2)."""
+    """Return True ONLY when `POST /v1beta/runtimes` itself directly returned HTTP 4xx (excl. 408/409).
+
+    CR r2 F1: Post-`POST` 4xx from `get_operation` (401/403/404/429) or `_try_get_same_runtime`
+    (401/403/429) NEVER carry `post_rejected=True` and MUST enter the 5-min reconcile/settle path
+    without disarming watchdogs or clearing `pending_session`.
+    """
     if type(exc).__name__ != "PublicApiHttpError":
         return False
+    if not bool(getattr(exc, "post_rejected", False)):
+        return False
     code = getattr(exc, "status_code", None)
-    return isinstance(code, int) and (400 <= code < 500) and (code != 409)
+    return isinstance(code, int) and (400 <= code < 500) and (code not in (408, 409))
 
 # C4 External Heartbeat Contract (`ml-controller/services/external_producer.py`)
 EXTERNAL_HEARTBEAT_SCHEMA_VERSION = "r33-external-heartbeat-v1"
@@ -677,6 +699,11 @@ class RunnerConfig:
     public_api_boot_settle_interval_s: float = DEFAULT_PUBLIC_API_BOOT_SETTLE_INTERVAL_S
     public_api_preflight_usage_retries: int = DEFAULT_PUBLIC_API_PREFLIGHT_USAGE_RETRIES
     public_api_preflight_usage_retry_delay_s: float = DEFAULT_PUBLIC_API_PREFLIGHT_USAGE_RETRY_DELAY_S
+    boot_attempts_ledger: Path | None = None
+    boot_daily_cap: int = DEFAULT_DAILY_BOOT_CAP
+    boot_cooldown_s: float = DEFAULT_BOOT_COOLDOWN_S
+    assign_retries: int = 0
+    boot_card_id: str = ""
 
     def __post_init__(self) -> None:
         raw_siblings = self.sibling_runs_roots
@@ -684,6 +711,19 @@ class RunnerConfig:
             raise ValueError("sibling_runs_roots_must_be_sequence")
         normalized = tuple(Path(p) for p in (raw_siblings or ()))
         object.__setattr__(self, "sibling_runs_roots", normalized)
+        if isinstance(self.assign_retries, bool) or int(self.assign_retries) != 0:
+            raise ValueError(
+                f"invalid_assign_retries:{self.assign_retries!r}:wei_1226_aq_requires_0"
+            )
+        if isinstance(self.boot_daily_cap, bool) or int(self.boot_daily_cap) <= 0 or int(self.boot_daily_cap) > HARD_DAILY_BOOT_CAP:
+            raise ValueError(
+                f"invalid_boot_daily_cap:{self.boot_daily_cap!r}:must_be_in_(0,{HARD_DAILY_BOOT_CAP}]"
+            )
+        eff_cd = float(self.boot_cooldown_s)
+        if not math.isfinite(eff_cd) or eff_cd < MIN_BOOT_COOLDOWN_S:
+            raise ValueError(
+                f"invalid_boot_cooldown_s:{self.boot_cooldown_s!r}:must_be_ge_{MIN_BOOT_COOLDOWN_S}"
+            )
         if self.boot_backend not in ("cli", "public_api"):
             raise ValueError(f"invalid_boot_backend:{self.boot_backend!r}:expected_cli_or_public_api")
         if self.boot_backend == "public_api":
@@ -4223,6 +4263,8 @@ class R33ColabRunner:
         )
         if any(tok in text for tok in uncertain_tokens):
             return False
+        if detect_boot_abuse_signal(exc) is not None:
+            return True
         if re.search(r"\bhttp\s*4\d\d\b", text):
             return True
         definitive_tokens = (
@@ -4671,6 +4713,24 @@ class R33ColabRunner:
             session_name=session_name,
             path="pre_retry",
         )
+        # Wei 12/26 AQ Boot Rules: fail-closed read-only preflight check BEFORE spawning watchdogs!
+        boot_ledger_path = resolve_boot_attempts_ledger_path(self.config.boot_attempts_ledger)
+        boot_card_label = str(self.config.boot_card_id or self.config.run_key or "702")
+        try:
+            check_boot_allowed(
+                boot_ledger_path,
+                now_utc=self.now_fn().astimezone(timezone.utc),
+                daily_cap=int(self.config.boot_daily_cap),
+                cooldown_s=float(self.config.boot_cooldown_s),
+            )
+        except BootLedgerError as ble:
+            self._emit_alert(
+                code=("boot_abuse_blocked" if isinstance(ble, BootAbuseBlockedError) else "boot_throttled"),
+                message=_redact_secrets(str(ble), extra_secrets=self._extra_secrets),
+                session_name=session_name,
+                details={"backend": "public_api", "ledger_path": str(boot_ledger_path)},
+            )
+            raise
         pub = _load_public_api_module()
         wd = _load_watchdog_module()
         client = self._get_public_api_client()
@@ -4862,9 +4922,39 @@ class R33ColabRunner:
                 extra_secrets=self._extra_secrets,
             )
 
-        # CR r1 Suggestion 1: Protect the entire boot phase (persist pending_session -> consume grant
-        # -> POST -> settle -> register -> persist active_session) against SIGTERM/SIGHUP/SIGINT!
+        # CR r1 Suggestion 1: Protect the entire boot phase (persist pending_session -> reserve boot
+        # ledger -> consume grant -> POST -> settle -> register -> persist active_session) against
+        # SIGTERM/SIGHUP/SIGINT!
         with convert_termination_signals_to_keyboard_interrupt():
+            # Wei 12/26 AQ Rule 1-3 & 5: Atomically verify & append boot attempt under `fcntl.flock`
+            # BEFORE consuming grant or sending `POST /v1beta/runtimes`!
+            try:
+                reserved_boot: ReservedBootAttempt = reserve_boot_attempt(
+                    boot_ledger_path,
+                    now_utc=self.now_fn().astimezone(timezone.utc),
+                    card=boot_card_label,
+                    run_key=self.config.run_key,
+                    machine_type=ALLOWED_GPU_TYPE,
+                    backend="public_api",
+                    daily_cap=int(self.config.boot_daily_cap),
+                    cooldown_s=float(self.config.boot_cooldown_s),
+                )
+            except BootLedgerError as ble:
+                wd.disarm_watchdog_state(
+                    watchdog_state_path,
+                    reason="boot_ledger_refused_before_post",
+                    unload_with_launchctl=(
+                        sys.platform == "darwin" and bool(self.config.public_api_watchdog_launchd)
+                    ),
+                )
+                self._emit_alert(
+                    code=("boot_abuse_blocked" if isinstance(ble, BootAbuseBlockedError) else "boot_throttled"),
+                    message=_redact_secrets(str(ble), extra_secrets=self._extra_secrets),
+                    session_name=session_name,
+                    details={"backend": "public_api", "ledger_path": str(boot_ledger_path)},
+                )
+                raise
+
             state["pending_session"] = {
                 "session_name": session_name,
                 "boot_backend": "public_api",
@@ -4904,16 +4994,35 @@ class R33ColabRunner:
                     shape=pub.PUBLIC_API_SHAPE_STANDARD,
                 )
             except BaseException as boot_exc:
-                # CR r1 F2 + Suggestion 2:
-                # 1. ONLY explicit server 4xx rejection (EXCLUDING 409) disarms watchdog immediately
-                #    and re-raises the EXACT original `boot_exc` (NEVER `PublicApiRuntimeGoneError`)!
-                # 2. Any uncertain outcome (timeout, disconnect, 5xx, 409, LRO timeout, signal interrupt)
-                #    polls `GET /v1beta/runtimes/{runtime_id}` every 10s for >= 5 minutes (`300s`):
-                #    - If VM materializes -> attach (or immediately DELETE + verify on interrupt).
-                #    - If GET fails (5xx/timeout/401) -> do NOT treat as 404, keep polling.
-                #    - If still not found / unverified after 5 min -> send one defensive DELETE,
-                #      KEEP `pending_session`, KEEP watchdog armed until 3h deadline, mark `unconfirmed_vm`!
+                # CR r2 F1 + CR r1 F2 + Suggestion 2 + Wei 12/26 AQ Rule 5:
+                # 1. ONLY direct `POST /v1beta/runtimes` 4xx rejection (`post_rejected=True`,
+                #    EXCLUDING 408 and 409) disarms watchdog immediately and clears `pending_session`.
+                #    If 403 / abuse signal -> record BLOCKED in shared `boot_attempts.jsonl` and raise
+                #    `BootAbuseBlockedError` (preserving `boot_exc` as `__cause__`).
+                # 2. Any other outcome — including post-POST 4xx from `get_operation` (401/403/404/429)
+                #    or `_try_get_same_runtime` (401/403/429), plus 408/409/5xx/timeout/disconnect/
+                #    LRO timeout/signal interrupt — MUST enter the 5-min reconcile/settle poll and
+                #    MUST NOT disarm watchdogs or clear `pending_session` prematurely!
+                #    If 403 / abuse signal occurred post-POST, we BOTH reconcile/stop any VM (never
+                #    disarming watchdogs on unconfirmed!) AND mark BLOCKED in `boot_attempts.jsonl`!
                 with shield_termination_signals():
+                    abuse_signal = detect_boot_abuse_signal(boot_exc)
+                    boot_err_summary = _redact_secrets(
+                        f"{type(boot_exc).__name__}:{boot_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                    try:
+                        record_boot_attempt_outcome(
+                            reserved_boot,
+                            now_utc=self.now_fn().astimezone(timezone.utc),
+                            status=("blocked" if abuse_signal else "failed"),
+                            result=boot_err_summary,
+                            blocked=bool(abuse_signal),
+                            abuse_signal=abuse_signal,
+                        )
+                    except Exception:
+                        pass
+
                     if _is_explicit_public_api_4xx_rejection(boot_exc):
                         wd.disarm_watchdog_state(
                             watchdog_state_path,
@@ -4931,10 +5040,27 @@ class R33ColabRunner:
                                 "runtime_id": runtime_id,
                                 "session_name": session_name,
                                 "status_code": getattr(boot_exc, "status_code", None),
-                                "error": f"{type(boot_exc).__name__}:{boot_exc}",
+                                "abuse_signal": abuse_signal,
+                                "error": boot_err_summary,
                             },
                             extra_secrets=self._extra_secrets,
                         )
+                        if abuse_signal is not None:
+                            msg = _redact_secrets(
+                                f"BLOCKED:public_api_boot_abuse_detected:signal={abuse_signal}:{boot_exc}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                            self._emit_alert(
+                                code="boot_abuse_blocked",
+                                message=msg,
+                                session_name=session_name,
+                                details={
+                                    "runtime_id": runtime_id,
+                                    "abuse_signal": abuse_signal,
+                                    "ledger_path": str(boot_ledger_path),
+                                },
+                            )
+                            raise BootAbuseBlockedError(msg, abuse_signal=abuse_signal) from boot_exc
                         raise boot_exc
 
                     settle_window_s = max(0.0, float(self.config.public_api_boot_settle_window_s))
@@ -4956,12 +5082,29 @@ class R33ColabRunner:
                             # 404 during settle window -> VM may still be materializing asynchronously; keep polling!
                             pass
                         except Exception as get_exc:
-                            # Non-404 error (5xx, timeout, 401): NEVER treat as 404!
+                            # Non-404 error (5xx, timeout, 401/403/429): NEVER treat as 404!
                             saw_get_error = True
                             last_get_err = _redact_secrets(
                                 f"{type(get_exc).__name__}:{get_exc}",
                                 extra_secrets=self._extra_secrets,
                             )
+                            get_abuse = detect_boot_abuse_signal(get_exc)
+                            if get_abuse is not None and abuse_signal is None:
+                                abuse_signal = get_abuse
+                                try:
+                                    record_boot_abuse_block(
+                                        boot_ledger_path,
+                                        now_utc=self.now_fn().astimezone(timezone.utc),
+                                        card=boot_card_label,
+                                        run_key=self.config.run_key,
+                                        machine_type=ALLOWED_GPU_TYPE,
+                                        backend="public_api",
+                                        abuse_signal=get_abuse,
+                                        result=last_get_err,
+                                        attempt_id=reserved_boot.attempt_id,
+                                    )
+                                except Exception:
+                                    pass
 
                         elapsed_settle = max(0.0, self.monotonic_fn() - settle_start_mono)
                         if elapsed_settle >= settle_window_s:
@@ -4973,7 +5116,7 @@ class R33ColabRunner:
                             break
 
                     if found_rt is not None:
-                        if isinstance(boot_exc, KeyboardInterrupt):
+                        if isinstance(boot_exc, KeyboardInterrupt) or abuse_signal is not None:
                             vstop = self._stop_and_verify_public_api_gone(
                                 session_name,
                                 runtime_id=found_rt.endpoint,
@@ -4982,6 +5125,23 @@ class R33ColabRunner:
                             if vstop.verified:
                                 state["pending_session"] = None
                                 self._save_state(state)
+                                if abuse_signal is not None:
+                                    msg = _redact_secrets(
+                                        f"BLOCKED:public_api_post_boot_abuse_stopped_vm:signal={abuse_signal}"
+                                        f":runtime_id={found_rt.endpoint}:{boot_exc}",
+                                        extra_secrets=self._extra_secrets,
+                                    )
+                                    self._emit_alert(
+                                        code="boot_abuse_blocked",
+                                        message=msg,
+                                        session_name=session_name,
+                                        details={
+                                            "runtime_id": found_rt.endpoint,
+                                            "abuse_signal": abuse_signal,
+                                            "ledger_path": str(boot_ledger_path),
+                                        },
+                                    )
+                                    raise BootAbuseBlockedError(msg, abuse_signal=abuse_signal) from boot_exc
                                 raise SessionCreationInterruptedError(
                                     _redact_secrets(
                                         f"public_api_boot_interrupted:{session_name}:stopped={found_rt.endpoint}",
@@ -4995,13 +5155,26 @@ class R33ColabRunner:
                                 state=state,
                                 session_name=session_name,
                                 endpoints=[found_rt.endpoint],
-                                path="create_interrupted",
-                                reason=f"public_api_boot_interrupted_stop_failed:{vstop.failure_reason}",
+                                path=("create_interrupted" if isinstance(boot_exc, KeyboardInterrupt) else "create_error"),
+                                reason=(
+                                    f"public_api_boot_stop_failed:{vstop.failure_reason}"
+                                    + (f":BLOCKED:abuse_signal={abuse_signal}" if abuse_signal else "")
+                                ),
                                 authorized_at=auth_grant.authorized_at,
                                 cause=boot_exc,
                             )
                         runtime = found_rt
                         recovered_via_get = True
+                        try:
+                            record_boot_attempt_outcome(
+                                reserved_boot,
+                                now_utc=self.now_fn().astimezone(timezone.utc),
+                                status="succeeded",
+                                result=f"recovered_via_settle:{found_rt.endpoint}",
+                                blocked=False,
+                            )
+                        except Exception:
+                            pass
                     else:
                         # Full 5-min settle finished without attaching -> send ONE defensive DELETE,
                         # KEEP pending_session & KEEP watchdog armed until 3h deadline, mark unconfirmed!
@@ -5012,6 +5185,21 @@ class R33ColabRunner:
                             defensive_del_err = _redact_secrets(
                                 f"{type(del_exc).__name__}:{del_exc}",
                                 extra_secrets=self._extra_secrets,
+                            )
+                        if abuse_signal is not None:
+                            self._emit_alert(
+                                code="boot_abuse_blocked",
+                                message=_redact_secrets(
+                                    f"BLOCKED:public_api_boot_uncertain_with_abuse:signal={abuse_signal}"
+                                    f":runtime_id={runtime_id}:watchdog_kept_armed=True",
+                                    extra_secrets=self._extra_secrets,
+                                ),
+                                session_name=session_name,
+                                details={
+                                    "runtime_id": runtime_id,
+                                    "abuse_signal": abuse_signal,
+                                    "ledger_path": str(boot_ledger_path),
+                                },
                             )
                         append_ledger_event(
                             self.config.run_dir,
@@ -5025,7 +5213,8 @@ class R33ColabRunner:
                                 "last_get_error": last_get_err,
                                 "defensive_delete_error": defensive_del_err,
                                 "watchdog_kept_armed": True,
-                                "original_error": f"{type(boot_exc).__name__}:{boot_exc}",
+                                "abuse_signal": abuse_signal,
+                                "original_error": boot_err_summary,
                             },
                             extra_secrets=self._extra_secrets,
                         )
@@ -5033,6 +5222,7 @@ class R33ColabRunner:
                             f"public_api_boot_uncertain_after_{int(settle_window_s)}s_settle"
                             f":original={type(boot_exc).__name__}:{boot_exc}"
                             + (f":get_error={last_get_err}" if last_get_err else ":get_status=404")
+                            + (f":BLOCKED:abuse_signal={abuse_signal}" if abuse_signal else "")
                         )
                         self._record_unconfirmed_vm_and_raise(
                             state=state,
@@ -5045,60 +5235,109 @@ class R33ColabRunner:
                         )
 
             assert runtime is not None
-            self._public_api_runtime_id = runtime.endpoint
-            self._public_api_session_name = session_name
-            # SPEC §3.2: Register into sessions.json (0600) under runner's session_name!
-            self._apply_public_api_runtime_registration(
-                runtime,
-                session_name=session_name,
-                preserve_kernel_state=False,
-            )
-
-            if recovered_via_get:
-                self._log(
-                    f"public_api_boot_recovered_via_get:runtime_id={runtime.endpoint}:session={session_name}"
+            try:
+                record_boot_attempt_outcome(
+                    reserved_boot,
+                    now_utc=self.now_fn().astimezone(timezone.utc),
+                    status="succeeded",
+                    result=f"ok:{runtime.endpoint}",
+                    blocked=False,
                 )
-                append_ledger_event(
-                    self.config.run_dir,
-                    "public_api_boot_recovered_via_get",
-                    {
-                        "runtime_id": runtime.endpoint,
+            except Exception:
+                pass
+
+            # CR r2 S1: If any failure or termination signal occurs between `create_runtime` returning
+            # a live VM and `sessions.json` / `active_session` finishing write, immediately call
+            # `_stop_and_verify_public_api_gone` so the VM is never orphaned!
+            try:
+                self._public_api_runtime_id = runtime.endpoint
+                self._public_api_session_name = session_name
+                # SPEC §3.2: Register into sessions.json (0600) under runner's session_name!
+                self._apply_public_api_runtime_registration(
+                    runtime,
+                    session_name=session_name,
+                    preserve_kernel_state=False,
+                )
+
+                if recovered_via_get:
+                    self._log(
+                        f"public_api_boot_recovered_via_get:runtime_id={runtime.endpoint}:session={session_name}"
+                    )
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "public_api_boot_recovered_via_get",
+                        {
+                            "runtime_id": runtime.endpoint,
+                            "session_name": session_name,
+                            "expire_time": runtime.expire_time,
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+
+                with shield_termination_signals():
+                    state["pending_session"] = None
+                    state["last_session_started_at"] = boot_requested_iso
+                    state["active_session"] = {
                         "session_name": session_name,
-                        "expire_time": runtime.expire_time,
-                    },
-                    extra_secrets=self._extra_secrets,
-                )
-
-            with shield_termination_signals():
-                state["pending_session"] = None
-                state["last_session_started_at"] = boot_requested_iso
-                state["active_session"] = {
-                    "session_name": session_name,
-                    "boot_backend": "public_api",
-                    "runtime_id": runtime.endpoint,
-                    "runtime_name": runtime.name,
-                    "endpoint": runtime.endpoint,
-                    "own_endpoints": [runtime.endpoint],
-                    "token_expire_time": runtime.expire_time,
-                    "remote_status_path": remote_status_path,
-                    "remote_outbox_dir": remote_outbox_dir,
-                    "remote_receipt_path": remote_receipt_path,
-                    "authorized_at": auth_grant.authorized_at,
-                    "started_at_iso": boot_requested_iso,
-                    "boot_requested_at_iso": boot_requested_iso,
-                    "session_month": attempt_month,
-                    "prior_cumulative_cu": prior_run_cu,
-                    "prior_month_cu": prior_month_cu,
-                    "sibling_prior_cu": attempt_sibling_prior_cu,
-                    "last_session_effective_cu": 0.0,
-                    "foreign_sessions_present": False,
-                    "pre_sessions_snapshot": [],
-                    "usage_start": usage_start_dict,
-                    "watchdog_state_path": str(watchdog_state_path),
-                    "max_runtime_s": int(self.config.public_api_max_runtime_s),
-                    "session_cu_cap": float(self.config.public_api_session_cu_cap),
-                }
-                self._save_state(state)
+                        "boot_backend": "public_api",
+                        "runtime_id": runtime.endpoint,
+                        "runtime_name": runtime.name,
+                        "endpoint": runtime.endpoint,
+                        "own_endpoints": [runtime.endpoint],
+                        "token_expire_time": runtime.expire_time,
+                        "remote_status_path": remote_status_path,
+                        "remote_outbox_dir": remote_outbox_dir,
+                        "remote_receipt_path": remote_receipt_path,
+                        "authorized_at": auth_grant.authorized_at,
+                        "started_at_iso": boot_requested_iso,
+                        "boot_requested_at_iso": boot_requested_iso,
+                        "session_month": attempt_month,
+                        "prior_cumulative_cu": prior_run_cu,
+                        "prior_month_cu": prior_month_cu,
+                        "sibling_prior_cu": attempt_sibling_prior_cu,
+                        "last_session_effective_cu": 0.0,
+                        "foreign_sessions_present": False,
+                        "pre_sessions_snapshot": [],
+                        "usage_start": usage_start_dict,
+                        "watchdog_state_path": str(watchdog_state_path),
+                        "max_runtime_s": int(self.config.public_api_max_runtime_s),
+                        "session_cu_cap": float(self.config.public_api_session_cu_cap),
+                    }
+                    self._save_state(state)
+            except BaseException as post_boot_exc:
+                with shield_termination_signals():
+                    vstop_post = self._stop_and_verify_public_api_gone(
+                        session_name,
+                        runtime_id=runtime.endpoint,
+                        watchdog_state_path=watchdog_state_path,
+                    )
+                    if vstop_post.verified:
+                        state["pending_session"] = None
+                        state["active_session"] = None
+                        self._save_state(state)
+                        if isinstance(post_boot_exc, KeyboardInterrupt):
+                            raise SessionCreationInterruptedError(
+                                _redact_secrets(
+                                    f"public_api_post_create_interrupted:{session_name}:stopped={runtime.endpoint}",
+                                    extra_secrets=self._extra_secrets,
+                                ),
+                                session_name=session_name,
+                                endpoint=runtime.endpoint,
+                                own_targets_stopped=[runtime.endpoint],
+                            ) from post_boot_exc
+                        raise
+                    self._record_unconfirmed_vm_and_raise(
+                        state=state,
+                        session_name=session_name,
+                        endpoints=[runtime.endpoint],
+                        path=("create_interrupted" if isinstance(post_boot_exc, KeyboardInterrupt) else "create_error"),
+                        reason=(
+                            f"public_api_post_create_cleanup_failed:{type(post_boot_exc).__name__}"
+                            f":{post_boot_exc}:{vstop_post.failure_reason}"
+                        ),
+                        authorized_at=auth_grant.authorized_at,
+                        cause=post_boot_exc,
+                    )
         return True, grant_id, usage_baseline, boot_requested_mono
 
     def _run_public_api_l4_warmup(self, session_name: str) -> str:
@@ -5650,6 +5889,36 @@ class R33ColabRunner:
                     if usage_baseline is not None
                     else None
                 )
+                # Wei 12/26 AQ Boot Rules (daily cap 8/day Taipei, 30-min global cooldown, fail-closed
+                # shared `boot_attempts.jsonl` with `fcntl.flock`, global 403/abuse stop) BEFORE EVERY `colab new`!
+                boot_ledger_path_cli = resolve_boot_attempts_ledger_path(self.config.boot_attempts_ledger)
+                boot_card_label_cli = str(self.config.boot_card_id or self.config.run_key or "r33")
+                try:
+                    reserved_cli_boot = reserve_boot_attempt(
+                        boot_ledger_path_cli,
+                        now_utc=attempt_now,
+                        card=boot_card_label_cli,
+                        run_key=self.config.run_key,
+                        machine_type=ALLOWED_GPU_TYPE,
+                        backend="cli",
+                        daily_cap=int(self.config.boot_daily_cap),
+                        cooldown_s=float(self.config.boot_cooldown_s),
+                    )
+                except BootLedgerError as ble:
+                    state["pending_session"] = None
+                    self._save_state(state)
+                    self._emit_alert(
+                        code=("boot_abuse_blocked" if isinstance(ble, BootAbuseBlockedError) else "boot_throttled"),
+                        message=_redact_secrets(str(ble), extra_secrets=self._extra_secrets),
+                        session_name=session_name,
+                        details={
+                            "backend": "cli",
+                            "attempt": attempt,
+                            "ledger_path": str(boot_ledger_path_cli),
+                        },
+                    )
+                    raise
+
                 state["pending_session"] = {
                     "session_name": session_name,
                     "grant_id": auth_grant.grant_id,
@@ -5668,6 +5937,19 @@ class R33ColabRunner:
                 try:
                     create_res = self.transport.create_session(session_name, gpu_type=ALLOWED_GPU_TYPE)
                 except (SessionCreationInterruptedError, KeyboardInterrupt) as intr_exc:
+                    try:
+                        record_boot_attempt_outcome(
+                            reserved_cli_boot,
+                            now_utc=self.now_fn().astimezone(timezone.utc),
+                            status="interrupted",
+                            result=_redact_secrets(
+                                f"{type(intr_exc).__name__}:{intr_exc}",
+                                extra_secrets=self._extra_secrets,
+                            ),
+                            blocked=False,
+                        )
+                    except Exception:
+                        pass
                     # Card #924 §2.1 + CR r1 F2/F3: Signal arrived during `create_session`.
                     # - If `colab new` returned rc==0 (definitive): verify stop via `_stop_and_verify_own_gone`
                     #   (with stop retries + sessions & usage check). Only clear `pending_session` and write
@@ -5869,6 +6151,39 @@ class R33ColabRunner:
                         ) from intr_exc
 
                 except L4UnavailableError as exc:
+                    cli_abuse_sig = detect_boot_abuse_signal(exc)
+                    try:
+                        record_boot_attempt_outcome(
+                            reserved_cli_boot,
+                            now_utc=self.now_fn().astimezone(timezone.utc),
+                            status=("blocked" if cli_abuse_sig else "l4_unavailable"),
+                            result=_redact_secrets(
+                                f"{type(exc).__name__}:{exc}",
+                                extra_secrets=self._extra_secrets,
+                            ),
+                            blocked=bool(cli_abuse_sig),
+                            abuse_signal=cli_abuse_sig,
+                        )
+                    except Exception:
+                        pass
+                    if cli_abuse_sig is not None:
+                        state["pending_session"] = None
+                        self._save_state(state)
+                        msg = _redact_secrets(
+                            f"BLOCKED:cli_boot_abuse_detected:signal={cli_abuse_sig}:{exc}",
+                            extra_secrets=self._extra_secrets,
+                        )
+                        self._emit_alert(
+                            code="boot_abuse_blocked",
+                            message=msg,
+                            session_name=session_name,
+                            details={
+                                "backend": "cli",
+                                "abuse_signal": cli_abuse_sig,
+                                "ledger_path": str(boot_ledger_path_cli),
+                            },
+                        )
+                        raise BootAbuseBlockedError(msg, abuse_signal=cli_abuse_sig) from exc
                     # Mandatory Wei D9×D5 readback guard + Card #924 CR r2 F2/F3 strict VM ownership:
                     # - Unreadable `sessions`/`usage`, stop failure, or `active_assignments` mismatch:
                     #   KEEP `pending_session` and record `unconfirmed` so next startup opens 0 VMs!
@@ -6250,8 +6565,38 @@ class R33ColabRunner:
                     continue
 
                 except Exception as exc:
-                    # Non-capacity failure (e.g. SessionCreationTimeoutError, connection reset, HTTP 400):
-                    # Consume grant (D5: zero auto-retry) + apply unified F2/F3/S4 verification!
+                    # Non-capacity failure (e.g. SessionCreationTimeoutError, connection reset, HTTP 400, 403/abuse):
+                    # Record outcome in shared boot ledger (marking BLOCKED on 403/abuse), consume grant,
+                    # and apply unified F2/F3/S4 verification!
+                    cli_abuse_sig = detect_boot_abuse_signal(exc)
+                    try:
+                        record_boot_attempt_outcome(
+                            reserved_cli_boot,
+                            now_utc=self.now_fn().astimezone(timezone.utc),
+                            status=("blocked" if cli_abuse_sig else "failed"),
+                            result=_redact_secrets(
+                                f"{type(exc).__name__}:{exc}",
+                                extra_secrets=self._extra_secrets,
+                            ),
+                            blocked=bool(cli_abuse_sig),
+                            abuse_signal=cli_abuse_sig,
+                        )
+                    except Exception:
+                        pass
+                    if cli_abuse_sig is not None:
+                        self._emit_alert(
+                            code="boot_abuse_blocked",
+                            message=_redact_secrets(
+                                f"BLOCKED:cli_boot_abuse_detected:signal={cli_abuse_sig}:{exc}",
+                                extra_secrets=self._extra_secrets,
+                            ),
+                            session_name=session_name,
+                            details={
+                                "backend": "cli",
+                                "abuse_signal": cli_abuse_sig,
+                                "ledger_path": str(boot_ledger_path_cli),
+                            },
+                        )
                     with shield_termination_signals():
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
                         is_uncertain_outcome = not self._is_definitive_create_rejection(exc)
@@ -6332,9 +6677,27 @@ class R33ColabRunner:
                             )
                         state["pending_session"] = None
                         self._save_state(state)
+                    if cli_abuse_sig is not None:
+                        raise BootAbuseBlockedError(
+                            _redact_secrets(
+                                f"BLOCKED:cli_boot_abuse_detected:signal={cli_abuse_sig}:{exc}",
+                                extra_secrets=self._extra_secrets,
+                            ),
+                            abuse_signal=cli_abuse_sig,
+                        ) from exc
                     raise
 
-                # `colab new` succeeded: immediately consume grant and persist `active_session` (including recorded endpoint).
+                # `colab new` succeeded: record outcome, consume grant, persist `active_session`.
+                try:
+                    record_boot_attempt_outcome(
+                        reserved_cli_boot,
+                        now_utc=self.now_fn().astimezone(timezone.utc),
+                        status="succeeded",
+                        result="ok",
+                        blocked=False,
+                    )
+                except Exception:
+                    pass
                 recorded_endpoint = (
                     str(create_res.get("endpoint") or "").strip() or None
                     if isinstance(create_res, Mapping)

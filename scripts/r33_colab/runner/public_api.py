@@ -107,6 +107,7 @@ class PublicApiHttpError(PublicApiError):
         error_reasons: tuple[str, ...] | list[str] = (),
         response_excerpt: str = "",
         operation_name: str | None = None,
+        post_rejected: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -116,6 +117,7 @@ class PublicApiHttpError(PublicApiError):
         self.error_reasons = list(error_reasons)
         self.response_excerpt = response_excerpt
         self.operation_name = operation_name
+        self.post_rejected = bool(post_rejected)
 
 
 # ---------------------------------------------------------------------------
@@ -838,11 +840,21 @@ class ColabPublicApiClient:
                 or exc.grpc_code == 6
                 or str(exc.error_code or "").upper() == "ALREADY_EXISTS"
             )
+            is_request_timeout = exc.status_code == 408
             is_ambiguous_server = exc.status_code is not None and exc.status_code >= 500
-            if is_already_exists or is_ambiguous_server:
+            if is_already_exists or is_request_timeout or is_ambiguous_server:
                 existing = _try_get_same_runtime()
                 if existing is not None:
                     return existing, True
+                raise
+            # CR r2 F1: ONLY direct HTTP 4xx from POST itself (excluding 408 and 409)
+            # may set `post_rejected = True`. NEVER set on `get_operation` or `_try_get_same_runtime`.
+            if (
+                exc.status_code is not None
+                and (400 <= exc.status_code < 500)
+                and exc.status_code not in (408, 409)
+            ):
+                exc.post_rejected = True
             raise
 
         assert data is not None

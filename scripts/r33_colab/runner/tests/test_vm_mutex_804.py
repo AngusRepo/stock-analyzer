@@ -630,7 +630,7 @@ class TestCard804F1bForeignVmCuMeterIsolation:
             stage_cu_cap_override=20.0,
         )
         assert cfg2.stage_cu_cap == 20.0
-        clock2 = FakeClock()
+        clock2 = FakeClock(start_epoch=clock1.epoch + 1800.0)
         t2 = FakeColabTransport(
             list_sessions_seq=[[], []],
             usage_seq=[

@@ -296,7 +296,7 @@ class TestKernelKeepalive:
 
         # Reverse order: Poll 1 keepalive failure (streak=1) + Poll 2 status_download failure (streak=2 -> session_lost).
         cfg2, items2 = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-ka-shared-rev")
-        clock2 = FakeClock()
+        clock2 = FakeClock(start_epoch=clock.epoch + 1800.0)
         alerts2 = []
         transport2 = KeepaliveScriptTransport(
             status_seq=[

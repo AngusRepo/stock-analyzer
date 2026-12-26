@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable, Mapping, Sequence
 
+from .boot_ledger import BootLedgerError
 from .ledger import (
     MonthlyCuBudgetExceededError,
     SiblingRunsRootError,
@@ -147,6 +148,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional override base URL for Colab Public API (default: https://colaboratory.googleapis.com).",
     )
+    parser.add_argument(
+        "--boot-attempts-ledger",
+        type=Path,
+        default=None,
+        help="Shared JSONL ledger path for Wei 12/26 AQ boot throttling & abuse-block rules.",
+    )
     return parser
 
 
@@ -185,6 +192,8 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         extra_cfg["public_api_sessions_store_path"] = Path(args.public_api_sessions_store_path)
     if getattr(args, "public_api_base", None) is not None:
         extra_cfg["public_api_base"] = str(args.public_api_base)
+    if getattr(args, "boot_attempts_ledger", None) is not None:
+        extra_cfg["boot_attempts_ledger"] = Path(args.boot_attempts_ledger)
 
     return RunnerConfig(
         run_key=str(args.run_key),
@@ -353,6 +362,7 @@ def main(
         print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
         return 1
     except (
+        BootLedgerError,
         MonthlyCuBudgetExceededError,
         SiblingRunsRootError,
         RunnerError,

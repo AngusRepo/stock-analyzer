@@ -33,6 +33,12 @@ import threading
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
+from .boot_ledger import (
+    COLAB_CLI_ASSIGN_RETRIES_ENV,
+    FORCED_COLAB_CLI_ASSIGN_RETRIES,
+    detect_boot_abuse_signal,
+)
+
 UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB raw (~44.7 MB base64, < 100 MB proxy cap)
 UPLOAD_KEEPALIVE_INTERVAL_S = 180.0  # Periodic kernel ping during multi-chunk upload to prevent >20m idle recycle
 UPLOAD_KEEPALIVE_TIMEOUT_S = 30.0
@@ -791,10 +797,15 @@ class ColabTransport:
     extra_secrets_to_redact: tuple[str, ...] = ()
     monotonic_fn: Callable[[], float] = time.monotonic
     use_public_api: bool = False
+    assign_retries: int = 0
     before_cli_hook: Callable[[str], None] | None = None
     on_session_not_found_hook: Callable[[str, str], bool] | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.assign_retries, bool) or int(self.assign_retries) != 0:
+            raise ValueError(
+                f"invalid_assign_retries:{self.assign_retries!r}:wei_1226_aq_requires_0"
+            )
         if self.upload_chunk_bytes <= 0:
             raise ValueError(f"invalid_upload_chunk_bytes:{self.upload_chunk_bytes}")
         if self.upload_keepalive_interval_s is not None:
@@ -830,6 +841,12 @@ class ColabTransport:
         if self.before_cli_hook is not None:
             self.before_cli_hook(op)
 
+    def _build_cli_env(self) -> dict[str, str]:
+        """Force `COLAB_CLI_ASSIGN_RETRIES=0` on every `colab` CLI subprocess call (Wei 12/26 AQ)."""
+        env = dict(os.environ)
+        env[COLAB_CLI_ASSIGN_RETRIES_ENV] = FORCED_COLAB_CLI_ASSIGN_RETRIES
+        return env
+
     def _cli(
         self,
         cli_args: list[str],
@@ -837,7 +854,13 @@ class ColabTransport:
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [self.colab_bin, *cli_args]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=self._build_cli_env(),
+        )
 
     def _cli_ok(
         self,
@@ -893,6 +916,7 @@ class ColabTransport:
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
+            "env": self._build_cli_env(),
         }
         if os.name != "nt":
             popen_kwargs["start_new_session"] = True
@@ -1114,6 +1138,10 @@ class ColabTransport:
         if proc.returncode != 0:
             raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
             detail = self.redact(raw_err)[-1000:]
+            # Wei 12/26 AQ Rule 5: 403 / outcome: 5 / abuse / INELIGIBLE_RUNTIME_SPEC must NEVER be
+            # misclassified as retryable L4 capacity unavailability!
+            if detect_boot_abuse_signal(raw_err) is not None:
+                raise TransportError(f"colab_new_failed:{proc.returncode}:{detail}")
             if re.search(r"(?i)allocation\s+request\s+for\s+\S+\s+timed\s+out", raw_err):
                 raise SessionCreationTimeoutError(f"colab_new_backend_timeout:{detail}")
             if _is_l4_unavailable_detail(raw_err):
@@ -1368,6 +1396,7 @@ class ColabTransport:
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
+                env=self._build_cli_env(),
             )
             try:
                 stdout, stderr = proc.communicate(timeout=timeout)
@@ -1438,6 +1467,7 @@ class ColabTransport:
             text=True,
             bufsize=1,
             start_new_session=True,
+            env=self._build_cli_env(),
         )
         out_q: queue.Queue[tuple[str, str | None]] = queue.Queue()
         out_lines: list[str] = []

@@ -206,7 +206,14 @@ class TestFullFitRequestPathAlignment:
 
         # Custom non-shim entrypoint does not receive `--request-path`
         custom_ep = (base_cfg.resolved_venv_python, "-c", "print('ok')")
-        cfg_custom = RunnerConfig(**{**base_cfg.__dict__, "run_key": "r33-ff-custom", "vm_entrypoint": custom_ep})
+        cfg_custom = RunnerConfig(
+            **{
+                **base_cfg.__dict__,
+                "run_key": "r33-ff-custom",
+                "vm_entrypoint": custom_ep,
+                "boot_attempts_ledger": tmp_path / "_test_boot_attempts_custom.jsonl",
+            }
+        )
         t2 = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": ["full_fit"], "outbox_files": []}],
             default_shim_sha256=cfg_custom.shim_sha256,

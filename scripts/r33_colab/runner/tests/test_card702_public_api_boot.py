@@ -152,6 +152,9 @@ class FakePublicApiState:
         self.post_connection_error_after_create: bool = False
         self.post_fail_503_no_create: bool = False
         self.post_fail_http_status: int | None = None
+        self.post_fail_http_message: str | None = None
+        self.post_return_lro_name: str | None = None
+        self.get_operation_http_status: int | None = None
         self.post_delayed_create_after_gets: int = 0  # F2: VM appears on Nth GET after POST timeout!
         self._pending_delayed_runtime_id: str | None = None
         self._delayed_get_counter: int = 0
@@ -209,12 +212,13 @@ class FakePublicApiState:
             if self.post_fail_http_status is not None:
                 code = int(self.post_fail_http_status)
                 resp.status_code = code
+                err_msg = self.post_fail_http_message or f"Injected HTTP {code} for {CANARY_ACCOUNT_EMAIL}"
                 resp._content = json.dumps(
                     {
                         "error": {
                             "code": code,
                             "status": "RESOURCE_EXHAUSTED" if code == 429 else "ERROR",
-                            "message": f"Injected HTTP {code} for {CANARY_ACCOUNT_EMAIL}",
+                            "message": err_msg,
                         }
                     }
                 ).encode("utf-8")
@@ -241,6 +245,12 @@ class FakePublicApiState:
 
             rec = self._mint_runtime_record(rt_id)
             self.runtimes[rt_id] = rec
+            if self.post_return_lro_name is not None:
+                resp.status_code = 200
+                resp._content = json.dumps(
+                    {"name": self.post_return_lro_name, "done": False}
+                ).encode("utf-8")
+                return resp
             if self.post_timeout_after_create:
                 self.post_timeout_after_create = False
                 raise requests.Timeout(
@@ -251,6 +261,23 @@ class FakePublicApiState:
                 raise requests.ConnectionError("Connection reset by peer")
             resp.status_code = 200
             resp._content = json.dumps(rec).encode("utf-8")
+            return resp
+
+        if method == "GET" and path.startswith("operations/"):
+            code = int(self.get_operation_http_status or 200)
+            resp.status_code = code
+            if code >= 400:
+                resp._content = json.dumps(
+                    {
+                        "error": {
+                            "code": code,
+                            "status": "ERROR",
+                            "message": f"Injected get_operation HTTP {code} for {CANARY_ACCOUNT_EMAIL}",
+                        }
+                    }
+                ).encode("utf-8")
+            else:
+                resp._content = json.dumps({"name": path, "done": True}).encode("utf-8")
             return resp
 
         if method == "GET" and path == "runtimes":
@@ -2033,7 +2060,13 @@ def test_f2_post_timeout_and_get_500_never_disarms_watchdog(tmp_path: Path) -> N
 def test_f2_explicit_4xx_rejection_disarms_cleanly_and_preserves_original_error(
     tmp_path: Path, status_code: int
 ) -> None:
-    """CR r1 F2 + Suggestion 2: Explicit 4xx (excl. 409) disarms watchdog immediately & raises original PublicApiHttpError (NOT GoneError)."""
+    """CR r1 F2 + r2 F1 + Suggestion 2 + Wei 12/26 AQ Rule 5:
+    Direct POST 4xx (excl. 408/409) sets `post_rejected=True`, disarms watchdog immediately & clears pending_session.
+    - 400 / 429 raise original `PublicApiHttpError` directly.
+    - 403 records global BLOCKED in `boot_attempts.jsonl` and raises `BootAbuseBlockedError` with original 403 as `__cause__`!
+    """
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError
+
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
     api_state.post_fail_http_status = status_code
@@ -2053,12 +2086,21 @@ def test_f2_explicit_4xx_rejection_disarms_cleanly_and_preserves_original_error(
         now_fn=clock.now,
         public_api_client=_make_api_client(api_state, clock),
     )
-    with pytest.raises(PublicApiHttpError) as exc_info:
-        runner.run(auth_grant=grant, stage_items=stage_items, session_name=f"sv-f2-http{status_code}")
+    if status_code == 403:
+        with pytest.raises(BootAbuseBlockedError) as exc_info:
+            runner.run(auth_grant=grant, stage_items=stage_items, session_name=f"sv-f2-http{status_code}")
+        assert exc_info.value.abuse_signal == "http_403"
+        assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
+        assert exc_info.value.__cause__.status_code == 403
+        assert exc_info.value.__cause__.post_rejected is True
+    else:
+        with pytest.raises(PublicApiHttpError) as exc_info:
+            runner.run(auth_grant=grant, stage_items=stage_items, session_name=f"sv-f2-http{status_code}")
+        assert exc_info.value.status_code == status_code
+        assert exc_info.value.post_rejected is True
+        assert not isinstance(exc_info.value, PublicApiRuntimeGoneError)
 
-    assert exc_info.value.status_code == status_code
-    assert not isinstance(exc_info.value, PublicApiRuntimeGoneError)
-    assert clock.sleeps == []  # NO 5-min wait on explicit 4xx rejection!
+    assert clock.sleeps == []  # NO 5-min wait on explicit direct POST 4xx rejection!
     wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
     assert wd_doc["disarmed"] is True
     st_doc = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
@@ -2653,3 +2695,662 @@ def test_suggestion1_sigterm_during_boot_triggers_settle_and_delete_not_silent_e
     assert wd_doc["disarmed"] is True
     st_doc = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
     assert st_doc["pending_session"] is None
+
+
+# ---------------------------------------------------------------------------
+# 12. CR r2 F1 (`post_rejected` flag — 7 post-POST 4xx scenarios + 408)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("op_status", [401, 403, 404, 429])
+def test_r2_f1_get_operation_4xx_never_disarms_watchdog_or_clears_pending_and_deletes_vm(
+    tmp_path: Path, op_status: int
+) -> None:
+    """CR r2 F1 (4/7 cases): `POST` returns 200+LRO then `get_operation` returns 401/403/404/429.
+
+    `post_rejected` MUST be False -> enters 5-min reconcile/settle, watchdogs NOT disarmed,
+    `pending_session` NOT cleared, defensive DELETE runs, 0 VMs left alive.
+    For 403, ALSO records global BLOCKED in `boot_attempts.jsonl` so subsequent boots are refused!
+    """
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_return_lro_name = "operations/op-f1-lro"
+    api_state.get_operation_http_status = op_status
+    api_state.get_always_error = op_status
+    shared_ledger = tmp_path / "shared_boot_attempts.jsonl"
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    from dataclasses import replace
+
+    cfg = replace(cfg, boot_attempts_ledger=shared_ledger)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(UnconfirmedVmError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name=f"sv-r2f1-op-{op_status}")
+
+    assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
+    assert exc_info.value.__cause__.status_code == op_status
+    assert exc_info.value.__cause__.post_rejected is False
+    # Reconcile/settle ran full 5-min window (300s) and issued defensive DELETE -> 0 VMs left alive!
+    assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
+    rt_id = api_state.post_calls[0]["runtimeId"]
+    assert api_state.delete_calls == [rt_id]
+    assert not api_state.runtimes
+    # Watchdog MUST NOT be disarmed & pending_session MUST NOT be cleared!
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is False
+    assert wd_doc["status"] == "armed"
+    st_doc = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st_doc["pending_session"] is not None
+    assert st_doc["vm_verification_status"] == "unconfirmed"
+
+    if op_status == 403:
+        # F1 + Rule 5 interaction: ALSO marks global BLOCKED in shared boot ledger!
+        with pytest.raises(BootAbuseBlockedError):
+            check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+
+
+@pytest.mark.parametrize("get_status", [401, 403, 429])
+def test_r2_f1_post_timeout_then_try_get_same_runtime_4xx_never_disarms_watchdog_and_deletes_vm(
+    tmp_path: Path, get_status: int
+) -> None:
+    """CR r2 F1 (3/7 cases): `POST` times out after creating VM, then `_try_get_same_runtime` returns 401/403/429.
+
+    `post_rejected` MUST be False -> enters 5-min reconcile/settle, watchdogs NOT disarmed,
+    `pending_session` NOT cleared, defensive DELETE runs, 0 VMs left alive.
+    For 403, ALSO marks global BLOCKED in `boot_attempts.jsonl`!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_timeout_after_create = True
+    api_state.get_always_error = get_status
+    shared_ledger = tmp_path / "shared_boot_attempts.jsonl"
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    cfg = replace(cfg, boot_attempts_ledger=shared_ledger)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(UnconfirmedVmError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name=f"sv-r2f1-get-{get_status}")
+
+    assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
+    assert exc_info.value.__cause__.status_code == get_status
+    assert exc_info.value.__cause__.post_rejected is False
+    assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
+    rt_id = api_state.post_calls[0]["runtimeId"]
+    assert api_state.delete_calls == [rt_id]
+    assert not api_state.runtimes
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is False
+    assert wd_doc["status"] == "armed"
+    st_doc = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st_doc["pending_session"] is not None
+    assert st_doc["vm_verification_status"] == "unconfirmed"
+
+    if get_status == 403:
+        with pytest.raises(BootAbuseBlockedError):
+            check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+
+
+def test_r2_f1_direct_post_http_408_excluded_from_post_rejected_and_enters_settle(tmp_path: Path) -> None:
+    """CR r2 F1: Direct POST HTTP 408 (Request Timeout) is excluded from `post_rejected=True` and enters settle."""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_fail_http_status = 408
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(UnconfirmedVmError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r2f1-408")
+
+    assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
+    assert exc_info.value.__cause__.status_code == 408
+    assert exc_info.value.__cause__.post_rejected is False
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is False
+    st_doc = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st_doc["pending_session"] is not None
+
+
+# ---------------------------------------------------------------------------
+# 13. Wei 12/26 AQ Boot Rules (All 5 Rules, 0 CU, tmp_path isolated)
+# ---------------------------------------------------------------------------
+
+
+def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_cooldown(tmp_path: Path) -> None:
+    """Wei 12/26 AQ Rules 1 & 2:
+    - Max 8 boot attempts/day (Asia/Taipei UTC+8) across ALL cards, backends (`cli` + `public_api`), GPUs & CPUs.
+    - Outcome update NEVER double-counts the same attempt_id.
+    - Global 30-min (1800s) cooldown applies across modes/runs AND across Taipei midnight!
+    - Crossing Taipei midnight resets daily counter (23:55 TW -> 00:25 TW allowed!).
+    """
+    from scripts.r33_colab.runner.boot_ledger import (
+        BootCooldownActiveError,
+        BootDailyCapExceededError,
+        record_boot_attempt_outcome,
+        reserve_boot_attempt,
+    )
+
+    ledger = tmp_path / "boot_attempts.jsonl"
+    # Start 2026-12-26 10:00:00+08:00 == 2026-12-26 02:00:00Z
+    t0 = datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc)
+
+    # Mix public_api L4, cli L4, cli CPU, and failures -> total 8 attempts, spaced 30 min apart!
+    specs = [
+        ("702", "L4", "public_api", "succeeded"),
+        ("943", "A100", "cli", "failed_503"),
+        ("860", "CPU", "cli", "succeeded"),
+        ("702", "L4", "public_api", "failed_timeout"),
+        ("943", "G4", "public_api", "failed_503"),
+        ("860", "CPU", "cli", "succeeded"),
+        ("702", "L4", "cli", "failed_503"),
+        ("702", "L4", "public_api", "succeeded"),
+    ]
+    for i, (card, mtype, backend, outcome) in enumerate(specs):
+        at = t0 + timedelta(minutes=30 * i)
+        res = reserve_boot_attempt(
+            ledger,
+            now_utc=at,
+            card=card,
+            run_key=f"rk-{i}",
+            machine_type=mtype,
+            backend=backend,
+        )
+        assert res.attempts_today_including_this == i + 1
+        # Recording outcome MUST NOT double-count toward the 8/day cap!
+        record_boot_attempt_outcome(res, now_utc=at + timedelta(seconds=12), status="done", result=outcome)
+
+    # Attempt 9 on SAME Taipei day (even 60 min later!) MUST FAIL CLOSED with BootDailyCapExceededError!
+    with pytest.raises(BootDailyCapExceededError, match="attempts_today=8"):
+        reserve_boot_attempt(
+            ledger,
+            now_utc=t0 + timedelta(minutes=30 * 8 + 30),
+            card="702",
+            run_key="rk-9",
+            machine_type="L4",
+            backend="public_api",
+        )
+
+    # Now test Taipei midnight boundary + cross-midnight 30-min cooldown!
+    ledger2 = tmp_path / "boot_attempts_midnight.jsonl"
+    # 2026-12-26 23:55:00+08:00 == 2026-12-26 15:55:00Z
+    tw_2355 = datetime(2026, 12, 26, 15, 55, 0, tzinfo=timezone.utc)
+    # Seed 8 attempts ending at 23:55 TW (spaced 30 min back)
+    for k in range(8):
+        at = tw_2355 - timedelta(minutes=30 * (7 - k))
+        reserve_boot_attempt(
+            ledger2,
+            now_utc=at,
+            card="702",
+            run_key=f"pre-mid-{k}",
+            machine_type="L4",
+            backend="public_api",
+        )
+    # 2026-12-27 00:05:00+08:00 (new Taipei day, daily count == 0, BUT only 10 min since 23:55!) -> COOLDOWN BLOCKS!
+    tw_0005 = tw_2355 + timedelta(minutes=10)
+    with pytest.raises(BootCooldownActiveError, match="remaining_s=1200.0"):
+        reserve_boot_attempt(
+            ledger2,
+            now_utc=tw_0005,
+            card="860",
+            run_key="cross-mid-too-soon",
+            machine_type="CPU",
+            backend="cli",
+        )
+    # 2026-12-27 00:25:00+08:00 (30 min after 23:55 AND new Taipei day) -> ALLOWED (count == 1)!
+    tw_0025 = tw_2355 + timedelta(minutes=30)
+    res_next = reserve_boot_attempt(
+        ledger2,
+        now_utc=tw_0025,
+        card="860",
+        run_key="cross-mid-ok",
+        machine_type="CPU",
+        backend="cli",
+    )
+    assert res_next.taipei_date == "2026-12-27"
+    assert res_next.attempts_today_including_this == 1
+
+
+def test_wei_1226_rule3_fail_closed_corrupt_unreadable_concurrent_flock_and_default_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wei 12/26 AQ Rule 3:
+    - Fail-closed (0 boot requests!) on missing parent dir, corrupt JSON, missing/naive timestamp,
+      non-object line, unreadable permissions, or directory path.
+    - Compatible with plain single-line JSONL written by sibling tools (no `attempt_id`).
+    - Exclusive `fcntl.flock` serializes concurrent reservations.
+    - Default path resolves cleanly to sibling `colab-mining/work/boot_attempts.jsonl` without touching it.
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import (
+        BootCooldownActiveError,
+        BootLedgerCorruptError,
+        default_shared_boot_ledger_path,
+        reserve_boot_attempt,
+        resolve_boot_attempts_ledger_path,
+    )
+
+    now = datetime(2026, 12, 26, 4, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Missing parent dir -> fail-closed
+    missing_parent = tmp_path / "does_not_exist" / "boot_attempts.jsonl"
+    with pytest.raises(BootLedgerCorruptError, match="parent_dir_missing"):
+        reserve_boot_attempt(missing_parent, now_utc=now, card="702", run_key="r", machine_type="L4", backend="cli")
+
+    # 2. Corrupt JSON -> fail-closed AND runner sends 0 POSTs!
+    corrupt = tmp_path / "corrupt.jsonl"
+    corrupt.write_text("{not valid json\n", encoding="utf-8")
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    cfg_corrupt = replace(cfg, boot_attempts_ledger=corrupt)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg_corrupt,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(BootLedgerCorruptError, match="corrupt_json"):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-corrupt-ledger")
+    assert api_state.post_calls == []
+    assert grant.consumed is False
+
+    # 3. Missing timestamp / naive timestamp / non-object JSON -> fail-closed
+    for name, content, match in (
+        ("no_ts.jsonl", json.dumps({"card": "702", "backend": "cli"}) + "\n", "missing_timestamp"),
+        ("naive_ts.jsonl", json.dumps({"timestamp": "2026-12-26T04:00:00", "card": "702"}) + "\n", "naive_timestamp"),
+        ("non_obj.jsonl", json.dumps(["not", "a", "dict"]) + "\n", "non_object_record"),
+    ):
+        fp = tmp_path / name
+        fp.write_text(content, encoding="utf-8")
+        with pytest.raises(BootLedgerCorruptError, match=match):
+            reserve_boot_attempt(fp, now_utc=now, card="702", run_key="r", machine_type="L4", backend="cli")
+
+    # 4. Unreadable ledger (chmod 000) -> fail-closed
+    unreadable = tmp_path / "unreadable.jsonl"
+    unreadable.write_text("", encoding="utf-8")
+    unreadable.chmod(0o000)
+    try:
+        if os.geteuid() != 0:
+            with pytest.raises(BootLedgerCorruptError, match="unreadable"):
+                reserve_boot_attempt(unreadable, now_utc=now, card="702", run_key="r", machine_type="L4", backend="cli")
+    finally:
+        unreadable.chmod(0o600)
+
+    # 5. Plain sibling-tool JSONL line (no attempt_id, using `ts`) counts & enforces cooldown!
+    sibling_jsonl = tmp_path / "sibling.jsonl"
+    sibling_jsonl.write_text(
+        json.dumps({"ts": (now - timedelta(minutes=10)).isoformat(), "card": "943", "machine_type": "A100", "result": "503"})
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BootCooldownActiveError):
+        reserve_boot_attempt(sibling_jsonl, now_utc=now, card="702", run_key="r", machine_type="L4", backend="public_api")
+
+    # 6. Concurrent threads racing under `fcntl.flock` -> exactly 1 succeeds, 1 blocked by cooldown!
+    race_ledger = tmp_path / "race.jsonl"
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    out_lock = threading.Lock()
+
+    def _worker(idx: int) -> None:
+        barrier.wait(timeout=5.0)
+        try:
+            reserve_boot_attempt(
+                race_ledger,
+                now_utc=now,
+                card="702",
+                run_key=f"race-{idx}",
+                machine_type="L4",
+                backend="public_api",
+            )
+            with out_lock:
+                outcomes.append("ok")
+        except BootCooldownActiveError:
+            with out_lock:
+                outcomes.append("cooldown")
+
+    t1 = threading.Thread(target=_worker, args=(1,))
+    t2 = threading.Thread(target=_worker, args=(2,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert sorted(outcomes) == ["cooldown", "ok"]
+
+    # 7. Default path resolution (read-only!) points to sibling `colab-mining/work/boot_attempts.jsonl`
+    monkeypatch.delenv("R33_COLAB_BOOT_ATTEMPTS_LEDGER", raising=False)
+    default_p = default_shared_boot_ledger_path()
+    assert default_p.parts[-3:] == ("colab-mining", "work", "boot_attempts.jsonl")
+    assert resolve_boot_attempts_ledger_path(None, env={}) == default_p
+
+
+def test_wei_1226_rule4_forces_colab_cli_assign_retries_zero_and_rejects_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wei 12/26 AQ Rule 4: Every `colab` subprocess call forces `COLAB_CLI_ASSIGN_RETRIES='0'` (overriding parent env),
+    and `assign_retries != 0` is rejected on both `ColabTransport` and `RunnerConfig`.
+    """
+    monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "5")
+    t = ColabTransport(colab_bin="colab")
+    built_env = t._build_cli_env()
+    assert built_env["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+
+    seen_envs: list[dict[str, str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_envs.append(dict(kwargs.get("env") or {}))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    t._cli(["sessions"])
+    assert seen_envs and seen_envs[0]["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+
+    # Non-zero assign_retries rejected fail-closed!
+    with pytest.raises(ValueError, match="wei_1226_aq_requires_0"):
+        ColabTransport(assign_retries=1)
+
+    cfg, _, _, _, _, _ = _build_fixture(tmp_path)
+    from dataclasses import replace
+
+    with pytest.raises(ValueError, match="wei_1226_aq_requires_0"):
+        replace(cfg, assign_retries=1)
+
+
+@pytest.mark.parametrize(
+    ("signal_payload", "expected_signal"),
+    [
+        ("HTTP 403 Forbidden: account blocked", "http_403"),
+        ('{"outcome": 5, "error": "assignment refused"}', "outcome_5"),
+        ("Runtime assignment rejected due to Suspected Abusive Activity", "suspected_abusive_activity"),
+        ("INVALID_ARGUMENT: INELIGIBLE_RUNTIME_SPEC for account", "INELIGIBLE_RUNTIME_SPEC"),
+    ],
+)
+def test_wei_1226_rule5_immediate_global_stop_on_abuse_signals_and_blocks_subsequent_runs(
+    tmp_path: Path, signal_payload: str, expected_signal: str
+) -> None:
+    """Wei 12/26 AQ Rule 5:
+    Any of 403 / `outcome: 5` / `suspected abusive activity` / `INELIGIBLE_RUNTIME_SPEC` in `public_api`
+    OR `cli` mode immediately marks BLOCKED in `boot_attempts.jsonl`, stops with `BootAbuseBlockedError`
+    (no retries), and blocks subsequent runs fail-closed (0 boot requests) until explicitly cleared!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+
+    # 1. Public API path
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_fail_http_status = 403 if expected_signal == "http_403" else 400
+    api_state.post_fail_http_message = signal_payload
+    shared_ledger = tmp_path / "shared_abuse.jsonl"
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    cfg = replace(cfg, boot_attempts_ledger=shared_ledger)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(BootAbuseBlockedError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-abuse-pub")
+    assert exc_info.value.abuse_signal == expected_signal
+    assert any(a.code == "boot_abuse_blocked" for a in runner.alerts)
+
+    # Subsequent run 2 hours later (past cooldown!) MUST STILL BE BLOCKED with 0 POST calls!
+    clock.advance(7200.0)
+    grant2 = AuthGrant(
+        grant_id="grant-after-block",
+        run_key=cfg.run_key,
+        request_sha256=cfg.request_sha256,
+        authorized_by="Wei",
+        authorized_at=clock.now().isoformat(),
+    )
+    with pytest.raises(BootAbuseBlockedError, match="unresolved_abuse_block"):
+        runner.run(auth_grant=grant2, stage_items=stage_items, session_name="sv-abuse-pub-2")
+    assert len(api_state.post_calls) == 1  # ZERO 2nd POST!
+    assert grant2.consumed is False
+
+    # 2. Legacy CLI path also triggers immediate BLOCKED (zero retries!)
+    cli_ledger = tmp_path / "cli_abuse.jsonl"
+    cfg_cli = replace(cfg, boot_backend="cli", run_key="r33-cli-abuse", boot_attempts_ledger=cli_ledger)
+    grant_cli = AuthGrant(
+        grant_id="grant-cli-abuse",
+        run_key=cfg_cli.run_key,
+        request_sha256=cfg_cli.request_sha256,
+        authorized_by="Wei",
+        authorized_at=clock.now().isoformat(),
+    )
+
+    class _AbuseCliTransport(ColabTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.new_calls = 0
+
+        def list_session_entries(self) -> list[Any]:
+            return []
+
+        def list_sessions(self) -> list[str]:
+            return []
+
+        def query_usage(self) -> ColabUsageSnapshot:
+            return ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=0)
+
+        def create_session(self, session_name: str, *, gpu_type: str = "L4") -> dict[str, Any]:
+            self.new_calls += 1
+            raise TransportError(f"colab_new_failed:1:{signal_payload}")
+
+    t_cli = _AbuseCliTransport()
+    r_cli = R33ColabRunner(
+        config=cfg_cli,
+        transport=t_cli,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+    )
+    with pytest.raises(BootAbuseBlockedError) as cli_exc:
+        r_cli.run(auth_grant=grant_cli, stage_items=stage_items, session_name="sv-abuse-cli")
+    assert cli_exc.value.abuse_signal == expected_signal
+    assert t_cli.new_calls == 1  # Zero retries!
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(cli_ledger, now_utc=clock.now() + timedelta(hours=3))
+
+
+# ---------------------------------------------------------------------------
+# 14. CR r2 Non-Blocking Suggestions (S1, S3, S4)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_s1_failure_after_create_runtime_before_active_session_immediately_deletes_vm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR r2 S1: If failure or signal occurs between `create_runtime` returning a VM and `sessions.json` /
+    `active_session` finishing write, runner immediately calls `_stop_and_verify_public_api_gone`!
+    """
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+
+    def boom_register(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk_full_writing_sessions_json")
+
+    monkeypatch.setattr(runner, "_apply_public_api_runtime_registration", boom_register)
+    with pytest.raises(OSError, match="disk_full_writing_sessions_json"):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-s1-crash")
+
+    rt_id = api_state.post_calls[0]["runtimeId"]
+    assert api_state.delete_calls == [rt_id]
+    assert not api_state.runtimes
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is True
+
+
+def test_r2_s3_watchdog_state_flock_prevents_concurrent_ready_bit_lost_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR r2 S3: Concurrent updates to `detached_ready_at` and `launchagent_ready_at` under `fcntl.flock`
+    NEVER overwrite each other's ready bit!
+    """
+    from scripts.r33_colab.runner import public_api_watchdog as wd_mod
+
+    run_dir = tmp_path / "runs" / "s3-flock"
+    st_path = arm_watchdog_state(
+        run_dir=run_dir,
+        run_key="s3-flock",
+        session_name="sv-s3",
+        runtime_id="sv-r33-s3flock",
+        boot_requested_at_utc=datetime.now(timezone.utc),
+    )
+
+    # Inject a tiny sleep inside load_watchdog_state to maximize race window if flock were missing!
+    orig_load = wd_mod.load_watchdog_state
+
+    def slow_load(p: Path) -> dict[str, Any]:
+        doc = orig_load(p)
+        time.sleep(0.03)
+        return doc
+
+    monkeypatch.setattr(wd_mod, "load_watchdog_state", slow_load)
+
+    barrier = threading.Barrier(2)
+
+    def _set_field(key: str, val: str) -> None:
+        barrier.wait(timeout=5.0)
+        wd_mod._update_watchdog_state_fields(st_path, {key: val})
+
+    t1 = threading.Thread(target=_set_field, args=("detached_ready_at", "2026-12-26T02:00:01+00:00"))
+    t2 = threading.Thread(target=_set_field, args=("launchagent_ready_at", "2026-12-26T02:00:02+00:00"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    final_doc = orig_load(st_path)
+    assert final_doc["detached_ready_at"] == "2026-12-26T02:00:01+00:00"
+    assert final_doc["launchagent_ready_at"] == "2026-12-26T02:00:02+00:00"
+
+
+def test_r2_s4_watchdog_persists_triggered_deleted_status_before_launchctl_bootout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR r2 S4: `execute_force_delete_for_state` writes `triggered_deleted` status to disk BEFORE calling
+    `uninstall_launchd_plist` (`launchctl bootout`) so LaunchAgent cannot self-terminate before persisting!
+    """
+    from scripts.r33_colab.runner import public_api_watchdog as wd_mod
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    client = _make_api_client(api_state, clock)
+    rt, _ = client.create_runtime(request_id="req-s4", runtime_id="sv-r33-s4order")
+    run_dir = tmp_path / "runs" / "s4-order"
+    st_path = arm_watchdog_state(
+        run_dir=run_dir,
+        run_key="s4-order",
+        session_name="sv-s4",
+        runtime_id=rt.endpoint,
+        boot_requested_at_utc=clock.now() - timedelta(hours=4),
+        max_runtime_s=3 * 3600,
+    )
+    plist_file = tmp_path / "LaunchAgents" / "com.stockvision.test.plist"
+    plist_file.parent.mkdir(parents=True, exist_ok=True)
+    plist_file.write_text("dummy", encoding="utf-8")
+    wd_mod._update_watchdog_state_fields(
+        st_path,
+        {"launchd_label": "com.stockvision.test", "launchd_plist_path": str(plist_file)},
+    )
+
+    observed_at_bootout: list[dict[str, Any]] = []
+
+    def spy_uninstall(plist_path: Any, *, label: str | None = None, unload_with_launchctl: bool = False) -> None:
+        # Read disk state AT THE EXACT MOMENT `launchctl bootout` is called!
+        observed_at_bootout.append(load_watchdog_state(st_path))
+
+    monkeypatch.setattr(wd_mod, "uninstall_launchd_plist", spy_uninstall)
+    res = wd_mod.execute_force_delete_for_state(
+        st_path,
+        api_client=client,
+        max_attempts=3,
+        backoff_s=(0.0,),
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+        unload_with_launchctl=True,
+    )
+    assert res["verified"] is True
+    assert len(observed_at_bootout) == 1
+    assert observed_at_bootout[0]["status"] == "triggered_deleted"
+    assert observed_at_bootout[0]["disarmed"] is True
+    assert observed_at_bootout[0]["delete_verified"] is True

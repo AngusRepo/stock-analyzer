@@ -24,7 +24,9 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -34,7 +36,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .ledger import append_ledger_event
 from .public_api import (
@@ -90,11 +92,43 @@ def load_watchdog_state(state_path: Path) -> dict[str, Any]:
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
+@contextmanager
+def _watchdog_state_lock(state_path: Path) -> Iterator[None]:
+    """Exclusive `fcntl.flock` around watchdog state read-modify-write (CR r2 S3)."""
+    p = Path(state_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.parent / f".{p.name}.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, _OWNER_ONLY_MODE)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def _mutate_watchdog_state(
+    state_path: Path,
+    mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
+) -> dict[str, Any]:
+    """Atomically read-modify-write `public_api_watchdog.json` under `fcntl.flock` (CR r2 S3)."""
+    p = Path(state_path)
+    with _watchdog_state_lock(p):
+        doc = load_watchdog_state(p)
+        updated = mutator(doc)
+        final_doc = doc if updated is None else dict(updated)
+        _atomic_write_json_private(p, final_doc)
+        return final_doc
+
+
 def _update_watchdog_state_fields(state_path: Path, updates: Mapping[str, Any]) -> dict[str, Any]:
-    doc = load_watchdog_state(state_path)
-    doc.update(dict(updates))
-    _atomic_write_json_private(state_path, doc)
-    return doc
+    def _apply(doc: dict[str, Any]) -> dict[str, Any]:
+        doc.update(dict(updates))
+        return doc
+
+    return _mutate_watchdog_state(state_path, _apply)
 
 
 def _safe_launchd_label(run_key: str, runtime_id: str) -> str:
@@ -358,7 +392,7 @@ def spawn_detached_watchdog(
     finally:
         os.close(log_fd)
 
-    doc["watchdog_pid"] = int(proc.pid)
+    updates: dict[str, Any] = {"watchdog_pid": int(proc.pid)}
     if enable_launchd:
         label, plist_path = install_launchd_plist(
             state_path,
@@ -369,9 +403,9 @@ def spawn_detached_watchdog(
             launchd_dir=launchd_dir,
             load_with_launchctl=load_with_launchctl,
         )
-        doc["launchd_label"] = label
-        doc["launchd_plist_path"] = str(plist_path)
-    _atomic_write_json_private(state_path, doc)
+        updates["launchd_label"] = label
+        updates["launchd_plist_path"] = str(plist_path)
+    _update_watchdog_state_fields(state_path, updates)
     return int(proc.pid)
 
 
@@ -481,19 +515,29 @@ def disarm_watchdog_state(
     p = Path(state_path)
     if not p.is_file():
         return
-    doc = load_watchdog_state(p)
-    if not doc:
-        return
+    captured: dict[str, Any] = {}
 
-    plist_path = doc.get("launchd_plist_path")
-    label = doc.get("launchd_label")
-    pid = doc.get("watchdog_pid")
+    def _mark_disarmed(doc: dict[str, Any]) -> dict[str, Any]:
+        if not doc:
+            return doc
+        captured["plist_path"] = doc.get("launchd_plist_path")
+        captured["label"] = doc.get("launchd_label")
+        captured["pid"] = doc.get("watchdog_pid")
+        doc["disarmed"] = True
+        doc["status"] = "disarmed"
+        doc["disarmed_reason"] = str(reason)
+        doc["disarmed_at_utc"] = datetime.now(timezone.utc).isoformat()
+        return doc
 
-    doc["disarmed"] = True
-    doc["status"] = "disarmed"
-    doc["disarmed_reason"] = str(reason)
-    doc["disarmed_at_utc"] = datetime.now(timezone.utc).isoformat()
-    _atomic_write_json_private(p, doc)
+    with _watchdog_state_lock(p):
+        cur = load_watchdog_state(p)
+        if not cur:
+            return
+        _atomic_write_json_private(p, _mark_disarmed(cur))
+
+    plist_path = captured.get("plist_path")
+    label = captured.get("label")
+    pid = captured.get("pid")
 
     uninstall_launchd_plist(
         plist_path,
@@ -618,15 +662,20 @@ def execute_force_delete_for_state(
 
         consecutive_failures += 1
         last_error = str(redact_public_api_secrets(err_str or "delete_unverified", extra_secrets=secrets))
-        doc = load_watchdog_state(p) or doc
-        doc["status"] = "retrying_delete"
-        doc["attempts"] = int(doc.get("attempts") or 0) + 1
-        doc["consecutive_delete_failures"] = consecutive_failures
-        doc["last_error"] = last_error
-        doc["last_attempt_at_utc"] = now_fn().astimezone(timezone.utc).isoformat()
+        def _record_retry_failure(cur_state: dict[str, Any]) -> dict[str, Any]:
+            cur_state["status"] = "retrying_delete"
+            cur_state["attempts"] = int(cur_state.get("attempts") or 0) + 1
+            cur_state["consecutive_delete_failures"] = consecutive_failures
+            cur_state["last_error"] = last_error
+            cur_state["last_attempt_at_utc"] = now_fn().astimezone(timezone.utc).isoformat()
+            if consecutive_failures >= WATCHDOG_NOTIFY_FAILURE_THRESHOLD and not cur_state.get(
+                "notified_failure_threshold", False
+            ):
+                cur_state["notified_failure_threshold"] = True
+            return cur_state
+
         if consecutive_failures >= WATCHDOG_NOTIFY_FAILURE_THRESHOLD and not notified:
             notified = True
-            doc["notified_failure_threshold"] = True
             try:
                 notifier(
                     "StockVision Colab Watchdog Alert",
@@ -634,7 +683,7 @@ def execute_force_delete_for_state(
                 )
             except Exception:
                 pass
-        _atomic_write_json_private(p, doc)
+        doc = _mutate_watchdog_state(p, _record_retry_failure)
         try:
             append_ledger_event(
                 run_dir,
@@ -674,23 +723,29 @@ def execute_force_delete_for_state(
             pass
 
     triggered_at = now_fn().astimezone(timezone.utc).isoformat()
-    doc = load_watchdog_state(p) or doc
-    doc["triggered_at_utc"] = triggered_at
-    doc["attempts"] = attempts_done
-    doc["delete_verified"] = verified
-    doc["consecutive_delete_failures"] = consecutive_failures
-    doc["last_error"] = last_error
-    if verified:
-        doc["status"] = "triggered_deleted"
-        doc["disarmed"] = True
-        uninstall_launchd_plist(
-            doc.get("launchd_plist_path"),
-            label=str(doc["launchd_label"]) if doc.get("launchd_label") else None,
-            unload_with_launchctl=unload_with_launchctl,
-        )
-    else:
-        doc["status"] = "retrying_delete"
-    _atomic_write_json_private(p, doc)
+    plist_to_uninstall: tuple[Path | str | None, str | None] = (None, None)
+
+    def _finalize_state(cur_state: dict[str, Any]) -> dict[str, Any]:
+        nonlocal plist_to_uninstall
+        cur_state["triggered_at_utc"] = triggered_at
+        cur_state["attempts"] = attempts_done
+        cur_state["delete_verified"] = verified
+        cur_state["consecutive_delete_failures"] = consecutive_failures
+        cur_state["last_error"] = last_error
+        if verified:
+            cur_state["status"] = "triggered_deleted"
+            cur_state["disarmed"] = True
+            plist_to_uninstall = (
+                cur_state.get("launchd_plist_path"),
+                str(cur_state["launchd_label"]) if cur_state.get("launchd_label") else None,
+            )
+        else:
+            cur_state["status"] = "retrying_delete"
+        return cur_state
+
+    # CR r2 S3 + S4: Persist final status & ledger event BEFORE `launchctl bootout` so a
+    # LaunchAgent process never self-terminates before its `triggered_deleted` status is on disk!
+    doc = _mutate_watchdog_state(p, _finalize_state)
 
     try:
         secrets_final = (api_client.get_secrets_best_effort() if api_client is not None else ())
@@ -710,6 +765,13 @@ def execute_force_delete_for_state(
         )
     except Exception:
         pass
+
+    if verified and plist_to_uninstall[0]:
+        uninstall_launchd_plist(
+            plist_to_uninstall[0],
+            label=plist_to_uninstall[1],
+            unload_with_launchctl=unload_with_launchctl,
+        )
 
     return {
         "action": "force_deleted" if verified else "force_delete_unverified",

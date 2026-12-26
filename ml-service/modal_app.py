@@ -253,6 +253,14 @@ def maintain_production_hmm(payload: dict) -> dict:
     return maintain_hmm(payload)
 
 
+@app.function(cpu=1, memory=2048, timeout=300, max_containers=1, retries=0)
+def maintain_shadow_hmm_v4(payload: dict) -> dict:
+    """Bounded shadow HMM v4 maintenance (board#733 S4); writes `market_regime_shadow_v4/` only."""
+    _setup_env()
+    from app.hmm_shadow_maintenance import maintain_shadow_v4
+    return maintain_shadow_v4(payload)
+
+
 def _get_gcs_bucket_name() -> str | None:
     return get_gcs_bucket_name()
 

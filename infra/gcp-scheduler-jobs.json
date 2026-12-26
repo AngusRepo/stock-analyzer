@@ -56,6 +56,7 @@
   ],
   "jobs": [
     { "id": "hmm-maintenance", "schedule": "0 6,12 * * *", "task": "hmm-maintenance", "query": "sync=1", "description": "TW 14:00/20:00 bounded HMM maintenance including holidays; dispatch only, no L4 wait" },
+    { "id": "regime-shadow-v4-daily", "schedule": "20 15 * * 1-5", "task": "regime-shadow-v4-daily", "query": "sync=1", "attemptDeadline": "180s", "retryConfig": { "retryCount": 2, "maxRetryDuration": "900s", "minBackoffDuration": "60s", "maxBackoffDuration": "300s", "maxDoublings": 2 }, "desiredState": "PAUSED", "description": "Board #733 TW 23:20 Mon-Fri post-evening-chain HMM v4 shadow dual-run (GCS-only; holiday-gated; fail-closed calendar_missing if weekday session absent; zero serving/KV/D1 writes). Created paused until Wei go." },
     { "id": "intraday-check", "schedule": "* 1-4 * * 1-5", "task": "intraday-check", "description": "TW 09:00-12:59 intraday paper trading heartbeat" },
     { "id": "intraday-check-close-window", "schedule": "0-30 5 * * 1-5", "task": "intraday-check", "description": "TW 13:00-13:30 intraday paper trading heartbeat" },
     { "id": "rescore-10", "schedule": "0 2-4 * * 1-5", "task": "intraday-rescore", "query": "sync=1", "description": "TW 10:00/11:00/12:00; retain independent rescore slot receipts" },

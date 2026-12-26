@@ -61,6 +61,7 @@ def run_live_intake_pass(
     reader: Any = None,
     repository: Any = None,
     control: Any = None,
+    execution_repository: Any = None,
     market_factory: Callable[..., Any] | None = None,
     relay: Callable[[Mapping[str, Any], str], Mapping[str, Any]] | None = None,
     status: Callable[[str], Mapping[str, Any]] | None = None,
@@ -74,15 +75,21 @@ def run_live_intake_pass(
     now = now or datetime.now(timezone.utc)
     today = now.astimezone(TW).date().isoformat()
     from services.live_config import LiveConfigInvalid, validate_live_config
-    from services.live_intake import D1IntakeRepository, LIVE_CONFIG_ALERT, _emit_once, _log_warning
+    from services.live_intake import (
+        D1IntakeRepository,
+        LIVE_CONFIG_ALERT,
+        TRADING_CONFIG_ALERT,
+        _emit_once,
+        _log_warning,
+    )
 
-    def _alert_live_config(reason: str) -> dict[str, Any]:
+    def _alert_config(alert_key: str, event: str, reason: str, **extra: Any) -> dict[str, Any]:
         out = _early("blocked", reason)
 
-        def emit(event: str, detail: Mapping[str, Any]) -> None:
-            out["warnings"].append({"event": event, **detail})
+        def emit(ev: str, detail: Mapping[str, Any]) -> None:
+            out["warnings"].append({"event": ev, **detail})
             try:
-                (warn or _log_warning)(event, detail)
+                (warn or _log_warning)(ev, detail)
             except Exception:
                 pass
 
@@ -92,23 +99,33 @@ def run_live_intake_pass(
                 alert_repo = D1IntakeRepository()
             except Exception:
                 alert_repo = None
-        _emit_once(alert_repo, emit, LIVE_CONFIG_ALERT, LIVE_CONFIG_ALERT, today, reason, {"day": today})
+        _emit_once(alert_repo, emit, alert_key, event, today, reason, {"day": today, **extra})
         return out
 
     try:
         live_config = kv_json("trading:live_config")
     except Exception as exc:
-        return _alert_live_config(f"live_intake_kv_unavailable:{type(exc).__name__}")
+        return _alert_config(LIVE_CONFIG_ALERT, LIVE_CONFIG_ALERT, f"live_intake_kv_unavailable:{type(exc).__name__}")
     try:
         if live_config is None:
-            return _alert_live_config("live_config_unavailable")
+            return _alert_config(LIVE_CONFIG_ALERT, LIVE_CONFIG_ALERT, "live_config_unavailable")
         validate_live_config(live_config)
     except LiveConfigInvalid as exc:
-        return _alert_live_config(str(exc))
+        return _alert_config(LIVE_CONFIG_ALERT, LIVE_CONFIG_ALERT, str(exc))
     try:
-        trading_config, risk_config = (kv_json(key) for key in ("trading:config", "trading:risk_config"))
+        trading_config = kv_json("trading:config")
     except Exception as exc:
-        return _early("blocked", f"live_intake_kv_unavailable:{type(exc).__name__}")
+        return _alert_config(
+            TRADING_CONFIG_ALERT, TRADING_CONFIG_ALERT,
+            f"live_intake_kv_unavailable:{type(exc).__name__}", key="trading:config",
+        )
+    try:
+        risk_config = kv_json("trading:risk_config")
+    except Exception as exc:
+        return _alert_config(
+            TRADING_CONFIG_ALERT, TRADING_CONFIG_ALERT,
+            f"live_intake_kv_unavailable:{type(exc).__name__}", key="trading:risk_config",
+        )
     fees = trading_config.get("fees") if isinstance(trading_config, Mapping) else None
     trading_day = trading_day_confirmed(now, read_holiday)
 
@@ -131,14 +148,41 @@ def run_live_intake_pass(
     except Exception as exc:
         return _early("blocked", f"live_intake_d1_unavailable:{type(exc).__name__}")
     try:
+        repository.clear_alert(TRADING_CONFIG_ALERT)
+    except Exception:
+        pass
+    try:
         paper_orders = reader.orders()
     except Exception as exc:
         return _early("blocked", f"paper_orders_unavailable:{type(exc).__name__}")
+
+    # CR r2 F2: intake's pre-submit control read MUST use PR #912's fast-fail (1 attempt, bounded timeout).
+    def _fast_submission_state() -> Mapping[str, Any]:
+        return control.state(fast_fail=True)
+
+    # CR r2 F3(4): route unreadable control blocks with actual unsent buy/sell counts of this pass.
+    notifier = getattr(control, "notify_blocked_if_unreadable", None)
+    notify_unreadable = (
+        (lambda reason, buy_count, sell_count, day: notifier(
+            reason, buy_count=buy_count, sell_count=sell_count, trading_date=day
+        ))
+        if callable(notifier)
+        else None
+    )
+
+    # CR r2 F5: system-owned sellable shares from live execution ledger (never broker personal holdings).
+    sellable_fn = getattr(execution_repository, "system_sellable_shares", None)
+    if not callable(sellable_fn):
+        sellable_fn = getattr(repository, "system_sellable_shares", None)
+
     return run_live_intake(
         paper_orders=paper_orders, live_config=live_config, trading_day_confirmed=trading_day,
-        submission_state=control.state, market=market, repository=repository,
+        submission_state=_fast_submission_state, market=market, repository=repository,
         relay=relay or (lambda packet, signature: relay_execution_live_submit(
             packet=packet, signature=signature, allow_live_submit=True, env=env, submission_control=control)),
         status=status or (lambda key: relay_execution_live_status(key, env=env)),
         fees=fees if isinstance(fees, Mapping) else None, risk_config=risk_config,
-        paper_portfolio_value=reader.portfolio_value, now=now, clock=clock, warn=warn)
+        paper_portfolio_value=reader.portfolio_value, now=now, clock=clock, warn=warn,
+        system_sellable_shares=sellable_fn,
+        notify_control_unreadable=notify_unreadable,
+    )

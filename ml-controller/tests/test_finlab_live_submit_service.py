@@ -149,10 +149,40 @@ def _packet(intent: dict | None = None, **overrides: object) -> dict:
 
 
 class MemoryRepository:
-    def __init__(self) -> None:
+    def __init__(self, *, seeded_buys: Mapping[str, int] | None = None) -> None:
         self.intents: dict[str, dict[str, Any]] = {}
         self.legs: dict[str, list[dict[str, Any]]] = {}
         self.events: list[tuple[str, dict[str, Any], str]] = []
+        self.seeded_buys: dict[str, int] = (
+            {"4953": 5000} if seeded_buys is None else {k: int(v) for k, v in seeded_buys.items()}
+        )
+
+    def seed_filled_buy(self, symbol: str, shares: int, *, broker_order_id: str | None = None,
+                        trade_date: str = "2026-07-12", key: str | None = None) -> str:
+        idx = len(self.intents) + 1
+        intent_id = f"seed-buy-{idx}"
+        idem_key = key or f"seed-buy:{symbol}:{idx}"
+        self.intents[idem_key] = {
+            "intent_id": intent_id,
+            "packet_hash": f"seed-hash-{idx}",
+            "trade_date": trade_date,
+            "side": "buy",
+            "symbol": symbol,
+            "status": "FILLED",
+        }
+        self.legs[intent_id] = [{
+            "leg_id": f"{intent_id}-leg-0",
+            "intent_id": intent_id,
+            "leg_key": "0:odd_lot",
+            "client_tag": f"SDB{idx:03d}",
+            "lot_type": "odd_lot",
+            "requested_shares": int(shares),
+            "broker_quantity": int(shares),
+            "status": "FILLED",
+            "broker_order_id": broker_order_id or f"broker-buy-{idx}",
+            "filled_shares": int(shares),
+        }]
+        return intent_id
 
     def find_intent(self, key: str):
         return self.intents.get(key)
@@ -166,6 +196,30 @@ class MemoryRepository:
                    if key != exclude_key and row["trade_date"] == trade_date and row["side"] == "sell"
                    and row["symbol"] == symbol
                    for leg in self.legs[row["intent_id"]] if leg["status"] in open_states)
+
+    def system_sellable_shares(self, symbol: str, *, exclude_key: str = "") -> int:
+        open_states = {"RESERVED", "SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "UNKNOWN"}
+        filled_buy = max(0, int(self.seeded_buys.get(symbol, 0)))
+        filled_sell = 0
+        open_sell = 0
+        for key, row in self.intents.items():
+            if row["symbol"] != symbol:
+                continue
+            side = row["side"]
+            for leg in self.legs.get(row["intent_id"], []):
+                filled = int(leg.get("filled_shares") or 0)
+                has_broker_id = bool(str(leg.get("broker_order_id") or "").strip())
+                if side == "buy":
+                    if has_broker_id and filled > 0:
+                        filled_buy += filled
+                elif side == "sell":
+                    if exclude_key and key == exclude_key:
+                        continue
+                    if has_broker_id and filled > 0:
+                        filled_sell += filled
+                    if leg.get("status") in open_states:
+                        open_sell += max(0, int(leg.get("requested_shares") or 0) - filled)
+        return max(0, filled_buy - filled_sell - open_sell)
 
     def reserve_intent(self, packet: Mapping[str, Any]) -> dict[str, Any]:
         key = str(packet["idempotency_key"])
@@ -819,3 +873,72 @@ def test_the_open_sell_check_runs_under_the_submit_lock(tmp_path: Path, monkeypa
     gateway = _Position(5000)
     result = _run(tmp_path, Broken(), gateway, _packet())
     assert result["reason"].startswith("pre_submit_revalidation_failed") and gateway.calls == []
+
+
+# --- CR r2 F5: Gateway enforces system execution ledger sellable shares (Wei 12/26 AQ) ---
+
+def _sell_packet(shares: int, *, key: str = "live-sell-f5-001", symbol: str = "4953") -> dict:
+    board, odd = (shares // 1000) * 1000, shares % 1000
+    legs = []
+    if board:
+        legs.append({"lotType": "board_lot", "shares": board, "finlabQuantity": board // 1000, "oddLot": False})
+    if odd:
+        legs.append({"lotType": "odd_lot", "shares": odd, "finlabQuantity": odd, "oddLot": True})
+    return _packet(
+        _intent(symbol=symbol, side="sell", requestedShares=shares, orderLegs=legs),
+        idempotency_key=key,
+    )
+
+
+def test_cr_r2_f5_gateway_rejects_sell_exceeding_system_ledger_even_when_broker_holds_more(tmp_path: Path) -> None:
+    """Wei 12/26 AQ: gateway MUST reject any sell > ledger sellable shares (never sell personal holdings)."""
+    # 1) Broker has 3,000 personal shares, system bought 0 -> REJECTED!
+    repo_empty = MemoryRepository(seeded_buys={})
+    gw_empty = _Position(3000)
+    res_empty = _run(tmp_path, repo_empty, gw_empty, _sell_packet(500, key="live-intake:f5-sell-empty-001"))
+    assert res_empty["status"] == "blocked"
+    assert res_empty["blocked_reasons"] == ["system_ledger_position_insufficient_at_submit"]
+    assert gw_empty.calls == []
+
+    # 2) System bought 500 (filled with broker_order_id), broker has 3,500 -> sell 501 rejected, sell 500 succeeds.
+    repo_500 = MemoryRepository(seeded_buys={})
+    repo_500.seed_filled_buy("4953", 500, broker_order_id="BUY-500")
+    gw_over = _Position(3500)
+    res_over = _run(tmp_path, repo_500, gw_over, _sell_packet(501, key="live-intake:f5-sell-over-001"))
+    assert res_over["blocked_reasons"] == ["system_ledger_position_insufficient_at_submit"]
+    assert gw_over.calls == []
+
+    gw_ok = _Position(3500)
+    res_ok = _run(tmp_path, repo_500, gw_ok, _sell_packet(500, key="live-intake:f5-sell-ok-001"))
+    assert res_ok["status"] == "submitted"
+    assert len(gw_ok.calls) == 1 and gw_ok.calls[0]["quantity"] == 500
+
+    # 3) Partially filled earlier sell (requested 200, filled 80 -> remaining open 120, total used 200) -> 300 left.
+    repo_part = MemoryRepository(seeded_buys={})
+    repo_part.seed_filled_buy("4953", 500, broker_order_id="BUY-P")
+    earlier = _sell_packet(200, key="live-intake:f5-sell-earlier-001")
+    reserved = repo_part.reserve_intent(earlier)
+    leg = repo_part.legs[reserved["intent_id"]][0]
+    leg["status"] = "PARTIALLY_FILLED"
+    leg["broker_order_id"] = "SELL-P1"
+    leg["filled_shares"] = 80
+    assert repo_part.system_sellable_shares("4953", exclude_key="live-intake:f5-sell-next-001") == 300
+    assert _run(
+        tmp_path, repo_part, _Position(3500), _sell_packet(301, key="live-intake:f5-sell-next-over-001")
+    )["blocked_reasons"] == ["system_ledger_position_insufficient_at_submit"]
+    assert _run(
+        tmp_path, repo_part, _Position(3500), _sell_packet(300, key="live-intake:f5-sell-next-ok-001")
+    )["status"] == "submitted"
+
+
+def test_cr_r2_f5_gateway_fails_closed_when_system_ledger_unreadable(tmp_path: Path) -> None:
+    """Wei 12/26 AQ: unreadable execution ledger in gateway MUST fail closed (0 orders sent)."""
+    class BrokenLedgerRepo(MemoryRepository):
+        def system_sellable_shares(self, symbol: str, *, exclude_key: str = "") -> int:
+            raise TimeoutError("d1 execution ledger unavailable")
+
+    gateway = _Position(5000)
+    result = _run(tmp_path, BrokenLedgerRepo(), gateway, _sell_packet(100, key="live-intake:f5-sell-broken-001"))
+    assert result["status"] == "blocked"
+    assert result["reason"] == "pre_submit_revalidation_failed:TimeoutError"
+    assert gateway.calls == []

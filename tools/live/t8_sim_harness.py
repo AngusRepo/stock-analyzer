@@ -28,7 +28,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -273,7 +273,8 @@ def run(args: argparse.Namespace, *, shioaji_module: Any, account_class: Callabl
                         tag = _tag()
                         order_id = gateway.submit_leg(symbol=symbol, side="buy", quantity=1, price=low,
                                                       odd_lot=odd_lot, exchange=truths[symbol]["exchange"],
-                                                      client_tag=tag)
+                                                      client_tag=tag,
+                                                      expires_at=datetime.now(timezone.utc) + timedelta(seconds=30))
                         tags[order_id] = tag
                         placed.append(order_id)
                         resting.append(order_id)
@@ -285,7 +286,8 @@ def run(args: argparse.Namespace, *, shioaji_module: Any, account_class: Callabl
             def fill() -> dict[str, Any]:
                 tag = _tag()
                 order_id = gateway.submit_leg(symbol=args.tse, side="buy", quantity=1, price=high, odd_lot=True,
-                                              exchange=truths[args.tse]["exchange"], client_tag=tag)
+                                              exchange=truths[args.tse]["exchange"], client_tag=tag,
+                                              expires_at=datetime.now(timezone.utc) + timedelta(seconds=30))
                 tags[order_id] = tag
                 placed.append(order_id)
                 filled.append(order_id)

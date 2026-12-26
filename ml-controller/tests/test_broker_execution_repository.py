@@ -215,3 +215,104 @@ def test_open_sell_shares_counts_other_open_sell_legs_of_the_symbol_today() -> N
     assert repo.open_sell_shares("2026-07-13", "4953", exclude_key="x") == 209
     conn.execute("UPDATE broker_execution_legs SET status='REJECTED'")
     assert repo.open_sell_shares("2026-07-13", "4953", exclude_key="x") == 0
+
+
+def _side_packet(key: str, *, symbol: str = "2330", side: str = "buy", shares: int = 500,
+                 trade_date: str = "2026-07-13") -> dict:
+    odd = shares % 1000
+    board = (shares // 1000) * 1000
+    legs = []
+    if board:
+        legs.append({"lotType": "board_lot", "shares": board, "finlabQuantity": board // 1000, "oddLot": False})
+    if odd:
+        legs.append({"lotType": "odd_lot", "shares": odd, "finlabQuantity": odd, "oddLot": True})
+    return {
+        "schema_version": "stockvision-live-execution-packet-v1",
+        "idempotency_key": key,
+        "trade_date": trade_date,
+        "approval": {"approved_by": "Wei", "scope": "pilot-2026-07-13"},
+        "intent": {
+            "schemaVersion": "stockvision-order-intent-v1",
+            "accountId": 1,
+            "tradeDate": trade_date,
+            "symbol": symbol,
+            "side": side,
+            "requestedShares": shares,
+            "limitPrice": 100,
+            "minPrice": 100,
+            "maxPrice": 100,
+            "orderLegs": legs,
+        },
+    }
+
+
+def test_cr_r2_f5_system_sellable_shares_sql_ledger_exact_accounting() -> None:
+    """CR r2 F5: system_sellable_shares counts ONLY broker-confirmed system buys minus filled & open sells."""
+    repo, conn = _repository()
+    # 0) No system buys -> 0 sellable.
+    assert repo.system_sellable_shares("2330") == 0
+
+    # 1) System buy of 500 reserved but no broker_order_id -> 0 sellable even if filled_shares tampered.
+    buy1 = repo.reserve_intent(_side_packet("buy-no-oid", side="buy", shares=500))["intent_id"]
+    conn.execute("UPDATE broker_execution_legs SET filled_shares=500 WHERE intent_id=?", [buy1])
+    assert repo.system_sellable_shares("2330") == 0
+
+    # 2) System buy of 500 acked + partially filled 300 -> 300 sellable.
+    buy2 = repo.reserve_intent(_side_packet("buy-partial", side="buy", shares=500))["intent_id"]
+    leg_buy2 = repo.claim_leg(buy2, "0:odd_lot")
+    assert leg_buy2 is not None
+    repo.mark_submit_ack(leg_buy2["leg_id"], "B-ORD-1", {"intent_id": buy2})
+    repo.record_broker_event(
+        "DEAL_CALLBACK",
+        {"broker_order_id": "B-ORD-1", "quantity": 300, "price": 100, "exchange_sequence": "b1"},
+        source="deal_callback",
+    )
+    assert repo.system_sellable_shares("2330") == 300
+
+    # Complete remaining 200 fill -> 500 sellable.
+    repo.record_broker_event(
+        "DEAL_CALLBACK",
+        {"broker_order_id": "B-ORD-1", "quantity": 200, "price": 100, "exchange_sequence": "b2"},
+        source="deal_callback",
+    )
+    assert repo.system_sellable_shares("2330") == 500
+
+    # 3) System sell of 200 partially fills 80 -> filled_sell=80, open_sell=120 -> sellable=300 (no double-count!).
+    sell1 = repo.reserve_intent(_side_packet("sell-1", side="sell", shares=200))["intent_id"]
+    leg_sell1 = repo.claim_leg(sell1, "0:odd_lot")
+    assert leg_sell1 is not None
+    repo.mark_submit_ack(leg_sell1["leg_id"], "S-ORD-1", {"intent_id": sell1})
+    repo.record_broker_event(
+        "DEAL_CALLBACK",
+        {"broker_order_id": "S-ORD-1", "quantity": 80, "price": 101, "exchange_sequence": "s1"},
+        source="deal_callback",
+    )
+    ledger = repo.system_position_ledger("2330")
+    assert ledger == {
+        "filled_buy_shares": 500,
+        "filled_sell_shares": 80,
+        "open_sell_shares": 120,
+        "sellable_shares": 300,
+    }
+    # Excluding sell-1 itself (for replay) restores full 500 sellable.
+    assert repo.system_sellable_shares("2330", exclude_key="sell-1") == 500
+
+    # Complete sell-1 fill (120 more -> 200 filled, 0 open) -> sellable stays 300.
+    repo.record_broker_event(
+        "DEAL_CALLBACK",
+        {"broker_order_id": "S-ORD-1", "quantity": 120, "price": 101, "exchange_sequence": "s2"},
+        source="deal_callback",
+    )
+    assert repo.system_position_ledger("2330") == {
+        "filled_buy_shares": 500,
+        "filled_sell_shares": 200,
+        "open_sell_shares": 0,
+        "sellable_shares": 300,
+    }
+
+    # Rejected sell leg (0 filled) does NOT reduce sellable shares.
+    sell2 = repo.reserve_intent(_side_packet("sell-rej", side="sell", shares=100))["intent_id"]
+    leg_sell2 = repo.claim_leg(sell2, "0:odd_lot")
+    assert leg_sell2 is not None
+    repo.mark_submit_rejected(leg_sell2["leg_id"], "broker_rejected", {"intent_id": sell2})
+    assert repo.system_sellable_shares("2330") == 300

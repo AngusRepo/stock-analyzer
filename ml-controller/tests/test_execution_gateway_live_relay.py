@@ -211,3 +211,40 @@ def test_only_blocks_before_the_post_are_marked_not_sent() -> None:
         allow_live_submit=True, env=env, identity_token_provider=lambda _: "t",
         post_fn=lambda *a, **k: Response(200, gateway_answer), submission_control=OpenControl())
     assert passed == gateway_answer
+
+
+def test_cr_r2_status_404_propagates_detail_for_json_and_plain_text() -> None:
+    """Non-blocking: status 404 propagates body/detail so intake distinguishes real intent-not-found from route 404."""
+    env = _env()
+
+    class TextResponse:
+        def __init__(self, code: int, text: str) -> None:
+            self.status_code = code
+            self.text = text
+
+        def json(self):
+            raise ValueError("not json")
+
+    not_found = relay_execution_live_status(
+        "live-relay-test-404a", env=env,
+        identity_token_provider=lambda _: "tok",
+        get_fn=lambda *a, **k: Response(404, {"detail": "execution intent not found"}),
+    )
+    assert not_found == {
+        "status": "error",
+        "reason": "execution_gateway_status_http_404",
+        "http_status": 404,
+        "detail": "execution intent not found",
+    }
+
+    misrouted = relay_execution_live_status(
+        "live-relay-test-404b", env=env,
+        identity_token_provider=lambda _: "tok",
+        get_fn=lambda *a, **k: TextResponse(404, "404 page not found"),
+    )
+    assert misrouted == {
+        "status": "error",
+        "reason": "execution_gateway_status_http_404",
+        "http_status": 404,
+        "detail": "404 page not found",
+    }

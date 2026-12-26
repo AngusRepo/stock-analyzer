@@ -208,10 +208,12 @@ export interface L4PortfolioPlan {
   nav_at_decision: number
   weights: Record<string, number>
   targets: Record<string, { weight: number; current_weight: number; locked: boolean; expected_return_gross: number | null }>
+  forbidden_buys?: string[]
+  forbidden_buy_reasons?: Record<string, string>
   constraints: { exposure_cap: number; name_cap: number; min_weight: number; max_positions: number | null; name_caps?: Record<string,number>; exposure_groups?: Record<string,L4ExposureGroup>;
     membership_groups?:Record<string,{symbols:string[];max_count:number;effective_count:number;inherited_count:number}>;excluded_pairs?:string[][];excluded_pairs_v2?:ExcludedPairsV2 }
   proof: { within_tolerance: boolean; absolute_objective_gap: number; tolerance: number; evaluated_candidate_count: number; preselection: boolean }
-  opb: { enabled: boolean; status: string; arm_id: string; effective_digest?: string; arm_inert?: boolean }
+  opb: { enabled: boolean; status: string; arm_id: string; effective_digest?: string; arm_inert?: boolean; effective_constraints?: { buy_cost?: number; sell_cost?: number; [key: string]: unknown } }
   /** Card #208 §2.5: omitted when no holding is halted (preserves bit-for-bit parity); present with halted valuation evidence otherwise. */
   halted_holdings?: Array<{
     symbol: string
@@ -413,6 +415,21 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
       }
       seenHalted.add(item.symbol)
     }
+  }
+  // Card #231: validate forbidden_buy_reasons when present on v1/v2 plans; legacy plans without it remain readable.
+  if (plan.forbidden_buy_reasons !== undefined) {
+    const reasons = plan.forbidden_buy_reasons
+    if (!reasons || typeof reasons !== 'object' || Array.isArray(reasons) || !Array.isArray(plan.forbidden_buys))
+      throw new Error('l4_plan_forbidden_buy_reasons_invalid')
+    const forbidden = plan.forbidden_buys
+    if (forbidden.some(s => typeof s !== 'string' || !s || !Object.hasOwn(plan.targets, s))
+      || new Set(forbidden).size !== forbidden.length)
+      throw new Error('l4_plan_forbidden_buy_reasons_invalid')
+    const reasonEntries = Object.entries(reasons)
+    if (reasonEntries.length !== forbidden.length
+      || reasonEntries.some(([s, r]) => typeof r !== 'string' || r.trim().length === 0 || !Object.hasOwn(plan.targets, s))
+      || forbidden.some(s => !Object.hasOwn(reasons, s)))
+      throw new Error('l4_plan_forbidden_buy_reasons_invalid')
   }
   return plan
 }

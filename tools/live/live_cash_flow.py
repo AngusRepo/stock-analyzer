@@ -37,13 +37,13 @@ if str(ML_CONTROLLER_DIR) not in sys.path:
 
 from services.live_ledger import (  # noqa: E402
     CASH_FLOW_KINDS,
-    EXTERNAL_CASH_FLOW_KINDS,
     LIVE_LEDGER_LOCK_TIMEOUT,
     LiveLedger,
     PgLiveLedger,
     _SHA256,
     _iso_day,
     _scope,
+    next_tw_trading_day,
 )
 
 
@@ -87,7 +87,7 @@ def _validate_inputs(
     valid_sign = (
         (clean_kind == "deposit" and parsed_amount > 0)
         or (clean_kind == "withdrawal" and parsed_amount < 0)
-        or (clean_kind == "cash_dividend" and parsed_amount > 0)
+        or (clean_kind in {"cash_dividend", "commission_rebate"} and parsed_amount > 0)
     )
     if not valid_sign:
         raise ValueError("live_cash_flow_sign_invalid")
@@ -152,25 +152,26 @@ def _open_ledger(
     return LiveLedger(), None
 
 
-def _dry_run_check(ledger: Any, validated: dict[str, Any]) -> dict[str, Any]:
+def _next_open_date_hint(latest_closed_date: str | None, is_holiday: Any = None) -> dict[str, Any]:
+    if not latest_closed_date:
+        return {}
+    holiday_fn = is_holiday
+    if holiday_fn is None:
+        def holiday_fn(_day: str) -> bool:
+            return False
+    next_day = next_tw_trading_day(latest_closed_date, holiday_fn)
+    return {
+        "latest_closed_date": latest_closed_date,
+        "next_open_trading_date": next_day,
+        "hint": f"Use --flow-date {next_day} (next unclosed trading date after {latest_closed_date})",
+    }
+
+
+def _dry_run_check(ledger: Any, validated: dict[str, Any], *, is_holiday: Any = None) -> dict[str, Any]:
     scope = validated["account_scope"]
     flow_date = validated["flow_date"]
     latest = ledger.previous_snapshot(scope, "9999-12-31")
     latest_closed_date = str(latest["business_date"]) if latest is not None else None
-    if (
-        validated["kind"] in EXTERNAL_CASH_FLOW_KINDS
-        and latest_closed_date is not None
-        and latest_closed_date >= flow_date
-    ):
-        return {
-            "ok": False,
-            "mode": "dry_run",
-            "applied": False,
-            "reason": "live_cash_flow_date_already_closed",
-            "latest_closed_date": latest_closed_date,
-            "payload": validated,
-        }
-
     existing = ledger._flow(validated["flow_id"]) if hasattr(ledger, "_flow") else None
 
     if existing is not None:
@@ -196,6 +197,18 @@ def _dry_run_check(ledger: Any, validated: dict[str, Any]) -> dict[str, Any]:
             "payload": validated,
         }
 
+    # CR r2 R5: Reject ALL kinds (deposit, withdrawal, cash_dividend, commission_rebate)
+    # for any flow_date <= latest_closed_date and print the next open trading date to use.
+    if latest_closed_date is not None and latest_closed_date >= flow_date:
+        return {
+            "ok": False,
+            "mode": "dry_run",
+            "applied": False,
+            "reason": "live_cash_flow_date_already_closed",
+            **_next_open_date_hint(latest_closed_date, is_holiday=is_holiday),
+            "payload": validated,
+        }
+
     return {
         "ok": True,
         "mode": "dry_run",
@@ -206,15 +219,20 @@ def _dry_run_check(ledger: Any, validated: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_cli(argv: Sequence[str] | None = None, *, ledger: Any = None) -> tuple[int, dict[str, Any]]:
+def run_cli(
+    argv: Sequence[str] | None = None,
+    *,
+    ledger: Any = None,
+    is_holiday: Any = None,
+) -> tuple[int, dict[str, Any]]:
     parser = argparse.ArgumentParser(
-        description="Record an external cash flow into live_cash_flows_v1 (dry-run by default; --apply writes)."
+        description="Record a cash flow / cash dividend / commission rebate into live_cash_flows_v1 (dry-run by default; --apply writes)."
     )
     parser.add_argument("--flow-id", required=True, help="Unique flow ID (1..128 chars)")
     parser.add_argument("--account-scope", required=True, help="live:sinopac:<64-hex>")
-    parser.add_argument("--flow-date", required=True, help="Actual posting date (YYYY-MM-DD)")
-    parser.add_argument("--kind", required=True, choices=["deposit", "withdrawal", "cash_dividend"])
-    parser.add_argument("--amount", required=True, help="Whole NT$ integer (>0 deposit/cash_dividend, <0 withdrawal)")
+    parser.add_argument("--flow-date", required=True, help="Unclosed posting date (YYYY-MM-DD)")
+    parser.add_argument("--kind", required=True, choices=["deposit", "withdrawal", "cash_dividend", "commission_rebate"])
+    parser.add_argument("--amount", required=True, help="Whole NT$ integer (>0 deposit/cash_dividend/commission_rebate, <0 withdrawal)")
     parser.add_argument("--source", required=True, choices=["wei_manual", "broker_statement"])
     parser.add_argument("--evidence-sha256", default="", help="64-hex SHA-256 of receipt/statement")
     parser.add_argument("--evidence-file", default="", help="Optional local file to hash as evidence_sha256")
@@ -270,7 +288,7 @@ def run_cli(argv: Sequence[str] | None = None, *, ledger: Any = None) -> tuple[i
             )
 
         if not args.apply:
-            result = _dry_run_check(active_ledger, validated)
+            result = _dry_run_check(active_ledger, validated, is_holiday=is_holiday)
             return (0 if result["ok"] else 1), result
 
         saved = active_ledger.record_cash_flow(
@@ -289,11 +307,21 @@ def run_cli(argv: Sequence[str] | None = None, *, ledger: Any = None) -> tuple[i
             "record": saved,
         }
     except (ValueError, TimeoutError, RuntimeError) as exc:
+        reason = str(exc)
+        extra: dict[str, Any] = {}
+        if reason == "live_cash_flow_date_already_closed" and active_ledger is not None:
+            try:
+                latest = active_ledger.previous_snapshot(validated["account_scope"], "9999-12-31")
+                latest_closed_date = str(latest["business_date"]) if latest is not None else None
+                extra = _next_open_date_hint(latest_closed_date, is_holiday=is_holiday)
+            except Exception:
+                pass
         return 1, {
             "ok": False,
             "mode": "apply" if args.apply else "dry_run",
             "applied": False,
-            "reason": str(exc),
+            "reason": reason,
+            **extra,
         }
     finally:
         if close_conn is not None:

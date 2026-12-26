@@ -130,6 +130,20 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
                       created_at TEXT NOT NULL,
                       PRIMARY KEY (account_scope, business_date)
                     );
+                    CREATE TABLE "{TEST_SCHEMA}".broker_execution_events (
+                      event_id TEXT PRIMARY KEY,
+                      intent_id TEXT,
+                      leg_id TEXT,
+                      broker_order_id TEXT,
+                      client_tag TEXT,
+                      event_type TEXT NOT NULL,
+                      event_status TEXT NOT NULL,
+                      event_time TEXT NOT NULL,
+                      exchange_sequence TEXT,
+                      payload_json TEXT NOT NULL,
+                      source TEXT NOT NULL,
+                      received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
                     """
                 )
 
@@ -143,7 +157,11 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
     def setUp(self) -> None:
         with psycopg.connect(self.dsn, autocommit=True) as conn:
             with conn.cursor() as cur:
-                cur.execute(f'TRUNCATE "{TEST_SCHEMA}".live_cash_flows_v1, "{TEST_SCHEMA}".live_daily_snapshots_v1')
+                cur.execute(
+                    f'TRUNCATE "{TEST_SCHEMA}".live_cash_flows_v1, '
+                    f'"{TEST_SCHEMA}".live_daily_snapshots_v1, '
+                    f'"{TEST_SCHEMA}".broker_execution_events'
+                )
 
     def _connect(self):
         return psycopg.connect(self.dsn)
@@ -351,6 +369,75 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
         self.assertIsNotNone(saved_snap)
         self.assertEqual(saved_snap["net_external_flow"], 0.0)
         self.assertEqual(ledger_check.net_flow(SCOPE_A, "2026-12-14", after=None), 50_000.0)
+
+    def test_pg_cash_dividend_and_commission_rebate_r5_r6_and_corporate_action_confirmation_live(self) -> None:
+        ledger = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+
+        # Record deposit, cash_dividend, and commission_rebate before Day 1 closes.
+        ledger.record_cash_flow(
+            flow_id="pg-dep-1", account_scope=SCOPE_A, flow_date="2026-12-14",
+            kind="deposit", amount=100_000.0, source="wei_manual", evidence_sha256=EVIDENCE,
+        )
+        div = ledger.record_cash_flow(
+            flow_id="pg-div-1", account_scope=SCOPE_A, flow_date="2026-12-14",
+            kind="cash_dividend", amount=2_500.0, source="broker_statement", evidence_sha256=EVIDENCE,
+        )
+        rebate = ledger.record_cash_flow(
+            flow_id="pg-rebate-1", account_scope=SCOPE_A, flow_date="2026-12-14",
+            kind="commission_rebate", amount=534.0, source="broker_statement", evidence_sha256=EVIDENCE,
+        )
+        self.assertEqual(div["kind"], "cash_dividend")
+        self.assertEqual(rebate["kind"], "commission_rebate")
+        # Both excluded from net_external_flow, exposed via dedicated totals!
+        self.assertEqual(ledger.net_flow(SCOPE_A, "2026-12-14", after=None), 100_000.0)
+        self.assertEqual(ledger.cash_dividends_total(SCOPE_A, "2026-12-14", after=None), 2_500.0)
+        self.assertEqual(ledger.commission_rebates_total(SCOPE_A, "2026-12-14", after=None), 534.0)
+
+        # Append-only M1-c corporate action confirmation before Day 1 closes (under PG advisory lock).
+        conf = ledger.record_corporate_action_confirmation(
+            confirmation_id="pg-ca-1",
+            account_scope=SCOPE_A,
+            business_date="2026-12-14",
+            symbol="2330",
+            event_type="ex_rights",
+            wei_approval_text="Wei 核准 2026-12-14 2330 除權確認",
+            evidence_sha256=EVIDENCE,
+            actor="m1-c",
+        )
+        self.assertEqual(conf["confirmation_id"], "pg-ca-1")
+        listed = ledger.list_corporate_action_confirmations(SCOPE_A, "2026-12-14")
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["symbol"], "2330")
+
+        # Close Day 1.
+        snap = _snapshot(SCOPE_A, "2026-12-14", 103_034.0, net_flow=100_000.0)
+        ledger.append_snapshot(snap)
+
+        # R5: cash_dividend, commission_rebate, AND corporate action confirmation on closed 2026-12-14 MUST be refused!
+        for kind in ("cash_dividend", "commission_rebate"):
+            with self.assertRaisesRegex(ValueError, "live_cash_flow_date_already_closed"):
+                ledger.record_cash_flow(
+                    flow_id=f"pg-late-{kind}", account_scope=SCOPE_A, flow_date="2026-12-14",
+                    kind=kind, amount=100.0, source="broker_statement", evidence_sha256=EVIDENCE,
+                )
+        with self.assertRaisesRegex(ValueError, "live_corporate_action_confirmation_date_already_closed"):
+            ledger.record_corporate_action_confirmation(
+                confirmation_id="pg-ca-late",
+                account_scope=SCOPE_A,
+                business_date="2026-12-14",
+                symbol="2330",
+                event_type="stock_dividend",
+                wei_approval_text="Wei 核准補記",
+                evidence_sha256=EVIDENCE,
+            )
+
+        # Recording on next open trading date (2026-12-15) succeeds!
+        next_rebate = ledger.record_cash_flow(
+            flow_id="pg-rebate-next", account_scope=SCOPE_A, flow_date="2026-12-15",
+            kind="commission_rebate", amount=321.0, source="broker_statement", evidence_sha256=EVIDENCE,
+        )
+        self.assertEqual(next_rebate["amount"], 321.0)
+        self.assertEqual(ledger.commission_rebates_total(SCOPE_A, "2026-12-15", after="2026-12-14"), 321.0)
 
 
 if __name__ == "__main__":

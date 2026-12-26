@@ -49,6 +49,7 @@ export type ExecutionDrawdownPauseState = {
   expected_previous_trading_date?: string | null
   daily_return?: number | null
   drawdown?: number | null
+  live_active?: boolean | null
 }
 
 export type ExecutionSubmissionState = {
@@ -260,7 +261,13 @@ export function ExecutionPaperReturnBody({
       )}
       {!isError
         && data?.drawdown_pause?.buy_paused !== true
-        && (data?.drawdown_pause?.status === 'unreadable'
+        && (data?.drawdown_pause?.live_active === true
+          || (data?.drawdown_pause?.live_active !== false && (
+            data?.status === 'live_submission_open'
+            || data?.trial_authorization?.trial_enabled === true
+          )))
+        && (data?.drawdown_pause?.status === 'unavailable'
+          || data?.drawdown_pause?.status === 'unreadable'
           || data?.drawdown_pause?.status === 'unknown'
           || (Boolean(data?.drawdown_pause?.reason) && data?.drawdown_pause?.enabled === false)) && (
         <p data-testid="execution-drawdown-pause-unreadable" className="mt-1 text-xs font-medium text-warn">

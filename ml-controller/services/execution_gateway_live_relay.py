@@ -69,6 +69,7 @@ def relay_execution_live_submit(
     live_config: Mapping[str, Any] | None = None,
     live_ledger: Any = None,
     is_holiday: Callable[[str], bool] | None = None,
+    drawdown_pause_eval: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     values = env or os.environ
     if not _truthy(values.get("EXECUTION_GATEWAY_LIVE_RELAY_ENABLED")):
@@ -197,22 +198,26 @@ def relay_execution_live_submit(
         expiry = parse_time(values.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
         if not scope or is_trial_scope(scope) or approval.get("scope") != scope or expiry is None or expiry <= moment:
             return _not_sent("live_trading_approval_unavailable")
-    # Card #963 W4: Drawdown buy-pause gate alongside trial authorization; sells/stop-losses always pass.
+    # Card #963 W4 + CR r2: Drawdown buy-pause gate alongside trial authorization; sells/stop-losses always pass.
+    # Reuse controller's per-pass drawdown_pause_eval when supplied so relay never re-reads ledger per buy order.
     if (
         side == "buy"
         and isinstance(live_config, Mapping)
         and isinstance(live_config.get("pause"), Mapping)
         and live_config["pause"].get("enabled") is True
     ):
-        pause_day = trade_date or moment.astimezone(TW).date().isoformat()
-        pause_eval = evaluate_live_drawdown_pause(
-            live_config=live_config,
-            ledger=live_ledger,
-            today=pause_day,
-            side="buy",
-            is_holiday=is_holiday or (lambda _day: False),
-            total_timeout_seconds=PAUSE_CHECK_TIMEOUT_SECONDS,
-        )
+        if isinstance(drawdown_pause_eval, Mapping) and "allowed" in drawdown_pause_eval:
+            pause_eval = drawdown_pause_eval
+        else:
+            pause_day = trade_date or moment.astimezone(TW).date().isoformat()
+            pause_eval = evaluate_live_drawdown_pause(
+                live_config=live_config,
+                ledger=live_ledger,
+                today=pause_day,
+                side="buy",
+                is_holiday=is_holiday or (lambda _day: False),
+                total_timeout_seconds=PAUSE_CHECK_TIMEOUT_SECONDS,
+            )
         if not pause_eval["allowed"]:
             return _not_sent(str(pause_eval["reason"] or "live_pause_buy_blocked"))
     # R17 controller lock: pure check (ZERO network alert I/O before POST).

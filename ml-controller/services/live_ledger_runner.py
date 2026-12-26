@@ -32,7 +32,9 @@ except ModuleNotFoundError:  # allow pure offline unit tests without httpx
 from services.live_config import LiveConfigInvalid, session_close_at, validate_live_config
 from services.live_ledger import (
     LiveLedger,
+    STATUS_CHECK_TIMEOUT_SECONDS,
     TW,
+    _run_with_timeout,
     build_daily_snapshot,
     evaluate_live_drawdown_pause,
     reconcile_live_cash,
@@ -40,6 +42,7 @@ from services.live_ledger import (
     verify_observation_sha256,
     verify_snapshot_row,
 )
+from services.live_position_alignment import check_broker_ledger_alignment, list_broker_ledger_alignments
 from services.live_trial import is_trial_enabled
 
 logger = logging.getLogger(__name__)
@@ -48,6 +51,7 @@ ALERT_DEADLINE_TW = time(21, 0)
 ALERT_HTTP_TIMEOUT_SECONDS = 3.0
 DAILY_SNAPSHOT_ALERT_KEY = "live_daily_snapshot_failed"
 CASH_RECONCILIATION_ALERT_KEY = "live_cash_reconciliation_failed"
+HOLDINGS_ALIGNMENT_ALERT_KEY = "live_holdings_alignment_failed"
 _DEFAULT_ALERT_STORE_SENTINEL = object()
 
 
@@ -162,17 +166,19 @@ def _default_day_fills(
     return out
 
 
-def _default_corporate_actions_loader(
+def _load_corporate_actions_with_coverage(
     business_date: str,
     held_symbols: Iterable[str],
     *,
     kv_json: Callable[[str], Any] = _default_kv_json,
     after_date: str | None = None,
-) -> list[dict[str, Any]]:
-    """Read canonical corporate actions from market:corporate_actions:v1:<business_date> (CR r1 F3).
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Read canonical corporate actions & covered_symbols from market:corporate_actions:v1:<business_date>.
 
-    Raises CorporateActionsUnavailable if the KV key is missing, unreadable, or malformed;
-    NEVER silently treats read failure as an empty event list.
+    - Raises CorporateActionsUnavailable if the KV key is missing, unreadable, or malformed;
+      NEVER silently treats read failure as an empty event list (CR r1 F3).
+    - Checks `covered_symbols` (CR r2 R5 Hole 2): returns any held symbols missing from
+      `covered_symbols` so uncovered symbols are NEVER silently treated as "no events".
     """
     key = f"market:corporate_actions:v1:{business_date}"
     try:
@@ -184,7 +190,14 @@ def _default_corporate_actions_loader(
 
     held_set = {str(s).strip() for s in held_symbols if str(s).strip()}
     if not held_set:
-        return []
+        return [], []
+
+    raw_covered = snapshot.get("covered_symbols")
+    if isinstance(raw_covered, list):
+        covered_set = {str(s).strip() for s in raw_covered if str(s).strip()}
+        uncovered_symbols = sorted(held_set - covered_set)
+    else:
+        uncovered_symbols = sorted(held_set)
 
     def _in_window(raw_day: Any) -> str | None:
         day_str = str(raw_day or "").strip()
@@ -213,10 +226,14 @@ def _default_corporate_actions_loader(
             hit = pay_hit or ex_hit
             if hit:
                 events.append({"symbol": symbol, "event_type": "stock_dividend", "date": hit})
-        elif kind == "subscription":
+        elif kind in {"capital_reduction", "reduction", "reverse_split"}:
             hit = ex_hit or pay_hit
             if hit:
-                events.append({"symbol": symbol, "event_type": "rights_issue", "date": hit})
+                events.append({"symbol": symbol, "event_type": "capital_reduction", "date": hit})
+        elif kind in {"cash_capital_increase", "subscription", "rights_issue"}:
+            hit = ex_hit or pay_hit
+            if hit:
+                events.append({"symbol": symbol, "event_type": "cash_capital_increase" if kind == "cash_capital_increase" else "rights_issue", "date": hit})
         elif kind == "exchange":
             hit = ex_hit or pay_hit
             if hit:
@@ -225,6 +242,19 @@ def _default_corporate_actions_loader(
             hit = pay_hit or ex_hit
             if hit:
                 events.append({"symbol": symbol, "event_type": kind, "date": hit})
+    return events, uncovered_symbols
+
+
+def _default_corporate_actions_loader(
+    business_date: str,
+    held_symbols: Iterable[str],
+    *,
+    kv_json: Callable[[str], Any] = _default_kv_json,
+    after_date: str | None = None,
+) -> list[dict[str, Any]]:
+    events, _uncovered = _load_corporate_actions_with_coverage(
+        business_date, held_symbols, kv_json=kv_json, after_date=after_date
+    )
     return events
 
 
@@ -265,16 +295,25 @@ def build_live_ledger_alert_payload(
     at: datetime,
     missing_symbols: Iterable[str] = (),
     corporate_actions: Iterable[Mapping[str, Any]] = (),
+    holdings_mismatches: Iterable[Mapping[str, Any]] = (),
+    uncovered_symbols: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Build a safe Discord webhook embed (zero account IDs, zero raw balances)."""
     tw_stamp = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
-    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "live_ledger_error"))[:140]
+    safe_reason = re.sub(r"[^A-Za-z0-9_.,:-]", "_", str(reason or "live_ledger_error"))[:140]
     safe_day = re.sub(r"[^0-9-]", "", str(business_date or ""))[:10]
     symbols = sorted({re.sub(r"[^A-Za-z0-9]", "", str(s))[:16] for s in missing_symbols if str(s).strip()})
+    uncovered = sorted({re.sub(r"[^A-Za-z0-9]", "", str(s))[:16] for s in uncovered_symbols if str(s).strip()})
     ca_items = [
         f"{re.sub(r'[^A-Za-z0-9]', '', str(ev.get('symbol') or ''))[:16]}:{re.sub(r'[^A-Za-z0-9_]', '', str(ev.get('event_type') or ''))[:32]}"
         for ev in corporate_actions
         if isinstance(ev, Mapping)
+    ]
+    holding_items = [
+        f"{re.sub(r'[^A-Za-z0-9]', '', str(m.get('symbol') or ''))[:16]} "
+        f"(帳本={int(m.get('ledger_shares') or 0)} 股, 券商={int(m.get('broker_shares') or 0)} 股, 差={int(m.get('diff_shares') or 0):+d} 股)"
+        for m in holdings_mismatches
+        if isinstance(m, Mapping) and str(m.get("symbol") or "").strip()
     ]
 
     lines = [
@@ -284,13 +323,26 @@ def build_live_ledger_alert_payload(
     ]
     if symbols:
         lines.append(f"**缺報價標的：** `{', '.join(symbols)}`")
+    if holding_items:
+        lines.append(f"**持股差異標的：** `{'; '.join(holding_items)}`")
+    if uncovered:
+        lines.append(f"**公司行為資料未涵蓋標的：** `{', '.join(uncovered)}`")
     if ca_items:
         lines.append(f"**股利 / 除權息事件（未算作出入金）：** `{', '.join(ca_items)}`")
 
-    if kind == "reconciliation":
-        title = "⚠️ 實盤每日帳本現金對帳不符 — 當日不關帳"
-        lines.append("券商現金與「昨日現金＋今日成交＋交割＋已記錄出入金」超過整數手續費／稅捨入容許差額，當日尚未關帳，請核對後再補記或處理。")
+    if kind == "holdings":
+        title = "⚠️ 實盤每日帳本持股對帳不符 — 當日不關帳、已暫停新買單"
+        lines.append("系統帳本持股與券商實際持股不一致（可能為成交回報晚到或緊急手動賣出），當日暫不關帳並將於 30 分鐘後重試；若為緊急手動賣出，請先執行持股對齊流程。賣單與停損不受影響。")
         color = 0xED4245
+    elif kind == "reconciliation":
+        if safe_reason == "live_ledger_corporate_action_pending_manual_confirmation":
+            title = "⚠️ 實盤每日帳本除權／配股／減資／現增 — 待人工確認"
+            lines.append("偵測到配股、除權、減資或現金增資事件，系統不會自動猜測數字亦不關帳。請 M1-c 取得 Wei 核准原文後執行 `tools/live/live_corporate_action_confirm.py --apply` 寫入確認紀錄，再重試關帳。")
+            color = 0xF0B232
+        else:
+            title = "⚠️ 實盤每日帳本現金對帳不符 — 當日不關帳"
+            lines.append("券商現金與「昨日現金＋今日成交＋交割＋已記錄出入金＋股利＋手續費月退」超過整數手續費／稅捨入容許差額，當日尚未關帳，請核對後再補記或處理。")
+            color = 0xED4245
     else:
         title = "⚠️ 實盤每日淨值快照失敗 — 已達 21:00 重試上限"
         lines.append("盤後每 30 分鐘重試至 21:00 仍未成功寫入 `live_daily_snapshots_v1`，請人工檢查上述缺報價標的或失敗檢查。")
@@ -452,6 +504,47 @@ def _missing_mark_symbols(
     return sorted(set(missing))
 
 
+def _parse_utc_ts(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _recent_broker_alignments(
+    query_fn: Callable[[str, list[Any] | None, float], list[dict[str, Any]]],
+    *,
+    previous_snapshot: Mapping[str, Any] | None,
+    business_date: str,
+    now_utc: datetime,
+) -> list[dict[str, Any]]:
+    """Return broker_holdings_alignment records created after previous_snapshot (for W1 recovery)."""
+    rows = list_broker_ledger_alignments(query_fn, limit=100, timeout=5.0)
+    prev_created = _parse_utc_ts(previous_snapshot.get("created_at")) if isinstance(previous_snapshot, Mapping) else None
+    prev_date = str(previous_snapshot.get("business_date") or "").strip() if isinstance(previous_snapshot, Mapping) else ""
+    matched: list[dict[str, Any]] = []
+    for rec in rows:
+        ev_dt = _parse_utc_ts(rec.get("aligned_at") or rec.get("event_time"))
+        if ev_dt is not None:
+            if ev_dt > now_utc:
+                continue
+            if prev_created is not None:
+                if ev_dt <= prev_created:
+                    continue
+            elif prev_date:
+                ev_tw_day = ev_dt.astimezone(TW).date().isoformat()
+                if ev_tw_day <= prev_date:
+                    continue
+            matched.append(rec)
+    return matched
+
+
 def run_live_daily_snapshot(
     *,
     business_date: str | None = None,
@@ -466,13 +559,15 @@ def run_live_daily_snapshot(
     marks: Mapping[str, Mapping[str, Any]] | None = None,
     fills_loader: Callable[..., Iterable[Mapping[str, Any]]] | None = None,
     corporate_actions_loader: Callable[[str, Iterable[str]], Iterable[Mapping[str, Any]]] | None = None,
+    execution_query: Callable[[str, list[Any] | None, float], list[dict[str, Any]]] | None = None,
+    alignment_checker: Callable[[Mapping[str, Any], str], Mapping[str, Any]] | None = None,
     alert_store: Any = _DEFAULT_ALERT_STORE_SENTINEL,
     alert_sender: Callable[[dict[str, Any]], Any] | None = None,
     skip_if_closed: bool | None = None,
     alert_deadline_tw: time = ALERT_DEADLINE_TW,
     force_alert: bool = False,
 ) -> dict[str, Any]:
-    """Execute one post-close daily Live NAV snapshot pass (W1 + W3)."""
+    """Execute one post-close daily Live NAV snapshot pass (W1 + W2 + W3)."""
     values = env if env is not None else os.environ
     current = (now or datetime.now(timezone.utc))
     if current.tzinfo is None:
@@ -502,6 +597,8 @@ def run_live_daily_snapshot(
         kind: str = "snapshot",
         missing_symbols: Iterable[str] = (),
         corporate_actions: Iterable[Mapping[str, Any]] = (),
+        holdings_mismatches: Iterable[Mapping[str, Any]] = (),
+        uncovered_symbols: Iterable[str] = (),
         extra: Mapping[str, Any] | None = None,
         immediate_alert: bool = False,
     ) -> dict[str, Any]:
@@ -515,8 +612,15 @@ def run_live_daily_snapshot(
                 at=current,
                 missing_symbols=missing_symbols,
                 corporate_actions=corporate_actions,
+                holdings_mismatches=holdings_mismatches,
+                uncovered_symbols=uncovered_symbols,
             )
-            key = CASH_RECONCILIATION_ALERT_KEY if kind == "reconciliation" else DAILY_SNAPSHOT_ALERT_KEY
+            if kind == "holdings":
+                key = HOLDINGS_ALIGNMENT_ALERT_KEY
+            elif kind == "reconciliation":
+                key = CASH_RECONCILIATION_ALERT_KEY
+            else:
+                key = DAILY_SNAPSHOT_ALERT_KEY
             alerted = _emit_deduped_alert(
                 alert_store=resolved_alert_store,
                 alert_key=key,
@@ -528,7 +632,7 @@ def run_live_daily_snapshot(
             )
         status_value = (
             "reconciliation_failed"
-            if kind == "reconciliation"
+            if kind in {"reconciliation", "holdings"}
             else ("failed_alerted" if should_alert else "retry_pending")
         )
         out: dict[str, Any] = {
@@ -684,16 +788,70 @@ def run_live_daily_snapshot(
         net_flow = active_ledger.net_flow(account_scope, day, after=prev_date)
         div_fn = getattr(active_ledger, "cash_dividends_total", None)
         cash_dividends = float(div_fn(account_scope, day, after=prev_date)) if callable(div_fn) else 0.0
+        rebate_fn = getattr(active_ledger, "commission_rebates_total", None)
+        commission_rebates = float(rebate_fn(account_scope, day, after=prev_date)) if callable(rebate_fn) else 0.0
+        confirm_fn = getattr(active_ledger, "list_corporate_action_confirmations", None)
+        corp_confirmations = (
+            list(confirm_fn(account_scope, day, after=prev_date))
+            if callable(confirm_fn)
+            else []
+        )
     except Exception as exc:
         return _fail(f"live_ledger_read_failed:{type(exc).__name__}")
 
-    # 8. W3 + CR r1 F2/F3/F6 Cash & Day-1 Reconciliation.
+    # 8a. CR r2 W1 + W2 + SA #3: Reconcile BOTH Holdings AND Cash before closing.
+    # Reuse shared live_position_alignment.check_broker_ledger_alignment (PR #913 r4).
+    exec_query = execution_query
+    if exec_query is None:
+        ledger_query = getattr(active_ledger, "_query", None)
+        if callable(ledger_query):
+            exec_query = ledger_query
+        else:
+            from services.d1_domain_client import D1DataDomain, DomainD1Client
+
+            exec_query = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True).query
+
+    try:
+        holdings_alignment = (
+            dict(alignment_checker(observation, day))
+            if alignment_checker is not None
+            else check_broker_ledger_alignment(exec_query, observation, today=day, now=current)
+        )
+    except Exception as exc:
+        return _fail(f"live_ledger_holdings_check_failed:{type(exc).__name__}")
+
+    if not holdings_alignment.get("aligned"):
+        mismatches = list(holdings_alignment.get("mismatches") or [])
+        return _fail(
+            "live_ledger_holdings_mismatch",
+            kind="holdings",
+            holdings_mismatches=mismatches,
+            extra={
+                "holdings_alignment": holdings_alignment,
+                "holdings_mismatches": mismatches,
+            },
+            immediate_alert=True,
+        )
+
+    broker_alignments: list[dict[str, Any]] = []
+    if alignment_checker is None:
+        try:
+            broker_alignments = _recent_broker_alignments(
+                exec_query,
+                previous_snapshot=previous,
+                business_date=day,
+                now_utc=current.astimezone(timezone.utc),
+            )
+        except Exception:
+            broker_alignments = []
+
+    # 8b. W3 + CR r1 F2/F3/F6 + CR r2 R2/R3/R5/R6/W1 Cash & Day-1 Reconciliation.
     recon_result: dict[str, Any] | None = None
     try:
         today_fills = (
             _invoke_fills_loader(fills_loader, day, prev_date)
             if fills_loader is not None
-            else _default_day_fills(day, after_date=prev_date)
+            else _default_day_fills(day, query_fn=exec_query, after_date=prev_date)
         )
     except Exception as exc:
         return _fail(f"live_ledger_fills_read_failed:{type(exc).__name__}")
@@ -702,11 +860,12 @@ def run_live_daily_snapshot(
         {str(p.get("symbol") or "").strip() for p in observation.get("positions") or [] if int(p.get("shares") or 0) > 0}
         | {str(f.get("symbol") or "").strip() for f in today_fills if str(f.get("symbol") or "").strip()}
     )
+    uncovered_symbols: list[str] = []
     try:
         if corporate_actions_loader is not None:
             corp_actions = list(corporate_actions_loader(day, held_symbols))
         else:
-            corp_actions = _default_corporate_actions_loader(
+            corp_actions, uncovered_symbols = _load_corporate_actions_with_coverage(
                 day,
                 held_symbols,
                 kv_json=kv_json,
@@ -725,9 +884,13 @@ def run_live_daily_snapshot(
                 business_date=day,
                 recorded_cashflows=net_flow,
                 recorded_cash_dividends=cash_dividends,
+                recorded_commission_rebates=commission_rebates,
                 today_fills=today_fills,
                 fees=fees,
                 corporate_actions=corp_actions,
+                corporate_action_confirmations=corp_confirmations,
+                uncovered_corporate_action_symbols=uncovered_symbols,
+                broker_alignments=broker_alignments,
             )
         else:
             recon_result = reconcile_live_day_one(
@@ -736,6 +899,11 @@ def run_live_daily_snapshot(
                 today_fills=today_fills,
                 fees=fees,
                 corporate_actions=corp_actions,
+                is_holiday=is_holiday,
+                corporate_action_confirmations=corp_confirmations,
+                uncovered_corporate_action_symbols=uncovered_symbols,
+                recorded_cash_dividends=cash_dividends,
+                recorded_commission_rebates=commission_rebates,
             )
     except Exception as exc:
         return _fail(f"live_ledger_reconciliation_error:{exc}")
@@ -748,7 +916,8 @@ def run_live_daily_snapshot(
             str(recon_result["reason"] or "live_ledger_cash_reconciliation_mismatch"),
             kind="reconciliation",
             corporate_actions=recon_result.get("corporate_action_events") or (),
-            extra={"reconciliation": recon_result},
+            uncovered_symbols=recon_result.get("uncovered_corporate_action_symbols") or (),
+            extra={"reconciliation": recon_result, "holdings_alignment": holdings_alignment},
             immediate_alert=immediate,
         )
 
@@ -769,6 +938,7 @@ def run_live_daily_snapshot(
 
     _clear_alert(resolved_alert_store, DAILY_SNAPSHOT_ALERT_KEY)
     _clear_alert(resolved_alert_store, CASH_RECONCILIATION_ALERT_KEY)
+    _clear_alert(resolved_alert_store, HOLDINGS_ALIGNMENT_ALERT_KEY)
 
     return {
         "status": "ok",
@@ -779,97 +949,136 @@ def run_live_daily_snapshot(
         "peak_return_index": saved["peak_return_index"],
         "drawdown": saved["drawdown"],
         "net_external_flow": saved["net_external_flow"],
+        "holdings_alignment": holdings_alignment,
         "reconciliation": recon_result,
         "alerted": False,
+    }
+
+
+def _unavailable_status(reason: str, *, live_active: bool | None = None) -> dict[str, Any]:
+    return {
+        "status": "unavailable",
+        "enabled": False,
+        "buy_paused": False,
+        "reason": reason,
+        "latest_business_date": None,
+        "expected_previous_trading_date": None,
+        "daily_return": None,
+        "drawdown": None,
+        "live_active": live_active,
     }
 
 
 def get_live_ledger_status(
     *,
     now: datetime | None = None,
-    kv_json: Callable[[str], Any] = _default_kv_json,
-    read_holiday: Callable[[str], Any] = _default_holiday,
+    env: Mapping[str, str] | None = None,
+    kv_json: Callable[[str], Any] | None = None,
+    read_holiday: Callable[[str], Any] | None = None,
     ledger: Any = None,
+    total_timeout_seconds: float = STATUS_CHECK_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Read-only drawdown buy-pause & latest snapshot status for /bot and Home (zero secrets/amounts)."""
+    """Read-only drawdown buy-pause & latest snapshot status for /bot and Home (zero secrets/amounts).
+
+    CR r2 R4 + SA #2: Strictly bounded by `total_timeout_seconds` (default 1.0s) using
+    `LiveLedger(fast_fail=True, read_timeout=...)` so GET /finlab/execution/submission-state
+    NEVER stalls even when D1 is busy or pause.enabled=false.
+    """
+    values = env if env is not None else os.environ
     current = (now or datetime.now(timezone.utc))
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     today = current.astimezone(TW).date().isoformat()
-    is_holiday = _is_holiday_from_reader(read_holiday)
+    budget = max(0.05, float(total_timeout_seconds))
 
-    try:
-        raw_cfg = kv_json("trading:live_config")
-        if raw_cfg is None:
+    def _fast_kv_json(key: str) -> Any:
+        if kv_json is not None:
+            return kv_json(key)
+        from services import kv_client
+
+        return kv_client.get_json(key, default=None, timeout=min(1.0, budget), strict=True)
+
+    def _fast_holiday(key: str) -> Any:
+        if read_holiday is not None:
+            return read_holiday(key)
+        from services import kv_client
+
+        return kv_client.get(key, timeout=min(1.0, budget), strict=True)
+
+    is_holiday = _is_holiday_from_reader(_fast_holiday)
+
+    def _inner() -> dict[str, Any]:
+        try:
+            raw_cfg = _fast_kv_json("trading:live_config")
+            if raw_cfg is None:
+                return _unavailable_status("live_config_unavailable", live_active=None)
+            live_config = validate_live_config(raw_cfg)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, LiveConfigInvalid) else "live_config_unavailable"
+            return _unavailable_status(reason, live_active=None)
+
+        live_active = (live_config["mode"] == "live") or is_trial_enabled(values)
+        pause_enabled = bool(live_config["pause"]["enabled"])
+        active_ledger = ledger
+        if active_ledger is None:
+            try:
+                active_ledger = LiveLedger(fast_fail=True, read_timeout=min(1.0, budget))
+            except Exception:
+                active_ledger = None
+
+        if not pause_enabled:
+            latest_date: str | None = None
+            drawdown: float | None = None
+            if active_ledger is not None:
+                try:
+                    scope = active_ledger.latest_account_scope()
+                    if scope:
+                        rows = active_ledger.latest_two_snapshots(scope)
+                        if rows:
+                            latest_date = str(rows[0].get("business_date") or "") or None
+                            drawdown = float(rows[0]["drawdown"])
+                except Exception:
+                    return _unavailable_status("live_ledger_status_unavailable", live_active=live_active)
             return {
-                "status": "unreadable",
+                "status": "ok",
                 "enabled": False,
                 "buy_paused": False,
-                "reason": "live_config_unavailable",
-                "latest_business_date": None,
+                "reason": None,
+                "latest_business_date": latest_date,
                 "expected_previous_trading_date": None,
                 "daily_return": None,
-                "drawdown": None,
+                "drawdown": drawdown,
+                "live_active": live_active,
             }
-        live_config = validate_live_config(raw_cfg)
-    except Exception as exc:
+
+        eval_result = evaluate_live_drawdown_pause(
+            live_config=live_config,
+            ledger=active_ledger,
+            today=today,
+            side="buy",
+            is_holiday=is_holiday,
+        )
+        unreadable_reasons = {
+            "live_pause_ledger_timeout",
+            "live_pause_ledger_unreadable",
+            "live_pause_calendar_unavailable",
+        }
+        status_val = "unavailable" if eval_result.get("reason") in unreadable_reasons else "ok"
         return {
-            "status": "unreadable",
-            "enabled": False,
-            "buy_paused": False,
-            "reason": str(exc) if isinstance(exc, LiveConfigInvalid) else "live_config_unavailable",
-            "latest_business_date": None,
-            "expected_previous_trading_date": None,
-            "daily_return": None,
-            "drawdown": None,
+            "status": status_val,
+            "enabled": True,
+            "buy_paused": bool(eval_result["buy_paused"]),
+            "reason": eval_result["reason"],
+            "latest_business_date": eval_result["latest_business_date"],
+            "expected_previous_trading_date": eval_result["expected_previous_trading_date"],
+            "daily_return": eval_result["daily_return"],
+            "drawdown": eval_result["drawdown"],
+            "live_active": live_active,
         }
 
-    pause_enabled = bool(live_config["pause"]["enabled"])
-    active_ledger = ledger
-    if active_ledger is None:
-        try:
-            active_ledger = LiveLedger()
-        except Exception:
-            active_ledger = None
-
-    if not pause_enabled:
-        latest_date: str | None = None
-        drawdown: float | None = None
-        if active_ledger is not None:
-            try:
-                scope = active_ledger.latest_account_scope()
-                if scope:
-                    rows = active_ledger.latest_two_snapshots(scope)
-                    if rows:
-                        latest_date = str(rows[0].get("business_date") or "") or None
-                        drawdown = float(rows[0]["drawdown"])
-            except Exception:
-                pass
-        return {
-            "status": "ok",
-            "enabled": False,
-            "buy_paused": False,
-            "reason": None,
-            "latest_business_date": latest_date,
-            "expected_previous_trading_date": None,
-            "daily_return": None,
-            "drawdown": drawdown,
-        }
-
-    eval_result = evaluate_live_drawdown_pause(
-        live_config=live_config,
-        ledger=active_ledger,
-        today=today,
-        side="buy",
-        is_holiday=is_holiday,
-    )
-    return {
-        "status": "ok",
-        "enabled": True,
-        "buy_paused": bool(eval_result["buy_paused"]),
-        "reason": eval_result["reason"],
-        "latest_business_date": eval_result["latest_business_date"],
-        "expected_previous_trading_date": eval_result["expected_previous_trading_date"],
-        "daily_return": eval_result["daily_return"],
-        "drawdown": eval_result["drawdown"],
-    }
+    try:
+        return _run_with_timeout(_inner, budget)
+    except TimeoutError:
+        return _unavailable_status("live_ledger_status_timeout", live_active=None)
+    except Exception:
+        return _unavailable_status("live_ledger_status_unavailable", live_active=None)

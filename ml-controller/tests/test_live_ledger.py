@@ -506,20 +506,30 @@ def test_cash_dividend_is_recorded_immutable_and_excluded_from_net_external_flow
     assert day2["return_index"] == pytest.approx(1.05)
     assert ledger.append_snapshot(day2) == day2
 
-    # Post-close cash_dividend reconciliation for an already-closed day still succeeds
-    # without touching net_external_flow, while external flows on closed days remain refused.
-    late_div = ledger.record_cash_flow(
-        flow_id="div-late-reconcile",
+    # CR r2 R5: Post-close cash_dividend on an already-closed day MUST be refused
+    # (live_cash_flow_date_already_closed); late payouts must be recorded on the next open trading day.
+    with pytest.raises(ValueError, match="already_closed"):
+        ledger.record_cash_flow(
+            flow_id="div-late-reconcile",
+            account_scope=SCOPE,
+            flow_date="2026-12-11",
+            kind="cash_dividend",
+            amount=1_200,
+            source="wei_manual",
+            evidence_sha256=EVIDENCE,
+        )
+    next_open_div = ledger.record_cash_flow(
+        flow_id="div-next-open",
         account_scope=SCOPE,
-        flow_date="2026-12-11",
+        flow_date="2026-12-14",
         kind="cash_dividend",
         amount=1_200,
         source="wei_manual",
         evidence_sha256=EVIDENCE,
     )
-    assert late_div["amount"] == 1_200
-    assert ledger.cash_dividends_total(SCOPE, "2026-12-11", after="2026-12-10") == 6_200.0
-    assert ledger.net_flow(SCOPE, "2026-12-11", after="2026-12-10") == 0.0
+    assert next_open_div["amount"] == 1_200
+    assert ledger.cash_dividends_total(SCOPE, "2026-12-14", after="2026-12-11") == 1_200.0
+    assert ledger.net_flow(SCOPE, "2026-12-14", after="2026-12-11") == 0.0
     with pytest.raises(ValueError, match="already_closed"):
         _deposit(ledger, "late-dep", "2026-12-11", 1_000)
 
@@ -608,20 +618,30 @@ def test_commission_rebate_is_recorded_immutable_and_excluded_from_net_external_
     assert day2["return_index"] == pytest.approx(1.02)
     assert ledger.append_snapshot(day2) == day2
 
-    # Post-close commission_rebate reconciliation on an already-closed day still succeeds
-    # without altering net_external_flow, while external flows on closed days stay refused.
-    late_rebate = ledger.record_cash_flow(
-        flow_id="rebate-late-reconcile",
+    # CR r2 R5: Post-close commission_rebate on an already-closed day MUST be refused
+    # (live_cash_flow_date_already_closed); late rebates must be recorded on the next open trading day.
+    with pytest.raises(ValueError, match="already_closed"):
+        ledger.record_cash_flow(
+            flow_id="rebate-late-reconcile",
+            account_scope=SCOPE,
+            flow_date="2026-12-11",
+            kind="commission_rebate",
+            amount=350,
+            source="wei_manual",
+            evidence_sha256=EVIDENCE,
+        )
+    next_open_rebate = ledger.record_cash_flow(
+        flow_id="rebate-next-open",
         account_scope=SCOPE,
-        flow_date="2026-12-11",
+        flow_date="2026-12-14",
         kind="commission_rebate",
         amount=350,
         source="wei_manual",
         evidence_sha256=EVIDENCE,
     )
-    assert late_rebate["amount"] == 350
-    assert ledger.commission_rebates_total(SCOPE, "2026-12-11", after="2026-12-10") == 2_350.0
-    assert ledger.net_flow(SCOPE, "2026-12-11", after="2026-12-10") == 0.0
+    assert next_open_rebate["amount"] == 350
+    assert ledger.commission_rebates_total(SCOPE, "2026-12-14", after="2026-12-11") == 350.0
+    assert ledger.net_flow(SCOPE, "2026-12-14", after="2026-12-11") == 0.0
     with pytest.raises(ValueError, match="already_closed"):
         _deposit(ledger, "late-dep-rebate", "2026-12-11", 1_000)
 

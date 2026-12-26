@@ -15,6 +15,16 @@ import { STREAMING_SOURCE } from './paperOrRangeState'
 
 const TOL = 1e-9
 const IN_CHUNK = 90 // stays under D1's 100 bound parameters per statement
+
+// Card #955 Batch 955-b2: Additive PG-native SQL constant/builder (Phase 1 — not wired at runtime).
+export const LOAD_PAPER_OR_RANGE_AUDIT_ROWS_PG_SQL =
+  'SELECT symbol, or_high, or_low, source, revisions_json, subscribed_at FROM paper.paper_or_range_v1 WHERE account_id = $1 AND trade_date = $2 ORDER BY symbol ASC'
+
+export function buildLoadPaperOrRangeDailyPgSql(symbolCount: number): string {
+  if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 2}`).join(',')
+  return `SELECT stock_id, open, high, low, source FROM market.canonical_market_daily WHERE date = $1 AND stock_id IN (${placeholders})`
+}
 export type OrRangeAuditRow = {
   symbol: string; or_high: number; or_low: number; source: string; revisions_json: string; subscribed_at: string | null
 }

@@ -4951,3 +4951,957 @@ recommendations.get('/sector-flow-stocks', adminMiddleware, async (c) => {
 
   return c.json({ date, requested_date: date, stale: false, stale_date: null, stocks: results })
 })
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Card #955 Batch 955-b2: Additive PG-native SQL constants & builders
+// (Phase 1 — NOT wired into runtime execution; D1 SQL & runtime flow untouched)
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Standalone 1st-statement TX lock serializing per-user active alert_rules quota (< 20) check + INSERT.
+export const ALERT_RULES_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const ALERT_RULES_USER_QUOTA_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1::text, 0))"
+
+const FINAL_RECOMMENDATION_WHERE_PG =
+  "signal IS NOT NULL AND confidence IS NOT NULL AND score_components LIKE '%score_v2%'"
+const FINAL_RECOMMENDATION_ROW_WHERE_PG =
+  "r.signal IS NOT NULL AND r.confidence IS NOT NULL AND r.score_components LIKE '%score_v2%'"
+const CARD_RECOMMENDATION_ROW_WHERE_PG = `(
+  COALESCE(r.has_buy_signal, 0) = 1
+  OR UPPER(COALESCE(r.signal, '')) IN ('BUY', 'STRONG_BUY', 'POTENTIAL_BUY')
+  OR COALESCE(CASE WHEN sv_compat.json_valid(r.alpha_allocation) THEN sv_compat.json_extract(r.alpha_allocation, '$.potential_buy') END, '0') IN ('1', 'true')
+  OR COALESCE(CASE WHEN sv_compat.json_valid(r.alpha_allocation) THEN sv_compat.json_extract(r.alpha_allocation, '$.selected') END, '0') IN ('1', 'true')
+  OR COALESCE(r.watch_points, '') LIKE '%allocation:potential_buy%'
+)`
+
+// --- Market indices, breadth, margin, institutional, US & regime context (#1-#25) ---
+export const OTHER_CANONICAL_TWII_SERIES_PG_SQL = `
+  SELECT date, close, source
+    FROM market.canonical_market_index_daily
+   WHERE symbol IN ('TWII', 'TAIEX')
+     AND source IN ('finlab.taiex_total_index', 'twse.mi_5mins_hist.official')
+     AND close > 1000 AND close < 100000
+   ORDER BY date DESC
+   LIMIT 90
+`
+
+export const OTHER_MARKET_RISK_TWII_FALLBACK_PG_SQL = `
+  SELECT date, twii_close AS close
+    FROM core.market_risk
+   WHERE twii_close IS NOT NULL
+   ORDER BY date DESC
+   LIMIT 30
+`
+
+export const OTHER_MARKET_BREADTH_DAILY_PG_SQL = `
+  WITH ordered_dates AS (
+    SELECT date FROM market.canonical_market_daily
+     WHERE market_segment = 'LISTED_OTC'
+     GROUP BY date ORDER BY date DESC LIMIT 2
+  ), latest_date AS (
+    SELECT MAX(date) AS date FROM ordered_dates
+  ), previous_date AS (
+    SELECT MIN(date) AS date FROM ordered_dates
+  ), joined_rows AS (
+    SELECT cur.date, cur.stock_id, cur.close, prev.close AS prev_close, cur.volume, cur.value
+      FROM market.canonical_market_daily cur
+      JOIN latest_date ld ON cur.date = ld.date
+      LEFT JOIN market.canonical_market_daily prev
+        ON prev.stock_id = cur.stock_id
+       AND prev.date = (SELECT date FROM previous_date)
+       AND prev.market_segment = cur.market_segment
+     WHERE cur.close IS NOT NULL AND cur.market_segment = 'LISTED_OTC'
+  )
+  SELECT (SELECT date FROM latest_date) AS date,
+         SUM(CASE WHEN prev_close IS NOT NULL AND close > prev_close THEN 1 ELSE 0 END)::bigint AS advance_count,
+         SUM(CASE WHEN prev_close IS NOT NULL AND close = prev_close THEN 1 ELSE 0 END)::bigint AS unchanged_count,
+         SUM(CASE WHEN prev_close IS NOT NULL AND close < prev_close THEN 1 ELSE 0 END)::bigint AS decline_count,
+         COUNT(CASE WHEN prev_close IS NOT NULL THEN 1 END)::bigint AS compared_count,
+         SUM(COALESCE(volume, 0))::double precision AS market_volume,
+         SUM(COALESCE(value, 0))::double precision AS market_value
+    FROM joined_rows
+`
+
+export const OTHER_MARKET_SUMMARY_CREDIT_PG_SQL = `
+  WITH ordered_dates AS (
+    SELECT date FROM market.canonical_market_summary_daily
+     WHERE UPPER(COALESCE(market_segment, '')) IN ('LISTED', 'OTC', 'LISTED_OTC', 'ALL')
+       AND (margin_balance_value IS NOT NULL OR margin_balance_units IS NOT NULL OR short_balance_units IS NOT NULL)
+     GROUP BY date ORDER BY date DESC LIMIT 2
+  ), scoped AS (
+    SELECT s.*, CASE WHEN s.market_segment = 'ALL' THEN 1 ELSE 0 END AS is_all
+      FROM market.canonical_market_summary_daily s
+      JOIN ordered_dates d ON s.date = d.date
+     WHERE UPPER(COALESCE(s.market_segment, '')) IN ('LISTED', 'OTC', 'LISTED_OTC', 'ALL')
+  ), mode AS (
+    SELECT date,
+           MAX(CASE WHEN is_all = 1 AND (margin_balance_value IS NOT NULL OR margin_balance_units IS NOT NULL OR short_balance_units IS NOT NULL) THEN 1 ELSE 0 END) AS has_all_credit
+      FROM scoped GROUP BY date
+  )
+  SELECT s.date,
+         SUM(CASE WHEN m.has_all_credit = 1 AND s.market_segment <> 'ALL' THEN NULL ELSE s.margin_balance_value END)::double precision AS margin_balance_value,
+         SUM(CASE WHEN m.has_all_credit = 1 AND s.market_segment <> 'ALL' THEN NULL ELSE s.margin_balance_units END)::double precision AS margin_balance_units,
+         SUM(CASE WHEN m.has_all_credit = 1 AND s.market_segment <> 'ALL' THEN NULL ELSE s.short_balance_units END)::double precision AS short_balance_units,
+         AVG(CASE WHEN m.has_all_credit = 1 AND s.market_segment <> 'ALL' THEN NULL ELSE s.margin_balance_change_pct END)::double precision AS margin_balance_change_pct,
+         AVG(CASE WHEN m.has_all_credit = 1 AND s.market_segment <> 'ALL' THEN NULL ELSE s.short_balance_change_pct END)::double precision AS short_balance_change_pct,
+         COUNT(*)::bigint AS coverage_count,
+         string_agg(DISTINCT s.source, ',' ORDER BY s.source) AS sources
+    FROM scoped s
+    JOIN mode m ON m.date = s.date
+   GROUP BY s.date
+   ORDER BY s.date DESC
+`
+
+export const OTHER_MARGIN_DATA_SUMMARY_PG_SQL = `
+  WITH ordered_dates AS (
+    SELECT date FROM market.margin_data GROUP BY date ORDER BY date DESC LIMIT 2
+  )
+  SELECT m.date,
+         SUM(COALESCE(m.margin_balance, 0))::bigint AS margin_balance_units,
+         SUM(COALESCE(m.short_balance, 0))::bigint AS short_balance_units,
+         COUNT(*)::bigint AS coverage_count
+    FROM market.margin_data m
+    JOIN ordered_dates d ON m.date = d.date
+   GROUP BY m.date
+   ORDER BY m.date DESC
+`
+
+export const OTHER_CANONICAL_CHIP_MARGIN_SUMMARY_PG_SQL = `
+  WITH ordered_dates AS (
+    SELECT date FROM market.canonical_chip_daily
+     WHERE market_segment = 'LISTED_OTC'
+     GROUP BY date ORDER BY date DESC LIMIT 2
+  )
+  SELECT c.date,
+         SUM(COALESCE(c.margin_balance, 0))::double precision AS margin_balance,
+         SUM(COALESCE(c.short_balance, 0))::double precision AS short_balance,
+         SUM(CASE WHEN p.close IS NOT NULL THEN COALESCE(c.margin_balance, 0) * p.close * 1000 ELSE NULL END)::double precision AS estimated_margin_position_value,
+         SUM(CASE WHEN p.close IS NOT NULL THEN COALESCE(c.short_balance, 0) * p.close * 1000 ELSE NULL END)::double precision AS estimated_short_position_value,
+         COUNT(*)::bigint AS coverage_count,
+         SUM(CASE WHEN p.close IS NOT NULL THEN 1 ELSE 0 END)::bigint AS priced_count
+    FROM market.canonical_chip_daily c
+    JOIN ordered_dates d ON c.date = d.date
+    LEFT JOIN market.canonical_market_daily p
+      ON p.stock_id = c.stock_id
+     AND p.date = c.date
+     AND p.market_segment = 'LISTED_OTC'
+     AND p.source = 'finlab.price'
+   WHERE c.market_segment = 'LISTED_OTC'
+   GROUP BY c.date
+   ORDER BY c.date DESC
+`
+
+export const OTHER_INSTITUTIONAL_AMOUNT_SUMMARY_PG_SQL = `
+  WITH latest_date AS (
+    SELECT MAX(date) AS date
+      FROM market.canonical_institutional_amount_daily
+     WHERE UPPER(COALESCE(market_segment, '')) NOT IN ('EMERGING', 'ROTC', 'ESB')
+  )
+  SELECT (SELECT date FROM latest_date) AS date,
+         (SUM(CASE WHEN investor = 'foreign' THEN net_amount ELSE 0 END) / 100000000.0)::double precision AS foreign_net,
+         (SUM(CASE WHEN investor = 'trust' THEN net_amount ELSE 0 END) / 100000000.0)::double precision AS trust_net,
+         (SUM(CASE WHEN investor IN ('dealer', 'dealer_self', 'dealer_hedge') THEN net_amount ELSE 0 END) / 100000000.0)::double precision AS dealer_net,
+         (SUM(CASE WHEN investor IN ('foreign', 'trust', 'dealer', 'dealer_self', 'dealer_hedge') THEN net_amount ELSE 0 END) / 100000000.0)::double precision AS total_net,
+         COUNT(*)::bigint AS row_count
+    FROM market.canonical_institutional_amount_daily
+   WHERE date = (SELECT date FROM latest_date)
+     AND UPPER(COALESCE(market_segment, '')) NOT IN ('EMERGING', 'ROTC', 'ESB')
+`
+
+export const OTHER_US_MARKET_LATEST_PG_SQL = `
+  SELECT date, sox_return, gspc_return, dxy_return, hy_spread, hy_spread_chg, vix_close, sentiment
+    FROM market.us_market_signals
+   ORDER BY date DESC
+   LIMIT 1
+`
+
+export const OTHER_US_MARKET_HY_SPREAD_PG_SQL = `
+  SELECT date, hy_spread, hy_spread_chg
+    FROM market.us_market_signals
+   WHERE date >= $1 AND hy_spread IS NOT NULL
+   ORDER BY date DESC
+   LIMIT 1
+`
+
+export const OTHER_GDELT_EVENTS_RECENT_PG_SQL = `
+  SELECT source_kind, title, source_url, published_at, themes_json, symbols_json,
+         allowed_use, decision_effect, source_quality_score, entity_linking_confidence
+    FROM market.external_evidence_items
+   WHERE source_id = 'gdelt_events'
+     AND accepted = 1
+     AND source_kind <> 'global_event_graph_status'
+     AND published_at >= $1
+   ORDER BY published_at DESC
+   LIMIT 6
+`
+
+export const OTHER_GDELT_PRESSURE_QUALITY_PG_SQL = `
+  SELECT freshness_status, as_of_date, metrics_json
+    FROM market.source_quality_metrics
+   WHERE source = 'gdelt_events' AND dataset = 'global_event_pressure'
+   ORDER BY as_of_date DESC
+   LIMIT 1
+`
+
+export function buildOtherCanonicalRegimeContextPgSql(scopeD1Predicate: string): string {
+  let idx = 0
+  const pgPredicate = scopeD1Predicate.replace(/\?/g, () => `$${++idx}`)
+  return `
+    SELECT date, dataset, field, category, value, text_value, source
+      FROM market.canonical_regime_context_daily
+     WHERE dataset IN (
+       'tw_business_indicators',
+       'tw_option_put_call_ratio',
+       'tw_taifex_futures_large_trader',
+       'tw_taifex_option_large_trader',
+       'world_index',
+       'margin_context'
+     )
+       AND ${pgPredicate}
+     ORDER BY date DESC
+     LIMIT 720
+  `
+}
+
+export const OTHER_CANONICAL_MICROSTRUCTURE_PG_SQL = `
+  WITH latest_date AS (
+    SELECT MAX(date) AS date FROM market.canonical_market_daily WHERE market_segment = 'LISTED_OTC'
+  )
+  SELECT (SELECT date FROM latest_date) AS date,
+         SUM(COALESCE(value, 0))::double precision AS turnover_amount,
+         SUM(COALESCE(market_value, 0))::double precision AS market_value,
+         SUM(COALESCE(trade_count, 0))::double precision AS trade_count,
+         COALESCE(
+           SUM(CASE WHEN close > 0 AND last_ask_price IS NOT NULL AND last_bid_price IS NOT NULL AND last_ask_price >= last_bid_price THEN ((last_ask_price - last_bid_price) / close) * 10000.0 * COALESCE(value, 0) ELSE 0 END)
+             / NULLIF(SUM(CASE WHEN close > 0 AND last_ask_price IS NOT NULL AND last_bid_price IS NOT NULL AND last_ask_price >= last_bid_price THEN COALESCE(value, 0) ELSE 0 END), 0),
+           AVG(CASE WHEN close > 0 AND last_ask_price IS NOT NULL AND last_bid_price IS NOT NULL AND last_ask_price >= last_bid_price THEN ((last_ask_price - last_bid_price) / close) * 10000.0 ELSE NULL END)
+         )::double precision AS bid_ask_spread_bps,
+         (100.0 * SUM(CASE WHEN adj_close IS NOT NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0))::double precision AS adjusted_ohlc_coverage_pct,
+         COUNT(*)::bigint AS coverage_count,
+         SUM(CASE WHEN last_ask_price IS NOT NULL AND last_bid_price IS NOT NULL THEN 1 ELSE 0 END)::bigint AS quote_coverage_count
+    FROM market.canonical_market_daily
+   WHERE date = (SELECT date FROM latest_date)
+     AND market_segment = 'LISTED_OTC'
+`
+
+export const OTHER_CANONICAL_CHIP_CREDIT_DETAIL_PG_SQL = `
+  WITH latest_date AS (
+    SELECT MAX(date) AS date FROM market.canonical_chip_daily WHERE market_segment = 'LISTED_OTC'
+  )
+  SELECT (SELECT date FROM latest_date) AS date,
+         COALESCE(100.0 * SUM(COALESCE(margin_balance, 0)) / NULLIF(SUM(COALESCE(margin_limit, 0)), 0), AVG(margin_usage_ratio))::double precision AS margin_usage_ratio,
+         COALESCE(100.0 * SUM(COALESCE(short_balance, 0)) / NULLIF(SUM(COALESCE(short_limit, 0)), 0), AVG(short_usage_ratio))::double precision AS short_usage_ratio,
+         SUM(COALESCE(margin_balance, 0))::double precision AS margin_balance,
+         SUM(COALESCE(margin_limit, 0))::double precision AS margin_limit,
+         SUM(COALESCE(short_balance, 0))::double precision AS short_balance,
+         SUM(COALESCE(short_limit, 0))::double precision AS short_limit,
+         (SUM(COALESCE(security_lending_sell_balance, 0)) / 1000.0)::double precision AS security_lending_sell_balance,
+         AVG(broker_balance_index)::double precision AS broker_balance_index,
+         AVG(broker_buy_sell_ratio)::double precision AS broker_buy_sell_ratio,
+         SUM(COALESCE(foreign_buy, 0))::double precision AS foreign_buy,
+         SUM(COALESCE(foreign_sell, 0))::double precision AS foreign_sell,
+         SUM(COALESCE(trust_buy, 0))::double precision AS trust_buy,
+         SUM(COALESCE(trust_sell, 0))::double precision AS trust_sell,
+         SUM(COALESCE(dealer_buy, 0))::double precision AS dealer_buy,
+         SUM(COALESCE(dealer_sell, 0))::double precision AS dealer_sell,
+         COUNT(*)::bigint AS coverage_count
+    FROM market.canonical_chip_daily
+   WHERE date = (SELECT date FROM latest_date)
+     AND market_segment = 'LISTED_OTC'
+     AND LOWER(COALESCE(stock_id, '')) NOT IN ('', 'nan', 'none', 'null')
+     AND stock_id NOT LIKE '%.%'
+`
+
+export const OTHER_FUTURES_INSTITUTIONAL_SUMMARY_PG_SQL = `
+  WITH latest_date AS (
+    SELECT MAX(date) AS date FROM market.canonical_regime_context_daily
+     WHERE dataset = 'futures_institutional_investors_trading_summary'
+  ), previous_date AS (
+    SELECT MAX(date) AS date FROM market.canonical_regime_context_daily
+     WHERE dataset = 'futures_institutional_investors_trading_summary'
+       AND date < (SELECT date FROM latest_date)
+  ), tx_categories AS (
+    SELECT 'dealer'::text AS participant_id, '自營商'::text AS label, '臺股期貨_自營商'::text AS category
+    UNION ALL SELECT 'trust', '投信', '臺股期貨_投信'
+    UNION ALL SELECT 'foreign', '外資', '臺股期貨_外資及陸資'
+  )
+  SELECT (SELECT date FROM latest_date) AS date,
+         tx.participant_id,
+         tx.label,
+         tx.category,
+         (SELECT date FROM previous_date) AS previous_date,
+         SUM(CASE WHEN c.field = 'futures_inst_net_trade_lots' THEN c.value ELSE 0 END)::double precision AS futures_inst_net_trade_lots,
+         SUM(CASE WHEN c.field = 'futures_inst_net_oi_lots' THEN c.value ELSE 0 END)::double precision AS futures_inst_net_oi_lots,
+         SUM(CASE WHEN c.field = 'futures_inst_net_trade_amount_k' THEN c.value ELSE 0 END)::double precision AS futures_inst_net_trade_amount_k,
+         SUM(CASE WHEN c.field = 'futures_inst_net_oi_amount_k' THEN c.value ELSE 0 END)::double precision AS futures_inst_net_oi_amount_k,
+         SUM(CASE WHEN c.field = 'futures_inst_net_oi_lots' THEN prev.value END)::double precision AS previous_futures_inst_net_oi_lots,
+         SUM(CASE WHEN c.field = 'futures_inst_net_oi_amount_k' THEN prev.value END)::double precision AS previous_futures_inst_net_oi_amount_k,
+         COUNT(c.field)::bigint AS coverage_count
+    FROM tx_categories tx
+    LEFT JOIN market.canonical_regime_context_daily c
+      ON c.date = (SELECT date FROM latest_date)
+     AND c.dataset = 'futures_institutional_investors_trading_summary'
+     AND c.category = tx.category
+     AND c.field IN ('futures_inst_net_trade_lots', 'futures_inst_net_oi_lots', 'futures_inst_net_trade_amount_k', 'futures_inst_net_oi_amount_k')
+    LEFT JOIN market.canonical_regime_context_daily prev
+      ON prev.date = (SELECT date FROM previous_date)
+     AND prev.dataset = c.dataset
+     AND prev.category = c.category
+     AND prev.field = c.field
+   GROUP BY tx.participant_id, tx.label, tx.category
+   ORDER BY CASE tx.participant_id WHEN 'dealer' THEN 1 WHEN 'trust' THEN 2 WHEN 'foreign' THEN 3 ELSE 4 END
+`
+
+export const OTHER_WORLD_INDEX_CHANGE_PG_SQL = `
+  WITH latest_date AS (
+    SELECT MAX(date) AS date FROM market.canonical_regime_context_daily
+     WHERE dataset = 'world_index' AND field = 'world_adj_close'
+  ), previous_date AS (
+    SELECT MAX(date) AS date FROM market.canonical_regime_context_daily
+     WHERE dataset = 'world_index' AND field = 'world_adj_close'
+       AND date < (SELECT date FROM latest_date)
+  )
+  SELECT (SELECT date FROM latest_date) AS date,
+         AVG(CASE WHEN prev.value IS NOT NULL AND prev.value <> 0 THEN ((cur.value - prev.value) / prev.value) * 100.0 ELSE NULL END)::double precision AS world_adj_close_change_pct,
+         COUNT(*)::bigint AS world_index_count
+    FROM market.canonical_regime_context_daily cur
+    LEFT JOIN market.canonical_regime_context_daily prev
+      ON prev.dataset = cur.dataset
+     AND prev.field = cur.field
+     AND prev.category = cur.category
+     AND prev.date = (SELECT date FROM previous_date)
+   WHERE cur.date = (SELECT date FROM latest_date)
+     AND cur.dataset = 'world_index'
+     AND cur.field = 'world_adj_close'
+`
+
+export const OTHER_CANONICAL_TWOII_SERIES_PG_SQL = `
+  SELECT date, close
+    FROM market.canonical_market_index_daily
+   WHERE symbol IN ($1, $2, $3) AND close > 10 AND close < 10000
+   ORDER BY date DESC
+   LIMIT 30
+`
+
+export const OTHER_CANONICAL_TXF_DAY_SERIES_PG_SQL = `
+  SELECT date, close, change, change_pct
+    FROM market.canonical_futures_daily
+   WHERE symbol IN ($1, $2) AND session = 'day' AND close > 1000
+   ORDER BY date DESC, contract_month ASC
+   LIMIT 30
+`
+
+export const OTHER_CANONICAL_TXF_NIGHT_SERIES_PG_SQL = `
+  SELECT date, close, change, change_pct
+    FROM market.canonical_futures_daily
+   WHERE symbol IN ($1, $2) AND session = 'night' AND close > 1000
+   ORDER BY date DESC, contract_month ASC
+   LIMIT 30
+`
+
+export const OTHER_MARKET_RECENT_NEWS_PG_SQL = `
+  SELECT source, title, url, published_at, summary
+    FROM market.news
+   WHERE published_at >= to_char(((statement_timestamp() AT TIME ZONE 'UTC') - interval '10 days'), 'YYYY-MM-DD HH24:MI:SS')
+   ORDER BY published_at DESC
+   LIMIT 120
+`
+
+// --- Watchlist & Alert Rules (#26-#35) ---
+export const OTHER_WATCHLIST_LIST_PG_SQL = `
+  SELECT w.stock_id, w.cost_price, w.shares, w.note, s.symbol, s.name, s.market, s.sector
+    FROM core.watchlist w
+    JOIN core.stocks s ON s.id = w.stock_id
+   WHERE w.user_id = $1
+   ORDER BY w.created_at DESC
+`
+
+export function buildOtherWatchlistTaxonomyTagsPgSql(symbolCount: number): string {
+  if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
+  const marks = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 1}`).join(',')
+  return `
+    SELECT symbol, tag
+      FROM (
+        SELECT symbol, tag, weight,
+               CASE tag_type WHEN 'industry_theme' THEN 0 WHEN 'subindustry' THEN 1 ELSE 2 END AS priority
+          FROM market.finlab_taxonomy_tags
+         WHERE symbol IN (${marks})
+           AND ((tag_type = 'industry' AND source = 'finlab.security_categories')
+             OR (tag_type IN ('industry_theme', 'subindustry') AND source = 'finlab.security_industry_themes'))
+      ) AS sub
+     ORDER BY symbol ASC, priority ASC, weight DESC, tag ASC
+  `
+}
+
+export const OTHER_WATCHLIST_GET_PG_SQL =
+  'SELECT * FROM core.watchlist WHERE user_id = $1 AND stock_id = $2'
+
+export const OTHER_WATCHLIST_UPSERT_PG_SQL = `
+  INSERT INTO core.watchlist (user_id, stock_id, cost_price, shares, note)
+  VALUES ($1, $2, $3, $4, $5)
+  ON CONFLICT (user_id, stock_id) DO UPDATE SET
+    cost_price = EXCLUDED.cost_price,
+    shares = EXCLUDED.shares,
+    note = EXCLUDED.note,
+    updated_at = to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS')
+`
+
+export const OTHER_WATCHLIST_INSERT_IGNORE_PG_SQL = `
+  INSERT INTO core.watchlist (user_id, stock_id)
+  VALUES ($1, $2)
+  ON CONFLICT (user_id, stock_id) DO NOTHING
+`
+
+export const OTHER_WATCHLIST_DELETE_PG_SQL =
+  'DELETE FROM core.watchlist WHERE user_id = $1 AND stock_id = $2'
+
+export const OTHER_ALERTS_LIST_PG_SQL =
+  'SELECT a.*, s.symbol, s.name FROM core.alert_rules a JOIN core.stocks s ON a.stock_id = s.id WHERE a.user_id = $1 AND a.is_active = 1'
+
+export const OTHER_ALERTS_ACTIVE_COUNT_PG_SQL =
+  'SELECT COUNT(*)::bigint AS cnt FROM core.alert_rules WHERE user_id = $1 AND is_active = 1'
+
+export const OTHER_ALERTS_INSERT_PG_SQL =
+  'INSERT INTO core.alert_rules (user_id, stock_id, rule_type, threshold) VALUES ($1, $2, $3, $4)'
+
+export const OTHER_ALERTS_DEACTIVATE_PG_SQL =
+  'UPDATE core.alert_rules SET is_active = 0 WHERE id = $1 AND user_id = $2'
+
+// --- Stocks, ML Predict & Market Risk (#36-#49) ---
+export const OTHER_STOCK_BY_ID_PG_SQL =
+  'SELECT * FROM core.stocks WHERE id = $1'
+
+export const OTHER_ML_STOCK_PRICES_500_PG_SQL =
+  'SELECT date, close, high, low, open, volume FROM market.stock_prices WHERE stock_id = $1 ORDER BY date DESC LIMIT 500'
+
+export const OTHER_ML_TECH_INDICATORS_500_PG_SQL = `
+  SELECT date, ma5, ma10, ma20, ma60, rsi14,
+         macd_hist AS "macdHist",
+         bb_upper, bb_lower, atr14,
+         plus_di14 AS "plusDi14",
+         minus_di14 AS "minusDi14",
+         adx14,
+         parabolic_sar AS "parabolicSar",
+         cci20,
+         volume_weighted_rsi14 AS "volumeWeightedRsi14",
+         volume_momentum_divergence_13_27_10 AS "volumeMomentumDivergence132710"
+    FROM market.technical_indicators
+   WHERE stock_id = $1
+   ORDER BY date DESC
+   LIMIT 500
+`
+
+export const OTHER_ML_CHIP_DATA_200_PG_SQL =
+  'SELECT date, foreign_net, trust_net, dealer_net FROM market.chip_data WHERE symbol = $1 ORDER BY date DESC LIMIT 200'
+
+export const OTHER_ML_MODEL_ACCURACY_30D_PG_SQL =
+  "SELECT model_name, accuracy FROM learning.model_accuracy WHERE stock_id = $1 AND period = '30d'"
+
+export const OTHER_ML_LATEST_MARKET_RISK_SUMMARY_PG_SQL =
+  'SELECT risk_level, risk_score, twii_bias AS twii_bias_20d, twii_close FROM core.market_risk ORDER BY date DESC LIMIT 1'
+
+export const OTHER_ML_INSERT_MANUAL_PREDICTION_PG_SQL = `
+  INSERT INTO learning.predictions
+    (stock_id, model_name, horizon, direction_accuracy, forecast_data, trade_signal, entry_price, stop_loss, target1, target2, best_model, created_at)
+  VALUES ($1, 'Ensemble', 14, $2, $3, $4, $5, $6, $7, $8, 1, to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'))
+`
+
+export const OTHER_ML_LATEST_ENSEMBLE_PREDICTION_PG_SQL =
+  "SELECT * FROM learning.predictions WHERE stock_id = $1 AND model_name = 'ensemble' ORDER BY generated_at DESC LIMIT 1"
+
+export const OTHER_MARKET_RISK_LATEST_FULL_PG_SQL =
+  'SELECT * FROM core.market_risk ORDER BY date DESC LIMIT 1'
+
+export const OTHER_MARKET_RISK_HISTORY_PG_SQL = `
+  SELECT date, risk_score, risk_level, vix, twii_close, twii_vol20, twii_bias, foreign_consecutive_sell, foreign_net_5d
+    FROM core.market_risk
+   WHERE date >= $1
+   ORDER BY date ASC
+`
+
+export const OTHER_MARKET_REGIME_FACTOR_PACKETS_PG_SQL = `
+  SELECT date, score, level, schema_version, generated_at
+    FROM market.market_regime_factor_packets
+   WHERE date >= $1
+   ORDER BY date ASC
+`
+
+// --- Chat Sessions & Messages (#50-#59) ---
+export function buildOtherChatSessionsListPgSql(hasStockId: boolean): string {
+  const stockClause = hasStockId ? 'AND cs.stock_id = $2' : ''
+  return `
+    SELECT cs.*, s.symbol, s.name AS stock_name,
+           (SELECT content FROM core.chat_messages WHERE session_id = cs.id ORDER BY created_at DESC LIMIT 1) AS last_message
+      FROM core.chat_sessions cs
+      LEFT JOIN core.stocks s ON cs.stock_id = s.id
+     WHERE cs.user_id = $1 ${stockClause}
+     ORDER BY cs.updated_at DESC
+     LIMIT 20
+  `
+}
+
+export const OTHER_CHAT_SESSION_OWNER_PG_SQL =
+  'SELECT user_id FROM core.chat_sessions WHERE id = $1'
+
+export const OTHER_CHAT_MESSAGES_BEFORE_PG_SQL =
+  'SELECT id, role, content, created_at FROM core.chat_messages WHERE session_id = $1 AND id < $2 ORDER BY id DESC LIMIT $3'
+
+export const OTHER_CHAT_MESSAGES_LATEST_PG_SQL =
+  'SELECT id, role, content, created_at FROM core.chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT $2'
+
+export const OTHER_CHAT_SESSION_INSERT_PG_SQL =
+  'INSERT INTO core.chat_sessions (user_id, stock_id, title) VALUES ($1, $2, $3)'
+
+export const OTHER_CHAT_MESSAGE_INSERT_PG_SQL =
+  'INSERT INTO core.chat_messages (session_id, role, content) VALUES ($1, $2, $3)'
+
+export const OTHER_CHAT_SESSION_TOUCH_PG_SQL =
+  "UPDATE core.chat_sessions SET updated_at = to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') WHERE id = $1"
+
+export const OTHER_CHAT_SESSION_DELETE_PG_SQL =
+  'DELETE FROM core.chat_sessions WHERE id = $1'
+
+// --- System Logs, Trade Performance, Model Accuracy, Notifications, System Status (#60-#74) ---
+export function buildOtherSystemLogsPgSql(hasLevel: boolean): string {
+  return hasLevel
+    ? 'SELECT * FROM ops.system_logs WHERE level = $1 ORDER BY created_at DESC LIMIT $2'
+    : 'SELECT * FROM ops.system_logs ORDER BY created_at DESC LIMIT $1'
+}
+
+export const OTHER_TRADE_PERFORMANCE_BY_STOCK_PG_SQL = `
+  SELECT tp.*, ma.accuracy, ma.profit_factor AS acc_profit_factor
+    FROM learning.trade_performance tp
+    LEFT JOIN learning.model_accuracy ma
+      ON tp.stock_id = ma.stock_id AND tp.model_name = ma.model_name AND ma.period = tp.period
+   WHERE tp.stock_id = $1
+   ORDER BY tp.period ASC, tp.profit_factor DESC NULLS LAST
+`
+
+export const OTHER_TRADE_PERFORMANCE_SUMMARY_PG_SQL = `
+  SELECT model_name, period,
+         SUM(total_trades)::bigint AS total_trades,
+         SUM(win_trades)::bigint AS win_trades,
+         SUM(total_pnl_pct)::double precision AS total_pnl,
+         ROUND((CAST(SUM(win_trades) AS DOUBLE PRECISION) / SUM(total_trades)::double precision)::numeric, 3)::double precision AS win_rate,
+         AVG(profit_factor)::double precision AS avg_profit_factor,
+         AVG(expectancy)::double precision AS avg_expectancy,
+         AVG(avg_pnl_r)::double precision AS avg_r
+    FROM learning.trade_performance
+   WHERE total_trades >= 5
+   GROUP BY model_name, period
+   ORDER BY period ASC, avg_profit_factor DESC NULLS LAST
+`
+
+export const OTHER_MODEL_ACCURACY_BY_STOCK_PG_SQL = `
+  SELECT model_name, accuracy, total_count, correct_count, avg_price_error, period, last_updated
+    FROM learning.model_accuracy
+   WHERE stock_id = $1
+   ORDER BY period ASC, accuracy DESC
+`
+
+export const OTHER_MODEL_ACCURACY_SUMMARY_PG_SQL = `
+  SELECT model_name, period,
+         SUM(total_count)::bigint AS total,
+         SUM(correct_count)::bigint AS correct,
+         ROUND((CAST(SUM(correct_count) AS DOUBLE PRECISION) / SUM(total_count)::double precision)::numeric, 3)::double precision AS accuracy
+    FROM learning.model_accuracy
+   WHERE total_count >= 5
+   GROUP BY model_name, period
+   ORDER BY period ASC, accuracy DESC
+`
+
+export const OTHER_NOTIFICATIONS_UNREAD_LIST_PG_SQL = `
+  SELECT id, stock_symbol, rule_type, threshold, triggered_price, created_at
+    FROM core.alert_notifications
+   WHERE user_id = $1 AND is_read = 0
+   ORDER BY created_at DESC
+   LIMIT 20
+`
+
+export const OTHER_NOTIFICATIONS_UNREAD_COUNT_PG_SQL =
+  'SELECT COUNT(*)::bigint AS cnt FROM core.alert_notifications WHERE user_id = $1 AND is_read = 0'
+
+export const OTHER_NOTIFICATIONS_MARK_ALL_READ_PG_SQL =
+  'UPDATE core.alert_notifications SET is_read = 1 WHERE user_id = $1 AND is_read = 0'
+
+export const OTHER_SYSTEM_LATEST_PRICE_COUNT_PG_SQL = `
+  SELECT latest.date AS d, COUNT(prices.stock_id)::bigint AS cnt
+    FROM (SELECT date FROM market.stock_prices ORDER BY date DESC LIMIT 1) AS latest
+    LEFT JOIN market.stock_prices prices ON prices.date = latest.date
+   GROUP BY latest.date
+`
+
+export const OTHER_SYSTEM_LATEST_CHIP_DATE_PG_SQL =
+  'SELECT MAX(date) AS d FROM market.chip_data'
+
+export const OTHER_SYSTEM_LATEST_NEWS_PG_SQL =
+  'SELECT MAX(published_at) AS d, COUNT(*)::bigint AS cnt FROM market.news'
+
+export const OTHER_SYSTEM_LATEST_PREDICTION_DATE_PG_SQL =
+  'SELECT MAX(prediction_date) AS d FROM learning.predictions'
+
+export const OTHER_SYSTEM_LATEST_MARKET_RISK_PG_SQL =
+  'SELECT date, risk_level, risk_score, calculated_at FROM core.market_risk ORDER BY date DESC LIMIT 1'
+
+export const OTHER_SYSTEM_ACTIVE_STOCKS_COUNT_PG_SQL =
+  'SELECT COUNT(*)::bigint AS cnt FROM core.stocks WHERE in_current_watchlist = 1'
+
+export const OTHER_SYSTEM_TOTAL_NEWS_COUNT_PG_SQL =
+  'SELECT COUNT(*)::bigint AS cnt FROM market.news'
+
+// --- Daily Pipeline Summary, Recommendations, Broker Flow, Sector Flow (#76-#102) ---
+export const OTHER_FUNNEL_LATEST_SUCCESS_RUN_PG_SQL = `
+  SELECT run_id, date, status, universe_count, candidate_count, final_count, emerging_count, metadata, created_at
+    FROM ops.screener_funnel_runs
+   WHERE date = $1 AND status = 'success'
+   ORDER BY created_at DESC
+   LIMIT 1
+`
+
+export const OTHER_FUNNEL_LATEST_ANY_RUN_PG_SQL = `
+  SELECT run_id, status, created_at
+    FROM ops.screener_funnel_runs
+   WHERE date = $1
+   ORDER BY created_at DESC
+   LIMIT 1
+`
+
+export const OTHER_FUNNEL_SELECTED_SEED_SYMBOLS_PG_SQL = `
+  SELECT COALESCE(json_agg(symbol)::text, '[]') AS symbols
+    FROM (
+      SELECT symbol
+        FROM ops.screener_funnel_items
+       WHERE run_id = $1 AND stage = 'l1_candidate_seed_after_overlay' AND decision = 'selected'
+       GROUP BY symbol
+    ) AS sub
+`
+
+export const OTHER_DAILY_REC_SIGNAL_COUNTS_PG_SQL = `
+  SELECT COUNT(DISTINCT symbol)::bigint AS recommendation_count,
+         COUNT(DISTINCT CASE WHEN signal IN ('BUY', 'STRONG_BUY') THEN symbol END)::bigint AS buy_signal_count,
+         COUNT(DISTINCT CASE WHEN signal = 'HOLD' THEN symbol END)::bigint AS hold_count,
+         COUNT(DISTINCT CASE WHEN signal IN ('SELL', 'STRONG_SELL') THEN symbol END)::bigint AS sell_count,
+         COUNT(DISTINCT CASE WHEN signal IS NULL OR signal NOT IN ('BUY', 'STRONG_BUY', 'HOLD', 'SELL', 'STRONG_SELL') THEN symbol END)::bigint AS other_count
+    FROM core.daily_recommendations
+   WHERE date = $1
+     AND symbol IN (SELECT value FROM jsonb_array_elements_text($2::jsonb) AS t(value))
+`
+
+export function buildOtherStrategyMatrixHitsPgSql(versionCount: number): string {
+  if (versionCount < 1) throw new Error('versionCount must be >= 1')
+  const placeholders = Array.from({ length: versionCount }, (_, idx) => `$${idx + 3}`).join(',')
+  return `
+    SELECT symbol, strategy_id
+      FROM learning.strategy_label_matrix_v4
+     WHERE signal_date = (SELECT signal_date FROM learning.strategy_label_matrix_runs_v4 WHERE producer_run_id = $1)
+       AND producer_run_id = $2
+       AND production_owner = 1
+       AND strategy_hit = 1
+       AND EXISTS (
+         SELECT 1 FROM learning.strategy_label_matrix_runs_v4 mr
+          WHERE mr.producer_run_id = learning.strategy_label_matrix_v4.producer_run_id
+            AND mr.status = 'ready'
+            AND mr.labeler_version IN (${placeholders})
+            AND mr.labeler_version = learning.strategy_label_matrix_v4.labeler_version
+       )
+     ORDER BY learning.strategy_label_matrix_v4.legacy_rowid ASC
+  `
+}
+
+export function buildOtherSelectionReferenceCandidateCountPgSql(versionCount: number): string {
+  if (versionCount < 1) throw new Error('versionCount must be >= 1')
+  const placeholders = Array.from({ length: versionCount }, (_, idx) => `$${idx + 2}`).join(',')
+  return `
+    SELECT COUNT(*)::bigint AS candidate_count
+      FROM learning.selection_reference_snapshots_v1
+     WHERE producer_run_id = $1
+       AND hard_gate_passed = 1
+       AND EXISTS (
+         SELECT 1 FROM learning.strategy_label_matrix_runs_v4 mr
+          WHERE mr.producer_run_id = learning.selection_reference_snapshots_v1.producer_run_id
+            AND mr.status = 'ready'
+            AND mr.labeler_version IN (${placeholders})
+            AND mr.labeler_version = learning.selection_reference_snapshots_v1.strategy_labeler_version
+       )
+  `
+}
+
+export function buildOtherMatrixRunReadyPgSql(versionCount: number): string {
+  if (versionCount < 1) throw new Error('versionCount must be >= 1')
+  const placeholders = Array.from({ length: versionCount }, (_, idx) => `$${idx + 2}`).join(',')
+  return `
+    SELECT status, reference_candidate_count, expected_cell_count, persisted_cell_count
+      FROM learning.strategy_label_matrix_runs_v4
+     WHERE producer_run_id = $1
+       AND status = 'ready'
+       AND labeler_version IN (${placeholders})
+  `
+}
+
+export const OTHER_FUNNEL_STAGE_COUNTS_PG_SQL = `
+  SELECT stage,
+         COUNT(DISTINCT symbol)::bigint AS total_count,
+         COUNT(DISTINCT CASE WHEN decision = 'pass' THEN symbol END)::bigint AS pass_count,
+         COUNT(DISTINCT CASE WHEN decision = 'selected' THEN symbol END)::bigint AS selected_count,
+         COUNT(DISTINCT CASE WHEN decision = 'observe' THEN symbol END)::bigint AS observe_count,
+         COUNT(DISTINCT CASE WHEN decision = 'drop' THEN symbol END)::bigint AS drop_count
+    FROM ops.screener_funnel_items
+   WHERE run_id = $1
+   GROUP BY stage
+`
+
+export const OTHER_FUNNEL_L3_REASONS_PG_SQL = `
+  SELECT stage, decision, reason_code, COUNT(DISTINCT symbol)::bigint AS symbol_count
+    FROM ops.screener_funnel_items
+   WHERE run_id = $1 AND stage = 'layer3_formal_ml_gate' AND decision <> 'pass'
+   GROUP BY stage, decision, reason_code
+`
+
+export const OTHER_STRATEGY_SPEC_ACTIVE_PG_SQL = `
+  SELECT strategy_id, name
+    FROM learning.strategy_spec_registry
+   WHERE status = 'active'
+   ORDER BY strategy_id ASC, updated_at DESC
+`
+
+export const OTHER_DAILY_REC_SECTOR_AGG_PG_SQL = `
+  WITH eligible AS (
+    SELECT COALESCE(NULLIF(TRIM(r.industry), ''), NULLIF(TRIM(r.sector), ''), NULLIF(TRIM(r.market_segment), ''), '未分類') AS sector,
+           r.symbol, r.score, r.chip_score, r.tech_score, r.signal, r.has_buy_signal, r.created_at
+      FROM core.daily_recommendations r
+      LEFT JOIN core.stocks s ON s.id = r.stock_id
+     WHERE r.date = $1
+       AND ${FINAL_RECOMMENDATION_ROW_WHERE_PG}
+       AND COALESCE(r.recommendation_lane, '') <> 'emerging_watchlist'
+       AND UPPER(COALESCE(r.market_segment, s.market, '')) NOT IN ('EMERGING', 'ESB', 'ROTC')
+  )
+  SELECT sector,
+         COUNT(*)::bigint AS count,
+         ROUND(AVG(COALESCE(score, 0))::numeric, 3)::double precision AS avg_score,
+         ROUND(AVG(COALESCE(chip_score, 0))::numeric, 3)::double precision AS avg_chip,
+         ROUND(AVG(COALESCE(tech_score, 0))::numeric, 3)::double precision AS avg_tech,
+         string_agg(symbol, ',') AS symbols,
+         SUM(CASE WHEN signal IN ('BUY', 'STRONG_BUY') OR has_buy_signal = 1 THEN 1 ELSE 0 END)::bigint AS buy_signal_count,
+         SUM(CASE WHEN signal = 'HOLD' THEN 1 ELSE 0 END)::bigint AS hold_count,
+         MAX(created_at) AS generated_at
+    FROM eligible
+   GROUP BY sector
+   ORDER BY count DESC, avg_score DESC, sector ASC NULLS FIRST
+`
+
+export const OTHER_DAILY_REC_COUNT_FOR_DATE_PG_SQL = `
+  SELECT COUNT(*)::bigint AS cnt
+    FROM core.daily_recommendations
+   WHERE date = $1 AND ${FINAL_RECOMMENDATION_WHERE_PG}
+`
+
+export const OTHER_DAILY_REC_PREV_DATE_PG_SQL = `
+  SELECT date
+    FROM core.daily_recommendations
+   WHERE date < $1 AND ${FINAL_RECOMMENDATION_WHERE_PG}
+   ORDER BY date DESC
+   LIMIT 1
+`
+
+export function buildOtherDailyRecRowsPgSql(cardOnly: boolean): string {
+  const viewClause = cardOnly ? CARD_RECOMMENDATION_ROW_WHERE_PG : '1 = 1'
+  return `
+    SELECT r.*, s.market,
+           NULL::text AS prediction_forecast_data,
+           ROUND(COALESCE(r.foreign_net_5d, 0)::numeric, 6)::double precision AS chip_cash_foreign_5d,
+           ROUND(COALESCE(r.trust_net_5d, 0)::numeric, 6)::double precision AS chip_cash_trust_5d,
+           0::bigint AS dealer_net_5d,
+           ROUND((COALESCE(r.foreign_net_5d, 0) + COALESCE(r.trust_net_5d, 0))::numeric, 6)::double precision AS chip_cash_total_5d,
+           NULL::double precision AS broker_chip_cash_total_5d,
+           NULL::double precision AS broker_chip_cash_latest,
+           NULL::double precision AS broker_net_shares_5d,
+           NULL::bigint AS broker_count_latest,
+           NULL::double precision AS broker_concentration_latest,
+           NULL::text AS broker_flow_source,
+           NULL::text AS broker_flow_source_date,
+           NULL::double precision AS latest_open,
+           NULL::double precision AS latest_avg_price
+      FROM core.daily_recommendations r
+      LEFT JOIN core.stocks s ON s.id = r.stock_id
+     WHERE r.date = $1
+       AND ${FINAL_RECOMMENDATION_ROW_WHERE_PG}
+       AND ${viewClause}
+       AND COALESCE(r.recommendation_lane, '') <> 'emerging_watchlist'
+       AND UPPER(COALESCE(r.market_segment, s.market, '')) NOT IN ('EMERGING', 'ESB', 'ROTC')
+     ORDER BY r.rank ASC
+  `
+}
+
+export function buildOtherBrokerFlow5dPgSql(symbolCount: number): string {
+  if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
+  const marks = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 1}`).join(',')
+  const pDate1 = `$${symbolCount + 1}`
+  const pDate2 = `$${symbolCount + 2}`
+  return `
+    WITH scoped AS (
+      SELECT stock_id, date, estimated_amount, net_shares, broker_count, concentration, source,
+             ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
+        FROM market.canonical_broker_flow_daily
+       WHERE stock_id IN (${marks})
+         AND date <= ${pDate1}
+         AND date >= left(sv_compat.sqlite_datetime(${pDate2}, '-14 days'), 10)
+    )
+    SELECT stock_id,
+           SUM(estimated_amount)::double precision AS amount_5d,
+           SUM(net_shares)::double precision AS net_shares_5d,
+           MAX(CASE WHEN rn = 1 THEN estimated_amount END)::double precision AS latest_amount,
+           MAX(CASE WHEN rn = 1 THEN broker_count END)::bigint AS broker_count_latest,
+           MAX(CASE WHEN rn = 1 THEN concentration END)::double precision AS concentration_latest,
+           MAX(CASE WHEN rn = 1 THEN source END) AS latest_source,
+           MAX(CASE WHEN rn = 1 THEN date END) AS latest_date
+      FROM scoped
+     GROUP BY stock_id
+  `
+}
+
+export function buildOtherLatestChipBySymbolsPgSql(symbolCount: number): string {
+  if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 2}`).join(',')
+  return `
+    WITH latest_chip AS (
+      SELECT symbol, MAX(date) AS date
+        FROM market.chip_data
+       WHERE date <= $1 AND symbol IN (${placeholders})
+       GROUP BY symbol
+    )
+    SELECT c.symbol, c.date, c.foreign_buy, c.foreign_sell, c.foreign_net,
+           c.trust_buy, c.trust_sell, c.trust_net, c.dealer_buy, c.dealer_sell, c.dealer_net
+      FROM market.chip_data c
+      JOIN latest_chip l ON l.symbol = c.symbol AND l.date = c.date
+  `
+}
+
+export const OTHER_BROKER_RANK_TABLE_EXISTS_PG_SQL = ({
+  pgSql: `
+  SELECT tablename AS name
+    FROM pg_catalog.pg_tables
+   WHERE schemaname = 'market' AND tablename = 'canonical_broker_rank_daily'
+   LIMIT 1
+`,
+}).pgSql
+
+export function buildOtherLatestBrokerRankPgSql(symbolCount: number): string {
+  if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 2}`).join(',')
+  return `
+    WITH latest_rank AS (
+      SELECT stock_id, MAX(date) AS date
+        FROM market.canonical_broker_rank_daily
+       WHERE date <= $1 AND stock_id IN (${placeholders})
+       GROUP BY stock_id
+    )
+    SELECT r.stock_id, r.date, r.market_segment, r.rank_side, r.rank_no,
+           r.broker_code, r.broker_name, r.buy_lots, r.sell_lots, r.net_lots, r.source
+      FROM market.canonical_broker_rank_daily r
+      JOIN latest_rank l ON l.stock_id = r.stock_id AND l.date = r.date
+     WHERE r.rank_side IN ('buy', 'sell')
+     ORDER BY r.stock_id ASC, r.rank_side ASC, r.rank_no ASC
+  `
+}
+
+export function buildOtherLatestBrokerFlowPgSql(symbolCount: number): string {
+  if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 2}`).join(',')
+  return `
+    WITH latest_broker_flow AS (
+      SELECT stock_id, MAX(date) AS date
+        FROM market.canonical_broker_flow_daily
+       WHERE date <= $1 AND stock_id IN (${placeholders})
+       GROUP BY stock_id
+    )
+    SELECT f.stock_id, f.date, f.market_segment, f.buy_shares, f.sell_shares, f.net_shares,
+           f.dominant_net_shares, f.gross_imbalance_shares, f.estimated_amount,
+           f.broker_count, f.concentration, f.source
+      FROM market.canonical_broker_flow_daily f
+      JOIN latest_broker_flow l ON l.stock_id = f.stock_id AND l.date = f.date
+  `
+}
+
+export function buildOtherFunnelItemsBySymbolsPgSql(symbolCount: number): string {
+  if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 2}`).join(',')
+  return `
+    SELECT id, run_id, symbol, stage, decision, reason_code, score_before, score_after, rank, evidence
+      FROM ops.screener_funnel_items
+     WHERE run_id = $1
+       AND symbol IN (${placeholders})
+       AND stage IN (
+         'universe', 'scoring', 'pit_residual_momentum_shadow', 'buzz_evidence',
+         'diversity_cooldown', 'layer1_strategy_breadth_gate', 'l15_ml_slate_queue',
+         'layer2_timesfm_enrichment', 'layer2_coarse_ml_gate', 'layer3_formal_ml_gate',
+         'l1_candidate_seed_after_overlay', 'strategy_pool_ml_queue',
+         'strategy_pool_research_only', 'final_selection'
+       )
+     ORDER BY symbol ASC, created_at ASC
+  `
+}
+
+export const OTHER_DAILY_REC_HISTORY_PG_SQL = `
+  SELECT r.stock_id, r.date, r.symbol, r.name, r.sector, r.rank, r.score, r.score_components,
+         r.ml_score, r.chip_score, r.tech_score, COALESCE(r.momentum_score, 0) AS momentum_score,
+         r.signal, r.confidence, r.has_buy_signal, r.current_price
+    FROM core.daily_recommendations r
+   WHERE r.date >= left(sv_compat.sqlite_datetime(to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'), '-' || $1::text || ' days'), 10)
+   ORDER BY r.date DESC, r.rank ASC
+`
+
+export const OTHER_ENSEMBLE_PREDICTION_HISTORY_PG_SQL = `
+  SELECT stock_id, prediction_date, actual_return_pct, direction_correct, trade_outcome
+    FROM learning.predictions
+   WHERE model_name = 'ensemble'
+     AND prediction_date >= left(sv_compat.sqlite_datetime(to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'), '-' || $1::text || ' days'), 10)
+   ORDER BY generated_at DESC, id DESC
+`
+
+export function buildOtherSectorFlowByDatePgSql(hasType: boolean): string {
+  const typeClause = hasType ? 'AND classification = $2' : ''
+  return `SELECT * FROM market.sector_flow WHERE date = $1 ${typeClause} ORDER BY total_net DESC NULLS LAST`
+}
+
+export function buildOtherSectorFlowLatestPgSql(hasType: boolean): string {
+  const innerClause = hasType ? 'AND classification = $1' : ''
+  const outerClause = hasType ? 'AND classification = $2' : ''
+  return `
+    SELECT *
+      FROM market.sector_flow
+     WHERE date = (SELECT MAX(date) FROM market.sector_flow WHERE 1 = 1 ${innerClause})
+       ${outerClause}
+     ORDER BY total_net DESC NULLS LAST
+  `
+}
+
+export function buildOtherSectorTrendPgSql(hasType: boolean): string {
+  const typeClause = hasType ? 'AND classification = $3' : ''
+  return `
+    SELECT date, foreign_net, trust_net, total_net, avg_rsi, avg_momentum_5d, up_count, stock_count,
+           classification, turnover_value, turnover_share, turnover_share_delta
+      FROM market.sector_flow
+     WHERE sector = $1
+       AND date >= left(sv_compat.sqlite_datetime(to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'), '-' || $2::text || ' days'), 10)
+       ${typeClause}
+     ORDER BY date ASC
+  `
+}
+
+export function buildOtherSectorFlowStocksByDatePgSql(hasTheme: boolean, hasClassification: boolean): string {
+  let sql = 'SELECT * FROM market.sector_flow_stocks WHERE date = $1'
+  let idx = 1
+  if (hasTheme) sql += ` AND theme = $${++idx}`
+  if (hasClassification) sql += ` AND classification = $${++idx}`
+  sql += ' ORDER BY theme ASC, classification ASC, net_amount DESC'
+  return sql
+}
+
+export function buildOtherSectorFlowStocksLatestPgSql(hasTheme: boolean, hasClassification: boolean): string {
+  let sql = 'SELECT * FROM market.sector_flow_stocks WHERE date = (SELECT MAX(date) FROM market.sector_flow_stocks)'
+  let idx = 0
+  if (hasTheme) sql += ` AND theme = $${++idx}`
+  if (hasClassification) sql += ` AND classification = $${++idx}`
+  sql += ' ORDER BY theme ASC, classification ASC, net_amount DESC'
+  return sql
+}

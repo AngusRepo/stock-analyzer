@@ -73,6 +73,50 @@ logger = logging.getLogger(__name__)
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "")
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "")
 
+
+# Card #955 Batch 955-b2: Additive PG-native SQL constants/builders (Phase 1 — not wired at runtime).
+def build_bulk_load_prices_by_stock_pg_sql(stock_id_count: int) -> str:
+    if stock_id_count < 1:
+        raise ValueError("stock_id_count must be >= 1")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, stock_id_count + 1))
+    return (
+        "SELECT stock_id, date, open, high, low, close, volume "
+        "FROM market.stock_prices "
+        f"WHERE stock_id IN ({placeholders}) "
+        "ORDER BY stock_id ASC, date ASC"
+    )
+
+
+BULK_LOAD_ARCHIVED_PRICES_BY_STOCK_PG_SQL = (
+    "SELECT stock_id, date, open, high, low, close, volume "
+    "FROM market.stock_prices "
+    "WHERE stock_id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb) AS t(value))"
+)
+
+
+def build_bulk_load_ensemble_signals_by_stock_pg_sql(stock_id_count: int) -> str:
+    if stock_id_count < 1:
+        raise ValueError("stock_id_count must be >= 1")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, stock_id_count + 1))
+    return (
+        "SELECT id, stock_id, prediction_date, generated_at, trade_signal, signal_raw, "
+        "direction_accuracy, entry_price, stop_loss, target1, target2, forecast_data "
+        "FROM learning.predictions "
+        f"WHERE stock_id IN ({placeholders}) "
+        "AND model_name = 'ensemble' "
+        "AND prediction_date IS NOT NULL "
+        "AND prediction_date >= to_char(((statement_timestamp() AT TIME ZONE 'UTC') - interval '730 days'), 'YYYY-MM-DD') "
+        "ORDER BY stock_id ASC, prediction_date ASC NULLS FIRST, generated_at ASC"
+    )
+
+
+LOAD_TRADABLE_UNIVERSE_STOCKS_PG_SQL = (
+    "SELECT DISTINCT s.id, s.symbol, s.name "
+    "FROM core.stocks s "
+    "WHERE (s.delisted_date IS NULL OR s.delisted_date >= '2023-01-01') "
+    "AND (s.listed_date IS NULL OR s.listed_date <= to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD'))"
+)
+
 def _d1_api(domain: D1DataDomain) -> str:
     database_id = database_id_for_domain(domain)
     return f'https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/{database_id}/query'

@@ -19,6 +19,21 @@ export const NEWS_BUZZ_SQL = `SELECT id, title, url, sentiment FROM news
         AND COALESCE(source, '') NOT LIKE '鉅亨網%'
       ORDER BY published_at DESC, id DESC LIMIT 500`
 
+// Card #955 Batch 955-b2: Additive PG-native SQL constant (Phase 1 — not wired at runtime).
+// Uses sv_compat.julianday($2) - 1 (preserves millisecond precision matching SQLite julianday(?, '-1 day'))
+// and left(sv_compat.sqlite_datetime($1, '-2 days'), 10) for the 2-day date text bound.
+export const DETECT_NEWS_BUZZ_PG_SQL = `
+  SELECT id, title, url, sentiment
+    FROM market.news
+   WHERE published_at >= left(sv_compat.sqlite_datetime($1, '-2 days'), 10)
+     AND sv_compat.julianday(published_at) >= sv_compat.julianday($2) - 1
+     AND sv_compat.julianday(published_at) < sv_compat.julianday($3)
+     AND sv_compat.julianday(created_at) < sv_compat.julianday($4)
+     AND COALESCE(source, '') NOT LIKE '鉅亨網%'
+   ORDER BY published_at DESC, id DESC
+   LIMIT 500
+`
+
 /**
  * 從 D1 news 表統計最近 24h 新聞標題的概念熱度
  * @param keywords — 動態概念關鍵字（由 loadBuzzKeywords 預載）

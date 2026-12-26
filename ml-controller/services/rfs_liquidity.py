@@ -7,6 +7,28 @@ from copy import deepcopy
 import math
 from services.l4_distribution import digest
 
+# Card #955 Batch 955-b2: Additive PG-native SQL constant/builder (Phase 1 — not wired at runtime).
+RFS_LIQUIDITY_DAYS_PG_SQL = (
+    "SELECT date FROM market.canonical_market_daily "
+    "WHERE date <= $1 AND source IN ('finlab.price', 'finlab.rotc_price') "
+    "GROUP BY date HAVING COUNT(DISTINCT stock_id) >= 100 "
+    "ORDER BY date DESC LIMIT 60"
+)
+
+
+def build_rfs_liquidity_values_pg_sql(symbol_count: int) -> str:
+    if symbol_count < 1:
+        raise ValueError("symbol_count must be >= 1")
+    marks = ", ".join(f"${idx}" for idx in range(1, symbol_count + 1))
+    start_param = f"${symbol_count + 1}"
+    end_param = f"${symbol_count + 2}"
+    return (
+        "SELECT stock_id, date, value, source "
+        "FROM market.canonical_market_daily "
+        f"WHERE stock_id IN ({marks}) AND date >= {start_param} AND date <= {end_param} "
+        "AND source IN ('finlab.price', 'finlab.rotc_price')"
+    )
+
 
 def with_liquidity(rows, symbols, signal_date, market):
     days = market.query("SELECT date FROM canonical_market_daily WHERE date<=? AND source IN ('finlab.price','finlab.rotc_price') GROUP BY date HAVING count(DISTINCT stock_id)>=100 ORDER BY date DESC LIMIT 60", [signal_date])

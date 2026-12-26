@@ -158,6 +158,70 @@ export const CANONICAL_TABLES = [
   { table: 'canonical_revenue_monthly', column: 'revenue_month', daily: false },
 ] as const
 
+// Card #955 Batch 955-b2: Additive PG-native SQL constants/builders (Phase 1 — not wired at runtime).
+export const DATA_SOURCES_LATEST_MAX_PG_SQL_BY_TABLE: Record<string, { column: string; sql: string }> = {
+  concept_buzz: { column: 'date', sql: 'SELECT MAX(date) AS latest FROM market.concept_buzz' },
+  theme_signals: { column: 'date', sql: 'SELECT MAX(date) AS latest FROM market.theme_signals' },
+  canonical_market_daily: { column: 'date', sql: 'SELECT MAX(date) AS latest FROM market.canonical_market_daily' },
+  canonical_chip_daily: { column: 'date', sql: 'SELECT MAX(date) AS latest FROM market.canonical_chip_daily' },
+  canonical_revenue_monthly: { column: 'revenue_month', sql: 'SELECT MAX(revenue_month) AS latest FROM market.canonical_revenue_monthly' },
+}
+
+export const DATA_SOURCES_LATEST_COUNT_PG_SQL_BY_TABLE: Record<string, { column: string; sql: string }> = {
+  concept_buzz: { column: 'date', sql: 'SELECT COUNT(*)::bigint AS n FROM market.concept_buzz WHERE date = $1' },
+  theme_signals: { column: 'date', sql: 'SELECT COUNT(*)::bigint AS n FROM market.theme_signals WHERE date = $1' },
+  canonical_market_daily: { column: 'date', sql: 'SELECT COUNT(*)::bigint AS n FROM market.canonical_market_daily WHERE date = $1' },
+  canonical_chip_daily: { column: 'date', sql: 'SELECT COUNT(*)::bigint AS n FROM market.canonical_chip_daily WHERE date = $1' },
+  canonical_revenue_monthly: { column: 'revenue_month', sql: 'SELECT COUNT(*)::bigint AS n FROM market.canonical_revenue_monthly WHERE revenue_month = $1' },
+}
+
+export function buildDataSourcesLatestMaxPgSql(table: string, column: string): string {
+  const entry = DATA_SOURCES_LATEST_MAX_PG_SQL_BY_TABLE[table]
+  if (!entry || entry.column !== column) throw new Error(`disallowed latestCount table/column: ${table}.${column}`)
+  return entry.sql
+}
+
+export function buildDataSourcesLatestCountPgSql(table: string, column: string): string {
+  const entry = DATA_SOURCES_LATEST_COUNT_PG_SQL_BY_TABLE[table]
+  if (!entry || entry.column !== column) throw new Error(`disallowed latestCount table/column: ${table}.${column}`)
+  return entry.sql
+}
+
+export const GAP_FILL_LATEST_RUN_PG_SQL = `
+  SELECT run_id, generated_at, status, dataset_count, finlab_rows, gap_fill_rows, value_conflicts
+    FROM ops.finlab_backfill_runs
+   WHERE legacy_rowid = (SELECT MAX(legacy_rowid) FROM ops.finlab_backfill_runs)
+`
+
+export const GAP_FILL_CANDIDATES_SUMMARY_PG_SQL = `
+  SELECT COUNT(*)::bigint AS total,
+         SUM(CASE WHEN decision = 'candidate' THEN 1 ELSE 0 END)::bigint AS candidates,
+         SUM(CASE WHEN decision = 'quarantine' THEN 1 ELSE 0 END)::bigint AS quarantined
+    FROM ops.gap_fill_candidates
+   WHERE run_id = $1
+`
+
+export const GAP_FILL_SOURCE_DIFF_SUMMARY_PG_SQL = `
+  SELECT COUNT(*)::bigint AS lanes,
+         SUM(missing_in_stockvision)::bigint AS missing_in_stockvision,
+         SUM(value_conflicts)::bigint AS value_conflicts,
+         SUM(CASE WHEN sv_compat.json_extract(report_json, '$.summary.stockvision_observed') IN ('0', 'false') THEN 1 ELSE 0 END)::bigint AS unobserved
+    FROM ops.source_diff_report
+   WHERE run_id = $1
+`
+
+export const DATA_SOURCES_NEWS_LATEST_PG_SQL =
+  'SELECT MAX(published_at) AS latest FROM market.news'
+
+export const DATA_SOURCES_QUALITY_MAX_ID_PG_SQL =
+  'SELECT MAX(id)::bigint AS id FROM market.source_quality_metrics'
+
+export const DATA_SOURCES_QUALITY_TAIL_PG_SQL = `
+  SELECT id, source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate, latest_materialization, metrics_json
+    FROM market.source_quality_metrics
+   WHERE id > $1
+`
+
 async function gapFill(env: MonitoringEnv) {
   const db = env.OPS_DB
   const run = await first(db, `SELECT run_id, generated_at, status, dataset_count, finlab_rows, gap_fill_rows, value_conflicts

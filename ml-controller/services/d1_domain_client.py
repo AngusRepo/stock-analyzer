@@ -190,11 +190,12 @@ class DomainD1Client:
         if params:
             body["params"] = params
         from services.verified_read_observation import observed_read, observation_active
+        capped = {"max_attempts": max_attempts} if max_attempts is not None else {}
         if self.domain == D1DataDomain.LEARNING and hydrate:
             # M2: compact predictions rows come back byte-identical to the original write.
             from services.predictions_run_contract import hydrate_rows
-            return hydrate_rows(self._query_raw(body, sql, timeout, observed_read, observation_active, max_attempts=max_attempts))
-        return self._query_raw(body, sql, timeout, observed_read, observation_active, max_attempts=max_attempts)
+            return hydrate_rows(self._query_raw(body, sql, timeout, observed_read, observation_active, **capped))
+        return self._query_raw(body, sql, timeout, observed_read, observation_active, **capped)
 
     def _query_raw(
         self,

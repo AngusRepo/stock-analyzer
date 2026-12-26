@@ -29,6 +29,8 @@ SCHEMA_VERSION = "live-daily-snapshot-v1"
 TW = ZoneInfo("Asia/Taipei")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9]))?")
+EXTERNAL_CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal"})
+CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal", "cash_dividend"})
 
 
 def _canonical(value: Any) -> str:
@@ -264,7 +266,15 @@ class LiveLedger:
 
     def record_cash_flow(self, *, flow_id: str, account_scope: str, flow_date: str, kind: str,
                          amount: float, source: str, evidence_sha256: str) -> dict[str, Any]:
-        """Idempotent on flow_id; a different payload under the same id is a conflict."""
+        """Idempotent on flow_id; a different payload under the same id is a conflict.
+
+        Supported kinds:
+        - ``deposit`` (amount > 0) and ``withdrawal`` (amount < 0): external cash flows
+          included in ``net_external_flow``; cannot be back-dated into a day already
+          closed by a daily snapshot.
+        - ``cash_dividend`` (amount > 0): broker cash dividend for cash reconciliation;
+          excluded from ``net_external_flow`` so TWR treats it as portfolio return.
+        """
         flow_id = str(flow_id or "").strip()
         if not flow_id or len(flow_id) > 128:
             raise ValueError("live_cash_flow_id_invalid")
@@ -272,7 +282,12 @@ class LiveLedger:
         amount = _finite(amount, "flow_amount")
         if not amount.is_integer():
             raise ValueError("live_cash_flow_amount_not_whole_twd")
-        if kind not in {"deposit", "withdrawal"} or (kind == "deposit") != (amount > 0) or amount == 0:
+        valid_sign = (
+            (kind == "deposit" and amount > 0)
+            or (kind == "withdrawal" and amount < 0)
+            or (kind == "cash_dividend" and amount > 0)
+        )
+        if kind not in CASH_FLOW_KINDS or not valid_sign:
             raise ValueError("live_cash_flow_sign_invalid")
         if source not in {"wei_manual", "broker_statement"} or not _SHA256.fullmatch(str(evidence_sha256 or "")):
             raise ValueError("live_cash_flow_evidence_invalid")
@@ -280,18 +295,28 @@ class LiveLedger:
                "kind": kind, "amount": amount, "source": source, "evidence_sha256": evidence_sha256}
         existing = self._flow(flow_id)
         if existing is None:
-            # One statement: a flow dated on or before a day whose snapshot already
-            # fixed its return would never enter any return index, so it is refused.
-            self._execute(
-                "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
-                "evidence_sha256,recorded_at) SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
-                "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>=?) "
-                "ON CONFLICT(flow_id) DO NOTHING",
-                [*row.values(), self._now().isoformat(), row["account_scope"], flow_date], 5.0)
-            existing = self._flow(flow_id)
-            latest = self.previous_snapshot(row["account_scope"], "9999-12-31") if existing is None else None
-            if latest is not None and str(latest["business_date"]) >= flow_date:
-                raise ValueError("live_cash_flow_date_already_closed")
+            if kind in EXTERNAL_CASH_FLOW_KINDS:
+                # One statement: an external flow dated on or before a day whose snapshot
+                # already fixed its return would never enter any return index, so it is refused.
+                self._execute(
+                    "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
+                    "evidence_sha256,recorded_at) SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                    "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>=?) "
+                    "ON CONFLICT(flow_id) DO NOTHING",
+                    [*row.values(), self._now().isoformat(), row["account_scope"], flow_date], 5.0)
+                existing = self._flow(flow_id)
+                latest = self.previous_snapshot(row["account_scope"], "9999-12-31") if existing is None else None
+                if latest is not None and str(latest["business_date"]) >= flow_date:
+                    raise ValueError("live_cash_flow_date_already_closed")
+            else:
+                # cash_dividend is NOT an external cash flow (counts toward return and never
+                # alters net_external_flow), so append-only recording stays open for cash reconciliation.
+                self._execute(
+                    "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
+                    "evidence_sha256,recorded_at) VALUES (?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(flow_id) DO NOTHING",
+                    [*row.values(), self._now().isoformat()], 5.0)
+                existing = self._flow(flow_id)
         if existing is None or any(existing[key] != value for key, value in row.items()):
             raise ValueError("live_cash_flow_conflict")
         return existing
@@ -302,14 +327,59 @@ class LiveLedger:
         return dict(rows[0]) if rows else None
 
     def net_flow(self, account_scope: str, business_date: str, *, after: str | None) -> float:
-        """External flows in (after, business_date]; after is the previous snapshot's date, or None."""
+        """External flows ('deposit','withdrawal') in (after, business_date].
+
+        Excludes 'cash_dividend' so TWR return index treats cash dividends as portfolio return.
+        """
         business_date = _iso_day(business_date, "business_date")
         if after is not None and _iso_day(after, "after") >= business_date:
             raise ValueError("live_ledger_flow_window_invalid")
         rows = self._query("SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
-                           "WHERE account_scope=? AND flow_date<=? AND flow_date>?",
+                           "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+                           "AND kind IN ('deposit','withdrawal')",
                            [_scope(account_scope), business_date, after or ""], 5.0)
         return _finite(rows[0]["total"] if rows else 0, "flow_total")
+
+    def cash_dividends_total(self, account_scope: str, business_date: str, *, after: str | None = None) -> float:
+        """Total 'cash_dividend' amount in (after, business_date] for cash reconciliation."""
+        business_date = _iso_day(business_date, "business_date")
+        if after is not None and _iso_day(after, "after") >= business_date:
+            raise ValueError("live_ledger_flow_window_invalid")
+        rows = self._query("SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
+                           "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+                           "AND kind='cash_dividend'",
+                           [_scope(account_scope), business_date, after or ""], 5.0)
+        return _finite(rows[0]["total"] if rows else 0, "cash_dividend_total")
+
+    def list_cash_flows(
+        self,
+        account_scope: str,
+        business_date: str,
+        *,
+        after: str | None = None,
+        kinds: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List immutable cash-flow rows in (after, business_date], optionally filtered by kind."""
+        business_date = _iso_day(business_date, "business_date")
+        if after is not None and _iso_day(after, "after") >= business_date:
+            raise ValueError("live_ledger_flow_window_invalid")
+        params: list[Any] = [_scope(account_scope), business_date, after or ""]
+        kind_clause = ""
+        if kinds is not None:
+            selected = sorted(str(k) for k in kinds)
+            if not selected or any(k not in CASH_FLOW_KINDS for k in selected):
+                raise ValueError("live_cash_flow_kind_invalid")
+            placeholders = ",".join("?" for _ in selected)
+            kind_clause = f" AND kind IN ({placeholders})"
+            params.extend(selected)
+        rows = self._query(
+            "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+            f"FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>?{kind_clause} "
+            "ORDER BY flow_date ASC, recorded_at ASC, flow_id ASC",
+            params,
+            5.0,
+        )
+        return [dict(row) for row in rows]
 
     def previous_snapshot(self, account_scope: str, business_date: str) -> dict[str, Any] | None:
         rows = self._query("SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
@@ -333,7 +403,8 @@ class LiveLedger:
             "INSERT INTO live_daily_snapshots_v1 (account_scope,business_date,observation_sha256,cash,unsettled_net,"
             "positions_value,nav,net_external_flow,return_index,peak_return_index,drawdown,marks_json,payload_sha256,"
             "created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COALESCE(SUM(amount),0) "
-            "FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>?)=? "
+            "FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+            "AND kind IN ('deposit','withdrawal'))=? "
             "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>?) "
             "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
             "ORDER BY business_date DESC LIMIT 1) IS ? "

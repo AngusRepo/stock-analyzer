@@ -216,7 +216,7 @@ class FakeGateway:
         self.calls: list[dict[str, Any]] = []
         self.fail_call = fail_call
 
-    def assert_live_submission_allowed(self):
+    def assert_live_submission_allowed(self, *, side: str | None = None, trading_date: str | None = None):
         return None
 
     def submit_leg(self, **kwargs: Any) -> str:
@@ -348,7 +348,7 @@ def test_paper_return_between_legs_preserves_board_ack_and_blocks_odd_leg(tmp_pa
 
 def test_paper_return_blocks_before_broker_truth_and_intent_reservation(tmp_path: Path) -> None:
     class Paused(FakeGateway):
-        def assert_live_submission_allowed(self):
+        def assert_live_submission_allowed(self, *, side: str | None = None, trading_date: str | None = None):
             raise LiveSubmissionBlocked("live_submission_paused_by_paper_return")
 
         def revalidate_broker_truth(self, **kwargs):
@@ -431,3 +431,58 @@ def test_live_submit_fails_closed_when_quote_max_age_missing_or_exceeds_hard_cap
     assert res_cap["status"] == "blocked"
     assert "execution_quote_max_age_invalid" in res_cap["blocked_reasons"]
     assert gateway.calls == []
+
+
+def test_e2e_expiry_during_gateway_control_read_blocks_before_place_order(tmp_path: Path) -> None:
+    """End-to-end expiry test: run_finlab_live_submit -> PersistentFinlabExecutionGateway.submit_leg
+    blocks before _place_direct when the clock crosses expires_at during gateway control read."""
+    from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
+
+    env = _ready_env(tmp_path / "cert.pfx")
+    repo = MemoryRepository()
+    clock = {"now": TEST_NOW}
+    control_reads = {"count": 0}
+
+    class SlowControlOnLegSubmit:
+        def closed_reason(self):
+            control_reads["count"] += 1
+            if control_reads["count"] >= 2:
+                # Advance past packet expires_at (TEST_NOW + 5s) during gateway.submit_leg's read.
+                clock["now"] = TEST_NOW + timedelta(seconds=6)
+            return None
+
+    gateway = PersistentFinlabExecutionGateway(
+        repo,  # type: ignore[arg-type]
+        env=env,
+        submission_control=SlowControlOnLegSubmit(),
+        now=lambda: clock["now"],
+    )
+    gateway._started = True
+    gateway._connected = True
+    placed: list[dict[str, Any]] = []
+    gateway._place_direct = lambda **kwargs: placed.append(kwargs) or "should-not-place"  # type: ignore[method-assign]
+    gateway.health = lambda: {"healthy": True, "unhealthy_reason": None}  # type: ignore[method-assign]
+    gateway._trade_cache_degraded = lambda: False  # type: ignore[method-assign]
+    gateway.revalidate_broker_truth = lambda *, symbol: {  # type: ignore[method-assign]
+        "status": "ready",
+        "available_cash": 2_000_000,
+        "position_shares": 5000,
+        "account_match": True,
+    }
+
+    packet = _packet()
+    result = run_finlab_live_submit(
+        packet=packet,
+        signature=sign_packet(packet, env["LIVE_EXECUTION_HMAC_SECRET"]),
+        allow_live_submit=True,
+        env=env,
+        repository=repo,
+        gateway=gateway,
+        risk_loader=lambda: _risk(),
+        snapshot_revalidator=lambda _: {"errors": [], "observations": {}},
+        now=lambda: clock["now"],
+    )
+    assert result["status"] == "blocked"
+    assert result["reason"] == "execution_packet_expired_before_place_order"
+    assert placed == [], "0 orders must reach broker when packet expires during gateway control read"
+    assert control_reads["count"] == 2

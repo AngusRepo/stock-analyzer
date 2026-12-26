@@ -97,10 +97,16 @@ def test_resume_needs_matching_scope_expiry_and_gate_receipt_then_pause_closes_a
         _resume(control, request_id="resume-2")
     paused = control.pause(request_id="pause-1", actor="admin:wei", reason="return to paper")
     assert paused["status"] == PAUSED and paused["existing_orders_and_positions"] == "preserved"
-    # One-click pause is idempotent: no new row while already paused.
-    again = control.pause(request_id="pause-2", actor="admin:wei", reason="second click")
-    assert again["receipt"] == paused["receipt"]
+    # Replaying the exact same request_id is idempotent (no new row).
+    replay = control.pause(request_id="pause-1", actor="admin:wei", reason="return to paper")
+    assert replay["receipt"] == paused["receipt"]
     assert conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == 3
+    # Clicking stop again with a new request_id while already paused writes a new pause row.
+    again = control.pause(request_id="pause-2", actor="admin:wei", reason="second click")
+    assert again["status"] == PAUSED and again["receipt"]["action"] == "pause"
+    assert again["receipt"]["sequence"] == 4
+    assert again["receipt"]["previous_sha256"] == paused["receipt"]["sha256"]
+    assert conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == 4
     with pytest.raises(SubmissionControlConflict, match="reused"):
         _resume(control, request_id="pause-1")
 
@@ -222,9 +228,17 @@ def test_tampered_empty_or_unreadable_chain_fails_closed():
         broken.pause(request_id="p", actor="a", reason="r")
 
 
-def _submit(gateway, side="buy"):
-    return gateway.submit_leg(symbol="4953", side=side, quantity=209, price=142,
-                              odd_lot=True, exchange="TSE", client_tag="ABC123")
+def _submit(gateway, side="buy", *, expires_at=None):
+    return gateway.submit_leg(
+        symbol="4953",
+        side=side,
+        quantity=209,
+        price=142,
+        odd_lot=True,
+        exchange="TSE",
+        client_tag="ABC123",
+        expires_at=expires_at if expires_at is not None else datetime(2099, 1, 1, tzinfo=timezone.utc),
+    )
 
 
 def test_gateway_blocks_every_side_while_paused_without_broker_login():
@@ -444,6 +458,7 @@ def test_wei_aq_unreadable_control_emits_discord_alert_no_account_or_amount_and_
     gateway._place_direct = lambda **kwargs: placed.append(kwargs) or "never"
 
     # 1) First unreadable block on a buy order -> 0 orders sent, 1 alert emitted.
+    future_exp = clock["now"] + timedelta(minutes=30)
     with pytest.raises(LiveSubmissionBlocked, match="live_submission_control_unavailable"):
         gateway.submit_leg(
             symbol="2330",
@@ -453,6 +468,7 @@ def test_wei_aq_unreadable_control_emits_discord_alert_no_account_or_amount_and_
             odd_lot=True,
             exchange="TSE",
             client_tag="ABC123",
+            expires_at=future_exp,
             trading_date="2026-12-25",
         )
     assert placed == []
@@ -466,21 +482,22 @@ def test_wei_aq_unreadable_control_emits_discord_alert_no_account_or_amount_and_
     for forbidden in ("SECRET-ACCT-99887766", "live:sinopac:", "142.5", "209", "29782", "$", "2330"):
         assert forbidden not in serialized, f"alert must not leak {forbidden!r}"
 
-    # 2) Repeat within 10 minutes (same trading day, same reason) -> still 0 orders, NO 2nd alert.
+    # 2) Same-side repeat within 10 minutes -> still 0 orders, NO 2nd alert (accumulated).
     clock["now"] = clock["now"] + timedelta(minutes=9, seconds=59)
     with pytest.raises(LiveSubmissionBlocked, match="live_submission_control_unavailable"):
         gateway.submit_leg(
             symbol="2330",
-            side="sell",
+            side="buy",
             quantity=100,
             price=142.5,
             odd_lot=True,
             exchange="TSE",
             client_tag="DEF456",
+            expires_at=future_exp,
             trading_date="2026-12-25",
         )
     assert placed == []
-    assert len(alerts) == 1, "same trading day + same reason within 10 minutes must dedupe"
+    assert len(alerts) == 1, "same trading day + same reason + same side within 10 minutes must dedupe"
 
     # 3) Different reason within 10 minutes on same trading day -> emits a new alert (with batch counts).
     assert control.notify_blocked_if_unreadable(
@@ -493,22 +510,23 @@ def test_wei_aq_unreadable_control_emits_discord_alert_no_account_or_amount_and_
     assert "買單 `3` 筆" in alerts[1]["embeds"][0]["description"]
     assert "賣單 `2` 筆" in alerts[1]["embeds"][0]["description"]
 
-    # 4) After 10 minutes (>= 600s) for original reason -> emits again.
+    # 4) After 10 minutes (>= 600s) for original reason -> emits again with accumulated buy count (1 suppressed + 1 new = 2).
     clock["now"] = clock["now"] + timedelta(seconds=1)  # total 10m00s since alert #1
     with pytest.raises(LiveSubmissionBlocked, match="live_submission_control_unavailable"):
         gateway.submit_leg(
             symbol="2330",
-            side="sell",
+            side="buy",
             quantity=100,
             price=142.5,
             odd_lot=True,
             exchange="TSE",
             client_tag="GHI789",
+            expires_at=future_exp,
             trading_date="2026-12-25",
         )
     assert len(alerts) == 3
-    assert "買單 `0` 筆" in alerts[2]["embeds"][0]["description"]
-    assert "賣單 `1` 筆" in alerts[2]["embeds"][0]["description"]
+    assert "買單 `2` 筆" in alerts[2]["embeds"][0]["description"]
+    assert "賣單 `0` 筆" in alerts[2]["embeds"][0]["description"]
 
     # 5) Next trading day even 1 minute later -> emits again.
     clock["now"] = clock["now"] + timedelta(minutes=1)
@@ -523,3 +541,176 @@ def test_wei_aq_unreadable_control_emits_discord_alert_no_account_or_amount_and_
     # 6) Normal durable pause does NOT trigger an unreadable-control alert.
     assert control.notify_blocked_if_unreadable("live_submission_paused:paused", buy_count=1, sell_count=0) is False
     assert len(alerts) == 4
+
+
+def _extract_alert_counts(alert: dict) -> tuple[int, int]:
+    import re
+
+    desc = alert["embeds"][0]["description"]
+    buy_m = re.search(r"買單 `(\d+)` 筆", desc)
+    sell_m = re.search(r"賣單 `(\d+)` 筆", desc)
+    assert buy_m and sell_m, desc
+    return int(buy_m.group(1)), int(sell_m.group(1))
+
+
+def test_cr_r2_f2_split_buy_sell_dedup_and_accumulated_counts():
+    """CR r2 F2 reproduction: unreadable control blocks 1 buy, 3 sells, 1 buy, then 10 min later 1 buy
+    -> blocked sells appear immediately and emitted alerts accurately report total 3 buys and 3 sells."""
+    alerts: list[dict] = []
+    clock = {"now": datetime(2026, 12, 26, 1, 10, tzinfo=timezone.utc)}  # 09:10 TW
+
+    def failing_query(sql, params, timeout, *, max_attempts=None):
+        raise RuntimeError("d1 unavailable")
+
+    control = D1SubmissionControl(
+        query=failing_query,
+        execute=lambda *a, **k: {},
+        env=_approval_env(),
+        now=lambda: clock["now"],
+        alert_sender=alerts.append,
+    )
+    gateway = PersistentFinlabExecutionGateway(
+        Repository(),
+        env=_env(),
+        submission_control=control,
+        now=lambda: clock["now"],
+    )
+    future_exp = clock["now"] + timedelta(hours=1)
+
+    def block(side: str, tag: str) -> None:
+        with pytest.raises(LiveSubmissionBlocked, match="live_submission_control_unavailable"):
+            gateway.submit_leg(
+                symbol="2330",
+                side=side,
+                quantity=100,
+                price=142.0,
+                odd_lot=True,
+                exchange="TSE",
+                client_tag=tag,
+                expires_at=future_exp,
+                trading_date="2026-12-26",
+            )
+
+    # 1 buy -> emits immediately (alert #1: 1 buy, 0 sell)
+    block("buy", "BUY001")
+    assert len(alerts) == 1
+    assert _extract_alert_counts(alerts[0]) == (1, 0)
+
+    # 3 sells right after (<10m) -> first sell MUST emit immediately (not suppressed by buy window!)
+    clock["now"] += timedelta(seconds=5)
+    block("sell", "SEL001")
+    assert len(alerts) == 2, "first blocked sell must emit immediately despite recent buy alert"
+    assert _extract_alert_counts(alerts[1]) == (0, 1)
+
+    clock["now"] += timedelta(seconds=5)
+    block("sell", "SEL002")
+    clock["now"] += timedelta(seconds=5)
+    block("sell", "SEL003")
+    assert len(alerts) == 2, "subsequent sells within 10m dedup window accumulate"
+
+    # 1 more buy within 10m -> suppressed and accumulated
+    clock["now"] += timedelta(seconds=5)
+    block("buy", "BUY002")
+    assert len(alerts) == 2
+
+    # 10 minutes after first buy -> 1 buy arrives, emits accumulated suppressed buys & sells
+    clock["now"] = datetime(2026, 12, 26, 1, 20, tzinfo=timezone.utc)
+    block("buy", "BUY003")
+    assert len(alerts) == 3
+    assert _extract_alert_counts(alerts[2]) == (2, 2)
+
+    total_buys = sum(_extract_alert_counts(a)[0] for a in alerts)
+    total_sells = sum(_extract_alert_counts(a)[1] for a in alerts)
+    assert (total_buys, total_sells) == (3, 3)
+
+
+def test_cr_r2_f2_failed_send_and_unset_webhook_preserve_counts_and_log_error(caplog):
+    """CR r2 F2: send failure preserves accumulated counts (no reset to 0) and logs logger.error without secrets."""
+    clock = {"now": datetime(2026, 12, 26, 1, 10, tzinfo=timezone.utc)}
+    emitted: list[dict] = []
+    should_fail = {"flag": True}
+
+    def flaky_sender(payload: dict) -> bool:
+        if should_fail["flag"]:
+            return False
+        emitted.append(payload)
+        return True
+
+    control = D1SubmissionControl(
+        query=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("d1 down")),
+        execute=lambda *a, **k: {},
+        env={**_approval_env(), "SHIOAJI_ACCOUNT_ID": "SECRET-99999"},
+        now=lambda: clock["now"],
+        alert_sender=flaky_sender,
+    )
+
+    with caplog.at_level("ERROR", logger="services.execution_submission_control"):
+        assert control.notify_blocked_if_unreadable(
+            "live_submission_paused:live_submission_control_unavailable",
+            side="buy",
+            trading_date="2026-12-26",
+        ) is False
+        assert control.notify_blocked_if_unreadable(
+            "live_submission_paused:live_submission_control_unavailable",
+            side="sell",
+            trading_date="2026-12-26",
+        ) is False
+    error_lines = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(error_lines) >= 2
+    assert all("SECRET-99999" not in line for line in error_lines)
+
+    # Next attempt succeeds and reports BOTH previously failed counts plus the new one.
+    should_fail["flag"] = False
+    assert control.notify_blocked_if_unreadable(
+        "live_submission_paused:live_submission_control_unavailable",
+        side="buy",
+        trading_date="2026-12-26",
+    ) is True
+    assert len(emitted) == 1
+    assert _extract_alert_counts(emitted[0]) == (2, 1)
+
+    # Unset DISCORD_WEBHOOK_URL writes at least one logger.error line without leaking secrets.
+    caplog.clear()
+    no_webhook = D1SubmissionControl(
+        query=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("d1 down")),
+        execute=lambda *a, **k: {},
+        env={**_approval_env(), "DISCORD_WEBHOOK_URL": "", "SHIOAJI_ACCOUNT_ID": "SECRET-99999"},
+        now=lambda: clock["now"],
+    )
+    with caplog.at_level("ERROR", logger="services.execution_submission_control"):
+        assert no_webhook.notify_blocked_if_unreadable(
+            "live_submission_paused:live_submission_control_unavailable",
+            side="buy",
+            trading_date="2026-12-26",
+        ) is False
+    unset_errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any("DISCORD_WEBHOOK_URL" in line for line in unset_errors)
+    assert all("SECRET-99999" not in line for line in unset_errors)
+
+
+def test_submit_leg_requires_valid_expires_at():
+    """submit_leg requires expires_at and rejects invalid/naive values before placing an order."""
+    control, _, _ = _control()
+    _resume(control)
+    gateway = PersistentFinlabExecutionGateway(Repository(), env=_env(), submission_control=control, now=lambda: NOW)
+    gateway._started, gateway._connected = True, True
+    gateway.health = lambda: {"healthy": True, "unhealthy_reason": None}
+    gateway._trade_cache_degraded = lambda: False
+    gateway._place_direct = lambda **kwargs: pytest.fail("must not place order without valid expires_at")
+
+    with pytest.raises(TypeError):
+        gateway.submit_leg(  # type: ignore[call-arg]
+            symbol="4953", side="buy", quantity=100, price=142, odd_lot=True, exchange="TSE", client_tag="ABC123"
+        )
+    for bad in ("", "not-a-timestamp", datetime(2099, 1, 1)):  # naive datetime has no tzinfo
+        with pytest.raises(LiveSubmissionBlocked, match="execution_packet_expired_before_place_order"):
+            gateway.submit_leg(
+                symbol="4953",
+                side="buy",
+                quantity=100,
+                price=142,
+                odd_lot=True,
+                exchange="TSE",
+                client_tag="ABC123",
+                expires_at=bad,
+            )

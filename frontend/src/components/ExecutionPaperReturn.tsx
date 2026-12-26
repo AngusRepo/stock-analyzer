@@ -9,6 +9,7 @@ export type ExecutionSubmissionState = {
 }
 
 export const EXECUTION_SUBMISSION_STATE_QUERY_KEY = ['execution', 'submission-state'] as const
+export const STOP_CONFIRMED_NOTICE = '已停止新 Live 買單與賣單；已送出的委託持續對帳。'
 // F1: poll every 20s (within 15-30s) and refetch on window focus so stale "已停止" never hides an active resume.
 export const EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS = {
   queryKey: EXECUTION_SUBMISSION_STATE_QUERY_KEY,
@@ -71,6 +72,10 @@ export function ExecutionPaperReturnBody({
           ? '實盤送單中'
           : '狀態待確認'
 
+  // Never display the stop-confirmed success banner when current state is no longer a confirmed durable pause
+  // (for example after fresh state reports "實盤送單中" or read failure).
+  const visibleNotice = notice === STOP_CONFIRMED_NOTICE && !confirmed ? '' : notice
+
   return (
     <div className="mt-3 rounded-lg border border-amber-400/30 p-3 text-sm">
       <p data-testid="execution-submission-status">Live 委託控制：{statusLabel}</p>
@@ -98,7 +103,7 @@ export function ExecutionPaperReturnBody({
           重新讀取狀態
         </button>
       </div>
-      {notice && <p role="status" className="mt-2 text-xs">{notice}</p>}
+      {visibleNotice && <p role="status" className="mt-2 text-xs">{visibleNotice}</p>}
     </div>
   )
 }
@@ -110,7 +115,10 @@ export function ExecutionPaperReturn() {
     ...EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS,
     queryFn: async () => {
       const { apiGet } = await import('@/lib/apiClient')
-      return apiGet<ExecutionSubmissionState>('/admin/execution/submission-state')
+      const fresh = await apiGet<ExecutionSubmissionState>('/admin/execution/submission-state')
+      // Clear any prior stop-confirmed banner whenever fresh submission-state is loaded.
+      setNotice('')
+      return fresh
     },
   })
   const stop = useMutation({
@@ -122,7 +130,7 @@ export function ExecutionPaperReturn() {
     onSuccess: (result) => {
       if (result.status === 'live_submission_paused' && result.receipt?.action === 'pause' && result.receipt.sha256) {
         cache.setQueryData(EXECUTION_SUBMISSION_STATE_QUERY_KEY, { ...result, durable_pause: true })
-        setNotice('已停止新 Live 買單與賣單；已送出的委託持續對帳。')
+        setNotice(STOP_CONFIRMED_NOTICE)
       } else setNotice('停止尚未確認，請重新讀取狀態。')
     },
     onError: () => setNotice('停止尚未確認，請重新讀取狀態。'),

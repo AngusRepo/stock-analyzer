@@ -15,7 +15,12 @@ from services.finlab_execution_preview_service import run_finlab_execution_previ
 from services.finlab_live_submit_service import run_finlab_live_submit
 from services.execution_gateway_shadow_relay import relay_execution_shadow
 from services.execution_gateway_live_relay import relay_execution_live_submit, relay_execution_live_status
-from services.execution_submission_control import D1SubmissionControl, SubmissionControlConflict
+from services.execution_submission_control import (
+    D1SubmissionControl,
+    SubmissionControlConflict,
+    UI_STATUS_MAX_ATTEMPTS,
+    UI_STATUS_READ_TIMEOUT_SECONDS,
+)
 from services.finlab_production_simulated_loop import (
     build_execution_loop_plan as build_production_simulated_loop_plan,
     run_production_simulated_execution_loop,
@@ -1205,7 +1210,10 @@ def resume_live(body: Any) -> dict:
 
 @router.get("/execution/submission-state")
 def submission_state_route() -> dict:
-    return D1SubmissionControl().state()
+    return D1SubmissionControl().state(
+        timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+        max_attempts=UI_STATUS_MAX_ATTEMPTS,
+    )
 
 
 @router.get("/execution/live-intents/{idempotency_key}")

@@ -8,6 +8,7 @@ import {
   EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS,
   ExecutionPaperReturn,
   ExecutionPaperReturnBody,
+  STOP_CONFIRMED_NOTICE,
   type ExecutionSubmissionState,
 } from './ExecutionPaperReturn'
 
@@ -137,4 +138,39 @@ test('F1: query options enforce 15-30s polling and refetchOnWindowFocus=true', (
     `refetchInterval must be within 15-30s, got ${EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS.refetchInterval}`,
   )
   assert.equal(EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS.refetchOnWindowFocus, true)
+})
+
+test('CR r2: stop-confirmed banner never conflicts with 實盤送單中 or read failure', () => {
+  const openState: ExecutionSubmissionState = {
+    status: 'live_submission_open',
+    reason: null,
+    durable_pause: false,
+    receipt: { action: 'resume', sha256: 'b'.repeat(64) },
+  }
+  const htmlOpen = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={openState}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-26T01:05:12.000Z')}
+      isSubmitting={false}
+      notice={STOP_CONFIRMED_NOTICE}
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(htmlOpen.includes('Live 委託控制：實盤送單中'))
+  assert.ok(!htmlOpen.includes('已停止新 Live 買單與賣單'), 'must not display stop-confirmed banner while 實盤送單中')
+
+  const htmlPaused = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={STALE_PAUSED}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-26T01:05:12.000Z')}
+      isSubmitting={false}
+      notice={STOP_CONFIRMED_NOTICE}
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(htmlPaused.includes('已停止新 Live 買單與賣單'), 'still displays stop-confirmed banner when durably paused')
 })

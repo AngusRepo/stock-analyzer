@@ -11,15 +11,15 @@
     "shioaji-research",
     "worker/scripts"
   ],
-  "table_count": 41,
+  "table_count": 42,
   "summary": {
-    "static_writes_total": 141,
-    "static_writes_domain_db": 140,
+    "static_writes_total": 142,
+    "static_writes_domain_db": 141,
     "static_files_domain_db": 36,
     "dynamic_writes_total": 74,
     "dynamic_writes_domain_db": 5,
     "dynamic_unresolved_count": 0,
-    "written_domain_tables_count": 40,
+    "written_domain_tables_count": 41,
     "unwritten_domain_tables_count": 1,
     "retention_write_sites_count": 3,
     "multi_row_idless_rowid_alias_count": 3
@@ -29,7 +29,7 @@
     "insert_select": 9,
     "json_funcs": 23,
     "multi_row_values": 1,
-    "on_conflict": 30,
+    "on_conflict": 31,
     "returning": 4,
     "rowid_predicate": 1,
     "scalar_max_min_ifnull": 4,
@@ -64,6 +64,7 @@
     "paper_kelly_calibration_runs_v1",
     "paper_or_range_v1",
     "paper_order_intents",
+    "paper_order_sizing_v1",
     "paper_orders",
     "paper_p5_rearms_v1",
     "paper_positions",
@@ -1340,7 +1341,30 @@
     },
     {
       "file": "worker/src/lib/paperEntryTasks.ts",
-      "line": 3186,
+      "line": 492,
+      "verb": "INSERT INTO",
+      "table": "paper_order_sizing_v1",
+      "context": "W1+P",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/paperEntryTasks.ts",
+      "line": 3190,
       "verb": "INSERT INTO",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1365,7 +1389,7 @@
     },
     {
       "file": "worker/src/lib/paperEntryTasks.ts",
-      "line": 3222,
+      "line": 3226,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1388,7 +1412,7 @@
     },
     {
       "file": "worker/src/lib/paperEntryTasks.ts",
-      "line": 3343,
+      "line": 3347,
       "verb": "INSERT INTO",
       "table": "paper_settlements",
       "context": "W1+P",
@@ -1409,7 +1433,7 @@
     },
     {
       "file": "worker/src/lib/paperEntryTasks.ts",
-      "line": 3416,
+      "line": 3420,
       "verb": "INSERT INTO",
       "table": "decision_logs",
       "context": "W1+P",
@@ -5055,6 +5079,7 @@
         "paper_kelly_calibration_runs_v1",
         "paper_or_range_v1",
         "paper_order_intents",
+        "paper_order_sizing_v1",
         "paper_orders",
         "paper_p5_rearms_v1",
         "paper_positions",
@@ -5155,6 +5180,7 @@
         "paper_kelly_calibration_runs_v1",
         "paper_or_range_v1",
         "paper_order_intents",
+        "paper_order_sizing_v1",
         "paper_orders",
         "paper_positions",
         "paper_rotation_outcomes_v1",
@@ -5367,6 +5393,7 @@
       "paper_decision_attribution": "id",
       "paper_execution_events": "id",
       "paper_kelly_calibration_head_v1": "singleton_id",
+      "paper_order_sizing_v1": "order_id",
       "paper_orders": "id",
       "paper_p5_rearms_v1": "id",
       "paper_positions": "id",

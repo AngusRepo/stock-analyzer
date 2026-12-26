@@ -25,8 +25,8 @@
   },
   "totals": {
     "domains": 7,
-    "total_tables": 360,
-    "single_writer_tables": 183,
+    "total_tables": 361,
+    "single_writer_tables": 184,
     "multi_writer_tables": 125,
     "trigger_only_tables": 1,
     "unwritten_tables": 51
@@ -94,8 +94,8 @@
       "owner_matrix_csv": "scripts/cloudsql/owner_matrix_core.csv"
     },
     "paper": {
-      "total_tables": 41,
-      "single_writer_tables": 35,
+      "total_tables": 42,
+      "single_writer_tables": 36,
       "multi_writer_tables": 4,
       "trigger_only_tables": 0,
       "unwritten_tables": 2,

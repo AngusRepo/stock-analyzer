@@ -289,11 +289,15 @@ def _detach_notice_collector(conn: Any, handler: Callable[[Any], None]) -> None:
             pass
 
 
-def _check_current_user_set_role(cur: Any, target_role: str = "sv_controller") -> tuple[bool, bool]:
-    """Return `(is_superuser, has_set_option)` for CURRENT_USER on `target_role` via pg_auth_members (CR r1 F1)."""
+def _is_current_user_superuser(cur: Any) -> bool:
     cur.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
     srow = cur.fetchone()
-    is_super = bool(srow[0]) if srow else False
+    return bool(srow[0]) if srow else False
+
+
+def _check_current_user_set_role(cur: Any, target_role: str = "sv_controller") -> tuple[bool, bool]:
+    """Return `(is_superuser, has_set_option)` for CURRENT_USER on `target_role` via pg_auth_members (CR r1 F1)."""
+    is_super = _is_current_user_superuser(cur)
     rows = _snapshot_role_memberships(cur, target_role=target_role)
     has_set = any(r["set_option"] for r in rows)
     return is_super, has_set
@@ -303,14 +307,15 @@ def _build_restore_statements(
     diff_entries: Sequence[dict[str, Any]],
     *,
     target_role: str = "sv_controller",
+    include_grantor: bool = True,
 ) -> list[str]:
-    """Build exact SQL statements to revert ONLY the temp-grant diff using each row's actual grantor."""
+    """Build exact SQL statements to revert ONLY the temp-grant diff (optionally with GRANTED BY <grantor>)."""
     q_target = _q_role_ident(target_role)
     stmts: list[str] = []
     for entry in diff_entries:
-        q_grantor = _q_role_ident(str(entry["grantor"]))
+        by_clause = f" GRANTED BY {_q_role_ident(str(entry['grantor']))}" if include_grantor else ""
         if entry["kind"] == "added":
-            stmts.append(f"REVOKE {q_target} FROM CURRENT_USER GRANTED BY {q_grantor}")
+            stmts.append(f"REVOKE {q_target} FROM CURRENT_USER{by_clause}")
         elif entry["kind"] == "modified":
             before = entry["before"]
             after = entry["after"]
@@ -324,10 +329,61 @@ def _build_restore_statements(
                 if b_val == a_val:
                     continue
                 if (not b_val) and a_val:
-                    stmts.append(f"REVOKE {sql_opt} OPTION FOR {q_target} FROM CURRENT_USER GRANTED BY {q_grantor}")
+                    stmts.append(f"REVOKE {sql_opt} OPTION FOR {q_target} FROM CURRENT_USER{by_clause}")
                 else:
-                    stmts.append(f"GRANT {q_target} TO CURRENT_USER WITH {sql_opt} TRUE GRANTED BY {q_grantor}")
+                    stmts.append(f"GRANT {q_target} TO CURRENT_USER WITH {sql_opt} TRUE{by_clause}")
     return stmts
+
+
+def _revert_memberships_atomic(
+    conn: Any,
+    notices: list[dict[str, str]],
+    *,
+    diff_entries: Sequence[dict[str, Any]],
+    expected_rows: Sequence[dict[str, Any]],
+    target_role: str = "sv_controller",
+) -> dict[str, Any]:
+    """Try each REVOKE form in its own transaction; COMMIT only when rows match `expected_rows` exactly.
+
+    1. default_grantor (no GRANTED BY): PG picks the same default grantor it picked for our GRANT
+       (handles Cloud SQL postgres -> cloudsqladmin / cloudsqlsuperuser seamlessly).
+    2. recorded_grantor (GRANTED BY <recorded grantor>): explicit fallback when default grantor differs.
+    """
+    default = _build_restore_statements(diff_entries, target_role=target_role, include_grantor=False)
+    explicit = _build_restore_statements(diff_entries, target_role=target_role, include_grantor=True)
+    expected = [dict(r) for r in expected_rows]
+    attempts: list[dict[str, Any]] = []
+    for form, stmts in (("default_grantor", default), ("recorded_grantor", explicit)):
+        notices.clear()
+        att: dict[str, Any] = {"form": form, "statements": stmts, "sqlstate": None, "warnings": []}
+        ok = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("BEGIN")
+                for stmt in stmts:
+                    cur.execute(stmt)
+                rows = _snapshot_role_memberships(cur, target_role=target_role)
+                att["warnings"] = [
+                    n for n in notices if _is_unexpected_revoke_notice(n.get("severity", ""), n.get("message", ""))
+                ]
+                ok = rows == expected and not att["warnings"]
+                cur.execute("COMMIT" if ok else "ROLLBACK")
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) is None:
+                raise  # connection lost: outcome unknown, caller reports it
+            att["sqlstate"] = str(exc.sqlstate)
+            conn.execute("ROLLBACK")
+        att["ok"] = ok
+        attempts.append(att)
+        if ok:
+            break
+    with conn.cursor() as cur:
+        final_rows = _snapshot_role_memberships(cur, target_role=target_role)
+    return {
+        "ok": bool(attempts and attempts[-1]["ok"]) and final_rows == expected,
+        "attempts": attempts,
+        "rows": final_rows,
+    }
 
 
 def _restore_role_memberships_and_verify(
@@ -337,15 +393,34 @@ def _restore_role_memberships_and_verify(
     grant_diff: Sequence[dict[str, Any]],
     target_role: str = "sv_controller",
 ) -> dict[str, Any]:
-    """Revoke/restore temp role membership using actual grantor(s), capture warnings, and verify row-for-row match."""
-    stmts = _build_restore_statements(grant_diff, target_role=target_role)
+    """Revoke/restore temp role membership atomically, capture warnings/SQLSTATEs, and verify row-for-row match."""
     conn = pg_spec.open_connection(autocommit=True)
     notices, handler = _attach_notice_collector(conn)
+    attempts: list[dict[str, Any]] = []
+    stmts: list[str] = []
     try:
-        with conn.cursor() as cur:
-            for stmt in stmts:
-                cur.execute(stmt)
-            after_revoke_rows = _snapshot_role_memberships(cur, target_role=target_role)
+        res = _revert_memberships_atomic(
+            conn,
+            notices,
+            diff_entries=grant_diff,
+            expected_rows=before_rows,
+            target_role=target_role,
+        )
+        after_revoke_rows = res["rows"]
+        attempts = res["attempts"]
+        stmts = attempts[-1]["statements"] if attempts else []
+        notices[:] = (
+            []
+            if res["ok"]
+            else [
+                *[w for a in attempts for w in a.get("warnings", [])],
+                *[
+                    {"severity": "ERROR", "message": f"{a['form']} sqlstate={a['sqlstate']}"}
+                    for a in attempts
+                    if a.get("sqlstate")
+                ],
+            ]
+        )
     finally:
         _detach_notice_collector(conn, handler)
         try:
@@ -364,6 +439,7 @@ def _restore_role_memberships_and_verify(
         "ok": ok,
         "exact_match": exact_match,
         "statements_executed": stmts,
+        "attempts": attempts,
         "before_rows": before_norm,
         "after_revoke_rows": after_revoke_rows,
         "revoke_warnings": unexpected_warnings,
@@ -396,10 +472,10 @@ def _setup_e2e_schema(
                     exit_code=EXIT_REFUSED,
                 )
             # Card #972 r3: Snapshot ALL pg_auth_members rows for (sv_controller, CURRENT_USER) BEFORE granting.
-            cur.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
-            is_super = bool((cur.fetchone() or [False])[0])
+            is_super = _is_current_user_superuser(cur)
             before_rows = _snapshot_role_memberships(cur, target_role="sv_controller")
             has_set_before = any(r["set_option"] for r in before_rows)
+            preexisting_set_option = (not is_super) and has_set_before
             after_grant_rows = [dict(r) for r in before_rows]
 
             if (not is_super) and (not has_set_before) and allow_temp_set_role_grant:
@@ -460,6 +536,7 @@ def _setup_e2e_schema(
         conn.commit()
         return {
             "granted_temp_set_role": granted_temp_set_role,
+            "preexisting_set_option": preexisting_set_option,
             "before_rows": before_rows,
             "after_grant_rows": after_grant_rows,
             "grant_diff": grant_diff,
@@ -483,15 +560,18 @@ def cmd_cleanup_temp_role(
     execute: bool = False,
     target_role: str = "sv_controller",
 ) -> dict[str, Any]:
-    """Inspect (default dry-run) or revoke (--execute) residual temp `SET ROLE sv_controller` grant (Card #972 r3).
+    """Inspect (default dry-run) or revoke (--execute) residual temp `SET ROLE sv_controller` grant (Card #972 r3/r4).
 
-    Distinguishes expected pre-existing rows (`set_option=false`) from unambiguous e2e residual grants
-    (`set_option=true`, `inherit_option=false`, grantor in CURRENT_USER's own/member roles).
-    Fails closed without modifying DB if ANY row is ambiguous (e.g. `inherit_option=true`, external grantor,
-    or multiple `set_option=true` rows).
+    Classifies rows by option flags only (not grantor, so Cloud SQL `cloudsqladmin` / `cloudsqlsuperuser`
+    grantors are handled cleanly): expected pre-existing rows (`set_option=false`) vs unambiguous e2e
+    residual grants (`set_option=true`, `inherit_option=false`, at most 1 row).
+    Fails closed without modifying DB if ANY row is ambiguous (`inherit_option=true` or multiple `set_option=true`).
+    On `--execute`, tries default-grantor REVOKE first and recorded-grantor REVOKE second, each in its own
+    transaction, committing ONLY on exact row-for-row match with 0 warnings (ROLLBACK otherwise).
     """
     conn = pg_spec.open_connection(autocommit=True)
     notices, handler = _attach_notice_collector(conn)
+    attempts: list[dict[str, Any]] = []
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT current_user")
@@ -506,137 +586,136 @@ def cmd_cleanup_temp_role(
 
             before_rows = _snapshot_role_memberships(cur, target_role=target_role)
 
-            # Roles CURRENT_USER directly is or is a member of (e.g. postgres + cloudsqlsuperuser on Cloud SQL)
-            cur.execute(
-                """
-                WITH RECURSIVE my_roles AS (
-                  SELECT oid, rolname
-                    FROM pg_roles
-                   WHERE rolname = current_user
-                  UNION
-                  SELECT r.oid, r.rolname
-                    FROM pg_auth_members m
-                    JOIN my_roles mr ON m.member = mr.oid
-                    JOIN pg_roles r ON r.oid = m.roleid
+        expected_preexisting: list[dict[str, Any]] = []
+        residual_candidates: list[dict[str, Any]] = []
+        ambiguous_rows: list[dict[str, Any]] = []
+
+        for row in before_rows:
+            if not row["set_option"]:
+                expected_preexisting.append(dict(row))
+                continue
+
+            reasons: list[str] = []
+            if row["inherit_option"]:
+                reasons.append("unexpected_inherit_option_true")
+            if reasons:
+                ambiguous_rows.append({**row, "reasons": reasons})
+                continue
+
+            if (not row["admin_option"]) and (not row["inherit_option"]) and row["set_option"]:
+                residual_candidates.append(
+                    {
+                        "kind": "added",
+                        "grantor": row["grantor"],
+                        "row": dict(row),
+                        "action": "revoke_row",
+                    }
                 )
-                SELECT rolname FROM my_roles
-                """
-            )
-            grantable_roles = {str(r[0]) for r in cur.fetchall()}
-
-            expected_preexisting: list[dict[str, Any]] = []
-            residual_candidates: list[dict[str, Any]] = []
-            ambiguous_rows: list[dict[str, Any]] = []
-
-            for row in before_rows:
-                if not row["set_option"]:
-                    expected_preexisting.append(dict(row))
-                    continue
-
-                reasons: list[str] = []
-                if row["inherit_option"]:
-                    reasons.append("unexpected_inherit_option_true")
-                if row["grantor"] not in grantable_roles:
-                    reasons.append(f"grantor_outside_current_user_roles:{row['grantor']}")
-                if reasons:
-                    ambiguous_rows.append({**row, "reasons": reasons})
-                    continue
-
-                if (not row["admin_option"]) and (not row["inherit_option"]) and row["set_option"]:
-                    residual_candidates.append(
-                        {
-                            "kind": "added",
+            elif row["admin_option"] and (not row["inherit_option"]) and row["set_option"]:
+                residual_candidates.append(
+                    {
+                        "kind": "modified",
+                        "grantor": row["grantor"],
+                        "before": {
                             "grantor": row["grantor"],
-                            "row": dict(row),
-                            "action": "revoke_row",
-                        }
-                    )
-                elif row["admin_option"] and (not row["inherit_option"]) and row["set_option"]:
-                    residual_candidates.append(
-                        {
-                            "kind": "modified",
-                            "grantor": row["grantor"],
-                            "before": {
-                                "grantor": row["grantor"],
-                                "admin_option": True,
-                                "inherit_option": False,
-                                "set_option": False,
-                            },
-                            "after": dict(row),
-                            "row": dict(row),
-                            "action": "revoke_set_option_only",
-                        }
-                    )
-                else:  # pragma: no cover
-                    ambiguous_rows.append({**row, "reasons": ["unclassified_options"]})
-
-            if len(residual_candidates) > 1:
-                for cand in residual_candidates:
-                    ambiguous_rows.append({**cand["row"], "reasons": ["multiple_set_option_rows_ambiguous"]})
-
-            if ambiguous_rows:
-                rec = {
-                    "command": "cleanup-temp-role",
-                    "status": "CLEANUP_AMBIGUOUS",
-                    "executed": False,
-                    "target_role": target_role,
-                    "member_role": current_role,
-                    "before_rows": before_rows,
-                    "expected_preexisting_rows": expected_preexisting,
-                    "ambiguous_rows": ambiguous_rows,
-                    "planned_statements": [],
-                    "checked_at": _utc_now_iso(),
-                }
-                raise E2EMirrorError(
-                    f"CLEANUP_TEMP_ROLE_AMBIGUOUS: refusing to modify pg_auth_members for "
-                    f"({target_role}, {current_role}); rows={_format_membership_rows(before_rows)}",
-                    exit_code=EXIT_REFUSED,
-                    receipt=rec,
+                            "admin_option": True,
+                            "inherit_option": False,
+                            "set_option": False,
+                        },
+                        "after": dict(row),
+                        "row": dict(row),
+                        "action": "revoke_set_option_only",
+                    }
                 )
+            else:  # pragma: no cover
+                ambiguous_rows.append({**row, "reasons": ["unclassified_options"]})
 
-            if not residual_candidates:
-                return {
-                    "command": "cleanup-temp-role",
-                    "status": "CLEANUP_NOOP",
-                    "executed": False,
-                    "target_role": target_role,
-                    "member_role": current_role,
-                    "before_rows": before_rows,
-                    "expected_preexisting_rows": expected_preexisting,
-                    "planned_statements": [],
-                    "after_rows": before_rows,
-                    "revoke_warnings": [],
-                    "checked_at": _utc_now_iso(),
-                }
+        if len(residual_candidates) > 1:
+            for cand in residual_candidates:
+                ambiguous_rows.append({**cand["row"], "reasons": ["multiple_set_option_rows_ambiguous"]})
 
-            target_cand = residual_candidates[0]
-            planned_stmts = _build_restore_statements([target_cand], target_role=target_role)
-            expected_after = list(expected_preexisting)
-            if target_cand["kind"] == "modified":
-                expected_after.append(dict(target_cand["before"]))
-            expected_after.sort(
-                key=lambda r: (r["grantor"], r["admin_option"], r["inherit_option"], r["set_option"])
+        if ambiguous_rows:
+            rec = {
+                "command": "cleanup-temp-role",
+                "status": "CLEANUP_AMBIGUOUS",
+                "executed": False,
+                "target_role": target_role,
+                "member_role": current_role,
+                "before_rows": before_rows,
+                "expected_preexisting_rows": expected_preexisting,
+                "ambiguous_rows": ambiguous_rows,
+                "planned_statements": [],
+                "checked_at": _utc_now_iso(),
+            }
+            raise E2EMirrorError(
+                f"CLEANUP_TEMP_ROLE_AMBIGUOUS: refusing to modify pg_auth_members for "
+                f"({target_role}, {current_role}); rows={_format_membership_rows(before_rows)}",
+                exit_code=EXIT_REFUSED,
+                receipt=rec,
             )
 
-            if not execute:
-                return {
-                    "command": "cleanup-temp-role",
-                    "status": "CLEANUP_DRY_RUN",
-                    "executed": False,
-                    "target_role": target_role,
-                    "member_role": current_role,
-                    "before_rows": before_rows,
-                    "expected_preexisting_rows": expected_preexisting,
-                    "residual_row": target_cand["row"],
-                    "planned_action": target_cand["action"],
-                    "planned_statements": planned_stmts,
-                    "expected_after_rows": expected_after,
-                    "checked_at": _utc_now_iso(),
-                }
+        if not residual_candidates:
+            return {
+                "command": "cleanup-temp-role",
+                "status": "CLEANUP_NOOP",
+                "executed": False,
+                "target_role": target_role,
+                "member_role": current_role,
+                "before_rows": before_rows,
+                "expected_preexisting_rows": expected_preexisting,
+                "planned_statements": [],
+                "after_rows": before_rows,
+                "revoke_warnings": [],
+                "checked_at": _utc_now_iso(),
+            }
 
-            for stmt in planned_stmts:
-                cur.execute(stmt)
-            after_rows = _snapshot_role_memberships(cur, target_role=target_role)
+        target_cand = residual_candidates[0]
+        planned_stmts = _build_restore_statements([target_cand], target_role=target_role)
+        expected_after = list(expected_preexisting)
+        if target_cand["kind"] == "modified":
+            expected_after.append(dict(target_cand["before"]))
+        expected_after.sort(
+            key=lambda r: (r["grantor"], r["admin_option"], r["inherit_option"], r["set_option"])
+        )
+
+        if not execute:
+            return {
+                "command": "cleanup-temp-role",
+                "status": "CLEANUP_DRY_RUN",
+                "executed": False,
+                "target_role": target_role,
+                "member_role": current_role,
+                "before_rows": before_rows,
+                "expected_preexisting_rows": expected_preexisting,
+                "residual_row": target_cand["row"],
+                "planned_action": target_cand["action"],
+                "planned_statements": planned_stmts,
+                "expected_after_rows": expected_after,
+                "checked_at": _utc_now_iso(),
+            }
+
+        res = _revert_memberships_atomic(
+            conn,
+            notices,
+            diff_entries=[target_cand],
+            expected_rows=expected_after,
+            target_role=target_role,
+        )
+        after_rows = res["rows"]
+        attempts = res["attempts"]
+        planned_stmts = attempts[-1]["statements"] if attempts else planned_stmts
+        notices[:] = (
+            []
+            if res["ok"]
+            else [
+                *[w for a in attempts for w in a.get("warnings", [])],
+                *[
+                    {"severity": "ERROR", "message": f"{a['form']} sqlstate={a['sqlstate']}"}
+                    for a in attempts
+                    if a.get("sqlstate")
+                ],
+            ]
+        )
     finally:
         _detach_notice_collector(conn, handler)
         try:
@@ -659,6 +738,7 @@ def cmd_cleanup_temp_role(
             "expected_after_rows": expected_after,
             "after_rows": after_rows,
             "executed_statements": planned_stmts,
+            "attempts": attempts,
             "revoke_warnings": unexpected_warnings,
             "checked_at": _utc_now_iso(),
         }
@@ -682,6 +762,7 @@ def cmd_cleanup_temp_role(
         "cleaned_row": target_cand["row"],
         "action": target_cand["action"],
         "executed_statements": planned_stmts,
+        "attempts": attempts,
         "after_rows": after_rows,
         "revoke_warnings": [],
         "checked_at": _utc_now_iso(),
@@ -764,6 +845,7 @@ def run_e2e_probe(
     temp_set_role_revoked: bool | None = None
     setup_audit: dict[str, Any] = {
         "granted_temp_set_role": False,
+        "preexisting_set_option": False,
         "before_rows": [],
         "after_grant_rows": [],
         "grant_diff": [],
@@ -997,10 +1079,12 @@ def run_e2e_probe(
 
         receipt["temp_role_audit"] = {
             "granted_temp_set_role": granted_temp_set_role,
+            "preexisting_set_option": bool(setup_audit.get("preexisting_set_option", False)),
             "before_rows": setup_audit["before_rows"],
             "after_grant_rows": setup_audit["after_grant_rows"],
             "grant_diff": setup_audit["grant_diff"],
             "after_revoke_rows": revoke_audit["after_revoke_rows"] if revoke_audit is not None else None,
+            "revoke_attempts": revoke_audit["attempts"] if revoke_audit is not None else [],
             "revoke_warnings": revoke_audit["revoke_warnings"] if revoke_audit is not None else [],
         }
         receipt["cleanup"] = {
@@ -1168,6 +1252,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is not None:
         _write_receipt_file(args.out, redacted)
     print(json.dumps(redacted, indent=2, ensure_ascii=False))
+    if (not is_cleanup_cmd) and isinstance(redacted, dict):
+        tra = redacted.get("temp_role_audit")
+        if isinstance(tra, dict) and tra.get("preexisting_set_option"):
+            sys.stderr.write(
+                "WARNING: preexisting SET ROLE sv_controller grant detected (granted_temp_set_role=false); "
+                "run cleanup-temp-role first if residual.\n"
+            )
     return EXIT_OK
 
 

@@ -624,6 +624,10 @@ class TestCard972R3GrantorDiffAndCleanupOffline(unittest.TestCase):
             stmts_added,
             ['REVOKE "sv_controller" FROM CURRENT_USER GRANTED BY "cloudsqlsuperuser"'],
         )
+        stmts_added_default = efm._build_restore_statements(
+            diff_added, target_role="sv_controller", include_grantor=False
+        )
+        self.assertEqual(stmts_added_default, ['REVOKE "sv_controller" FROM CURRENT_USER'])
 
         # Modified pre-existing row (set_option false -> true) -> REVOKE SET OPTION FOR ... (never deletes row!)
         before_mod = [
@@ -650,6 +654,10 @@ class TestCard972R3GrantorDiffAndCleanupOffline(unittest.TestCase):
             stmts_mod,
             ['REVOKE SET OPTION FOR "sv_controller" FROM CURRENT_USER GRANTED BY "cloudsqlsuperuser"'],
         )
+        stmts_mod_default = efm._build_restore_statements(
+            diff_mod, target_role="sv_controller", include_grantor=False
+        )
+        self.assertEqual(stmts_mod_default, ['REVOKE SET OPTION FOR "sv_controller" FROM CURRENT_USER'])
 
     def test_unexpected_revoke_notice_detection(self) -> None:
         self.assertTrue(

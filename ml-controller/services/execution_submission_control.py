@@ -1025,17 +1025,23 @@ class D1SubmissionControl:
         side: str | None = None,
         *,
         trading_date: str | None = None,
+        expected_kind: str | None = None,
     ) -> str | None:
         """Pure fail-closed admission check with ZERO network I/O (CR r2 F1).
 
         During trial wind-down (after end_date) or degraded sell-only (Wei 12/25 & 12/26 AQ),
         sells remain allowed while buys fail closed. Callers emit degraded alerts strictly AFTER
-        order submission finishes.
+        order submission finishes. When ``expected_kind`` ('formal' or 'trial') is given, a stale
+        resume row of the other authorization kind is refused for both buys and sells.
         """
         _ = trading_date  # accepted for signature compatibility; pure check performs no alert I/O
         state = self.state(fast_fail=True)
         if state["status"] != OPEN:
             return f"live_submission_paused:{state['reason']}"
+        if expected_kind is not None:
+            actual_kind = str(state.get("authorization_kind") or "").strip() or "formal"
+            if actual_kind != expected_kind:
+                return "live_submission_paused:live_trial_formal_authorization_mismatch"
         phase = state.get("trial_phase")
         lowered_side = str(side or "").lower()
         if phase == "expired_sell_only" and lowered_side != "sell":
@@ -1045,9 +1051,15 @@ class D1SubmissionControl:
             return f"live_submission_paused:{degraded}"
         return None
 
-    def closed_reason(self, *, side: str | None = None, trading_date: str | None = None) -> str | None:
+    def closed_reason(
+        self,
+        *,
+        side: str | None = None,
+        trading_date: str | None = None,
+        expected_kind: str | None = None,
+    ) -> str | None:
         """None only when new Live orders may be submitted (strict 1-attempt, 1-2s cap)."""
-        return self.closed_reason_for_side(side, trading_date=trading_date)
+        return self.closed_reason_for_side(side, trading_date=trading_date, expected_kind=expected_kind)
 
     def notify_trial_degraded_sell(
         self,

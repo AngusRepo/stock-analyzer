@@ -530,40 +530,6 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     throw new Error('intraday_execution_lease_lost_after_precheck')
   }
 
-  const baseCb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
-  // board#802 (v1.3 R0b, CR F2): isolate pollIntradayStopLoss errors so new-buy evaluation still runs
-  // for this minute (never swallow global lease_lost or paper_execution_scope errors).
-  const { ExitPreconditionUnreadableError } = await import('./paperExitTasks')
-  let holdingPoll: Awaited<ReturnType<typeof pollIntradayStopLoss>>
-  try {
-    holdingPoll = await pollIntradayStopLoss(env, baseCb, executionRouting, {
-      routingError: executionRoutingError,
-    })
-  } catch (error) {
-    // F3 (Card #953 CR r3): Never swallow unreadable holdings/prices/sell-order preconditions
-    // into board#802 catch — halt both sells AND new buys immediately!
-    if (
-      error instanceof ExitPreconditionUnreadableError ||
-      error instanceof DomainRoutingConfigError ||
-      error instanceof PgTransportUnavailableError ||
-      error instanceof PgExecutionError
-    ) {
-      throw error
-    }
-    const msg = error instanceof Error ? error.message : String(error)
-    if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
-    console.error(`[Intraday] pollIntradayStopLoss failed (continuing to new-buy evaluation): ${msg}`)
-    await recordPaperExecutionEvent(env, {
-      tradeDate: today,
-      side: 'sell',
-      eventType: 'paper_order',
-      status: 'error',
-      reason: 'poll_intraday_stop_loss_failed',
-      detail: { stage: 'poll_intraday_stop_loss', error: msg },
-      source: 'run_intraday_check',
-    }).catch(() => {})
-    holdingPoll = { status: 'error', positions: 0, quoted: 0, missing_symbols: [] } as any
-  }
   const cancelUnfilledPendingBuysBeforeClose = async (): Promise<void> => {
     const pendingSnapshot = await withD1ReadRetry(
       'close_pending_snapshot',
@@ -586,6 +552,49 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         { stage: 'intraday_close', reason: 'rod_cancelled' },
       )
     }
+  }
+  const baseCb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
+  // board#802 (v1.3 R0b, CR F2): isolate pollIntradayStopLoss errors so new-buy evaluation still runs
+  // for this minute (never swallow global lease_lost or paper_execution_scope errors).
+  const { ExitPreconditionUnreadableError } = await import('./paperExitTasks')
+  let holdingPoll: Awaited<ReturnType<typeof pollIntradayStopLoss>>
+  try {
+    holdingPoll = await pollIntradayStopLoss(env, baseCb, executionRouting, {
+      routingError: executionRoutingError,
+    })
+  } catch (error) {
+    // F3 (Card #953 CR r3) + CR r5 Polish #1: Never swallow unreadable holdings/broker-quote preconditions
+    // into board#802 catch — halt both sells AND new buys immediately, while still cancelling unfilled
+    // pending buys after 13:21/13:25 before rethrowing!
+    if (
+      error instanceof ExitPreconditionUnreadableError ||
+      error instanceof DomainRoutingConfigError ||
+      error instanceof PgTransportUnavailableError ||
+      error instanceof PgExecutionError
+    ) {
+      if (twHour === 13 && twMin >= (paperSwingOwner ? 21 : 25)) {
+        await cancelUnfilledPendingBuysBeforeClose().catch((cancelErr) => {
+          console.error(
+            '[Intraday/F8] 13:25 cancel unfilled pending buys failed:',
+            cancelErr instanceof Error ? cancelErr.message : String(cancelErr),
+          )
+        })
+      }
+      throw error
+    }
+    const msg = error instanceof Error ? error.message : String(error)
+    if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
+    console.error(`[Intraday] pollIntradayStopLoss failed (continuing to new-buy evaluation): ${msg}`)
+    await recordPaperExecutionEvent(env, {
+      tradeDate: today,
+      side: 'sell',
+      eventType: 'paper_order',
+      status: 'error',
+      reason: 'poll_intraday_stop_loss_failed',
+      detail: { stage: 'poll_intraday_stop_loss', error: msg },
+      source: 'run_intraday_check',
+    }).catch(() => {})
+    holdingPoll = { status: 'error', positions: 0, quoted: 0, missing_symbols: [] } as any
   }
   // F8 (Wei 12/25 AQ「買停，賣照常」): sell phase finished above.
   // Suggestion 4: still cancel unfilled pending buys at 13:25 before throwing!

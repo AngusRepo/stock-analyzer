@@ -479,7 +479,17 @@ test('F4 (CR r3): 3 same-day production failures without idempotencyKey backfill
 function buildRealFlowFixture(opts?: {
   nowIso?: string
   routingMode?: 'd1_only' | 'missing' | 'kv_error' | 'pg_unreachable' | 'audit_d1_fail' | 'audit_d1_transient_once'
-  quoteMode?: 'stop_loss_and_buy' | 'tp2_exit_and_buy' | 'derisk_only_above_stop' | 'zero_quotes' | 'zero_quotes_once_then_buy'
+  quoteMode?:
+    | 'stop_loss_and_buy'
+    | 'tp2_exit_and_buy'
+    | 'derisk_only_above_stop'
+    | 'zero_quotes'
+    | 'broker_disconnected_always'
+    | 'broker_disconnected_once_then_buy'
+    | 'proxy_disconnected_once_then_buy'
+    | 'holding_stale_depth_buy_ok'
+    | 'holding_simtrade_active_buy_ok'
+    | 'all_simtrade_active'
   discordMode?: 'ok' | 'hang' | 'fail_500_once' | 'always_500'
   deRiskRed?: boolean
   includePendingBuy?: boolean
@@ -664,11 +674,42 @@ function buildRealFlowFixture(opts?: {
     if (quoteMode === 'zero_quotes') {
       return Response.json({ status: 'ok', quotes: {} })
     }
-    if (quoteMode === 'zero_quotes_once_then_buy' && (url.includes('/quotes') || url.includes('/orderbook'))) {
-      quoteCalls += 1
-      // First batch (pollIntradayStopLoss board_lot + odd_lot) returns empty quotes; later calls succeed!
-      if (quoteCalls <= 2) {
-        return Response.json({ status: 'ok', quotes: {} })
+    if (quoteMode === 'broker_disconnected_always' && (url.includes('/quotes') || url.includes('/orderbook') || url.includes('/snapshot'))) {
+      throw new Error('ECONNREFUSED_broker_proxy_down')
+    }
+    if (quoteMode === 'broker_disconnected_once_then_buy' && (url.includes('/quotes') || url.includes('/orderbook') || url.includes('/snapshot'))) {
+      const bodyStr = String(init?.body ?? '')
+      if (url.includes('2330') || bodyStr.includes('2330')) {
+        quoteCalls += 1
+        // All 4 endpoints of 1 batchGetIntradayOHLC call (/orderbooks, /orderbook/2330, /snapshots, /quotes) fail; later calls succeed!
+        if (quoteCalls <= 4) throw new Error('ECONNREFUSED_broker_proxy_down')
+      }
+    }
+    if (quoteMode === 'proxy_disconnected_once_then_buy' && (url.includes('/quotes') || url.includes('/orderbook') || url.includes('/snapshot'))) {
+      const bodyStr = String(init?.body ?? '')
+      if (url.includes('2330') || bodyStr.includes('2330')) {
+        quoteCalls += 1
+        if (quoteCalls <= 4) {
+          return Response.json({
+            detail: { status: 'proxy_disconnected', errors: { '2330': { status: 'proxy_disconnected', symbol: '2330', lot_type: 'board_lot' } } },
+          }, { status: 503 })
+        }
+      }
+    }
+    if (
+      (quoteMode === 'holding_stale_depth_buy_ok' || quoteMode === 'holding_simtrade_active_buy_ok' || quoteMode === 'all_simtrade_active') &&
+      (url.includes('/quotes') || url.includes('/orderbook') || url.includes('/snapshot'))
+    ) {
+      const bodyStr = String(init?.body ?? '')
+      const isHeld2330 = url.includes('2330') || bodyStr.includes('2330')
+      if (quoteMode === 'all_simtrade_active' || isHeld2330) {
+        const errStatus = quoteMode === 'holding_stale_depth_buy_ok' ? 'stale_depth' : 'simtrade_active'
+        return Response.json({
+          detail: {
+            status: 'empty',
+            errors: { '2330': { status: errStatus, symbol: '2330', lot_type: 'board_lot', simtrade_active: errStatus === 'simtrade_active' } },
+          },
+        }, { status: 503 })
       }
     }
     const time = new Date(Date.now()).toISOString()
@@ -717,7 +758,7 @@ function buildRealFlowFixture(opts?: {
           high: px + 0.5,
           low: px - 0.3,
           close: px,
-          total_volume: 15000,
+          total_volume: 40000,
           buy_price: px,
           sell_price: px,
         },
@@ -954,14 +995,14 @@ test('F2 (CR r4): zero-quote runEODExit writes eod_exit audit row, emits alert, 
     }
   }
 
-  // 2. Intraday zero-quote during pollIntradayStopLoss (then quotes recover!):
-  //    MUST throw ExitPreconditionUnreadableError('prices_unreadable') -> sell=0, buy=0, alert=1!
-  resetDailyAlertDedupeForTests()
-  {
+  // 2. Intraday broker connection failure during pollIntradayStopLoss (batch_fetch_failed & proxy_disconnected,
+  //    then broker recovers!): MUST throw ExitPreconditionUnreadableError('prices_unreadable') -> sell=0, buy=0, alert=1!
+  for (const disconnectMode of ['broker_disconnected_once_then_buy', 'proxy_disconnected_once_then_buy'] as const) {
+    resetDailyAlertDedupeForTests()
     const fx = buildRealFlowFixture({
-      nowIso: '2026-09-14T02:00:00Z',
+      nowIso: '2026-09-14T02:30:00Z', // 10:30 TW
       routingMode: 'd1_only',
-      quoteMode: 'zero_quotes_once_then_buy',
+      quoteMode: disconnectMode,
     })
     fx.enableClock()
     try {
@@ -991,11 +1032,117 @@ test('F2 (CR r4): zero-quote runEODExit writes eod_exit audit row, emits alert, 
       await assert.rejects(
         runIntradayCheck(fx.f.env),
         (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'prices_unreadable',
-        'F2 (CR r4): zero broker quotes in pollIntradayStopLoss MUST halt runIntradayCheck buys with ExitPreconditionUnreadableError(prices_unreadable)',
+        `F1/F2 (CR r5) ${disconnectMode}: broker connection failure in pollIntradayStopLoss MUST halt runIntradayCheck buys`,
       )
       assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
-      const zeroAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: zero broker quotes'))
+      const zeroAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: broker connection unreachable'))
       assert.equal(zeroAlerts.length, 1)
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('F1 (CR r5, Card #462 parity): stale_depth & simtrade_active holdings do NOT halt buys or alert; 09:00:30/13:26 simtrade keeps alert budget intact for 10:30 broker disconnect', async () => {
+  // 1 & 2. Holding stale_depth OR simtrade_active (with prior close) + another buyable stock 2317 -> buy=1, alert=0!
+  for (const mode of ['holding_stale_depth_buy_ok', 'holding_simtrade_active_buy_ok'] as const) {
+    resetDailyAlertDedupeForTests()
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:50:00Z', // 10:50 TW
+      routingMode: 'd1_only',
+      quoteMode: mode,
+    })
+    fx.enableClock()
+    try {
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14',
+        status: 'ready',
+        sourceRecoDate: '2026-09-11',
+        pendingBuys: [
+          {
+            symbol: '2317',
+            name: 'HonHai',
+            signal: 'BUY',
+            confidence: 0.85,
+            ml_entry_price: 50,
+            ml_stop_loss: 46,
+            ml_target1: 55,
+            ml_target2: 60,
+            reason: 'fixture_buy',
+            watch_points: [],
+            debate_verdict: 'APPROVE',
+            risk_pct: 0.015,
+            kelly_pct: null,
+          },
+        ],
+      })
+      await runIntradayCheck(fx.f.env)
+      const counts = fx.orderCounts()
+      assert.equal(counts.buys, 1, `F1 (${mode}): prior-close fallback must allow buying 2317 (buy=1)`)
+      const haltAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED'))
+      assert.equal(haltAlerts.length, 0, `F1 (${mode}): must NOT emit halt alert`)
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 3. Same day: 09:00:30 & 13:26 all simtrade_active -> NO throw, alert=0;
+  //    then 10:30 actual broker disconnect (without resetting daily dedupe!) -> sell=0, buy=0, alert=1!
+  resetDailyAlertDedupeForTests()
+  for (const iso of ['2026-09-14T01:00:30Z', '2026-09-14T05:26:00Z']) {
+    const fx = buildRealFlowFixture({
+      nowIso: iso,
+      routingMode: 'd1_only',
+      quoteMode: 'all_simtrade_active',
+    })
+    fx.enableClock()
+    try {
+      const res = await runIntradayCheck(fx.f.env)
+      assert.equal(res.status, 'partial')
+      const haltAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED'))
+      assert.equal(haltAlerts.length, 0, `F1 (${iso} simtrade_active): must NOT throw or consume daily alert budget`)
+    } finally {
+      fx.cleanup()
+    }
+  }
+  {
+    // Same day 10:30 TW: real broker connection failure (NO resetDailyAlertDedupeForTests()!) -> alert=1!
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:30:00Z',
+      routingMode: 'd1_only',
+      quoteMode: 'broker_disconnected_once_then_buy',
+    })
+    fx.enableClock()
+    try {
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14',
+        status: 'ready',
+        sourceRecoDate: '2026-09-11',
+        pendingBuys: [
+          {
+            symbol: '2317',
+            name: 'HonHai',
+            signal: 'BUY',
+            confidence: 0.85,
+            ml_entry_price: 50,
+            ml_stop_loss: 46,
+            ml_target1: 55,
+            ml_target2: 60,
+            reason: 'fixture_buy',
+            watch_points: [],
+            debate_verdict: 'APPROVE',
+            risk_pct: 0.015,
+            kelly_pct: null,
+          },
+        ],
+      })
+      await assert.rejects(
+        runIntradayCheck(fx.f.env),
+        (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'prices_unreadable',
+      )
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+      const haltAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: broker connection unreachable'))
+      assert.equal(haltAlerts.length, 1, '10:30 broker disconnect must still emit its daily alert because 09:00:30 simtrade did not consume it!')
     } finally {
       fx.cleanup()
     }
@@ -1153,13 +1300,13 @@ test('Supplement + Suggestions 1 & 4: trading:config alert, daily-deduped zero-q
     }
   }
 
-  // 2. Suggestion 1 + F2 (CR r4): pollIntradayStopLoss zero-quote throws ExitPreconditionUnreadableError AND dedupes daily alert (not once per minute)
+  // 2. Suggestion 1 + F1 (CR r5): pollIntradayStopLoss broker connection failure throws ExitPreconditionUnreadableError AND dedupes daily alert (not once per minute)
   resetDailyAlertDedupeForTests()
   {
     const fx = buildRealFlowFixture({
       nowIso: '2026-09-14T02:00:00Z',
       routingMode: 'd1_only',
-      quoteMode: 'zero_quotes',
+      quoteMode: 'broker_disconnected_always',
     })
     fx.enableClock()
     try {
@@ -1171,8 +1318,8 @@ test('Supplement + Suggestions 1 & 4: trading:config alert, daily-deduped zero-q
         pollIntradayStopLoss(fx.f.env),
         (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'prices_unreadable',
       )
-      const zeroAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: zero broker quotes'))
-      assert.equal(zeroAlerts.length, 1, 'pollIntradayStopLoss zero-quote alert must dedupe daily')
+      const zeroAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: broker connection unreachable'))
+      assert.equal(zeroAlerts.length, 1, 'pollIntradayStopLoss broker disconnect alert must dedupe daily')
     } finally {
       fx.cleanup()
     }

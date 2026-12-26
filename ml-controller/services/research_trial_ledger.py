@@ -35,19 +35,22 @@ _PG_APPEND_SQL_BY_TABLE = {
         "INSERT INTO research.research_trial_sources_v1"
         "(receipt_id, run_key, logical_id, payload_json, recorded_at) "
         "SELECT $1, $2, $3, $4, $5 "
-        "WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_sources_v1 WHERE receipt_id = $6)"
+        "WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_sources_v1 WHERE receipt_id = $6) "
+        "ON CONFLICT (receipt_id) DO NOTHING"
     ),
     'research_trial_runs_v1': (
         "INSERT INTO research.research_trial_runs_v1"
         "(receipt_id, run_key, logical_id, payload_json, recorded_at) "
         "SELECT $1, $2, $3, $4, $5 "
-        "WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_runs_v1 WHERE receipt_id = $6)"
+        "WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_runs_v1 WHERE receipt_id = $6) "
+        "ON CONFLICT (receipt_id) DO NOTHING"
     ),
     'research_trial_observations_v1': (
         "INSERT INTO research.research_trial_observations_v1"
         "(receipt_id, run_key, logical_id, payload_json, recorded_at) "
         "SELECT $1, $2, $3, $4, $5 "
-        "WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_observations_v1 WHERE receipt_id = $6)"
+        "WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_observations_v1 WHERE receipt_id = $6) "
+        "ON CONFLICT (receipt_id) DO NOTHING"
     ),
 }
 

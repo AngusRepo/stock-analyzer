@@ -878,18 +878,18 @@ export async function runEODExit(
     throw err
   }
 
+  const eodHoldingsSql =
+    `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
+            initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
+            tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
+            (SELECT note FROM paper_orders po
+              WHERE po.account_id=paper_positions.account_id
+                AND po.symbol=paper_positions.symbol AND po.side='buy'
+              ORDER BY po.id DESC LIMIT 1) AS entry_order_note
+     FROM paper_positions WHERE account_id=? AND shares>0`
   let exitPositions: any[] | null = null
   try {
-    const res = await paperDomainDatabase(env).prepare(
-      `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
-              initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
-              tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
-              (SELECT note FROM paper_orders po
-                WHERE po.account_id=paper_positions.account_id
-                  AND po.symbol=paper_positions.symbol AND po.side='buy'
-                ORDER BY po.id DESC LIMIT 1) AS entry_order_note
-       FROM paper_positions WHERE account_id=? AND shares>0`,
-    ).bind(paperAccountId()).all<any>()
+    const res = await paperDomainDatabase(env).prepare(eodHoldingsSql).bind(paperAccountId()).all<any>()
     exitPositions = res.results ?? []
   } catch (err) {
     // F8 precondition: unreadable holdings/sell-order state -> HALT, retry next cycle, immediate alert!
@@ -1356,18 +1356,18 @@ export async function pollIntradayStopLoss(
     throw err
   }
   let effectivePortfolioRisk = portfolioRisk ?? await checkCircuitBreakersForDomains(env, cfg, env.KV)
+  const stopLossHoldingsSql =
+    `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
+            initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
+            tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
+            (SELECT note FROM paper_orders po
+              WHERE po.account_id=paper_positions.account_id
+                AND po.symbol=paper_positions.symbol AND po.side='buy'
+              ORDER BY po.id DESC LIMIT 1) AS entry_order_note
+     FROM paper_positions WHERE account_id=? AND shares>0`
   let positions: any[] | null = null
   try {
-    const res = await paperDomainDatabase(env).prepare(
-      `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
-              initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
-              tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
-              (SELECT note FROM paper_orders po
-                WHERE po.account_id=paper_positions.account_id
-                  AND po.symbol=paper_positions.symbol AND po.side='buy'
-                ORDER BY po.id DESC LIMIT 1) AS entry_order_note
-       FROM paper_positions WHERE account_id=? AND shares>0`,
-    ).bind(paperAccountId()).all<any>()
+    const res = await paperDomainDatabase(env).prepare(stopLossHoldingsSql).bind(paperAccountId()).all<any>()
     positions = res.results ?? []
   } catch (err) {
     // F3 + F8 precondition: unreadable holdings or sell-order state -> HALT sells AND new buys, retry next cycle, alert!
@@ -1534,15 +1534,27 @@ export async function pollIntradayStopLoss(
   const atrMap = await batchGetAtrByDomain(env, symbols)
   if (effectivePriceMap.size === 0) {
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
-    // F2 (Card #953 CR r4) + Suggestion 1: When ALL held stocks have zero readable broker prices,
-    // record missing quote events, emit daily-deduped alert, and throw ExitPreconditionUnreadableError
-    // so runIntradayCheck halts new buys (SPEC Rule ②). Partial missing quotes keep existing behavior.
-    await sendDailyDedupedDiscordAlert(
-      env,
-      'stop_loss:zero_quotes',
-      '[IntradayStopLoss/F8] HALTED: zero broker quotes readable for held positions; retrying next cycle.',
-    )
-    throw new ExitPreconditionUnreadableError('prices_unreadable', 'zero_broker_quotes')
+    // F1 (Card #953 CR r5, aligned with Wei 11/30 Card #462 & updated SPEC):
+    // Only halt new buys + alert when EVERY missing-quote holding failed to connect to the broker
+    // (`batch_fetch_failed` or `proxy_disconnected`). For `simtrade_active`, `simtrade_only`,
+    // `stale_depth`, or a responsive proxy without that symbol, preserve base behavior (return
+    // `partial` with NO throw and NO alert) so prior-close NAV valuation decides whether to buy.
+    const allBrokerDisconnected = missingQuotePositions.length > 0 && missingQuotePositions.every((pos: any) => {
+      const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
+      const requiredLotType = shares >= 1000 ? 'board_lot' : 'odd_lot'
+      const parsed = (holdingQuoteDiagnostics.get(String(pos.symbol)) ?? []).map(orderbookDiagnosticFields)
+      const book = [...parsed].reverse().find(fields => fields.lot_type === requiredLotType && !fields.status.startsWith('monitoring_'))
+      return book?.status === 'batch_fetch_failed' || book?.status === 'proxy_disconnected'
+    })
+    if (allBrokerDisconnected) {
+      await sendDailyDedupedDiscordAlert(
+        env,
+        'stop_loss:zero_quotes',
+        '[IntradayStopLoss/F8] HALTED: broker connection unreachable for held positions; retrying next cycle.',
+      )
+      throw new ExitPreconditionUnreadableError('prices_unreadable', 'broker_unreachable')
+    }
+    return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
   }
 
   let applicableL4Plan: Awaited<ReturnType<typeof readL4PortfolioPlan>> = null

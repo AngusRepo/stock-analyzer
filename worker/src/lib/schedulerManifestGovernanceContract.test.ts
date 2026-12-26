@@ -36,6 +36,10 @@ for (const [field, expected] of Object.entries({
 })) {
   assert(manifest.governance.defaults.retryConfig[field] === expected, `retry default mismatch: ${field}`)
 }
+// Cloud Scheduler rejects a description over 500 characters, which blocks the whole manifest sync.
+for (const job of manifest.jobs) {
+  assert(((job as { description?: string }).description ?? '').length <= 500, `description over 500 characters: ${job.id}`)
+}
 for (const field of ['state', 'schedule', 'timeZone', 'description', 'attemptDeadline', 'retryConfig', 'httpTarget']) {
   assert(manifest.governance.parityFields.includes(field), `manifest parity field missing: ${field}`)
 }

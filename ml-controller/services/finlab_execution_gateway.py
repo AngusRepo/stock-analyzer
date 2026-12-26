@@ -122,6 +122,7 @@ class PersistentFinlabExecutionGateway:
         self._unhealthy_reason: str | None = None
         self._unverified_fill_order_ids: set[str] = set()
         self._last_eod_reconcile_date: str | None = None
+        self._last_premarket_reconcile_date: str | None = None
         self._stop = threading.Event()
         self._callback_overflow = 0
         size = max(100, int(self.env.get("LIVE_EXECUTION_CALLBACK_QUEUE_SIZE") or 2000))
@@ -209,7 +210,14 @@ class PersistentFinlabExecutionGateway:
             "filled_shares": quantity * multiplier,
             "price": float(raw.get("price") or _field(fill, "price", 0) or 0),
             "event_time": str(raw.get("ts") or _field(fill, "time", datetime.now(timezone.utc).isoformat())),
-            "exchange_sequence": str(raw.get("exchange_seq") or raw.get("ordno") or ""),
+            "exchange_sequence": str(
+                raw.get("exchange_seq")
+                or raw.get("exchange_seqno")
+                or raw.get("trade_seqno")
+                or raw.get("seqno")
+                or raw.get("ordno")
+                or ""
+            ),
             "raw": raw,
         }
         self._enqueue("DEAL_CALLBACK", payload, "shioaji_deal_callback")
@@ -281,9 +289,19 @@ class PersistentFinlabExecutionGateway:
                 ):
                     # Callback-first. Poll ambiguous SUBMITTING/UNKNOWN or failed-persistence recovery.
                     self.reconcile_once()
-                # CR r3 F2: once per trading day after 13:35 TW close, finalize unclosed ROD legs.
+                # CR r4 F3: run prior-day reconciliation once before market open (or first cycle of
+                # the day after restart) AND EOD reconciliation after 13:35 TW close covering today
+                # plus all prior unclosed legs.
                 now_tw = self._clock().astimezone(_TW)
                 today = now_tw.date().isoformat()
+                if (
+                    self._account is not None
+                    and self._connected
+                    and now_tw.weekday() < 5
+                    and self._last_premarket_reconcile_date != today
+                ):
+                    self.reconcile_unclosed_legs_after_close(trade_date=today, include_today=False)
+                    self._last_premarket_reconcile_date = today
                 if (
                     self._account is not None
                     and self._connected
@@ -291,7 +309,7 @@ class PersistentFinlabExecutionGateway:
                     and now_tw.strftime("%H:%M") >= "13:35"
                     and self._last_eod_reconcile_date != today
                 ):
-                    self.reconcile_unclosed_legs_after_close(trade_date=today)
+                    self.reconcile_unclosed_legs_after_close(trade_date=today, include_today=True)
                     self._last_eod_reconcile_date = today
             except Exception:
                 self._unhealthy_reason = "broker_reconciliation_failed"
@@ -339,6 +357,16 @@ class PersistentFinlabExecutionGateway:
             self._reconcile_thread.start()
             self._started = True
             self.reconcile_once()
+            # CR r4 F3: on startup/restart, immediately finalize any prior-day unclosed legs
+            # (e.g. if gateway was offline from 13:35 through midnight).
+            try:
+                now_tw = self._clock().astimezone(_TW)
+                today = now_tw.date().isoformat()
+                if callable(getattr(self.repository, "unclosed_legs_for_date", None)):
+                    self.reconcile_unclosed_legs_after_close(trade_date=today, include_today=False)
+                    self._last_premarket_reconcile_date = today
+            except Exception:
+                logger.exception("[ExecutionGateway] startup prior-day reconciliation failed")
 
     def health(self) -> dict[str, Any]:
         return {
@@ -693,20 +721,27 @@ class PersistentFinlabExecutionGateway:
 
     def reconcile_once(self) -> dict[str, Any]:
         if self._account is None:
-            return {"status": "not_started", "trade_count": 0}
+            return {"status": "not_started", "trade_count": 0, "seen_broker_order_ids": [], "seen_client_tags": []}
         with self._lock:
             api = self._account.api
             api.update_status(api.stock_account, timeout=2000)
             trades = list(api.list_trades() or [])
             unknown_lot = False
+            seen_order_ids: set[str] = set()
+            seen_client_tags: set[str] = set()
             for trade in trades:
                 status = _field(trade, "status", {})
                 order = _field(trade, "order", {})
+                broker_order_id = str(_field(status, "id", "") or _field(order, "id", "")).strip()
+                client_tag = str(_field(order, "custom_field", "") or "").strip()
+                if broker_order_id:
+                    seen_order_ids.add(broker_order_id)
+                if client_tag:
+                    seen_client_tags.add(client_tag)
                 order_lot = _lot_type(_field(order, "order_lot", ""))
                 if order_lot not in {"Common", "IntradayOdd", "Odd", "Fixing"}:
                     unknown_lot = True
                     continue
-                broker_order_id = str(_field(status, "id", "") or _field(order, "id", ""))
                 self._unverified_fill_order_ids.discard(broker_order_id)
                 multiplier = 1 if "Odd" in order_lot else 1000
                 deal_quantity = int(_field(status, "deal_quantity", 0) or 0)
@@ -717,13 +752,16 @@ class PersistentFinlabExecutionGateway:
                     qty = int(_field(deal, "quantity", 0) or 0) * multiplier
                     total_quantity += qty
                     total_value += float(_field(deal, "price", 0) or 0) * qty
+                raw_modified = str(_field(status, "modified_time", "") or "").strip()
                 payload = {
                     "broker_order_id": broker_order_id,
-                    "client_tag": str(_field(order, "custom_field", "") or ""),
+                    "client_tag": client_tag,
                     "status": str(_field(status, "status", "")),
                     "filled_shares": max(deal_quantity * multiplier, total_quantity),
                     "average_fill_price": total_value / total_quantity if total_quantity > 0 else None,
-                    "event_time": str(_field(status, "modified_time", "") or datetime.now(timezone.utc).isoformat()),
+                    "modified_time": raw_modified,
+                    "event_time": raw_modified or datetime.now(timezone.utc).isoformat(),
+                    "event_time_synthetic": not bool(raw_modified),
                     "exchange_sequence": str(_field(order, "ordno", "") or _field(order, "seqno", "")),
                 }
                 self.repository.record_broker_event("STATUS_RECONCILIATION", payload, source="shioaji_update_status")
@@ -740,23 +778,47 @@ class PersistentFinlabExecutionGateway:
             ):
                 self._unhealthy_reason = None
             self._connected = True
-            return {"status": "ok", "trade_count": len(trades)}
+            return {
+                "status": "ok",
+                "trade_count": len(trades),
+                "seen_broker_order_ids": sorted(seen_order_ids),
+                "seen_client_tags": sorted(seen_client_tags),
+            }
 
-    def reconcile_unclosed_legs_after_close(self, *, trade_date: str | None = None) -> dict[str, Any]:
-        """CR r3 F2: after market close, reconcile ALL unclosed legs for trade_date.
+    def reconcile_unclosed_legs_after_close(
+        self,
+        *,
+        trade_date: str | None = None,
+        include_today: bool = True,
+    ) -> dict[str, Any]:
+        """CR r3 F2 + CR r4 F3: finalize unclosed ROD legs for today AND all prior trading days
+        (or strictly prior trading days when include_today=False for pre-market / startup reconcile).
 
         1. Runs `reconcile_once()` against the broker (when connected) to persist final
            `filled_shares` and weighted `average_fill_price` from `api.list_trades()`.
-        2. Any remaining ACKNOWLEDGED / PARTIALLY_FILLED ROD leg for `trade_date` lapsed at
-           13:30 TW close -> records terminal `STATUS_RECONCILIATION` (`FILLED` if
-           filled >= requested else `CANCELLED`), releasing unfilled shares for next day.
-        3. Any leg STILL in `SUBMITTING` or `UNKNOWN` after broker sync is NOT silently
-           cancelled (never assumes 0 without broker proof); returned in `unresolved_legs`
-           so next-day checks alert loudly.
+        2. Any remaining ACKNOWLEDGED / PARTIALLY_FILLED ROD leg on `<= day` (or `< day` when
+           include_today=False) lapsed at 13:30 TW close -> records terminal
+           `STATUS_RECONCILIATION` (`FILLED` if filled >= requested else `CANCELLED`).
+        3. Any unsubmitted RESERVED leg past its trading day (or expired after close) ->
+           records terminal `CANCELLED` with clear reason so zero legs past their trading day
+           remain open.
+        4. Any SUBMITTING / UNKNOWN leg that is STRICTLY past its trading day (`leg_date < day`)
+           AND broker order list read succeeded (`reconcile_summary["status"] == "ok"`) WITHOUT
+           containing that order (`broker_order_id` / `client_tag`) -> finalized as terminal
+           with `resolution_reason="past_trading_day_absent_at_broker_order_list"`.
+        5. Same-day SUBMITTING / UNKNOWN (or when broker list read did not succeed) is NOT
+           silently cancelled; returned in `unresolved_legs` so alerts fire loudly.
         """
         day = str(trade_date or self._clock().astimezone(_TW).date().isoformat())
         with self._lock:
-            reconcile_summary = self.reconcile_once() if self._account is not None else {"status": "not_started", "trade_count": 0}
+            reconcile_summary = (
+                self.reconcile_once()
+                if self._account is not None
+                else {"status": "not_started", "trade_count": 0, "seen_broker_order_ids": [], "seen_client_tags": []}
+            )
+            broker_list_succeeded = reconcile_summary.get("status") == "ok"
+            seen_order_ids = set(reconcile_summary.get("seen_broker_order_ids") or [])
+            seen_client_tags = set(reconcile_summary.get("seen_client_tags") or [])
             unclosed_reader = getattr(self.repository, "unclosed_legs_for_date", None)
             if not callable(unclosed_reader):
                 return {
@@ -766,35 +828,126 @@ class PersistentFinlabExecutionGateway:
                     "finalized_legs": [],
                     "unresolved_legs": [],
                 }
-            unclosed = list(unclosed_reader(day) or [])
+            try:
+                unclosed = list(unclosed_reader(day, include_today=include_today, include_reserved=True) or [])
+            except TypeError:
+                unclosed = list(unclosed_reader(day) or [])
             finalized: list[dict[str, Any]] = []
             unresolved: list[dict[str, Any]] = []
-            now_iso = self._now().astimezone(timezone.utc).isoformat()
+            now_utc = self._now().astimezone(timezone.utc)
+            now_iso = now_utc.isoformat()
             for leg in unclosed:
                 status = str(leg.get("status") or "").upper()
                 leg_id = str(leg.get("leg_id") or "")
+                leg_date = str(leg.get("trade_date") or day)
+                is_past_trading_day = bool(leg_date and leg_date < day)
+                broker_order_id = str(leg.get("broker_order_id") or "").strip()
+                client_tag = str(leg.get("client_tag") or "").strip()
+                requested = int(leg.get("requested_shares") or 0)
+                filled = int(leg.get("filled_shares") or 0)
+
+                if status == "RESERVED":
+                    if broker_order_id or filled > 0:
+                        continue
+                    # Only finalize unsubmitted RESERVED legs that are past their trading day
+                    # or (at EOD) already expired / after close on trade_date.
+                    if not is_past_trading_day and not include_today:
+                        continue
+                    reason_text = (
+                        "past_trading_day_unsubmitted_reserved_lapsed"
+                        if is_past_trading_day
+                        else "eod_unsubmitted_reserved_lapsed"
+                    )
+                    payload = {
+                        "leg_id": leg_id,
+                        "broker_order_id": "",
+                        "client_tag": client_tag,
+                        "status": "Cancelled",
+                        "filled_shares": 0,
+                        "average_fill_price": leg.get("average_fill_price"),
+                        "event_time": now_iso,
+                        "exchange_sequence": f"eod-close:{day}:{leg_id}",
+                        "resolution_reason": reason_text,
+                    }
+                    result = self.repository.record_broker_event(
+                        "STATUS_RECONCILIATION", payload, source="eod_close_reconcile"
+                    )
+                    updated_leg = result.get("leg") if isinstance(result, Mapping) else None
+                    finalized.append({
+                        "leg_id": leg_id,
+                        "symbol": leg.get("symbol"),
+                        "side": leg.get("side"),
+                        "trade_date": leg_date,
+                        "filled_shares": int((updated_leg or {}).get("filled_shares", 0) or 0),
+                        "average_fill_price": (updated_leg or {}).get("average_fill_price", leg.get("average_fill_price")),
+                        "status": str((updated_leg or {}).get("status") or "CANCELLED"),
+                        "resolution_reason": reason_text,
+                    })
+                    continue
+
                 if status in {"SUBMITTING", "UNKNOWN"}:
+                    absent_from_broker = (
+                        broker_list_succeeded
+                        and (not broker_order_id or broker_order_id not in seen_order_ids)
+                        and (not client_tag or client_tag not in seen_client_tags)
+                    )
+                    if is_past_trading_day and absent_from_broker:
+                        terminal_broker_status = "Filled" if (requested > 0 and filled >= requested) else "Cancelled"
+                        reason_text = "past_trading_day_absent_at_broker_order_list"
+                        payload = {
+                            "leg_id": leg_id,
+                            "broker_order_id": broker_order_id,
+                            "client_tag": client_tag,
+                            "status": terminal_broker_status,
+                            "filled_shares": filled,
+                            "average_fill_price": leg.get("average_fill_price"),
+                            "event_time": now_iso,
+                            "exchange_sequence": f"eod-close:{day}:{leg_id}",
+                            "resolution_reason": reason_text,
+                        }
+                        result = self.repository.record_broker_event(
+                            "STATUS_RECONCILIATION", payload, source="eod_close_reconcile"
+                        )
+                        updated_leg = result.get("leg") if isinstance(result, Mapping) else None
+                        finalized.append({
+                            "leg_id": leg_id,
+                            "symbol": leg.get("symbol"),
+                            "side": leg.get("side"),
+                            "trade_date": leg_date,
+                            "filled_shares": int((updated_leg or {}).get("filled_shares", filled) or 0),
+                            "average_fill_price": (updated_leg or {}).get("average_fill_price", leg.get("average_fill_price")),
+                            "status": str((updated_leg or {}).get("status") or terminal_broker_status.upper()),
+                            "resolution_reason": reason_text,
+                        })
+                        continue
                     unresolved.append({
                         "leg_id": leg_id,
                         "symbol": leg.get("symbol"),
                         "side": leg.get("side"),
+                        "trade_date": leg_date,
                         "status": status,
-                        "requested_shares": int(leg.get("requested_shares") or 0),
+                        "requested_shares": requested,
                     })
                     continue
+
                 if status not in {"ACKNOWLEDGED", "PARTIALLY_FILLED"}:
                     continue
-                requested = int(leg.get("requested_shares") or 0)
-                filled = int(leg.get("filled_shares") or 0)
                 terminal_broker_status = "Filled" if (requested > 0 and filled >= requested) else "Cancelled"
+                reason_text = (
+                    "past_trading_day_rod_lapsed"
+                    if is_past_trading_day
+                    else "eod_close_rod_lapsed"
+                )
                 payload = {
-                    "broker_order_id": str(leg.get("broker_order_id") or ""),
-                    "client_tag": str(leg.get("client_tag") or ""),
+                    "leg_id": leg_id,
+                    "broker_order_id": broker_order_id,
+                    "client_tag": client_tag,
                     "status": terminal_broker_status,
                     "filled_shares": filled,
                     "average_fill_price": leg.get("average_fill_price"),
                     "event_time": now_iso,
                     "exchange_sequence": f"eod-close:{day}:{leg_id}",
+                    "resolution_reason": reason_text,
                 }
                 result = self.repository.record_broker_event(
                     "STATUS_RECONCILIATION", payload, source="eod_close_reconcile"
@@ -804,9 +957,11 @@ class PersistentFinlabExecutionGateway:
                     "leg_id": leg_id,
                     "symbol": leg.get("symbol"),
                     "side": leg.get("side"),
+                    "trade_date": leg_date,
                     "filled_shares": int((updated_leg or {}).get("filled_shares", filled) or 0),
                     "average_fill_price": (updated_leg or {}).get("average_fill_price", leg.get("average_fill_price")),
                     "status": str((updated_leg or {}).get("status") or terminal_broker_status.upper()),
+                    "resolution_reason": reason_text,
                 })
             return {
                 "status": "ok",

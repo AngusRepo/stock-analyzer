@@ -286,3 +286,6 @@ CREATE TABLE IF NOT EXISTS live_intake_alert_state_v1 (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (alert, alert_day, reason)
 );
+
+CREATE INDEX IF NOT EXISTS idx_broker_execution_intents_symbol_side
+ON broker_execution_intents(symbol, side);

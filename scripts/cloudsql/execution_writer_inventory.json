@@ -13,8 +13,8 @@
   ],
   "table_count": 12,
   "summary": {
-    "static_writes_total": 30,
-    "static_writes_domain_db": 30,
+    "static_writes_total": 33,
+    "static_writes_domain_db": 33,
     "static_files_domain_db": 8,
     "dynamic_writes_total": 74,
     "dynamic_writes_domain_db": 4,
@@ -31,7 +31,7 @@
     "on_conflict": 12,
     "returning": 4,
     "rowid_predicate": 1,
-    "server_clock": 13,
+    "server_clock": 15,
     "with_cte": 1
   },
   "written_domain_tables": [
@@ -52,7 +52,7 @@
   "static_writers": [
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 354,
+      "line": 442,
       "verb": "INSERT INTO",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -75,7 +75,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 392,
+      "line": 480,
       "verb": "INSERT INTO",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -98,7 +98,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 422,
+      "line": 510,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -122,7 +122,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 433,
+      "line": 521,
       "verb": "UPDATE",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -145,7 +145,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 484,
+      "line": 579,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -168,7 +168,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 523,
+      "line": 620,
       "verb": "UPDATE",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -191,7 +191,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 537,
+      "line": 634,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -214,7 +214,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 549,
+      "line": 646,
       "verb": "UPDATE",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -237,7 +237,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 563,
+      "line": 660,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -260,7 +260,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 574,
+      "line": 671,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -283,7 +283,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 598,
+      "line": 709,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -306,7 +306,28 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 609,
+      "line": 723,
+      "verb": "UPDATE",
+      "table": "broker_execution_events",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "line": 735,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -373,7 +394,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 344,
+      "line": 455,
       "verb": "INSERT INTO",
       "table": "live_intake_alert_state_v1",
       "context": "C1/C2",
@@ -396,7 +417,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 351,
+      "line": 462,
       "verb": "DELETE FROM",
       "table": "live_intake_alert_state_v1",
       "context": "C1/C2",
@@ -417,7 +438,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 358,
+      "line": 469,
       "verb": "DELETE FROM",
       "table": "live_intake_alert_state_v1",
       "context": "C1/C2",
@@ -440,7 +461,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 369,
+      "line": 480,
       "verb": "INSERT INTO",
       "table": "live_intake_orders_v1",
       "context": "C1/C2",
@@ -464,7 +485,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 381,
+      "line": 492,
       "verb": "UPDATE",
       "table": "live_intake_orders_v1",
       "context": "C1/C2",
@@ -558,7 +579,53 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 655,
+      "line": 600,
+      "verb": "UPDATE",
+      "table": "broker_execution_intents",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "line": 876,
+      "verb": "UPDATE",
+      "table": "broker_execution_legs",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "line": 956,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",

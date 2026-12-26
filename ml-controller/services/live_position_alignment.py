@@ -37,6 +37,7 @@ ALIGNMENT_SCHEMA_VERSION = "live-position-alignment-v1"
 ALIGNMENT_EVENT_TYPE = "RECOVERY"
 ALIGNMENT_EVENT_SOURCE = "broker_holdings_alignment"
 ALIGNMENT_EVENT_STATUS = "aligned"
+ALIGNMENT_KINDS = frozenset({"manual_sell", "stock_dividend", "capital_reduction", "reconciliation"})
 
 _ACTIVE_OPEN_LEG_STATES = frozenset({"RESERVED", "SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "UNKNOWN"})
 _SYSTEM_BUY_REACHED_STATES = frozenset({"SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "UNKNOWN"})
@@ -140,18 +141,22 @@ def _load_alignment_deltas(
     *,
     symbol: str | None = None,
     timeout: float = 5.0,
-) -> tuple[dict[str, int], set[str]]:
-    """Aggregate recorded broker alignment deltas and adopted-unbought flags from broker_execution_events."""
+) -> tuple[dict[str, int], set[str], set[str]]:
+    """Aggregate recorded broker alignment deltas, adopted-unbought flags, and resolved overfilled leg IDs."""
+    # Filter broker_order_id IS NULL AND leg_id IS NULL so SQLite uses idx_broker_events_unmatched
+    # instead of scanning the entire broker_execution_events table (CR r4 suggestion 2).
     rows = query_fn(
         """SELECT event_id, event_time, payload_json
            FROM broker_execution_events
-           WHERE event_type = ? AND source = ? AND event_status = ?
+           WHERE broker_order_id IS NULL AND leg_id IS NULL
+             AND event_type = ? AND source = ? AND event_status = ?
            ORDER BY event_time, received_at, event_id""",
         [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
         timeout,
     )
     deltas: dict[str, int] = {}
     adopted: set[str] = set()
+    resolved_overfilled_leg_ids: set[str] = set()
     for row in rows:
         try:
             payload = json.loads(str(row.get("payload_json") or "{}"))
@@ -172,7 +177,14 @@ def _load_alignment_deltas(
             deltas[adj_symbol] = deltas.get(adj_symbol, 0) + delta
             if adj.get("adopted_unbought") is True and delta > 0:
                 adopted.add(adj_symbol)
-    return deltas, adopted
+        for item in payload.get("resolved_overfilled_legs") or []:
+            if isinstance(item, Mapping):
+                lid = str(item.get("leg_id") or "").strip()
+            else:
+                lid = str(item or "").strip()
+            if lid:
+                resolved_overfilled_leg_ids.add(lid)
+    return deltas, adopted, resolved_overfilled_leg_ids
 
 
 def _empty_ledger(symbol: str) -> dict[str, Any]:
@@ -188,9 +200,11 @@ def _empty_ledger(symbol: str) -> dict[str, Any]:
         "has_system_buy": False,
         "system_buy_leg_count": 0,
         "overfilled_leg_count": 0,
+        "overfilled_legs": [],
         "ledger_untrustworthy": False,
         "unreconciled_prior_day_legs": [],
         "open_legs": [],
+        "sell_leg_keys": [],
     }
 
 
@@ -199,16 +213,20 @@ def _aggregate_leg_rows(
     alignment_deltas: Mapping[str, int],
     adopted_symbols: set[str],
     *,
+    resolved_overfilled_leg_ids: set[str] | None = None,
     exclude_key: str = "",
     today: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, dict[str, Any]]:
     excluded = str(exclude_key or "")
+    resolved_overfills = resolved_overfilled_leg_ids or set()
     by_symbol: dict[str, dict[str, Any]] = {}
+    sell_keys_by_symbol: dict[str, set[str]] = {}
 
     def entry(sym: str) -> dict[str, Any]:
         if sym not in by_symbol:
             by_symbol[sym] = _empty_ledger(sym)
+            sell_keys_by_symbol[sym] = set()
         return by_symbol[sym]
 
     for row in leg_rows:
@@ -219,13 +237,28 @@ def _aggregate_leg_rows(
         side = str(row.get("side") or "").lower()
         idem_key = str(row.get("idempotency_key") or "")
         status = str(row.get("status") or "").upper()
+        leg_id = str(row.get("leg_id") or "")
         broker_order_id = str(row.get("broker_order_id") or "").strip()
         has_broker_id = bool(broker_order_id)
         requested = max(0, int(row.get("requested_shares") or 0))
         raw_filled = max(0, int(row.get("filled_shares") or 0))
-        # CR r3 F1: cap trusted per-leg filled shares at requested_shares; flag overfill as untrustworthy.
+        trade_date = str(row.get("trade_date") or "").strip()
+        is_prior_day = bool(today and trade_date and trade_date < today)
+
+        # CR r3 F1 + CR r4 F3(4): cap trusted per-leg filled shares at requested_shares;
+        # flag unresolved overfill as untrustworthy until explicitly aligned against broker.
         if requested > 0 and raw_filled > requested:
-            rec["overfilled_leg_count"] += 1
+            if leg_id not in resolved_overfills:
+                rec["overfilled_leg_count"] += 1
+                rec["overfilled_legs"].append({
+                    "leg_id": leg_id,
+                    "intent_id": str(row.get("intent_id") or ""),
+                    "symbol": sym,
+                    "side": side,
+                    "trade_date": trade_date,
+                    "requested_shares": requested,
+                    "raw_filled_shares": raw_filled,
+                })
             capped_filled = requested
         else:
             capped_filled = raw_filled
@@ -236,6 +269,8 @@ def _aggregate_leg_rows(
             if has_broker_id and capped_filled > 0:
                 rec["filled_buy_shares"] += capped_filled
         elif side == "sell":
+            if idem_key:
+                sell_keys_by_symbol[sym].add(idem_key)
             if excluded and idem_key == excluded:
                 continue
             if has_broker_id and capped_filled > 0:
@@ -246,10 +281,10 @@ def _aggregate_leg_rows(
                 continue
             remaining = max(0, requested - capped_filled)
             leg_summary = {
-                "leg_id": str(row.get("leg_id") or ""),
+                "leg_id": leg_id,
                 "intent_id": str(row.get("intent_id") or ""),
                 "idempotency_key": idem_key,
-                "trade_date": str(row.get("trade_date") or ""),
+                "trade_date": trade_date,
                 "symbol": sym,
                 "side": side,
                 "status": status,
@@ -259,14 +294,16 @@ def _aggregate_leg_rows(
                 "broker_order_id": broker_order_id or None,
                 "client_tag": str(row.get("client_tag") or "") or None,
             }
-            if side == "sell" and remaining > 0:
-                rec["open_sell_shares"] += remaining
-            elif side == "buy" and remaining > 0:
-                rec["open_buy_shares"] += remaining
-            rec["open_legs"].append(leg_summary)
-            trade_date = str(row.get("trade_date") or "").strip()
-            if today and trade_date and trade_date < today:
+            if is_prior_day:
+                # CR r4 F3(1): ROD orders from prior trading days have already expired at the
+                # exchange and MUST NOT deduct from today's sellable shares (still block buys + alert).
                 rec["unreconciled_prior_day_legs"].append(leg_summary)
+            else:
+                if side == "sell" and remaining > 0:
+                    rec["open_sell_shares"] += remaining
+                elif side == "buy" and remaining > 0:
+                    rec["open_buy_shares"] += remaining
+            rec["open_legs"].append(leg_summary)
 
     for sym in set(alignment_deltas.keys()) | set(adopted_symbols):
         entry(sym)
@@ -278,6 +315,7 @@ def _aggregate_leg_rows(
         rec["sellable_shares"] = max(0, rec["ledger_shares"] - rec["open_sell_shares"])
         rec["has_system_buy"] = rec["system_buy_leg_count"] > 0 or sym in adopted_symbols
         rec["ledger_untrustworthy"] = rec["overfilled_leg_count"] > 0
+        rec["sell_leg_keys"] = sorted(sell_keys_by_symbol.get(sym, set()))
 
     return by_symbol
 
@@ -301,8 +339,16 @@ def compute_all_system_position_ledgers(
         [],
         timeout,
     )
-    deltas, adopted = _load_alignment_deltas(query_fn, timeout=timeout)
-    return _aggregate_leg_rows(leg_rows, deltas, adopted, exclude_key=exclude_key, today=today, now=now)
+    deltas, adopted, resolved_overfills = _load_alignment_deltas(query_fn, timeout=timeout)
+    return _aggregate_leg_rows(
+        leg_rows,
+        deltas,
+        adopted,
+        resolved_overfilled_leg_ids=resolved_overfills,
+        exclude_key=exclude_key,
+        today=today,
+        now=now,
+    )
 
 
 def compute_system_position_ledger(
@@ -320,11 +366,12 @@ def compute_system_position_ledger(
     - filled_buy_shares / filled_sell_shares (capped per leg at requested_shares; F1)
     - alignment_delta_shares (append-only broker alignment adjustments)
     - ledger_shares = max(0, filled_buy_shares - filled_sell_shares + alignment_delta_shares)
-    - open_sell_shares (non-terminal sell legs minus expired unsubmitted RESERVED legs; F2)
+    - open_sell_shares (today's non-terminal sell legs minus expired RESERVED legs; F2 + r4 F3)
     - sellable_shares = max(0, ledger_shares - open_sell_shares)
     - has_system_buy (True if any buy leg reached/submitted to broker, even if fill is late; F3)
-    - ledger_untrustworthy (True if any leg has raw filled_shares > requested_shares; F1)
-    - unreconciled_prior_day_legs (non-terminal prior-day legs excluding expired RESERVED; F2)
+    - ledger_untrustworthy (True if any unresolved leg has raw filled_shares > requested_shares; F1 + r4 F3)
+    - unreconciled_prior_day_legs (non-terminal prior-day legs excluding expired RESERVED; F2 + r4 F3)
+    - sell_leg_keys (idempotency_keys of sell intents already tracked in broker_execution_legs; r4 F5)
     """
     sym = str(symbol or "").strip()
     leg_rows = query_fn(
@@ -338,8 +385,16 @@ def compute_system_position_ledger(
         [sym],
         timeout,
     )
-    deltas, adopted = _load_alignment_deltas(query_fn, symbol=sym, timeout=timeout)
-    ledgers = _aggregate_leg_rows(leg_rows, deltas, adopted, exclude_key=exclude_key, today=today, now=now)
+    deltas, adopted, resolved_overfills = _load_alignment_deltas(query_fn, symbol=sym, timeout=timeout)
+    ledgers = _aggregate_leg_rows(
+        leg_rows,
+        deltas,
+        adopted,
+        resolved_overfilled_leg_ids=resolved_overfills,
+        exclude_key=exclude_key,
+        today=today,
+        now=now,
+    )
     return ledgers.get(sym, _empty_ledger(sym))
 
 
@@ -508,6 +563,71 @@ def _alignment_event_id(alignment_id: str) -> str:
     return hashlib.sha256(f"{ALIGNMENT_EVENT_TYPE}:{ALIGNMENT_EVENT_SOURCE}:{alignment_id}".encode("utf-8")).hexdigest()
 
 
+def _refresh_intent_status_for_alignment(
+    query_fn: QueryFn,
+    execute_fn: ExecuteFn,
+    intent_id: str,
+    *,
+    timeout: float = 5.0,
+) -> None:
+    if not intent_id:
+        return
+    legs = query_fn(
+        "SELECT status FROM broker_execution_legs WHERE intent_id = ?",
+        [intent_id],
+        timeout,
+    )
+    statuses = {str(leg.get("status") or "RESERVED") for leg in legs}
+    if not statuses:
+        return
+    if statuses == {"FILLED"}:
+        status = "FILLED"
+    elif "UNKNOWN" in statuses:
+        status = "UNKNOWN"
+    elif "PARTIALLY_FILLED" in statuses or "FILLED" in statuses:
+        status = "PARTIALLY_FILLED"
+    elif "SUBMITTING" in statuses:
+        status = "SUBMITTING"
+    elif statuses <= {"REJECTED"}:
+        status = "REJECTED"
+    elif statuses <= {"CANCELLED"}:
+        status = "CANCELLED"
+    elif statuses & {"ACKNOWLEDGED"}:
+        status = "ACKNOWLEDGED"
+    else:
+        status = "RESERVED"
+    execute_fn(
+        "UPDATE broker_execution_intents SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE intent_id = ?",
+        [status, intent_id],
+        timeout,
+    )
+
+
+def _find_alignment_by_evidence(
+    query_fn: QueryFn,
+    evidence_sha256: str,
+    *,
+    timeout: float = 5.0,
+) -> tuple[str, dict[str, Any]] | None:
+    rows = query_fn(
+        """SELECT event_id, payload_json
+           FROM broker_execution_events
+           WHERE broker_order_id IS NULL AND leg_id IS NULL
+             AND event_type = ? AND source = ? AND event_status = ?
+           ORDER BY event_time DESC, received_at DESC, event_id DESC""",
+        [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
+        timeout,
+    )
+    for row in rows:
+        try:
+            saved = json.loads(str(row.get("payload_json") or "{}"))
+        except (TypeError, ValueError):
+            continue
+        if isinstance(saved, Mapping) and str(saved.get("evidence_sha256") or "").strip().lower() == evidence_sha256:
+            return str(row.get("event_id") or ""), dict(saved)
+    return None
+
+
 def align_ledger_with_broker(
     query_fn: QueryFn,
     execute_fn: ExecuteFn,
@@ -520,14 +640,21 @@ def align_ledger_with_broker(
     wei_approval: Mapping[str, Any] | None = None,
     broker_open_orders: Iterable[Mapping[str, Any]] | None = None,
     allow_adopt_unbought: bool = False,
+    alignment_kind: str | None = None,
+    net_proceeds_twd: float | int | None = None,
+    business_date: str | None = None,
+    expected_deltas: Mapping[str, int] | None = None,
+    resolve_prior_day_legs: bool = True,
     today: str | None = None,
     now: datetime | None = None,
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Record an explicit append-only alignment snapshot aligning system ledger to broker holdings.
 
-    Used before resuming after a manual pause / emergency manual sell (PR #917 / Card #964)
-    and during daily close reconciliation (PR #916 / Card #963).
+    Used before resuming after a manual pause / emergency manual sell (PR #917 / Card #964),
+    during daily close reconciliation (PR #916 / Card #963), and by `tools/live/live_position_align.py`.
+    CR r4 F3(4): resolves prior-day unclosed legs and overfilled legs with full audit trail so
+    `can_resume_buys` restores to True once aligned.
     """
     clean_actor = str(actor or "").strip()
     clean_reason = str(reason or "").strip()
@@ -542,14 +669,50 @@ def align_ledger_with_broker(
     else:
         clean_evidence = None
 
+    clean_kind: str | None = None
+    if alignment_kind is not None:
+        clean_kind = str(alignment_kind).strip().lower()
+        if clean_kind not in ALIGNMENT_KINDS:
+            raise ValueError(f"alignment_kind_invalid:{clean_kind}")
+
+    parsed_proceeds: float | None = None
+    if net_proceeds_twd is not None:
+        if isinstance(net_proceeds_twd, bool):
+            raise ValueError("alignment_net_proceeds_invalid")
+        try:
+            parsed_proceeds = float(net_proceeds_twd)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("alignment_net_proceeds_invalid") from exc
+        if parsed_proceeds != parsed_proceeds or parsed_proceeds < 0 or parsed_proceeds == float("inf"):
+            raise ValueError("alignment_net_proceeds_invalid")
+    if clean_kind == "manual_sell" and (parsed_proceeds is None or parsed_proceeds <= 0):
+        raise ValueError("alignment_manual_sell_net_proceeds_required")
+
+    clean_bdate: str | None = None
+    if business_date is not None:
+        clean_bdate = str(business_date).strip()
+        if len(clean_bdate) != 10 or clean_bdate[4] != "-" or clean_bdate[7] != "-":
+            raise ValueError("alignment_business_date_invalid")
+
     current = (now or _utc_now()).astimezone(timezone.utc)
     aligned_at = current.isoformat()
-    alignment_id = str(request_id or "").strip() or f"align-{uuid.uuid4().hex}"
+    alignment_id = str(request_id or "").strip() or (
+        f"align-{clean_evidence[:32]}" if clean_evidence else f"align-{uuid.uuid4().hex}"
+    )
     if len(alignment_id) > 128:
         raise ValueError("alignment_request_id_invalid")
 
     broker_map = normalize_broker_holdings(broker_holdings)
     event_id = _alignment_event_id(alignment_id)
+
+    def _matches_saved(saved: Mapping[str, Any]) -> bool:
+        if saved.get("broker_holdings") != broker_map or saved.get("actor") != clean_actor:
+            return False
+        if clean_kind is not None and saved.get("alignment_kind") != clean_kind:
+            return False
+        if parsed_proceeds is not None and saved.get("net_proceeds_twd") != parsed_proceeds:
+            return False
+        return True
 
     # Idempotency check by request_id/alignment_id BEFORE applying any delta.
     existing = query_fn(
@@ -562,7 +725,7 @@ def align_ledger_with_broker(
             saved = json.loads(str(existing[0].get("payload_json") or "{}"))
         except (TypeError, ValueError):
             saved = {}
-        if saved.get("broker_holdings") != broker_map or saved.get("actor") != clean_actor:
+        if not _matches_saved(saved):
             return {
                 "status": "conflict",
                 "aligned": False,
@@ -579,13 +742,53 @@ def align_ledger_with_broker(
             "alignment_id": alignment_id,
             "event_id": event_id,
             "evidence_sha256": saved.get("evidence_sha256"),
+            "alignment_kind": saved.get("alignment_kind"),
+            "net_proceeds_twd": saved.get("net_proceeds_twd"),
+            "business_date": saved.get("business_date"),
             "actor": clean_actor,
             "reason": saved.get("reason"),
             "aligned_at": saved.get("aligned_at"),
             "adjustments": list(saved.get("adjustments") or []),
+            "resolved_prior_day_legs": list(saved.get("resolved_prior_day_legs") or []),
+            "resolved_overfilled_legs": list(saved.get("resolved_overfilled_legs") or []),
             "before": after,
             "after": after,
         }
+
+    # SA 12/26 idempotency by evidence_sha256: re-applying the same evidence writes only once.
+    if clean_evidence is not None:
+        ev_match = _find_alignment_by_evidence(query_fn, clean_evidence, timeout=timeout)
+        if ev_match is not None:
+            saved_event_id, saved = ev_match
+            if not _matches_saved(saved):
+                return {
+                    "status": "conflict",
+                    "aligned": False,
+                    "reason": "alignment_evidence_sha256_conflict",
+                    "alignment_id": str(saved.get("alignment_id") or alignment_id),
+                    "event_id": saved_event_id,
+                }
+            after = check_broker_ledger_alignment(
+                query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current, timeout=timeout
+            )
+            return {
+                "status": "idempotent_replay",
+                "aligned": after["aligned"],
+                "alignment_id": str(saved.get("alignment_id") or alignment_id),
+                "event_id": saved_event_id,
+                "evidence_sha256": saved.get("evidence_sha256"),
+                "alignment_kind": saved.get("alignment_kind"),
+                "net_proceeds_twd": saved.get("net_proceeds_twd"),
+                "business_date": saved.get("business_date"),
+                "actor": clean_actor,
+                "reason": saved.get("reason"),
+                "aligned_at": saved.get("aligned_at"),
+                "adjustments": list(saved.get("adjustments") or []),
+                "resolved_prior_day_legs": list(saved.get("resolved_prior_day_legs") or []),
+                "resolved_overfilled_legs": list(saved.get("resolved_overfilled_legs") or []),
+                "before": after,
+                "after": after,
+            }
 
     before = check_broker_ledger_alignment(
         query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current, timeout=timeout
@@ -599,7 +802,7 @@ def align_ledger_with_broker(
             "before": before,
             "after": before,
         }
-    if before["unreconciled_prior_day_legs"]:
+    if before["unreconciled_prior_day_legs"] and not resolve_prior_day_legs:
         return {
             "status": "blocked",
             "aligned": False,
@@ -619,22 +822,109 @@ def align_ledger_with_broker(
             "after": before,
         }
 
+    # Exact share diff validation (SA 12/26): reject even +1/-1 share discrepancy.
+    if expected_deltas is not None:
+        normalized_expected: dict[str, int] = {}
+        for sym_raw, delta_raw in expected_deltas.items():
+            sym_clean = str(sym_raw or "").strip()
+            if not sym_clean or isinstance(delta_raw, bool) or not isinstance(delta_raw, int):
+                raise ValueError("alignment_expected_deltas_invalid")
+            normalized_expected[sym_clean] = delta_raw
+        actual_diffs = {
+            item["symbol"]: int(item["diff_shares"]) for item in before["mismatches"]
+        }
+        for sym, exp_delta in normalized_expected.items():
+            actual_delta = int(broker_map.get(sym, 0)) - int(before["ledger_holdings"].get(sym, 0))
+            if actual_delta != exp_delta:
+                return {
+                    "status": "blocked",
+                    "aligned": False,
+                    "reason": "alignment_share_diff_mismatch",
+                    "symbol": sym,
+                    "expected_delta_shares": exp_delta,
+                    "actual_diff_shares": actual_delta,
+                    "ledger_shares": int(before["ledger_holdings"].get(sym, 0)),
+                    "broker_shares": int(broker_map.get(sym, 0)),
+                    "alignment_id": alignment_id,
+                    "before": before,
+                    "after": before,
+                }
+        unexpected_other = [sym for sym in actual_diffs if sym not in normalized_expected]
+        if unexpected_other:
+            return {
+                "status": "blocked",
+                "aligned": False,
+                "reason": "alignment_unexpected_other_symbol_mismatch",
+                "unexpected_symbols": sorted(unexpected_other),
+                "alignment_id": alignment_id,
+                "before": before,
+                "after": before,
+            }
+
+    # CR r4 F3(4): resolve prior-day unclosed legs (expired ROD orders from earlier trading days)
+    # by transitioning them to terminal state with explicit audit trail.
+    resolved_prior_day_legs: list[dict[str, Any]] = []
+    touched_intents: set[str] = set()
+    for leg in before["unreconciled_prior_day_legs"]:
+        leg_id = str(leg.get("leg_id") or "")
+        intent_id = str(leg.get("intent_id") or "")
+        requested = int(leg.get("requested_shares") or 0)
+        filled = int(leg.get("filled_shares") or 0)
+        terminal_status = "FILLED" if (requested > 0 and filled >= requested) else "CANCELLED"
+        resolution_note = f"resolved_by_broker_alignment:{alignment_id}"
+        execute_fn(
+            """UPDATE broker_execution_legs
+               SET status = ?,
+                   completed_at = COALESCE(completed_at, ?),
+                   last_error = COALESCE(last_error, ?),
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE leg_id = ?""",
+            [terminal_status, aligned_at, resolution_note, leg_id],
+            timeout,
+        )
+        if intent_id:
+            touched_intents.add(intent_id)
+        resolved_prior_day_legs.append({
+            "leg_id": leg_id,
+            "intent_id": intent_id,
+            "symbol": leg.get("symbol"),
+            "side": leg.get("side"),
+            "trade_date": leg.get("trade_date"),
+            "prior_status": leg.get("status"),
+            "resolved_status": terminal_status,
+            "requested_shares": requested,
+            "filled_shares": filled,
+        })
+    for intent_id in sorted(touched_intents):
+        _refresh_intent_status_for_alignment(query_fn, execute_fn, intent_id, timeout=timeout)
+
+    # CR r4 F3(4): collect & audit-resolve any overfilled legs (filled_shares > requested_shares).
+    resolved_overfilled_legs: list[dict[str, Any]] = []
+    for sym in sorted(before["ledgers"].keys()):
+        for over_leg in before["ledgers"][sym].get("overfilled_legs") or []:
+            resolved_overfilled_legs.append(dict(over_leg))
+
     adjustments: list[dict[str, Any]] = []
     for item in before["mismatches"]:
-        adjustments.append({
+        adj_entry: dict[str, Any] = {
             "symbol": item["symbol"],
             "ledger_shares_before": int(item["ledger_shares"]),
             "broker_shares": int(item["broker_shares"]),
             "delta_shares": int(item["broker_shares"]) - int(item["ledger_shares"]),
             "adopted_unbought": bool(not item["has_system_buy"] and int(item["broker_shares"]) > 0),
-        })
+        }
+        if clean_kind is not None:
+            adj_entry["alignment_kind"] = clean_kind
+        if parsed_proceeds is not None and (expected_deltas is None or item["symbol"] in expected_deltas):
+            adj_entry["net_proceeds_twd"] = parsed_proceeds
+        adjustments.append(adj_entry)
 
     approval_record = (
         {str(k): v for k, v in wei_approval.items()}
         if isinstance(wei_approval, Mapping)
         else None
     )
-    evidence_material = {
+    evidence_material: dict[str, Any] = {
         "schema_version": ALIGNMENT_SCHEMA_VERSION,
         "alignment_id": alignment_id,
         "actor": clean_actor,
@@ -643,6 +933,17 @@ def align_ledger_with_broker(
         "ledger_holdings_before": before["ledger_holdings"],
         "adjustments": adjustments,
     }
+    if clean_kind is not None:
+        evidence_material["alignment_kind"] = clean_kind
+    if parsed_proceeds is not None:
+        evidence_material["net_proceeds_twd"] = parsed_proceeds
+    if clean_bdate is not None:
+        evidence_material["business_date"] = clean_bdate
+    if resolved_prior_day_legs:
+        evidence_material["resolved_prior_day_legs"] = resolved_prior_day_legs
+    if resolved_overfilled_legs:
+        evidence_material["resolved_overfilled_legs"] = resolved_overfilled_legs
+
     digest = clean_evidence or _sha256(evidence_material)
     record = {
         **evidence_material,
@@ -678,10 +979,15 @@ def align_ledger_with_broker(
         "alignment_id": alignment_id,
         "event_id": event_id,
         "evidence_sha256": digest,
+        "alignment_kind": clean_kind,
+        "net_proceeds_twd": parsed_proceeds,
+        "business_date": clean_bdate,
         "actor": clean_actor,
         "reason": clean_reason,
         "aligned_at": aligned_at,
         "adjustments": adjustments,
+        "resolved_prior_day_legs": resolved_prior_day_legs,
+        "resolved_overfilled_legs": resolved_overfilled_legs,
         "before": before,
         "after": after,
     }
@@ -698,7 +1004,8 @@ def list_broker_ledger_alignments(
     rows = query_fn(
         """SELECT event_id, event_time, exchange_sequence, payload_json
            FROM broker_execution_events
-           WHERE event_type = ? AND source = ? AND event_status = ?
+           WHERE broker_order_id IS NULL AND leg_id IS NULL
+             AND event_type = ? AND source = ? AND event_status = ?
            ORDER BY event_time DESC, received_at DESC, event_id DESC
            LIMIT ?""",
         [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS, capped],

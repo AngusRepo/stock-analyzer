@@ -801,6 +801,11 @@ export interface RowImageMirrorSpec {
   readonly columns: readonly string[]
   /** Optional non-PK UNIQUE conflict key columns for 'insert' ON CONFLICT(...) DO UPDATE (CR r1 F2). */
   readonly conflictKeys?: readonly string[]
+  /**
+   * Optional extra columns to include in `RETURNING` (e.g. keyrange `date` for outbox replay
+   * window checks on `strategy_decision_log` UPDATE) without adding them to PG `UPDATE SET`.
+   */
+  readonly extraReturningColumns?: readonly string[]
 }
 
 export interface LearningMirrorD1Meta {
@@ -855,6 +860,20 @@ export interface LearningMirrorSink {
   onUnmirroredContext?(methodName: string, tables: string[]): Promise<void>
   onD1CommitUnknown?(tables: string[]): Promise<void>
   onRowImageOversized?(table: string, rowBytes: number, maxBytes: number): Promise<void>
+  onRowImageChangesMismatch?(info: {
+    table: string
+    op: RowImageWriteOp
+    d1Changes: number
+    returnedRows: number
+  }): Promise<void>
+  onOversizedGroupSplit?(info: {
+    group: number
+    entryCount: number
+    groupBytes: number
+    maxEntries: number
+    maxBytes: number
+    tables: string[]
+  }): Promise<void>
   flushCoalescedTimeoutMarker?(): Promise<void>
   /** Signals transition from foreground invocation to background waitUntil phase (SPEC 12/24 補六). */
   enterBackgroundPhase?(): void
@@ -1952,6 +1971,38 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
       )
     },
 
+    async onRowImageChangesMismatch({ table, op, d1Changes, returnedRows }): Promise<void> {
+      const effectiveTables = resolveEffectiveMarkerTables([table], contextTables)
+      const flushId = generateFlushId(`rowimg_mismatch:${source}`)
+      const res = await writeOpsOutboxRecord(
+        {
+          flushId,
+          source,
+          kind: 'table_dirty',
+          tables: effectiveTables,
+          entryCount: 1,
+          errorClass: 'unmirrored_context',
+          payload: null,
+        },
+        backgroundPhase ? { ...outboxWriterOpts, opsFailuresOnly: true } : outboxWriterOpts,
+      )
+      const persisted = res.persistedToOutbox || res.persistedToKv
+      const summary =
+        `flush_id=${flushId} source=${source} table=${table} op=${op} ` +
+        `d1_changes=${d1Changes} returned_rows=${returnedRows} persisted=${persisted}`
+      logger.warn(`[pg_mirror] row_image_changes_mismatch ${summary}`)
+      await emitAlert('row_image_changes_mismatch', summary)
+    },
+
+    async onOversizedGroupSplit({ group, entryCount, groupBytes, maxEntries, maxBytes, tables }): Promise<void> {
+      const effectiveTables = resolveEffectiveMarkerTables(tables, contextTables)
+      const summary =
+        `source=${source} group=${group} entry_count=${entryCount} group_bytes=${groupBytes} ` +
+        `max_entries=${maxEntries} max_bytes=${maxBytes} table_count=${effectiveTables.length}`
+      logger.warn(`[pg_mirror] batch_group_split_exceeded_cap ${summary}`)
+      await emitAlert('batch_group_split_exceeded_cap', summary)
+    },
+
     async flushCoalescedTimeoutMarker(): Promise<void> {
       await flushCoalescedOutboxBudget(invocationOutboxBudget, {
         source,
@@ -2085,6 +2136,7 @@ export class LearningMirrorRecorder {
     spec: RowImageMirrorSpec,
     rows: readonly Record<string, unknown>[],
     groupId: number,
+    allocateGroupPerChunk = false,
   ): void {
     const table = spec.table
     const pk = [...spec.pk]
@@ -2092,10 +2144,13 @@ export class LearningMirrorRecorder {
     const conflictKeys = spec.conflictKeys && spec.conflictKeys.length > 0 ? [...spec.conflictKeys] : undefined
     const matched = this.contextTableSet.size === 0 || this.contextTableSet.has(table)
 
+    let chunkIdx = 0
     const pushChunk = (chunkRows: Record<string, unknown>[]): void => {
+      const entryGroupId = allocateGroupPerChunk && chunkIdx > 0 ? ++this.group : groupId
+      chunkIdx += 1
       const entry: LearningMirrorRowImageEntry = {
         seq: ++this.seq,
-        group: groupId,
+        group: entryGroupId,
         type: 'row_image',
         op: spec.op,
         table,
@@ -2163,7 +2218,10 @@ export class LearningMirrorRecorder {
 
   recordSingleRowImage(spec: RowImageMirrorSpec, rows: readonly Record<string, unknown>[]): void {
     const groupId = ++this.group
-    this.enqueueRowImageEntry(spec, rows, groupId)
+    // A single-statement row_image split into multiple <=maxBufferBytes chunks has no
+    // cross-statement changes() dependency; allocate distinct group IDs per chunk so normal
+    // multi-chunk single-statement row_image flushes never trigger oversized-batch-split alerts.
+    this.enqueueRowImageEntry(spec, rows, groupId, true)
     this.maybeTriggerFlush()
   }
 
@@ -2290,6 +2348,42 @@ export class LearningMirrorRecorder {
     this.scheduleBackgroundWork(this.flushChain)
   }
 
+  /** Card #961 #3: record table_dirty + S-F safe alert when D1 `meta.changes` != `RETURNING` row count. */
+  recordRowImageChangesMismatch(
+    spec: RowImageMirrorSpec,
+    d1Changes: number,
+    returnedRows: number,
+  ): void {
+    const table = spec.table
+    this.logger.warn(
+      `[pg_mirror] row_image_changes_mismatch source=${this.source} table=${table} op=${spec.op} ` +
+      `d1_changes=${d1Changes} returned_rows=${returnedRows}`,
+    )
+    if (this.sink.onRowImageChangesMismatch) {
+      const p = this.flushChain.then(() =>
+        this.sink.onRowImageChangesMismatch!({
+          table,
+          op: spec.op,
+          d1Changes,
+          returnedRows,
+        }),
+      )
+      this.flushChain = p.catch(() => undefined)
+      this.scheduleBackgroundWork(this.flushChain)
+      return
+    }
+    if (!this.sink.onUnmirroredContext) return
+    const targetTables =
+      table && (this.contextTableSet.size === 0 || this.contextTableSet.has(table))
+        ? [table]
+        : [...this.contextTables]
+    const p = this.flushChain.then(() =>
+      this.sink.onUnmirroredContext!(`row_image_changes_mismatch:${table}`, targetTables),
+    )
+    this.flushChain = p.catch(() => undefined)
+    this.scheduleBackgroundWork(this.flushChain)
+  }
+
   /**
    * Handle a failed D1 learning write per SPEC appendix `12/23 補「D1 結果不明」`.
    * Awaits writing `table_dirty (error_class='d1_commit_unknown')` before the caller
@@ -2351,57 +2445,180 @@ export class LearningMirrorRecorder {
         this.bufferTables = new Set<string>()
         this.bufferHasUnmatchedTable = false
 
-        // SPEC 12/25 #7: split large accumulated buffers (e.g. a batch of row_image updates)
-        // into ordered <= maxBufferBytes (2 MiB) / maxBufferEntries payloads before HTTP POST.
-        let cursor = 0
-        while (cursor < allEntries.length) {
-          const chunkEntries: LearningMirrorEntry[] = []
-          const chunkTables = new Set<string>()
-          let chunkHasUnmatched = false
-          let chunkBytes = 128
-
-          while (cursor < allEntries.length) {
-            const nextEntry = allEntries[cursor]
-            const nextBytes = allEntryBytes[cursor] ?? utf8ByteLength(JSON.stringify(nextEntry))
-            if (
-              chunkEntries.length > 0 &&
-              (chunkEntries.length >= this.maxBufferEntries || chunkBytes + nextBytes > this.maxBufferBytes)
-            ) {
-              break
-            }
-            chunkEntries.push(nextEntry)
-            chunkBytes += nextBytes
-            if (nextEntry.type === 'row_image') {
-              if (this.contextTableSet.size === 0 || this.contextTableSet.has(nextEntry.table)) {
-                chunkTables.add(nextEntry.table)
-              } else {
-                chunkHasUnmatched = true
-              }
-            } else {
-              const matched = extractLearningTableHints(nextEntry.sql, this.contextTableSet)
-              if (matched.length === 0) {
-                chunkHasUnmatched = true
-              } else {
-                for (const tbl of matched) chunkTables.add(tbl)
-              }
-            }
-            cursor += 1
+        // Card #961 #1 / SPEC 12/25 #7: plan ordered flush chunks strictly at `group`
+        // (D1 batch) boundaries so a single D1 batch (e.g. DELETE + learning_retention_releases_v1
+        // receipt using changes()) is NEVER cut across two HTTP flush payloads.
+        // Only split mid-group if a single group by itself exceeds maxBufferEntries / maxBufferBytes,
+        // and emit an explicit warning + alert when that happens.
+        const groups: Array<{
+          groupId: number
+          start: number
+          end: number
+          count: number
+          bytes: number
+        }> = []
+        let gStart = 0
+        while (gStart < allEntries.length) {
+          const gId = allEntries[gStart].group
+          let gEnd = gStart
+          let gBytes = 0
+          while (gEnd < allEntries.length && allEntries[gEnd].group === gId) {
+            gBytes += allEntryBytes[gEnd] ?? utf8ByteLength(JSON.stringify(allEntries[gEnd]))
+            gEnd += 1
           }
+          groups.push({ groupId: gId, start: gStart, end: gEnd, count: gEnd - gStart, bytes: gBytes })
+          gStart = gEnd
+        }
 
+        const collectEntryTables = (
+          entry: LearningMirrorEntry,
+          targetSet: Set<string>,
+        ): boolean => {
+          if (entry.type === 'row_image') {
+            if (this.contextTableSet.size === 0 || this.contextTableSet.has(entry.table)) {
+              targetSet.add(entry.table)
+              return false
+            }
+            return true
+          }
+          const matched = extractLearningTableHints(entry.sql, this.contextTableSet)
+          if (matched.length === 0) return true
+          for (const tbl of matched) targetSet.add(tbl)
+          return false
+        }
+
+        interface PlannedChunk {
+          entries: LearningMirrorEntry[]
+          tables: string[]
+          oversizedAlert?: {
+            group: number
+            entryCount: number
+            groupBytes: number
+            maxEntries: number
+            maxBytes: number
+            tables: string[]
+          }
+        }
+
+        const plannedChunks: PlannedChunk[] = []
+        let chunkEntries: LearningMirrorEntry[] = []
+        let chunkTables = new Set<string>()
+        let chunkHasUnmatched = false
+        let chunkBytes = 128
+
+        const appendEntryToChunk = (entry: LearningMirrorEntry, entryBytes: number): void => {
+          chunkEntries.push(entry)
+          chunkBytes += entryBytes
+          if (collectEntryTables(entry, chunkTables)) {
+            chunkHasUnmatched = true
+          }
+        }
+
+        const sealCurrentChunk = (
+          oversizedAlert?: PlannedChunk['oversizedAlert'],
+        ): void => {
+          if (chunkEntries.length === 0) return
           const tables = chunkHasUnmatched
             ? [...this.contextTables]
             : resolveEffectiveMarkerTables([...chunkTables], this.contextTables)
+          plannedChunks.push({
+            entries: chunkEntries,
+            tables,
+            ...(oversizedAlert ? { oversizedAlert } : {}),
+          })
+          chunkEntries = []
+          chunkTables = new Set<string>()
+          chunkHasUnmatched = false
+          chunkBytes = 128
+        }
+
+        for (const grp of groups) {
+          const fitsSingleChunk =
+            grp.count <= this.maxBufferEntries && 128 + grp.bytes <= this.maxBufferBytes
+          if (fitsSingleChunk) {
+            if (
+              chunkEntries.length > 0 &&
+              (chunkEntries.length + grp.count > this.maxBufferEntries ||
+                chunkBytes + grp.bytes > this.maxBufferBytes)
+            ) {
+              sealCurrentChunk()
+            }
+            for (let i = grp.start; i < grp.end; i += 1) {
+              const entry = allEntries[i]
+              const entryBytes = allEntryBytes[i] ?? utf8ByteLength(JSON.stringify(entry))
+              appendEntryToChunk(entry, entryBytes)
+            }
+            continue
+          }
+
+          // Oversized single group: flush any preceding groups cleanly first.
+          sealCurrentChunk()
+
+          let pendingAlert: PlannedChunk['oversizedAlert']
+          if (grp.count > 1) {
+            const grpTables = new Set<string>()
+            let grpUnmatched = false
+            for (let i = grp.start; i < grp.end; i += 1) {
+              if (collectEntryTables(allEntries[i], grpTables)) grpUnmatched = true
+            }
+            const resolvedGrpTables = grpUnmatched
+              ? [...this.contextTables]
+              : resolveEffectiveMarkerTables([...grpTables], this.contextTables)
+            pendingAlert = {
+              group: grp.groupId,
+              entryCount: grp.count,
+              groupBytes: grp.bytes,
+              maxEntries: this.maxBufferEntries,
+              maxBytes: this.maxBufferBytes,
+              tables: resolvedGrpTables,
+            }
+          }
+
+          for (let i = grp.start; i < grp.end; i += 1) {
+            const entry = allEntries[i]
+            const entryBytes = allEntryBytes[i] ?? utf8ByteLength(JSON.stringify(entry))
+            if (
+              chunkEntries.length > 0 &&
+              (chunkEntries.length >= this.maxBufferEntries ||
+                chunkBytes + entryBytes > this.maxBufferBytes)
+            ) {
+              sealCurrentChunk(pendingAlert)
+              pendingAlert = undefined
+            }
+            appendEntryToChunk(entry, entryBytes)
+          }
+          sealCurrentChunk(pendingAlert)
+        }
+
+        sealCurrentChunk()
+
+        for (const chunk of plannedChunks) {
+          if (chunk.oversizedAlert) {
+            const info = chunk.oversizedAlert
+            this.logger.warn(
+              `[pg_mirror] batch_group_split_exceeded_cap source=${this.source} group=${info.group} ` +
+              `entry_count=${info.entryCount} group_bytes=${info.groupBytes} max_entries=${info.maxEntries} ` +
+              `max_bytes=${info.maxBytes} table_count=${info.tables.length}`,
+            )
+            if (this.sink.onOversizedGroupSplit) {
+              try {
+                await this.sink.onOversizedGroupSplit(info)
+              } catch {
+                // Alert error must never abort flush.
+              }
+            }
+          }
           const payload: LearningMirrorFlushPayload = {
             flush_id: generateFlushId(this.source),
             source: this.source,
-            entries: chunkEntries,
+            entries: chunk.entries,
           }
           this.metrics.flushedBatches += 1
           try {
-            await this.sink.sendFlush(payload, { tables, useBudgetMarker })
+            await this.sink.sendFlush(payload, { tables: chunk.tables, useBudgetMarker })
           } catch {
             this.logger.error(
-              `[pg_mirror] sink_send_unexpected_error flush_id=${payload.flush_id} source=${this.source} entry_count=${chunkEntries.length}`,
+              `[pg_mirror] sink_send_unexpected_error flush_id=${payload.flush_id} source=${this.source} entry_count=${chunk.entries.length}`,
             )
           }
         }
@@ -2519,12 +2736,29 @@ function validateRowImageSpec(spec: RowImageMirrorSpec): RowImageMirrorSpec {
     }
     normalizedConflictKeys = [...spec.conflictKeys]
   }
+  let normalizedExtraReturningColumns: string[] | undefined
+  if (spec.extraReturningColumns !== undefined) {
+    if (!Array.isArray(spec.extraReturningColumns)) {
+      throw new Error('row_image extraReturningColumns must be an array when provided')
+    }
+    for (const col of spec.extraReturningColumns) {
+      if (!isSafeRowImageIdent(col, true)) {
+        throw new Error(`Unsafe row_image extraReturningColumn identifier: ${String(col)}`)
+      }
+    }
+    if (spec.extraReturningColumns.length > 0) {
+      normalizedExtraReturningColumns = [...spec.extraReturningColumns]
+    }
+  }
   return {
     op: spec.op,
     table: spec.table,
     pk: [...spec.pk],
     columns: [...spec.columns],
     ...(normalizedConflictKeys ? { conflictKeys: normalizedConflictKeys } : {}),
+    ...(normalizedExtraReturningColumns
+      ? { extraReturningColumns: normalizedExtraReturningColumns }
+      : {}),
   }
 }
 
@@ -2535,8 +2769,15 @@ export function buildRowImageReturningSql(sql: string, spec: RowImageMirrorSpec)
   if (/\bRETURNING\b/i.test(base)) return base
   const retCols =
     valid.op === 'delete'
-      ? valid.pk
-      : Array.from(new Set([...valid.pk, ...(valid.conflictKeys ?? []), ...valid.columns]))
+      ? Array.from(new Set([...valid.pk, ...(valid.extraReturningColumns ?? [])]))
+      : Array.from(
+          new Set([
+            ...valid.pk,
+            ...(valid.conflictKeys ?? []),
+            ...valid.columns,
+            ...(valid.extraReturningColumns ?? []),
+          ]),
+        )
   const quoted = retCols.map((c) => `"${c}"`).join(', ')
   return `${base} RETURNING ${quoted}`
 }
@@ -2648,6 +2889,17 @@ function extractD1Meta(result: unknown): LearningMirrorD1Meta {
   }
 }
 
+function detectRowImageChangesMismatch(
+  result: unknown,
+  returnedRowCount: number,
+): { mismatch: boolean; d1Changes: number | null } {
+  const rawMeta = extractD1Meta(result)
+  if (rawMeta.changes !== null && rawMeta.changes !== returnedRowCount) {
+    return { mismatch: true, d1Changes: rawMeta.changes }
+  }
+  return { mismatch: false, d1Changes: rawMeta.changes }
+}
+
 function isD1ResultFailure(result: unknown): {
   failed: boolean
   error: unknown
@@ -2737,8 +2989,12 @@ function wrapPreparedStatement(
               await recorder.recordD1WriteError([sql], buildD1ResultFailureError(failure))
             } else if (usedRowImageReturning && state.rowImageSpec) {
               const rows = normalizeRowImageRows(result?.results)
+              const changesCheck = detectRowImageChangesMismatch(result, rows.length)
               try {
                 recorder.recordSingleRowImage(state.rowImageSpec, rows)
+                if (changesCheck.mismatch && changesCheck.d1Changes !== null) {
+                  recorder.recordRowImageChangesMismatch(state.rowImageSpec, changesCheck.d1Changes, rows.length)
+                }
               } catch {
                 // Mirror failure must never affect D1 return value.
               }
@@ -2783,8 +3039,12 @@ function wrapPreparedStatement(
               await recorder.recordD1WriteError([sql], buildD1ResultFailureError(failure))
             } else if (usedRowImageReturning && state.rowImageSpec) {
               const rows = normalizeRowImageRows(result?.results)
+              const changesCheck = detectRowImageChangesMismatch(result, rows.length)
               try {
                 recorder.recordSingleRowImage(state.rowImageSpec, rows)
+                if (changesCheck.mismatch && changesCheck.d1Changes !== null) {
+                  recorder.recordRowImageChangesMismatch(state.rowImageSpec, changesCheck.d1Changes, rows.length)
+                }
               } catch {
                 // Mirror failure must never affect D1 return value.
               }
@@ -2946,6 +3206,7 @@ async function wrapBatchCall(
       }
       if (execMeta[i]?.usedRowImageReturning && st.rowImageSpec) {
         const rows = normalizeRowImageRows(results[i]?.results)
+        const changesCheck = detectRowImageChangesMismatch(results[i], rows.length)
         callerResults[i] = sanitizeReturningCallerResult(
           results[i],
           rows.length,
@@ -2957,6 +3218,9 @@ async function wrapBatchCall(
           d1Meta: { changes: rows.length, last_row_id: null },
           rowImage: { spec: st.rowImageSpec, rows },
         })
+        if (changesCheck.mismatch && changesCheck.d1Changes !== null) {
+          recorder.recordRowImageChangesMismatch(st.rowImageSpec, changesCheck.d1Changes, rows.length)
+        }
         if (failure.priorAttemptUnknown || (batchHasRowImage && readRestD1PriorUnknownEpoch(target) > priorEpochBefore)) {
           // CR r1 F4: retry succeeded after an unknown-outcome attempt -> also mark table_dirty.
           unknownFailedWriteSqls.push(st.sql)

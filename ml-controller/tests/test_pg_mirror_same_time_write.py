@@ -745,3 +745,245 @@ def test_apply_row_image_fake_cursor_conflict_keys_and_last_write_wins_dedupe() 
     assert col_arrays[0] == ["dec-new"], f"Expected last-write-wins dedupe keeping ['dec-new'], got {col_arrays[0]}"
     reason_idx = cols.index("reason_code")
     assert col_arrays[reason_idx] == ["second-wins"]
+
+
+def test_ci_ratchet_dynamic_write_count_guard_and_extra_returning_date(
+    tmp_path: Path,
+) -> None:
+    """Card #961 #2 & #4:
+    (a) Adding an unregistered dynamic write with the SAME (file, verb, table) as an existing
+        registered dynamic write (e.g. `INSERT INTO strategy_decision_log` in `strategyLearning.ts`)
+        MUST turn `check_learning_same_time_write.run_check` RED!
+    (b) Removing `extraReturningColumns: ['date']` from `strategyLearning.ts` strategy_decision_log
+        row_image UPDATE MUST turn `check_learning_same_time_write.run_check` RED!
+    """
+    import os
+    import shutil
+
+    target_rel = "worker/src/lib/strategyLearning.ts"
+    tmp_root = tmp_path / "repo_961_dyn_guard"
+    tmp_root.mkdir()
+    for child in REPO_ROOT.iterdir():
+        if child.name == ".git":
+            continue
+        dst = tmp_root / child.name
+        if child.name != "worker":
+            os.symlink(child, dst)
+        else:
+            dst.mkdir()
+            for sub in child.iterdir():
+                sub_dst = dst / sub.name
+                if sub.name != "src":
+                    os.symlink(sub, sub_dst)
+                else:
+                    sub_dst.mkdir()
+                    for sub2 in sub.iterdir():
+                        sub2_dst = sub_dst / sub2.name
+                        if sub2.name != "lib":
+                            os.symlink(sub2, sub2_dst)
+                        else:
+                            sub2_dst.mkdir()
+                            for leaf in sub2.iterdir():
+                                if leaf.name == "strategyLearning.ts":
+                                    shutil.copy2(leaf, sub2_dst / leaf.name)
+                                else:
+                                    os.symlink(leaf, sub2_dst / leaf.name)
+
+    fp = tmp_root / target_rel
+    original = fp.read_text(encoding="utf-8")
+
+    # Baseline passes cleanly
+    rep_base = same_time_check.run_check(tmp_root)
+    assert rep_base["ok"] is True, f"Baseline temp repo should pass: {rep_base['errors']}"
+    assert rep_base["summary"]["dynamic_count_exceeded"] == 0
+
+    # (a) Card #961 #2: append a brand-new unregistered dynamic `INSERT INTO strategy_decision_log`
+    extra_dyn_snippet = (
+        "\nexport async function _card961ProbeUnregisteredDynamicInsert(db: any, cols: string) {\n"
+        "  await db.prepare(`INSERT INTO strategy_decision_log (${cols}) VALUES (?)`).bind('x').run()\n"
+        "}\n"
+    )
+    try:
+        fp.write_text(original + extra_dyn_snippet, encoding="utf-8")
+        rep_dyn = same_time_check.run_check(tmp_root)
+        assert rep_dyn["ok"] is False, (
+            "Card #961 #2 FAIL: adding an unregistered dynamic write with existing (file, verb, table) MUST turn RED!"
+        )
+        assert rep_dyn["summary"]["dynamic_count_exceeded"] >= 1
+        assert any("Dynamic write count exceeded" in err and "strategy_decision_log" in err for err in rep_dyn["errors"])
+    finally:
+        fp.write_text(original, encoding="utf-8")
+
+    # (b) Card #961 #4: removing `extraReturningColumns: ['date']` from strategyLearning.ts MUST turn RED!
+    needle = "extraReturningColumns: ['date'],"
+    assert needle in original, "expected extraReturningColumns: ['date'] in strategyLearning.ts"
+    try:
+        fp.write_text(original.replace(needle, "// extraReturningColumns removed", 1), encoding="utf-8")
+        rep_no_date = same_time_check.run_check(tmp_root)
+        assert rep_no_date["ok"] is False, (
+            "Card #961 #4 FAIL: removing extraReturningColumns: ['date'] from strategy_decision_log UPDATE MUST turn RED!"
+        )
+        assert any("extraReturningColumns" in err for err in rep_no_date["errors"])
+    finally:
+        fp.write_text(original, encoding="utf-8")
+
+
+def test_python_hook_row_image_meta_changes_mismatch_writes_table_dirty_and_warns(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Card #961 #3: in Python pg_mirror hook (_post & _post_raw), when D1 `meta.changes` !=
+    `RETURNING` row count, hook MUST write `table_dirty` (`unmirrored_context`) and log a warning."""
+    outbox_calls: list[dict[str, Any]] = []
+    flushes: list[dict[str, Any]] = []
+    scripted = {"changes": 3, "rows": [{"id": 101}]}
+
+    def _fake_post(body: dict[str, Any], timeout: float = 60.0, database_id: str | None = None, max_attempts: int | None = None) -> dict[str, Any]:
+        return {
+            "success": True,
+            "result": [
+                {
+                    "success": True,
+                    "results": list(scripted["rows"]),
+                    "meta": {"changes": scripted["changes"], "last_row_id": 0},
+                }
+            ],
+        }
+
+    def _fake_post_raw(body: dict[str, Any], timeout: float = 60.0, database_id: str | None = None, max_attempts: int | None = None) -> dict[str, Any]:
+        return {
+            "success": True,
+            "result": [
+                {
+                    "success": True,
+                    "results": {"columns": ["id"], "rows": [[r["id"]] for r in scripted["rows"]]},
+                    "meta": {"changes": scripted["changes"], "last_row_id": 0},
+                }
+            ],
+        }
+
+    d1_mod = SimpleNamespace(CF_D1_DB_ID="learning-db-test", _post=_fake_post, _post_raw=_fake_post_raw)
+    monkeypatch.setattr(
+        pg_apply,
+        "apply_flush",
+        lambda payload, **kw: (flushes.append(payload), pg_apply.ApplyResult(status="applied", flush_id=payload["flush_id"]))[1],
+    )
+
+    res = pg_hook.install(
+        source="controller:ml-controller",
+        d1_module=d1_mod,
+        routing_provider=lambda: {"mode": "dual_write_read_d1"},
+        outbox_writer=lambda **kw: (outbox_calls.append(kw), True)[1],
+        env={"CF_D1_LEARNING_DB_ID": "learning-db-test"},
+    )
+    assert res.installed is True
+    try:
+        del_sql = mark_row_image_sql(
+            "DELETE FROM parameter_candidate_evidence WHERE candidate_id = ?",
+            op="delete",
+            table="parameter_candidate_evidence",
+            pk=("id",),
+        )
+        with caplog.at_level("WARNING", logger="pg_mirror.hook"):
+            # 1) _post mismatch: meta.changes=3 vs 1 returned row
+            d1_mod._post({"sql": del_sql, "params": ["cand-1"]}, database_id="learning-db-test")
+            # 2) _post_raw mismatch: meta.changes=2 vs 1 returned row
+            scripted["changes"] = 2
+            d1_mod._post_raw({"batch": [{"sql": del_sql, "params": ["cand-1"]}]}, database_id="learning-db-test")
+            # 3) Control: meta.changes=1 == 1 returned row -> NO extra table_dirty
+            scripted["changes"] = 1
+            d1_mod._post({"sql": del_sql, "params": ["cand-1"]}, database_id="learning-db-test")
+
+        dirty = [c for c in outbox_calls if c.get("kind") == "table_dirty"]
+        assert len(dirty) == 2, f"Expected exactly 2 table_dirty writes for mismatches, got {dirty}"
+        for d in dirty:
+            assert d["error_class"] == "unmirrored_context"
+            assert list(d["tables"]) == ["parameter_candidate_evidence"]
+            assert str(d["flush_id"]).startswith("rowimg-mismatch-")
+        warn_msgs = [r.getMessage() for r in caplog.records if "row_image_changes_mismatch" in r.getMessage()]
+        assert len(warn_msgs) == 2
+        assert "d1_changes=3 returned_rows=1" in warn_msgs[0]
+        assert "d1_changes=2 returned_rows=1" in warn_msgs[1]
+    finally:
+        pg_hook.uninstall(d1_mod)
+
+
+def test_strategy_decision_log_row_image_update_with_date_survives_outbox_replay_and_skips_date_set() -> None:
+    """Card #961 #4: strategy_decision_log row_image UPDATE payload carrying `date` in `rows`
+    (from `extraReturningColumns: ['date']`, without `date` in `columns`):
+    (1) passes `catchup._payload_is_window_safe` -> True for in-window rows (no weekend reload!),
+    (2) fails closed -> False when `date` is missing or off-window,
+    (3) applies cleanly via `pg_apply._apply_row_image_entry` without putting `date` in PG `SET`."""
+    from datetime import datetime, timezone
+
+    catalog = {
+        "strategy_decision_log": SimpleNamespace(
+            table="strategy_decision_log",
+            catchup_class="full",
+            scale_tier="large_ge_20k",
+            keyrange_column="date",
+            keyrange_mode="date_lookback",
+            keyrange_window_days=45,
+            off_window_mutable=True,
+            pk_columns=("decision_id",),
+            unique_key_sets=(),
+        )
+    }
+    now_utc = datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc)
+    entry_with_date = {
+        "type": "row_image",
+        "op": "update",
+        "table": "strategy_decision_log",
+        "pk": ["decision_id"],
+        "columns": [
+            "evaluable", "evaluability_status", "unavailable_reason",
+            "evaluation_contract_version", "matched", "match_score", "reason_code", "evidence_json",
+        ],
+        "rows": [
+            {
+                "decision_id": "dec-961",
+                "date": "2026-12-20",
+                "evaluable": 1,
+                "evaluability_status": "EVALUABLE",
+                "unavailable_reason": None,
+                "evaluation_contract_version": "strategy-evaluation-v2",
+                "matched": 1,
+                "match_score": 0.95,
+                "reason_code": "strategy_spec_matched",
+                "evidence_json": "{\"ok\":true}",
+            }
+        ],
+        "d1_meta": {"changes": 1},
+    }
+    assert pg_catchup._payload_is_window_safe(
+        {"entries": [entry_with_date]}, tables=("strategy_decision_log",), catalog=catalog, now_utc=now_utc
+    ) is True, "in-window strategy_decision_log row_image UPDATE with date MUST pass outbox replay window check"
+
+    # Removing `date` from the row MUST flip _payload_is_window_safe to False (needs_weekend_reload)!
+    row_without_date = {k: v for k, v in entry_with_date["rows"][0].items() if k != "date"}
+    entry_without_date = {**entry_with_date, "rows": [row_without_date]}
+    assert pg_catchup._payload_is_window_safe(
+        {"entries": [entry_without_date]}, tables=("strategy_decision_log",), catalog=catalog, now_utc=now_utc
+    ) is False
+
+    # PG apply executes cleanly and does NOT touch "date" in UPDATE SET
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeCursor:
+        def execute(self, sql: str, params: Any = None) -> None:
+            executed.append((sql, params))
+
+        def fetchall(self) -> list[Any]:
+            return []
+
+    pg_changes, mismatch, unsupported, rec = pg_apply._apply_row_image_entry(
+        _FakeCursor(),
+        entry_with_date,
+        applied_at="2026-12-26 00:00:00",
+        flush_id="f-961-date",
+        source="worker",
+    )
+    assert (pg_changes, mismatch, unsupported, rec) == (1, 0, 0, 0)
+    assert len(executed) == 1
+    assert '"date" =' not in executed[0][0], "PG UPDATE SET must not overwrite immutable date column"
+    assert '"evaluable" =' in executed[0][0]

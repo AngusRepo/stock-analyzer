@@ -177,6 +177,9 @@
         "reason_code",
         "evidence_json"
       ],
+      "extra_returning_columns": [
+        "date"
+      ],
       "marker_files": [
         "worker/src/lib/strategyLearning.ts"
       ],
@@ -209,6 +212,9 @@
         "match_score",
         "reason_code",
         "evidence_json"
+      ],
+      "extra_returning_columns": [
+        "date"
       ],
       "marker_files": [
         "worker/src/lib/strategyNeutralRelabel.ts"
@@ -1633,6 +1639,9 @@
       "columns": [
         "context_json",
         "evidence_json"
+      ],
+      "extra_returning_columns": [
+        "date"
       ],
       "marker_files": [
         "worker/src/lib/auditJsonArchive.ts"

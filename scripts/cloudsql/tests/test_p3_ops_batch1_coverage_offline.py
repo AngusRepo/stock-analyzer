@@ -49,6 +49,7 @@ from p3_ops_batch1_sql_catalog import (  # noqa: E402
     OpsBatch1DualSql,
     load_all_ops_batch1_dual_sql,
     load_post_verify_receipt_lock_sql,
+    load_strategy_learning_stage_lock_sql,
 )
 from pg_mirror.translate import load_domain_schema  # noqa: E402
 from pg_native_parity import verify_parity_sha_lockfile  # noqa: E402
@@ -195,6 +196,7 @@ class TestP3OpsBatch1CoverageAndGuardsOffline(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.catalog = load_all_ops_batch1_dual_sql(REPO_ROOT)
         cls.lock_timeout_sql, cls.lock_advisory_sql = load_post_verify_receipt_lock_sql(REPO_ROOT)
+        cls.sl_lock_timeout_sql, cls.sl_lock_advisory_sql = load_strategy_learning_stage_lock_sql(REPO_ROOT)
         cls.ops_schema = load_domain_schema("ops", REPO_ROOT / "worker/domain-schemas/ops.sql")
         cls.inventory = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8"))
 
@@ -256,9 +258,37 @@ class TestP3OpsBatch1CoverageAndGuardsOffline(unittest.TestCase):
         ]
         self.assertEqual(missing_locks, [], f"SPEC #5 Batch 1 writes missing lock metadata: {missing_locks}")
 
-        # Verify claimReceipt specifically uses ops_post_verify_receipt_advisory_lock
+        # Verify claimReceipt specifically uses exact PG advisory lock expression
         claim_inv = next(s for s in self.inventory["statements"] if s["statement_key"] == "ops:write:782b68d32cc549e7")
-        self.assertEqual(claim_inv["lock"], "ops_post_verify_receipt_advisory_lock")
+        self.assertEqual(
+            claim_inv["lock"],
+            "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+        )
+
+        # CR r3 / PR #928 F2: pipelineStageLease.ts standalone ops:strategy_learning_stage lock
+        self.assertIn("pg_advisory_xact_lock", self.sl_lock_advisory_sql)
+        self.assertIn("ops:strategy_learning_stage:", self.sl_lock_advisory_sql)
+        self.assertNotIn("INSERT", self.sl_lock_advisory_sql.upper())
+        self.assertNotIn("UPDATE", self.sl_lock_advisory_sql.upper())
+        self.assertEqual(self.sl_lock_timeout_sql, "SET LOCAL lock_timeout = '5s'")
+
+        expected_sl_lock = "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))"
+        post_verify_write_keys = (
+            "ops:write:45d7c13df156a31e",  # enqueueInsertPostVerify
+            "ops:write:de00c4e7ac553c57",  # enqueueAdoptPostVerify
+            "ops:write:346190a979cf8043",  # enqueueSupersedePostVerify
+            "ops:write:b3f2dd3560f2d2ea",  # enqueueAuthorizedInsertPostVerify
+            "ops:write:ce5d773bd5ae4aee",  # enqueueAuthorizedTransitionPostVerify
+        )
+        for key in post_verify_write_keys:
+            pv_pg = self.catalog[f"{key}::post_verify"].pg_sql
+            self.assertNotIn("pg_advisory_xact_lock", pv_pg, f"{key}::post_verify must keep lock standalone")
+            inv_row = next(s for s in self.inventory["statements"] if s["statement_key"] == key)
+            self.assertEqual(
+                inv_row["lock"],
+                expected_sl_lock,
+                f"CR r3 F2: {key} must be registered with ops:strategy_learning_stage advisory lock in sql_write_locks.json",
+            )
 
     def test_04_all_138_cases_pass_offline_structural_and_semantic_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}
@@ -274,6 +304,8 @@ class TestP3OpsBatch1CoverageAndGuardsOffline(unittest.TestCase):
         }
         pairs["__lock__.post_verify_receipt_timeout"] = ("", self.lock_timeout_sql)
         pairs["__lock__.post_verify_receipt_advisory"] = ("", self.lock_advisory_sql)
+        pairs["__lock__.strategy_learning_stage_timeout"] = ("", self.sl_lock_timeout_sql)
+        pairs["__lock__.strategy_learning_stage_advisory"] = ("", self.sl_lock_advisory_sql)
 
         errs = verify_parity_sha_lockfile(P3_OPS_BATCH1_SHA_LOCK_PATH, pairs)
         self.assertEqual(errs, [], f"Live parity SHA lockfile drift: {errs}")

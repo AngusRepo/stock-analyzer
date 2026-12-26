@@ -56927,8 +56927,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueSupersedePostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before superseding post_verify_chain; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:write:45d7c13df156a31e",
@@ -56949,8 +56949,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "single_row",
-      "lock_rationale": "Single PK (business_date, stage) INSERT ON CONFLICT DO NOTHING; PK uniqueness serializes concurrent enqueues on the same stage, and the strategy_learning_runs check is a monotonic read-only guard."
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueInsertPostVerify inspects ops.strategy_learning_runs for foreign live leases; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock with 5s lock_timeout shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:write:d4ef9e8ef19c2424",
@@ -56993,8 +56993,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAdoptPostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before replacing post_verify_chain owner; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:read:282a6449e34ce5ce",
@@ -57037,8 +57037,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "single_row",
-      "lock_rationale": "Single PK (business_date, stage) INSERT ON CONFLICT DO NOTHING; PK uniqueness serializes concurrent enqueues and the authority row check is a monotonic read-only precondition."
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAuthorizedInsertPostVerify inspects ops.strategy_learning_runs for foreign live leases; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:write:ce5d773bd5ae4aee",
@@ -57059,8 +57059,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAuthorizedTransitionPostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before taking over post_verify_chain; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:write:98bd213a07cf2d42",
@@ -57841,7 +57841,7 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "ops_post_verify_receipt_advisory_lock",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
       "lock_rationale": "CR r1 F1 + SPEC concurrency rule #2/#3: cross-row NOT EXISTS across distinct receipt_key PKs on the same business_date; MUST run standalone SET LOCAL lock_timeout='5000ms' + SELECT pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0)) as first statements in the transaction."
     },
     {
@@ -57952,7 +57952,7 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "ops_post_verify_receipt_advisory_lock",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
       "lock_rationale": "Shares per-business_date pg_advisory_xact_lock ('ops:post_verify_receipt:' || business_date, 5s lock_timeout) with claimReceipt so stale-lease reclaim and new task claims serialize cleanly."
     },
     {
@@ -57974,7 +57974,7 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "ops_post_verify_receipt_advisory_lock",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
       "lock_rationale": "Shares per-business_date pg_advisory_xact_lock ('ops:post_verify_receipt:' || business_date, 5s lock_timeout) with claimReceipt during invalidated-receipt archival."
     },
     {

@@ -985,6 +985,30 @@ export async function queuePostVerifyStage(
 }
 
 /**
+ * Card #956 (P3 `ops` Phase 1 Batch 1, CR r3 / PR #928 F2): Standalone PG advisory lock for
+ * cross-table `(ops.pipeline_stage_runs, ops.strategy_learning_runs)` serialization per
+ * `business_date` (SPEC concurrency rules #2-#4; D1 runtime untouched).
+ *
+ * Shared writers that MUST execute `STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL` followed by
+ * `STRATEGY_LEARNING_STAGE_LOCK_PG_SQL` as the first statements in the same PG transaction:
+ * - `worker/src/lib/pipelineStageLease.ts` (all 5 `post_verify_chain` writes):
+ *   1. `PIPELINE_STAGE_LEASE_PG_SQL.enqueueInsertPostVerify` (`ops:write:45d7c13df156a31e`)
+ *   2. `PIPELINE_STAGE_LEASE_PG_SQL.enqueueAdoptPostVerify` (`ops:write:de00c4e7ac553c57`)
+ *   3. `PIPELINE_STAGE_LEASE_PG_SQL.enqueueSupersedePostVerify` (`ops:write:346190a979cf8043`)
+ *   4. `PIPELINE_STAGE_LEASE_PG_SQL.enqueueAuthorizedInsertPostVerify` (`ops:write:b3f2dd3560f2d2ea`)
+ *   5. `PIPELINE_STAGE_LEASE_PG_SQL.enqueueAuthorizedTransitionPostVerify` (`ops:write:ce5d773bd5ae4aee`)
+ * - `worker/src/lib/strategyLearningRunState.ts` (PR #928, all 8 cross-table writes:
+ *   `propagateTerminalFailure`, `resumeRepairedStrategyLearningRun` stmts 1 & 2,
+ *   `markStrategyLearningRunFinalized`, `closeStrategyLearningPostVerifyStage`,
+ *   `adoptStrategyLearningPostVerifyAuthority`, `reclaimStrategyLearningFinalizedLease`,
+ *   `releaseStrategyLearningFinalizedLease`).
+ */
+export const STRATEGY_LEARNING_STAGE_LOCK_NAMESPACE = 'ops:strategy_learning_stage:'
+export const STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const STRATEGY_LEARNING_STAGE_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))"
+
+/**
  * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
  * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
  */

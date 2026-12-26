@@ -44,6 +44,8 @@ from p3_ops_batch1_sql_catalog import (  # noqa: E402
     P3_OPS_BATCH1_SHA_LOCK_PATH,
     load_all_ops_batch1_dual_sql,
     load_post_verify_receipt_lock_sql,
+    load_strategy_learning_reclaim_peer_sql,
+    load_strategy_learning_stage_lock_sql,
 )
 from pg_native_parity import (  # noqa: E402
     DualDbParityRunner,
@@ -55,6 +57,7 @@ from pg_native_parity import (  # noqa: E402
 
 CATALOG = load_all_ops_batch1_dual_sql(REPO_ROOT)
 LOCK_TIMEOUT_SQL, LOCK_ADVISORY_SQL = load_post_verify_receipt_lock_sql(REPO_ROOT)
+SL_LOCK_TIMEOUT_SQL, SL_LOCK_ADVISORY_SQL = load_strategy_learning_stage_lock_sql(REPO_ROOT)
 
 # Declarative manifest of every case_key exercised in this live parity suite.
 # Verified BOTH offline (test_p3_ops_batch1_coverage_offline.py) AND at runtime here
@@ -1154,6 +1157,8 @@ class TestP3OpsBatch1ParityLive(unittest.TestCase):
         }
         pairs["__lock__.post_verify_receipt_timeout"] = ("", LOCK_TIMEOUT_SQL)
         pairs["__lock__.post_verify_receipt_advisory"] = ("", LOCK_ADVISORY_SQL)
+        pairs["__lock__.strategy_learning_stage_timeout"] = ("", SL_LOCK_TIMEOUT_SQL)
+        pairs["__lock__.strategy_learning_stage_advisory"] = ("", SL_LOCK_ADVISORY_SQL)
 
         if os.environ.get("UPDATE_PARITY_SHA_LOCK") == "1":
             write_parity_sha_lockfile(P3_OPS_BATCH1_SHA_LOCK_PATH, pairs)
@@ -1635,6 +1640,261 @@ class TestP3OpsBatch1Pg16ConcurrencyLive(unittest.TestCase):
             conn_waiter.close()
             conn_holder.rollback()
             conn_holder.close()
+
+    def _seed_strategy_learning_takeover_day(self, business_date: str) -> None:
+        """Seed PR #928 F2 scenario: run-A owns post_verify_chain (`waiting`) and has an
+        EXPIRED finalized strategy_learning_runs lease; run-B has authority (`pipeline_execution`
+        `success`) and is trying to take over `post_verify_chain`."""
+        with self.setup_conn.cursor() as cur:
+            cur.execute("DELETE FROM ops.strategy_learning_runs WHERE business_date = %s", (business_date,))
+            cur.execute("DELETE FROM ops.pipeline_stage_runs WHERE business_date = %s", (business_date,))
+            cur.execute(
+                """INSERT INTO ops.pipeline_stage_runs (
+                     business_date, stage, canonical_run_id, status, queued_at, updated_at
+                   ) VALUES (%s, 'pipeline_execution', 'run-B', 'success', '2027-01-10 08:00:00', '2027-01-10 08:00:00')""",
+                (business_date,),
+            )
+            cur.execute(
+                """INSERT INTO ops.pipeline_stage_runs (
+                     business_date, stage, canonical_run_id, status, queued_at, updated_at
+                   ) VALUES (%s, 'post_verify_chain', 'run-A', 'waiting', '2027-01-10 08:00:00', '2027-01-10 08:00:00')""",
+                (business_date,),
+            )
+            cur.execute(
+                """INSERT INTO ops.strategy_learning_runs (
+                     business_date, canonical_run_id, producer_run_id, status,
+                     lease_owner, lease_expires_at, completed_at, created_at, updated_at
+                   ) VALUES (
+                     %s, 'run-A', 'run-A', 'success',
+                     'owner-A', '2020-01-01 00:00:00', '2027-01-10 08:00:00',
+                     '2027-01-10 08:00:00', '2027-01-10 08:00:00'
+                   )""",
+                (business_date,),
+            )
+        self.setup_conn.commit()
+
+    def _run_ordered_strategy_learning_stage_race(
+        self,
+        *,
+        business_date: str,
+        first_side: str,
+        use_lock_a: bool,
+        use_lock_b: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any], str, str, bool]:
+        """Run a deterministic 2-connection PG16 race between REAL production constants:
+        - Conn A: `strategyLearningRunState.ts::STRATEGY_LEARNING_RUN_STATE_PG_SQL.reclaimStrategyLearningFinalizedLease`
+        - Conn B: `pipelineStageLease.ts::PIPELINE_STAGE_LEASE_PG_SQL.enqueueAuthorizedTransitionPostVerify`
+        Returns `(res_a, res_b, final_stage_owner, final_learning_owner, learning_lease_is_live)`."""
+        import psycopg  # type: ignore[import-not-found]
+
+        self._seed_strategy_learning_takeover_day(business_date)
+        peer_lock_timeout_sql, peer_lock_advisory_sql, reclaim_pg_sql = load_strategy_learning_reclaim_peer_sql(REPO_ROOT)
+        self.assertEqual(
+            SL_LOCK_ADVI_SQL := SL_LOCK_ADVISORY_SQL,
+            peer_lock_advisory_sql,
+            "pipelineStageLease.ts and strategyLearningRunState.ts MUST share the exact same advisory lock SQL!",
+        )
+        self.assertEqual(SL_LOCK_TIMEOUT_SQL, peer_lock_timeout_sql)
+
+        takeover_pg_sql = CATALOG["ops:write:ce5d773bd5ae4aee::post_verify"].pg_sql
+        params_a = ("+900 seconds", business_date, "run-A", "owner-A")
+        params_b = (
+            "run-B",
+            business_date,
+            "post_verify_chain",
+            business_date,
+            "pipeline_execution",
+            "run-B",
+            "success",
+            "success",
+            None,
+            None,
+            None,
+            None,
+            "run-B",
+            "run-B",
+            "run-B",
+        )
+
+        first_exec_done = threading.Event()
+        second_exec_done = threading.Event()
+        both_locked = use_lock_a and use_lock_b
+        out: dict[str, dict[str, Any]] = {}
+
+        def run_side(side: str) -> None:
+            is_first = (first_side == "A" and side == "A") or (first_side == "B" and side == "B")
+            use_lock = use_lock_a if side == "A" else use_lock_b
+            sql = reclaim_pg_sql if side == "A" else takeover_pg_sql
+            params = params_a if side == "A" else params_b
+            lock_to = peer_lock_timeout_sql if side == "A" else SL_LOCK_TIMEOUT_SQL
+            lock_adv = peer_lock_advisory_sql if side == "A" else SL_LOCK_ADVI_SQL
+
+            conn = psycopg.connect(self.dsn, autocommit=False)
+            try:
+                if not is_first:
+                    self.assertTrue(first_exec_done.wait(timeout=5.0))
+                with psycopg.RawCursor(conn) as cur:
+                    if use_lock:
+                        cur.execute(lock_to)
+                        cur.execute(lock_adv, (business_date,))
+                    cur.execute(sql, params)
+                    rows = cur.fetchall() if cur.description else []
+                if is_first:
+                    first_exec_done.set()
+                    if both_locked:
+                        # Give the second connection time to enter and block on pg_advisory_xact_lock
+                        time.sleep(0.15)
+                    else:
+                        # Wait until second side also finishes executing under pre-commit snapshot
+                        second_exec_done.wait(timeout=2.0)
+                else:
+                    second_exec_done.set()
+                conn.commit()
+                out[side] = {"ok": True, "rows": rows}
+            except Exception as exc:
+                conn.rollback()
+                if is_first:
+                    first_exec_done.set()
+                else:
+                    second_exec_done.set()
+                out[side] = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "rows": []}
+            finally:
+                conn.close()
+
+        t_a = threading.Thread(target=run_side, args=("A",))
+        t_b = threading.Thread(target=run_side, args=("B",))
+        t_a.start()
+        t_b.start()
+        t_a.join(timeout=15.0)
+        t_b.join(timeout=15.0)
+        self.assertTrue(out["A"]["ok"], f"Conn A unexpected PG error: {out['A']}")
+        self.assertTrue(out["B"]["ok"], f"Conn B unexpected PG error: {out['B']}")
+
+        with self.setup_conn.cursor() as cur:
+            cur.execute(
+                "SELECT canonical_run_id FROM ops.pipeline_stage_runs WHERE business_date = %s AND stage = 'post_verify_chain'",
+                (business_date,),
+            )
+            stage_owner = str(cur.fetchone()[0])
+            cur.execute(
+                """SELECT canonical_run_id,
+                          (lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+                     FROM ops.strategy_learning_runs
+                    WHERE business_date = %s""",
+                (business_date,),
+            )
+            l_owner, l_live = cur.fetchone()
+        self.setup_conn.commit()
+        return out["A"], out["B"], stage_owner, str(l_owner), bool(l_live)
+
+    def test_10_cr_r3_strategy_learning_stage_cross_table_two_conn_both_orderings(self) -> None:
+        """CR r3 / PR #928 F2: Real 2-connection PG16 race between
+        `pipelineStageLease.ts::enqueueAuthorizedTransitionPostVerify` and
+        `strategyLearningRunState.ts::reclaimStrategyLearningFinalizedLease` using BOTH
+        files' real production PG constants + `STRATEGY_LEARNING_STAGE_LOCK_PG_SQL`.
+        In BOTH orderings (A-first and B-first) plus simultaneous Barrier race, ONLY the
+        first-arriving transaction succeeds — matching D1 with zero split-brain!"""
+        # Ordering 1: Conn A (reclaim learning lease) arrives first -> A wins, B blocked
+        res_a1, res_b1, stage_owner1, l_owner1, l_live1 = self._run_ordered_strategy_learning_stage_race(
+            business_date="2027-01-10",
+            first_side="A",
+            use_lock_a=True,
+            use_lock_b=True,
+        )
+        self.assertEqual(len(res_a1["rows"]), 1, f"A-first: Conn A must win: {res_a1}")
+        self.assertEqual(len(res_b1["rows"]), 0, f"A-first: Conn B must be blocked: {res_b1}")
+        self.assertEqual(stage_owner1, "run-A")
+        self.assertEqual(l_owner1, "run-A")
+        self.assertTrue(l_live1, "A-first: run-A learning lease must be renewed")
+
+        # Ordering 2: Conn B (takeover post_verify_chain) arrives first -> B wins, A blocked
+        res_a2, res_b2, stage_owner2, l_owner2, l_live2 = self._run_ordered_strategy_learning_stage_race(
+            business_date="2027-01-11",
+            first_side="B",
+            use_lock_a=True,
+            use_lock_b=True,
+        )
+        self.assertEqual(len(res_b2["rows"]), 1, f"B-first: Conn B must win: {res_b2}")
+        self.assertEqual(len(res_a2["rows"]), 0, f"B-first: Conn A must be blocked: {res_a2}")
+        self.assertEqual(stage_owner2, "run-B")
+        self.assertEqual(l_owner2, "run-A")
+        self.assertFalse(l_live2, "B-first: run-A learning lease must remain expired")
+
+        # Ordering 3: Simultaneous Barrier race -> strictly 1 winner, 0 split-brain
+        import psycopg  # type: ignore[import-not-found]
+
+        bd = "2027-01-12"
+        self._seed_strategy_learning_takeover_day(bd)
+        peer_lock_timeout_sql, peer_lock_advisory_sql, reclaim_pg_sql = load_strategy_learning_reclaim_peer_sql(REPO_ROOT)
+        takeover_pg_sql = CATALOG["ops:write:ce5d773bd5ae4aee::post_verify"].pg_sql
+        barrier = threading.Barrier(2)
+        sim_out: dict[str, dict[str, Any]] = {}
+
+        def sim_worker(side: str) -> None:
+            conn = psycopg.connect(self.dsn, autocommit=False)
+            try:
+                barrier.wait(timeout=10.0)
+                with psycopg.RawCursor(conn) as cur:
+                    if side == "A":
+                        cur.execute(peer_lock_timeout_sql)
+                        cur.execute(peer_lock_advisory_sql, (bd,))
+                        cur.execute(reclaim_pg_sql, ("+900 seconds", bd, "run-A", "owner-A"))
+                    else:
+                        cur.execute(SL_LOCK_TIMEOUT_SQL)
+                        cur.execute(SL_LOCK_ADVISORY_SQL, (bd,))
+                        cur.execute(
+                            takeover_pg_sql,
+                            ("run-B", bd, "post_verify_chain", bd, "pipeline_execution", "run-B",
+                             "success", "success", None, None, None, None, "run-B", "run-B", "run-B"),
+                        )
+                    rows = cur.fetchall() if cur.description else []
+                conn.commit()
+                sim_out[side] = {"ok": True, "rows": rows}
+            except Exception as exc:
+                conn.rollback()
+                sim_out[side] = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "rows": []}
+            finally:
+                conn.close()
+
+        ta = threading.Thread(target=sim_worker, args=("A",))
+        tb = threading.Thread(target=sim_worker, args=("B",))
+        ta.start()
+        tb.start()
+        ta.join(timeout=15.0)
+        tb.join(timeout=15.0)
+        self.assertTrue(sim_out["A"]["ok"], sim_out["A"])
+        self.assertTrue(sim_out["B"]["ok"], sim_out["B"])
+        winners = [s for s, r in sim_out.items() if len(r["rows"]) == 1]
+        self.assertEqual(len(winners), 1, f"Simultaneous A vs B race must have strictly 1 winner: {sim_out}")
+
+    def test_11_cr_r3_mutation_dropping_either_sides_lock_reproduces_split_brain(self) -> None:
+        """CR r3 / PR #928 F2 mutation proof: dropping EITHER side's
+        `STRATEGY_LEARNING_STAGE_LOCK_PG_SQL` reproduces the exact PG READ COMMITTED
+        split-brain (BOTH transactions succeed: stage becomes `run-B` WHILE `run-A`
+        learning lease is renewed +900s!)."""
+        # Mutation 1: drop pipelineStageLease.ts (Conn B) lock while Conn A holds lock
+        res_a_nb, res_b_nb, stage_nb, _, live_nb = self._run_ordered_strategy_learning_stage_race(
+            business_date="2027-01-13",
+            first_side="A",
+            use_lock_a=True,
+            use_lock_b=False,
+        )
+        self.assertEqual(len(res_a_nb["rows"]), 1)
+        self.assertEqual(len(res_b_nb["rows"]), 1)
+        self.assertEqual(stage_nb, "run-B")
+        self.assertTrue(live_nb, "Without Conn B lock, split-brain must occur (stage=run-B AND run-A lease live)")
+
+        # Mutation 2: drop strategyLearningRunState.ts (Conn A) lock while Conn B holds lock
+        res_a_na, res_b_na, stage_na, _, live_na = self._run_ordered_strategy_learning_stage_race(
+            business_date="2027-01-14",
+            first_side="B",
+            use_lock_a=False,
+            use_lock_b=True,
+        )
+        self.assertEqual(len(res_a_na["rows"]), 1)
+        self.assertEqual(len(res_b_na["rows"]), 1)
+        self.assertEqual(stage_na, "run-B")
+        self.assertTrue(live_na, "Without Conn A lock, split-brain must occur (stage=run-B AND run-A lease live)")
 
 
 if __name__ == "__main__":

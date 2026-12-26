@@ -3,6 +3,8 @@
   "statements": {
     "__lock__.post_verify_receipt_advisory": "b2298dfdcd743166990fb572c3f2797c61094853dd26b00550d396a1008f07e5",
     "__lock__.post_verify_receipt_timeout": "d50d96ad66f48a0b88107a505c890f9376a0e505651178c511e9a449df1cddfc",
+    "__lock__.strategy_learning_stage_advisory": "f5949de8e8cef76025d84017cb1c0240ede7dbe4d8473852240afed0395265f7",
+    "__lock__.strategy_learning_stage_timeout": "294a9ded113ddc610b7ee097a3ac6cb286981dfbe3310fca924674ecac9ca763",
     "multi_domain:read:ffe4146265d50cba": "276729e9c64aa2bbf8fcc24cfe3e73d7140447ba4cf5fd00cde196de4761b3b7",
     "ops:read:0aabb4e636df4218": "7ba1ddb6ad160e1d1e3d0d2552762bc5223a55102ed184a579e4ab99c5b032d4",
     "ops:read:0f5045433b65a324": "b80e3603132179e9f7a92ed4b9cc9ab16d3fb74d3f10e95bedf2abbca4e68c39",

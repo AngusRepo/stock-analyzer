@@ -127,6 +127,67 @@ def load_post_verify_receipt_lock_sql(repo_root: Path = REPO_ROOT) -> tuple[str,
     return m_to.group(1), m_lk.group(1)
 
 
+def load_strategy_learning_stage_lock_sql(repo_root: Path = REPO_ROOT) -> tuple[str, str]:
+    """Extract standalone PG advisory-lock timeout + lock SQL constants directly from `pipelineStageLease.ts`."""
+    text = (repo_root / "worker/src/lib/pipelineStageLease.ts").read_text(encoding="utf-8")
+    m_to = re.search(
+        r"export\s+const\s+STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL\s*=\s*\"([^\"]+)\"",
+        text,
+    )
+    m_lk = re.search(
+        r"export\s+const\s+STRATEGY_LEARNING_STAGE_LOCK_PG_SQL\s*=\s*\n?\s*\"([^\"]+)\"",
+        text,
+    )
+    if not m_to or not m_lk:
+        raise ValueError("Missing STRATEGY_LEARNING_STAGE_LOCK_*_PG_SQL exports in pipelineStageLease.ts")
+    return m_to.group(1), m_lk.group(1)
+
+
+def load_strategy_learning_reclaim_peer_sql(
+    repo_root: Path = REPO_ROOT,
+    peer_ref: str = "origin/gemini/card-956-p3-ops-b2",
+) -> tuple[str, str, str]:
+    """Extract real production `(lock_timeout_sql, lock_advisory_sql, reclaim_pg_sql)` from
+    `worker/src/lib/strategyLearningRunState.ts` (local working tree if already merged, else
+    from `peer_ref` via `git show`). ZERO hand-written SQL!"""
+    rel = "worker/src/lib/strategyLearningRunState.ts"
+    local_path = repo_root / rel
+    text = local_path.read_text(encoding="utf-8") if local_path.is_file() else ""
+    if "STRATEGY_LEARNING_RUN_STATE_PG_SQL" not in text:
+        proc = subprocess.run(
+            ["git", "show", f"{peer_ref}:{rel}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or "STRATEGY_LEARNING_RUN_STATE_PG_SQL" not in proc.stdout:
+            raise RuntimeError(
+                f"Unable to load production STRATEGY_LEARNING_RUN_STATE_PG_SQL from local {rel} "
+                f"or git ref {peer_ref}: {proc.stderr.strip()}"
+            )
+        text = proc.stdout
+
+    m_to = re.search(
+        r"export\s+const\s+STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL\s*=\s*\"([^\"]+)\"",
+        text,
+    )
+    m_lk = re.search(
+        r"export\s+const\s+STRATEGY_LEARNING_STAGE_LOCK_PG_SQL\s*=\s*\n?\s*\"([^\"]+)\"",
+        text,
+    )
+    if not m_to or not m_lk:
+        raise ValueError("Missing STRATEGY_LEARNING_STAGE_LOCK_*_PG_SQL in peer strategyLearningRunState.ts")
+
+    entries = _extract_exported_pg_sql_entries(rel, text)
+    reclaim_hits = [pg_sql for _, name, _, _, pg_sql in entries if name == "reclaimStrategyLearningFinalizedLease"]
+    if len(reclaim_hits) != 1:
+        raise ValueError(
+            f"Expected 1 reclaimStrategyLearningFinalizedLease entry in peer {rel}, got {len(reclaim_hits)}"
+        )
+    return m_to.group(1), m_lk.group(1), reclaim_hits[0]
+
+
 def _invoke_real_ts_builders(repo_root: Path) -> list[tuple[str, str, str, str, str | None, str]]:
     """Invoke the REAL exported TypeScript SQL builder functions in `schedulerExecutionTickets.ts`
     and `retentionReleaseReconciliation.ts` directly via `tsx` (if installed) or `node`.

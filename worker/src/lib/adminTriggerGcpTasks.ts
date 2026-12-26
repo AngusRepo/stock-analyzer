@@ -217,6 +217,28 @@ export function buildAdminGcpTriggerTaskMap(
     ),
     'monthly-strategy-mining': () => runMonthlyStrategyMining(c.env, requestedRunDate(), schedulerContext),
     'external-evidence': () => runExternalEvidenceMaterialize(c.env, requestedRunDate()),
+    'live-daily-snapshot': async () => {
+      const base = String(c.env.ML_CONTROLLER_URL ?? '').trim().replace(/\/$/, '')
+      const token = String(c.env.ML_CONTROLLER_SECRET ?? '').trim()
+      if (!base || !token) throw new Error('live_daily_snapshot_controller_config_incomplete')
+      const businessDate = requestedRunDate() || undefined
+      const forceAlert = c.req.query('force_alert') === '1'
+      const response = await fetch(`${base}/finlab/execution/live-daily-snapshot`, {
+        method: 'POST',
+        headers: { 'X-Controller-Token': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ business_date: businessDate ?? null, force_alert: forceAlert }),
+        signal: AbortSignal.timeout(25_000),
+      })
+      const payload = await response.json().catch(() => null) as Record<string, unknown> | null
+      if (!response.ok || !payload) {
+        throw new Error(`live_daily_snapshot_http_${response.status}`)
+      }
+      const st = String(payload.status ?? '')
+      if (st === 'ok' || st === 'already_closed' || st === 'not_started' || st === 'skipped' || st === 'retry_pending') {
+        return JSON.stringify(payload)
+      }
+      throw new Error(`live_daily_snapshot_${st || 'failed'}:${String(payload.reason ?? 'unknown')}`)
+    },
     'optuna-queue': () => deps.runOptunaQueueProcessor(),
     'live-intake': async () => {
       const { runLiveIntakeTriggerTask } = await import('./liveIntakeTrigger')

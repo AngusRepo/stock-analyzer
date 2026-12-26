@@ -76,6 +76,7 @@ def run_live_intake_pass(
     discord_sender: Callable[[dict[str, Any]], Any] | None = None,
     ops_log_writer: Callable[[str, str, str, Mapping[str, Any]], Any] | None = None,
     dispatch_warnings: bool = True,
+    live_ledger: Any = None,
 ) -> dict[str, Any]:
     mono = monotonic_clock or time.monotonic
     started_mono = pass_started_monotonic if pass_started_monotonic is not None else mono()
@@ -225,10 +226,32 @@ def run_live_intake_pass(
     all_ledgers_fn = getattr(ledger_source, "all_system_position_ledgers", None)
     sellable_fn = getattr(ledger_source, "system_sellable_shares", None)
 
-    def _default_relay(packet: Mapping[str, Any], signature: str) -> Mapping[str, Any]:
+    active_live_ledger = live_ledger
+    if active_live_ledger is None and (live_config.get("pause") or {}).get("enabled") is True:
+        try:
+            from services.live_ledger import PAUSE_CHECK_TIMEOUT_SECONDS, LiveLedger
+
+            active_live_ledger = LiveLedger(
+                fast_fail=True,
+                read_timeout=PAUSE_CHECK_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            active_live_ledger = None
+
+    def _is_holiday(day_str: str) -> bool:
+        return bool(read_holiday("holiday:" + day_str))
+
+    def _default_relay(
+        packet: Mapping[str, Any],
+        signature: str,
+        *,
+        drawdown_pause_eval: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
         relay_kwargs: dict[str, Any] = {
             "packet": packet, "signature": signature, "allow_live_submit": True,
             "env": env, "submission_control": control,
+            "live_config": live_config, "live_ledger": active_live_ledger, "is_holiday": _is_holiday,
+            "drawdown_pause_eval": drawdown_pause_eval,
         }
         if trial_authorization_loader is not None:
             relay_kwargs["trial_authorization_loader"] = trial_authorization_loader
@@ -250,5 +273,6 @@ def run_live_intake_pass(
         reconcile_only=reconcile_only, close_pass=close_pass,
         pass_deadline_seconds=pass_deadline_seconds, monotonic_clock=mono,
         pass_started_monotonic=started_mono,
+        live_ledger=active_live_ledger, is_holiday=_is_holiday,
     )
     return _finalize(result, alert_repo=repository)

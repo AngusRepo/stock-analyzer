@@ -42,7 +42,13 @@ from services.live_config import (
     validate_live_config,
 )
 from services.live_intake_alerts import compute_order_telemetry
-from services.live_ledger import account_holdings, account_nav, pending_settlement_total
+from services.live_ledger import (
+    PAUSE_CHECK_TIMEOUT_SECONDS,
+    account_holdings,
+    account_nav,
+    evaluate_live_drawdown_pause,
+    pending_settlement_total,
+)
 from services.live_paper_reader import PaperDenominatorNotReady
 from services.live_trial import (
     DEGRADED_SELL_ONLY_REASONS,
@@ -804,6 +810,8 @@ def run_live_intake(
     pass_deadline_seconds: float | None = None,
     monotonic_clock: Callable[[], float] | None = None,
     pass_started_monotonic: float | None = None,
+    live_ledger: Any = None,
+    is_holiday: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """One pull pass over every committed Paper order (full history, for Paper holdings).
 
@@ -1426,6 +1434,24 @@ def run_live_intake(
             return "outside_continuous_session_at_send"
         return None
 
+    # CR r1 F5: Evaluate drawdown buy-pause ONCE per pass (bounded 1.5s timeout) and share
+    # across all buys in this pass so buys never repeatedly wait on D1 or stall sells.
+    pass_pause_cache: dict[str, dict[str, Any]] = {}
+
+    def read_drawdown_pause(account_scope: str | None, current_nav: float | None) -> dict[str, Any]:
+        if "result" not in pass_pause_cache:
+            pass_pause_cache["result"] = evaluate_live_drawdown_pause(
+                live_config=live_config,
+                ledger=live_ledger,
+                today=today,
+                side="buy",
+                is_holiday=is_holiday or (lambda _day: False),
+                account_scope=account_scope,
+                current_nav=current_nav,
+                total_timeout_seconds=PAUSE_CHECK_TIMEOUT_SECONDS,
+            )
+        return pass_pause_cache["result"]
+
     ctx = {"market": market, "repository": repository, "relay": relay, "today": today, "account": account,
            "summary": summary, "hold_reason": hold_reason, "reserved_split": reserved_split,
            "fees": fees, "read_control": read_control, "read_clock": read_clock,
@@ -1434,7 +1460,9 @@ def run_live_intake(
            "alignment_state": alignment_state, "record_unreadable_block": record_unreadable_block,
            "paper_orders": paper_orders, "emit": emit, "trial_mode": trial_mode, "env": env or {},
            "trial_authorization_loader": trial_authorization_loader,
-           "dispatch_degraded_alert": dispatch_degraded_alert}
+           "dispatch_degraded_alert": dispatch_degraded_alert,
+           "live_config": live_config, "live_ledger": live_ledger, "is_holiday": is_holiday,
+           "read_drawdown_pause": read_drawdown_pause}
 
     if open_ and can_release and not close_pass and control.get("last_pause_at") is not None:
         _liquidation_topups(
@@ -2444,7 +2472,11 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
           trial_mode: bool = False,
           env: Mapping[str, str] | None = None,
           trial_authorization_loader: Callable[[], Any] | None = None,
-          dispatch_degraded_alert: Callable[..., None] | None = None) -> None:
+          dispatch_degraded_alert: Callable[..., None] | None = None,
+          live_config: Mapping[str, Any] | None = None,
+          live_ledger: Any = None,
+          is_holiday: Callable[[str], bool] | None = None,
+          read_drawdown_pause: Callable[[str | None, float | None], Mapping[str, Any]] | None = None) -> None:
     ref, expected, symbol = row["paper_order_ref"], row["status"], str(row["symbol"])
     conversion = json.loads(row["conversion_json"])
     converted = shares = int(row["live_shares"])
@@ -2590,6 +2622,32 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                 {"day": today, "paper_order_ref": ref, "symbol": symbol, "shares": shares},
             )
             return _hold(ref, summary, trial_err)
+    # Card #963 W4 + CR r1 F5 + CR r2: Buy-pause check uses the per-pass cached bounded evaluation
+    # (1 attempt, 1.5s cap) and shares the result with relay so buys never re-read ledger or stall sells.
+    # Sells & stop-losses NEVER enter this check.
+    pause_eval: Mapping[str, Any] | None = None
+    if row["side"] == "buy" and isinstance(live_config, Mapping) and (live_config.get("pause") or {}).get("enabled") is True:
+        pause_scope = str((account.observation or {}).get("account_scope") or "") or None
+        if read_drawdown_pause is not None:
+            pause_eval = read_drawdown_pause(pause_scope, account.nav)
+        else:
+            pause_eval = evaluate_live_drawdown_pause(
+                live_config=live_config,
+                ledger=live_ledger,
+                today=today,
+                side="buy",
+                is_holiday=is_holiday or (lambda _day: False),
+                account_scope=pause_scope,
+                current_nav=account.nav,
+                total_timeout_seconds=PAUSE_CHECK_TIMEOUT_SECONDS,
+            )
+        if not pause_eval["allowed"]:
+            return _block(
+                repository,
+                row,
+                summary,
+                reason=str(pause_eval["reason"] or "live_pause_buy_blocked"),
+            )
 
     # Latency optimization (Card #162 11:42 TW): check submission control & session BEFORE signing
     # the 5s packet so a slow control read never burns post-sign packet TTL!
@@ -2660,7 +2718,10 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
             return
         # CR r2 F2(4): ZERO D1/network alert work between signing and relay!
         try:
-            result = dict(relay(packet, signature))
+            if pause_eval is not None and _accepts_kwarg(relay, "drawdown_pause_eval"):
+                result = dict(relay(packet, signature, drawdown_pause_eval=pause_eval))
+            else:
+                result = dict(relay(packet, signature))
         except Exception as exc:
             result = {"status": "unknown", "reason": f"relay_exception:{type(exc).__name__}"}
         sign_to_submit_ms = round(max(0.0, (time.monotonic() - signed_mono) * 1000.0), 2)

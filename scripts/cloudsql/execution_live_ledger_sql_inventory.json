@@ -1,0 +1,235 @@
+{
+  "schema_version": "stockvision-cloudsql-execution-sql-inventory-v1",
+  "spec_ref": "output/live-ledger-pause-133-20261225/SPEC.md",
+  "concurrency_spec_ref": "output/cloudsql-pg-native-cutover-20261225/SPEC.md",
+  "domain": "execution",
+  "isolation_level": "READ COMMITTED",
+  "lock_timeout": "5s",
+  "statements": [
+    {
+      "id": "execution.live_cash_flows_v1.insert",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.record_cash_flow",
+      "table": "live_cash_flows_v1",
+      "operation": "WRITE",
+      "reads_other_rows_or_tables": true,
+      "referenced_tables": [
+        "live_cash_flows_v1",
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "pg_advisory_xact_lock(account_scope)",
+      "lock_key_derivation": "int64_signed_be(sha256('execution:live_ledger:' || account_scope)[0:8])",
+      "lock_timeout": "5s",
+      "rationale": "Checks NOT EXISTS on live_daily_snapshots_v1(account_scope, business_date >= flow_date) before inserting into live_cash_flows_v1; shares account_scope advisory lock with live_daily_snapshots_v1.insert to prevent READ COMMITTED write skew."
+    },
+    {
+      "id": "execution.live_daily_snapshots_v1.insert",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.append_snapshot",
+      "table": "live_daily_snapshots_v1",
+      "operation": "WRITE",
+      "reads_other_rows_or_tables": true,
+      "referenced_tables": [
+        "live_daily_snapshots_v1",
+        "live_cash_flows_v1",
+        "broker_execution_events"
+      ],
+      "lock": "pg_advisory_xact_lock(account_scope)",
+      "lock_key_derivation": "int64_signed_be(sha256('execution:live_ledger:' || account_scope)[0:8])",
+      "lock_timeout": "5s",
+      "rationale": "Re-verifies ALL FIVE concurrent-write invariants inside pg_advisory_xact_lock(account_scope): (1) deposit/withdrawal SUM, (2) cash_dividend SUM, (3) commission_rebate SUM from live_cash_flows_v1, (4) corporate action confirmations digest, and (5) position alignments digest from broker_execution_events, plus latest/later rows from live_daily_snapshots_v1 before inserting."
+    },
+    {
+      "id": "execution.live_cash_flows_v1.select_by_id",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.record_cash_flow",
+      "table": "live_cash_flows_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_cash_flows_v1"
+      ],
+      "lock": "pg_advisory_xact_lock(account_scope)",
+      "lock_key_derivation": "int64_signed_be(sha256('execution:live_ledger:' || account_scope)[0:8])",
+      "lock_timeout": "5s",
+      "rationale": "Executed inside the same locked record_cash_flow transaction for idempotency/conflict verification."
+    },
+    {
+      "id": "execution.live_cash_flows_v1.select_net_flow",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.net_flow",
+      "table": "live_cash_flows_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_cash_flows_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only external flow aggregation (deposit/withdrawal only); final write re-verifies SUM under pg_advisory_xact_lock(account_scope)."
+    },
+    {
+      "id": "execution.live_cash_flows_v1.select_cash_dividends",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.cash_dividends_total",
+      "table": "live_cash_flows_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_cash_flows_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only cash_dividend aggregation for cash reconciliation; excluded from net_external_flow so TWR treats dividends as portfolio return."
+    },
+    {
+      "id": "execution.live_cash_flows_v1.select_commission_rebates",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.commission_rebates_total",
+      "table": "live_cash_flows_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_cash_flows_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only commission_rebate aggregation for cash reconciliation (PR #912 R6); excluded from net_external_flow so TWR treats rebates as portfolio return."
+    },
+    {
+      "id": "execution.broker_execution_events.insert_corporate_action_confirmation",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.record_corporate_action_confirmation",
+      "table": "broker_execution_events",
+      "operation": "WRITE",
+      "reads_other_rows_or_tables": true,
+      "referenced_tables": [
+        "broker_execution_events",
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "pg_advisory_xact_lock(account_scope)",
+      "lock_key_derivation": "int64_signed_be(sha256('execution:live_ledger:' || account_scope)[0:8])",
+      "lock_timeout": "5s",
+      "rationale": "Checks NOT EXISTS on live_daily_snapshots_v1(account_scope, business_date >= business_date) before inserting an append-only M1-c corporate action confirmation into broker_execution_events; shares account_scope advisory lock with live_daily_snapshots_v1.insert."
+    },
+    {
+      "id": "execution.broker_execution_events.select_corporate_action_confirmation",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.get_corporate_action_confirmation",
+      "table": "broker_execution_events",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "broker_execution_events"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only lookup of an append-only corporate action confirmation by confirmation_id."
+    },
+    {
+      "id": "execution.broker_execution_events.list_corporate_action_confirmations",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.list_corporate_action_confirmations",
+      "table": "broker_execution_events",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "broker_execution_events"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only listing of M1-c corporate action confirmations for daily close reconciliation."
+    },
+    {
+      "id": "execution.broker_execution_events.insert_position_alignment",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.record_position_alignment",
+      "table": "broker_execution_events",
+      "operation": "WRITE",
+      "reads_other_rows_or_tables": true,
+      "referenced_tables": [
+        "broker_execution_events",
+        "broker_execution_intents",
+        "broker_execution_legs",
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "pg_advisory_xact_lock(account_scope)",
+      "lock_key_derivation": "int64_signed_be(sha256('execution:live_ledger:' || account_scope)[0:8])",
+      "lock_timeout": "5s",
+      "rationale": "Checks NOT EXISTS on live_daily_snapshots_v1(account_scope, business_date >= business_date) before writing an append-only broker_holdings_alignment event (and resolving any prior-day legs); shares account_scope advisory lock with live_daily_snapshots_v1.insert to prevent READ COMMITTED write skew."
+    },
+    {
+      "id": "execution.broker_execution_events.list_position_alignments",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.list_position_alignments",
+      "table": "broker_execution_events",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "broker_execution_events"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only listing of append-only broker position alignments for daily close reconciliation and F3 digest verification."
+    },
+    {
+      "id": "execution.live_daily_snapshots_v1.select_previous",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.previous_snapshot",
+      "table": "live_daily_snapshots_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only snapshot lookup; append_snapshot re-verifies chain link under pg_advisory_xact_lock(account_scope)."
+    },
+    {
+      "id": "execution.live_daily_snapshots_v1.select_for_date",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.snapshot_for_date",
+      "table": "live_daily_snapshots_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only single-date snapshot lookup."
+    },
+    {
+      "id": "execution.live_daily_snapshots_v1.select_latest_two",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.latest_two_snapshots",
+      "table": "live_daily_snapshots_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only W4 buy-pause check (verifies previous trading-day snapshot SHA and drawdown)."
+    },
+    {
+      "id": "execution.live_daily_snapshots_v1.select_latest_scope",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.latest_account_scope",
+      "table": "live_daily_snapshots_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only scope discovery for W4 status and pre-buy check."
+    },
+    {
+      "id": "execution.live_daily_snapshots_v1.select_exists",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.has_any_snapshot",
+      "table": "live_daily_snapshots_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only activation check for W1 not_started detection."
+    }
+  ]
+}

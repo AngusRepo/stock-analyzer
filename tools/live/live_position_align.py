@@ -163,6 +163,10 @@ def _validate_inputs(
     }
 
 
+def _is_pg_cutover_active() -> bool:
+    return str(os.environ.get("EXECUTION_PG_CUTOVER_ACTIVE") or "").strip().lower() in {"1", "true", "yes"}
+
+
 def _open_backend(
     *,
     target: str | None = None,
@@ -191,6 +195,9 @@ def _open_backend(
         raise ValueError("live_position_align_target_required")
 
     if resolved_target == "pg":
+        # SA G1 ruling: refuse --target pg by default before execution cutover (1/9-1/10).
+        if not _is_pg_cutover_active():
+            raise ValueError("live_position_align_pg_cutover_not_active")
         resolved_dsn = (pg_dsn or os.environ.get("CLOUDSQL_EXECUTION_PG_DSN") or "").strip()
         if not resolved_dsn:
             raise ValueError("live_position_align_pg_dsn_required")
@@ -447,6 +454,7 @@ def run_cli(
     parser.add_argument("--evidence-sha256", default="", help="64-hex SHA-256 of broker statement / notice")
     parser.add_argument("--evidence-file", default="", help="Optional local file to hash as evidence_sha256")
     parser.add_argument("--business-date", default="", help="Trading date YYYY-MM-DD (default: today TW)")
+    parser.add_argument("--account-scope", default="", help="Optional live:sinopac:<64-hex> scope (enables closed-day guard & PG advisory lock)")
     parser.add_argument("--request-id", default="", help="Optional unique alignment ID (1..128 chars)")
     parser.add_argument("--actor", default="m1-c", help="Operator identity (default: m1-c)")
     parser.add_argument("--reason", default="", help="Optional human reason string")
@@ -520,24 +528,60 @@ def run_cli(
             )
             return (0 if result["ok"] else 1), result
 
-        res = align_ledger_with_broker(
-            q_fn,
-            x_fn,
-            broker_holdings,
-            actor=validated["actor"],
-            reason=validated["reason"],
-            request_id=validated["request_id"],
-            evidence_sha256=validated["evidence_sha256"],
-            wei_approval=validated["wei_approval"],
-            allow_adopt_unbought=bool(args.allow_adopt_unbought),
-            alignment_kind=validated["alignment_kind"],
-            net_proceeds_twd=validated["net_proceeds_twd"],
-            business_date=validated["business_date"],
-            expected_deltas={validated["symbol"]: validated["expected_delta_shares"]},
-            resolve_prior_day_legs=True,
-            today=validated["business_date"],
-            now=now or datetime.now(timezone.utc),
-        )
+        clean_scope = str(args.account_scope or "").strip() or None
+        if clean_scope and not clean_scope.startswith("live:sinopac:"):
+            return 2, {"ok": False, "mode": mode, "applied": False, "reason": "live_ledger_scope_invalid"}
+
+        if args.target == "pg" and clean_scope and query_fn is None and execute_fn is None:
+            from services.live_ledger import LIVE_LEDGER_LOCK_TIMEOUT, PgLiveLedger
+            import psycopg
+
+            if not _is_pg_cutover_active():
+                return 1, {"ok": False, "mode": mode, "applied": False, "reason": "live_position_align_pg_cutover_not_active"}
+            resolved_dsn = (args.pg_dsn or os.environ.get("CLOUDSQL_EXECUTION_PG_DSN") or "").strip()
+            if not resolved_dsn:
+                return 1, {"ok": False, "mode": mode, "applied": False, "reason": "live_position_align_pg_dsn_required"}
+            pg_ledger = PgLiveLedger(
+                connect=lambda: psycopg.connect(resolved_dsn),
+                schema=args.pg_schema or "execution",
+                lock_timeout=LIVE_LEDGER_LOCK_TIMEOUT,
+            )
+            res = pg_ledger.record_position_alignment(
+                account_scope=clean_scope,
+                business_date=validated["business_date"],
+                broker_holdings=broker_holdings,
+                actor=validated["actor"],
+                reason=validated["reason"],
+                request_id=validated["request_id"],
+                evidence_sha256=validated["evidence_sha256"],
+                wei_approval=validated["wei_approval"],
+                allow_adopt_unbought=bool(args.allow_adopt_unbought),
+                alignment_kind=validated["alignment_kind"],
+                net_proceeds_twd=validated["net_proceeds_twd"],
+                expected_deltas={validated["symbol"]: validated["expected_delta_shares"]},
+                resolve_prior_day_legs=True,
+            )
+        else:
+            res = align_ledger_with_broker(
+                q_fn,
+                x_fn,
+                broker_holdings,
+                actor=validated["actor"],
+                reason=validated["reason"],
+                request_id=validated["request_id"],
+                evidence_sha256=validated["evidence_sha256"],
+                wei_approval=validated["wei_approval"],
+                allow_adopt_unbought=bool(args.allow_adopt_unbought),
+                alignment_kind=validated["alignment_kind"],
+                net_proceeds_twd=validated["net_proceeds_twd"],
+                business_date=validated["business_date"],
+                account_scope=clean_scope,
+                enforce_unclosed_snapshot=bool(clean_scope),
+                expected_deltas={validated["symbol"]: validated["expected_delta_shares"]},
+                resolve_prior_day_legs=True,
+                today=validated["business_date"],
+                now=now or datetime.now(timezone.utc),
+            )
         status = str(res.get("status") or "")
         if status == "aligned":
             return 0, {

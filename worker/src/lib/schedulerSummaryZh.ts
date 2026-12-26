@@ -1086,6 +1086,7 @@ const TASK_ZH: Record<string, string> = {
   'retention-archive-only': '保留期封存', 'retention-hot-window-drain': '熱資料視窗清理', 'legacy-hot-data-retirement': '舊熱資料退役',
   'r2-retention-sweep': 'R2 保留期清理', 'orphan-reachability-gc': '孤兒資料回收', 'twse-holiday-sync': '假日 KV 同步', 'mops-openapi-archive': '官方重訊與股利每日存檔',
   'pg-mirror-catchup': 'Cloud SQL 鏡像補追', 'pg-mirror-parity': 'Cloud SQL 鏡像對帳',
+  'live-daily-snapshot': '實盤每日淨值快照',
   'legacy-strategy-evidence-migration': '舊策略證據搬遷', 'storage-integrity-audit': '儲存完整性稽核', 'storage-health-check': '儲存健康檢查',
   'weekly-backtest': '每週回測', 'corporate-history-weekly': '每週公司行為快照匯出', 'weekly-optuna': '每週 Optuna', 'sector-leaders': '產業龍頭', 'adaptive-meta-policy-replay': '自適應元策略回放',
   'linucb-multiplier-replay': 'LinUCB 乘數回放', 'active8-oof-weekly': 'Active-8 每週 OOF', 'active8-oof-monthly': 'Active-8 每月 OOF',
@@ -1719,6 +1720,19 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
         ? `L4 回饋暫無${reward.reason === 'l4_reward_session_plan_missing' ? '（當日沒有 L4 交易計畫）' : '（原因見明細）'}`
         : reward?.status ? `L4 回饋${statusZh(reward.status)}` : undefined,
     )
+  },
+
+  'live-daily-snapshot': (p) => {
+    const d = json<Record<string, any>>(p.raw)
+    if (!d?.status) return undefined
+    const day = d.business_date ? `（${d.business_date}）` : ''
+    if (d.status === 'not_started') return `實盤每日淨值快照${day}：尚未啟用或無實盤委託（未寫入、未告警）`
+    if (d.status === 'already_closed') return `實盤每日淨值快照${day}：已完成關帳（冪等略過）`
+    if (d.status === 'ok') return `實盤每日淨值快照${day}：已寫入${d.idempotent ? '（冪等重跑）' : ''}`
+    if (d.status === 'reconciliation_failed') return `實盤每日淨值快照${day}：現金對帳不符（${d.reason ?? 'mismatch'}），當日未關帳`
+    if (d.status === 'retry_pending') return `實盤每日淨值快照${day}：暫時失敗（${d.reason ?? 'retry'}），待 30 分鐘重試`
+    if (d.status === 'failed_alerted') return `實盤每日淨值快照${day}：已達 21:00 重試上限並告警（${d.reason ?? 'failed'}）`
+    return undefined
   },
 
   'daily-execution-paper-lineage': (p) => {

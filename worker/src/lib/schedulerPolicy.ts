@@ -47,6 +47,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'strategy-nav-execution': { kind: 'trading_day', holidayGated: true, description: 'same released model; isolated canonical strategy comparison frames and original daily journal' },
   'postclose-research-dispatch': { kind: 'trading_day', holidayGated: true, description: '14:20 dispatch of sealed morning research; completion has its own callback' },
   'daily-snapshot': { kind: 'trading_day', holidayGated: true, description: 'post-market account snapshot' },
+  'live-daily-snapshot': { kind: 'trading_day', holidayGated: true, description: 'post-close live NAV ledger snapshot and cash reconciliation (30m retry until 21:00 TW)' },
   'daily-execution-paper-lineage': { kind: 'trading_day', holidayGated: true, description: 'idempotent post-snapshot canonical execution and paper lineage closure watchdog' },
   'market-close-refresh': { kind: 'trading_day', holidayGated: true, description: '18:10 market-close data refresh before evening chain' },
   'meta-learning-shadow': { kind: 'research', holidayGated: false, description: 'evidence-only neural meta-policy comparison and reward hydration' },

@@ -87,6 +87,13 @@ async function main() {
     return Response.json(stopped)
   }) as typeof fetch)
   assert.deepEqual(seen, ['GET https://controller.invalid/finlab/execution/submission-state '])
+  const ledgerStatus = await executionSubmissionControl(env, { kind: 'ledger_status' }, (async (url, options) => {
+    seen.push(`${options?.method} ${url} ${options?.body ?? ''}`)
+    return Response.json({ enabled: true, buy_paused: true, reason: 'live_pause_daily_loss_breached' })
+  }) as typeof fetch)
+  assert.equal(ledgerStatus.buy_paused, true)
+  assert.equal(ledgerStatus.reason, 'live_pause_daily_loss_breached')
+  assert.equal(seen[1], 'GET https://controller.invalid/finlab/execution/live-ledger-status ')
 
   // Route authentication: anonymous and non-admin callers never reach control.
   const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()

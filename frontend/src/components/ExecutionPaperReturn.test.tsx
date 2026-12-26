@@ -106,6 +106,93 @@ test('F1: stop button is disabled ONLY while submitting', () => {
   assert.ok(html.includes('正在停止…'), 'must show submitting text while pending')
 })
 
+test('Card #963 W4: surfaces drawdown buy-pause reason code inline when buy_paused is true', () => {
+  const html = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={{
+        status: 'live_submission_open',
+        durable_pause: false,
+        drawdown_pause: {
+          enabled: true,
+          buy_paused: true,
+          reason: 'live_pause_daily_loss_breached',
+          latest_business_date: '2026-12-15',
+        },
+      }}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-25T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(html.includes('data-testid="execution-drawdown-pause-status"'), 'must show drawdown buy-pause line')
+  assert.ok(html.includes('text-fail'), 'must use approved fail color token (F7)')
+  assert.ok(!html.includes('text-rose-'), 'must NOT use forbidden raw rose palette class (F7)')
+  assert.ok(html.includes('live_pause_daily_loss_breached'), 'must show exact reason code')
+  assert.ok(html.includes('賣單與停損照常'), 'must clarify sells and stop-losses remain active')
+})
+
+test('Card #963 CR r1/r2: surfaces 讀不到 when live is active and hides it when live mode is disabled', () => {
+  const htmlLiveActive = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={{
+        status: 'live_submission_open',
+        durable_pause: false,
+        drawdown_pause: {
+          status: 'unavailable',
+          enabled: false,
+          buy_paused: false,
+          reason: 'live_ledger_status_timeout',
+          live_active: true,
+        },
+      }}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-25T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(htmlLiveActive.includes('data-testid="execution-drawdown-pause-unreadable"'), 'must render unreadable state line when live is active')
+  assert.ok(htmlLiveActive.includes('實盤回撤停買：讀不到'), 'must display 讀不到 instead of 沒有停買')
+  assert.ok(htmlLiveActive.includes('live_ledger_status_timeout'), 'must show exact unreadable reason code')
+
+  // CR r2 #5: when live mode is disabled (paper + no active trial), hide the alarming 讀不到 badge.
+  const htmlPaperDisabled = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={{
+        status: 'live_submission_paused',
+        durable_pause: true,
+        trial_authorization: {
+          trial_enabled: false,
+          valid: false,
+          missing_fields: [],
+          reason: 'live_trial_disabled',
+          summary: null,
+        },
+        drawdown_pause: {
+          status: 'unavailable',
+          enabled: false,
+          buy_paused: false,
+          reason: 'live_config_unavailable',
+          live_active: false,
+        },
+      }}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-25T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(!htmlPaperDisabled.includes('execution-drawdown-pause-unreadable'), 'must hide 讀不到 when live mode is disabled')
+  assert.ok(!htmlPaperDisabled.includes('實盤回撤停買：讀不到'), 'must not display alarming 讀不到 text when paper/disabled')
+})
+
 test('F1: read failure NEVER displays 已停止 even when cache still holds stale paused data', () => {
   const htmlWithStaleCache = renderToStaticMarkup(
     <ExecutionPaperReturnBody

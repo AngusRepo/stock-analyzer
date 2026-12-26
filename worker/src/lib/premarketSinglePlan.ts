@@ -125,3 +125,39 @@ export async function finalizeSinglePlan(env:Bindings,date:string,input:Premarke
  return {...input,ready:true,plan_id:plan.plan_id,review_checksum:review.checksum,pending_run_id:state.meta?.run_id,
    pending_status:state.meta?.status,symbols:state.pendingBuys.map(p=>p.symbol)}
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const PREMARKET_SINGLE_PLAN_PG_SQL = {
+  readPipelineExecutionRunId: {
+    statementKey: 'ops:read:c6516c3c64d1d596',
+    pgSql: `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'pipeline_execution'`,
+  },
+  readPipelineExecutionStatus: {
+    statementKey: 'ops:read:5eca53b78b05bb25',
+    pgSql: `SELECT status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'pipeline_execution'
+   AND canonical_run_id = $2`,
+  },
+  listPendingNonDebateReplanOutbox: {
+    statementKey: 'paper:read:0efbd04ab269145d',
+    pgSql: `SELECT request_id, request_json
+  FROM paper.l4_replan_outbox_v1
+ WHERE source_plan_id = $1
+   AND status = 'pending'
+   AND substr(sv_compat.json_extract(request_json, '$.reason'), 1, 7) <> 'debate_'
+ ORDER BY request_id ASC`,
+  },
+  completeReplanOutboxRequest: {
+    statementKey: 'paper:write:04fc4017e3aabc73',
+    pgSql: `UPDATE paper.l4_replan_outbox_v1
+   SET status = 'completed',
+       result_plan_id = $1
+ WHERE request_id = $2
+   AND status = 'pending'`,
+  },
+} as const

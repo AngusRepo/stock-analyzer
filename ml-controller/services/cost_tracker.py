@@ -411,3 +411,33 @@ def record_llm_call_sync(
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[cost_tracker.sync] exception (non-fatal): {e}")
+
+
+# Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+PG_COST_TRACKER_SQL = {
+    "insert_compute_profile_event": {
+        "statement_key": "ops:write:2d5ee3960ede5d8e",
+        "pg_sql": (
+            "INSERT INTO ops.compute_profile_events "
+            "(event_date, provider, job_name, run_id, wall_sec, compute_sec, cpu, memory_mb, "
+            "gpu, est_usd, rows, features, symbols, trials, cache_hit_ratio, profile_json) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"
+        ),
+    },
+    "insert_cost_event": {
+        "statement_key": "ops:write:9f10b09d50d0061c",
+        "pg_sql": (
+            "INSERT INTO ops.cost_events "
+            "(ts, date, source, provider, model, tokens_in, tokens_out, compute_sec, est_usd, meta) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+        ),
+    },
+    "insert_cost_event_llm_sync": {
+        "statement_key": "ops:write:9ed412e01d93a837",
+        "pg_sql": (
+            "INSERT INTO ops.cost_events "
+            "(ts, date, source, provider, model, tokens_in, tokens_out, compute_sec, est_usd, meta) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9)"
+        ),
+    },
+}

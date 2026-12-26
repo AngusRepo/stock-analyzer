@@ -385,3 +385,34 @@ export async function replayCanonicalAtomicPopulation(env: Pick<Bindings, 'DB' |
     source_input_status: source.post_overlay?.input_status ?? 'not_captured',
     production_effect: false as const, promotion_allowed: false as const, nav_maturity_credit: 0 as const }
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const ATOMIC_STRATEGY_SOURCE_PG_SQL = {
+  readCanonicalSource: {
+    statementKey: 'ops:read:dd028148f393e54b',
+    pgSql: `SELECT a.artifact_id, a.r2_key, a.checksum, a.created_at, a.schema_version,
+       a.producer_run_id, a.business_date, p.canonical_at
+  FROM ops.pipeline_runs AS p
+  JOIN ops.run_artifacts AS a ON a.artifact_id = p.artifact_id
+ WHERE p.run_id = $1
+   AND p.business_date = $2
+   AND p.domain = 'screener'
+   AND p.canonical_at IS NOT NULL
+   AND p.status IN ('canonical', 'superseded')
+   AND a.producer_run_id = p.run_id
+   AND a.business_date = p.business_date
+   AND a.domain = 'screener_funnel'
+   AND a.status = 'ready'
+   AND a.checksum_verified_at IS NOT NULL
+   AND a.payload_deleted_at IS NULL`,
+  },
+  readCurrentCanonicalAtomicPolicy: {
+    statementKey: 'ops:read:1860f80e200fc4ba',
+    pgSql: `SELECT run_id
+  FROM ops.pipeline_runs
+ WHERE business_date = $1
+   AND domain = 'screener'
+   AND status = 'canonical'
+   AND canonical_at IS NOT NULL`,
+  },
+} as const

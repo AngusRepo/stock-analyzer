@@ -248,3 +248,29 @@ export async function assertEveningPipelineReady(
 
   return ready
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const ML_PIPELINE_TRIGGER_PG_SQL = {
+  readFailedPipelineExecution: {
+    statementKey: 'ops:read:25d5349a62896132',
+    pgSql: `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'pipeline_execution'
+   AND status = 'error'`,
+  },
+  readCurrentPipelineExecutionAfterReserve: {
+    statementKey: 'ops:read:91f7fa6635c34d77',
+    pgSql: `SELECT canonical_run_id, status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'pipeline_execution'`,
+  },
+  readCurrentPipelineExecutionAfterCommitMiss: {
+    statementKey: 'ops:read:abc51d3d9fc635d7',
+    pgSql: `SELECT canonical_run_id, status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'pipeline_execution'`,
+  },
+} as const

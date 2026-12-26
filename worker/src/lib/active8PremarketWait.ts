@@ -58,3 +58,83 @@ export async function resumeActive8PremarketTickets(env: Bindings, businessDate:
   }
   return count
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const ACTIVE8_PREMARKET_WAIT_PG_SQL = {
+  parkActive8PremarketTicket: {
+    statementKey: 'ops:write:df998028205d8df4',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'triggered',
+       metadata_json = jsonb_set(COALESCE(metadata_json, '{}')::jsonb, '{premarket_resume}', $1::text::jsonb, true)::text,
+       last_summary = $2,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $3
+   AND run_id = $4
+   AND business_date = $5
+   AND task = 'active8-oof-daily'
+   AND status IN ('accepted', 'queued', 'running', 'triggered')`,
+  },
+  findParkedActive8PremarketTickets: {
+    statementKey: 'ops:read:cc95a89e8b0a25d4',
+    pgSql: `SELECT ticket_id, run_id, metadata_json
+  FROM ops.scheduler_execution_tickets_v1 AS ticket
+ WHERE ticket.task = 'active8-oof-daily'
+   AND ticket.business_date = $1
+   AND ticket.status IN ('accepted', 'queued', 'triggered')
+   AND CASE WHEN sv_compat.json_valid(ticket.metadata_json)
+            THEN jsonb_typeof(ticket.metadata_json::jsonb -> 'premarket_resume')
+            END = 'object'
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.scheduler_execution_tickets_v1 AS root
+      WHERE root.ticket_id = ticket.root_ticket_id
+        AND root.scheduler_job_id = 'evening-chain'
+        AND root.ticket_kind = 'physical_root'
+        AND root.ticket_id <> (
+          SELECT current_root.ticket_id
+            FROM ops.scheduler_execution_tickets_v1 AS current_root
+           WHERE current_root.scheduler_job_id = 'evening-chain'
+             AND current_root.business_date = root.business_date
+             AND current_root.ticket_kind = 'physical_root'
+           ORDER BY current_root.updated_at DESC NULLS LAST, current_root.ticket_id DESC
+           LIMIT 1
+        )
+   )
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs
+      WHERE business_date = $2
+        AND stage = 'pipeline_execution'
+        AND status = 'success'
+   )`,
+  },
+  claimActive8PremarketResume: {
+    statementKey: 'ops:write:6652f4bf3398557b',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'queued',
+       last_summary = 'premarket publication ready; continuation enqueue pending',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $1
+   AND run_id = $2
+   AND status IN ('accepted', 'queued', 'triggered')
+   AND CASE WHEN sv_compat.json_valid(metadata_json)
+            THEN jsonb_typeof(metadata_json::jsonb -> 'premarket_resume')
+            END = 'object'`,
+  },
+  clearActive8PremarketResumeMarker: {
+    statementKey: 'ops:write:a643f8f717c5976a',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET metadata_json = CASE
+         WHEN metadata_json IS NULL THEN NULL
+         ELSE (
+           SELECT CASE WHEN jsonb_typeof(_m.doc) = 'object'
+                       THEN (_m.doc - 'premarket_resume')::text
+                       ELSE metadata_json END
+             FROM (SELECT metadata_json::jsonb AS doc) AS _m
+         )
+       END
+ WHERE ticket_id = $1
+   AND run_id = $2`,
+  },
+} as const

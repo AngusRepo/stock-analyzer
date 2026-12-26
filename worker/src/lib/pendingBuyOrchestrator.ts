@@ -491,6 +491,10 @@ export async function checkCircuitBreakersForDomains(
 
 export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   console.log('[MorningSetup] Starting...')
+  const { canExecuteNewBuys } = await import('./paperKvOutageSnapshot')
+  if (!canExecuteNewBuys(env)) {
+    throw new Error('kv_outage_snapshot_new_buys_blocked:morning_setup')
+  }
   const {
     DomainRoutingConfigError,
     PgExecutionError,

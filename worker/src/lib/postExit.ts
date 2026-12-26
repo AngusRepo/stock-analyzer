@@ -67,6 +67,7 @@ export async function setCooldown(
   symbol: string,
   category: ExitReasonCategory,
   cooldownDaysOverride?: CooldownDaysConfig,
+  tradeDate?: string,
 ): Promise<number> {
   const table = resolveCooldownDays(
     cooldownDaysOverride !== undefined ? { position: { cooldownDays: cooldownDaysOverride } as any } : undefined,
@@ -80,10 +81,22 @@ export async function setCooldown(
     days,
     set_at: paperExecutionDate().toISOString(),
   }
+  const payloadJson = JSON.stringify(payload)
+  const key = cooldownKey(symbol)
   try {
-    await kv.put(cooldownKey(symbol), JSON.stringify(payload), { expirationTtl: ttl })
+    await kv.put(key, payloadJson, { expirationTtl: ttl })
   } catch (error) {
     console.warn(`[PostExit] setCooldown(${symbol}) failed:`, error)
+    const { enqueuePendingCooldownBackfill, twTodayString } = await import('./paperKvOutageSnapshot')
+    await enqueuePendingCooldownBackfill({
+      kind: 'cooldown',
+      key,
+      payload_json: payloadJson,
+      ttl_seconds: ttl,
+      symbol,
+      category,
+      trade_date: tradeDate ?? twTodayString(),
+    })
   }
   return days
 }
@@ -150,11 +163,23 @@ export async function markStopDayFreeze(
     category,
     set_at: paperExecutionDate().toISOString(),
   }
+  const payloadJson = JSON.stringify(payload)
+  const key = stopDayFreezeKey(today)
   try {
-    await kv.put(stopDayFreezeKey(today), JSON.stringify(payload), { expirationTtl: 86400 })
+    await kv.put(key, payloadJson, { expirationTtl: 86400 })
     console.warn(`[PostExit] Stop-day freeze ACTIVE (${today}) | trigger=${triggerSymbol} reason=${category}`)
   } catch (error) {
     console.warn('[PostExit] markStopDayFreeze failed:', error)
+    const { enqueuePendingCooldownBackfill } = await import('./paperKvOutageSnapshot')
+    await enqueuePendingCooldownBackfill({
+      kind: 'stop_day_freeze',
+      key,
+      payload_json: payloadJson,
+      ttl_seconds: 86400,
+      symbol: triggerSymbol,
+      category,
+      trade_date: today,
+    })
   }
 }
 
@@ -184,12 +209,18 @@ export async function onPostExit(
     rerank_queued: false,
   }
 
-  outcome.cooldown_days = await setCooldown(ctx.env.KV, ctx.soldSymbol, category, opts.cooldownDays)
+  outcome.cooldown_days = await setCooldown(ctx.env.KV, ctx.soldSymbol, category, opts.cooldownDays, ctx.today)
 
   if (category === 'HardStop' || category === 'InitStop') {
     await markStopDayFreeze(ctx.env.KV, ctx.today, ctx.soldSymbol, category)
     outcome.freeze_applied = true
     outcome.reason = `stop_day_freeze(${category})`
+    return outcome
+  }
+
+  const { canExecuteNewBuys } = await import('./paperKvOutageSnapshot')
+  if (!canExecuteNewBuys(ctx.env)) {
+    outcome.reason = 'kv_outage_snapshot_rerank_disabled'
     return outcome
   }
 

@@ -96,6 +96,15 @@ export function setDefaultPgExecutorResolver(resolver: PgExecutorResolver | null
   _defaultPgExecutorResolver = resolver
 }
 
+/**
+ * Resolve the registered default PG executor for a domain without reading KV.
+ * Used by Card #965 Cloud SQL-only KV-outage snapshot read/write paths.
+ */
+export function resolveDefaultPgExecutor(domain: DataDomain): PgQueryExecutor | null {
+  assertValidDomain(domain)
+  return _defaultPgExecutorResolver?.(domain) ?? null
+}
+
 export interface DualSqlSpec {
   readonly id?: string
   readonly d1Sql: string
@@ -356,6 +365,26 @@ export async function freezeFlowRouting(
   }
 
   return buildFrozenContext(decisions, options)
+}
+
+/**
+ * Create a frozen FlowRoutingContext directly from parsed DomainRoutingDecision records
+ * (used by Card #965 KV-outage snapshot mode to preserve exact 7-domain routing metadata
+ * without touching KV or guessing D1 vs PG).
+ */
+export function createFrozenFlowRoutingFromDecisions(
+  decisions: Partial<Record<DataDomain, DomainRoutingDecision>>,
+  options: FreezeFlowRoutingOptions = {},
+): FlowRoutingContext {
+  const validated: Partial<Record<DataDomain, DomainRoutingDecision>> = {}
+  for (const [domainKey, decision] of Object.entries(decisions)) {
+    assertValidDomain(domainKey)
+    if (!decision || decision.domain !== domainKey || (decision.engine !== 'd1' && decision.engine !== 'pg')) {
+      throw new DomainRoutingConfigError('routing_config_invalid_shape', domainKey)
+    }
+    validated[domainKey] = Object.freeze({ ...decision })
+  }
+  return buildFrozenContext(validated, options)
 }
 
 /**

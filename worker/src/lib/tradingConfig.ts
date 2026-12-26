@@ -1342,6 +1342,34 @@ export async function repairTradingConfigOperationalDefaults(
   return { ...plan, written: true, snapshotId: result.snapshotId, skipped: result.skipped }
 }
 
+export function parseAndValidateTradingConfigObject(
+  raw: unknown,
+  options: { privateResearch?: boolean } = {},
+): TradingConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('trading:config missing; runtime config defaults are disabled')
+  }
+  const merged = buildChampionTradingConfig(raw as Partial<TradingConfig>)
+  const errors = validateTradingConfig(merged, options.privateResearch === true)
+  if (errors.length > 0) {
+    throw new Error(`trading:config validation failed: ${errors.join('; ')}`)
+  }
+  return merged
+}
+
+export function parseAndValidateTradingConfigRaw(
+  rawText: string,
+  options: { privateResearch?: boolean } = {},
+): TradingConfig {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText)
+  } catch (error: any) {
+    throw new Error(`trading:config invalid JSON: ${error?.message ?? error}`)
+  }
+  return parseAndValidateTradingConfigObject(parsed, options)
+}
+
 export async function getTradingConfig(kv: KVNamespace, options: { bypassCache?: boolean } = {}): Promise<TradingConfig> {
   // In-memory cache（同一個 Worker isolate 內有效）
   const cached = configCache.get(kv)
@@ -1353,15 +1381,8 @@ export async function getTradingConfig(kv: KVNamespace, options: { bypassCache?:
   } catch (error: any) {
     throw new Error(`trading:config read failed: ${error?.message ?? error}`)
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('trading:config missing; runtime config defaults are disabled')
-  }
-  const merged = buildChampionTradingConfig(raw)
   const privateResearch = privateL4ResearchAllowed(kv)
-  const errors = validateTradingConfig(merged, privateResearch)
-  if (errors.length > 0) {
-    throw new Error(`trading:config validation failed: ${errors.join('; ')}`)
-  }
+  const merged = parseAndValidateTradingConfigObject(raw, { privateResearch })
   if (merged.l4Distribution?.scope!=='private_research') configCache.set(kv, { value: merged, at: paperExecutionNow() })
   return merged
 }

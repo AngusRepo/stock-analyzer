@@ -485,78 +485,123 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const paperOr15Owner = paperSwingOwner || String(env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim() === 'or15_vwap_v1'
   const opsDb = databaseForDataDomain(env, 'ops')
   const { sendDailyDedupedDiscordAlert } = await import('./riskAudit')
-  let cfg: TradingConfig
-  try {
-    cfg = await getTradingConfig(env.KV)
-  } catch (err) {
-    await sendDailyDedupedDiscordAlert(
-      env,
-      'trading_config_unreadable:intraday_check',
-      '[TradingConfig/Alert] trading:config unreadable in runIntradayCheck: buys and sells halted until KV recovers.',
-    )
-    throw err
-  }
-  const riskCfg = await getRiskConfig(env.KV)
-  const configuredMaxSingleNamePct = riskCfg.position.maxSingleNamePct
+  const {
+    acquirePaperKvOutageLease,
+    canExecuteNewBuys,
+    getActiveKvOutageLeaseOwner,
+    KvOutageSnapshotUnavailableError,
+    releasePaperKvOutageLease,
+    resolvePaperExitRuntime,
+  } = await import('./paperKvOutageSnapshot')
+  const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const { hour: twHour, minute: twMin } = getTwClockParts()
   const minutesSinceOpen = minutesSinceTwMarketOpen(twHour, twMin)
   const isMarketOpen = isTwIntradayTradingMinute()
 
   if (!isMarketOpen) return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }
+
+  let runtime: Awaited<ReturnType<typeof resolvePaperExitRuntime>>
+  try {
+    runtime = await resolvePaperExitRuntime(env, { today, caller: 'runIntradayCheck' })
+  } catch (err) {
+    if (!(err instanceof KvOutageSnapshotUnavailableError)) {
+      await sendDailyDedupedDiscordAlert(
+        env,
+        'trading_config_unreadable:intraday_check',
+        '[TradingConfig/Alert] trading:config unreadable in runIntradayCheck: buys and sells halted until KV recovers.',
+      )
+    }
+    throw err
+  }
+  const exitEnv = runtime.exitEnv
+  const isSnapshotMode = runtime.mode === 'kv_outage_snapshot'
+  const cfg = runtime.tradingConfig
+  const riskCfg = isSnapshotMode ? runtime.riskConfig : await getRiskConfig(env.KV)
+  const configuredMaxSingleNamePct = riskCfg.position.maxSingleNamePct
   const {
     DomainRoutingConfigError,
     PgExecutionError,
     PgTransportUnavailableError,
-    freezeFlowRouting,
   } = await import('./pgNativeRouting')
-  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = null
-  let executionRoutingError: unknown = null
-  try {
-    executionRouting = await freezeFlowRouting(env, ['execution'])
-  } catch (err) {
-    // F8 (Wei 12/25 AQ「買停，賣照常」): capture routing error so pollIntradayStopLoss
-    // still runs stop-loss/de-risk sells, then halt BEFORE any new-buy evaluation below!
-    executionRoutingError = err
-  }
-  const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
-    throw new Error('intraday_execution_lease_lost_after_precheck')
+  const executionRouting = runtime.executionRouting
+  const executionRoutingError = runtime.executionRoutingError
+
+  // §7(4): During KV outage, enforce 120s TTL lease on Cloud SQL paper DB if not already acquired by cronOrchestrator.
+  let acquiredOutageLeaseOwner: string | null = null
+  if (isSnapshotMode && !getActiveKvOutageLeaseOwner(env)) {
+    const leaseResult = await acquirePaperKvOutageLease(today, leaseRunId)
+    if (!leaseResult.acquired) {
+      console.log(`[Intraday/KvOutage] paper DB lease busy (${leaseResult.reason}); skipping pass`)
+      return { status: 'partial', positions: 0, quoted: 0, missing_symbols: [] }
+    }
+    acquiredOutageLeaseOwner = leaseRunId
   }
 
-  const baseCb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
-  // board#802 (v1.3 R0b, CR F2): isolate pollIntradayStopLoss errors so new-buy evaluation still runs
-  // for this minute (never swallow global lease_lost or paper_execution_scope errors).
-  const { ExitPreconditionUnreadableError } = await import('./paperExitTasks')
-  let holdingPoll: Awaited<ReturnType<typeof pollIntradayStopLoss>>
-  try {
-    holdingPoll = await pollIntradayStopLoss(env, baseCb, executionRouting, {
-      routingError: executionRoutingError,
-    })
-  } catch (error) {
-    // F3 (Card #953 CR r3): Never swallow unreadable holdings/prices/sell-order preconditions
-    // into board#802 catch — halt both sells AND new buys immediately!
-    if (
-      error instanceof ExitPreconditionUnreadableError ||
-      error instanceof DomainRoutingConfigError ||
-      error instanceof PgTransportUnavailableError ||
-      error instanceof PgExecutionError
-    ) {
-      throw error
+  const { baseCb, holdingPoll, stoppedForSnapshot } = await (async () => {
+    try {
+      if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
+        throw new Error('intraday_execution_lease_lost_after_precheck')
+      }
+
+      // §7(6): Split exits FIRST, then check whether new buys are allowed.
+      const baseCb = await checkCircuitBreakersForDomains(
+        exitEnv,
+        cfg,
+        exitEnv.KV,
+        isSnapshotMode ? { newBuyScale: false } : undefined,
+      )
+      // board#802 (v1.3 R0b, CR F2): isolate pollIntradayStopLoss errors so new-buy evaluation still runs
+      // for this minute (never swallow global lease_lost or paper_execution_scope errors).
+      const { ExitPreconditionUnreadableError } = await import('./paperExitTasks')
+      let holdingPoll: Awaited<ReturnType<typeof pollIntradayStopLoss>>
+      try {
+        holdingPoll = await pollIntradayStopLoss(exitEnv, baseCb, executionRouting, {
+          routingError: executionRoutingError,
+        })
+      } catch (error) {
+        // F3 (Card #953 CR r3): Never swallow unreadable holdings/prices/sell-order preconditions
+        // into board#802 catch — halt both sells AND new buys immediately!
+        if (
+          error instanceof ExitPreconditionUnreadableError ||
+          error instanceof KvOutageSnapshotUnavailableError ||
+          error instanceof DomainRoutingConfigError ||
+          error instanceof PgTransportUnavailableError ||
+          error instanceof PgExecutionError
+        ) {
+          throw error
+        }
+        const msg = error instanceof Error ? error.message : String(error)
+        if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
+        console.error(`[Intraday] pollIntradayStopLoss failed (continuing to new-buy evaluation): ${msg}`)
+        await recordPaperExecutionEvent(exitEnv, {
+          tradeDate: today,
+          side: 'sell',
+          eventType: 'paper_order',
+          status: 'error',
+          reason: 'poll_intraday_stop_loss_failed',
+          detail: { stage: 'poll_intraday_stop_loss', error: msg },
+          source: 'run_intraday_check',
+        }).catch(() => {})
+        holdingPoll = { status: 'error', positions: 0, quoted: 0, missing_symbols: [] } as any
+      }
+
+      // §7(6) BUY-PERMISSION GATE: in KV-outage snapshot mode, run 13:24 daytrade close exit if applicable,
+      // then return immediately with 0 new buys, 0 morning pending buy setups, 0 post-recompute buys, and 0 pending-buy KV reads!
+      if (!canExecuteNewBuys(runtime)) {
+        if (twHour === 13 && twMin === 24) {
+          await forceDayTradeClose(exitEnv, cfg, today)
+        }
+        console.log('[Intraday/KvOutage] Snapshot exit mode active: exits completed; all new buys, morning buy setup, and replan buys blocked (0 buys).')
+        return { baseCb, holdingPoll, stoppedForSnapshot: true as const }
+      }
+      return { baseCb, holdingPoll, stoppedForSnapshot: false as const }
+    } finally {
+      if (acquiredOutageLeaseOwner) {
+        await releasePaperKvOutageLease(today, acquiredOutageLeaseOwner)
+      }
     }
-    const msg = error instanceof Error ? error.message : String(error)
-    if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
-    console.error(`[Intraday] pollIntradayStopLoss failed (continuing to new-buy evaluation): ${msg}`)
-    await recordPaperExecutionEvent(env, {
-      tradeDate: today,
-      side: 'sell',
-      eventType: 'paper_order',
-      status: 'error',
-      reason: 'poll_intraday_stop_loss_failed',
-      detail: { stage: 'poll_intraday_stop_loss', error: msg },
-      source: 'run_intraday_check',
-    }).catch(() => {})
-    holdingPoll = { status: 'error', positions: 0, quoted: 0, missing_symbols: [] } as any
-  }
+  })()
+  if (stoppedForSnapshot) return holdingPoll
   const cancelUnfilledPendingBuysBeforeClose = async (): Promise<void> => {
     const pendingSnapshot = await withD1ReadRetry(
       'close_pending_snapshot',

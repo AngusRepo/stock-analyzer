@@ -364,12 +364,14 @@ def load_trial_authorization(
 def check_trial_window(auth: Mapping[str, Any], *, now: datetime, side: str) -> str | None:
     """Check Taiwan business date against [start_date, end_date].
 
-    - Before start_date: blocks both buy and sell.
+    - Before start_date: blocks buy ('trial_authorization_not_started'), allows sell (0 buys, sells/stop-losses proceed).
     - Inside [start_date, end_date]: allows both buy and sell.
     - After end_date: blocks buy ('trial_authorization_expired'), allows sell (Rule 4).
     """
     today_tw = now.astimezone(TW).date().isoformat()
     if today_tw < str(auth["start_date"]):
+        if str(side or "").lower() == "sell":
+            return None
         return "trial_authorization_not_started"
     if today_tw > str(auth["end_date"]):
         if str(side or "").lower() == "sell":

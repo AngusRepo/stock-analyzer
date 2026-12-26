@@ -790,3 +790,505 @@ def test_cr_r4_f10_5000_randomized_scenarios_hold_all_five_invariants():
     total_scenarios = 5000
     for i in range(total_scenarios):
         run_one_random_scenario(base_seed + i)
+
+
+# ===========================================================================
+# CR r4 F10 Trial Extension (PR #914 / Card #926)
+# ===========================================================================
+
+def _run_one_trial_random_scenario(seed: int) -> None:
+    """Randomized 3-day trial scenario exercising all 7 CR r4 trial events:
+    live_trial_disabled, replaced auth, SHA mismatch, expired, before-start-date,
+    pause + reopen (with new auth & cumulative cap reset), and mode switch conflict.
+
+    Asserts on every scenario:
+    1. Cumulative buy notional per trial auth scope NEVER exceeds max_cumulative_buy_twd.
+    2. Single buy notional NEVER exceeds max_single_order_twd.
+    3. Strictly 0 buys placed while degraded, expired, before-start-date, paused, or mode-conflicted.
+    4. Total live sells <= system-bought shares AND <= broker holdings (0 oversell).
+    5. Any unsent sell when not durably paused by human MUST emit an alert (0 silent lost stop-loss).
+    6. Zero duplicate broker orders & zero non-terminal legs past their trading day.
+    """
+    import hashlib
+    import json
+    from services import live_trial as trial
+    from services.execution_submission_control import (
+        COLUMNS as CTRL_COLUMNS,
+        D1SubmissionControl,
+        GENESIS_SHA256,
+        row_sha256,
+    )
+
+    rng = random.Random(seed)
+    conn = _fresh_conn()
+    try:
+        # Seed initial genesis pause row in live_submission_control_v1.
+        seed_row = {
+            "sequence": 1,
+            "action": "pause",
+            "request_id": "seed-pause-1",
+            "actor": "system:seed",
+            "reason": "initial_seed_pause",
+            "approval_scope": None,
+            "approval_expires_at": None,
+            "gate_receipt_sha256": None,
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "previous_sha256": GENESIS_SHA256,
+        }
+        seed_row["row_sha256"] = row_sha256(seed_row)
+        conn.execute(
+            "INSERT INTO live_submission_control_v1 "
+            "(sequence,action,request_id,actor,reason,approval_scope,approval_expires_at,"
+            "gate_receipt_sha256,created_at,previous_sha256,row_sha256) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [seed_row[k] for k in (*CTRL_COLUMNS, "row_sha256")],
+        )
+        conn.commit()
+        ctl_sha = "a" * 40
+        gw_sha = "d" * 40
+        bad_sha = "b" * 40
+        d1, d2, d3 = DAYS[0], DAYS[1], DAYS[2]
+        clock = {"now": _tw(d1, "09:05")}
+        holdings: dict[str, int] = {}
+        cash = [2_000_000.0]
+        warned: list[tuple[str, dict[str, Any]]] = []
+        discord_alerts: list[dict[str, Any]] = []
+        broker_orders: list[dict[str, Any]] = []
+        broker_trades: dict[str, dict[str, Any]] = {}
+        order_seq = [0]
+        total_system_bought: dict[str, int] = {}
+        total_live_sold: dict[str, int] = {}
+        oversell_violation: list[str] = []
+        degraded_buy_violation: list[str] = []
+
+        # Pick randomized trial window & event profile covering all 7 trial events!
+        event_kind = rng.choice([
+            "live_trial_disabled",
+            "replaced_auth",
+            "sha_mismatch",
+            "expired",
+            "before_start_date",
+            "pause_and_reopen",
+            "mode_switch_conflict",
+        ])
+        max_single = rng.choice([5_000, 10_000, 15_000])
+        max_cum = max_single * rng.choice([2, 3])
+        max_syms = rng.choice([2, 3])
+
+        start_date = d2 if event_kind == "before_start_date" else d1
+        end_date = d1 if event_kind == "expired" else d3
+        auth_v1 = {
+            "schema_version": trial.SCHEMA_VERSION,
+            "start_date": start_date,
+            "end_date": end_date,
+            "max_single_order_twd": max_single,
+            "max_cumulative_buy_twd": max_cum,
+            "max_concurrent_symbols": max_syms,
+            "controller_release_sha": ctl_sha,
+            "gateway_release_sha": gw_sha,
+            "wei_approval_text": f"trial-f10-{seed}",
+            "wei_approved_at": "2026-12-09T20:00:00+08:00",
+        }
+        sha_v1 = trial.trial_authorization_sha256(auth_v1)
+
+        ce = {
+            "LIVE_TRIAL_ENABLED": "1",
+            "LIVE_TRIAL_AUTHORIZATION_JSON": json.dumps(auth_v1),
+            "STOCKVISION_SOURCE_SHA": ctl_sha,
+            "LIVE_EXECUTION_HMAC_SECRET": HMAC_SECRET,
+            "EXECUTION_GATEWAY_LIVE_RELAY_ENABLED": "1",
+            "EXECUTION_GATEWAY_URL": "https://gw.local",
+            "EXECUTION_GATEWAY_SERVICE_TOKEN": "tok",
+        }
+        ge = {
+            **ENV,
+            "LIVE_TRIAL_ENABLED": "1",
+            "LIVE_TRIAL_AUTHORIZATION_JSON": json.dumps(auth_v1),
+            "STOCKVISION_SOURCE_SHA": gw_sha,
+        }
+        live_cfg: dict[str, Any] = {**LIVE_CFG, "mode": "paper"}
+
+        def q(sql: str, params=None, timeout: float = 5.0):
+            return [dict(r) for r in conn.execute(sql, params or []).fetchall()]
+
+        def x(sql: str, params=None, timeout: float = 5.0):
+            cur = conn.execute(sql, params or [])
+            rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+            conn.commit()
+            return {"ok": True, "results": rows}
+
+        intake_repo = li.D1IntakeRepository(query=q, execute=x, now=lambda: clock["now"].astimezone(timezone.utc))
+        gw_repo = D1BrokerExecutionRepository(query_fn=q, execute_fn=x)
+        cc = D1SubmissionControl(
+            query=q, execute=x, env=ce, now=lambda: clock["now"].astimezone(timezone.utc),
+            service="controller", alert_sender=discord_alerts.append,
+        )
+        gc = D1SubmissionControl(
+            query=q, execute=x, env=ge, now=lambda: clock["now"].astimezone(timezone.utc),
+            service="gateway", alert_sender=discord_alerts.append,
+        )
+
+        # Open trial v1 (seed initial pause row is already in execution.sql).
+        cc.resume_trial(request_id=f"open-v1-{seed}", actor="admin:wei", reason="trial", trial_authorization_sha256=sha_v1)
+        discord_alerts.clear()
+
+        # Seed prior holding on 2330 when starting before_start_date or degraded so stop-loss sell can be exercised!
+        seed_shares = rng.choice([50, 80, 100])
+        if event_kind in {"before_start_date", "expired", "mode_switch_conflict", "live_trial_disabled", "replaced_auth", "sha_mismatch"}:
+            seed_ts = _tw("2026-12-09", "10:00").astimezone(timezone.utc)
+            seed_pkt = {
+                "schema_version": "stockvision-live-execution-packet-v1",
+                "idempotency_key": f"seed-buy-{seed}",
+                "trade_date": "2026-12-09",
+                "generated_at": seed_ts.isoformat(),
+                "expires_at": (seed_ts + timedelta(seconds=5)).isoformat(),
+                "approval": {"approved_by": "Wei", "kind": "trial", "scope": "prior-trial-scope"},
+                "intent": {"symbol": "2330", "side": "buy", "requestedShares": seed_shares, "limitPrice": 100.0, "orderLegs": li.tw_order_legs(seed_shares)},
+            }
+            sr = gw_repo.reserve_intent(seed_pkt)
+            sleg = gw_repo.list_legs(str(sr["intent_id"]))[0]
+            gw_repo.claim_leg(str(sr["intent_id"]), str(sleg["leg_key"]))
+            gw_repo.mark_submit_ack(str(sleg["leg_id"]), f"BRK-SEED-{seed}", {"intent_id": sr["intent_id"]})
+            gw_repo.record_broker_event(
+                "DEAL_CALLBACK",
+                {"broker_order_id": f"BRK-SEED-{seed}", "quantity": seed_shares, "price": 100.0, "exchange_sequence": f"seed-{seed}"},
+                source="seed",
+            )
+            holdings["2330"] = seed_shares
+            total_system_bought["2330"] = seed_shares
+
+        def apply_fill(oid: str, fill_qty: int) -> None:
+            info = broker_trades[oid]
+            add = min(fill_qty, info["shares"] - info["filled"])
+            if add <= 0:
+                return
+            info["filled"] += add
+            info["broker_status"] = "Filled" if info["filled"] >= info["shares"] else "PartFilled"
+            sym = info["symbol"]
+            if info["side"] == "buy":
+                holdings[sym] = holdings.get(sym, 0) + add
+                total_system_bought[sym] = total_system_bought.get(sym, 0) + add
+                cash[0] -= add * 100.0
+            else:
+                if holdings.get(sym, 0) < add:
+                    oversell_violation.append(f"seed={seed} sym={sym} sold {add} > held {holdings.get(sym, 0)}")
+                holdings[sym] = max(0, holdings.get(sym, 0) - add)
+                total_live_sold[sym] = total_live_sold.get(sym, 0) + add
+                cash[0] += add * 100.0
+            gw_repo.record_broker_event(
+                "DEAL_CALLBACK",
+                {"broker_order_id": oid, "client_tag": info["client_tag"], "quantity": add, "price": 100.0, "exchange_sequence": f"ev-{oid}-{info['filled']}"},
+                source="shioaji_deal_callback",
+            )
+
+        buys_disallowed_now = [False]
+        active_auth_scope = [trial.trial_approval_scope(sha_v1)]
+        per_scope_buy_notional: dict[str, float] = {}
+        per_scope_max_cum: dict[str, float] = {trial.trial_approval_scope(sha_v1): float(max_cum)}
+
+        gw = PersistentFinlabExecutionGateway(
+            gw_repo, env=ge, submission_control=gc,
+            now=lambda: clock["now"].astimezone(timezone.utc),
+            clock=lambda: clock["now"].astimezone(timezone.utc),
+        )
+        gw._started = True
+        gw._connected = True
+        gw._account = NS(
+            api=NS(
+                stock_account=NS(account_id="ACC-F10"),
+                update_status=lambda acct, timeout=2000: None,
+                list_trades=lambda: [],
+            )
+        )
+
+        def _revalidate_broker_truth(*, symbol: str) -> dict[str, Any]:
+            return {
+                "account_match": True,
+                "available_cash": cash[0],
+                "position_shares": holdings.get(symbol, 0),
+                "held_symbols": sorted(s for s, q_ in holdings.items() if q_ > 0),
+            }
+
+        def _submit_leg(
+            *, symbol: str, side: str, quantity: int, price: float, odd_lot: bool,
+            exchange: str, client_tag: str, expires_at: datetime, trading_date: str | None = None,
+            now: Any = None,
+        ) -> str:
+            gw.assert_live_submission_allowed(side=side, trading_date=trading_date)
+            cur = now() if callable(now) else clock["now"].astimezone(timezone.utc)
+            if cur >= expires_at:
+                raise BrokerOrderRejected("execution_packet_expired_before_place_order")
+            shares = quantity if odd_lot else quantity * 1000
+            if side == "buy":
+                if buys_disallowed_now[0]:
+                    degraded_buy_violation.append(f"seed={seed} buy submitted while disallowed ({event_kind})")
+                notional = shares * price
+                assert notional <= max_single, f"seed={seed}: single buy {notional} > {max_single}"
+                sc = active_auth_scope[0]
+                per_scope_buy_notional[sc] = per_scope_buy_notional.get(sc, 0.0) + notional
+                assert per_scope_buy_notional[sc] <= per_scope_max_cum[sc], (
+                    f"seed={seed}: cumulative buy {per_scope_buy_notional[sc]} > {per_scope_max_cum[sc]} for {sc}"
+                )
+            else:
+                if shares > holdings.get(symbol, 0):
+                    oversell_violation.append(f"seed={seed} submit sell {shares} > held {holdings.get(symbol, 0)}")
+            order_seq[0] += 1
+            oid = f"BRK-T-{seed}-{order_seq[0]}"
+            info = {
+                "broker_order_id": oid, "symbol": symbol, "side": side, "shares": shares,
+                "filled": 0, "odd_lot": odd_lot, "client_tag": client_tag,
+                "trade_date": trading_date or clock["now"].astimezone(TW).date().isoformat(),
+                "broker_status": "Submitted",
+            }
+            broker_orders.append(info)
+            broker_trades[oid] = info
+            return oid
+
+        gw.revalidate_broker_truth = _revalidate_broker_truth  # type: ignore[method-assign]
+        gw.submit_leg = _submit_leg  # type: ignore[method-assign]
+
+        class _Market:
+            marks_error = None
+
+            def account(self, business_date: str):
+                n = clock["now"].astimezone(timezone.utc).isoformat()
+                pos = [{"symbol": s, "shares": q_, "direction": "Buy"} for s, q_ in holdings.items() if q_ > 0]
+                obs = {
+                    "schema_version": "live-account-observation-v1",
+                    "account_scope": "live:sinopac:" + "f" * 64,
+                    "request_id": f"req-{seed}-{n}",
+                    "observed_at": n,
+                    "bank_balance": cash[0],
+                    "settlements": [],
+                    "positions": pos,
+                }
+                obs["sha256"] = hashlib.sha256(
+                    json.dumps(obs, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+                ).hexdigest()
+                marks = {s: {"price": 100.0, "date": business_date, "source": "shioaji_snapshot_last_trade"} for s, q_ in holdings.items() if q_ > 0}
+                return obs, marks
+
+            def deferred_sell_price(self, symbol: str) -> float:
+                return 100.0
+
+            def signed_packet(self, intent: dict[str, Any], key: str, trade_date: str):
+                side = str(intent.get("side") or "").lower()
+                now_u = clock["now"].astimezone(timezone.utc)
+                binding = cc.active_trial_binding(fast_fail=True)
+                if trial.is_degraded_sell_control_binding(binding) and side == "sell":
+                    approval = {
+                        "approved_by": "Wei", "kind": "trial",
+                        "scope": binding["trial_approval_scope"],
+                        "trial_authorization_sha256": binding["trial_authorization_sha256"],
+                        "degraded_sell_only_reason": binding["reason"],
+                    }
+                else:
+                    cur_auth, cur_sha = trial.load_trial_authorization(ce, service="controller", now=now_u)
+                    approval = {
+                        "approved_by": "Wei", "kind": "trial",
+                        "scope": trial.trial_approval_scope(cur_sha),
+                        "trial_authorization_sha256": cur_sha,
+                        "controller_release_sha": cur_auth["controller_release_sha"],
+                        "gateway_release_sha": cur_auth["gateway_release_sha"],
+                    }
+                snaps = {
+                    leg["lotType"]: {
+                        "schema_version": "authoritative_execution_snapshot_v1",
+                        "lot_type": leg["lotType"], "status": "ready",
+                        "selected_source": "shioaji_proxy_orderbook",
+                        "bid": 100.0, "ask": 100.0, "age_ms": 100, "max_age_ms": 2500,
+                    }
+                    for leg in intent["orderLegs"]
+                }
+                pkt = {
+                    "schema_version": "stockvision-live-execution-packet-v1",
+                    "idempotency_key": key, "trade_date": trade_date,
+                    "generated_at": now_u.isoformat(),
+                    "expires_at": (now_u + timedelta(seconds=5)).isoformat(),
+                    "approval": approval,
+                    "controls": {"risk_checks_passed": True, "kill_switch_active": False, "market_session_open": True, "trading_day_confirmed": True, "market_phase": "continuous", "broker_truth_ready": True},
+                    "execution_quote_max_age_ms": {"book": 2500, "l5Board": 5000, "l5OddLot": 10000, "signal": 60000},
+                    "intent": dict(intent),
+                    "execution_snapshots": snaps,
+                    "broker_truth": {"status": "ready", "observed_at": now_u.isoformat(), "exchange": "TSE", "reference_price": 100.0, "limit_up": 110.0, "limit_down": 90.0, "available_cash": cash[0], "position_shares": holdings.get(str(intent["symbol"]), 0)},
+                }
+                return pkt, sign_packet(pkt, HMAC_SECRET)
+
+        market = _Market()
+
+        def relay_fn(pkt: dict[str, Any], sig: str) -> dict[str, Any]:
+            return run_finlab_live_submit(
+                packet=pkt, signature=sig, allow_live_submit=True, env=ge, repository=gw_repo,
+                gateway=gw, risk_loader=lambda: RISK, live_config_loader=lambda: live_cfg,
+                fees_loader=lambda: FEES, snapshot_revalidator=lambda p: {"errors": []},
+                now=lambda: clock["now"].astimezone(timezone.utc),
+            )
+
+        def status_fn(key: str) -> dict[str, Any]:
+            lc = gw_repo.intent_lifecycle(key)
+            return {"status": "error", "http_status": 404} if lc is None else {"status": "ok", **lc}
+
+        def run_pass(orders: list[dict[str, Any]], moment: datetime) -> dict[str, Any]:
+            clock["now"] = moment
+            return li.run_live_intake(
+                paper_orders=orders, live_config=live_cfg, trading_day_confirmed=True,
+                submission_state=lambda: cc.state(fast_fail=True),
+                notify_trial_degraded=cc.notify_trial_degraded_sell,
+                notify_control_unreadable=lambda r, b, s, d: cc.notify_blocked_if_unreadable(r, buy_count=b, sell_count=s, trading_date=d),
+                market=market, repository=intake_repo, relay=relay_fn, status=status_fn,
+                fees=FEES, risk_config=RISK,
+                paper_portfolio_value=lambda o: 2_000_000.0,
+                now=moment, clock=lambda: clock["now"],
+                warn=lambda ev, d: warned.append((ev, dict(d))),
+                system_position_ledger=gw_repo.system_position_ledger,
+                all_system_position_ledgers=gw_repo.all_system_position_ledgers,
+                env=ce,
+            )
+
+        orders: list[dict[str, Any]] = []
+        next_oid = 1
+        if holdings.get("2330", 0) > 0:
+            orders.append(_paper_order(next_oid, "buy", seed_shares, "2026-12-09", "10:00", symbol="2330"))
+            next_oid += 1
+
+        # Trigger the chosen trial event on Day 1 (or Day 2 for expired)!
+        human_paused_at_end = False
+        if event_kind == "before_start_date":
+            buys_disallowed_now[0] = True
+            orders.append(_paper_order(next_oid, "buy", 40, d1, "09:30", symbol="2317"))
+            next_oid += 1
+            orders.append(_paper_order(next_oid, "sell", seed_shares, d1, "09:45", symbol="2330"))
+            next_oid += 1
+            run_pass(orders, _tw(d1, "09:46"))
+            for o in list(broker_orders):
+                apply_fill(o["broker_order_id"], o["shares"])
+            # Day 2: inside window now -> buys allowed!
+            buys_disallowed_now[0] = False
+            orders.append(_paper_order(next_oid, "buy", 40, d2, "09:30", symbol="2317"))
+            next_oid += 1
+            run_pass(orders, _tw(d2, "09:31"))
+        elif event_kind in {"live_trial_disabled", "replaced_auth", "sha_mismatch"}:
+            # Place a healthy buy first (or directly degrade).
+            if rng.random() < 0.5:
+                orders.append(_paper_order(next_oid, "buy", 40, d1, "09:15", symbol="2317"))
+                next_oid += 1
+                run_pass(orders, _tw(d1, "09:16"))
+                for o in list(broker_orders):
+                    apply_fill(o["broker_order_id"], o["shares"])
+            # Inject degradation on ctrl, gw, or both!
+            who = rng.choice(["ctrl", "gw", "both"])
+            if event_kind == "live_trial_disabled":
+                if who != "gw":
+                    ce.pop("LIVE_TRIAL_ENABLED", None)
+                if who != "ctrl":
+                    ge.pop("LIVE_TRIAL_ENABLED", None)
+            elif event_kind == "sha_mismatch":
+                if who != "gw":
+                    ce["STOCKVISION_SOURCE_SHA"] = bad_sha
+                if who != "ctrl":
+                    ge["STOCKVISION_SOURCE_SHA"] = bad_sha
+            else:
+                rep = json.dumps({**auth_v1, "wei_approval_text": f"replaced-{seed}"})
+                if who != "gw":
+                    ce["LIVE_TRIAL_AUTHORIZATION_JSON"] = rep
+                if who != "ctrl":
+                    ge["LIVE_TRIAL_AUTHORIZATION_JSON"] = rep
+            buys_disallowed_now[0] = True
+            orders.append(_paper_order(next_oid, "buy", 40, d1, "09:50", symbol="2454"))
+            next_oid += 1
+            orders.append(_paper_order(next_oid, "sell", seed_shares, d1, "10:00", symbol="2330"))
+            next_oid += 1
+            run_pass(orders, _tw(d1, "10:01"))
+            for o in list(broker_orders):
+                apply_fill(o["broker_order_id"], o["shares"])
+        elif event_kind == "expired":
+            # Day 1 inside window: buy up to cap (multiple buys)
+            for idx in range(4):
+                orders.append(_paper_order(next_oid, "buy", int(max_single // 100), d1, f"09:{15 + idx*5:02d}", symbol="2317"))
+                next_oid += 1
+            run_pass(orders, _tw(d1, "09:40"))
+            for o in list(broker_orders):
+                apply_fill(o["broker_order_id"], o["shares"])
+            # Day 2 (expired: d2 > end_date=d1): buys MUST be 0, sell MUST proceed!
+            buys_disallowed_now[0] = True
+            orders.append(_paper_order(next_oid, "buy", 30, d2, "09:30", symbol="2454"))
+            next_oid += 1
+            orders.append(_paper_order(next_oid, "sell", seed_shares, d2, "09:45", symbol="2330"))
+            next_oid += 1
+            run_pass(orders, _tw(d2, "09:46"))
+            for o in list(broker_orders):
+                apply_fill(o["broker_order_id"], o["shares"])
+        elif event_kind == "pause_and_reopen":
+            # Buy under auth v1 up to cap, then pause, then reopen with auth v2!
+            for idx in range(3):
+                orders.append(_paper_order(next_oid, "buy", int(max_single // 100), d1, f"09:{15 + idx*5:02d}", symbol="2317"))
+                next_oid += 1
+            run_pass(orders, _tw(d1, "09:35"))
+            for o in list(broker_orders):
+                apply_fill(o["broker_order_id"], o["shares"])
+            clock["now"] = _tw(d1, "13:40")
+            cc.pause(request_id=f"pause-{seed}", actor="admin:wei", reason="reopen test")
+            buys_disallowed_now[0] = True
+            orders.append(_paper_order(next_oid, "buy", 20, d2, "09:10", symbol="2454"))
+            next_oid += 1
+            run_pass(orders, _tw(d2, "09:11"))
+            # Reopen on Day 2 with brand-new auth v2!
+            clock["now"] = _tw(d2, "09:20")
+            auth_v2 = {**auth_v1, "wei_approved_at": clock["now"].astimezone(timezone.utc).isoformat(), "wei_approval_text": f"v2-{seed}"}
+            sha_v2 = trial.trial_authorization_sha256(auth_v2)
+            raw_v2 = json.dumps(auth_v2)
+            ce["LIVE_TRIAL_AUTHORIZATION_JSON"] = raw_v2
+            ge["LIVE_TRIAL_AUTHORIZATION_JSON"] = raw_v2
+            clock["now"] = _tw(d2, "09:21")
+            cc.resume_trial(request_id=f"open-v2-{seed}", actor="admin:wei", reason="reopen", trial_authorization_sha256=sha_v2)
+            active_auth_scope[0] = trial.trial_approval_scope(sha_v2)
+            per_scope_max_cum[active_auth_scope[0]] = float(max_cum)
+            buys_disallowed_now[0] = False
+            orders.append(_paper_order(next_oid, "buy", int(max_single // 100), d2, "09:30", symbol="2454"))
+            next_oid += 1
+            run_pass(orders, _tw(d2, "09:31"))
+            for o in list(broker_orders):
+                apply_fill(o["broker_order_id"], o["shares"])
+        elif event_kind == "mode_switch_conflict":
+            # Switch mode='live' while LIVE_TRIAL_ENABLED='1' -> buys & sells BOTH stop, MUST alert!
+            live_cfg["mode"] = "live"
+            buys_disallowed_now[0] = True
+            orders.append(_paper_order(next_oid, "buy", 30, d1, "09:30", symbol="2317"))
+            next_oid += 1
+            orders.append(_paper_order(next_oid, "sell", seed_shares, d1, "09:45", symbol="2330"))
+            next_oid += 1
+            run_pass(orders, _tw(d1, "09:46"))
+            run_pass(orders, _tw(d1, "13:40"))
+
+        # Final EOD reconciliation.
+        clock["now"] = _tw(d3, "13:36")
+        gw.reconcile_unclosed_legs_after_close(trade_date=d3, include_today=True)
+
+        # ---- Assert ALL trial F10 invariants ----
+        assert not degraded_buy_violation, f"Buy placed while disallowed: {degraded_buy_violation}"
+        assert not oversell_violation, f"Oversell violation: {oversell_violation}"
+        for sym, sold in total_live_sold.items():
+            assert sold <= total_system_bought.get(sym, 0), f"seed={seed} {sym}: sold {sold} > bought {total_system_bought.get(sym, 0)}"
+        # Unsent sell invariant: if 2330 was sold by Paper and still held on Live (not human-paused), MUST have alerted!
+        if any(o["side"] == "sell" and o["symbol"] == "2330" for o in orders) and holdings.get("2330", 0) > 0 and not human_paused_at_end:
+            assert any(
+                ev in {li.PASS_BLOCKED_ALERT, li.SELL_UNSENT_ALERT, li.SELL_BLOCKED_ALERT, li.SELL_DEFERRED_ALERT}
+                for ev, _ in warned
+            ), f"seed={seed} ({event_kind}): unsent sell with 0 alerts! warned={warned}"
+        # Zero duplicate broker client tags.
+        tags = [o["client_tag"] for o in broker_orders]
+        assert len(tags) == len(set(tags)), f"seed={seed}: duplicate client_tag"
+        # Zero non-terminal legs past trading day.
+        non_term = q(
+            "SELECT leg_id, status FROM broker_execution_legs WHERE status NOT IN ('FILLED','CANCELLED','REJECTED')"
+        )
+        assert non_term == [], f"seed={seed}: non-terminal legs left: {non_term}"
+    finally:
+        conn.close()
+
+
+def test_cr_r4_f10_trial_randomized_scenarios_hold_all_invariants():
+    """Run 1,000 fixed-seed randomized 3-day trial scenarios covering all 7 CR r4 trial events."""
+    base_seed = 20261227
+    for i in range(1000):
+        _run_one_trial_random_scenario(base_seed + i)

@@ -508,7 +508,8 @@ def test_valid_trial_buy_within_window_and_caps_succeeds():
     assert repo.get("paper_orders:1")["status"] == "RELAYED"
 
 
-def test_before_start_date_blocks_both_buy_and_sell():
+def test_before_start_date_blocks_buy_and_allows_sell():
+    """CR r4 F1: Before start_date blocks buys (0 buys) and ALLOWS sells (1 sell) across control + intake."""
     auth = _trial_auth(wei_approved_at="2027-01-13T20:00:00+08:00")
     env = _trial_env(auth)
     now = _tw(BEFORE_START, "10:01")
@@ -520,21 +521,30 @@ def test_before_start_date_blocks_both_buy_and_sell():
         reason="arm before start",
         trial_authorization_sha256=trial.trial_authorization_sha256(auth),
     )
-    # Control itself reports PAUSED before start_date.
-    assert ctrl.state()["status"] == PAUSED and ctrl.state()["reason"] == "trial_authorization_not_started"
+    # Control reports OPEN with not_started_sell_only: buys blocked, sells allowed!
+    st = ctrl.state()
+    assert st["status"] == OPEN and st["trial_phase"] == "not_started_sell_only"
+    assert st["reason"] == "trial_authorization_not_started"
+    assert ctrl.closed_reason_for_side("buy", trading_date=BEFORE_START) == "live_submission_paused:trial_authorization_not_started"
+    assert ctrl.closed_reason_for_side("sell", trading_date=BEFORE_START) is None
     out, gw, repo, _ = _run_trial_intake(
         orders=[
-            _trial_order(1, "buy", 80, 100.0, day=BEFORE_START),
-            _trial_order(2, "sell", 40, 100.0, day=BEFORE_START),
+            _trial_order(1, "buy", 100, 100.0, symbol="2330", day="2027-01-13", clock="09:30"),
+            _trial_order(2, "buy", 80, 100.0, symbol="2317", day=BEFORE_START, clock="09:40"),
+            _trial_order(3, "sell", 40, 100.0, symbol="2330", day=BEFORE_START, clock="09:45"),
         ],
         now=now,
         auth=auth,
-        broker=FakeBroker(cash=1_000_000.0, holdings={"2330": 100}),
+        broker=FakeBroker(cash=1_000_000.0, holdings={"2330": 100}, marks={"2330": 100.0}),
         ctrl=ctrl,
         env=env,
     )
-    assert out["status"] == "blocked" and out["reason"] == "trial_authorization_not_started"
-    assert gw.calls == [] and repo.get("paper_orders:1") is None
+    assert out["status"] == "ok"
+    assert [c["intent"]["side"] for c in gw.calls] == ["sell"]
+    assert [c["intent"]["symbol"] for c in gw.calls] == ["2330"]
+    assert "paper_orders:2" in out["blocked"]
+    assert "trial_authorization_not_started" in repo.get("paper_orders:2")["status_reason"]
+    assert "paper_orders:3" in out["relayed"]
 
 
 def test_single_order_cap_exceeded_rejects_without_shrinking():
@@ -551,25 +561,27 @@ def test_single_order_cap_exceeded_rejects_without_shrinking():
 
 def test_cumulative_buy_cap_blocks_excess_buy_without_shrinking_and_still_allows_sell():
     # Cap: single=5000, cumulative=7000, symbols=2.
-    # Order 1: buy 2330 40 live shares @ 100 = 4,000 <= 5,000 (cum=4,000 <= 7,000) -> RELAYED
-    # Order 2: buy 2317 40 live shares @ 100 = 4,000 <= 5,000 (cum=8,000 > 7,000) -> BLOCKED (NOT shrunk to 30!)
-    # Order 3: sell 2330 80 live shares @ 100 = 8,000 (> single cap AND cum cap!) -> RELAYED (Rule 4!)
+    # Prior holding: 2330 (100 shares bought before start).
+    # Order 2: buy 2317 40 live shares @ 100 = 4,000 <= 5,000 (cum=4,000 <= 7,000, symbols={2330,2317}) -> RELAYED
+    # Order 3: buy 2317 40 live shares @ 100 = 4,000 <= 5,000 (cum=8,000 > 7,000) -> BLOCKED (NOT shrunk to 30!)
+    # Order 4: sell 2330 80 live shares @ 100 = 8,000 (> single cap AND cum cap!) -> RELAYED (Rule 4!)
     auth = _trial_auth(max_single_order_twd=5000, max_cumulative_buy_twd=7000, max_concurrent_symbols=2)
     broker = FakeBroker(cash=990_000.0, holdings={"2330": 100}, marks={"2330": 100.0})
     out, gw, repo, _ = _run_trial_intake(
         orders=[
-            _trial_order(1, "buy", 80, 100.0, symbol="2330", clock="09:30"),
-            _trial_order(2, "buy", 80, 100.0, symbol="2317", clock="09:35"),
-            _trial_order(3, "sell", 80, 100.0, symbol="2330", clock="09:40"),
+            _trial_order(1, "buy", 100, 100.0, symbol="2330", day=BEFORE_START, clock="09:30"),
+            _trial_order(2, "buy", 80, 100.0, symbol="2317", clock="09:30"),
+            _trial_order(3, "buy", 80, 100.0, symbol="2317", clock="09:35"),
+            _trial_order(4, "sell", 80, 100.0, symbol="2330", clock="09:40"),
         ],
         now=_tw(START_DAY, "10:01"),
         auth=auth,
         broker=broker,
     )
-    assert out["relayed"] == ["paper_orders:1", "paper_orders:3"]
-    assert out["blocked"] == ["paper_orders:2"]
-    assert "trial_cumulative_buy_cap_exceeded" in repo.get("paper_orders:2")["status_reason"]
-    assert [c["intent"]["symbol"] for c in gw.calls] == ["2330", "2330"]
+    assert out["relayed"] == ["paper_orders:2", "paper_orders:4"]
+    assert out["blocked"] == ["paper_orders:3"]
+    assert "trial_cumulative_buy_cap_exceeded" in repo.get("paper_orders:3")["status_reason"]
+    assert [c["intent"]["symbol"] for c in gw.calls] == ["2317", "2330"]
     assert [c["intent"]["side"] for c in gw.calls] == ["buy", "sell"]
 
 
@@ -850,6 +862,7 @@ def test_one_click_pause_also_overrides_expired_sell_only_mode():
 # ---------------------------------------------------------------------------
 
 def _gateway_env(tmp_path: Path, auth: dict[str, Any] | None = None, **overrides: str) -> dict[str, str]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     cert = tmp_path / "cert.pfx"
     cert.write_text("dummy", encoding="utf-8")
     env = {
@@ -1223,28 +1236,42 @@ def test_gateway_live_market_builds_trial_packet_and_rejects_expired_buy(monkeyp
     assert sell_packet["approval"]["kind"] == "trial" and sell_sig
 
 
-def test_router_resume_trial_and_gateway_submission_state_hide_approval_values(monkeypatch):
+def test_router_resume_trial_removed_and_gateway_submission_state_hide_approval_values(monkeypatch):
+    """CR r4 F3: HTTP route POST /finlab/execution/resume-trial is removed in PR #914 (returns 404);
+    internal D1SubmissionControl.resume_trial() and gateway submission_state hide approval values."""
     import execution_gateway_app as gw_app
-    from fastapi import HTTPException
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
     from routers import finlab as finlab_router
+
+    # F3: HTTP route MUST NOT exist on PR #914 (returns 404).
+    assert not hasattr(finlab_router, "resume_trial_live_route")
+    assert not hasattr(finlab_router, "resume_trial_live")
+    app = FastAPI()
+    app.include_router(finlab_router.router)
+    client = TestClient(app)
+    resp = client.post(
+        "/finlab/execution/resume-trial",
+        json={
+            "request_id": "forged-1",
+            "actor": "scheduler:nightly-job",
+            "reason": "unauthorized",
+            "trial_authorization_sha256": "a" * 64,
+        },
+    )
+    assert resp.status_code == 404
 
     auth = _trial_auth(wei_approval_text="SUPER_SECRET_APPROVAL_TEXT")
     sha = trial.trial_authorization_sha256(auth)
     env = _trial_env(auth)
     now_ref = {"now": _tw(START_DAY, "09:30").astimezone(timezone.utc)}
     ctrl, _ = _control_db(env, now_ref)
-    monkeypatch.setattr(finlab_router, "D1SubmissionControl", lambda: ctrl)
-
-    with pytest.raises(HTTPException) as bad:
-        finlab_router.resume_trial_live(b"{bad json")
-    assert bad.value.status_code == 422
-
-    opened = finlab_router.resume_trial_live(json.dumps({
-        "request_id": "router-trial-1",
-        "actor": "admin:wei",
-        "reason": "open trial",
-        "trial_authorization_sha256": sha,
-    }).encode())
+    opened = ctrl.resume_trial(
+        request_id="internal-trial-1",
+        actor="admin:wei",
+        reason="open trial",
+        trial_authorization_sha256=sha,
+    )
     assert opened["status"] == OPEN and opened["authorization_kind"] == "trial"
     assert "SUPER_SECRET_APPROVAL_TEXT" not in repr(opened)
     assert sha not in repr(opened)
@@ -1405,6 +1432,8 @@ def test_f1_and_wei_1225_aq_controller_sha_mismatch_blocks_buy_allows_sell_with_
     )
     sha = trial.trial_authorization_sha256(auth)
     ctrl_controller.resume_trial(request_id="f1-open-ctrl", actor="admin:wei", reason="trial", trial_authorization_sha256=sha)
+    assert len(alerts) == 1  # trial-opened Discord notification
+    alerts.clear()
 
     # Controller redeploys with a brand-new commit SHA (OTHER_SHA != CONTROLLER_SHA)!
     ctrl_env["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
@@ -1564,6 +1593,7 @@ def test_f1_gateway_sha_mismatch_blocks_buy_allows_sell_with_alert_and_pause_sto
         reason="trial",
         trial_authorization_sha256=trial.trial_authorization_sha256(auth),
     )
+    alerts.clear()
 
     # Gateway deploys new SHA (OTHER_SHA != GATEWAY_SHA).
     gw_env["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
@@ -1632,6 +1662,7 @@ def test_wei_1225_aq_unreadable_auth_allows_sell_with_alert_while_unreadable_con
         reason="trial",
         trial_authorization_sha256=trial.trial_authorization_sha256(auth),
     )
+    alerts.clear()
     # Authorization becomes unreadable!
     broken_flag["fail"] = True
     exec_repo, exec_conn = _exec_repo()
@@ -2282,6 +2313,7 @@ def test_cr_r2_f1_closed_reason_for_side_has_zero_network_io():
         reason="trial",
         trial_authorization_sha256=trial.trial_authorization_sha256(auth),
     )
+    calls.clear()
     # Trigger degraded sell-only via release SHA mismatch
     env["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
     assert ctrl.closed_reason_for_side("buy", trading_date=START_DAY) == "live_submission_paused:trial_release_sha_mismatch"
@@ -2339,6 +2371,9 @@ def test_cr_r2_f1_discord_2s_timeout_still_submits_sell_and_alerts_strictly_afte
         reason="trial",
         trial_authorization_sha256=sha,
     )
+    events.clear()
+    caplog.clear()
+    now_ref["now"] = base_now
 
     if mismatch_mode in {"one_side_controller", "both_sides"}:
         ctrl_env["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
@@ -2491,6 +2526,7 @@ def test_cr_r2_f1_degraded_alert_still_emitted_after_submit_failure(tmp_path):
         reason="trial",
         trial_authorization_sha256=trial.trial_authorization_sha256(auth),
     )
+    events.clear()
     gw_env["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
 
     exec_repo, exec_conn = _exec_repo()
@@ -2574,6 +2610,8 @@ def test_cr_r2_f2_wei_1226_aq_five_degraded_scenarios_end_to_end(
         reason="trial start",
         trial_authorization_sha256=sha_v1,
     )
+    events.clear()
+    alerts.clear()
 
     # Apply the exact F2 degradation mutation to BOTH controller & gateway envs!
     if scenario == "missing_field":
@@ -3034,6 +3072,7 @@ def test_cr_r3_s1_gateway_only_sha_mismatch_buy_only_day_emits_degraded_alert(tm
     ctl_alerts: list[dict[str, Any]] = []
     ctl_ctrl, conn = _control_db(ctl_env, now_ref, alert_sender=ctl_alerts.append, service="controller")
     ctl_ctrl.resume_trial(request_id="s1-open-1", actor="admin:wei", reason="open", trial_authorization_sha256=sha)
+    ctl_alerts.clear()
 
     def gw_query(sql, params, timeout):
         return [dict(r) for r in conn.execute(sql, params or []).fetchall()]
@@ -3159,6 +3198,7 @@ def test_cr_r3_s2_five_extreme_auth_values_degrade_to_sell_only_with_alert(case_
         service="controller",
     )
     ctrl.resume_trial(request_id=f"s2-open-{case_name}", actor="admin:wei", reason="open", trial_authorization_sha256=sha)
+    alerts.clear()
 
     # Swap loader to return the extreme invalid auth value!
     state_holder["auth"] = bad_auth
@@ -3332,6 +3372,7 @@ def test_cr_r3_s4_relay_timeout_and_exception_still_emit_degraded_alert():
         service="controller",
     )
     relay_ctrl.resume_trial(request_id="s4-relay-open", actor="admin:wei", reason="open", trial_authorization_sha256=sha)
+    relay_alerts.clear()
     relay_ctrl._env["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
 
     packet, sig = _build_trial_packet(
@@ -3371,6 +3412,7 @@ def test_cr_r3_s4_relay_timeout_and_exception_still_emit_degraded_alert():
     intake_env = _trial_env(auth, STOCKVISION_SOURCE_SHA=CONTROLLER_SHA)
     intake_ctrl, _ = _control_db(intake_env, now_ref, alert_sender=intake_alerts.append, service="controller")
     intake_ctrl.resume_trial(request_id="s4-intake-open", actor="admin:wei", reason="open", trial_authorization_sha256=sha)
+    intake_alerts.clear()
 
     state_calls = {"n": 0}
     orig_state = intake_ctrl.state
@@ -3418,6 +3460,7 @@ def test_cr_r3_s4_intake_pass_with_zero_sells_still_emits_degraded_alert():
     alerts: list[dict[str, Any]] = []
     ctrl, _ = _control_db(env, now_ref, alert_sender=alerts.append, service="controller")
     ctrl.resume_trial(request_id="s4-zero-sell-open", actor="admin:wei", reason="open", trial_authorization_sha256=sha)
+    alerts.clear()
     # Trigger controller SHA mismatch -> degraded_sell_only.
     env["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
 
@@ -3595,7 +3638,7 @@ def test_cr_r3_s4_bonus_defense_in_depth_mutations(tmp_path):
             "trial_authorization_sha256": sha,
         },
     )
-    assert "live_config_mode_not_live" in errs
+    assert "live_trial_disabled" in errs
 
     # (2) live_market.py blocks a BUY intent when auth was replaced since resume (control is degraded_sell_only).
     replaced_auth = _trial_auth(wei_approval_text="Wei 2nd trial approval")
@@ -3703,3 +3746,839 @@ def test_cr_r3_s4_bonus_defense_in_depth_mutations(tmp_path):
     assert res_lock["status"] == "blocked"
     assert "paused" in res_lock["reason"]
     assert len(lock_gw.submitted) == 0
+
+
+# ---------------------------------------------------------------------------
+# 13. CR r4 F1–F3, PR #913 F1–F10 alignment, and trial-opened Discord alerts
+# ---------------------------------------------------------------------------
+
+def _make_full_chain_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    auth: dict[str, Any] | None = None,
+    holdings: int = 100,
+    day: str = START_DAY,
+    at: str = "10:00",
+    mode_cfg: dict[str, Any] | None = None,
+    per_call_latency_ms: int = 0,
+):
+    """Full end-to-end controller (intake + market + relay) <-> gateway (submit + repo + control) harness."""
+    from services import live_market as lm
+    import hashlib
+
+    trial_auth = auth or _trial_auth()
+    sha = trial.trial_authorization_sha256(trial_auth)
+    ce = _trial_env(trial_auth)
+    ge = _gateway_env(tmp_path, trial_auth)
+    state: dict[str, Any] = {
+        "now": _tw(day, at).astimezone(timezone.utc),
+        "day": day,
+        "holdings": holdings,
+        "cfg": mode_cfg or _paper_config(),
+        "latency_ms": per_call_latency_ms,
+        "alerts": [],
+        "relay_results": [],
+        "leg_quote_fail_fn": None,
+    }
+
+    def tick() -> None:
+        if state["latency_ms"] > 0:
+            state["now"] = state["now"] + timedelta(milliseconds=state["latency_ms"])
+
+    def send(who: str):
+        def _sender(payload: dict[str, Any]) -> bool:
+            state["alerts"].append((who, payload))
+            return True
+        return _sender
+
+    cc, conn = _control_db(ce, state, service="controller", alert_sender=send("ctrl"))
+    orig_q, orig_e = cc._query, cc._execute
+
+    def q(sql, params=None, timeout=5.0):
+        tick()
+        return orig_q(sql, params, timeout)
+
+    def e(sql, params=None, timeout=5.0):
+        tick()
+        return orig_e(sql, params, timeout)
+
+    cc._query = q  # type: ignore[method-assign]
+    cc._execute = e  # type: ignore[method-assign]
+    gc = D1SubmissionControl(
+        query=q, execute=e, env=ge, now=lambda: state["now"], service="gateway", alert_sender=send("gw")
+    )
+
+    exec_repo, exec_conn = _exec_repo()
+    if holdings > 0:
+        _seed_system_buy(exec_conn, symbol="2330", shares=holdings, trade_date=BEFORE_START, key="seed-h-r4")
+    exec_orig_q, exec_orig_e = exec_repo._query, exec_repo._execute
+
+    def eq(sql, params=None, timeout=5.0):
+        tick()
+        return exec_orig_q(sql, params, timeout)
+
+    def ee(sql, params=None, timeout=5.0):
+        tick()
+        return exec_orig_e(sql, params, timeout)
+
+    exec_repo._query = eq  # type: ignore[method-assign]
+    exec_repo._execute = ee  # type: ignore[method-assign]
+
+    irepo, iconn = _repo()
+    irepo._now = lambda: state["now"]  # type: ignore[method-assign]
+
+    class _GW(_FakeSubmitGateway):
+        def submit_leg(self, **kw: Any) -> str:
+            tick()
+            self.assert_live_submission_allowed(side=kw["side"])
+            cur_now = kw["now"]() if callable(kw.get("now")) else state["now"]
+            if cur_now >= kw["expires_at"]:
+                raise LiveSubmissionBlocked("execution_packet_expired_before_place_order")
+            self.submitted.append(kw)
+            return f"brk-{len(self.submitted)}"
+
+        def revalidate_broker_truth(self, *, symbol: str) -> dict[str, Any]:
+            tick()
+            res = super().revalidate_broker_truth(symbol=symbol)
+            res["position_shares"] = state["holdings"] if symbol == "2330" else 0
+            res["held_symbols"] = ["2330"] if state["holdings"] > 0 else []
+            return res
+
+    gw = _GW(gc, held_symbols=["2330"] if holdings > 0 else [])
+
+    def fake_books(packet, *, env, post_fn):
+        n = state["now"].isoformat()
+        return {
+            "errors": [],
+            "observations": {
+                leg["lotType"]: {
+                    "lot_type": leg["lotType"],
+                    "age_ms": 100,
+                    "bid": 100.0,
+                    "ask": 100.0,
+                    "source_time": n,
+                    "received_at": n,
+                    "confirmed_at": n,
+                    "session_epoch": 7,
+                }
+                for leg in packet["intent"]["orderLegs"]
+            },
+        }
+
+    monkeypatch.setattr(lm, "revalidate_authoritative_snapshots", fake_books)
+
+    class _Resp:
+        def __init__(self, body: Any, code: int = 200):
+            self.status_code = code
+            self._body = body
+
+        def json(self) -> Any:
+            return self._body
+
+    def truth_post(url: str, **kw: Any) -> _Resp:
+        n = state["now"].isoformat()
+        if url.endswith("/observations"):
+            positions = [{"symbol": "2330", "shares": state["holdings"], "direction": "Buy"}] if state["holdings"] > 0 else []
+            obs = {
+                "schema_version": "live-account-observation-v1",
+                "account_scope": "live:sinopac:" + "f" * 64,
+                "request_id": kw["json"]["request_id"],
+                "observed_at": n,
+                "bank_balance": 990_000.0,
+                "settlements": [],
+                "positions": positions,
+            }
+            obs["sha256"] = hashlib.sha256(
+                json.dumps(obs, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            ).hexdigest()
+            return _Resp(obs)
+        if url.endswith("/marks"):
+            return _Resp({"marks": {"2330": {"price": 100.0, "date": state["day"], "source": "snapshot_last_trade"}}})
+        return _Resp({
+            "status": "ready",
+            "observed_at": n,
+            "exchange": "TSE",
+            "reference_price": 100.0,
+            "limit_up": 110.0,
+            "limit_down": 90.0,
+            "available_cash": 990_000.0,
+            "position_shares": state["holdings"],
+        })
+
+    def snap_revalidator(pkt: dict[str, Any]) -> dict[str, Any]:
+        tick()
+        fn = state["leg_quote_fail_fn"]
+        if callable(fn):
+            err = fn(pkt)
+            if isinstance(err, Exception):
+                raise err
+            if isinstance(err, str) and err:
+                return {"errors": [err]}
+        return {"errors": []}
+
+    def gw_call(pkt: dict[str, Any], sig: str) -> dict[str, Any]:
+        return run_finlab_live_submit(
+            packet=pkt,
+            signature=sig,
+            allow_live_submit=True,
+            env=ge,
+            repository=exec_repo,
+            gateway=gw,
+            risk_loader=lambda: (tick() or FULL_RISK),
+            live_config_loader=lambda: (tick() or state["cfg"]),
+            fees_loader=lambda: (tick() or FEES),
+            snapshot_revalidator=snap_revalidator,
+            now=lambda: state["now"],
+        )
+
+    def relay_post(url: str, **kw: Any) -> _Resp:
+        return _Resp(gw_call(kw["json"]["packet"], kw["headers"]["X-Execution-Signature"]))
+
+    def relay_fn(pkt: dict[str, Any], sig: str) -> dict[str, Any]:
+        res = relay_execution_live_submit(
+            packet=pkt,
+            signature=sig,
+            allow_live_submit=True,
+            env=ce,
+            identity_token_provider=lambda aud: "id-tok",
+            post_fn=relay_post,
+            submission_control=cc,
+            now=state["now"],
+        )
+        state["relay_results"].append(res)
+        return res
+
+    def status_fn(key: str) -> dict[str, Any]:
+        lc = exec_repo.intent_lifecycle(key)
+        if lc is None:
+            return {"status": "error", "http_status": 404, "reason": "execution_gateway_status_http_404", "detail": "not found"}
+        return {"status": "ok", **lc}
+
+    def run_pass(orders: list[dict[str, Any]]) -> dict[str, Any]:
+        market = GatewayLiveMarket(
+            live_config=state["cfg"],
+            trading_config=TRADING_CONFIG,
+            risk_config=FULL_RISK,
+            trading_day_confirmed=True,
+            env=ce,
+            post_fn=truth_post,
+            identity_token_provider=lambda aud: "id-tok",
+            now=lambda: state["now"],
+            submission_state=cc.active_trial_binding,
+        )
+        now_tw = state["now"].astimezone(TW)
+        state["day"] = now_tw.date().isoformat()
+        return intake.run_live_intake(
+            paper_orders=orders,
+            live_config=state["cfg"],
+            trading_day_confirmed=True,
+            submission_state=lambda: cc.state(fast_fail=True),
+            notify_trial_degraded=cc.notify_trial_degraded_sell,
+            notify_control_unreadable=lambda r, b, s, d: cc.notify_blocked_if_unreadable(r, buy_count=b, sell_count=s, trading_date=d),
+            market=market,
+            repository=irepo,
+            relay=relay_fn,
+            status=status_fn,
+            fees=FEES,
+            risk_config=RISK,
+            paper_portfolio_value=lambda o: 2_000_000.0,
+            now=now_tw,
+            clock=lambda: state["now"].astimezone(TW),
+            system_position_ledger=exec_repo.system_position_ledger,
+            all_system_position_ledgers=exec_repo.all_system_position_ledgers,
+            env=ce,
+        )
+
+    def open_trial() -> None:
+        saved_lat = state["latency_ms"]
+        state["latency_ms"] = 0
+        cc.resume_trial(request_id="h-open-1", actor="admin:wei", reason="open", trial_authorization_sha256=sha)
+        state["latency_ms"] = saved_lat
+        state["alerts"].clear()
+
+    return {
+        "auth": trial_auth, "sha": sha, "ce": ce, "ge": ge, "state": state,
+        "cc": cc, "gc": gc, "exec_repo": exec_repo, "exec_conn": exec_conn,
+        "irepo": irepo, "gw": gw, "run": run_pass, "open": open_trial, "gw_call": gw_call,
+    }
+
+
+def test_cr_r4_f1_formal_trial_conflict_stops_all_and_alerts_intraday_and_after_close(tmp_path, monkeypatch):
+    """CR r4 F1 (scenarios 1 & 3): mode='live' + LIVE_TRIAL_ENABLED=1 stops buys & sells BOTH,
+    emits immediate daily-once PASS_BLOCKED_ALERT intraday AND runs EOD SELL_UNSENT_ALERT sweep after close."""
+    base = [_trial_order(1, "buy", 100, 100.0, day=BEFORE_START, clock="09:30")]
+    sell_orders = base + [_trial_order(3, "sell", 10, 100.0, clock="09:55")]
+
+    # Scenario 1: Trial was open, then KV mode switched to 'live' while LIVE_TRIAL_ENABLED is still '1'.
+    h1 = _make_full_chain_harness(tmp_path / "s1", monkeypatch)
+    h1["open"]()
+    h1["state"]["cfg"] = _config(mode="live")
+
+    # Intraday pass 1 -> immediate daily-once PASS_BLOCKED_ALERT, 0 orders sent!
+    h1["state"]["now"] = _tw(START_DAY, "10:00").astimezone(timezone.utc)
+    o1 = h1["run"](sell_orders)
+    assert o1["status"] == "blocked" and o1["reason"] == "live_trial_conflicts_with_formal_mode"
+    assert len(h1["gw"].submitted) == 0
+    assert any(w["event"] == intake.PASS_BLOCKED_ALERT and w["reason"] == "live_trial_conflicts_with_formal_mode" for w in o1["warnings"])
+
+    # Intraday pass 2 (same day) -> PASS_BLOCKED_ALERT is daily-once (not spammed every minute).
+    h1["state"]["now"] = _tw(START_DAY, "10:01").astimezone(timezone.utc)
+    o2 = h1["run"](sell_orders)
+    assert o2["status"] == "blocked"
+    assert not any(w["event"] == intake.PASS_BLOCKED_ALERT for w in o2["warnings"])
+
+    # Post-close pass -> EOD unsent-sell sweep MUST fire SELL_UNSENT_ALERT for the unrecorded Paper sell!
+    h1["state"]["now"] = _tw(START_DAY, "13:40").astimezone(timezone.utc)
+    o3 = h1["run"](sell_orders)
+    assert o3["status"] == "blocked" and len(h1["gw"].submitted) == 0
+    assert any(
+        w["event"] == intake.SELL_UNSENT_ALERT and w.get("paper_order_ref") == "paper_orders:3"
+        and w.get("reason") == "live_trial_conflicts_with_formal_mode"
+        for w in o3["warnings"]
+    )
+
+    # Scenario 3: Formal live was open (post-1/26), redeploy accidentally restores LIVE_TRIAL_ENABLED=1!
+    h3 = _make_full_chain_harness(tmp_path / "s3", monkeypatch, mode_cfg=_config(mode="live"))
+    formal_env = {
+        "LIVE_TRADING_APPROVAL_SCOPE": "formal-scope",
+        "LIVE_TRADING_APPROVAL_EXPIRES_AT": "2027-12-31T00:00:00+08:00",
+        "LIVE_GATE_RECEIPT_SHA256": FORMAL_RECEIPT,
+    }
+    h3["ce"].pop("LIVE_TRIAL_ENABLED")
+    h3["ge"].pop("LIVE_TRIAL_ENABLED")
+    h3["ce"].update(formal_env)
+    h3["ge"].update(formal_env)
+    h3["cc"].resume(
+        request_id="formal-open-1", actor="admin:wei", reason="go live",
+        approval_scope="formal-scope", approval_expires_at="2027-12-31T00:00:00+08:00",
+        gate_receipt_sha256=FORMAL_RECEIPT,
+    )
+    # Redeploy accidentally brings back LIVE_TRIAL_ENABLED=1 on controller!
+    h3["ce"]["LIVE_TRIAL_ENABLED"] = "1"
+
+    h3["state"]["now"] = _tw(START_DAY, "10:00").astimezone(timezone.utc)
+    f1 = h3["run"](sell_orders)
+    assert f1["status"] == "blocked" and f1["reason"] == "live_trial_conflicts_with_formal_mode"
+    assert len(h3["gw"].submitted) == 0
+    assert any(w["event"] == intake.PASS_BLOCKED_ALERT for w in f1["warnings"])
+
+    h3["state"]["now"] = _tw(START_DAY, "13:40").astimezone(timezone.utc)
+    f2 = h3["run"](sell_orders)
+    assert f2["status"] == "blocked" and len(h3["gw"].submitted) == 0
+    assert any(w["event"] == intake.SELL_UNSENT_ALERT and w.get("paper_order_ref") == "paper_orders:3" for w in f2["warnings"])
+
+
+def test_cr_r4_f1_before_start_date_reopened_with_holdings_blocks_buy_allows_sell_end_to_end(tmp_path, monkeypatch):
+    """CR r4 F1 (scenario 2): Trial 1 has holdings -> pause -> new auth with start_date=next trading day
+    opened today -> intraday buy is BLOCKED (0 buys), stop-loss sell is SUBMITTED (1 sell) end-to-end!"""
+    h = _make_full_chain_harness(tmp_path, monkeypatch)
+    h["open"]()
+    h["state"]["now"] += timedelta(seconds=60)
+    h["cc"].pause(request_id="p-before-start", actor="admin:wei", reason="pause")
+    h["state"]["now"] += timedelta(seconds=60)
+
+    next_auth = {
+        **h["auth"],
+        "start_date": "2027-01-18",
+        "wei_approved_at": h["state"]["now"].isoformat(),
+        "wei_approval_text": "v2 starting 1/18",
+    }
+    next_raw = json.dumps(next_auth, ensure_ascii=False)
+    h["ce"]["LIVE_TRIAL_AUTHORIZATION_JSON"] = next_raw
+    h["ge"]["LIVE_TRIAL_AUTHORIZATION_JSON"] = next_raw
+    h["state"]["now"] += timedelta(seconds=1)
+    h["cc"].resume_trial(
+        request_id="o2-before-start",
+        actor="admin:wei",
+        reason="reopen v2",
+        trial_authorization_sha256=trial.trial_authorization_sha256(next_auth),
+    )
+
+    # Intraday on 2027-01-15 (before 2027-01-18 start_date): 1 buy + 1 sell -> 0 buys, 1 sell!
+    h["state"]["now"] = _tw(START_DAY, "10:30").astimezone(timezone.utc)
+    orders = [
+        _trial_order(1, "buy", 100, 100.0, symbol="2330", day=BEFORE_START, clock="09:30"),
+        _trial_order(2, "buy", 20, 100.0, symbol="2317", clock="10:15"),
+        _trial_order(3, "sell", 10, 100.0, symbol="2330", clock="10:20"),
+    ]
+    out = h["run"](orders)
+    assert out["status"] == "ok"
+    assert [x["side"] for x in h["gw"].submitted] == ["sell"]
+    assert h["gw"].submitted[0]["symbol"] == "2330"
+    assert "paper_orders:2" in out["blocked"]
+    assert "trial_authorization_not_started" in h["irepo"].get("paper_orders:2")["status_reason"]
+    assert "paper_orders:3" in out["relayed"]
+
+    # Post-close check on same day: sell already sent -> 0 unsent sell warnings!
+    h["state"]["now"] = _tw(START_DAY, "13:40").astimezone(timezone.utc)
+    out_eod = h["run"](orders)
+    assert not any(w["event"] == intake.SELL_UNSENT_ALERT for w in out_eod["warnings"])
+
+
+def test_cr_r4_f1_early_returns_never_go_silent_when_intake_has_history_or_unsent_sells(tmp_path, monkeypatch):
+    """CR r4 F1(3): When intake already has prior records and LIVE_TRIAL_ENABLED is unset while
+    control D1 is unreadable, intake MUST NOT return silently (emits PASS_BLOCKED_ALERT + unreadable alert + EOD sweep)."""
+    h = _make_full_chain_harness(tmp_path, monkeypatch)
+    h["open"]()
+    # Record one prior row so intake has history.
+    h["irepo"].insert({
+        "paper_order_ref": "paper_orders:1", "trade_date": BEFORE_START, "symbol": "2330", "side": "buy",
+        "paper_shares": 100, "live_shares": 100, "idempotency_key": "live-intake:paper_orders:1",
+        "conversion_json": "{}", "conversion_sha256": "0" * 64, "status": "RELAYED", "status_reason": "ok",
+    })
+    # Unset LIVE_TRIAL_ENABLED on both AND make control unreadable!
+    h["ce"].pop("LIVE_TRIAL_ENABLED", None)
+    h["ge"].pop("LIVE_TRIAL_ENABLED", None)
+    h["cc"]._query = lambda sql, params=None, timeout=5.0: (_ for _ in ()).throw(RuntimeError("d1 down"))  # type: ignore[method-assign]
+
+    sell_orders = [
+        _trial_order(1, "buy", 100, 100.0, day=BEFORE_START, clock="09:30"),
+        _trial_order(3, "sell", 10, 100.0, clock="09:55"),
+    ]
+    h["state"]["now"] = _tw(START_DAY, "13:40").astimezone(timezone.utc)
+    out = h["run"](sell_orders)
+    assert len(h["gw"].submitted) == 0
+    assert any(w["event"] == intake.PASS_BLOCKED_ALERT for w in out["warnings"])
+    assert any(w["event"] == intake.SELL_UNSENT_ALERT and w.get("paper_order_ref") == "paper_orders:3" for w in out["warnings"])
+    assert len(h["state"]["alerts"]) == 1  # unreadable control Discord alert fired!
+
+
+def test_cr_r4_f2_s1_full_36_cell_matrix_every_cell_emits_strictly_one_alert(tmp_path, monkeypatch):
+    """CR r4 F2: Full 36/36 matrix ({gw, ctrl, both} x 6 problems x {buy-only, sell-only}) —
+    EVERY SINGLE ONE of the 36 cells emits strictly 1 degraded Discord alert (0 buys on buy cells, 1 sell on sell cells)."""
+    base = [_trial_order(1, "buy", 100, 100.0, day=BEFORE_START, clock="09:30")]
+    buy_orders = base + [_trial_order(2, "buy", 20, 100.0, symbol="2317", clock="09:55")]
+    sell_orders = base + [_trial_order(3, "sell", 10, 100.0, symbol="2330", clock="09:55")]
+
+    def _new_auth(h, **overrides):
+        return json.dumps({**h["auth"], "wei_approval_text": "replaced approval text", **overrides}, ensure_ascii=False)
+
+    problems = {
+        "sha": lambda h, e: e.__setitem__("STOCKVISION_SOURCE_SHA", OTHER_SHA),
+        "switch_missing": lambda h, e: e.pop("LIVE_TRIAL_ENABLED", None),
+        "auth_missing": lambda h, e: e.pop("LIVE_TRIAL_AUTHORIZATION_JSON", None),
+        "auth_replaced": lambda h, e: e.__setitem__("LIVE_TRIAL_AUTHORIZATION_JSON", _new_auth(h)),
+        "amount_text": lambda h, e: e.__setitem__("LIVE_TRIAL_AUTHORIZATION_JSON", _new_auth(h, max_single_order_twd="5000")),
+        "text_empty": lambda h, e: e.__setitem__("LIVE_TRIAL_AUTHORIZATION_JSON", _new_auth(h, wei_approval_text="")),
+    }
+
+    checked = 0
+    for who in ("gw", "ctrl", "both"):
+        for prob_name, mutate in problems.items():
+            for side_name, orders in (("buy", buy_orders), ("sell", sell_orders)):
+                cell_dir = tmp_path / f"{who}_{prob_name}_{side_name}"
+                cell_dir.mkdir(parents=True, exist_ok=True)
+                h = _make_full_chain_harness(cell_dir, monkeypatch)
+                h["open"]()
+                if who != "gw":
+                    mutate(h, h["ce"])
+                if who != "ctrl":
+                    mutate(h, h["ge"])
+                out = h["run"](orders)
+                sent_sides = [x["side"] for x in h["gw"].submitted]
+                expected_sent = [] if side_name == "buy" else ["sell"]
+                assert sent_sides == expected_sent, (
+                    f"cell ({who}, {prob_name}, {side_name}): expected sent={expected_sent}, got {sent_sides}"
+                )
+                assert len(h["state"]["alerts"]) == 1, (
+                    f"cell ({who}, {prob_name}, {side_name}): expected strictly 1 Discord alert, "
+                    f"got {len(h['state']['alerts'])} warnings={out['warnings']} relay={h['state']['relay_results']}"
+                )
+                checked += 1
+    assert checked == 36
+
+
+def test_cr_r4_resume_trial_emits_discord_notification_with_actor_and_timestamp_zero_secrets():
+    """CR r4 Non-Blocking #1: resume_trial() emits a Discord notification with actor + timestamp,
+    ZERO secrets/amounts/hashes/approval_text, not re-emitted on replay, and webhook failure never raises."""
+    auth = _trial_auth(
+        max_single_order_twd=5000,
+        max_cumulative_buy_twd=10000,
+        wei_approval_text="CONFIDENTIAL_APPROVAL_TEXT_XYZ",
+    )
+    sha = trial.trial_authorization_sha256(auth)
+    env = _trial_env(auth)
+    now_ref = {"now": _tw(START_DAY, "09:15").astimezone(timezone.utc)}
+    sent: list[dict[str, Any]] = []
+    ctrl, _ = _control_db(env, now_ref, alert_sender=sent.append)
+
+    res = ctrl.resume_trial(request_id="notify-open-1", actor="admin:wei", reason="start", trial_authorization_sha256=sha)
+    assert res["status"] == OPEN
+    assert len(sent) == 1
+    blob = json.dumps(sent[0], ensure_ascii=False)
+    assert "admin:wei" in blob
+    assert "2027-01-15 09:15:00 TW" in blob
+    assert sha not in blob
+    assert "CONFIDENTIAL_APPROVAL_TEXT_XYZ" not in blob
+    assert "5000" not in blob and "10000" not in blob
+    assert HMAC_SECRET not in blob
+
+    # Idempotent replay of the same request_id MUST NOT send a duplicate notification!
+    ctrl.resume_trial(request_id="notify-open-1", actor="admin:wei", reason="start", trial_authorization_sha256=sha)
+    assert len(sent) == 1
+
+    # Webhook error MUST NOT break resume_trial!
+    def exploding_sender(payload):
+        raise TimeoutError("discord down")
+
+    ctrl2, _ = _control_db(env, now_ref, alert_sender=exploding_sender)
+    res2 = ctrl2.resume_trial(request_id="notify-open-2", actor="admin:wei", reason="start", trial_authorization_sha256=sha)
+    assert res2["status"] == OPEN
+
+
+def test_cr_r4_align_f1_pre_reserve_ttl_check_runs_after_trial_in_lock_reads(tmp_path):
+    """PR #913 F1 alignment #1: pre-reserve TTL check MUST run AFTER trial buy's 2 in-lock ledger reads
+    (scope_buy_notional / open_buy_symbols) AND AFTER degraded sell's in-lock control read."""
+    auth = _trial_auth()
+    sha = trial.trial_authorization_sha256(auth)
+    gw_env = _gateway_env(tmp_path, auth, STOCKVISION_SOURCE_SHA=GATEWAY_SHA)
+    base_now = _tw(START_DAY, "10:00").astimezone(timezone.utc)
+
+    # (A) Trial buy: clock advances by 4.7s DURING scope_buy_notional (in-lock read), leaving 0.3s <= 0.5s!
+    now_a = {"now": base_now}
+    ctrl_a, _ = _control_db(gw_env, now_a, service="gateway")
+    ctrl_a.resume_trial(request_id="ttl-buy-open", actor="admin:wei", reason="open", trial_authorization_sha256=sha)
+    exec_repo_a, _ = _exec_repo()
+    orig_scope = exec_repo_a.scope_buy_notional
+
+    def slow_scope(*args, **kwargs):
+        now_a["now"] = now_a["now"] + timedelta(seconds=4.7)
+        return orig_scope(*args, **kwargs)
+
+    exec_repo_a.scope_buy_notional = slow_scope  # type: ignore[method-assign]
+    gw_a = _FakeSubmitGateway(ctrl_a, held_symbols=[])
+    p_buy, s_buy = _build_trial_packet(
+        env=gw_env, auth=auth, now=base_now, side="buy", symbol="2330", shares=40, price=100.0, key="ttl-trial-buy-0001"
+    )
+    res_a = run_finlab_live_submit(
+        packet=p_buy, signature=s_buy, allow_live_submit=True, env=gw_env, repository=exec_repo_a,
+        gateway=gw_a, risk_loader=lambda: FULL_RISK, live_config_loader=_paper_config,
+        fees_loader=lambda: FEES, snapshot_revalidator=lambda p: {"errors": []}, now=lambda: now_a["now"],
+    )
+    assert res_a["status"] == "blocked"
+    assert res_a["reason"] == "execution_packet_expired_before_reserve"
+    assert res_a["blocked_before_reservation"] is True
+    assert exec_repo_a.find_intent("ttl-trial-buy-0001") is None
+    assert len(gw_a.submitted) == 0
+
+    # (B) Degraded sell: clock advances by 4.7s DURING in-lock control read, leaving 0.3s <= 0.5s!
+    now_b = {"now": base_now}
+    gw_env_b = _gateway_env(tmp_path / "b", auth, STOCKVISION_SOURCE_SHA=GATEWAY_SHA)
+    ctrl_b, _ = _control_db(gw_env_b, now_b, service="gateway")
+    ctrl_b.resume_trial(request_id="ttl-sell-open", actor="admin:wei", reason="open", trial_authorization_sha256=sha)
+    gw_env_b["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
+    exec_repo_b, exec_conn_b = _exec_repo()
+    _seed_system_buy(exec_conn_b, symbol="2330", shares=100, trade_date=BEFORE_START, key="seed-ttl-sell")
+
+    binding_calls = {"n": 0}
+    orig_binding = ctrl_b.active_trial_binding
+
+    def slow_in_lock_binding(*args, **kwargs):
+        binding_calls["n"] += 1
+        if binding_calls["n"] >= 2:  # 1st call is pre-validate, 2nd call is inside _SUBMIT_LOCK!
+            now_b["now"] = now_b["now"] + timedelta(seconds=4.7)
+        return orig_binding(*args, **kwargs)
+
+    ctrl_b.active_trial_binding = slow_in_lock_binding  # type: ignore[method-assign]
+    gw_b = _FakeSubmitGateway(ctrl_b, held_symbols=["2330"])
+    p_sell, s_sell = _build_trial_packet(
+        env=gw_env_b, auth=auth, now=base_now, side="sell", symbol="2330", shares=50, price=100.0,
+        key="ttl-trial-sell-001", degraded_sell_only_reason="trial_release_sha_mismatch",
+    )
+    res_b = run_finlab_live_submit(
+        packet=p_sell, signature=s_sell, allow_live_submit=True, env=gw_env_b, repository=exec_repo_b,
+        gateway=gw_b, risk_loader=lambda: FULL_RISK, live_config_loader=_paper_config,
+        fees_loader=lambda: FEES, snapshot_revalidator=lambda p: {"errors": []}, now=lambda: now_b["now"],
+    )
+    assert res_b["status"] == "blocked"
+    assert res_b["reason"] == "execution_packet_expired_before_reserve"
+    assert res_b["blocked_before_reservation"] is True
+    assert exec_repo_b.find_intent("ttl-trial-sell-001") is None
+    assert len(gw_b.submitted) == 0
+
+
+@pytest.mark.parametrize("latency_ms", [400, 800])
+def test_cr_r4_align_f1_degraded_400ms_and_800ms_latency_retries_and_sells_same_day(tmp_path, monkeypatch, latency_ms):
+    """PR #913 F1 alignment #2: degraded sell-only mode with 400ms & 800ms per-call latency on pass 1
+    retries SAME DAY (with new key if post-reserve) and submits strictly 1 sell on pass 2!"""
+    h = _make_full_chain_harness(tmp_path, monkeypatch, per_call_latency_ms=latency_ms)
+    h["open"]()
+    # Enter degraded sell-only via release SHA mismatch on both services.
+    h["ce"]["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
+    h["ge"]["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
+
+    orders = [
+        _trial_order(1, "buy", 100, 100.0, symbol="2330", day=BEFORE_START, clock="09:30"),
+        _trial_order(2, "sell", 50, 100.0, symbol="2330", clock="10:00"),
+    ]
+    h["state"]["now"] = _tw(START_DAY, "10:01").astimezone(timezone.utc)
+    o1 = h["run"](orders)
+    assert len(h["gw"].submitted) == 0
+    assert any(w["event"] == intake.SELL_PACKET_EXPIRED_ALERT for w in o1["warnings"])
+
+    # Latency recovers 1 minute later (same day): sell MUST execute same day!
+    h["state"]["latency_ms"] = 0
+    h["state"]["now"] = _tw(START_DAY, "10:03").astimezone(timezone.utc)
+    h["run"](orders)
+    sells = [x for x in h["gw"].submitted if x["side"] == "sell"]
+    assert len(sells) == 1 and sells[0]["quantity"] == 50
+    assert sells[0]["trading_date"] == START_DAY
+
+
+@pytest.mark.parametrize("degraded", [False, True])
+def test_cr_r4_align_f1_partial_remainder_sells_same_day_in_trial_and_degraded_without_alert_suppression(
+    tmp_path, monkeypatch, degraded
+):
+    """PR #913 F1 alignment #2: 1,300-share sell (1000 board + 300 odd) partially submits board_lot only ->
+    queues :rem:1, emits SELL_PARTIAL_REMAINDER_ALERT (NOT suppressed by degraded daily-once alert!),
+    and submits remaining 300 odd-lot shares SAME DAY in both trial and degraded modes."""
+    h = _make_full_chain_harness(tmp_path, monkeypatch, holdings=1300)
+    h["open"]()
+    if degraded:
+        h["ce"]["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
+        h["ge"]["STOCKVISION_SOURCE_SHA"] = OTHER_SHA
+
+    failed_once = {"done": False}
+
+    def fail_odd_once(pkt: dict[str, Any]):
+        legs = pkt.get("intent", {}).get("orderLegs") or []
+        if len(legs) == 1 and legs[0].get("lotType") == "odd_lot" and not failed_once["done"]:
+            failed_once["done"] = True
+            return "authoritative_hub_request_failed:TimeoutError"
+        return None
+
+    h["state"]["leg_quote_fail_fn"] = fail_odd_once
+    orders = [
+        _trial_order(1, "buy", 1300, 100.0, symbol="2330", day=BEFORE_START, clock="09:30"),
+        _trial_order(2, "sell", 1300, 100.0, symbol="2330", clock="10:00"),
+    ]
+    h["state"]["now"] = _tw(START_DAY, "10:01").astimezone(timezone.utc)
+    o1 = h["run"](orders)
+    assert len(h["gw"].submitted) == 1 and h["gw"].submitted[0]["odd_lot"] is False
+    rem_alerts = [w for w in o1["warnings"] if w["event"] == intake.SELL_PARTIAL_REMAINDER_ALERT]
+    assert len(rem_alerts) == 1 and rem_alerts[0]["remaining_shares"] == 300
+    if degraded:
+        assert any(w["event"] == intake.TRIAL_DEGRADED_SELL_ALERT for w in o1["warnings"])
+        assert len(h["state"]["alerts"]) == 1
+
+    # Pass 2 same day: :rem:1 sells the remaining 300 odd-lot shares!
+    h["state"]["leg_quote_fail_fn"] = None
+    h["state"]["now"] = _tw(START_DAY, "10:02").astimezone(timezone.utc)
+    h["run"](orders)
+    assert len(h["gw"].submitted) == 2
+    assert h["gw"].submitted[1]["odd_lot"] is True and h["gw"].submitted[1]["quantity"] == 300
+
+
+def test_cr_r4_align_f2_f3_cumulative_cap_gateway_and_intake_match_across_cancelled_rejected_and_finalized_unknown(tmp_path):
+    """PR #913 F2/F3 alignment #3: gateway scope_buy_notional AND intake buy_rows_since compute
+    IDENTICAL full-notional totals across FILLED, CANCELLED, REJECTED (with broker_order_id/fill),
+    REJECTED (no broker_order_id & 0 fill -> excluded by both), UNKNOWN, and F3 finalized-unknown buys!"""
+    from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
+    from types import SimpleNamespace as NS
+
+    auth = _trial_auth(max_single_order_twd=5000, max_cumulative_buy_twd=20000, max_concurrent_symbols=5)
+    sha = trial.trial_authorization_sha256(auth)
+    scope = trial.trial_approval_scope(sha)
+    gw_env = _gateway_env(tmp_path, auth, STOCKVISION_SOURCE_SHA=GATEWAY_SHA)
+    exec_repo, exec_conn = _exec_repo()
+    irepo, _ = _repo()
+
+    def _insert_buy_pair(oid: int, symbol: str, shares: int, price: float, day: str) -> tuple[str, str, str]:
+        ref = f"paper_orders:{oid}"
+        key = intake.IDEMPOTENCY_PREFIX + ref
+        ts = _tw(day, "09:30").astimezone(timezone.utc)
+        pkt, _ = _build_trial_packet(
+            env=gw_env, auth=auth, now=ts, side="buy", symbol=symbol, shares=shares, price=price, key=key
+        )
+        res = exec_repo.reserve_intent(pkt)
+        intent_id = str(res["intent_id"])
+        leg = exec_repo.list_legs(intent_id)[0]
+        irepo.insert({
+            "paper_order_ref": ref, "trade_date": day, "symbol": symbol, "side": "buy",
+            "paper_shares": shares, "live_shares": shares, "idempotency_key": key,
+            "conversion_json": json.dumps({"inputs": {"paper_price": price}, "limit_price": price}),
+            "conversion_sha256": "0" * 64, "status": "UNKNOWN",
+            "status_reason": json.dumps({
+                "reason": "relay_in_flight", "shares": shares, "limit_price": price,
+                "packet_expires_at": (ts + timedelta(seconds=5)).isoformat(),
+            }),
+            "sent_on": day,
+        })
+        return ref, intent_id, str(leg["leg_id"])
+
+    # 1) FILLED buy: 20 @ 100 = 2,000 (counted by BOTH)
+    r1, i1, l1 = _insert_buy_pair(1, "2330", 20, 100.0, START_DAY)
+    exec_repo.claim_leg(i1, "0:odd_lot")
+    exec_repo.mark_submit_ack(l1, "BRK-1", {"intent_id": i1})
+    exec_repo.record_broker_event("DEAL_CALLBACK", {"broker_order_id": "BRK-1", "quantity": 20, "price": 100.0, "exchange_sequence": "s1"}, source="test")
+
+    # 2) CANCELLED buy (F2 terminal): 30 @ 100 = 3,000 (counted at full notional by BOTH)
+    r2, i2, l2 = _insert_buy_pair(2, "2317", 30, 100.0, START_DAY)
+    exec_repo.claim_leg(i2, "0:odd_lot")
+    exec_repo.mark_submit_ack(l2, "BRK-2", {"intent_id": i2})
+    exec_repo.record_broker_event("STATUS_RECONCILIATION", {"broker_order_id": "BRK-2", "status": "Cancelled", "filled_shares": 0, "exchange_sequence": "s2"}, source="test")
+
+    # 3) REJECTED buy WITH broker_order_id (cancel-failed): 25 @ 100 = 2,500 (counted by BOTH)
+    r3, i3, l3 = _insert_buy_pair(3, "2454", 25, 100.0, START_DAY)
+    exec_repo.claim_leg(i3, "0:odd_lot")
+    exec_repo.mark_submit_ack(l3, "BRK-3", {"intent_id": i3})
+    exec_repo.mark_submit_rejected(l3, "cancel_failed_after_ack", {"intent_id": i3})
+
+    # 4) REJECTED buy WITHOUT broker_order_id and 0 fills: 40 @ 100 = 4,000 (EXCLUDED by BOTH!)
+    r4, i4, l4 = _insert_buy_pair(4, "2881", 40, 100.0, START_DAY)
+    exec_repo.claim_leg(i4, "0:odd_lot")
+    exec_repo.mark_submit_rejected(l4, "pre_broker_reject", {"intent_id": i4})
+
+    # 5) F3 finalized-unknown buy from START_DAY (reconciled on next day as absent -> CANCELLED): 35 @ 100 = 3,500 (counted by BOTH!)
+    r5, i5, l5 = _insert_buy_pair(5, "2882", 35, 100.0, START_DAY)
+    exec_repo.claim_leg(i5, "0:odd_lot")
+    exec_repo.mark_submit_unknown(l5, "socket_timeout", {"intent_id": i5})
+
+    # Run F3 pre-market reconcile on next trading day (2027-01-16) to finalize leg 5!
+    gw = PersistentFinlabExecutionGateway(
+        exec_repo, env=gw_env, now=lambda: _tw("2027-01-16", "08:45").astimezone(timezone.utc),
+        clock=lambda: _tw("2027-01-16", "08:45").astimezone(timezone.utc),
+    )
+    gw._started = True
+    gw._connected = True
+    gw._account = NS(api=NS(stock_account=NS(account_id="ACC"), update_status=lambda a, timeout=2000: None, list_trades=lambda: []))
+    fin = gw.reconcile_unclosed_legs_after_close(trade_date="2027-01-16", include_today=False)
+    assert any(fl["leg_id"] == l5 and fl["status"] == "CANCELLED" for fl in fin["finalized_legs"])
+
+    # Reconcile all 5 UNKNOWN intake rows on 2027-01-16!
+    now_d2 = _tw("2027-01-16", "09:10")
+    summary = {k: [] for k in intake.SUMMARY_LISTS}
+    acct = intake._Account(FakeBroker(cash=1_000_000.0, holdings={"2330": 20}), "2027-01-16", lambda: (0.0, {}))
+    ctrl_state = {"status": OPEN, "durable_pause": False, "last_pause_at": "2027-01-14T00:00:00+00:00"}
+    for row in irepo.pending():
+        if row["status"] == "UNKNOWN":
+            intake._reconcile(
+                row, irepo, lambda k: {"status": "ok", **(exec_repo.intent_lifecycle(k) or {})},
+                now_d2, summary, account=acct, control=ctrl_state, today="2027-01-16",
+                emit=lambda ev, d: None, read_symbol_ledger=exec_repo.system_position_ledger,
+            )
+
+    # Expected cumulative total = 2000 + 3000 + 2500 + 3500 = 11,000 (row 4 excluded by BOTH!).
+    gw_total = exec_repo.scope_buy_notional(scope, start_date=START_DAY)
+    intake_rows = irepo.buy_rows_since(START_DAY)
+    intake_total = sum(intake._row_order(r)[0] * intake._row_order(r)[1] for r in intake_rows)
+    assert gw_total == 11_000.0
+    assert intake_total == gw_total
+    assert irepo.get(r4)["status"] == "BLOCKED"
+    assert irepo.get(r5)["status"] == "RELAYED"
+
+
+def test_cr_r4_align_f4_in_flight_buy_wait_sell_succeeds_in_degraded_mode(tmp_path, monkeypatch):
+    """PR #913 F4 alignment #4: an open in-flight buy followed by a Paper sell while degraded MUST wait
+    (never terminal SKIPPED) and then sell once the buy fills in degraded sell-only mode!"""
+    h = _make_full_chain_harness(tmp_path, monkeypatch, holdings=0)
+    h["open"]()
+    # Seed an open ACKNOWLEDGED buy leg (50 shares of 2330, 0 filled yet) in the execution ledger.
+    buy_ts = _tw(START_DAY, "09:15").astimezone(timezone.utc)
+    p_buy, _ = _build_trial_packet(
+        env=h["ge"], auth=h["auth"], now=buy_ts, side="buy", symbol="2330", shares=50, price=100.0,
+        key="live-intake:paper_orders:1",
+    )
+    res = h["exec_repo"].reserve_intent(p_buy)
+    leg = h["exec_repo"].list_legs(str(res["intent_id"]))[0]
+    h["exec_repo"].claim_leg(str(res["intent_id"]), "0:odd_lot")
+    h["exec_repo"].mark_submit_ack(str(leg["leg_id"]), "BRK-OPEN-BUY-1", {"intent_id": res["intent_id"]})
+    h["irepo"].insert({
+        "paper_order_ref": "paper_orders:1", "trade_date": START_DAY, "symbol": "2330", "side": "buy",
+        "paper_shares": 50, "live_shares": 50, "idempotency_key": "live-intake:paper_orders:1",
+        "conversion_json": json.dumps({"inputs": {"paper_price": 100.0}, "limit_price": 100.0}),
+        "conversion_sha256": "0" * 64, "status": "RELAYED",
+        "status_reason": json.dumps({"reason": "gateway_submitted", "shares": 50, "limit_price": 100.0}),
+        "sent_on": START_DAY,
+    })
+
+    # Degrade BOTH controller and gateway via unset LIVE_TRIAL_ENABLED!
+    h["ce"].pop("LIVE_TRIAL_ENABLED", None)
+    h["ge"].pop("LIVE_TRIAL_ENABLED", None)
+
+    orders = [
+        _trial_order(1, "buy", 50, 100.0, symbol="2330", clock="09:15"),
+        _trial_order(2, "sell", 50, 100.0, symbol="2330", clock="09:40"),
+    ]
+    # Pass 1: buy not yet filled (holdings=0) -> sell MUST wait (NOT SKIPPED!).
+    h["state"]["now"] = _tw(START_DAY, "09:41").astimezone(timezone.utc)
+    o1 = h["run"](orders)
+    assert "paper_orders:2" in o1["waiting"]
+    assert h["irepo"].get("paper_orders:2") is None
+    assert len(h["gw"].submitted) == 0
+
+    # Buy fills now!
+    h["exec_repo"].record_broker_event(
+        "DEAL_CALLBACK",
+        {"broker_order_id": "BRK-OPEN-BUY-1", "quantity": 50, "price": 100.0, "exchange_sequence": "f4-deg-1"},
+        source="shioaji_deal_callback",
+    )
+    h["state"]["holdings"] = 50
+
+    # Pass 2 (still degraded!): sell executes 50 shares!
+    h["state"]["now"] = _tw(START_DAY, "09:42").astimezone(timezone.utc)
+    o2 = h["run"](orders)
+    assert "paper_orders:2" in o2["relayed"]
+    assert len(h["gw"].submitted) == 1 and h["gw"].submitted[0]["side"] == "sell" and h["gw"].submitted[0]["quantity"] == 50
+
+
+def test_cr_r4_align_f5_two_same_day_sells_in_degraded_mode(tmp_path, monkeypatch):
+    """PR #913 F5 alignment #4: 2 same-day sells in degraded sell-only mode (1st sell fills before 2nd)
+    both execute cleanly with exact share counts and zero double-deduction."""
+    h = _make_full_chain_harness(tmp_path, monkeypatch, holdings=100)
+    h["open"]()
+    # Degrade via replaced authorization before re-open.
+    replaced = json.dumps({**h["auth"], "wei_approval_text": "new v2"}, ensure_ascii=False)
+    h["ce"]["LIVE_TRIAL_AUTHORIZATION_JSON"] = replaced
+    h["ge"]["LIVE_TRIAL_AUTHORIZATION_JSON"] = replaced
+
+    orders = [
+        _trial_order(1, "buy", 100, 100.0, symbol="2330", day=BEFORE_START, clock="09:30"),
+        _trial_order(2, "sell", 40, 100.0, symbol="2330", clock="09:50"),
+    ]
+    h["state"]["now"] = _tw(START_DAY, "09:51").astimezone(timezone.utc)
+    o1 = h["run"](orders)
+    assert "paper_orders:2" in o1["relayed"]
+    assert len(h["gw"].submitted) == 1 and h["gw"].submitted[0]["quantity"] == 40
+
+    # 1st sell fills at broker!
+    h["exec_repo"].record_broker_event(
+        "DEAL_CALLBACK",
+        {"broker_order_id": "brk-1", "quantity": 40, "price": 100.0, "exchange_sequence": "f5-deg-1"},
+        source="shioaji_deal_callback",
+    )
+    h["state"]["holdings"] = 60
+
+    # 2nd same-day sell flattens remaining 60 shares (must NOT double-deduct the 40 already filled!).
+    orders.append(_trial_order(3, "sell", 60, 100.0, symbol="2330", clock="10:30"))
+    h["state"]["now"] = _tw(START_DAY, "10:31").astimezone(timezone.utc)
+    o2 = h["run"](orders)
+    assert "paper_orders:3" in o2["relayed"]
+    assert [x["quantity"] for x in h["gw"].submitted] == [40, 60]
+    assert sum(x["quantity"] for x in h["gw"].submitted) == 100
+
+
+def test_cr_r4_align_f6_paper_sell_supersede_recheck_runs_before_trial_auth_and_buy_caps():
+    """PR #913 F6 alignment #4: Paper-sell supersede check runs BEFORE trial auth and all 3 buy caps —
+    a buy superseded by a later Paper sell is SKIPPED ('paper_buy_superseded_before_send') even if
+    trial auth would fail or single-order cap would be exceeded!"""
+    auth = _trial_auth(max_single_order_twd=1000, max_cumulative_buy_twd=1000, max_concurrent_symbols=1)
+    broker = FakeBroker(cash=990_000.0, holdings={"2330": 100}, marks={"2330": 100.0})
+    # Order 1: buy 2330 80 paper shares -> 40 live shares = 4,000 TWD (> 1,000 single cap!).
+    # Order 2: sell 2330 80 paper shares (later in same pass -> supersedes Order 1!).
+    out, gw, repo, _ = _run_trial_intake(
+        orders=[
+            _trial_order(1, "buy", 80, 100.0, symbol="2330", clock="09:30"),
+            _trial_order(2, "sell", 80, 100.0, symbol="2330", clock="09:40"),
+        ],
+        now=_tw(START_DAY, "10:01"),
+        auth=auth,
+        broker=broker,
+    )
+    row1 = repo.get("paper_orders:1")
+    assert row1 is not None and row1["status"] == "SKIPPED"
+    assert "paper_buy_superseded_before_send" in row1["status_reason"]
+    assert "trial_single_order_cap_exceeded" not in row1["status_reason"]
+    assert out["relayed"] == ["paper_orders:2"]
+    assert [c["intent"]["side"] for c in gw.calls] == ["sell"]

@@ -3771,6 +3771,105 @@ def test_cr_r4_mistyped_proceeds_are_corrected_append_only_then_closes(tmp_path:
     ).fetchone()[0] == 2
 
 
+def test_pre_merge_supersedes_already_superseded_rejected_with_latest_id_and_closes_cleanly(tmp_path: Path):
+    """Pre-merge fix: 3rd correction targeting 1st (already superseded by 2nd) MUST be rejected
+    naming 2nd's alignment_id; targeting 2nd succeeds & closes with 99558; multi-hop reports tip;
+    idempotent reruns of 2nd/3rd still return replay cleanly."""
+    close, run, conn = _cr4_env(tmp_path)
+    base = ("--kind", "manual_sell", "--symbol", "2330", "--broker-shares", "0", "--evidence-sha256", "9" * 64)
+
+    # 1st wrong: 995580
+    code1, first = run(*base, "--expected-delta-shares", "-1000", "--net-proceeds-twd", "995580")
+    assert code1 == 0 and first["applied"] is True
+    # 2nd wrong: 98558 (supersedes 1st)
+    code2, second = run(
+        *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "98558",
+        "--supersedes-alignment-id", first["alignment_id"],
+    )
+    assert code2 == 0 and second["applied"] is True
+
+    # 3rd accidentally targeting 1st -> REJECTED with alignment_supersedes_target_already_superseded naming 2nd!
+    code_bad, bad = run(
+        *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
+        "--supersedes-alignment-id", first["alignment_id"],
+    )
+    assert code_bad == 1 and bad["applied"] is False
+    assert "alignment_supersedes_target_already_superseded" in bad["reason"]
+    assert second["alignment_id"] in bad["reason"]
+
+    # Also verify dry-run catches it before --apply!
+    cli = _load_tool_module("tools/live/live_position_align.py", "live_position_align_dryrun_superseded")
+    db_path = tmp_path / "cr4.sqlite"
+    code_dry, dry = cli.run_cli([
+        "--sqlite-path", str(db_path), "--account-scope", SCOPE,
+        "--business-date", "2026-12-15", "--wei-approval-text", "Wei 核准",
+        *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
+        "--supersedes-alignment-id", first["alignment_id"],
+    ], now=datetime(2026, 12, 15, 14, 10, tzinfo=TW))
+    assert code_dry == 1 and dry["ok"] is False
+    assert "alignment_supersedes_target_already_superseded" in dry["reason"]
+    assert dry.get("latest_alignment_id") == second["alignment_id"]
+
+    # 3rd targeting 2nd (99558) -> SUCCEEDS!
+    code3, third = run(
+        *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
+        "--supersedes-alignment-id", second["alignment_id"],
+    )
+    assert code3 == 0 and third["applied"] is True
+
+    # Multi-hop check: targeting 1st AFTER 1st -> 2nd -> 3rd reports the true tip (3rd's alignment_id)!
+    code_hop, hop = run(
+        *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "99559",
+        "--supersedes-alignment-id", first["alignment_id"],
+    )
+    assert code_hop == 1 and "alignment_supersedes_target_already_superseded" in hop["reason"]
+    assert third["alignment_id"] in hop["reason"]
+
+    # Idempotent reruns of BOTH 2nd and 3rd still return replay cleanly (never falsely rejected)!
+    code_r2, replay2 = run(
+        *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "98558",
+        "--supersedes-alignment-id", first["alignment_id"],
+    )
+    assert code_r2 == 0 and replay2["idempotent_replay"] is True
+    code_r3, replay3 = run(
+        *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
+        "--supersedes-alignment-id", second["alignment_id"],
+    )
+    assert code_r3 == 0 and replay3["idempotent_replay"] is True
+
+    # Daily close succeeds cleanly with exact 99558.0 (append-only: 3 rows total).
+    done = close("2026-12-15", "14:30", 100_000.0, settlements=[("2026-12-17", 99_558.0)])
+    assert done["status"] == "ok" and done["reconciliation"]["manual_sell_proceeds_twd"] == 99_558.0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM broker_execution_events WHERE source='broker_holdings_alignment'"
+    ).fetchone()[0] == 3
+
+
+def test_pre_merge_supersedes_already_superseded_mutation_kill(monkeypatch, tmp_path: Path):
+    """Mutation kill: disabling the already-superseded guard allows 3rd targeting 1st to slip in,
+    summing 98558 + 99558 = 198116 and breaking cash reconciliation."""
+    from services import live_position_alignment as lpa
+
+    close, run, _ = _cr4_env(tmp_path)
+    base = ("--kind", "manual_sell", "--symbol", "2330", "--broker-shares", "0", "--evidence-sha256", "a" * 64)
+    _, first = run(*base, "--expected-delta-shares", "-1000", "--net-proceeds-twd", "995580")
+    _, _second = run(
+        *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "98558",
+        "--supersedes-alignment-id", first["alignment_id"],
+    )
+
+    # Simulate guard removal -> 3rd targeting 1st is accepted and breaks reconciliation!
+    monkeypatch.setattr(lpa, "find_latest_superseding_alignment_id", lambda *a, **kw: None)
+    code_mut, mut_out = run(
+        *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
+        "--supersedes-alignment-id", first["alignment_id"],
+    )
+    assert code_mut == 0 and mut_out["applied"] is True
+    broken = close("2026-12-15", "14:30", 100_000.0, settlements=[("2026-12-17", 99_558.0)])
+    assert broken["reason"] == "live_ledger_cash_reconciliation_mismatch"
+    assert broken["reconciliation"]["manual_sell_proceeds_twd"] == 98_558.0 + 99_558.0
+
+
 def test_cr_r4_one_statement_covers_two_manual_sells(tmp_path: Path):
     close, run, conn = _cr4_env(tmp_path)
     _insert_fill(

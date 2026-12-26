@@ -645,6 +645,62 @@ def _find_alignment_by_evidence(
     return None
 
 
+def find_latest_superseding_alignment_id(
+    query_fn: QueryFn,
+    target_alignment_id: str,
+    *,
+    exclude_alignment_id: str | None = None,
+    timeout: float = 5.0,
+) -> str | None:
+    """Return the latest active alignment_id when target_alignment_id has already been superseded.
+
+    Walks the full superseding chain (e.g. A1 -> A2 -> A3) so callers always receive the true
+    current tip alignment_id to target. Ignores exclude_alignment_id so idempotent reruns are
+    never misclassified as conflicting supersessions.
+    """
+    clean_target = str(target_alignment_id or "").strip()
+    if not clean_target:
+        return None
+    clean_exclude = str(exclude_alignment_id or "").strip() or None
+    rows = query_fn(
+        """SELECT payload_json
+           FROM broker_execution_events
+           WHERE broker_order_id IS NULL AND leg_id IS NULL
+             AND event_type = ? AND source = ? AND event_status = ?
+           ORDER BY event_time ASC, received_at ASC, event_id ASC""",
+        [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
+        timeout,
+    )
+    children: dict[str, list[str]] = {}
+    for row in rows:
+        try:
+            saved = json.loads(str(row.get("payload_json") or "{}"))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(saved, Mapping):
+            continue
+        sup_target = str(saved.get("supersedes_alignment_id") or "").strip()
+        saved_id = str(saved.get("alignment_id") or "").strip()
+        if not sup_target or not saved_id:
+            continue
+        if clean_exclude and saved_id == clean_exclude:
+            continue
+        children.setdefault(sup_target, []).append(saved_id)
+
+    if clean_target not in children:
+        return None
+
+    current_id = children[clean_target][-1]
+    visited = {clean_target, current_id}
+    while current_id in children:
+        next_ids = [cid for cid in children[current_id] if cid not in visited]
+        if not next_ids:
+            break
+        current_id = next_ids[-1]
+        visited.add(current_id)
+    return current_id
+
+
 def align_ledger_with_broker(
     query_fn: QueryFn,
     execute_fn: ExecuteFn,
@@ -808,6 +864,21 @@ def align_ledger_with_broker(
             "before": after,
             "after": after,
         }
+
+    # Pre-merge guard: reject superseding a record that has already been superseded by another
+    # alignment (otherwise two active corrections would both sum in cash reconciliation).
+    # Checked AFTER request_id idempotency so rerunning an existing correction still replays cleanly.
+    if clean_supersedes is not None:
+        latest_active = find_latest_superseding_alignment_id(
+            query_fn,
+            clean_supersedes,
+            exclude_alignment_id=alignment_id,
+            timeout=timeout,
+        )
+        if latest_active is not None:
+            raise ValueError(
+                f"alignment_supersedes_target_already_superseded:latest={latest_active}"
+            )
 
     # SA 12/26 idempotency by evidence_sha256: re-applying the same evidence writes only once.
     if clean_evidence is not None:

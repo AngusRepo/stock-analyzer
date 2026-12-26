@@ -54,6 +54,7 @@ from services.live_position_alignment import (  # noqa: E402
     _find_alignment_by_evidence,
     align_ledger_with_broker,
     check_broker_ledger_alignment,
+    find_latest_superseding_alignment_id,
     compute_all_system_position_ledgers,
     normalize_broker_holdings,
 )
@@ -319,6 +320,10 @@ def _dry_run_check(
             and saved.get("actor") == validated["actor"]
             and saved.get("alignment_kind") == validated["alignment_kind"]
             and (validated["net_proceeds_twd"] is None or saved.get("net_proceeds_twd") == validated["net_proceeds_twd"])
+            and (
+                validated.get("supersedes_alignment_id") is None
+                or saved.get("supersedes_alignment_id") == validated.get("supersedes_alignment_id")
+            )
         )
 
     existing = query_fn(
@@ -349,6 +354,23 @@ def _dry_run_check(
             "event_id": event_id,
             "payload": dict(validated),
         }
+
+    if validated.get("supersedes_alignment_id"):
+        latest_active = find_latest_superseding_alignment_id(
+            query_fn,
+            str(validated["supersedes_alignment_id"]),
+            exclude_alignment_id=alignment_id,
+        )
+        if latest_active is not None:
+            return {
+                "ok": False,
+                "mode": "dry_run",
+                "applied": False,
+                "reason": f"alignment_supersedes_target_already_superseded:latest={latest_active}",
+                "latest_alignment_id": latest_active,
+                "alignment_id": alignment_id,
+                "payload": dict(validated),
+            }
 
     ev_match = (
         None

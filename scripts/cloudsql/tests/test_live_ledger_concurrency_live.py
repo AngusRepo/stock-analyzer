@@ -708,6 +708,160 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
         self.assertEqual(next_rebate["amount"], 321.0)
         self.assertEqual(ledger.commission_rebates_total(SCOPE_A, "2026-12-15", after="2026-12-14"), 321.0)
 
+    def test_pg_supersedes_already_superseded_guard_cli_and_concurrency_live(self) -> None:
+        """Pre-merge fix on real PG16: CLI --target pg + PgLiveLedger reject targeting an
+        already-superseded alignment (reporting chain tip), accept targeting latest (extracting
+        exact 99558.0), keep idempotent replays green, and serialize concurrent supersedes."""
+        import importlib.util
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from services.live_ledger import _extract_alignment_cash_proceeds
+
+        self._seed_bought_position("2330", 1000, trade_date="2026-12-10")
+        cli_path = REPO_ROOT / "tools" / "live" / "live_position_align.py"
+        spec = importlib.util.spec_from_file_location("live_position_align_pg_e2e", cli_path)
+        assert spec and spec.loader
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+
+        prev_cutover = os.environ.get("EXECUTION_PG_CUTOVER_ACTIVE")
+        os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = "1"
+        try:
+            tw_now = datetime(2026, 12, 14, 14, 10, tzinfo=ZoneInfo("Asia/Taipei"))
+
+            def _run_pg_cli(*extra: str) -> tuple[int, dict[str, Any]]:
+                return cli.run_cli([
+                    "--target", "pg",
+                    "--pg-dsn", self.dsn,
+                    "--pg-schema", TEST_SCHEMA,
+                    "--account-scope", SCOPE_A,
+                    "--business-date", "2026-12-14",
+                    "--kind", "manual_sell",
+                    "--symbol", "2330",
+                    "--broker-shares", "0",
+                    "--wei-approval-text", "Wei 核准手動賣出對齊",
+                    "--evidence-sha256", EVIDENCE,
+                    "--apply",
+                    *extra,
+                ], now=tw_now)
+
+            # 1st wrong: 995580
+            c1, r1 = _run_pg_cli("--expected-delta-shares", "-1000", "--net-proceeds-twd", "995580")
+            self.assertEqual(c1, 0, r1)
+            self.assertTrue(r1["applied"])
+
+            # 2nd wrong: 98558 targeting 1st
+            c2, r2 = _run_pg_cli(
+                "--expected-delta-shares", "0", "--net-proceeds-twd", "98558",
+                "--supersedes-alignment-id", r1["alignment_id"],
+            )
+            self.assertEqual(c2, 0, r2)
+            self.assertTrue(r2["applied"])
+
+            # 3rd targeting 1st -> REJECTED with 2nd's alignment_id
+            c_bad, r_bad = _run_pg_cli(
+                "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
+                "--supersedes-alignment-id", r1["alignment_id"],
+            )
+            self.assertEqual(c_bad, 1, r_bad)
+            self.assertIn("alignment_supersedes_target_already_superseded", r_bad["reason"])
+            self.assertIn(r2["alignment_id"], r_bad["reason"])
+
+            # 3rd targeting 2nd (99558) -> SUCCEEDS & extracts exact 99558.0!
+            c3, r3 = _run_pg_cli(
+                "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
+                "--supersedes-alignment-id", r2["alignment_id"],
+            )
+            self.assertEqual(c3, 0, r3)
+            self.assertTrue(r3["applied"])
+
+            # Multi-hop check: targeting 1st now reports tip = 3rd's alignment_id!
+            c_hop, r_hop = _run_pg_cli(
+                "--expected-delta-shares", "0", "--net-proceeds-twd", "99559",
+                "--supersedes-alignment-id", r1["alignment_id"],
+            )
+            self.assertEqual(c_hop, 1, r_hop)
+            self.assertIn("alignment_supersedes_target_already_superseded", r_hop["reason"])
+            self.assertIn(r3["alignment_id"], r_hop["reason"])
+
+            # Idempotent reruns of 2nd and 3rd still replay cleanly!
+            c_rep2, rep2 = _run_pg_cli(
+                "--expected-delta-shares", "0", "--net-proceeds-twd", "98558",
+                "--supersedes-alignment-id", r1["alignment_id"],
+            )
+            self.assertEqual(c_rep2, 0, rep2)
+            self.assertTrue(rep2["idempotent_replay"])
+            c_rep3, rep3 = _run_pg_cli(
+                "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
+                "--supersedes-alignment-id", r2["alignment_id"],
+            )
+            self.assertEqual(c_rep3, 0, rep3)
+            self.assertTrue(rep3["idempotent_replay"])
+
+            ledger = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+            rows = ledger.list_position_alignments(SCOPE_A, "2026-12-14")
+            self.assertEqual(len(rows), 3)
+            manual_sell_proceeds, cap_red, missing = _extract_alignment_cash_proceeds(rows)
+            self.assertEqual(manual_sell_proceeds, 99_558.0)
+            self.assertEqual(cap_red, 0.0)
+            self.assertFalse(missing)
+
+            # 2-connection PG16 race: two concurrent corrections targeting tip (r3) ->
+            # advisory lock serializes them so exactly ONE wins and the other gets rejected
+            # with alignment_supersedes_target_already_superseded naming the winner!
+            first_locked = threading.Event()
+            release_first = threading.Event()
+            out_a: dict[str, Any] = {}
+            out_b: dict[str, Any] = {}
+
+            def _hook(_op: str) -> None:
+                first_locked.set()
+                release_first.wait(timeout=4.0)
+
+            ldg_a = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA, after_lock_hook=_hook)
+            ldg_b = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+
+            def _worker(ldg: PgLiveLedger, req_id: str, amt: float, bucket: dict[str, Any]) -> None:
+                try:
+                    bucket["res"] = ldg.record_position_alignment(
+                        account_scope=SCOPE_A,
+                        business_date="2026-12-14",
+                        broker_holdings={},
+                        actor="m1-c",
+                        reason=f"race {req_id}",
+                        request_id=req_id,
+                        evidence_sha256=EVIDENCE,
+                        wei_approval={"approved_by": "Wei", "verbatim_text": "Wei 核准"},
+                        alignment_kind="manual_sell",
+                        net_proceeds_twd=amt,
+                        expected_deltas={"2330": 0},
+                        supersedes_alignment_id=r3["alignment_id"],
+                    )
+                except Exception as exc:
+                    bucket["error"] = exc
+
+            ta = threading.Thread(target=_worker, args=(ldg_a, "align-race-win", 99_560.0, out_a))
+            tb = threading.Thread(target=_worker, args=(ldg_b, "align-race-lose", 99_561.0, out_b))
+            ta.start()
+            self.assertTrue(first_locked.wait(timeout=3.0))
+            tb.start()
+            threading.Event().wait(0.15)
+            self.assertNotIn("res", out_b)
+            self.assertNotIn("error", out_b)
+            release_first.set()
+            ta.join(timeout=5.0)
+            tb.join(timeout=5.0)
+
+            self.assertEqual(out_a.get("res", {}).get("status"), "aligned")
+            self.assertIn("error", out_b)
+            self.assertIn("alignment_supersedes_target_already_superseded", str(out_b["error"]))
+            self.assertIn("align-race-win", str(out_b["error"]))
+        finally:
+            if prev_cutover is None:
+                os.environ.pop("EXECUTION_PG_CUTOVER_ACTIVE", None)
+            else:
+                os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = prev_cutover
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5433,3 +5433,161 @@ def test_r4_3_shared_boot_modules_match_canonical_card_942_r2_1_sha256() -> None
         assert actual_sha == want_sha, (
             f"shared_boot_module_sha256_drift:{filename}:actual={actual_sha}:expected={want_sha}"
         )
+
+
+# ---------------------------------------------------------------------------
+# 21. CR r4.3 H1 (`attempt_id` Passed to BOTH `arm_watchdog_state` and `reserve_boot_attempt`)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_4_h1_503_no_vm_then_watchdog_deadline_writes_machine_stopped_and_unblocks_next_boots(
+    tmp_path: Path,
+) -> None:
+    """CR r4.3 H1 Test 1: `POST` returns 503 (no VM created) -> watchdog fires after deadline &
+    confirms 0 VMs -> writes `machine_stopped` for the exact `attempt_id` -> 0 active machines in
+    shared `boot_attempts.jsonl`, and BOTH subsequent `public_api` GPU and legacy `cli` boots are allowed!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import check_boot_allowed, read_boot_ledger_snapshot
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_fail_503_no_create = True
+    ledger = tmp_path / "h1_503_ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    cfg = replace(cfg, boot_attempts_ledger=ledger)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(UnconfirmedVmError):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-h1-503")
+
+    wd_state_path = cfg.run_dir / WATCHDOG_STATE_FILENAME
+    wd_before = load_watchdog_state(wd_state_path)
+    assert wd_before.get("attempt_id"), "watchdog state MUST persist attempt_id matching boot_attempt!"
+
+    # Advance past 3h deadline so watchdog reconciles & confirms 0 VMs -> writes `machine_stopped`.
+    clock.advance(4 * 3600)
+    res = run_watchdog_loop(
+        wd_state_path,
+        reconcile_once=True,
+        api_client=_make_api_client(api_state, clock),
+        time_fn=clock.epoch,
+        sleep_fn=clock.sleep,
+    )
+    assert res["verified"] is True
+    assert not api_state.runtimes
+
+    rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    stopped_rows = [r for r in rows if r.get("event") == "machine_stopped"]
+    assert len(stopped_rows) == 1
+    assert stopped_rows[0]["attempt_id"] == wd_before["attempt_id"]
+
+    check_now = max(clock.now(), datetime.now(timezone.utc)) + timedelta(minutes=1)
+    snap = read_boot_ledger_snapshot(ledger, now_utc=check_now)
+    assert len(snap.active_public_api_runtimes) == 0
+
+    next_boot_at = check_now + timedelta(hours=1)
+    check_boot_allowed(ledger, now_utc=next_boot_at, transport="public_api", accelerator="L4")
+    check_boot_allowed(ledger, now_utc=next_boot_at, transport="cli", accelerator="L4")
+
+
+def test_r4_4_h1_boot_succeeds_runner_killed_skipping_teardown_then_watchdog_deletes_and_unblocks_next_boots(
+    tmp_path: Path,
+) -> None:
+    """CR r4.3 H1 Test 2: `POST` succeeds -> runner dies mid-run skipping runner teardown ->
+    watchdog deletes VM & confirms 0 VMs -> writes `machine_stopped` for the exact `attempt_id` ->
+    0 active machines in shared `boot_attempts.jsonl`, and BOTH subsequent `public_api` GPU and
+    legacy `cli` boots are allowed!
+    """
+    from dataclasses import replace
+    import shutil
+    from scripts.r33_colab.runner.boot_ledger import check_boot_allowed, read_boot_ledger_snapshot
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    ledger = tmp_path / "h1_kill_ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    cfg = replace(cfg, boot_attempts_ledger=ledger)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+
+    # Snapshot live state at poll entry (before any runner teardown) to model hard `kill -9`!
+    snap_dir = tmp_path / "killed_run_snap"
+    killed_ledger = tmp_path / "h1_killed_ledger.jsonl"
+    captured_runtimes: dict[str, Any] = {}
+
+    def _simulate_kill_9(*_args: Any, **_kwargs: Any) -> Any:
+        shutil.copytree(cfg.run_dir, snap_dir)
+        shutil.copy2(ledger, killed_ledger)
+        captured_runtimes.update(api_state.runtimes)
+        raise RuntimeError("simulated_kill_9_skip_runner_teardown")
+
+    runner._poll_loop = _simulate_kill_9  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated_kill_9_skip_runner_teardown"):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-h1-kill")
+
+    # Restore the live VM that survived runner death and point snapshotted watchdog state to `killed_ledger`.
+    api_state.runtimes.update(captured_runtimes)
+    assert len(api_state.runtimes) == 1
+    st_path = snap_dir / WATCHDOG_STATE_FILENAME
+    wd_doc = load_watchdog_state(st_path)
+    assert wd_doc.get("attempt_id"), "watchdog state MUST persist attempt_id matching boot_attempt!"
+    wd_doc["boot_attempts_ledger"] = str(killed_ledger)
+    wd_doc["disarmed"] = False
+    wd_doc["run_dir"] = str(snap_dir)
+    st_path.write_text(json.dumps(wd_doc, sort_keys=True), encoding="utf-8")
+
+    # Watchdog expires past 3h deadline, deletes VM, verifies 0 VMs, and writes `machine_stopped`!
+    clock.advance(4 * 3600)
+    res = run_watchdog_loop(
+        st_path,
+        reconcile_once=True,
+        api_client=_make_api_client(api_state, clock),
+        time_fn=clock.epoch,
+        sleep_fn=clock.sleep,
+    )
+    assert res["verified"] is True
+    assert not api_state.runtimes
+
+    rows = [json.loads(ln) for ln in killed_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    stopped_rows = [r for r in rows if r.get("event") == "machine_stopped"]
+    assert len(stopped_rows) == 1
+    assert stopped_rows[0]["attempt_id"] == wd_doc["attempt_id"]
+
+    check_now = max(clock.now(), datetime.now(timezone.utc)) + timedelta(minutes=1)
+    snap = read_boot_ledger_snapshot(killed_ledger, now_utc=check_now)
+    assert len(snap.active_public_api_runtimes) == 0
+
+    next_boot_at = check_now + timedelta(hours=1)
+    check_boot_allowed(killed_ledger, now_utc=next_boot_at, transport="public_api", accelerator="L4")
+    check_boot_allowed(killed_ledger, now_utc=next_boot_at, transport="cli", accelerator="L4")

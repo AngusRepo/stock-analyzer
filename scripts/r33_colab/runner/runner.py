@@ -5368,8 +5368,11 @@ class R33ColabRunner:
         runtime_id = pub.generate_runtime_id(prefix="sv-r33")
         runtime_name = f"runtimes/{runtime_id}"
         request_id = str(uuid.uuid4())
+        # CR r4.3 H1: Watchdog only writes `machine_stopped` when it knows the ledger `attempt_id`.
+        boot_attempt_id = str(uuid.uuid4())
         watchdog_state_path = wd.arm_watchdog_state(
             run_dir=self.config.run_dir,
+            attempt_id=boot_attempt_id,
             run_key=self.config.run_key,
             session_name=session_name,
             runtime_id=runtime_id,
@@ -5477,6 +5480,7 @@ class R33ColabRunner:
                     machine_type=ALLOWED_GPU_TYPE,
                     backend="public_api",
                     runtime_id=runtime_id,
+                    attempt_id=boot_attempt_id,
                     daily_cap=int(self.config.boot_daily_cap),
                     cooldown_s=float(self.config.boot_cooldown_s),
                 )

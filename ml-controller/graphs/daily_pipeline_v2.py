@@ -77,6 +77,7 @@ from services.model_artifact_registry import (
 )
 from services.model_ic_tracker import IC_EVALUATION_SEMANTIC_VERSION
 from services.market_regime_state import resolve_market_regime_contract
+from services.market_segment_policy import normalize_segment
 from services.prediction_dispersion import build_prediction_dispersion_report
 from services.screener_sizing_policy import resolve_controller_screener_sizing
 from services.state_space_series import (
@@ -2225,14 +2226,8 @@ def _require_model_pool_required_contract(pool: dict, stage: str) -> None:
 
 
 def _normalize_market_segment(segment: Any) -> str | None:
-    value = str(segment or "").strip().upper()
-    if value in {"TWSE", "TSE", "LISTED"}:
-        return "LISTED"
-    if value in {"TPEX", "OTC"}:
-        return "OTC"
-    if value in {"ESB", "EMERGING"}:
-        return "EMERGING"
-    return None
+    normalized = normalize_segment(segment)
+    return None if normalized == "UNKNOWN" else normalized
 
 
 def _prediction_market_segment(pred: dict) -> str | None:

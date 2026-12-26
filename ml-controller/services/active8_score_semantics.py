@@ -12,6 +12,7 @@ from services.active_model_policy import (
 )
 from services.ev_lineage_contract import build_model_set_signature, is_known_artifact_version
 from services.evidence_contracts import LABEL_SCHEMA_VERSION
+from services.market_segment_policy import normalize_segment
 
 
 MODEL_SCORE_SEMANTIC_VERSION = "active8-daily-market-cross-sectional-percentile-v1"
@@ -37,14 +38,8 @@ def _finite(value: Any) -> float | None:
 
 def _market_segment(prediction: dict[str, Any]) -> str | None:
     meta = prediction.get("stock_meta") if isinstance(prediction.get("stock_meta"), dict) else {}
-    value = str(meta.get("market_segment") or meta.get("market") or "").strip().upper()
-    if value in {"TWSE", "TSE", "LISTED"}:
-        return "LISTED"
-    if value in {"TPEX", "OTC"}:
-        return "OTC"
-    if value in {"ESB", "EMERGING"}:
-        return "EMERGING"
-    return None
+    normalized = normalize_segment(meta.get("market_segment") or meta.get("market"))
+    return None if normalized == "UNKNOWN" else normalized
 
 
 def _raw_model_score(prediction: dict[str, Any], model_name: str) -> float | None:

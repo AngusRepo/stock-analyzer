@@ -58,28 +58,30 @@
 
 ## Cutover Non-Regression Receipt (`l3_monthly_nonregression`)
 
-在執行 `tools/r33_cutover_switch.py` 前必跑：
+門檻單一 owner 為 `ml-controller/services/r33_auto_promotion_policy.json`（Wei 12/21 Q3 定案；`r33_switch.py` 不寫死任何門檻）。在執行 `tools/r33_cutover_switch.py` 前必跑：
 
 1. 確認新 cohort 已封存 `r33/monthly_candidates/<new_cohort>/{bundle.json,oof_checks.json,roster_selection.json}`。
-2. 產生配對序列（預設只寫本機 `--out`；經 Wei 核准正式執行才加 `--upload` 做 write-once 上傳）：
+2. 產生配對序列（薄殼呼叫 `services.r33_degradation_check.build_for_cohort`；預設只寫本機 `--out`，經 Wei 核准正式執行才加 `--upload` 做 write-once 上傳）：
    ```bash
    export GCS_BUCKET_NAME="<bucket>"
    "$PY" ml-controller/scripts/build_l3_nonregression_series.py \
      --new-cohort "<new_cohort>" --prev-cohort "<prev_cohort>" \
      --serving-model-order-source "prev-bundle" \
-     --policy docs/live/r4_gate_policy_v2.json \
+     --policy ml-controller/services/r33_auto_promotion_policy.json \
      --out /tmp/l3-nonregression-<new_cohort> [--upload]
    ```
-3. 組裝並驗證 D-12 收據：
+3. 準備與驗證 Paper cutover（`tools/r33_cutover_switch.py prepare` 與 `activate` 均由 `--policy` 讀取門檻，預設指向 `ml-controller/services/r33_auto_promotion_policy.json`）：
    ```bash
-   "$PY" tools/live/d12_receipt.py build-l3 \
-     --series-input /tmp/l3-nonregression-<new_cohort>/series.json \
-     --from-identity <from_identity.json> --to-identity <to_identity.json> \
-     --grant-key <grant_key> --main-sha <main_sha> --effective-paper-day <YYYY-MM-DD> \
-     --policy docs/live/r4_gate_policy_v2.json \
-     --out /tmp/l3-nonregression-<new_cohort>/d12_receipt_draft.json
+   "$PY" tools/r33_cutover_switch.py prepare \
+     --bundle-path "r33/monthly_candidates/<new_cohort>/bundle.json" \
+     --nonregression-sha256 "<series_sha256>" \
+     --policy ml-controller/services/r33_auto_promotion_policy.json \
+     --out /tmp/cutover-<new_cohort> ...
    ```
-4. **阻斷規則**：`diagnostics.json` 的 `would_block_cutover=true` 或 `verify_d12_receipt` 失敗時**禁止切換**，不得覆寫門檻或跳過，將診斷交 Wei 決定。
+   - **Live R4 D-12 收據邊界**：`docs/live/r4_gate_policy_v2.json` 與 `tools/live/d12_receipt.py` 僅存在於 `live/r17-r21` 分支（不在 `main`），僅於實盤 R4 gate 需組裝 D-12 bridge 收據時在該分支另行執行；Paper cutover 與自動升降均以 `ml-controller/services/r33_auto_promotion_policy.json` 為單一門檻來源。
+4. **阻斷與免測規則**：
+   - `diagnostics.json` 的 `would_block_cutover=true` 或 `r33_switch.check_nonregression_receipt` 失敗時**禁止切換**，不得覆寫門檻或跳過，將診斷交 Wei 決定。
+   - **缺資料與新成員（Wei 12/05 #15）**：上月 OOF 缺或 serving 成員本月未訓一律 fail-closed；若新 roster 成員無上月 OOF（含全部皆為新成員），該成員記 `no_prior_oof` 並免測 recipe（`recipe_status="exempt_no_prior_oof"`），但 composition 兩項（`net_excess`、`residual_ic`）仍強制把關。
 
 ## Pre-Monthly Capture Chain (`tools/r33_monthly_capture_chain.py`, board `#113`)
 

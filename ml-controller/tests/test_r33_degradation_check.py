@@ -383,6 +383,8 @@ def test_build_series_composition_recipe_new_member_and_identical_members():
 
 
 def test_all_new_members_zero_recipe_series_and_diagnostics_note():
+    from services import r33_switch
+
     oof_new, fac_new, pool, _ = _make_synthetic_universe(
         n_days=30, n_stocks=20, models=("LightGBM", "ALSTM"), seed=23
     )
@@ -390,9 +392,10 @@ def test_all_new_members_zero_recipe_series_and_diagnostics_note():
         n_days=30, n_stocks=20, models=("LightGBM",), seed=29
     )
     cost = _gate_cost_receipt()["round_trip_cost"]
+    bundle_sha = "b" * 64
     series_payload, diag = dc.build_series(
         cohort_id="cohort-all-new",
-        lifecycle_receipt_sha256="b" * 64,
+        lifecycle_receipt_sha256=bundle_sha,
         new_oof=oof_new,
         prev_oof=oof_prev,
         new_models=("ALSTM",),
@@ -408,7 +411,47 @@ def test_all_new_members_zero_recipe_series_and_diagnostics_note():
     rec = [s for s in series_payload["series"] if s["check"] == "recipe"]
     assert rec == []
     assert diag["recipe_members"]["ALSTM"]["status"] == "no_prior_oof"
-    assert any("kind_missing:recipe" in note for note in diag["notes"])
+    assert any("recipe check exempt" in note and "no_prior_oof" in note for note in diag["notes"])
+    assert not any("kind_missing:recipe" in note for note in diag["notes"])
+
+    # End-to-end producer -> verifier (Wei 12/05 #15: all new members exempt from recipe check).
+    raw = (json.dumps(series_payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    verified = r33_switch.check_nonregression_receipt(
+        raw,
+        expected_sha256=hashlib.sha256(raw).hexdigest(),
+        cohort_id="cohort-all-new",
+        bundle_sha256=bundle_sha,
+        roster=("ALSTM",),
+        hac_level=0.90,
+        min_upper=0.0,
+        min_paired_days=20,
+    )
+    assert verified["recipe_members"] == []
+    assert verified["members_without_recipe"] == ["ALSTM"]
+    assert verified["recipe_status"] == "exempt_no_prior_oof"
+    assert verified["would_block_cutover"] is diag["would_block_cutover"]
+
+
+def test_prior_oof_missing_raises_fail_closed():
+    """Wei 12/05 #15: missing/empty prior cohort OOF must fail closed (never silently exempt)."""
+    oof_new, fac_new, pool, _ = _make_synthetic_universe(
+        n_days=28, n_stocks=20, models=("LightGBM", "ExtraTrees"), seed=37
+    )
+    cost = _gate_cost_receipt()["round_trip_cost"]
+    empty_prev = oof_new.head(0)
+    with pytest.raises(ValueError, match="prior_oof_missing"):
+        dc.build_series(
+            cohort_id="cohort-no-prev",
+            lifecycle_receipt_sha256="c" * 64,
+            new_oof=oof_new,
+            prev_oof=empty_prev,
+            new_models=("LightGBM", "ExtraTrees"),
+            serving_models=("LightGBM", "ExtraTrees"),
+            pool_by_date=pool,
+            new_factors=fac_new,
+            prev_factors=fac_new,
+            round_trip_cost=cost,
+        )
 
 
 def test_serving_member_untrained_raises_fail_closed():
@@ -840,3 +883,509 @@ def test_cli_run_build_writes_three_files_and_upload_is_write_once(tmp_path: Pat
             pool_json_path=pool_json,
             upload=True,
         )
+
+
+def _make_cohort_store_fixture(
+    *,
+    new_models: tuple[str, ...] = ("LightGBM", "ExtraTrees"),
+    prev_models: tuple[str, ...] = ("LightGBM", "ExtraTrees"),
+    new_oof_models: tuple[str, ...] | None = None,
+    new_seed: int = 81,
+    prev_seed: int = 83,
+    n_days: int = 30,
+    identical_oof: bool = False,
+    new_manifest_overrides: dict | None = None,
+    prev_manifest_overrides: dict | None = None,
+    omit_prev_bundle: bool = False,
+):
+    oof_new, fac_new, pool, prices = _make_synthetic_universe(
+        n_days=n_days,
+        n_stocks=20,
+        models=new_oof_models or new_models,
+        seed=new_seed,
+    )
+    if identical_oof:
+        oof_prev, fac_prev = oof_new.clone(), fac_new.clone()
+    else:
+        oof_prev, fac_prev, _, _ = _make_synthetic_universe(
+            n_days=n_days, n_stocks=20, models=prev_models, seed=prev_seed
+        )
+    store: dict[str, bytes] = {}
+    _put_prep_fixture(store, "prep/new", fac_new)
+    _put_prep_fixture(store, "prep/prev", fac_prev)
+
+    pool_sha = canonical_checksum({d: sorted(s) for d, s in sorted(pool.items())})
+    new_manifest = {
+        **_sample_manifest(**(new_manifest_overrides or {})),
+        "prep_gcs_prefix": "prep/new",
+        "manifest_checksum": "1" * 64,
+    }
+    prev_manifest = {
+        **_sample_manifest(**(prev_manifest_overrides or {})),
+        "prep_gcs_prefix": "prep/prev",
+        "manifest_checksum": "2" * 64,
+    }
+    new_bundle = {
+        "cohort_id": "c-new",
+        "manifest_path": "m/new",
+        "manifest_checksum": "1" * 64,
+        "calibration": {"model_order": list(new_models), "inputs": {"pool": {"membership_sha256": pool_sha}}},
+    }
+    prev_bundle = {
+        "cohort_id": "c-prev",
+        "manifest_path": "m/prev",
+        "manifest_checksum": "2" * 64,
+        "calibration": {"model_order": list(prev_models), "inputs": {"pool": {"membership_sha256": pool_sha}}},
+    }
+    store["r33/monthly_candidates/c-new/bundle.json"] = json.dumps(new_bundle).encode("utf-8")
+    if not omit_prev_bundle:
+        store["r33/monthly_candidates/c-prev/bundle.json"] = json.dumps(prev_bundle).encode("utf-8")
+    store["r33/monthly_candidates/c-new/roster_selection.json"] = json.dumps({"selected": list(new_models)}).encode("utf-8")
+    store["r33/monthly_candidates/c-new/oof_checks.json"] = json.dumps(
+        {"manifest_checksum": "1" * 64, "gate_cost": _gate_cost_receipt(), "pool": {"membership_sha256": pool_sha}}
+    ).encode("utf-8")
+
+    def _loader(bucket, bundle):
+        if bundle["cohort_id"] == "c-new":
+            return new_manifest, oof_new, prices, {"source": "fake-new"}
+        return prev_manifest, oof_prev, prices, {"source": "fake-prev"}
+
+    return _FakeBucket(store), pool, _loader
+
+
+def _sample_auto_promo_policy(
+    *,
+    hac_level: float = 0.90,
+    min_upper_bound: float = 0.0,
+    min_paired_days: int = 20,
+    nested_key: str = "l3_monthly_nonregression",
+) -> dict:
+    return {
+        "schema_version": "r33-auto-promotion-policy-v1",
+        "scope": "paper",
+        "thresholds": {
+            nested_key: {
+                "hac_level": hac_level,
+                "min_upper_bound": min_upper_bound,
+                "min_paired_days": min_paired_days,
+            }
+        },
+    }
+
+
+def test_extract_and_load_policy_thresholds_supports_auto_promo_and_r4_v2(tmp_path: Path):
+    for key in ("l3_monthly_nonregression", "nonregression"):
+        pol = _sample_auto_promo_policy(nested_key=key)
+        assert dc.extract_nonregression_thresholds(pol) == {
+            "hac_level": 0.90,
+            "min_upper_bound": 0.0,
+            "min_paired_days": 20,
+        }
+        p = tmp_path / f"policy_{key}.json"
+        p.write_text(json.dumps(pol), encoding="utf-8")
+        loaded, sha = dc.load_l3_policy_thresholds(p)
+        assert loaded == {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 20}
+        assert len(sha) == 64
+
+    # Flat thresholds inside policy["thresholds"] and direct threshold dict (also min_upper alias).
+    assert dc.extract_nonregression_thresholds(
+        {"thresholds": {"hac_level": 0.90, "min_upper": -0.01, "min_paired_days": 15}}
+    ) == {"hac_level": 0.90, "min_upper_bound": -0.01, "min_paired_days": 15}
+    assert dc.extract_nonregression_thresholds(
+        {"d12_replay": {"thresholds": {"l3_monthly_nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 20}}}}
+    ) == {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 20}
+
+    # Fail-closed on missing, invalid types, bools, NaN, out-of-range, or ambiguous definitions.
+    for bad in (
+        {},
+        {"thresholds": {}},
+        {"thresholds": {"nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0}}},
+        {"thresholds": {"nonregression": {"hac_level": 1.0, "min_upper_bound": 0.0, "min_paired_days": 20}}},
+        {"thresholds": {"nonregression": {"hac_level": 0.90, "min_upper_bound": float("nan"), "min_paired_days": 20}}},
+        {"thresholds": {"nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 1}}},
+        {"thresholds": {"nonregression": {"hac_level": True, "min_upper_bound": 0.0, "min_paired_days": 20}}},
+        {"thresholds": {"nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": True}}},
+        {
+            "thresholds": {
+                "l3_monthly_nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 20},
+                "nonregression": {"hac_level": 0.95, "min_upper_bound": 0.0, "min_paired_days": 20},
+            }
+        },
+    ):
+        with pytest.raises(ValueError):
+            dc.extract_nonregression_thresholds(bad)
+
+
+def test_build_for_cohort_engine_api_and_policy_threshold_sensitivity():
+    bucket, pool, loader = _make_cohort_store_fixture()
+    # Must refuse policy=None when called via engine API (fail-closed).
+    with pytest.raises(ValueError, match="nonregression_policy_required"):
+        dc.build_for_cohort(
+            "c-new",
+            "c-prev",
+            {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=bucket,
+            policy=None,
+            pool_by_date=pool,
+            cohort_loader=loader,
+        )
+
+    pol_pass = _sample_auto_promo_policy(hac_level=0.90, min_upper_bound=-1.0, min_paired_days=20)
+    res_pass = dc.build_for_cohort(
+        "c-new",
+        "c-prev",
+        {"model_order": ["LightGBM", "ExtraTrees"]},
+        gcs=bucket,
+        policy=pol_pass,
+        pool_by_date=pool,
+        cohort_loader=loader,
+    )
+    assert res_pass["would_block_cutover"] is False
+    assert res_pass["diagnostics"]["policy"]["evaluated"] is True
+    assert res_pass["diagnostics"]["policy"]["min_upper_bound"] == -1.0
+    assert res_pass["serving_model_order_source"]["source"] == "in_memory_snapshot"
+
+    # Mutation: raising min_upper_bound to +1.0 flips verdict to blocking (proves policy-driven, zero hardcode).
+    pol_block = _sample_auto_promo_policy(hac_level=0.90, min_upper_bound=1.0, min_paired_days=20)
+    res_block = dc.build_for_cohort(
+        "c-new",
+        "c-prev",
+        {"model_order": ["LightGBM", "ExtraTrees"]},
+        gcs=bucket,
+        policy=pol_block,
+        pool_by_date=pool,
+        cohort_loader=loader,
+    )
+    assert res_block["would_block_cutover"] is True
+    assert len(res_block["blocking_series"]) > 0
+
+
+def test_wei_1205_item15_all_five_cases_via_build_for_cohort():
+    """Explicit coverage of all 5 cases from Wei 12/05 #15 / Card #841 acceptance criteria."""
+    from services import r33_switch
+
+    policy = _sample_auto_promo_policy()
+
+    # Case 1: prior cohort missing (bundle absent or empty OOF) -> fail-closed.
+    bucket_missing_prev, pool_1, loader_1 = _make_cohort_store_fixture(omit_prev_bundle=True)
+    with pytest.raises(ValueError, match="prior_oof_missing"):
+        dc.build_for_cohort(
+            "c-new", "c-prev", ["LightGBM", "ExtraTrees"],
+            gcs=bucket_missing_prev, policy=policy, pool_by_date=pool_1, cohort_loader=loader_1,
+        )
+
+    # Case 2: all new members lack prior OOF -> no_prior_oof exempt (no kind_missing:recipe).
+    bucket_all_new, pool_2, loader_2 = _make_cohort_store_fixture(
+        new_models=("ALSTM",),
+        prev_models=("LightGBM",),
+        new_oof_models=("LightGBM", "ALSTM"),
+    )
+    res_all_new = dc.build_for_cohort(
+        "c-new", "c-prev", {"model_order": ["LightGBM"]},
+        gcs=bucket_all_new, policy=policy, pool_by_date=pool_2, cohort_loader=loader_2,
+    )
+    assert [s for s in res_all_new["series"]["series"] if s["check"] == "recipe"] == []
+    assert res_all_new["diagnostics"]["recipe_members"]["ALSTM"]["status"] == "no_prior_oof"
+    assert res_all_new["recipe_members"]["ALSTM"]["status"] == "no_prior_oof"
+    assert not any("kind_missing:recipe" in n for n in res_all_new["diagnostics"]["notes"])
+    raw_all_new = json.dumps(res_all_new["series"], sort_keys=True).encode("utf-8")
+    rec_all_new = r33_switch.check_nonregression_receipt(
+        raw_all_new,
+        expected_sha256=hashlib.sha256(raw_all_new).hexdigest(),
+        cohort_id="c-new",
+        bundle_sha256=res_all_new["new_bundle_sha256"],
+        roster=("ALSTM",),
+        hac_level=0.90,
+        min_upper=0.0,
+        min_paired_days=20,
+    )
+    assert rec_all_new["recipe_status"] == "exempt_no_prior_oof"
+    assert rec_all_new["recipe_members"] == []
+    assert rec_all_new["members_without_recipe"] == ["ALSTM"]
+
+    # Case 3: serving member untrained in new cohort -> fail-closed.
+    bucket_untrained, pool_3, loader_3 = _make_cohort_store_fixture(
+        new_models=("LightGBM", "ExtraTrees"),
+        prev_models=("LightGBM", "ExtraTrees"),
+    )
+    with pytest.raises(ValueError, match="serving_member_untrained:TabM"):
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "TabM"]},
+            gcs=bucket_untrained, policy=policy, pool_by_date=pool_3, cohort_loader=loader_3,
+        )
+
+    # Case 4: identical_reused_fold -> diff==0, pass, status=='identical_reused_fold'.
+    bucket_reused, pool_4, loader_4 = _make_cohort_store_fixture(
+        identical_oof=True,
+        new_manifest_overrides={"reused_window_ids": (1, 2)},
+    )
+    res_reused = dc.build_for_cohort(
+        "c-new", "c-prev", "prev-bundle",
+        gcs=bucket_reused, policy=policy, pool_by_date=pool_4, cohort_loader=loader_4,
+    )
+    assert res_reused["would_block_cutover"] is False
+    for m in ("LightGBM", "ExtraTrees"):
+        assert res_reused["diagnostics"]["recipe_members"][m]["status"] == "identical_reused_fold"
+        assert res_reused["diagnostics"]["recipe_members"][m]["identical_reused_fold"] is True
+    for item in res_reused["series"]["series"]:
+        assert all(row["diff"] == 0.0 for row in item["days"])
+
+    # Case 5: semantic version mismatch -> fail-closed.
+    bucket_sem, pool_5, loader_5 = _make_cohort_store_fixture(
+        new_manifest_overrides={"target_semantic": "canonical-v2"},
+        prev_manifest_overrides={"target_semantic": "canonical-v1"},
+    )
+    with pytest.raises(ValueError, match="oof_target_semantic_version_mismatch"):
+        dc.build_for_cohort(
+            "c-new", "c-prev", "prev-bundle",
+            gcs=bucket_sem, policy=policy, pool_by_date=pool_5, cohort_loader=loader_5,
+        )
+
+
+def test_build_for_cohort_error_classification_not_found_vs_transient_and_integrity():
+    """SPEC §14-2 / §14-10 (CR r1 F1): distinguish genuine NotFound/empty from transient GCS errors & checksum/schema errors.
+
+    - Only object NotFound (404 / FileNotFoundError), empty OOF data, or missing prior_cohort
+      map to ValueError('prior_oof_missing:...').
+    - Transient read errors (GCS 503 ServiceUnavailable, TimeoutError, ConnectionError) propagate
+      unchanged at BOTH prior bundle.json read and prior OOF load so the auto-promotion engine
+      retries instead of permanently marking the month held.
+    - Checksum / schema / JSON corruption errors preserve their original error codes unchanged.
+    """
+    from google.api_core.exceptions import NotFound, ServiceUnavailable
+
+    policy = _sample_auto_promo_policy()
+
+    class _FaultInjectingBlob:
+        def __init__(self, inner: _FakeBlob, fault: BaseException | None):
+            self._inner = inner
+            self._fault = fault
+
+        def download_as_bytes(self) -> bytes:
+            if self._fault is not None:
+                raise self._fault
+            return self._inner.download_as_bytes()
+
+    class _FaultInjectingBucket:
+        def __init__(self, inner: _FakeBucket, faults: dict[str, BaseException]):
+            self._inner = inner
+            self._faults = faults
+            self.name = inner.name
+
+        def blob(self, path: str):
+            return _FaultInjectingBlob(self._inner.blob(path), self._faults.get(path))
+
+    prev_bundle_path = "r33/monthly_candidates/c-prev/bundle.json"
+
+    # 1. Missing prior_cohort arg -> prior_oof_missing
+    bucket0, pool0, loader0 = _make_cohort_store_fixture()
+    with pytest.raises(ValueError, match="prior_oof_missing:prior_cohort_required"):
+        dc.build_for_cohort(
+            "c-new", "", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=bucket0, policy=policy, pool_by_date=pool0, cohort_loader=loader0,
+        )
+
+    # 2. Prior bundle.json: GCS NotFound (404) -> prior_oof_missing:bundle_not_found
+    bucket_nf, pool_nf, loader_nf = _make_cohort_store_fixture()
+    fb_nf = _FaultInjectingBucket(bucket_nf, {prev_bundle_path: NotFound("404 No such object")})
+    with pytest.raises(ValueError, match="prior_oof_missing:bundle_not_found"):
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=fb_nf, policy=policy, pool_by_date=pool_nf, cohort_loader=loader_nf,
+        )
+
+    # 3. Prior bundle.json: GCS 503 ServiceUnavailable -> propagates original ServiceUnavailable
+    bucket_503, pool_503, loader_503 = _make_cohort_store_fixture()
+    err_503_bundle = ServiceUnavailable("503 backend transient error")
+    fb_503 = _FaultInjectingBucket(bucket_503, {prev_bundle_path: err_503_bundle})
+    with pytest.raises(ServiceUnavailable) as exc_info:
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=fb_503, policy=policy, pool_by_date=pool_503, cohort_loader=loader_503,
+        )
+    assert exc_info.value is err_503_bundle
+
+    # 4. Prior bundle.json: TimeoutError / ConnectionError -> propagates unchanged
+    for transient in (TimeoutError("gcs read timeout"), ConnectionError("connection reset")):
+        bucket_t, pool_t, loader_t = _make_cohort_store_fixture()
+        fb_t = _FaultInjectingBucket(bucket_t, {prev_bundle_path: transient})
+        with pytest.raises(type(transient)) as exc_t:
+            dc.build_for_cohort(
+                "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+                gcs=fb_t, policy=policy, pool_by_date=pool_t, cohort_loader=loader_t,
+            )
+        assert exc_t.value is transient
+
+    # 5. Prior bundle.json: corrupt JSON -> preserves json.JSONDecodeError (NOT prior_oof_missing)
+    bucket_bad_json, pool_bj, loader_bj = _make_cohort_store_fixture()
+    bucket_bad_json._store[prev_bundle_path] = b"{corrupt-json"
+    with pytest.raises(json.JSONDecodeError):
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=bucket_bad_json, policy=policy, pool_by_date=pool_bj, cohort_loader=loader_bj,
+        )
+
+    # 6. Prior OOF load: GCS NotFound (404) & FileNotFoundError -> prior_oof_missing
+    for missing_exc in (NotFound("404 oof shard missing"), FileNotFoundError("oof.npz")):
+        bucket_onf, pool_onf, base_loader = _make_cohort_store_fixture()
+
+        def _loader_not_found(bucket, bundle, _base=base_loader, _exc=missing_exc):
+            if bundle["cohort_id"] == "c-prev":
+                raise _exc
+            return _base(bucket, bundle)
+
+        with pytest.raises(ValueError, match="prior_oof_missing:c-prev"):
+            dc.build_for_cohort(
+                "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+                gcs=bucket_onf, policy=policy, pool_by_date=pool_onf, cohort_loader=_loader_not_found,
+            )
+
+    # 7. Prior OOF load: empty OOF (cohort_oof_empty ValueError & empty DataFrame) -> prior_oof_missing
+    bucket_emp1, pool_emp1, base_loader_e1 = _make_cohort_store_fixture()
+
+    def _loader_empty_err(bucket, bundle):
+        if bundle["cohort_id"] == "c-prev":
+            raise ValueError("cohort_oof_empty:c-prev")
+        return base_loader_e1(bucket, bundle)
+
+    with pytest.raises(ValueError, match="prior_oof_missing:c-prev"):
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=bucket_emp1, policy=policy, pool_by_date=pool_emp1, cohort_loader=_loader_empty_err,
+        )
+
+    bucket_emp2, pool_emp2, base_loader_e2 = _make_cohort_store_fixture()
+
+    def _loader_empty_df(bucket, bundle):
+        m, oof, prices, receipt = base_loader_e2(bucket, bundle)
+        if bundle["cohort_id"] == "c-prev":
+            return m, oof.head(0), prices, receipt
+        return m, oof, prices, receipt
+
+    with pytest.raises(ValueError, match="prior_oof_missing:c-prev"):
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=bucket_emp2, policy=policy, pool_by_date=pool_emp2, cohort_loader=_loader_empty_df,
+        )
+
+    # 8. Prior OOF load: GCS 503 ServiceUnavailable / TimeoutError / ConnectionError -> propagates original exception
+    for transient in (
+        ServiceUnavailable("503 oof read transient"),
+        TimeoutError("oof read timed out"),
+        ConnectionError("oof connection dropped"),
+    ):
+        bucket_o503, pool_o503, base_loader_503 = _make_cohort_store_fixture()
+
+        def _loader_transient(bucket, bundle, _base=base_loader_503, _exc=transient):
+            if bundle["cohort_id"] == "c-prev":
+                raise _exc
+            return _base(bucket, bundle)
+
+        with pytest.raises(type(transient)) as exc_o:
+            dc.build_for_cohort(
+                "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+                gcs=bucket_o503, policy=policy, pool_by_date=pool_o503, cohort_loader=_loader_transient,
+            )
+        assert exc_o.value is transient
+
+    # 9. Prior OOF load: checksum / schema mismatch ValueError -> preserves original error code (NOT prior_oof_missing)
+    for integrity_code in (
+        "active8_oof_manifest_checksum_mismatch",
+        "active8_oof_manifest_schema_invalid",
+        "active8_oof_artifact_checksum_mismatch:LightGBM:w1",
+    ):
+        bucket_ic, pool_ic, base_loader_ic = _make_cohort_store_fixture()
+
+        def _loader_integrity(bucket, bundle, _base=base_loader_ic, _code=integrity_code):
+            if bundle["cohort_id"] == "c-prev":
+                raise ValueError(_code)
+            return _base(bucket, bundle)
+
+        with pytest.raises(ValueError, match=f"^{integrity_code}$"):
+            dc.build_for_cohort(
+                "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+                gcs=bucket_ic, policy=policy, pool_by_date=pool_ic, cohort_loader=_loader_integrity,
+            )
+
+
+def test_script_thin_wrapper_output_byte_identical_to_main(tmp_path: Path, monkeypatch):
+    """Card #841 AC #1: thin wrapper script output is byte-identical to origin/main script on the same fixture.
+
+    NOTE (CR r1 S2): This comparison loads the pre-refactor script from ``origin/main`` and is
+    only meaningful prior to merging PR #780 into ``main``; after merge, ``origin/main`` is the
+    thin wrapper itself so this test becomes a self-consistency check.
+    """
+    try:
+        main_src = subprocess.check_output(
+            ["git", "show", "origin/main:ml-controller/scripts/build_l3_nonregression_series.py"],
+            cwd=str(_REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except Exception:
+        pytest.skip("origin/main:ml-controller/scripts/build_l3_nonregression_series.py unavailable")
+
+    main_script = tmp_path / "main_build_l3_nonregression_series.py"
+    main_script.write_text(main_src, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("main_build_l3_nonregression_series", main_script)
+    main_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(main_mod)
+
+    bucket, pool, loader = _make_cohort_store_fixture(new_seed=91, prev_seed=97)
+    pool_json = tmp_path / "pool.json"
+    pool_json.write_text(json.dumps({d: sorted(s) for d, s in sorted(pool.items())}), encoding="utf-8")
+
+    # Use r4-gate-policy-v2 shape so both origin/main and thin wrapper parse the exact same policy file.
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(
+        json.dumps(
+            {
+                "d12_replay": {
+                    "thresholds": {
+                        "l3_monthly_nonregression": {
+                            "hac_level": 0.90,
+                            "min_upper_bound": 0.0,
+                            "min_paired_days": 20,
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(main_mod, "_ML_CONTROLLER", _ML_CONTROLLER)
+    monkeypatch.setattr(main_mod, "_load_cohort_oof", loader)
+    monkeypatch.setattr(cli_mod, "_load_cohort_oof", loader)
+
+    out_main = tmp_path / "out_main"
+    out_new = tmp_path / "out_new"
+    main_mod.run_build(
+        bucket=bucket,
+        new_cohort="c-new",
+        prev_cohort="c-prev",
+        serving_model_order_source="prev-bundle",
+        out_dir=out_main,
+        policy_path=policy_path,
+        pool_json_path=pool_json,
+        upload=False,
+    )
+    cli_mod.run_build(
+        bucket=bucket,
+        new_cohort="c-new",
+        prev_cohort="c-prev",
+        serving_model_order_source="prev-bundle",
+        out_dir=out_new,
+        policy_path=policy_path,
+        pool_json_path=pool_json,
+        upload=False,
+    )
+
+    assert (out_new / "series.json").read_bytes() == (out_main / "series.json").read_bytes()
+    assert (out_new / "diagnostics.json").read_bytes() == (out_main / "diagnostics.json").read_bytes()
+    prov_main = json.loads((out_main / "provenance.json").read_text(encoding="utf-8"))
+    prov_new = json.loads((out_new / "provenance.json").read_text(encoding="utf-8"))
+    for d in (prov_main, prov_new):
+        d.pop("generated_at", None)
+        d.pop("program", None)
+    assert prov_new == prov_main

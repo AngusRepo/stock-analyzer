@@ -13,6 +13,7 @@ NOW = datetime(2026, 11, 9, 8, tzinfo=timezone.utc)
 OLD = {'schema_version': 'paired-nav-formal-ml-baseline-v1', 'artifact_id': 'active8-ensemble:old:0123',
        'cohort_id': 'old', 'payload_checksum': '1' * 64, 'base_artifact_set_checksum': '2' * 64}
 RUNTIME_KEY = 'ml:active8:paper_runtime_approval:v1:r31-20261031'
+TEST_NR_THRESHOLDS = {'hac_level': 0.90, 'min_upper_bound': 0.0, 'min_paired_days': 20}
 
 
 def _merged():
@@ -124,7 +125,8 @@ def _inputs():
                 source_reference='SYNTHETIC TEST ONLY', approved_at='2026-11-08T14:00:00Z', runtime_key=RUNTIME_KEY,
                 runtime_before=deepcopy(prior), archive_uri='gs://stockvision-models/r33/monthly_candidates/c1/bundle.json',
                 serving_sanity=_sanity(_calibration(), merged['fees']), oof_checks_report=_oof_checks_report(), now=NOW,
-                nonregression_receipt=nr_raw, nonregression_sha256=nr_sha)
+                nonregression_receipt=nr_raw, nonregression_sha256=nr_sha,
+                nonregression_thresholds=dict(TEST_NR_THRESHOLDS))
 
 
 def test_prepare_builds_a_cutover_that_serving_accepts():
@@ -232,7 +234,7 @@ def test_the_roster_echo_is_not_read_and_a_failed_sanity_in_the_packet_is_refuse
     packet['serving_sanity'] = {**packet['serving_sanity'], 'passed': False, 'reasons': ['net_of_cost_lower_bound_not_positive']}
     packet['packet_checksum'] = digest({k: v for k, v in packet.items() if k != 'packet_checksum'})
     with pytest.raises(RuntimeError, match='serving_curve_sanity_failed:net_of_cost_lower_bound_not_positive'):
-        r33_switch.validate_packet(packet, now=NOW)
+        r33_switch.validate_packet(packet, now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
 
 
 def test_check_prior_requires_the_live_grant():
@@ -262,7 +264,20 @@ def _reseal_blocking_nonregression(packet):
     raw, sha = _nonregression(cohort_id='c1', bundle_sha256='d' * 64, diffs=[-0.05] * 20)
     rec = r33_switch.check_nonregression_receipt(
         raw, expected_sha256=sha, cohort_id='c1', bundle_sha256='d' * 64,
-        roster=packet['ensemble']['model_order'])
+        roster=packet['ensemble']['model_order'],
+        hac_level=TEST_NR_THRESHOLDS['hac_level'],
+        min_upper=TEST_NR_THRESHOLDS['min_upper_bound'],
+        min_paired_days=TEST_NR_THRESHOLDS['min_paired_days'])
+    packet['nonregression'] = rec
+
+
+def _tamper_nonregression_thresholds(packet):
+    raw, sha = _nonregression(cohort_id='c1', bundle_sha256='d' * 64, diffs=[-0.05] * 20)
+    rec = r33_switch.check_nonregression_receipt(
+        raw, expected_sha256=sha, cohort_id='c1', bundle_sha256='d' * 64,
+        roster=packet['ensemble']['model_order'],
+        hac_level=0.90, min_upper=-10.0, min_paired_days=20)
+    assert rec['would_block_cutover'] is False
     packet['nonregression'] = rec
 
 
@@ -289,6 +304,7 @@ RESEALED_EDITS = {
     'nonregression_dropped': (lambda p: p.pop('nonregression'), 'packet_nonregression_invalid'),
     'nonregression_text_edited': (_tamper_nonregression_text, 'nonregression_sha256_mismatch'),
     'nonregression_blocking_resealed': (_reseal_blocking_nonregression, 'packet_nonregression_invalid'),
+    'nonregression_thresholds_weakened': (_tamper_nonregression_thresholds, 'packet_nonregression_invalid'),
     'nonregression_record_edited': (lambda p: p['nonregression']['metrics'][0].update(hac90_upper=0.999),
                                     'packet_nonregression_invalid'),
 }
@@ -297,12 +313,12 @@ RESEALED_EDITS = {
 @pytest.mark.parametrize('edit', sorted(RESEALED_EDITS))
 def test_validate_packet_refuses_each_resealed_edit(edit):
     packet = r33_switch.prepare(**_inputs())
-    r33_switch.validate_packet(deepcopy(packet), now=NOW)
+    r33_switch.validate_packet(deepcopy(packet), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
     change, message = RESEALED_EDITS[edit]
     change(packet)
     r33_switch.seal(packet)
     with pytest.raises((RuntimeError, ValueError), match=message):
-        r33_switch.validate_packet(packet, now=NOW)
+        r33_switch.validate_packet(packet, now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
 
 
 def _publish_r33_dry_run(monkeypatch, *, registry_edit=None, ranking=None, paper=True):
@@ -389,7 +405,7 @@ def _recalibration_inputs():
                   pointer={**{k: live[k] for k in r33_switch.IDENTITY_KEYS}, 'promoted_at': 'x'},
                   serving_table=_hinge_calibration(), live_ensemble=deepcopy(live),
                   serving_sanity=_sanity(_hinge_calibration(), grant['configuration']['trading_config']['fees']),
-                  nonregression_receipt=None, nonregression_sha256=None)
+                  nonregression_receipt=None, nonregression_sha256=None, nonregression_thresholds=None)
     new = _hinge_calibration()
     approval = {'schema_version': r33_switch.RECALIBRATION_SCHEMA, 'approved': True, 'scope': 'paper_r33_recalibration',
                 'cohort_id': 'c1', 'from_serving_table_checksum': live['serving_calibration']['payload_checksum'],
@@ -559,7 +575,7 @@ def test_the_1207_changes_ride_the_cutover_and_serving_accepts_them():
     from services.r33_cutover import _ABSENT, _get, changed_paths, verify_serving
     inputs = _live_shaped_inputs()
     packet = r33_switch.prepare(**inputs, config_changes=_changes())
-    r33_switch.validate_packet(deepcopy(packet), now=NOW)
+    r33_switch.validate_packet(deepcopy(packet), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
     approval = packet['approval']
     verify_serving(approval, packet['admission'], packet['ensemble'])
     scope = approval['approved_r33_cutover']['economics_change_scope']
@@ -615,7 +631,7 @@ def test_a_change_outside_the_scope_still_raises_at_the_raw_write():
     packet['writes']['kv-config']['after']['alphaFramework']['riskOverlay']['liquidityThinVolume'] = 1
     r33_switch.seal(packet)
     with pytest.raises(RuntimeError, match='r33_cutover_invalid:change_outside_scope'):
-        r33_switch.validate_packet(packet, now=NOW)
+        r33_switch.validate_packet(packet, now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
 
 
 # Same bounds as worker/src/lib/r33CutoverConfigChanges.test.ts (Worker evaluateBoundedLosses).
@@ -639,11 +655,11 @@ def test_loss_guard_bounds_mirror_the_worker(edit, ok):
 @pytest.mark.parametrize('edit', [{'scale': 0}, {'releaseAfterSessions': 30}, {'channel': 'losses'}, {'extra': 1}])
 def test_validate_packet_refuses_a_granted_loss_guard_the_worker_would_reject(edit):
     packet = r33_switch.prepare(**_live_shaped_inputs(), config_changes=_changes())
-    r33_switch.validate_packet(deepcopy(packet), now=NOW)
+    r33_switch.validate_packet(deepcopy(packet), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
     _reapprove(packet, lambda a: a['configuration']['trading_config']['circuit']['lossGuard'].update(edit))
     r33_switch.seal(packet)
     with pytest.raises(RuntimeError, match='r33_switch:loss_guard_invalid'):
-        r33_switch.validate_packet(packet, now=NOW)
+        r33_switch.validate_packet(packet, now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
 
 
 def test_config_changes_state_is_applied_only_when_every_operation_is_live():
@@ -684,10 +700,11 @@ def test_t1_prepare_records_valid_nonregression_and_validate_packet_passes():
     assert len(nr['metrics']) == 4
     assert nr['recipe_members'] == ['LightGBM']
     assert nr['members_without_recipe'] == ['ExtraTrees', 'TabM', 'GNN']
+    assert nr['recipe_status'] == 'compared'
     # Never placed inside admission / approval / approved_r33_cutover.
     assert 'nonregression' not in packet['approval']['approved_r33_cutover']
     assert 'nonregression' not in packet['admission']
-    r33_switch.validate_packet(deepcopy(packet), now=NOW)
+    r33_switch.validate_packet(deepcopy(packet), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
 
 
 @pytest.mark.parametrize('case,reason', [
@@ -842,7 +859,16 @@ def test_t6_zero_recipe_series_passes_and_lists_all_members_without_recipe():
     assert nr['would_block_cutover'] is False
     assert nr['recipe_members'] == []
     assert nr['members_without_recipe'] == list(packet['ensemble']['model_order'])
+    assert nr['recipe_status'] == 'exempt_no_prior_oof'
     assert len(nr['metrics']) == 2
+    r33_switch.validate_packet(deepcopy(packet), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
+
+    # Exemption applies only to recipe; a regressing composition series STILL blocks cutover.
+    bad_inputs = _inputs()
+    bad_raw, bad_sha = _nonregression(recipe=(), diffs={('composition', None, 'net_excess'): [-0.02] * 20})
+    bad_inputs.update(nonregression_receipt=bad_raw, nonregression_sha256=bad_sha)
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_would_block_cutover:composition:-:net_excess'):
+        r33_switch.prepare(**bad_inputs)
 
 
 def test_t7_same_cohort_recalibration_has_no_nonregression_and_refuses_receipt_or_sha():
@@ -872,30 +898,66 @@ def test_t9_rollback_skips_nonregression_check_for_old_packets_while_forward_ref
     old_packet.pop('nonregression')
     r33_switch.seal(old_packet)
     with pytest.raises(RuntimeError, match='r33_switch:packet_nonregression_invalid'):
-        r33_switch.validate_packet(deepcopy(old_packet), now=NOW, rollback=False)
+        r33_switch.validate_packet(deepcopy(old_packet), now=NOW, rollback=False,
+                                   nonregression_thresholds=TEST_NR_THRESHOLDS)
     r33_switch.validate_packet(deepcopy(old_packet), now=NOW, rollback=True)
 
 
-def test_nonregression_thresholds_match_r4_gate_policy_v2():
-    """Wei 12/11 AQ Q1: lock NONREGRESSION_MIN_DAYS / HAC_LEVEL / MIN_UPPER against r4_gate_policy_v2.json."""
-    import json
-    import subprocess
-    from pathlib import Path
-    repo = Path(__file__).resolve().parents[2]
-    local_policy = repo / 'docs' / 'live' / 'r4_gate_policy_v2.json'
-    if local_policy.is_file():
-        raw_policy = local_policy.read_text(encoding='utf-8')
-    else:
-        try:
-            raw_policy = subprocess.check_output(
-                ['git', 'show', 'origin/gemini/r4-gate-decision-identity-v2:docs/live/r4_gate_policy_v2.json'],
-                cwd=str(repo), stderr=subprocess.DEVNULL, text=True)
-        except Exception:
-            pytest.skip('r4_gate_policy_v2.json not present locally or via origin/gemini/r4-gate-decision-identity-v2')
-    cfg = json.loads(raw_policy)['d12_replay']['thresholds']['l3_monthly_nonregression']
-    assert r33_switch.NONREGRESSION_MIN_DAYS == int(cfg['min_paired_days'])
-    assert r33_switch.NONREGRESSION_HAC_LEVEL == float(cfg['hac_level'])
-    assert r33_switch.NONREGRESSION_MIN_UPPER == float(cfg['min_upper_bound'])
+def test_nonregression_thresholds_have_no_hardcoded_constants_and_are_required():
+    """Wei 12/21 Q3 / Card #841: thresholds live in policy JSON, never hardcoded in r33_switch.py."""
+    import inspect
+
+    for forbidden in ('NONREGRESSION_HAC_LEVEL', 'NONREGRESSION_MIN_UPPER', 'NONREGRESSION_MIN_DAYS'):
+        assert not hasattr(r33_switch, forbidden)
+
+    sig = inspect.signature(r33_switch.check_nonregression_receipt)
+    for param_name in ('hac_level', 'min_upper', 'min_paired_days'):
+        param = sig.parameters[param_name]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY
+        assert param.default is inspect.Parameter.empty
+
+    raw, sha = _nonregression(cohort_id='c1', bundle_sha256='d' * 64)
+    with pytest.raises(TypeError):
+        r33_switch.check_nonregression_receipt(
+            raw, expected_sha256=sha, cohort_id='c1', bundle_sha256='d' * 64,
+            roster=('LightGBM', 'ExtraTrees', 'TabM', 'GNN'))
+
+    # Invalid threshold values fail closed.
+    for kw, bad_name in (
+        ({'hac_level': 1.0, 'min_upper': 0.0, 'min_paired_days': 20}, 'hac_level'),
+        ({'hac_level': True, 'min_upper': 0.0, 'min_paired_days': 20}, 'hac_level'),
+        ({'hac_level': 0.90, 'min_upper': float('nan'), 'min_paired_days': 20}, 'min_upper'),
+        ({'hac_level': 0.90, 'min_upper': 0.0, 'min_paired_days': 1}, 'min_paired_days'),
+        ({'hac_level': 0.90, 'min_upper': 0.0, 'min_paired_days': True}, 'min_paired_days'),
+    ):
+        with pytest.raises(RuntimeError, match='r33_switch:nonregression_threshold_invalid:' + bad_name):
+            r33_switch.check_nonregression_receipt(
+                raw, expected_sha256=sha, cohort_id='c1', bundle_sha256='d' * 64,
+                roster=('LightGBM', 'ExtraTrees', 'TabM', 'GNN'), **kw)
+
+    # Missing policy thresholds in prepare() and forward validate_packet() fail closed.
+    inputs = _inputs()
+    inputs['nonregression_thresholds'] = None
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_thresholds_required'):
+        r33_switch.prepare(**inputs)
+
+    packet = r33_switch.prepare(**_inputs())
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_thresholds_required'):
+        r33_switch.validate_packet(deepcopy(packet), now=NOW)
+
+    # Policy mutation tests: tightening min_paired_days or min_upper changes verdict dynamically.
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_insufficient_days:.*n=20<25'):
+        r33_switch.check_nonregression_receipt(
+            raw, expected_sha256=sha, cohort_id='c1', bundle_sha256='d' * 64,
+            roster=('LightGBM', 'ExtraTrees', 'TabM', 'GNN'),
+            hac_level=0.90, min_upper=0.0, min_paired_days=25)
+
+    tight = r33_switch.check_nonregression_receipt(
+        raw, expected_sha256=sha, cohort_id='c1', bundle_sha256='d' * 64,
+        roster=('LightGBM', 'ExtraTrees', 'TabM', 'GNN'),
+        hac_level=0.90, min_upper=0.01, min_paired_days=20)
+    assert tight['would_block_cutover'] is True
+    assert len(tight['blocking']) == 4
 
 
 def test_format_compatibility_with_card619_d1_series_payload():
@@ -929,10 +991,12 @@ def test_format_compatibility_with_card619_d1_series_payload():
     sha = hashlib.sha256(raw).hexdigest()
     rec = r33_switch.check_nonregression_receipt(
         raw, expected_sha256=sha, cohort_id='r33-202701', bundle_sha256=bundle_sha,
-        roster=('LightGBM', 'ExtraTrees', 'TabM', 'GNN'))
+        roster=('LightGBM', 'ExtraTrees', 'TabM', 'GNN'),
+        hac_level=0.90, min_upper=0.0, min_paired_days=20)
     assert rec['would_block_cutover'] is False
     assert rec['recipe_members'] == ['LightGBM']
     assert rec['members_without_recipe'] == ['ExtraTrees', 'TabM', 'GNN']
+    assert rec['recipe_status'] == 'compared'
     assert len(rec['metrics']) == 4
 
 
@@ -992,10 +1056,10 @@ def test_s3_validate_packet_accepts_bound_probability_table_and_error_and_ignore
         entry = _valid_prob_entry(base, round_trip_cost=0.0037125, skill=skill)
         pkt = r33_switch.prepare(**_inputs(), probability_table=entry)
         assert pkt['probability_table']['serving_usable'] is (skill > 0)
-        r33_switch.validate_packet(deepcopy(pkt), now=NOW)
+        r33_switch.validate_packet(deepcopy(pkt), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
 
     err_pkt = r33_switch.prepare(**_inputs(), probability_table={'error': 'ops_d1_unavailable'})
-    r33_switch.validate_packet(deepcopy(err_pkt), now=NOW)
+    r33_switch.validate_packet(deepcopy(err_pkt), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
 
 
 @pytest.mark.parametrize('tamper', [
@@ -1033,7 +1097,7 @@ def test_s3_validate_packet_rejects_tampered_probability_table(tamper):
 
     r33_switch.seal(pkt)
     with pytest.raises(RuntimeError, match='r33_switch:probability_table_not_bound'):
-        r33_switch.validate_packet(deepcopy(pkt), now=NOW)
+        r33_switch.validate_packet(deepcopy(pkt), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
 
 
 def test_s3_step_states_r33_row_depends_only_on_d1_row():
@@ -1052,7 +1116,7 @@ def test_s3_rollback_skips_probability_table_validation_on_schema_bump(monkeypat
 
     monkeypatch.setattr(prob, 'SCHEMA', 'r33-roster-probability-above-cost-v2')
     with pytest.raises(RuntimeError, match='r33_switch:probability_table_not_bound'):
-        r33_switch.validate_packet(deepcopy(pkt), now=NOW, rollback=False)
+        r33_switch.validate_packet(deepcopy(pkt), now=NOW, rollback=False, nonregression_thresholds=TEST_NR_THRESHOLDS)
     r33_switch.validate_packet(deepcopy(pkt), now=NOW, rollback=True)
 
 

@@ -140,6 +140,11 @@ export async function completeFormalDataDomainCutover(
 // `assertFormalCutoverGuard`, `markWriterEpochCutover`, and `markDataDomainCutoverComplete`
 // execute in one PG transaction prefixed by this per-domain advisory lock so concurrent
 // cutover/probe transitions cannot interleave between the 3-table guard and the 2 CAS updates.
+// Other writers mutating `data_domain_cutovers`, `data_domain_writer_epochs`, or
+// `data_domain_cutover_probe_receipts` (`dataDomainCutoverCompletion.ts`,
+// `dataDomainWriterEpoch.ts`, `dataDomainShadowBackfill.ts`, `dataDomainShadowBackfillDrain.ts`,
+// `legacyHotDataRetirement.ts` in subsequent ops batches) MUST coordinate on this same lock key
+// `ops:data_domain_formal_cutover:<domain>` when wired for PG.
 export const DATA_DOMAIN_FORMAL_CUTOVER_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const DATA_DOMAIN_FORMAL_CUTOVER_LOCK_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))"

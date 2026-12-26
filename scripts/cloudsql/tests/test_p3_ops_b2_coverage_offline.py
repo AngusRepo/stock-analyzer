@@ -3,10 +3,12 @@
 write-lock, and SHA-256 lockfile ratchet guardrails (runs in CI WITHOUT PostgreSQL).
 
 Catches offline:
-  1. 100% of all 97 `all_sql_inventory.json` statement_keys across all 26 `956-b2` files
-     (plus 1 explicit-producer branch in `strategyLearningRunState.ts` = 98 statements,
-     105 branch/arity cases) MUST be loaded from live production source and invoked in
-     `test_p3_ops_b2_parity_live.py`.
+  1. 100% of all 97 `all_sql_inventory.json` statement_keys across all 26 `956-b2` files are
+     accounted for: 95 real D1/Cloud SQL statements (+ 1 explicit-producer branch in
+     `strategyLearningRunState.ts` = 96 PG-translated statements, 103 branch/arity cases) loaded
+     from live production source and invoked in `test_p3_ops_b2_parity_live.py`, PLUS 2 explicitly
+     exempted local ephemeral temp-dir `sqlite3` PRAGMA statements in `retention_history_keys.py`
+     (CR r1 S3: zero fake PG SQL).
   2. Strict additive-only guard: ZERO live `ops` PG routing wiring in any of the 26 files.
   3. SPEC concurrency rules #2–#5:
      - All 5 advisory lock pairs (`SET LOCAL lock_timeout = '5s'` +
@@ -15,11 +17,11 @@ Catches offline:
      - 0 `956-b2` writes in `all_sql_inventory.json` have `requires_lock=True` with blank `lock`.
   4. SPEC concurrency rule #7:
      - Live-verified `(d1_sql, pg_sql)` SHA-256 lockfile `p3_ops_b2_parity_sha_lock.json`
-       MUST match 100% of all 105 cases + 10 lock SQL entries (115 total) — mutating ANY PG SQL
+       MUST match 100% of all 103 cases + 10 lock SQL entries (113 total) — mutating ANY PG SQL
        without re-running live PG16 IMMEDIATELY fails RED in offline CI!
-  5. Structural & semantic parity guards + mutation proofs on all 105 pairs (placeholders,
+  5. Structural & semantic parity guards + mutation proofs on all 103 pairs (placeholders,
      schema qualification, zero `SELECT *`, `ON CONFLICT` column self-alignment, `ORDER BY` +
-     `NULLS LAST/FIRST`, `WHERE` literal predicates).
+     `NULLS LAST/FIRST`, `WHERE` literal predicates, CR r1 F1 `pg_index` boolean preflight).
 """
 from __future__ import annotations
 
@@ -45,6 +47,7 @@ from p3_ops_b2_sql_catalog import (  # noqa: E402
     P3_OPS_B2_SHA_LOCK_PATH,
     OpsB2DualSql,
     load_all_ops_b2_dual_sql,
+    load_ops_b2_exempt_sql,
     load_ops_b2_lock_sql,
 )
 from pg_mirror.translate import load_domain_schema  # noqa: E402
@@ -189,6 +192,7 @@ class TestP3OpsB2CoverageAndGuardsOffline(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.catalog = load_all_ops_b2_dual_sql(REPO_ROOT)
+        cls.exempt = load_ops_b2_exempt_sql(REPO_ROOT)
         cls.locks = load_ops_b2_lock_sql(REPO_ROOT)
         cls.schemas = {
             dom: load_domain_schema(dom, REPO_ROOT / f"worker/domain-schemas/{dom}.sql")
@@ -209,11 +213,24 @@ class TestP3OpsB2CoverageAndGuardsOffline(unittest.TestCase):
             for spec in self.catalog.values()
             if not spec.statement_key.startswith("extra:")
         }
-        self.assertEqual(sorted(inv_keys - cat_inv_keys), [], "Inventory statements missing from 956-b2 PG catalog")
-        self.assertEqual(sorted(cat_inv_keys - inv_keys), [], "Unknown statements in 956-b2 PG catalog")
+        exempt_keys = set(self.exempt.keys())
+        self.assertEqual(sorted(cat_inv_keys & exempt_keys), [], "Statement keys cannot be both verified and exempt")
+        accounted_keys = cat_inv_keys | exempt_keys
+        self.assertEqual(sorted(inv_keys - accounted_keys), [], "Inventory statements missing from 956-b2 catalog/exemptions")
+        self.assertEqual(sorted(accounted_keys - inv_keys), [], "Unknown statements in 956-b2 catalog/exemptions")
         self.assertEqual(len(inv_keys), 97)
+        self.assertEqual(len(cat_inv_keys), 95, "CR r1 S3: 95 real D1/PG verified statements")
+        self.assertEqual(len(exempt_keys), 2, "CR r1 S3: 2 local ephemeral SQLite PRAGMA exemptions")
         self.assertIn(EXTRA_STRATEGY_LEARNING_KEY, self.catalog)
-        self.assertEqual(len(self.catalog), 105)
+        self.assertEqual(len(self.catalog), 103)
+
+        # CR r1 F1: preflightActiveReferenceIndex MUST query pg_index (boolean), never pg_indexes.indexdef text
+        preflight_pg = self.catalog["system_meta:read:05e649069d02e0be"].pg_sql
+        self.assertIn("pg_index", preflight_pg)
+        self.assertIn("indisvalid", preflight_pg)
+        self.assertIn("AS index_ready", preflight_pg)
+        self.assertNotIn("pg_indexes", preflight_pg)
+        self.assertNotIn("indexdef", preflight_pg)
 
         # Every catalog case_key MUST be declared & invoked in live parity suite
         self.assertEqual(sorted(set(self.catalog.keys()) - set(live_mod.COVERED_CASE_KEYS)), [])
@@ -265,7 +282,7 @@ class TestP3OpsB2CoverageAndGuardsOffline(unittest.TestCase):
         ]
         self.assertEqual(missing_locks, [], f"SPEC #5 956-b2 writes missing lock metadata: {missing_locks}")
 
-    def test_04_all_105_cases_pass_offline_structural_and_semantic_guards(self) -> None:
+    def test_04_all_103_cases_pass_offline_structural_and_semantic_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}
         for case_key, spec in sorted(self.catalog.items()):
             errs = validate_ops_b2_dual_sql_pair(spec, self.schemas)

@@ -860,12 +860,28 @@ export async function failStrategyLearningRun(
   return Number(row?.failed ?? 0) === 1
 }
 
-// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & standalone advisory lock
+// Card #956 (P3 ops 956-b2, CR r1 F2): Additive PG-native SQL constants & standalone advisory lock
 // (SPEC concurrency rules #2-#4; D1 runtime untouched).
-// All 8 cross-table writes contesting `(ops.strategy_learning_runs, ops.pipeline_stage_runs)`
-// on a `business_date` MUST execute these two standalone lock statements first in the same PG
-// transaction so concurrent failure propagation, repair resume, finalization, post-verify close,
-// authority adoption, and finalized-lease reclaim/release serialize cleanly without split-brain.
+// Shared lock key `ops:strategy_learning_stage:<business_date>` MUST be acquired first in the
+// same PG transaction by ALL 13 cross-table writers contesting `(ops.strategy_learning_runs,
+// ops.pipeline_stage_runs)` on a `business_date` so concurrent failure propagation, repair resume,
+// finalization, post-verify close/transition, authority adoption, and finalized-lease
+// reclaim/release serialize cleanly without split-brain:
+//   - `worker/src/lib/strategyLearningRunState.ts` (8 writes, 956-b2):
+//       1. `propagateTerminalFailure` (`ops:write:f1714bdf0ba51206`)
+//       2. `resumeRepairedStrategyLearningRun` stmt 1 (`ops:write:1951db278888c7b0`)
+//       3. `resumeRepairedStrategyLearningRun` stmt 2 (`ops:write:2e632a41793bb8fb`)
+//       4. `markStrategyLearningRunFinalized` (`ops:write:c03537e84af6e1ec`)
+//       5. `closeStrategyLearningPostVerifyStage` (`ops:write:2fefde628605a924`)
+//       6. `adoptStrategyLearningPostVerifyAuthority` (`ops:write:7d39022c0aa7e3c6`)
+//       7. `reclaimStrategyLearningFinalizedLease` (`ops:write:c28472db191701fb`)
+//       8. `releaseStrategyLearningFinalizedLease` (`ops:write:f7ee92fbb4501956`)
+//   - `worker/src/lib/pipelineStageLease.ts` (5 `post_verify_chain` writes, PR #904 / 956-b1):
+//       9. `enqueueInsertPostVerify`
+//      10. `enqueueAdoptPostVerify`
+//      11. `enqueueSupersedePostVerify`
+//      12. `enqueueAuthorizedInsertPostVerify`
+//      13. `enqueueAuthorizedTransitionPostVerify`
 export const STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const STRATEGY_LEARNING_STAGE_LOCK_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))"

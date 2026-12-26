@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Card #956 (P3 `ops` Batch 2 — `956-b2`): Live SQLite vs PostgreSQL 16 row-by-row &
-ALL-COLUMN write parity test suite covering 100% of ALL 97 Batch 2 inventory statements
-across 26 `identity=reuse` files (6 Python + 20 TypeScript) plus 1 explicit-producer
-branch in `strategyLearningRunState.ts` (98 statements, 105 branch/arity cases total),
-PLUS mandatory 2-connection PG 16.16 concurrency race tests & live mutation proofs for
-ALL 5 standalone advisory lock groups!
+ALL-COLUMN write parity test suite covering 100% of ALL 95 real D1/Cloud SQL Batch 2
+inventory statements (plus 2 explicitly exempted local ephemeral SQLite PRAGMAs in
+`retention_history_keys.py` = 97/97 inventory statements across 26 `identity=reuse` files)
+plus 1 explicit-producer branch in `strategyLearningRunState.ts` (96 PG-translated
+statements, 103 branch/arity cases total), PLUS mandatory 2-connection PG 16.16 concurrency
+race tests & live mutation proofs for ALL 5 standalone advisory lock groups using REAL
+production PG SQL constants (zero hand-written locked opponents)!
 
 Requires `CLOUDSQL_TEST_PG_DSN` pointing to a local PostgreSQL 16 (`LC_COLLATE='C'`)
 instance. Fails closed if unset.
@@ -13,7 +15,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,6 +38,7 @@ from p3_ops_b2_sql_catalog import (  # noqa: E402
     EXTRA_STRATEGY_LEARNING_KEY,
     P3_OPS_B2_SHA_LOCK_PATH,
     load_all_ops_b2_dual_sql,
+    load_ops_b2_exempt_sql,
     load_ops_b2_lock_sql,
 )
 from pg_native_parity import (  # noqa: E402
@@ -44,11 +50,13 @@ from pg_native_parity import (  # noqa: E402
 )
 
 CATALOG = load_all_ops_b2_dual_sql(REPO_ROOT)
+EXEMPT = load_ops_b2_exempt_sql(REPO_ROOT)
 LOCKS = load_ops_b2_lock_sql(REPO_ROOT)
 
 # Declarative manifest of every case_key exercised in this live parity suite.
 # Verified BOTH offline (test_p3_ops_b2_coverage_offline.py) AND at runtime here
-# to equal 100% of `set(CATALOG.keys())` (105 cases covering 97 inventory keys + 1 extra).
+# to equal 100% of `set(CATALOG.keys())` (103 cases covering 95 real inventory keys + 1 extra;
+# the 2 local ephemeral SQLite PRAGMAs in retention_history_keys.py are explicitly exempted).
 COVERED_CASE_KEYS: frozenset[str] = frozenset(
     {
         # 1. ml-controller/routers/retrain_followup.py (4)
@@ -61,9 +69,7 @@ COVERED_CASE_KEYS: frozenset[str] = frozenset(
         # 3. ml-controller/services/premarket_postclose.py (2)
         "ops:read:6bfe9ebb183b3aef",
         "ops:read:7269ecbe438cdc47",
-        # 4. ml-controller/services/retention_history_keys.py (2 local ephemeral sqlite3 PRAGMAs)
-        "system_meta:read:02088d7f5e8eec2f",
-        "system_meta:read:63f05ddb61375861",
+        # 4. ml-controller/services/retention_history_keys.py (2 local ephemeral sqlite3 PRAGMAs: EXEMPT, CR r1 S3)
         # 5. ml-controller/services/weekly_operations.py (1)
         "ops:read:332d9c0e0840f85b",
         # 6. ml-controller/services/workers_ai_debate_budget.py (6)
@@ -235,6 +241,111 @@ def _seed_both(
         for r in rows:
             cur.execute(pg_sql, r)
     pg_conn.commit()
+
+
+def _invoke_real_allocator_preflight_pg(live_row: dict[str, Any] | None) -> dict[str, Any]:
+    """Execute the REAL exported TypeScript `allocatorForecastArchivePreflightPg` from
+    `worker/src/lib/allocatorEvFeatureArchive.ts` via `tsx` (or pure Node `node:vm` fallback)
+    using a live PG16 row, capturing the exact `(sql, params)` it sent to `queryFirst`."""
+    ts_path = (REPO_ROOT / "worker/src/lib/allocatorEvFeatureArchive.ts").resolve()
+    local_tsx = REPO_ROOT / "worker/node_modules/.bin/tsx"
+    tsx_bin = str(local_tsx) if local_tsx.is_file() else shutil.which("tsx")
+
+    if tsx_bin:
+        eval_code = f"""
+import {{ allocatorForecastArchivePreflightPg }} from {json.dumps(str(ts_path))};
+const liveRow = {json.dumps(live_row)};
+let captured = null;
+(async () => {{
+  try {{
+    const res = await allocatorForecastArchivePreflightPg(async (sql, params) => {{
+      captured = {{ sql, params: [...params] }};
+      return liveRow;
+    }});
+    process.stdout.write(JSON.stringify({{ ok: true, result: res, captured }}));
+  }} catch (err) {{
+    process.stdout.write(JSON.stringify({{ ok: false, error: err && typeof err.message === 'string' ? err.message : String(err), captured }}));
+  }}
+}})();
+"""
+        proc = subprocess.run([tsx_bin, "-e", eval_code], capture_output=True, text=True, check=False)
+    else:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            raise RuntimeError("Neither `tsx` nor `node` available to run allocatorForecastArchivePreflightPg")
+        eval_code = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const mod = require('node:module');
+const src = fs.readFileSync({json.dumps(str(ts_path))}, 'utf8');
+const refLine = src.split('\\n').find((l) => l.startsWith('const REFERENCE_INDEX = '));
+const failLine = src.split('\\n').find((l) => l.startsWith('function fail('));
+const fnStart = src.indexOf('export type AllocatorForecastPgPreflightRow');
+const fnEnd = src.indexOf('/** No canonical source writes:', fnStart);
+const pgStart = src.indexOf('export const ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL');
+const slice = [refLine, failLine, src.slice(fnStart, fnEnd), src.slice(pgStart)]
+  .join('\\n')
+  .replace(/\\bexport\\s+/g, '');
+const js = mod.stripTypeScriptTypes(slice, {{ mode: 'strip' }})
+  + '\\nmodule.exports = {{ allocatorForecastArchivePreflightPg }};';
+const sandbox = {{ module: {{ exports: {{}} }} }};
+vm.runInNewContext(js, sandbox, {{ filename: {json.dumps(str(ts_path))} }});
+const liveRow = {json.dumps(live_row)};
+let captured = null;
+(async () => {{
+  try {{
+    const res = await sandbox.module.exports.allocatorForecastArchivePreflightPg(async (sql, params) => {{
+      captured = {{ sql, params: [...params] }};
+      return liveRow;
+    }});
+    process.stdout.write(JSON.stringify({{ ok: true, result: res, captured }}));
+  }} catch (err) {{
+    process.stdout.write(JSON.stringify({{ ok: false, error: err && typeof err.message === 'string' ? err.message : String(err), captured }}));
+  }}
+}})();
+"""
+        proc = subprocess.run([node_bin, "-e", eval_code], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"allocatorForecastArchivePreflightPg invocation failed (rc={proc.returncode}): {proc.stderr}")
+    return json.loads(proc.stdout)
+
+
+def _load_pipeline_stage_lease_f2_pg_sql() -> tuple[str, str, str]:
+    """Extract REAL production PG constants (`STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL`,
+    `STRATEGY_LEARNING_STAGE_LOCK_PG_SQL`, and `PIPELINE_STAGE_LEASE_PG_SQL.enqueueAuthorizedTransitionPostVerify`)
+    from `worker/src/lib/pipelineStageLease.ts` (local working tree once PR #904 merges, or
+    `origin/gemini/card-956-p3-ops-batch1` before merge). ZERO hand-copied SQL!"""
+    local_path = REPO_ROOT / "worker/src/lib/pipelineStageLease.ts"
+    src = local_path.read_text(encoding="utf-8-sig") if local_path.is_file() else ""
+    if "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL" not in src or "enqueueAuthorizedTransitionPostVerify" not in src:
+        for ref in ("origin/gemini/card-956-p3-ops-batch1", "gemini/card-956-p3-ops-batch1"):
+            proc = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "show", f"{ref}:worker/src/lib/pipelineStageLease.ts"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL" in proc.stdout:
+                src = proc.stdout
+                break
+        else:
+            raise RuntimeError(
+                "Could not locate updated `worker/src/lib/pipelineStageLease.ts` with "
+                "`STRATEGY_LEARNING_STAGE_LOCK_PG_SQL` in local tree or `origin/gemini/card-956-p3-ops-batch1`"
+            )
+
+    m_to = re.search(r'export\s+const\s+STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL\s*=\s*"([^"]+)"', src)
+    m_lk = re.search(r'export\s+const\s+STRATEGY_LEARNING_STAGE_LOCK_PG_SQL\s*=\s*\n?\s*"([^"]+)"', src)
+    m_tr = re.search(
+        r"enqueueAuthorizedTransitionPostVerify\s*:\s*\{\s*\n"
+        r"\s*statementKey\s*:\s*'[^']+'\s*,\s*\n"
+        r"\s*variant\s*:\s*'post_verify'\s*,\s*\n"
+        r"\s*pgSql\s*:\s*`([\s\S]*?)`\s*,?\s*\n\s{2}\}",
+        src,
+    )
+    if not m_to or not m_lk or not m_tr:
+        raise ValueError("Failed to extract F2 lock / enqueueAuthorizedTransitionPostVerify PG SQL from pipelineStageLease.ts")
+    return m_to.group(1), m_lk.group(1), m_tr.group(1)
 
 
 def _truncate_both(scon: sqlite3.Connection, pg_conn: Any, domain: str, *tables: str) -> None:
@@ -422,9 +533,8 @@ class TestP3OpsB2ParityAndConcurrencyLive(unittest.TestCase):
         self._run_catalog_case("ops:read:6bfe9ebb183b3aef", ("2026-12-26",))
         self._run_catalog_case("ops:read:7269ecbe438cdc47", ("2026-12-26",))
 
-    # ── 4. retention_history_keys.py (2 local ephemeral sqlite3 PRAGMAs) ─────
+    # ── 4. retention_history_keys.py (2 local ephemeral sqlite3 PRAGMAs: EXEMPT, CR r1 S3) ──
     def test_04_retention_history_keys_local_only(self) -> None:
-        import psycopg  # type: ignore[import-not-found]
         from services import retention_history_keys as rhk
 
         # Exercise actual local temp-dir sqlite3 spill behavior (proving zero D1/PG dependency)
@@ -442,15 +552,14 @@ class TestP3OpsB2ParityAndConcurrencyLive(unittest.TestCase):
         finally:
             rhk.MEMORY_KEY_LIMIT = orig_limit
 
-        # Verify PG no-op catalog entries execute cleanly on live PG16
-        with psycopg.RawCursor(self.pg_conn) as cur:
-            cur.execute(CATALOG["system_meta:read:02088d7f5e8eec2f"].pg_sql)
-            self.assertEqual(cur.fetchall(), [])
-            cur.execute(CATALOG["system_meta:read:63f05ddb61375861"].pg_sql)
-            self.assertEqual(cur.fetchall(), [("off",)])
-        self.pg_conn.commit()
-        type(self).executed_case_keys.add("system_meta:read:02088d7f5e8eec2f")
-        type(self).executed_case_keys.add("system_meta:read:63f05ddb61375861")
+        # CR r1 S3: Both local temp-dir PRAGMAs are explicitly exempted (no fake PG SQL)
+        self.assertEqual(
+            sorted(EXEMPT.keys()),
+            ["system_meta:read:02088d7f5e8eec2f", "system_meta:read:63f05ddb61375861"],
+        )
+        for exempt_item in EXEMPT.values():
+            self.assertEqual(exempt_item.exemption, "local_ephemeral_sqlite_only")
+            self.assertNotIn(exempt_item.statement_key, CATALOG)
 
     # ── 5. weekly_operations.py (1) ──────────────────────────────────────────
     def test_05_weekly_operations(self) -> None:
@@ -555,19 +664,77 @@ class TestP3OpsB2ParityAndConcurrencyLive(unittest.TestCase):
         self._run_catalog_case("learning:read:857f6c151add91e3", ("run-alloc-1",))
         self._run_catalog_case("learning:read:a7555837bb2e740b", ("run-alloc-2",))
 
-        # Preflight index check (system_meta:read:05e649069d02e0be): verify both SQLite and PG16 find the exact partial index
+        # CR r1 F1: Preflight index check (`system_meta:read:05e649069d02e0be`)
+        # Execute the REAL PG boolean `pg_index` query on live PG16 and feed the live PG16 row
+        # into the REAL TypeScript `allocatorForecastArchivePreflightPg` verifier across ALL 4
+        # mandatory DDL states:
+        #   1. Valid partial index `(owner_id, artifact_id) WHERE owner_type='allocator_ev_forecast_run' AND active=1` -> PASS (`ready: true`)
+        #   2. Missing WHERE predicate (non-partial index) -> REJECT (`allocator_forecast_active_reference_index_not_ready`)
+        #   3. Reversed column order `(artifact_id, owner_id)` with WHERE -> REJECT
+        #   4. Missing index (dropped) -> REJECT
         idx_name = "idx_allocator_forecast_active_refs_v1"
         s_row = self.scons["ops"].execute(CATALOG["system_meta:read:05e649069d02e0be"].d1_sql, [idx_name]).fetchone()
-        with psycopg.RawCursor(self.pg_conn) as cur:
-            cur.execute(CATALOG["system_meta:read:05e649069d02e0be"].pg_sql, (idx_name,))
-            p_row = cur.fetchone()
-        self.pg_conn.commit()
         self.assertIsNotNone(s_row)
-        self.assertIsNotNone(p_row)
         self.assertIn("artifact_hard_references", s_row[0].lower())
-        self.assertIn("artifact_hard_references", p_row[0].lower())
-        self.assertIn("allocator_ev_forecast_run", p_row[0].lower())
-        self.assertIn("active = 1", p_row[0].lower())
+
+        pg_preflight_sql = CATALOG["system_meta:read:05e649069d02e0be"].pg_sql
+
+        def run_pg_preflight_via_real_ts() -> dict[str, Any]:
+            with psycopg.RawCursor(self.pg_conn) as cur:
+                cur.execute(pg_preflight_sql, (idx_name,))
+                row = cur.fetchone()
+                cols = [d[0] for d in cur.description]
+            self.pg_conn.commit()
+            live_row = dict(zip(cols, row)) if row is not None else None
+            out = _invoke_real_allocator_preflight_pg(live_row)
+            self.assertEqual(out["captured"]["sql"], pg_preflight_sql)
+            self.assertEqual(out["captured"]["params"], [idx_name])
+            return out
+
+        try:
+            # Case 1: Valid partial index -> PASS (`ready: true`)
+            valid_out = run_pg_preflight_via_real_ts()
+            self.assertTrue(valid_out["ok"], f"Valid partial index must pass real PG verifier: {valid_out}")
+            self.assertEqual(valid_out["result"], {"ready": True, "index": idx_name})
+
+            # Case 2: Missing WHERE predicate -> REJECT
+            with self.pg_conn.cursor() as cur:
+                cur.execute(f"DROP INDEX IF EXISTS ops.{idx_name}")
+                cur.execute(f"CREATE INDEX {idx_name} ON ops.artifact_hard_references (owner_id, artifact_id)")
+            self.pg_conn.commit()
+            no_where_out = run_pg_preflight_via_real_ts()
+            self.assertFalse(no_where_out["ok"], f"Index missing WHERE must be rejected: {no_where_out}")
+            self.assertEqual(no_where_out["error"], "allocator_forecast_active_reference_index_not_ready")
+
+            # Case 3: Reversed column order (artifact_id, owner_id) -> REJECT
+            with self.pg_conn.cursor() as cur:
+                cur.execute(f"DROP INDEX IF EXISTS ops.{idx_name}")
+                cur.execute(
+                    f"CREATE INDEX {idx_name} ON ops.artifact_hard_references (artifact_id, owner_id) "
+                    "WHERE owner_type = 'allocator_ev_forecast_run' AND active = 1"
+                )
+            self.pg_conn.commit()
+            reversed_out = run_pg_preflight_via_real_ts()
+            self.assertFalse(reversed_out["ok"], f"Reversed column order index must be rejected: {reversed_out}")
+            self.assertEqual(reversed_out["error"], "allocator_forecast_active_reference_index_not_ready")
+
+            # Case 4: Missing index -> REJECT
+            with self.pg_conn.cursor() as cur:
+                cur.execute(f"DROP INDEX IF EXISTS ops.{idx_name}")
+            self.pg_conn.commit()
+            missing_out = run_pg_preflight_via_real_ts()
+            self.assertFalse(missing_out["ok"], f"Missing index must be rejected: {missing_out}")
+            self.assertEqual(missing_out["error"], "allocator_forecast_active_reference_index_not_ready")
+        finally:
+            # Always restore canonical valid partial index for subsequent tests
+            with self.pg_conn.cursor() as cur:
+                cur.execute(f"DROP INDEX IF EXISTS ops.{idx_name}")
+                cur.execute(
+                    f"CREATE INDEX IF NOT EXISTS {idx_name} ON ops.artifact_hard_references (owner_id, artifact_id) "
+                    "WHERE owner_type = 'allocator_ev_forecast_run' AND active = 1"
+                )
+            self.pg_conn.commit()
+
         type(self).executed_case_keys.add("system_meta:read:05e649069d02e0be")
 
         art_id = "artifact:allocator_ev_feature_forecast:2026-12-26:run-alloc-2:1"
@@ -1791,41 +1958,51 @@ class TestP3OpsB2ParityAndConcurrencyLive(unittest.TestCase):
             finally:
                 c1.close(); c2.close()
 
-        # LIVE MUTATION PROOF: WITHOUT advisory lock, Conn1 releases ref-A & updates hard_ref_count=1
-        # while Conn2 retains ref-C (active=1) uncommitted -> wait: Conn2 releases ref-B (active=0)
-        # before Conn1 computes count, then Conn2 commits AFTER Conn1 computed count=1 (before Conn2
-        # ran recompute, or if Conn1 recomputes while Conn2 holds uncommitted retain):
-        # Demonstrate stale overwrite: Conn1 releases ref-A & recomputes (sees ref-B=1 -> sets 1);
-        # simultaneously Conn2 inserts new ref-C (active=1) and commits BEFORE Conn1 commits,
-        # leaving 2 active refs (ref-B, ref-C) while Conn1 commits hard_ref_count=1!
+        # LIVE MUTATION PROOF (CR r1 S1: 100% REAL production PG constants, ZERO hand-written SQL!):
+        # WITHOUT advisory lock, Conn1 releases ref-A (uncommitted) while Conn2 releases ref-B (uncommitted).
+        # Conn1 runs real `rec_pg` (sees ref-A=0, ref-B=1 -> sets hard_ref_count=1 and commits);
+        # simultaneously Conn2 runs real `rec_pg` (started BEFORE Conn1 committed -> sees ref-A=1, ref-B=0 ->
+        # PG READ COMMITTED scalar subquery retains statement snapshot after EPQ -> commits stale hard_ref_count=1
+        # even though BOTH ref-A and ref-B are now active=0 -> actual active count is 0!).
         reset_refs()
         c1 = psycopg.connect(self.dsn, autocommit=False)
         c2 = psycopg.connect(self.dsn, autocommit=False)
         try:
+            started_c2_rec = threading.Event()
             with psycopg.RawCursor(c1) as cur1:
                 cur1.execute(rel_pg, ("allocator_ev_forecast_run", "run-A", art_id))
-                cur1.execute(rec_pg, (art_id,))  # sees ref-B active=1 -> sets hard_ref_count=1
-            with c2.cursor() as cur2:
-                cur2.execute(
-                    "INSERT INTO ops.artifact_hard_references "
-                    "(reference_id, artifact_id, owner_type, owner_id, active, created_at, updated_at) "
-                    "VALUES ('ref-race-C', %s, 'allocator_ev_forecast_run', 'run-C', 1, '2026-12-26 00:01:00', '2026-12-26 00:01:00')",
-                    (art_id,),
-                )
-            c2.commit()  # commits ref-C (now 2 active refs: ref-B + ref-C!)
-            c1.commit()  # commits stale hard_ref_count=1!
+                cur1.execute(rec_pg, (art_id,))  # acquires row lock on run_artifacts, sets hard_ref_count=1
+            with psycopg.RawCursor(c2) as cur2:
+                cur2.execute(rel_pg, ("allocator_ev_forecast_run", "run-B", art_id))
+
+            def finish_c2_recompute() -> None:
+                with psycopg.RawCursor(c2) as cur2:
+                    started_c2_rec.set()
+                    # Starts while c1 is uncommitted: statement snapshot sees ref-A active=1, blocks on run_artifacts row lock,
+                    # then EPQ writes hard_ref_count=1 using that snapshot even after c1 commits ref-A active=0!
+                    cur2.execute(rec_pg, (art_id,))
+                c2.commit()
+
+            t2 = threading.Thread(target=finish_c2_recompute)
+            t2.start()
+            started_c2_rec.wait(timeout=5.0)
+            time.sleep(0.08)
+            c1.commit()
+            t2.join(timeout=10.0)
             with self.pg_conn.cursor() as cur:
                 cur.execute("SELECT hard_ref_count FROM ops.run_artifacts WHERE artifact_id = %s", (art_id,))
                 stored_cnt = cur.fetchone()[0]
                 cur.execute("SELECT COUNT(*) FROM ops.artifact_hard_references WHERE artifact_id = %s AND active = 1", (art_id,))
                 actual_cnt = cur.fetchone()[0]
             self.pg_conn.commit()
-            self.assertNotEqual(stored_cnt, actual_cnt, "Mutation proof: unlocked race must drift hard_ref_count from actual active count")
+            self.assertEqual((stored_cnt, actual_cnt), (1, 0), "Mutation proof: unlocked concurrent real rel_pg+rec_pg must drift hard_ref_count=1 vs actual=0")
         finally:
             c1.close(); c2.close()
 
     def test_29_race_data_domain_formal_cutover_2conn_and_mutation_proof(self) -> None:
-        """Lock Group 3: Concurrent formal cutover vs probe invalidation on same domain."""
+        """Lock Group 3 (CR r1 S1): Two concurrent REAL `completeDataDomainFormalCutover`
+        transactions (guard + markWriterEpochCutover + markDataDomainCutoverComplete) racing on
+        the same domain across 2 connections (ZERO hand-written locked opponents!)."""
         import psycopg  # type: ignore[import-not-found]
 
         _, lock_to_sql, lock_adv_sql = LOCKS["data_domain_formal_cutover"]
@@ -1843,69 +2020,88 @@ class TestP3OpsB2ParityAndConcurrencyLive(unittest.TestCase):
                 cur.execute("INSERT INTO ops.data_domain_cutover_probe_receipts (receipt_id, domain, source_epoch, parity_checked_at, read_write_readback_passed, rollback_restore_passed, status, checked_at) VALUES ('p-race', 'ops', 9, '2026-12-26T01:00:00Z', 1, 1, 'passed', '2026-12-26 01:05:00')")
             self.pg_conn.commit()
 
-        # WITH lock: if probe invalidation commits first, cutover guard MUST reject!
+        # WITH lock (A_first, B_first, barrier): BOTH connections execute REAL production PG
+        # constants (`guard_pg` -> `epoch_pg` -> `cut_pg`). Exactly 1 passes the 3-table guard &
+        # transitions; the 2nd MUST fail at `guard_pg` with InvalidTextRepresentation!
+        for order in ("A_first", "B_first", "barrier"):
+            reset_cutover()
+            c1 = psycopg.connect(self.dsn, autocommit=False)
+            c2 = psycopg.connect(self.dsn, autocommit=False)
+            try:
+                bar = threading.Barrier(2)
+                outcomes: dict[str, str] = {}
+
+                def run_formal_cutover(name: str, conn: Any, delay: float) -> None:
+                    if delay:
+                        time.sleep(delay)
+                    try:
+                        with psycopg.RawCursor(conn) as cur:
+                            cur.execute(lock_to_sql)
+                            if order == "barrier":
+                                bar.wait(timeout=5.0)
+                            cur.execute(lock_adv_sql, ("ops",))
+                            cur.execute(guard_pg, ("ops", "write_cutover", "2026-12-26T01:00:00Z", "ops", 9, "ops", 9, "2026-12-26T01:00:00Z"))
+                            cur.execute(epoch_pg, ("ops", 9))
+                            cur.execute(cut_pg, ("ops", "write_cutover", "2026-12-26T01:00:00Z"))
+                        conn.commit()
+                        outcomes[name] = "committed"
+                    except psycopg.errors.InvalidTextRepresentation:
+                        conn.rollback()
+                        outcomes[name] = "guard_rejected"
+
+                d1, d2 = (0.0, 0.05) if order == "A_first" else (0.05, 0.0) if order == "B_first" else (0.0, 0.0)
+                t1 = threading.Thread(target=run_formal_cutover, args=("A", c1, d1))
+                t2 = threading.Thread(target=run_formal_cutover, args=("B", c2, d2))
+                t1.start(); t2.start()
+                t1.join(timeout=10.0); t2.join(timeout=10.0)
+                self.assertEqual(
+                    sorted(outcomes.values()),
+                    ["committed", "guard_rejected"],
+                    f"With lock ({order}), expected 1 committed + 1 guard_rejected, got {outcomes}",
+                )
+            finally:
+                c1.close(); c2.close()
+
+        # LIVE MUTATION PROOF: WITHOUT advisory lock, two concurrent REAL `guard_pg` calls both
+        # pass BEFORE either transaction commits (0 guard rejections instead of 1 -> RED!).
         reset_cutover()
         c1 = psycopg.connect(self.dsn, autocommit=False)
         c2 = psycopg.connect(self.dsn, autocommit=False)
         try:
-            started = threading.Event()
-            cut_err: list[Exception] = []
             with psycopg.RawCursor(c1) as cur1:
-                cur1.execute(lock_to_sql)
-                cur1.execute(lock_adv_sql, ("ops",))
-                cur1.execute("UPDATE ops.data_domain_cutover_probe_receipts SET status = 'failed' WHERE receipt_id = 'p-race'")
-
-            def try_cutover() -> None:
-                try:
-                    with psycopg.RawCursor(c2) as cur2:
-                        cur2.execute(lock_to_sql)
-                        started.set()
-                        cur2.execute(lock_adv_sql, ("ops",))
-                        cur2.execute(guard_pg, ("ops", "write_cutover", "2026-12-26T01:00:00Z", "ops", 9, "ops", 9, "2026-12-26T01:00:00Z"))
-                        cur2.execute(epoch_pg, ("ops", 9))
-                        cur2.execute(cut_pg, ("ops", "write_cutover", "2026-12-26T01:00:00Z"))
-                    c2.commit()
-                except Exception as exc:
-                    cut_err.append(exc)
-                    c2.rollback()
-
-            t = threading.Thread(target=try_cutover)
-            t.start()
-            started.wait(timeout=5.0)
-            time.sleep(0.08)
+                cur1.execute(guard_pg, ("ops", "write_cutover", "2026-12-26T01:00:00Z", "ops", 9, "ops", 9, "2026-12-26T01:00:00Z"))
+                g1 = cur1.fetchone()[0]
+            with psycopg.RawCursor(c2) as cur2:
+                cur2.execute(guard_pg, ("ops", "write_cutover", "2026-12-26T01:00:00Z", "ops", 9, "ops", 9, "2026-12-26T01:00:00Z"))
+                g2 = cur2.fetchone()[0]
+            with psycopg.RawCursor(c1) as cur1:
+                cur1.execute(epoch_pg, ("ops", 9))
+                cur1.execute(cut_pg, ("ops", "write_cutover", "2026-12-26T01:00:00Z"))
             c1.commit()
-            t.join(timeout=10.0)
-            self.assertEqual(len(cut_err), 1, "With lock, cutover after probe failure MUST fail guard")
-            self.assertIsInstance(cut_err[0], psycopg.errors.InvalidTextRepresentation)
+            c2.rollback()
+            self.assertEqual((g1, g2), ("{}", "{}"), "Mutation proof: unlocked concurrent callers BOTH pass 3-table guard")
         finally:
             c1.close(); c2.close()
 
-        # LIVE MUTATION PROOF: WITHOUT lock, cutover evaluates guard BEFORE probe invalidation commits,
-        # so BOTH succeed -> domain becomes 'complete'/'cutover' despite probe status='failed'!
-        reset_cutover()
+        # Lock timeout proof (SPEC #4)
         c1 = psycopg.connect(self.dsn, autocommit=False)
         c2 = psycopg.connect(self.dsn, autocommit=False)
         try:
-            with psycopg.RawCursor(c2) as cur2:
-                cur2.execute(guard_pg, ("ops", "write_cutover", "2026-12-26T01:00:00Z", "ops", 9, "ops", 9, "2026-12-26T01:00:00Z"))
-            with c1.cursor() as cur1:
-                cur1.execute("UPDATE ops.data_domain_cutover_probe_receipts SET status = 'failed' WHERE receipt_id = 'p-race'")
-            c1.commit()
-            with psycopg.RawCursor(c2) as cur2:
-                cur2.execute(epoch_pg, ("ops", 9))
-                cur2.execute(cut_pg, ("ops", "write_cutover", "2026-12-26T01:00:00Z"))
-            c2.commit()
-            with self.pg_conn.cursor() as cur:
-                cur.execute("SELECT c.status, p.status FROM ops.data_domain_cutovers c JOIN ops.data_domain_cutover_probe_receipts p ON p.domain=c.domain WHERE c.domain='ops'")
-                c_st, p_st = cur.fetchone()
-            self.pg_conn.commit()
-            self.assertEqual((c_st, p_st), ("complete", "failed"), "Mutation proof: unlocked cutover commits despite failed probe")
+            with psycopg.RawCursor(c1) as cur1:
+                cur1.execute(lock_to_sql)
+                cur1.execute(lock_adv_sql, ("ops",))
+            with self.assertRaises(psycopg.errors.LockNotAvailable):
+                with psycopg.RawCursor(c2) as cur2:
+                    cur2.execute("SET LOCAL lock_timeout = '150ms'")
+                    cur2.execute(lock_adv_sql, ("ops",))
+            c2.rollback()
+            c1.rollback()
         finally:
             c1.close(); c2.close()
 
     def test_30_race_premarket_readiness_settle_2conn_and_mutation_proof(self) -> None:
-        """Lock Group 4: Concurrent premarket readiness ticket settlement vs stage invalidation
-        on the same business_date across 2 connections (both orderings + mutation proof)."""
+        """Lock Group 4 (CR r1 S1): Two concurrent REAL `settlePremarketReadinessTickets` calls
+        racing on the same `business_date` across 2 connections (ZERO hand-written locked opponents!)."""
         import psycopg  # type: ignore[import-not-found]
 
         _, lock_to_sql, lock_adv_sql = LOCKS["premarket_readiness_settle"]
@@ -1936,182 +2132,87 @@ class TestP3OpsB2ParityAndConcurrencyLive(unittest.TestCase):
                 )
             self.pg_conn.commit()
 
-        # WITH lock: invalidation first -> settle sees invalidated stage and does NOT settle ticket!
+        # WITH lock (A_first, B_first, barrier): two concurrent REAL `settlePremarketReadinessTickets`
+        # calls serialize cleanly on `ops:premarket_readiness_settle:<date>`; exactly 1 updates the row!
+        for order in ("A_first", "B_first", "barrier"):
+            reset_pm()
+            c1 = psycopg.connect(self.dsn, autocommit=False)
+            c2 = psycopg.connect(self.dsn, autocommit=False)
+            try:
+                bar = threading.Barrier(2)
+                counts: dict[str, int] = {}
+
+                def run_settle(name: str, conn: Any, delay: float) -> None:
+                    if delay:
+                        time.sleep(delay)
+                    with psycopg.RawCursor(conn) as cur:
+                        cur.execute(lock_to_sql)
+                        if order == "barrier":
+                            bar.wait(timeout=5.0)
+                        cur.execute(lock_adv_sql, ("2026-12-28",))
+                        cur.execute(settle_pg, ("2026-12-28:premarket-v3", "2026-12-28", "2026-12-28:premarket-v3"))
+                        counts[name] = cur.rowcount
+                    conn.commit()
+
+                d1, d2 = (0.0, 0.05) if order == "A_first" else (0.05, 0.0) if order == "B_first" else (0.0, 0.0)
+                t1 = threading.Thread(target=run_settle, args=("A", c1, d1))
+                t2 = threading.Thread(target=run_settle, args=("B", c2, d2))
+                t1.start(); t2.start()
+                t1.join(timeout=10.0); t2.join(timeout=10.0)
+                self.assertEqual(sorted(counts.values()), [0, 1], f"With lock ({order}), expected [0, 1] rowcounts, got {counts}")
+                with self.pg_conn.cursor() as cur:
+                    cur.execute("SELECT status FROM ops.scheduler_execution_tickets_v1 WHERE ticket_id = 'tk-pm-race'")
+                    self.assertEqual(cur.fetchone()[0], "success")
+                self.pg_conn.commit()
+            finally:
+                c1.close(); c2.close()
+
+        # LOCK SERIALIZATION + MUTATION PROOF:
+        # While Conn1 holds `ops:premarket_readiness_settle:2026-12-28`, a locked Conn2 calling
+        # `settlePremarketReadinessTickets` MUST block and raise LockNotAvailable (`lock_timeout='150ms'`).
+        # Mutating Conn2 by DROPPING the advisory lock lets Conn2 bypass serialization completely and
+        # immediately settle the ticket while Conn1 still holds the lock -> RED!
         reset_pm()
         c1 = psycopg.connect(self.dsn, autocommit=False)
         c2 = psycopg.connect(self.dsn, autocommit=False)
         try:
-            started = threading.Event()
             with psycopg.RawCursor(c1) as cur1:
                 cur1.execute(lock_to_sql)
                 cur1.execute(lock_adv_sql, ("2026-12-28",))
-                cur1.execute("UPDATE ops.pipeline_stage_runs SET status = 'error' WHERE business_date = '2026-12-28' AND stage = 'premarket_v3:market-health'")
-
-            def try_settle() -> None:
+            # Locked Conn2 blocks on advisory lock -> LockNotAvailable
+            with self.assertRaises(psycopg.errors.LockNotAvailable):
                 with psycopg.RawCursor(c2) as cur2:
-                    cur2.execute(lock_to_sql)
-                    started.set()
+                    cur2.execute("SET LOCAL lock_timeout = '150ms'")
                     cur2.execute(lock_adv_sql, ("2026-12-28",))
                     cur2.execute(settle_pg, ("2026-12-28:premarket-v3", "2026-12-28", "2026-12-28:premarket-v3"))
-                c2.commit()
-
-            t = threading.Thread(target=try_settle)
-            t.start()
-            started.wait(timeout=5.0)
-            time.sleep(0.08)
-            c1.commit()
-            t.join(timeout=10.0)
-            with self.pg_conn.cursor() as cur:
-                cur.execute("SELECT status FROM ops.scheduler_execution_tickets_v1 WHERE ticket_id = 'tk-pm-race'")
-                tk_st = cur.fetchone()[0]
-            self.pg_conn.commit()
-            self.assertEqual(tk_st, "triggered", "With lock, invalidated market-health must block ticket settlement")
-        finally:
-            c1.close(); c2.close()
-
-        # WITH lock: settle first -> ticket settles cleanly before invalidation runs
-        reset_pm()
-        c1 = psycopg.connect(self.dsn, autocommit=False)
-        c2 = psycopg.connect(self.dsn, autocommit=False)
-        try:
-            started = threading.Event()
-            with psycopg.RawCursor(c1) as cur1:
-                cur1.execute(lock_to_sql)
-                cur1.execute(lock_adv_sql, ("2026-12-28",))
-                cur1.execute(settle_pg, ("2026-12-28:premarket-v3", "2026-12-28", "2026-12-28:premarket-v3"))
-
-            def try_invalidate() -> None:
-                with psycopg.RawCursor(c2) as cur2:
-                    cur2.execute(lock_to_sql)
-                    started.set()
-                    cur2.execute(lock_adv_sql, ("2026-12-28",))
-                    cur2.execute("UPDATE ops.pipeline_stage_runs SET status = 'error' WHERE business_date = '2026-12-28' AND stage = 'premarket_v3:market-health'")
-                c2.commit()
-
-            t = threading.Thread(target=try_invalidate)
-            t.start()
-            started.wait(timeout=5.0)
-            time.sleep(0.08)
-            c1.commit()
-            t.join(timeout=10.0)
-            with self.pg_conn.cursor() as cur:
-                cur.execute("SELECT status FROM ops.scheduler_execution_tickets_v1 WHERE ticket_id = 'tk-pm-race'")
-                tk_st = cur.fetchone()[0]
-            self.pg_conn.commit()
-            self.assertEqual(tk_st, "success")
-        finally:
-            c1.close(); c2.close()
-
-        # LIVE MUTATION PROOF: WITHOUT lock, Conn1 updates market-health to 'error' (uncommitted)
-        # while Conn2 runs settle_pg under READ COMMITTED -> Conn2 sees stale 'success' & settles ticket!
-        reset_pm()
-        c1 = psycopg.connect(self.dsn, autocommit=False)
-        c2 = psycopg.connect(self.dsn, autocommit=False)
-        try:
-            with c1.cursor() as cur1:
-                cur1.execute("UPDATE ops.pipeline_stage_runs SET status = 'error' WHERE business_date = '2026-12-28' AND stage = 'premarket_v3:market-health'")
+            c2.rollback()
+            # Mutation proof: dropping advisory lock on Conn2 bypasses Conn1's lock & commits immediately!
             with psycopg.RawCursor(c2) as cur2:
+                cur2.execute("SET LOCAL lock_timeout = '150ms'")
                 cur2.execute(settle_pg, ("2026-12-28:premarket-v3", "2026-12-28", "2026-12-28:premarket-v3"))
-            c1.commit()
+                unlocked_rows = cur2.rowcount
             c2.commit()
-            with self.pg_conn.cursor() as cur:
-                cur.execute("SELECT status FROM ops.scheduler_execution_tickets_v1 WHERE ticket_id = 'tk-pm-race'")
-                tk_st = cur.fetchone()[0]
-                cur.execute("SELECT status FROM ops.pipeline_stage_runs WHERE business_date = '2026-12-28' AND stage = 'premarket_v3:market-health'")
-                hl_st = cur.fetchone()[0]
-            self.pg_conn.commit()
-            self.assertEqual((tk_st, hl_st), ("success", "error"), "Mutation proof: unlocked race settles ticket despite health='error'")
+            c1.rollback()
+            self.assertEqual(unlocked_rows, 1, "Mutation proof: dropping advisory lock bypasses Conn1 serialization")
         finally:
             c1.close(); c2.close()
 
     def test_31_race_strategy_learning_stage_2conn_and_mutation_proof(self) -> None:
-        """Lock Group 5: Cross-table race across `strategy_learning_runs` & `pipeline_stage_runs`
-        on the SAME business_date (`markStrategyLearningRunFinalized` vs post_verify_chain failure
-        AND `resumeRepairedStrategyLearningRun` vs `propagateTerminalFailure`).
-        Tests BOTH orderings + Barrier + lock_timeout + LIVE MUTATION PROOF reproducing split-brain
-        (`learning='success'` + `post_verify_chain='error'`) when advisory lock is removed!"""
+        """Lock Group 5 (CR r1 S1): Cross-table race across `strategy_learning_runs` &
+        `pipeline_stage_runs` on the SAME `business_date` using 100% REAL production PG constants
+        (ZERO hand-written opponents!):
+          - `resumeRepairedStrategyLearningRun` (2-stmt) vs `propagateTerminalFailure`
+            (BOTH orderings `resume_first` / `propagate_first` + `barrier` + live unlocked
+            mutation proof reproducing `(queued, error)` split-brain!)
+          - Lock timeout proof (`LockNotAvailable`)."""
         import psycopg  # type: ignore[import-not-found]
 
         _, lock_to_sql, lock_adv_sql = LOCKS["strategy_learning_stage"]
-        fin_pg = CATALOG["ops:write:c03537e84af6e1ec"].pg_sql
         prop_pg = CATALOG["ops:write:f1714bdf0ba51206"].pg_sql
         res1_pg = CATALOG["ops:write:1951db278888c7b0"].pg_sql
         res2_pg = CATALOG["ops:write:2e632a41793bb8fb"].pg_sql
 
-        def reset_fin_race() -> None:
-            with self.pg_conn.cursor() as cur:
-                cur.execute("DELETE FROM ops.strategy_learning_runs WHERE business_date = '2026-12-29'")
-                cur.execute("DELETE FROM ops.pipeline_stage_runs WHERE business_date = '2026-12-29'")
-                cur.execute(
-                    "INSERT INTO ops.strategy_learning_runs "
-                    "(business_date, canonical_run_id, producer_run_id, status, expected_candidates, processed_candidates, "
-                    " strategy_count, expected_decision_rows, persisted_decision_rows, lease_owner, lease_expires_at, "
-                    " production_authority_intent, policy_closure_status, updated_at) VALUES "
-                    "('2026-12-29', 'run-race-sl', 'prod-race-sl', 'running', 2, 2, 1, 2, 2, 'own-sl', '2099-01-01 00:00:00', 1, 'materialized', '2026-12-29 01:00:00')"
-                )
-                cur.execute(
-                    "INSERT INTO ops.pipeline_stage_runs (business_date, stage, canonical_run_id, status, lease_owner, updated_at) VALUES "
-                    "('2026-12-29', 'post_verify_chain', 'run-race-sl', 'waiting', NULL, '2026-12-29 01:00:00')"
-                )
-            self.pg_conn.commit()
-
-        # WITH lock: failure first -> markFinalized MUST return 0 rows (NEVER split-brain!)
-        reset_fin_race()
-        c1 = psycopg.connect(self.dsn, autocommit=False)
-        c2 = psycopg.connect(self.dsn, autocommit=False)
-        try:
-            started = threading.Event()
-            fin_rows: list[int] = []
-            with psycopg.RawCursor(c1) as cur1:
-                cur1.execute(lock_to_sql)
-                cur1.execute(lock_adv_sql, ("2026-12-29",))
-                cur1.execute("UPDATE ops.pipeline_stage_runs SET status = 'error' WHERE business_date = '2026-12-29' AND stage = 'post_verify_chain'")
-
-            def try_finalize() -> None:
-                with psycopg.RawCursor(c2) as cur2:
-                    cur2.execute(lock_to_sql)
-                    started.set()
-                    cur2.execute(lock_adv_sql, ("2026-12-29",))
-                    cur2.execute(fin_pg, ("2026-12-29", "run-race-sl", "own-sl"))
-                    fin_rows.append(len(cur2.fetchall()))
-                c2.commit()
-
-            t = threading.Thread(target=try_finalize)
-            t.start()
-            started.wait(timeout=5.0)
-            time.sleep(0.08)
-            c1.commit()
-            t.join(timeout=10.0)
-            self.assertEqual(fin_rows, [0], "With lock, post_verify='error' MUST block markStrategyLearningRunFinalized")
-        finally:
-            c1.close(); c2.close()
-
-        # LIVE MUTATION PROOF: WITHOUT advisory lock, Conn1 marks post_verify_chain='error' (uncommitted)
-        # while Conn2 runs markStrategyLearningRunFinalized -> BOTH commit -> SPLIT-BRAIN (success + error)!
-        reset_fin_race()
-        c1 = psycopg.connect(self.dsn, autocommit=False)
-        c2 = psycopg.connect(self.dsn, autocommit=False)
-        try:
-            with c1.cursor() as cur1:
-                cur1.execute("UPDATE ops.pipeline_stage_runs SET status = 'error' WHERE business_date = '2026-12-29' AND stage = 'post_verify_chain'")
-            with psycopg.RawCursor(c2) as cur2:
-                cur2.execute(fin_pg, ("2026-12-29", "run-race-sl", "own-sl"))
-                fin_count = len(cur2.fetchall())
-            c1.commit()
-            c2.commit()
-            with self.pg_conn.cursor() as cur:
-                cur.execute("SELECT status FROM ops.strategy_learning_runs WHERE business_date = '2026-12-29'")
-                sl_st = cur.fetchone()[0]
-                cur.execute("SELECT status FROM ops.pipeline_stage_runs WHERE business_date = '2026-12-29' AND stage = 'post_verify_chain'")
-                pv_st = cur.fetchone()[0]
-            self.pg_conn.commit()
-            self.assertEqual(fin_count, 1)
-            self.assertEqual((sl_st, pv_st), ("success", "error"), "Mutation proof: unlocked READ COMMITTED causes split-brain!")
-        finally:
-            c1.close(); c2.close()
-
-        # Race 2 (WITH lock, BOTH orderings): resumeRepaired (2-stmt) vs propagateTerminalFailure
-        for order in ("resume_first", "propagate_first"):
+        def reset_resume_vs_prop() -> None:
             with self.pg_conn.cursor() as cur:
                 cur.execute("DELETE FROM ops.strategy_learning_runs WHERE business_date = '2026-12-29'")
                 cur.execute("DELETE FROM ops.pipeline_stage_runs WHERE business_date = '2026-12-29'")
@@ -2126,44 +2227,72 @@ class TestP3OpsB2ParityAndConcurrencyLive(unittest.TestCase):
                     "('2026-12-29', 'pipeline_execution', 'run-r2', 'success', NULL, '2026-12-29 00:30:00')"
                 )
             self.pg_conn.commit()
+
+        # WITH lock (resume_first, propagate_first, barrier): BOTH real production writers serialize cleanly
+        for order in ("resume_first", "propagate_first", "barrier"):
+            reset_resume_vs_prop()
             c1 = psycopg.connect(self.dsn, autocommit=False)
             c2 = psycopg.connect(self.dsn, autocommit=False)
             try:
-                started = threading.Event()
-                if order == "resume_first":
-                    with psycopg.RawCursor(c1) as cur1:
-                        cur1.execute(lock_to_sql)
-                        cur1.execute(lock_adv_sql, ("2026-12-29",))
-                        cur1.execute(res1_pg, ("explicit_repair_resume:x", None, None, None, "2026-12-29", "run-r2", "prod-r2"))
-                        cur1.execute(res2_pg, ("2026-12-29", "run-r2", "explicit_repair_resume:x"))
+                if order == "barrier":
+                    bar = threading.Barrier(2)
 
-                    def run_prop() -> None:
-                        with psycopg.RawCursor(c2) as cur2:
-                            cur2.execute(lock_to_sql)
-                            started.set()
-                            cur2.execute(lock_adv_sql, ("2026-12-29",))
-                            cur2.execute(prop_pg, ("2026-12-29", "2026-12-29", "run-r2"))
+                    def w_res() -> None:
+                        with psycopg.RawCursor(c1) as cur:
+                            cur.execute(lock_to_sql)
+                            bar.wait(timeout=5.0)
+                            cur.execute(lock_adv_sql, ("2026-12-29",))
+                            cur.execute(res1_pg, ("explicit_repair_resume:bar", None, None, None, "2026-12-29", "run-r2", "prod-r2"))
+                            cur.execute(res2_pg, ("2026-12-29", "run-r2", "explicit_repair_resume:bar"))
+                        c1.commit()
+
+                    def w_prop() -> None:
+                        with psycopg.RawCursor(c2) as cur:
+                            cur.execute(lock_to_sql)
+                            bar.wait(timeout=5.0)
+                            cur.execute(lock_adv_sql, ("2026-12-29",))
+                            cur.execute(prop_pg, ("2026-12-29", "2026-12-29", "run-r2"))
                         c2.commit()
 
-                    t = threading.Thread(target=run_prop)
-                    t.start(); started.wait(timeout=5.0); time.sleep(0.08); c1.commit(); t.join(timeout=10.0)
+                    t1 = threading.Thread(target=w_res)
+                    t2 = threading.Thread(target=w_prop)
+                    t1.start(); t2.start(); t1.join(timeout=10.0); t2.join(timeout=10.0)
                 else:
-                    with psycopg.RawCursor(c1) as cur1:
-                        cur1.execute(lock_to_sql)
-                        cur1.execute(lock_adv_sql, ("2026-12-29",))
-                        cur1.execute(prop_pg, ("2026-12-29", "2026-12-29", "run-r2"))
+                    started = threading.Event()
+                    if order == "resume_first":
+                        with psycopg.RawCursor(c1) as cur1:
+                            cur1.execute(lock_to_sql)
+                            cur1.execute(lock_adv_sql, ("2026-12-29",))
+                            cur1.execute(res1_pg, ("explicit_repair_resume:x", None, None, None, "2026-12-29", "run-r2", "prod-r2"))
+                            cur1.execute(res2_pg, ("2026-12-29", "run-r2", "explicit_repair_resume:x"))
 
-                    def run_res() -> None:
-                        with psycopg.RawCursor(c2) as cur2:
-                            cur2.execute(lock_to_sql)
-                            started.set()
-                            cur2.execute(lock_adv_sql, ("2026-12-29",))
-                            cur2.execute(res1_pg, ("explicit_repair_resume:y", None, None, None, "2026-12-29", "run-r2", "prod-r2"))
-                            cur2.execute(res2_pg, ("2026-12-29", "run-r2", "explicit_repair_resume:y"))
-                        c2.commit()
+                        def run_prop() -> None:
+                            with psycopg.RawCursor(c2) as cur2:
+                                cur2.execute(lock_to_sql)
+                                started.set()
+                                cur2.execute(lock_adv_sql, ("2026-12-29",))
+                                cur2.execute(prop_pg, ("2026-12-29", "2026-12-29", "run-r2"))
+                            c2.commit()
 
-                    t = threading.Thread(target=run_res)
-                    t.start(); started.wait(timeout=5.0); time.sleep(0.08); c1.commit(); t.join(timeout=10.0)
+                        t = threading.Thread(target=run_prop)
+                        t.start(); started.wait(timeout=5.0); time.sleep(0.08); c1.commit(); t.join(timeout=10.0)
+                    else:
+                        with psycopg.RawCursor(c1) as cur1:
+                            cur1.execute(lock_to_sql)
+                            cur1.execute(lock_adv_sql, ("2026-12-29",))
+                            cur1.execute(prop_pg, ("2026-12-29", "2026-12-29", "run-r2"))
+
+                        def run_res() -> None:
+                            with psycopg.RawCursor(c2) as cur2:
+                                cur2.execute(lock_to_sql)
+                                started.set()
+                                cur2.execute(lock_adv_sql, ("2026-12-29",))
+                                cur2.execute(res1_pg, ("explicit_repair_resume:y", None, None, None, "2026-12-29", "run-r2", "prod-r2"))
+                                cur2.execute(res2_pg, ("2026-12-29", "run-r2", "explicit_repair_resume:y"))
+                            c2.commit()
+
+                        t = threading.Thread(target=run_res)
+                        t.start(); started.wait(timeout=5.0); time.sleep(0.08); c1.commit(); t.join(timeout=10.0)
 
                 with self.pg_conn.cursor() as cur:
                     cur.execute("SELECT status FROM ops.strategy_learning_runs WHERE business_date = '2026-12-29'")
@@ -2171,10 +2300,248 @@ class TestP3OpsB2ParityAndConcurrencyLive(unittest.TestCase):
                     cur.execute("SELECT status FROM ops.pipeline_stage_runs WHERE business_date = '2026-12-29' AND stage = 'post_verify_chain'")
                     pv_st = cur.fetchone()[0]
                 self.pg_conn.commit()
-                # Both orderings must land in a consistent pair (queued, waiting) — NEVER (queued, error)!
+                # All orderings must land in a consistent pair (queued, waiting) — NEVER (queued, error)!
                 self.assertEqual((sl_st, pv_st), ("queued", "waiting"), f"Split-brain detected under {order}: {(sl_st, pv_st)}")
             finally:
                 c1.close(); c2.close()
+
+        # LIVE MUTATION PROOF: WITHOUT advisory lock, Conn1 runs real `res1_pg` (learning='queued',
+        # uncommitted) while Conn2 runs real `prop_pg` (sees stale learning='error' under PG READ
+        # COMMITTED -> marks post_verify_chain='error'!). Both commit -> SPLIT-BRAIN `(queued, error)`!
+        reset_resume_vs_prop()
+        c1 = psycopg.connect(self.dsn, autocommit=False)
+        c2 = psycopg.connect(self.dsn, autocommit=False)
+        try:
+            with psycopg.RawCursor(c1) as cur1:
+                cur1.execute(res1_pg, ("explicit_repair_resume:race", None, None, None, "2026-12-29", "run-r2", "prod-r2"))
+            with psycopg.RawCursor(c2) as cur2:
+                cur2.execute(prop_pg, ("2026-12-29", "2026-12-29", "run-r2"))
+                prop_rows = cur2.fetchall()
+            c1.commit()
+            c2.commit()
+            with self.pg_conn.cursor() as cur:
+                cur.execute("SELECT status FROM ops.strategy_learning_runs WHERE business_date = '2026-12-29'")
+                sl_st = cur.fetchone()[0]
+                cur.execute("SELECT status FROM ops.pipeline_stage_runs WHERE business_date = '2026-12-29' AND stage = 'post_verify_chain'")
+                pv_st = cur.fetchone()[0]
+            self.pg_conn.commit()
+            self.assertEqual(len(prop_rows), 1)
+            self.assertEqual((sl_st, pv_st), ("queued", "error"), "Mutation proof: unlocked real res1_pg vs prop_pg causes (queued, error) split-brain!")
+        finally:
+            c1.close(); c2.close()
+
+        # Lock timeout proof (SPEC #4)
+        c1 = psycopg.connect(self.dsn, autocommit=False)
+        c2 = psycopg.connect(self.dsn, autocommit=False)
+        try:
+            with psycopg.RawCursor(c1) as cur1:
+                cur1.execute(lock_to_sql)
+                cur1.execute(lock_adv_sql, ("2026-12-29",))
+            with self.assertRaises(psycopg.errors.LockNotAvailable):
+                with psycopg.RawCursor(c2) as cur2:
+                    cur2.execute("SET LOCAL lock_timeout = '150ms'")
+                    cur2.execute(lock_adv_sql, ("2026-12-29",))
+            c2.rollback()
+            c1.rollback()
+        finally:
+            c1.close(); c2.close()
+
+    def test_32_race_f2_reclaim_vs_pipeline_stage_lease_transition_2conn(self) -> None:
+        """CR r1 F2 mandatory cross-PR 2-connection race test:
+        Pits `strategyLearningRunState.ts` `reclaimStrategyLearningFinalizedLease` (`ops:write:c28472db191701fb`)
+        against `pipelineStageLease.ts`'s REAL production PG constant `enqueueAuthorizedTransitionPostVerify`
+        (`ops:write:ce5d773bd5ae4aee`, PR #904) sharing `ops:strategy_learning_stage:<business_date>`.
+
+        Scenario (run-A finalized lease expired; run-B takes over `post_verify_chain`):
+          1. Verifies lock constants in both files are byte-for-byte identical.
+          2. BOTH locked (`reclaim_first`, `transition_first`, `barrier`): EXACTLY ONE wins (`1 + 0 = 1`),
+             matching D1 serial execution — NEVER `stage='run-B'` + live `learning lease='run-A'`.
+          3. Mutation proof A (drop `pipelineStageLease` lock, keep `strategyLearningRunState` lock):
+             BOTH win (`1 + 1 = 2`) -> split-brain (`stage='run-B'` + live `learning lease='run-A'`) -> RED!
+          4. Mutation proof B (drop `strategyLearningRunState` lock, keep `pipelineStageLease` lock):
+             BOTH win (`1 + 1 = 2`) -> split-brain (`stage='run-B'` + live `learning lease='run-A'`) -> RED!"""
+        import psycopg  # type: ignore[import-not-found]
+
+        _, sl_lock_to, sl_lock_adv = LOCKS["strategy_learning_stage"]
+        psl_lock_to, psl_lock_adv, transition_pg = _load_pipeline_stage_lease_f2_pg_sql()
+        reclaim_pg = CATALOG["ops:write:c28472db191701fb"].pg_sql
+
+        # 1. Exact lock parity across both production modules
+        self.assertEqual(psl_lock_to, sl_lock_to)
+        self.assertEqual(psl_lock_adv, sl_lock_adv)
+
+        bdate = "2026-12-30"
+        reclaim_params = ("+900 seconds", bdate, "run-A", "own-A")
+        transition_params = (
+            "run-B", bdate, "post_verify_chain",
+            bdate, "verify_v2", "run-B",
+            "success", "success",
+            None, None,
+            None, None,
+            "run-B", "run-B", "run-B",
+        )
+
+        def reset_f2_state() -> None:
+            with self.pg_conn.cursor() as cur:
+                cur.execute("DELETE FROM ops.strategy_learning_runs WHERE business_date = %s", (bdate,))
+                cur.execute("DELETE FROM ops.pipeline_stage_runs WHERE business_date = %s", (bdate,))
+                cur.execute(
+                    "INSERT INTO ops.strategy_learning_runs "
+                    "(business_date, canonical_run_id, producer_run_id, status, expected_candidates, processed_candidates, "
+                    " strategy_count, expected_decision_rows, persisted_decision_rows, lease_owner, lease_expires_at, "
+                    " production_authority_intent, policy_closure_status, completed_at, policy_closure_completed_at, updated_at) VALUES "
+                    "(%s, 'run-A', 'prod-A', 'success', 2, 2, 1, 2, 2, 'own-A', '2020-01-01 00:00:00', "
+                    " 1, 'materialized', '2026-12-30 01:00:00', '2026-12-30 01:00:00', '2026-12-30 01:00:00')",
+                    (bdate,),
+                )
+                cur.execute(
+                    "INSERT INTO ops.pipeline_stage_runs (business_date, stage, canonical_run_id, status, lease_owner, updated_at) VALUES "
+                    "(%s, 'post_verify_chain', 'run-A', 'waiting', NULL, '2026-12-30 01:00:00'), "
+                    "(%s, 'verify_v2', 'run-B', 'success', NULL, '2026-12-30 01:05:00')",
+                    (bdate, bdate),
+                )
+            self.pg_conn.commit()
+
+        def read_f2_state() -> tuple[str, str, bool]:
+            with self.pg_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT canonical_run_id FROM ops.pipeline_stage_runs WHERE business_date = %s AND stage = 'post_verify_chain'",
+                    (bdate,),
+                )
+                stage_run = cur.fetchone()[0]
+                cur.execute(
+                    "SELECT canonical_run_id, (lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) "
+                    "FROM ops.strategy_learning_runs WHERE business_date = %s",
+                    (bdate,),
+                )
+                lr_run, lr_live = cur.fetchone()
+            self.pg_conn.commit()
+            return stage_run, lr_run, bool(lr_live)
+
+        # 2. WITH BOTH LOCKS: reclaim_first, transition_first, and simultaneous barrier
+        for order in ("reclaim_first", "transition_first", "barrier"):
+            reset_f2_state()
+            c1 = psycopg.connect(self.dsn, autocommit=False)
+            c2 = psycopg.connect(self.dsn, autocommit=False)
+            try:
+                counts: dict[str, int] = {}
+                if order == "barrier":
+                    bar = threading.Barrier(2)
+
+                    def w_reclaim() -> None:
+                        with psycopg.RawCursor(c1) as cur:
+                            cur.execute(sl_lock_to)
+                            bar.wait(timeout=5.0)
+                            cur.execute(sl_lock_adv, (bdate,))
+                            cur.execute(reclaim_pg, reclaim_params)
+                            counts["reclaim"] = len(cur.fetchall())
+                        c1.commit()
+
+                    def w_transition() -> None:
+                        with psycopg.RawCursor(c2) as cur:
+                            cur.execute(psl_lock_to)
+                            bar.wait(timeout=5.0)
+                            cur.execute(psl_lock_adv, (bdate,))
+                            cur.execute(transition_pg, transition_params)
+                            counts["transition"] = len(cur.fetchall())
+                        c2.commit()
+
+                    t1 = threading.Thread(target=w_reclaim)
+                    t2 = threading.Thread(target=w_transition)
+                    t1.start(); t2.start(); t1.join(timeout=10.0); t2.join(timeout=10.0)
+                elif order == "reclaim_first":
+                    started = threading.Event()
+                    with psycopg.RawCursor(c1) as cur1:
+                        cur1.execute(sl_lock_to)
+                        cur1.execute(sl_lock_adv, (bdate,))
+                        cur1.execute(reclaim_pg, reclaim_params)
+                        counts["reclaim"] = len(cur1.fetchall())
+
+                    def w_transition2() -> None:
+                        with psycopg.RawCursor(c2) as cur2:
+                            cur2.execute(psl_lock_to)
+                            started.set()
+                            cur2.execute(psl_lock_adv, (bdate,))
+                            cur2.execute(transition_pg, transition_params)
+                            counts["transition"] = len(cur2.fetchall())
+                        c2.commit()
+
+                    t = threading.Thread(target=w_transition2)
+                    t.start(); started.wait(timeout=5.0); time.sleep(0.08); c1.commit(); t.join(timeout=10.0)
+                    self.assertEqual((counts["reclaim"], counts["transition"]), (1, 0))
+                else:
+                    started = threading.Event()
+                    with psycopg.RawCursor(c1) as cur1:
+                        cur1.execute(psl_lock_to)
+                        cur1.execute(psl_lock_adv, (bdate,))
+                        cur1.execute(transition_pg, transition_params)
+                        counts["transition"] = len(cur1.fetchall())
+
+                    def w_reclaim2() -> None:
+                        with psycopg.RawCursor(c2) as cur2:
+                            cur2.execute(sl_lock_to)
+                            started.set()
+                            cur2.execute(sl_lock_adv, (bdate,))
+                            cur2.execute(reclaim_pg, reclaim_params)
+                            counts["reclaim"] = len(cur2.fetchall())
+                        c2.commit()
+
+                    t = threading.Thread(target=w_reclaim2)
+                    t.start(); started.wait(timeout=5.0); time.sleep(0.08); c1.commit(); t.join(timeout=10.0)
+                    self.assertEqual((counts["reclaim"], counts["transition"]), (0, 1))
+
+                self.assertEqual(counts["reclaim"] + counts["transition"], 1, f"Both locked ({order}) MUST serialize to 1 winner: {counts}")
+                stage_run, lr_run, lr_live = read_f2_state()
+                self.assertFalse(
+                    stage_run == "run-B" and lr_run == "run-A" and lr_live,
+                    f"Split-brain detected under {order}: stage={stage_run}, learning={lr_run}, live={lr_live}",
+                )
+            finally:
+                c1.close(); c2.close()
+
+        # 3. MUTATION PROOF A: Drop `pipelineStageLease`'s lock (only `strategyLearningRunState` locks)
+        # -> BOTH succeed -> SPLIT-BRAIN (`stage='run-B'`, live `learning lease='run-A'`) -> RED!
+        reset_f2_state()
+        c1 = psycopg.connect(self.dsn, autocommit=False)
+        c2 = psycopg.connect(self.dsn, autocommit=False)
+        try:
+            with psycopg.RawCursor(c1) as cur1:
+                cur1.execute(sl_lock_to)
+                cur1.execute(sl_lock_adv, (bdate,))
+                cur1.execute(reclaim_pg, reclaim_params)
+                r_cnt = len(cur1.fetchall())
+            with psycopg.RawCursor(c2) as cur2:
+                # MUTATION: pipelineStageLease omits advisory lock!
+                cur2.execute(transition_pg, transition_params)
+                t_cnt = len(cur2.fetchall())
+            c1.commit(); c2.commit()
+            stage_run, lr_run, lr_live = read_f2_state()
+            self.assertEqual((r_cnt, t_cnt), (1, 1), "Mutation A: dropping pipelineStageLease lock must allow double-win")
+            self.assertEqual((stage_run, lr_run, lr_live), ("run-B", "run-A", True), "Mutation A must reproduce F2 split-brain")
+        finally:
+            c1.close(); c2.close()
+
+        # 4. MUTATION PROOF B: Drop `strategyLearningRunState`'s lock (only `pipelineStageLease` locks)
+        # -> BOTH succeed -> SPLIT-BRAIN (`stage='run-B'`, live `learning lease='run-A'`) -> RED!
+        reset_f2_state()
+        c1 = psycopg.connect(self.dsn, autocommit=False)
+        c2 = psycopg.connect(self.dsn, autocommit=False)
+        try:
+            with psycopg.RawCursor(c1) as cur1:
+                cur1.execute(psl_lock_to)
+                cur1.execute(psl_lock_adv, (bdate,))
+                cur1.execute(transition_pg, transition_params)
+                t_cnt = len(cur1.fetchall())
+            with psycopg.RawCursor(c2) as cur2:
+                # MUTATION: strategyLearningRunState omits advisory lock!
+                cur2.execute(reclaim_pg, reclaim_params)
+                r_cnt = len(cur2.fetchall())
+            c1.commit(); c2.commit()
+            stage_run, lr_run, lr_live = read_f2_state()
+            self.assertEqual((r_cnt, t_cnt), (1, 1), "Mutation B: dropping strategyLearningRunState lock must allow double-win")
+            self.assertEqual((stage_run, lr_run, lr_live), ("run-B", "run-A", True), "Mutation B must reproduce F2 split-brain")
+        finally:
+            c1.close(); c2.close()
 
     # ── 99. Coverage & SHA-256 Lockfile Ratchet ──────────────────────────────
     def test_99_100_percent_cases_executed_and_sha_lockfile_verified(self) -> None:

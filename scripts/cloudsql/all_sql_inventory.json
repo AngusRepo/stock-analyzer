@@ -50177,7 +50177,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): paired in the same transaction with recomputeArtifactHardRefCount under standalone per-artifact_id pg_advisory_xact_lock so concurrent reference release/retain operations cannot drift run_artifacts.hard_ref_count."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 S2): paired in the same transaction with recomputeArtifactHardRefCount under standalone per-artifact_id pg_advisory_xact_lock (`ops:artifact_hard_ref:<artifact_id>`) so concurrent reference release/retain operations cannot drift run_artifacts.hard_ref_count. Shared lock roster: allocatorEvFeatureArchive.ts (956-b2), artifactLifecycle.ts:93-134,389-421 (956-ng), and artifactExpiry.ts:47-67 (956-ng)."
     },
     {
       "statement_key": "ops:write:c2fcd45071c0287d",
@@ -50200,7 +50200,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): recomputes run_artifacts.hard_ref_count from cross-table COUNT(*) on artifact_hard_references; serialized via standalone per-artifact_id pg_advisory_xact_lock with 5s lock_timeout."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 S2): recomputes run_artifacts.hard_ref_count from cross-table COUNT(*) on artifact_hard_references; serialized via standalone per-artifact_id pg_advisory_xact_lock (`ops:artifact_hard_ref:<artifact_id>`) with 5s lock_timeout. Shared lock roster: allocatorEvFeatureArchive.ts (956-b2), artifactLifecycle.ts:93-134,389-421 (956-ng), and artifactExpiry.ts:47-67 (956-ng)."
     },
     {
       "statement_key": "ops:read:029f9adfd3546ff4",
@@ -61201,7 +61201,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): adoptStrategyLearningPostVerifyAuthority inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): adoptStrategyLearningPostVerifyAuthority inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) with all 8 strategyLearningRunState.ts writes AND pipelineStageLease.ts's 5 post_verify_chain writes (PR #904)."
     },
     {
       "statement_key": "ops:write:34c80c76660ab5fc",
@@ -61291,7 +61291,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): closeStrategyLearningPostVerifyStage inspects strategy_learning_runs, pipeline_stage_runs upstream count, and scheduler_execution_tickets_v1; shares per-business_date pg_advisory_xact_lock."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): closeStrategyLearningPostVerifyStage inspects strategy_learning_runs, pipeline_stage_runs upstream count, and scheduler_execution_tickets_v1; shares per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) with all 8 strategyLearningRunState.ts writes AND pipelineStageLease.ts's 5 post_verify_chain writes (PR #904)."
     },
     {
       "statement_key": "ops:write:5ae5ce84709e213b",
@@ -61468,7 +61468,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): markStrategyLearningRunFinalized inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock so finalization cannot race with terminal failure propagation."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): markStrategyLearningRunFinalized inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) across all 8 strategyLearningRunState.ts writes AND pipelineStageLease.ts's 5 post_verify_chain writes (PR #904)."
     },
     {
       "statement_key": "ops:read:1f7277cef402583f",
@@ -61535,7 +61535,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): cross-table EXISTS/subquery across strategy_learning_runs and pipeline_stage_runs; shares per-business_date pg_advisory_xact_lock with all strategyLearningRunState cross-table writers."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): cross-table EXISTS/subquery across strategy_learning_runs and pipeline_stage_runs; shares per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) across all 8 strategyLearningRunState.ts writes AND pipelineStageLease.ts's 5 post_verify_chain writes (enqueueInsertPostVerify, enqueueAdoptPostVerify, enqueueSupersedePostVerify, enqueueAuthorizedInsertPostVerify, enqueueAuthorizedTransitionPostVerify in PR #904)."
     },
     {
       "statement_key": "ops:write:c28472db191701fb",
@@ -61558,7 +61558,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): reclaimStrategyLearningFinalizedLease inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): reclaimStrategyLearningFinalizedLease inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) with all 8 strategyLearningRunState.ts writes AND pipelineStageLease.ts's 5 post_verify_chain writes (enqueueInsertPostVerify, enqueueAdoptPostVerify, enqueueSupersedePostVerify, enqueueAuthorizedInsertPostVerify, enqueueAuthorizedTransitionPostVerify in PR #904) to prevent stage/lease split-brain."
     },
     {
       "statement_key": "ops:write:070498e61eff35d3",
@@ -61603,7 +61603,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): releaseStrategyLearningFinalizedLease inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): releaseStrategyLearningFinalizedLease inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) with all 8 strategyLearningRunState.ts writes AND pipelineStageLease.ts's 5 post_verify_chain writes (PR #904)."
     },
     {
       "statement_key": "ops:write:19f7164a93bd7354",
@@ -61648,7 +61648,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): resumeRepairedStrategyLearningRun stmt 1 inspects pipeline_stage_runs (post_verify_chain + pipeline_execution); shares per-business_date pg_advisory_xact_lock to prevent split-brain with propagateTerminalFailure."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): resumeRepairedStrategyLearningRun stmt 1 inspects pipeline_stage_runs (post_verify_chain + pipeline_execution); shares per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) across all 8 strategyLearningRunState.ts writes AND pipelineStageLease.ts's 5 post_verify_chain writes (PR #904)."
     },
     {
       "statement_key": "ops:write:2e632a41793bb8fb",
@@ -61671,7 +61671,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
-      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4): resumeRepairedStrategyLearningRun stmt 2 inspects strategy_learning_runs; runs in same locked transaction as stmt 1 under per-business_date pg_advisory_xact_lock."
+      "lock_rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): resumeRepairedStrategyLearningRun stmt 2 inspects strategy_learning_runs; runs in same locked transaction as stmt 1 under per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) shared with pipelineStageLease.ts's 5 post_verify_chain writes (PR #904)."
     },
     {
       "statement_key": "ops:write:8ef28618be5e87a3",

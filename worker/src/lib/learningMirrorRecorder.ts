@@ -3332,8 +3332,14 @@ export function createAtomicReadOnlyDetectionD1(
   }
 }
 
-// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
-// `octet_length(p.payload_text)` matches SQLite `LENGTH(CAST(p.payload_text AS BLOB))` UTF-8 byte count.
+// Card #956 (P3 ops 956-b2, CR r1 S4): Additive PG-native SQL constants (D1 runtime untouched).
+// - `octet_length(p.payload_text)` matches SQLite `LENGTH(CAST(p.payload_text AS BLOB))` UTF-8 byte count.
+// - PG `last_row_id` contract: `extractD1Meta()` in this module preserves `result.meta.last_row_id`
+//   on D1 writes; when wiring PG execution, any INSERT whose caller consumes `meta.last_row_id`
+//   MUST include `RETURNING id` in its PG SQL (PostgreSQL does not expose `last_row_id` implicitly).
+//   None of this module's own 4 `ops.pg_mirror_outbox_*` writes have an autoincrement `id` column
+//   or read `last_row_id` (they key on TEXT `flush_id` / `(flush_id, part_no)`), and no other
+//   INSERT in `956-b2` reads `meta.last_row_id` / `cursor.lastrowid`.
 export const LEARNING_MIRROR_RECORDER_PG_SQL = {
   estimateGlobalPendingOutboxBytes: {
     statementKey: 'ops:read:678d510f1bb37108',

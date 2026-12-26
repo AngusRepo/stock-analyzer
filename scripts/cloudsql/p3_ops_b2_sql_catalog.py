@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Card #956 (P3 `ops` Batch 2 — `956-b2`): Single-source, stdlib-only loader for ALL 97
-Batch 2 inventory SQL statements across 26 `identity=reuse` files (6 Python + 20 TypeScript)
-plus 1 unindexed explicit-producer branch in `strategyLearningRunState.ts` (98 statements,
-105 branch/arity cases total).
+"""Card #956 (P3 `ops` Batch 2 — `956-b2`): Single-source, stdlib-only loader for ALL 95
+real D1/Cloud SQL Batch 2 inventory SQL statements across 25 D1-backed files (plus 2
+explicitly exempted local ephemeral temp-dir `sqlite3` PRAGMA statements in
+`retention_history_keys.py` = 97/97 inventory statements across 26 `identity=reuse` files),
+plus 1 unindexed explicit-producer branch in `strategyLearningRunState.ts` (96 PG-translated
+statements, 103 branch/arity cases total).
 
 Extracts BOTH sides directly from the live production `.py` and `.ts` source files (ZERO
 hand-copied SQL fragments in tests):
@@ -183,6 +185,62 @@ def _extract_ts_pg_sql_entries(rel_path: str, text: str) -> list[tuple[str, str,
             for ref in set(re.findall(r"\$\{([A-Z0-9_]+)\}", pg_sql)):
                 pg_sql = pg_sql.replace(f"${{{ref}}}", _extract_ts_const_str(text, ref))
             out.append((export_const, entry_name, stmt_key, variant, pg_sql))
+    return out
+
+
+@dataclass(frozen=True)
+class OpsB2ExemptSql:
+    statement_key: str
+    file: str
+    export_const: str
+    entry_name: str
+    exemption: str
+    reason: str
+
+
+def load_ops_b2_exempt_sql(repo_root: Path = REPO_ROOT) -> dict[str, OpsB2ExemptSql]:
+    """Extract explicitly exempted local-only SQLite statements (CR r1 S3: zero fake PG SQL)."""
+    out: dict[str, OpsB2ExemptSql] = {}
+    for rel in OPS_B2_FILES:
+        if not rel.endswith(".py"):
+            continue
+        txt = (repo_root / rel).read_text(encoding="utf-8-sig")
+        tree = ast.parse(txt, filename=rel)
+        for stmt in tree.body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == "LOCAL_SQLITE_EXEMPT_SQL"
+                and isinstance(stmt.value, ast.Dict)
+            ):
+                for k_node, v_node in zip(stmt.value.keys, stmt.value.values):
+                    if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
+                        continue
+                    if not isinstance(v_node, ast.Dict):
+                        continue
+                    entry: dict[str, str] = {}
+                    for ek, ev in zip(v_node.keys, v_node.values):
+                        if (
+                            isinstance(ek, ast.Constant)
+                            and isinstance(ek.value, str)
+                            and isinstance(ev, ast.Constant)
+                            and isinstance(ev.value, str)
+                        ):
+                            entry[ek.value] = ev.value
+                    if "pg_sql" in entry:
+                        raise ValueError(
+                            f"Exempt local SQLite entry `{k_node.value}` in `{rel}` MUST NOT define fake pg_sql"
+                        )
+                    stmt_key = entry["statement_key"]
+                    out[stmt_key] = OpsB2ExemptSql(
+                        statement_key=stmt_key,
+                        file=rel,
+                        export_const="LOCAL_SQLITE_EXEMPT_SQL",
+                        entry_name=k_node.value,
+                        exemption=entry["exemption"],
+                        reason=entry["reason"],
+                    )
     return out
 
 
@@ -595,8 +653,9 @@ def _resolve_d1_template(
 
 
 def load_all_ops_b2_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, OpsB2DualSql]:
-    """Load all 105 `(d1_sql, pg_sql)` cases (97 inventory keys + 1 extra statement) across
-    all 26 `956-b2` files directly from production source."""
+    """Load all 103 `(d1_sql, pg_sql)` cases (95 real D1/Cloud SQL inventory keys + 1 extra
+    statement; excludes the 2 explicitly exempted local temp-dir SQLite PRAGMAs in
+    `retention_history_keys.py`) directly from production source."""
     tables_by_domain, domains_by_table = inv_mod.load_all_domain_tables(repo_root)
 
     d1_by_file: dict[str, dict[str, tuple[str, str, str]]] = {}
@@ -647,6 +706,7 @@ def load_all_ops_b2_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, OpsB2Dual
 
 if __name__ == "__main__":
     cat = load_all_ops_b2_dual_sql(REPO_ROOT)
+    exempt = load_ops_b2_exempt_sql(REPO_ROOT)
     locks = load_ops_b2_lock_sql(REPO_ROOT)
     inv_keys = {s.statement_key for s in cat.values() if not s.statement_key.startswith("extra:")}
     extra_keys = {s.statement_key for s in cat.values() if s.statement_key.startswith("extra:")}
@@ -655,7 +715,8 @@ if __name__ == "__main__":
             {
                 "files": len(OPS_B2_FILES),
                 "cases": len(cat),
-                "inventory_statement_keys": len(inv_keys),
+                "inventory_verified_statement_keys": len(inv_keys),
+                "inventory_exempt_local_sqlite_keys": len(exempt),
                 "extra_statement_keys": len(extra_keys),
                 "locks": sorted(locks.keys()),
             },

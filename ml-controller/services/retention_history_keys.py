@@ -43,17 +43,20 @@ def history_keys():
         yield remember
 
 
-# Card #956 (P3 ops 956-b2): Local ephemeral temp-dir sqlite3 spill scratchpad (`keys.sqlite`).
-# Never queries D1 or Cloud SQL; recorded here as explicit local-only no-ops for 100% b2 catalog coverage.
-PG_RETENTION_HISTORY_KEYS_SQL = {
+# Card #956 (P3 ops 956-b2, CR r1 S3): Explicit local-SQLite-only exemption.
+# Both PRAGMA statements run exclusively on an ephemeral local temp-dir `keys.sqlite`
+# spill scratchpad (`TemporaryDirectory(prefix='stockvision-cold-read-')`) created inside
+# `history_keys()` and removed on exit. They NEVER touch D1 or Cloud SQL, so no PG SQL
+# translation exists or is needed.
+LOCAL_SQLITE_EXEMPT_SQL = {
     "pragma_cache_size": {
         "statement_key": "system_meta:read:02088d7f5e8eec2f",
-        "kind": "local_ephemeral_sqlite_only",
-        "pg_sql": "SELECT 1::bigint AS ok WHERE FALSE",
+        "exemption": "local_ephemeral_sqlite_only",
+        "reason": "Ephemeral local TemporaryDirectory keys.sqlite spill scratchpad PRAGMA; never executes on D1 or Cloud SQL.",
     },
     "pragma_journal_mode": {
         "statement_key": "system_meta:read:63f05ddb61375861",
-        "kind": "local_ephemeral_sqlite_only",
-        "pg_sql": "SELECT 'off'::text AS journal_mode",
+        "exemption": "local_ephemeral_sqlite_only",
+        "reason": "Ephemeral local TemporaryDirectory keys.sqlite spill scratchpad PRAGMA; never executes on D1 or Cloud SQL.",
     },
 }

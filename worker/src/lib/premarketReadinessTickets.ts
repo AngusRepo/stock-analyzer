@@ -39,6 +39,10 @@ export async function settlePremarketReadinessTickets(db: D1Database, date: stri
 // `settlePremarketReadinessTickets` inspects 3 `ops.pipeline_stage_runs` rows (`publish:0`,
 // `market-health`, `allocate`) in an EXISTS guard before updating `scheduler_execution_tickets_v1`;
 // MUST run inside a transaction prefixed by these two lock statements keyed by `business_date`.
+// Note: `worker/src/lib/premarketEventChain.ts` transitions `premarket_v3:*` stages monotonically
+// into `'success'` (`WHERE ... AND status != 'success'`), so concurrent settlement calls serialize
+// on `ops:premarket_readiness_settle:<business_date>`; any future non-monotonic stage reset MUST
+// also acquire this exact lock key.
 export const PREMARKET_READINESS_SETTLE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const PREMARKET_READINESS_SETTLE_LOCK_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('ops:premarket_readiness_settle:' || $1::text, 0))"

@@ -134,6 +134,39 @@ export async function allocatorForecastArchivePreflight(env: Env) {
   return { ready: true, index: REFERENCE_INDEX }
 }
 
+export type AllocatorForecastPgPreflightRow = { index_ready?: boolean | number | null }
+export type AllocatorForecastPgQueryFirst = (
+  sql: string,
+  params: readonly unknown[],
+) => Promise<AllocatorForecastPgPreflightRow | null | undefined>
+
+/**
+ * Card #956 (P3 ops 956-b2, CR r1 F1): PG-native deployment gate verifier companion to
+ * `allocatorForecastArchivePreflight`. Evaluates the boolean `pg_index` catalog query
+ * (`ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL.preflightActiveReferenceIndex`) directly rather than
+ * parsing SQLite `sqlite_master.sql` text (PG `pg_indexes.indexdef` differs in schema
+ * qualification, `USING btree`, casts, and parenthesization).
+ * Additive-only: D1 runtime stays on `allocatorForecastArchivePreflight` until ops PG cutover.
+ */
+export function verifyAllocatorForecastArchivePreflightPgRow(
+  row: AllocatorForecastPgPreflightRow | null | undefined,
+): { ready: true; index: string } {
+  if (row?.index_ready !== true && row?.index_ready !== 1) {
+    fail('active_reference_index_not_ready')
+  }
+  return { ready: true, index: REFERENCE_INDEX }
+}
+
+export async function allocatorForecastArchivePreflightPg(
+  queryFirst: AllocatorForecastPgQueryFirst,
+): Promise<{ ready: true; index: string }> {
+  const row = await queryFirst(
+    ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL.preflightActiveReferenceIndex.pgSql,
+    [REFERENCE_INDEX],
+  )
+  return verifyAllocatorForecastArchivePreflightPgRow(row)
+}
+
 /** No canonical source writes: the producer stages only after this returns. */
 export async function writeAllocatorForecastArchive(env: Env, input: unknown) {
   if (!object(input) || Object.keys(input).sort().join(',') !== 'rows,run_id') fail('request_invalid')
@@ -287,9 +320,12 @@ export async function reconcileAllocatorForecastReferenceTick(env: Env) {
 
 // Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & standalone advisory lock
 // (SPEC concurrency rules #2-#4; D1 runtime untouched).
-// `releaseArtifactHardReference` + `recomputeArtifactHardRefCount` MUST run inside one PG
-// transaction prefixed by these two lock statements keyed by `artifact_id` so concurrent
-// reference updates on the same artifact cannot leave `run_artifacts.hard_ref_count` stale.
+// Shared lock key `ops:artifact_hard_ref:<artifact_id>` MUST be acquired first in the same PG
+// transaction by ALL writers/readers coordinating `ops.artifact_hard_references` and
+// `ops.run_artifacts.hard_ref_count`:
+//   - `worker/src/lib/allocatorEvFeatureArchive.ts`: `releaseArtifactHardReference` + `recomputeArtifactHardRefCount` (956-b2)
+//   - `worker/src/lib/artifactLifecycle.ts:93-134, 389-421`: hard-reference retain/release & `hard_ref_count` recompute (956-ng — MUST share this exact lock key)
+//   - `worker/src/lib/artifactExpiry.ts:47-67`: `hard_ref_count` deletion guard (956-ng — MUST coordinate under this exact lock key)
 export const ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))"
@@ -303,9 +339,33 @@ export const ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL = {
   },
   preflightActiveReferenceIndex: {
     statementKey: 'system_meta:read:05e649069d02e0be',
-    pgSql: `SELECT indexdef AS sql
-  FROM pg_indexes
- WHERE schemaname = 'ops' AND indexname = $1`,
+    pgSql: `SELECT EXISTS (
+  SELECT 1
+    FROM pg_index i
+    JOIN pg_class idx ON idx.oid = i.indexrelid
+    JOIN pg_class tbl ON tbl.oid = i.indrelid
+    JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+    JOIN pg_attribute a1 ON a1.attrelid = i.indrelid AND a1.attnum = i.indkey[0]
+    JOIN pg_attribute a2 ON a2.attrelid = i.indrelid AND a2.attnum = i.indkey[1]
+   WHERE ns.nspname = 'ops'
+     AND tbl.relname = 'artifact_hard_references'
+     AND idx.relname = $1
+     AND i.indisvalid
+     AND i.indisready
+     AND i.indnkeyatts = 2
+     AND a1.attname = 'owner_id'
+     AND a2.attname = 'artifact_id'
+     AND i.indpred IS NOT NULL
+     AND regexp_replace(
+           lower(pg_get_expr(i.indpred, i.indrelid)),
+           '::(?:character[[:space:]]+varying|[a-z_]+)|[[:space:]]+|[()]',
+           '',
+           'g'
+         ) IN (
+           'owner_type=''allocator_ev_forecast_run''andactive=1',
+           'active=1andowner_type=''allocator_ev_forecast_run'''
+         )
+) AS index_ready`,
   },
   checkReleasedHardReference: {
     statementKey: 'ops:read:029f9adfd3546ff4',

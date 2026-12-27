@@ -163,6 +163,7 @@ class FakePublicApiState:
         self.get_always_error: Exception | int | None = None
         self.list_fail_after_post: Exception | int | None = None  # Card #996 SA Rule 1 test hook
         self.list_inject_runtimes_after_post: list[dict[str, Any]] | None = None
+        self.assigned_accelerator: str | None = None
         self.usage_balance_cu: float = 2000.0
         self.usage_balance_static: bool = False
         self.usage_force_active_assignments: int | None = None
@@ -181,7 +182,7 @@ class FakePublicApiState:
             },
             "runtimeSpec": {
                 "variant": PUBLIC_API_VARIANT_L4,
-                "accelerator": PUBLIC_API_ACCELERATOR_L4,
+                "accelerator": self.assigned_accelerator or PUBLIC_API_ACCELERATOR_L4,
                 "shape": PUBLIC_API_SHAPE_STANDARD,
             },
             "_tunnel_endpoint": f"gpu-l4-tunnel-{runtime_id[-6:]}",

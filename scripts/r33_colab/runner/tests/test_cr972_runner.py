@@ -343,3 +343,35 @@ def test_sa_rule1_503_respects_shared_boot_ledger_daily_cap_and_30m_cooldown(tmp
     assert res.status == "gpu_unavailable"
     # 6 prior + 2 new = 8/day cap -> stops cleanly after 2 POSTs!
     assert len(api.post_calls) == 2
+
+
+def test_poller_runner_shared_constants_and_a100_public_api_24h_150cu_integration(tmp_path):
+    """Merged PR #971 r2 + PR #972 r2 integration:
+    - `poller.c3_adapter` imports single-source GPU/wait/runtime constants directly from `runner`.
+    - `poller` config (`boot_backend=public_api`, `gpu_type=A100`, `max_runtime_s=24h`) boots A100
+      with 150 CU session cap, passes watchdog notification fields & 24h deadline, and completes."""
+    from scripts.r33_colab.poller import c3_adapter as adapter
+    from scripts.r33_colab import runner as runner_pkg
+
+    assert adapter.VALID_GPU_TYPES is runner_pkg.VALID_GPU_TYPES
+    assert adapter.DEFAULT_GPU_TYPE == runner_pkg.DEFAULT_GPU_TYPE == "A100"
+    assert adapter.DEFAULT_GPU_WAIT_POLL_INTERVAL_S == runner_pkg.GPU_WAIT_POLL_INTERVAL_S == 45 * 60.0
+    assert adapter.DEFAULT_GPU_WAIT_MAX_ATTEMPTS == runner_pkg.GPU_WAIT_MAX_ATTEMPTS == 8
+    assert adapter.HARD_PUBLIC_API_MAX_RUNTIME_S == runner_pkg.HARD_PUBLIC_API_MAX_RUNTIME_S == 30 * 3600
+
+    # Verify merged RunnerConfig accepts 24h max_runtime_s + A100 default 150 CU cap + watchdog card fields
+    clock, api, cfg, items, grant, t, r = _pub(
+        tmp_path,
+        public_api_max_runtime_s=24 * 3600,
+        public_api_session_cu_cap=None,
+        public_api_watchdog_card_issue_number=996,
+    )
+    assert cfg.gpu_type == "A100"
+    assert cfg.public_api_session_cu_cap == pytest.approx(150.0)
+    assert cfg.public_api_max_runtime_s == 24 * 3600
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-poller-a100-24h")
+    assert res.status == "completed"
+    assert res.actual_gpu_type == "A100"
+    assert len(api.post_calls) == 1
+    assert api.post_calls[0]["spec"]["accelerator"] == "A100"
+    assert api.post_calls[0]["spec"]["shape"] == "SHAPE_STANDARD"

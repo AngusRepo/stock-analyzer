@@ -259,3 +259,49 @@ def persist_active8_ensemble_candidate(
         "state": actual.get("state"),
         "production_effect": bool(actual.get("production_effect")),
     }
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+# Single-row idempotent inserts guarded by PRIMARY KEY (`attempt_id` / `artifact_id`) and
+# UNIQUE checksum constraints (`receipt_checksum` / `payload_checksum`); ON CONFLICT DO NOTHING
+# never mutates `legacy_rowid` or existing rows.
+
+ACTIVE8_VALIDATION_ATTEMPT_INSERT_PG_SQL = """
+INSERT INTO learning.active8_ensemble_validation_attempts_v1 (
+  attempt_id, cohort_id, training_run_id, knowledge_cutoff_date,
+  schema_version, source_manifest_checksum, observation_artifact_set_checksum,
+  validation_decision, validation_json, receipt_json, receipt_checksum,
+  production_effect
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0)
+ON CONFLICT (attempt_id) DO NOTHING
+""".strip()
+
+ACTIVE8_VALIDATION_ATTEMPT_READ_PG_SQL = """
+SELECT attempt_id, cohort_id, training_run_id, knowledge_cutoff_date,
+       schema_version, source_manifest_checksum, observation_artifact_set_checksum,
+       validation_decision, validation_json, receipt_json, receipt_checksum,
+       production_effect, created_at
+  FROM learning.active8_ensemble_validation_attempts_v1
+ WHERE attempt_id = $1
+ LIMIT 2
+""".strip()
+
+ACTIVE8_ENSEMBLE_CANDIDATE_INSERT_PG_SQL = """
+INSERT INTO learning.active8_ensemble_artifacts_v1 (
+  artifact_id, cohort_id, training_run_id, knowledge_cutoff_date,
+  schema_version, payload_json, payload_checksum,
+  base_artifact_set_checksum, validation_decision, validation_json,
+  archive_uri, state, production_effect
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'candidate', 0)
+ON CONFLICT (artifact_id) DO NOTHING
+""".strip()
+
+ACTIVE8_ENSEMBLE_CANDIDATE_READ_PG_SQL = """
+SELECT artifact_id, cohort_id, training_run_id, knowledge_cutoff_date,
+       schema_version, payload_json, payload_checksum,
+       base_artifact_set_checksum, validation_decision, validation_json,
+       archive_uri, state, production_effect, created_at, updated_at
+  FROM learning.active8_ensemble_artifacts_v1
+ WHERE artifact_id = $1
+ LIMIT 2
+""".strip()

@@ -1781,3 +1781,257 @@ export async function loadTradingRestrictionBuckets(
     ),
   }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
+// Shared writers on `market.canonical_trading_restrictions`:
+//   - `worker/src/lib/tradingRestrictions.ts` (955-ng): `reconcileOfficialRestrictions` / `reconcileStatements`
+//     (exclusive owner of `official.{twse,tpex}_{punish,notice,halt}`)
+//   - `tools/finlab_v4_remote_backfill.py` (`source='finlab.trading_attention'`, disjoint source partition)
+// Lock sequence for `reconcileOfficialRestrictions` per `source` (READ COMMITTED):
+//   1. TRADING_RESTRICTIONS_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL (`market:canonical_trading_restrictions:<source>`)
+//   3. TRADING_RESTRICTIONS_ROW_LOCK_PG_SQL (`ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE`)
+//   4. Read existing attention snapshot (when `type === 'attention'`), apply closures/untracked/close/upserts
+
+export const TRADING_RESTRICTIONS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))"
+
+export const TRADING_RESTRICTIONS_ROW_LOCK_PG_SQL = `
+SELECT symbol, restriction_type, source, source_date
+  FROM market.canonical_trading_restrictions
+ WHERE source = $1
+   AND active = 1
+ ORDER BY symbol ASC, restriction_type ASC, source_date ASC
+   FOR UPDATE
+`.trim()
+
+export const LIVE_CANONICAL_RESTRICTION_ROWS_PG_CTE = `
+WITH live_rows AS (
+  SELECT r.symbol, r.restriction_type, r.source, r.source_date
+    FROM market.canonical_trading_restrictions r
+   WHERE r.source != 'finlab.trading_attention'
+     AND r.active = 1
+     AND (r.start_date IS NULL OR r.start_date <= $1)
+     AND (r.end_date IS NULL OR r.end_date >= $1)
+  UNION ALL
+  SELECT symbol, restriction_type, source, source_date
+    FROM market.canonical_trading_restrictions
+   WHERE source = 'finlab.trading_attention'
+     AND active = 1
+     AND source_date >= $2
+     AND (start_date IS NULL OR start_date <= $1)
+     AND (end_date IS NULL OR end_date >= $1)
+)
+`.trim()
+
+export const LIVE_CANONICAL_RESTRICTION_SET_PG_SQL = `${LIVE_CANONICAL_RESTRICTION_ROWS_PG_CTE}
+SELECT symbol, source, MAX(source_date) AS latest_source_date
+  FROM live_rows
+ GROUP BY symbol, source
+ ORDER BY symbol ASC, source ASC`
+
+export const LIVE_CANONICAL_RESTRICTION_DETAIL_PG_SQL = `${LIVE_CANONICAL_RESTRICTION_ROWS_PG_CTE}
+SELECT symbol, restriction_type, source
+  FROM live_rows
+ ORDER BY symbol ASC, restriction_type ASC, source ASC`
+
+export const HISTORICAL_CANONICAL_RESTRICTION_SET_PG_SQL = `
+SELECT symbol, source, MAX(source_date) AS latest_source_date
+  FROM market.canonical_trading_restrictions
+ WHERE 1 = 1
+   AND (start_date IS NULL OR start_date <= $1)
+   AND (end_date IS NULL OR end_date >= $2)
+   AND (source != 'finlab.trading_attention' OR source_date >= $3)
+   AND sv_compat.sqlite_date(source_date) <= sv_compat.sqlite_date($4)
+ GROUP BY symbol, source
+ ORDER BY symbol ASC, source ASC
+`.trim()
+
+export const HISTORICAL_CANONICAL_RESTRICTION_DETAIL_PG_SQL = `
+SELECT symbol, restriction_type, source
+  FROM market.canonical_trading_restrictions
+ WHERE 1 = 1
+   AND (start_date IS NULL OR start_date <= $1)
+   AND (end_date IS NULL OR end_date >= $2)
+   AND (source != 'finlab.trading_attention' OR source_date >= $3)
+   AND sv_compat.sqlite_date(source_date) <= sv_compat.sqlite_date($4)
+ ORDER BY symbol ASC, restriction_type ASC, source ASC, source_date ASC
+`.trim()
+
+export function buildLoadGovernanceRestrictionsPgSql(evidenceMode: TradingRestrictionEvidenceMode): string {
+  const activeClause = evidenceMode === 'live_current' ? 'AND active = 1' : ''
+  return `
+    SELECT symbol
+      FROM market.stock_trading_restrictions
+     WHERE 1 = 1
+       ${activeClause}
+       AND (start_date IS NULL OR start_date <= $1)
+       AND (end_date IS NULL OR end_date >= $2)
+     ORDER BY id ASC
+  `.trim()
+}
+
+export function buildLoadGovernanceRestrictionBucketsPgSql(evidenceMode: TradingRestrictionEvidenceMode): string {
+  const activeClause = evidenceMode === 'live_current' ? 'AND active = 1' : ''
+  return `
+    SELECT symbol, restriction_type, source
+      FROM market.stock_trading_restrictions
+     WHERE 1 = 1
+       ${activeClause}
+       AND (start_date IS NULL OR start_date <= $1)
+       AND (end_date IS NULL OR end_date >= $2)
+       AND LOWER(COALESCE(restriction_type, '')) IN ('punished','disposition','delisting','suspended','halted','untradable','data_untrusted','execution_block')
+     ORDER BY id ASC
+  `.trim()
+}
+
+export const EXISTING_ATTENTION_SNAPSHOT_PG_SQL = `
+SELECT symbol, title, lineage_json, created_at
+  FROM market.canonical_trading_restrictions
+ WHERE source = $1
+   AND active IN (0, 1)
+   AND source_date = $2
+ ORDER BY symbol ASC, restriction_type ASC
+`.trim()
+
+export const RECONCILE_CLOSE_ATTENTION_PG_SQL = `
+UPDATE market.canonical_trading_restrictions
+   SET active = 0,
+       end_date = left(sv_compat.sqlite_datetime($1, '-1 day'), 10),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE source = $2
+   AND active = 1
+   AND source_date < $3
+`.trim()
+
+export const RECONCILE_CLOSE_PERIOD_PG_SQL = `
+UPDATE market.canonical_trading_restrictions
+   SET active = 0,
+       end_date = left(sv_compat.sqlite_datetime($1, '-1 day'), 10),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE source = $2
+   AND active = 1
+   AND end_date IS NULL
+   AND ($3::text IS NULL OR start_date IS NULL OR start_date >= $4::text)
+`.trim()
+
+export const RECONCILE_UPSERT_CANONICAL_RESTRICTION_PG_SQL = `
+INSERT INTO market.canonical_trading_restrictions (
+  symbol, restriction_type, market_segment, start_date, end_date, source,
+  source_date, title, source_url, lineage_json, active, updated_at
+)
+VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (symbol, restriction_type, source, source_date) DO UPDATE SET
+  market_segment = EXCLUDED.market_segment,
+  start_date = EXCLUDED.start_date,
+  end_date = EXCLUDED.end_date,
+  title = EXCLUDED.title,
+  source_url = EXCLUDED.source_url,
+  lineage_json = EXCLUDED.lineage_json,
+  active = EXCLUDED.active,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+`.trim()
+
+export const RECONCILE_CLOSURE_OPEN_HALT_PG_SQL = `
+UPDATE market.canonical_trading_restrictions
+   SET end_date = $1,
+       active = CASE WHEN $2 < $3 THEN 0 ELSE active END,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE source = $4
+   AND active = 1
+   AND symbol = $5
+   AND end_date IS NULL
+   AND start_date < $6
+   AND ($7::text IS NULL OR start_date = $8::text)
+`.trim()
+
+export const RECONCILE_CLOSE_UNTRACKED_HALT_PG_SQL = `
+UPDATE market.canonical_trading_restrictions
+   SET active = 0,
+       end_date = left(sv_compat.sqlite_datetime($1, '-1 day'), 10),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE source = $2
+   AND active = 1
+   AND symbol = $3
+   AND end_date IS NULL
+`.trim()
+
+export const TRADED_UNIVERSE_LATEST_DATE_PG_SQL = `
+SELECT date
+  FROM market.canonical_market_daily
+ WHERE date >= $1
+   AND date <= $2
+   AND ${TRADED_UNIVERSE_SOURCES_SQL}
+ ORDER BY date DESC
+ LIMIT 1
+`.trim()
+
+export function buildTradedUniverseSymbolsPgSql(symbolCount: number): string {
+  const n = Math.floor(symbolCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('symbolCount must be positive')
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+    SELECT DISTINCT stock_id
+      FROM market.canonical_market_daily
+     WHERE stock_id IN (${placeholders})
+       AND date >= $${n + 1}
+       AND date <= $${n + 2}
+       AND ${TRADED_UNIVERSE_SOURCES_SQL}
+     ORDER BY stock_id ASC
+  `.trim()
+}
+
+export const OPEN_OFFICIAL_HALTS_PG_SQL = `
+SELECT source, symbol, start_date
+  FROM market.canonical_trading_restrictions
+ WHERE source IN ('official.twse_halt', 'official.tpex_halt')
+   AND active = 1
+   AND end_date IS NULL
+ ORDER BY source ASC, symbol ASC, source_date ASC
+`.trim()
+
+export const CONSECUTIVE_ATTENTION_BY_SOURCE_PG_SQL = `
+SELECT symbol, source, source_date, title, lineage_json
+  FROM market.canonical_trading_restrictions
+ WHERE source = $1
+   AND active IN (0, 1)
+   AND source_date >= $2
+   AND source_date <= $3
+ ORDER BY symbol ASC, source_date ASC
+`.trim()
+
+export function buildConsecutiveAttentionBySymbolsPgSql(
+  symbolCount: number,
+  market: AttentionMarketFilter,
+): string {
+  const n = Math.floor(symbolCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('symbolCount must be positive')
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ')
+  const sourceClause = market === 'OTC'
+    ? `AND source = 'official.tpex_notice'`
+    : market === 'LISTED'
+      ? `AND source = 'official.twse_notice'`
+      : `AND (restriction_type = 'attention' OR source IN ('official.twse_notice', 'official.tpex_notice'))`
+  return `
+    SELECT symbol, source, source_date, title, lineage_json
+      FROM market.canonical_trading_restrictions
+     WHERE symbol IN (${placeholders})
+       AND source_date >= $${n + 1}
+       AND source_date <= $${n + 2}
+       ${sourceClause}
+     ORDER BY symbol ASC, source_date ASC, source ASC
+  `.trim()
+}
+
+export const HELD_PAPER_POSITIONS_PG_SQL = `
+SELECT symbol
+  FROM paper.paper_positions
+ WHERE account_id = $1
+   AND shares > 0
+ ORDER BY symbol ASC
+`.trim()

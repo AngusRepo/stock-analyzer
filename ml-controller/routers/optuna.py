@@ -1985,3 +1985,104 @@ def run_per_regime(req: PerRegimeReq = Body(default=PerRegimeReq())):
         "contract": contract,
         **result,
     }
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL constants & builders (additive; D1 unchanged) ──
+
+_OPTUNA_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+_OPTUNA_PG_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_OPTUNA_PAPER_ORDERS_COLUMNS = (
+    "id, account_id, symbol, name, side, shares, price, commission, tax, "
+    "total_cost, source, signal, confidence, note, created_at"
+)
+
+
+def build_optuna_price_rows_pg_sql(stock_count: int, *, limit_per_stock: bool = False) -> str:
+    if not isinstance(stock_count, int) or stock_count < 1:
+        raise ValueError(f"optuna_invalid_stock_count:{stock_count}")
+    placeholders = ",".join(f"${i}" for i in range(1, stock_count + 1))
+    limit_clause = f"WHERE rn <= ${stock_count + 1}" if limit_per_stock else ""
+    return f"""
+SELECT stock_id, date, open, high, low, close, volume
+  FROM (
+    SELECT stock_id, date, open, high, low, close, volume,
+           ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date ASC) AS rn
+      FROM market.stock_prices
+     WHERE stock_id IN ({placeholders})
+  ) AS ranked
+ {limit_clause}
+ ORDER BY stock_id ASC, date ASC
+""".strip()
+
+
+OPTUNA_PAPER_ORDERS_PG_SQL = f"""
+SELECT {_OPTUNA_PAPER_ORDERS_COLUMNS}
+  FROM paper.paper_orders
+ WHERE side = 'sell'
+ ORDER BY created_at DESC, account_id ASC, id ASC
+ LIMIT $1
+""".strip()
+
+OPTUNA_PREDICTIONS_PG_SQL = """
+SELECT stock_id, generated_at, direction_accuracy AS confidence,
+       signal_raw, forecast_data
+  FROM learning.predictions
+ WHERE model_name = 'ensemble'
+ ORDER BY generated_at DESC, verified_at ASC NULLS FIRST, prediction_date ASC NULLS FIRST, id ASC
+ LIMIT $1
+""".strip()
+
+OPTUNA_DAILY_PNL_PG_SQL = """
+SELECT date, pnl_pct, total_value, max_drawdown_to_date
+  FROM paper.paper_daily_snapshots
+ WHERE pnl_pct IS NOT NULL
+ ORDER BY date DESC, id ASC
+ LIMIT $1
+""".strip()
+
+OPTUNA_TWII_HISTORY_PG_SQL = """
+SELECT date, twii_close
+  FROM core.market_risk
+ WHERE twii_close IS NOT NULL
+ ORDER BY date ASC
+ LIMIT $1
+""".strip()
+
+OPTUNA_CONFORMAL_PREDICTIONS_PG_SQL = """
+SELECT direction_accuracy AS confidence, direction_correct
+  FROM learning.predictions
+ WHERE direction_correct IN (0, 1)
+   AND direction_accuracy IS NOT NULL
+ ORDER BY generated_at DESC, direction_correct DESC, verified_at DESC NULLS LAST,
+          verification_label_known_date DESC NULLS LAST, id DESC
+ LIMIT $1
+""".strip()
+
+
+def build_optuna_s12_smcvwap_tw_pg_sql(
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> str:
+    where = ["sample_eligible = 1", "trade_pnl_r IS NOT NULL"]
+    if start_date is not None:
+        if not _OPTUNA_PG_DATE_RE.fullmatch(start_date):
+            raise ValueError(f"optuna_invalid_start_date:{start_date}")
+        where.append(f"trade_date >= '{start_date}'")
+    else:
+        where.append(
+            f"trade_date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime({_OPTUNA_PG_NOW_UTC_EXPR}, '-180 days'))"
+        )
+    if end_date is not None:
+        if not _OPTUNA_PG_DATE_RE.fullmatch(end_date):
+            raise ValueError(f"optuna_invalid_end_date:{end_date}")
+        where.append(f"trade_date <= '{end_date}'")
+    return f"""
+SELECT symbol, trade_date, market, entry_ms, entry_price, stop_price,
+       trade_pnl_r, max_favorable_pct, max_adverse_pct, detail_json
+  FROM learning.s12_replay_trade_outcomes
+ WHERE {' AND '.join(where)}
+ ORDER BY trade_date ASC, symbol ASC, id DESC
+ LIMIT 100000
+""".strip()

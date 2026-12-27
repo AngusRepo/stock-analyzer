@@ -166,3 +166,83 @@ export const PRICE_HORIZON_V2_DATE_HOT_SQL = `NOT EXISTS (SELECT 1 FROM learning
 export function decisionLogDateReleased(date: string, floor: string | null): boolean {
   return floor != null && String(date).slice(0, 10) < floor
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL & cross-batch locks (additive; D1 unchanged) ──
+//
+// Cross-batch shared 64-bit advisory locks (aligned byte-for-byte):
+// 1. `learning:decision_log_released_floor`:
+//    Shared across ALL daily stats, learning head, reward ledger, and learning released-floor writers:
+//      - worker/src/lib/learningReleasedDateFloor.ts:70 (954-b6 — this file)
+//      - worker/src/lib/strategyLearning.ts (954-b2 / PR #930)
+//      - worker/src/lib/retentionColdRestamp.ts:256 (956-b3 / PR #934)
+//      - worker/src/lib/retentionSourceRelease.ts (calls raiseReleasedDateFloorStatement)
+// 2. `market:retention_released_floor`:
+//    Shared across market released-floor writers on `market.market_retention_releases_v1`:
+//      - worker/src/lib/learningReleasedDateFloor.ts:89 (954-b6 — this file)
+//      - worker/src/lib/retentionSourceRelease.ts (calls raiseMarketReleasedDateFloorStatement)
+//
+// Callers execute inside the PG transaction BEFORE raising a floor:
+//   1. LEARNING_RELEASED_FLOOR_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. LEARNING_RELEASED_FLOOR_LOCK_PG_SQL (or MARKET_RELEASED_FLOOR_LOCK_PG_SQL)
+//   3. LEARNING_RELEASED_FLOOR_GUARD_SHARE_PG_SQL (or MARKET_RELEASED_FLOOR_GUARD_SHARE_PG_SQL)
+//   4. RAISE_LEARNING_RELEASED_DATE_FLOOR_PG_SQL (or RAISE_MARKET_RELEASED_DATE_FLOOR_PG_SQL)
+
+export const LEARNING_RELEASED_FLOOR_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const LEARNING_RELEASED_FLOOR_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))"
+
+export const LEARNING_RELEASED_FLOOR_GUARD_SHARE_PG_SQL = `
+SELECT artifact_id
+  FROM learning.learning_retention_releases_v1
+ WHERE dataset_id = $1
+   AND artifact_id >= $2
+ ORDER BY artifact_id ASC
+ FOR SHARE
+`.trim()
+
+export const RAISE_LEARNING_RELEASED_DATE_FLOOR_PG_SQL = `
+INSERT INTO learning.learning_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count)
+SELECT $1, $2, $3, $4
+ WHERE NOT EXISTS (
+   SELECT 1
+     FROM learning.learning_retention_releases_v1
+    WHERE dataset_id = $5
+      AND artifact_id >= $6
+ )
+`.trim()
+
+export const MARKET_RELEASED_FLOOR_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('market:retention_released_floor', 0))"
+
+export const MARKET_RELEASED_FLOOR_GUARD_SHARE_PG_SQL = `
+SELECT artifact_id
+  FROM market.market_retention_releases_v1
+ WHERE dataset_id = $1
+   AND artifact_id >= $2
+ ORDER BY artifact_id ASC
+ FOR SHARE
+`.trim()
+
+export const RAISE_MARKET_RELEASED_DATE_FLOOR_PG_SQL = `
+INSERT INTO market.market_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count)
+SELECT $1, $2, $3, $4
+ WHERE NOT EXISTS (
+   SELECT 1
+     FROM market.market_retention_releases_v1
+    WHERE dataset_id = $5
+      AND artifact_id >= $6
+ )
+`.trim()
+
+export const LOAD_LEARNING_RELEASED_DATE_FLOOR_PG_SQL = `
+SELECT MAX(artifact_id) AS marker
+  FROM learning.learning_retention_releases_v1
+ WHERE dataset_id = $1
+`.trim()
+
+export const LOAD_MARKET_RELEASED_DATE_FLOOR_PG_SQL = `
+SELECT MAX(artifact_id) AS marker
+  FROM market.market_retention_releases_v1
+ WHERE dataset_id = $1
+`.trim()

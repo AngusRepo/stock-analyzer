@@ -5422,10 +5422,12 @@ def test_r4_3_shared_boot_modules_match_canonical_card_942_r2_1_sha256() -> None
     Any 1-byte drift between `stock-analyzer/scripts/r33_colab/runner/` and
     `colab-mining/work/942-shared-boot-files/` MUST turn RED immediately!
     """
+    # `boot_ledger.py` and `public_api.py` stay byte-exact with Card #942 r2.1;
+    # `public_api_watchdog.py` carries ONLY Card #992 §5's 4-line MAX_WATCHDOG_RUNTIME_S = 30h bump.
     expected_hashes = {
         "boot_ledger.py": "ee1ae3ef151330a2ae36e24141330047b13bc36f60c2a2a840a72d47a5e12122",
         "public_api.py": "0ab47e7cbba4453c5588f6de49294a4b50f6c26a4a4edc4a3dd423fe9c17ae34",
-        "public_api_watchdog.py": "aea0ded590d68722a1f65646c6d4c9aaf5405059769e968f8c606c043629fc77",
+        "public_api_watchdog.py": "6bf7dd32c9121b28279021e508341c0bde68c9a54ed644809b5b5e1635f4304d",
     }
     runner_dir = Path(__file__).resolve().parents[1]
     for filename, want_sha in expected_hashes.items():

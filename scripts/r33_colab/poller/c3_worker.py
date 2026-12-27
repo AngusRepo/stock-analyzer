@@ -26,12 +26,19 @@ import threading
 from typing import Any, Callable, Mapping, Sequence
 
 from .c3_adapter import (
+    ADAPTER_RECEIPT_SCHEMA_VERSION,
     ADAPTER_STATUS_SCHEMA_VERSION,
+    DEFAULT_BOOT_BACKEND,
+    DEFAULT_GPU_TYPE,
+    DEFAULT_GPU_WAIT_MAX_ATTEMPTS,
+    DEFAULT_GPU_WAIT_POLL_INTERVAL_S,
     DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS,
     atomic_write_json_0600,
     cleanup_run_stage_inputs,
     default_pid_start_time,
     map_c3_status_to_poller_state,
+    normalize_boot_backend,
+    normalize_gpu_type,
     path_matches_cohort,
     resolve_colab_bin,
 )
@@ -41,6 +48,7 @@ from .keychain import (
     PrivateFileIsolationError,
     load_poller_secrets_config,
     read_verified_private_json,
+    resolve_public_api_quota_project,
     verify_private_file_fstat,
 )
 from .poller import compute_request_sha256
@@ -242,11 +250,16 @@ def execute_job_spec(
     bucket_names: list[str] = []
     extra_secret_values: list[str] = []
     status_path: Path | None = None
+    receipt_path: Path | None = None
     runs_root_path: Path | None = None
     session_id = ""
     run_key = ""
     cohort_id = ""
     request_kind = ""
+    request_sha256 = ""
+    boot_backend = DEFAULT_BOOT_BACKEND
+    gpu_type = DEFAULT_GPU_TYPE
+    max_runtime_s: int | None = None
     mode = "run"
     reconnect_attempts = 0
     pid = os.getpid()
@@ -268,6 +281,9 @@ def execute_job_spec(
         now_iso = _utc_now_iso()
         return {
             "schema_version": ADAPTER_STATUS_SCHEMA_VERSION,
+            "boot_backend": boot_backend,
+            "gpu_type": gpu_type,
+            "max_runtime_s": max_runtime_s,
             "session_id": session_id,
             "run_key": run_key,
             "cohort_id": cohort_id,
@@ -306,9 +322,15 @@ def execute_job_spec(
         raw_code = str(getattr(event, "code", "") or "runner_alert")
         raw_msg = str(getattr(event, "message", "") or "")
         raw_sess = str(getattr(event, "session_name", "") or session_id)
-        safe_code = redact_sensitive_text(raw_code, bucket_names=bucket_names)
-        safe_msg = redact_sensitive_text(raw_msg, bucket_names=bucket_names)
-        safe_sess = redact_sensitive_text(raw_sess, bucket_names=bucket_names)
+        safe_code = redact_sensitive_text(
+            raw_code, extra_secrets=extra_secret_values, bucket_names=bucket_names
+        )
+        safe_msg = redact_sensitive_text(
+            raw_msg, extra_secrets=extra_secret_values, bucket_names=bucket_names
+        )
+        safe_sess = redact_sensitive_text(
+            raw_sess, extra_secrets=extra_secret_values, bucket_names=bucket_names
+        )
         dedupe_key = (safe_code, safe_msg)
         with status_lock:
             if not persist_running and dedupe_key in recorded_alert_keys:
@@ -352,6 +374,26 @@ def execute_job_spec(
                 cu_used=cu_used,
             )
             atomic_write_json_0600(status_path, payload)
+            if receipt_path is not None:
+                atomic_write_json_0600(
+                    receipt_path,
+                    {
+                        "schema_version": ADAPTER_RECEIPT_SCHEMA_VERSION,
+                        "boot_backend": boot_backend,
+                        "gpu_type": gpu_type,
+                        "max_runtime_s": max_runtime_s,
+                        "session_id": session_id,
+                        "run_key": run_key,
+                        "cohort_id": cohort_id,
+                        "request_kind": request_kind,
+                        "request_sha256": request_sha256,
+                        "status": status,
+                        "c3_status": c3_status,
+                        "cu_used": cu_used,
+                        "detail": payload["detail"],
+                        "updated_at": payload["updated_at"],
+                    },
+                )
 
     hb_thread: threading.Thread | None = None
     try:
@@ -370,7 +412,17 @@ def execute_job_spec(
         run_key = str(spec["run_key"])
         cohort_id = str(spec["cohort_id"])
         request_kind = str(spec["request_kind"])
+        request_sha256 = str(spec.get("request_sha256") or "")
+        boot_backend = normalize_boot_backend(spec.get("boot_backend") or DEFAULT_BOOT_BACKEND)
+        gpu_type = normalize_gpu_type(spec.get("gpu_type") or DEFAULT_GPU_TYPE)
+        raw_max_rt = spec.get("public_api_max_runtime_s")
+        max_runtime_s = int(raw_max_rt) if raw_max_rt is not None else None
         status_path = Path(spec["status_path"])
+        receipt_path = (
+            Path(spec["receipt_path"])
+            if spec.get("receipt_path")
+            else status_path.with_name("receipt.json")
+        )
         if spec.get("runs_root"):
             runs_root_path = Path(spec["runs_root"])
 
@@ -424,6 +476,7 @@ def execute_job_spec(
         bucket_account = str(spec.get("bucket_keychain_account") or "").strip()
         keychain_service = str(spec.get("keychain_service") or "").strip()
         bucket_name = ""
+        secrets_cfg = None
         if secrets_config_raw:
             secrets_cfg = load_poller_secrets_config(Path(secrets_config_raw))
             bucket_name = secrets_cfg.gcs_models_bucket
@@ -442,6 +495,15 @@ def execute_job_spec(
             )
             bucket_names.append(bucket_name)
             redacting_filter.register_bucket(bucket_name)
+
+        # Card #992 §3: Read Public API quota project strictly from `r33poller`'s own env or 0600 secrets file;
+        # register for redaction immediately and NEVER print/write it to job_spec, status, receipt, or logs.
+        quota_project = resolve_public_api_quota_project(secrets_cfg)
+        if quota_project:
+            extra_secret_values.append(quota_project)
+            redacting_filter.register_secret(quota_project)
+            if boot_backend == "public_api" and not os.environ.get("COLAB_PUBLIC_API_QUOTA_PROJECT"):
+                os.environ["COLAB_PUBLIC_API_QUOTA_PROJECT"] = quota_project
 
         runner_mod = runner_module_loader()
         runner_config_cls = getattr(runner_mod, "RunnerConfig")
@@ -487,7 +549,21 @@ def execute_job_spec(
             "repo_root": Path(spec["repo_root"]),
             "runs_root": Path(spec["runs_root"]),
             "extra_secrets_to_redact": tuple(extra_redact),
+            "boot_backend": boot_backend,
+            "gpu_type": gpu_type,
         }
+        if spec.get("boot_attempts_ledger") and "boot_attempts_ledger" not in extra_cfg:
+            candidate_cfg["boot_attempts_ledger"] = Path(str(spec["boot_attempts_ledger"]))
+        if max_runtime_s is not None and "public_api_max_runtime_s" not in extra_cfg:
+            candidate_cfg["public_api_max_runtime_s"] = max_runtime_s
+        if spec.get("public_api_session_cu_cap") is not None and "public_api_session_cu_cap" not in extra_cfg:
+            candidate_cfg["public_api_session_cu_cap"] = float(spec["public_api_session_cu_cap"])
+        gpu_wait_interval_s = float(spec.get("gpu_wait_poll_interval_s") or DEFAULT_GPU_WAIT_POLL_INTERVAL_S)
+        gpu_wait_max_attempts = max(1, int(spec.get("gpu_wait_max_attempts") or DEFAULT_GPU_WAIT_MAX_ATTEMPTS))
+        if "l4_wait_poll_interval_s" not in extra_cfg:
+            candidate_cfg["l4_wait_poll_interval_s"] = gpu_wait_interval_s
+        if "l4_wait_max_seconds" not in extra_cfg:
+            candidate_cfg["l4_wait_max_seconds"] = gpu_wait_interval_s * gpu_wait_max_attempts
         if bucket_name and "gcs_bucket_name" not in extra_cfg:
             candidate_cfg["gcs_bucket_name"] = bucket_name
 
@@ -524,6 +600,7 @@ def execute_job_spec(
             )
 
         # F1: Exact C3 contract — ColabTransport(colab_bin=..., extra_secrets_to_redact=...).
+        # Card #992 §2: When `boot_backend == "cli"` (default), instantiate identically to prior behavior.
         raw_colab_bin = str(spec.get("colab_bin") or "colab").strip() or "colab"
         resolved_colab_bin = resolve_colab_bin(raw_colab_bin) or raw_colab_bin
         if transport_factory is not None:
@@ -533,6 +610,8 @@ def execute_job_spec(
                 colab_bin=resolved_colab_bin,
                 extra_secrets_to_redact=tuple(extra_redact),
             )
+        if boot_backend == "public_api" and hasattr(transport, "use_public_api"):
+            transport.use_public_api = True
 
         # F3: Forward live C3 AlertEvents into status.json.alerts while running.
         def _on_alert(event: Any) -> None:
@@ -628,7 +707,8 @@ def execute_job_spec(
         for res_alert in getattr(result, "alerts", ()) or ():
             _record_alert(res_alert, persist_running=False)
 
-        mapped_state = map_c3_status_to_poller_state(getattr(result, "status", "failed"))
+        raw_c3_status = str(getattr(result, "status", "unknown"))
+        mapped_state = map_c3_status_to_poller_state(raw_c3_status)
         cu_summary = getattr(result, "cu_summary", None)
         cu_used: float | None = None
         if isinstance(cu_summary, dict) and cu_summary.get("total_effective_cu") is not None:
@@ -636,10 +716,20 @@ def execute_job_spec(
                 cu_used = float(cu_summary["total_effective_cu"])
             except (TypeError, ValueError):
                 cu_used = None
-        detail = str(getattr(result, "detail", "") or getattr(result, "status", ""))
+        detail = str(getattr(result, "detail", "") or raw_c3_status)
+        reported_c3_status = raw_c3_status
+        if raw_c3_status.strip().lower() in {"l4_unavailable_6h", "gpu_unavailable"} and (
+            gpu_type != "L4" or raw_c3_status.strip().lower() == "gpu_unavailable"
+        ):
+            reported_c3_status = "gpu_unavailable"
+            if "gpu_unavailable" not in detail:
+                detail = (
+                    f"gpu_unavailable:gpu_type={gpu_type}:attempts={gpu_wait_max_attempts}"
+                    f":interval_s={int(gpu_wait_interval_s)}"
+                )
         _write_terminal(
             status=mapped_state,
-            c3_status=str(getattr(result, "status", "unknown")),
+            c3_status=reported_c3_status,
             detail=detail,
             cu_used=cu_used,
         )

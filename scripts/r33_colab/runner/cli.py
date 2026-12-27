@@ -137,7 +137,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--public-api-max-runtime-s",
         type=int,
         default=None,
-        help="Hard max runtime in seconds for public_api mode (default & hard cap: 10800 = 3h).",
+        help="Configurable max runtime in seconds for public_api mode, synced to watchdog force-delete deadline (default: 10800 = 3h; hard cap: 108000 = 30h).",
+    )
+    parser.add_argument(
+        "--gpu-type",
+        default=None,
+        help="Optional target GPU type forwarded by poller (e.g. A100 or L4; passthrough metadata).",
     )
     parser.add_argument(
         "--public-api-session-cu-cap",
@@ -234,6 +239,8 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         extra_cfg["boot_attempts_ledger"] = Path(args.boot_attempts_ledger)
     if getattr(args, "boot_card_id", None) is not None:
         extra_cfg["boot_card_id"] = str(args.boot_card_id)
+    if getattr(args, "gpu_type", None) is not None:
+        extra_cfg["gpu_type"] = str(args.gpu_type)
 
     return RunnerConfig(
         run_key=str(args.run_key),

@@ -45,6 +45,7 @@ from .keychain import (
     read_verified_private_json,
     validate_executable_isolation,
     validate_runtime_user_isolation,
+    validate_shared_boot_ledger_permissions,
 )
 from .redact import redact_sensitive_text
 
@@ -60,7 +61,15 @@ if TYPE_CHECKING:
 
 ADAPTER_STATUS_SCHEMA_VERSION = "r33-colab-c3-adapter-status-v1"
 ADAPTER_JOB_SPEC_SCHEMA_VERSION = "r33-colab-c3-adapter-job-v1"
+ADAPTER_RECEIPT_SCHEMA_VERSION = "r33-colab-c3-adapter-receipt-v1"
 STAGE_MANIFEST_SCHEMA_VERSION = "r33-colab-stage-manifest-v1"
+VALID_BOOT_BACKENDS: tuple[str, ...] = ("cli", "public_api")
+DEFAULT_BOOT_BACKEND = "cli"
+VALID_GPU_TYPES: tuple[str, ...] = ("A100", "L4")
+DEFAULT_GPU_TYPE = "A100"
+DEFAULT_GPU_WAIT_POLL_INTERVAL_S = 45 * 60.0  # 45 minutes per retry (Card #992 15:27 TW)
+DEFAULT_GPU_WAIT_MAX_ATTEMPTS = 8  # 8 attempts x 45 min = 6 hours, then gpu_unavailable
+HARD_PUBLIC_API_MAX_RUNTIME_S = 30 * 3600  # 108,000s (30h ceiling matching MAX_VM_WALL_S)
 DEFAULT_WORKER_STALE_TIMEOUT_SECONDS = 900.0  # 15 minutes
 DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS = 60.0
 DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
@@ -599,6 +608,22 @@ def map_poller_grant_to_c3_grant_dict(grant: AuthorizationGrant) -> dict[str, An
     }
 
 
+def normalize_boot_backend(raw: Any) -> str:
+    """Validate and normalize poller boot_backend ('cli' or 'public_api'; default 'cli')."""
+    val = str(raw or DEFAULT_BOOT_BACKEND).strip().lower()
+    if val not in VALID_BOOT_BACKENDS:
+        raise ValueError(f"invalid_boot_backend:{raw!r}:expected_one_of_{VALID_BOOT_BACKENDS}")
+    return val
+
+
+def normalize_gpu_type(raw: Any) -> str:
+    """Validate and normalize poller target gpu_type ('A100' or 'L4'; default 'A100')."""
+    val = str(raw or DEFAULT_GPU_TYPE).strip().upper()
+    if val not in VALID_GPU_TYPES:
+        raise ValueError(f"invalid_gpu_type:{raw!r}:expected_one_of_{VALID_GPU_TYPES}")
+    return val
+
+
 def map_c3_status_to_poller_state(c3_status: str) -> RunnerState:
     """Map C3 ``RunResult.status`` to C7 ``RunnerState`` (fail-closed on unknown)."""
     normalized = str(c3_status or "").strip().lower()
@@ -606,7 +631,7 @@ def map_c3_status_to_poller_state(c3_status: str) -> RunnerState:
         return "completed"
     if normalized in {"session_lost", "killed_max_wall"}:
         return "interrupted"
-    if normalized in {"failed", "stopped_cu_cap", "l4_unavailable_6h"}:
+    if normalized in {"failed", "stopped_cu_cap", "l4_unavailable_6h", "gpu_unavailable"}:
         return "failed"
     return "failed"
 
@@ -783,6 +808,14 @@ class C3AdapterConfig:
     terminate_grace_seconds: float = DEFAULT_TERMINATE_GRACE_SECONDS
     terminate_poll_interval_seconds: float = DEFAULT_TERMINATE_POLL_INTERVAL_SECONDS
     terminate_kill_verify_seconds: float = DEFAULT_TERMINATE_KILL_VERIFY_SECONDS
+    boot_backend: str = DEFAULT_BOOT_BACKEND
+    gpu_type: str = DEFAULT_GPU_TYPE
+    boot_attempts_ledger: Path | None = None
+    shared_boot_group: str | None = None
+    public_api_max_runtime_s: int | None = None
+    public_api_session_cu_cap: float | None = None
+    gpu_wait_poll_interval_s: float = DEFAULT_GPU_WAIT_POLL_INTERVAL_S
+    gpu_wait_max_attempts: int = DEFAULT_GPU_WAIT_MAX_ATTEMPTS
     extra_runner_config: dict[str, Any] = field(default_factory=dict)
 
     def validate_preflight(
@@ -795,6 +828,24 @@ class C3AdapterConfig:
     ) -> list[str]:
         """Return list of non-secret preflight configuration errors (empty means ready)."""
         errors: list[str] = []
+        if str(self.boot_backend or "").strip().lower() not in VALID_BOOT_BACKENDS:
+            errors.append(f"invalid_boot_backend:{self.boot_backend}")
+        if str(self.gpu_type or "").strip().upper() not in VALID_GPU_TYPES:
+            errors.append(f"invalid_gpu_type:{self.gpu_type}")
+        if self.public_api_max_runtime_s is not None:
+            try:
+                max_rt = int(self.public_api_max_runtime_s)
+                if max_rt <= 0 or max_rt > HARD_PUBLIC_API_MAX_RUNTIME_S:
+                    errors.append(f"invalid_public_api_max_runtime_s:{self.public_api_max_runtime_s}")
+            except (TypeError, ValueError):
+                errors.append(f"invalid_public_api_max_runtime_s:{self.public_api_max_runtime_s}")
+        if self.boot_attempts_ledger is not None:
+            errors.extend(
+                validate_shared_boot_ledger_permissions(
+                    Path(self.boot_attempts_ledger),
+                    expected_group=self.shared_boot_group,
+                )
+            )
         if self.lock_receipt_path is None:
             errors.append("lock_receipt_path_missing")
         elif not Path(self.lock_receipt_path).is_file():
@@ -974,6 +1025,9 @@ class DetachedC3RunnerAdapter:
 
     def _status_path(self, run_key: str, session_id: str) -> Path:
         return self._session_dir(run_key, session_id) / "status.json"
+
+    def _receipt_path(self, run_key: str, session_id: str) -> Path:
+        return self._session_dir(run_key, session_id) / "receipt.json"
 
     def _job_spec_path(self, run_key: str, session_id: str) -> Path:
         return self._session_dir(run_key, session_id) / "job_spec.json"
@@ -1330,9 +1384,30 @@ class DetachedC3RunnerAdapter:
             or str(request.payload.get("producer_source_sha") or "").strip()
         )
         c3_grant = map_poller_grant_to_c3_grant_dict(grant)
+        eff_backend = normalize_boot_backend(self._config.boot_backend)
+        eff_gpu = normalize_gpu_type(self._config.gpu_type)
         return {
             "schema_version": ADAPTER_JOB_SPEC_SCHEMA_VERSION,
             "mode": "run",
+            "boot_backend": eff_backend,
+            "gpu_type": eff_gpu,
+            "boot_attempts_ledger": (
+                str(self._config.boot_attempts_ledger)
+                if self._config.boot_attempts_ledger is not None
+                else None
+            ),
+            "public_api_max_runtime_s": (
+                int(self._config.public_api_max_runtime_s)
+                if self._config.public_api_max_runtime_s is not None
+                else None
+            ),
+            "public_api_session_cu_cap": (
+                float(self._config.public_api_session_cu_cap)
+                if self._config.public_api_session_cu_cap is not None
+                else None
+            ),
+            "gpu_wait_poll_interval_s": float(self._config.gpu_wait_poll_interval_s),
+            "gpu_wait_max_attempts": int(self._config.gpu_wait_max_attempts),
             "session_id": session_id,
             "run_key": request.run_key,
             "cohort_id": request.cohort_id,
@@ -1369,6 +1444,7 @@ class DetachedC3RunnerAdapter:
             "request_models_hint": _extract_request_models_hint(request),
             "extra_runner_config": dict(self._config.extra_runner_config),
             "status_path": str(self._status_path(request.run_key, session_id)),
+            "receipt_path": str(self._receipt_path(request.run_key, session_id)),
             "created_at": _utc_now_iso(self._now_fn),
         }
 
@@ -1419,9 +1495,39 @@ class DetachedC3RunnerAdapter:
             if prior_reconnect_attempts is not None
             else max(0, int(reconnect_attempts) - 1)
         )
+        eff_backend = normalize_boot_backend(
+            prior_spec.get("boot_backend") or self._config.boot_backend
+        )
+        eff_gpu = normalize_gpu_type(prior_spec.get("gpu_type") or self._config.gpu_type)
+        eff_ledger = prior_spec.get("boot_attempts_ledger") or (
+            str(self._config.boot_attempts_ledger)
+            if self._config.boot_attempts_ledger is not None
+            else None
+        )
+        eff_max_rt = (
+            prior_spec.get("public_api_max_runtime_s")
+            if prior_spec.get("public_api_max_runtime_s") is not None
+            else self._config.public_api_max_runtime_s
+        )
+        eff_cu_cap = (
+            prior_spec.get("public_api_session_cu_cap")
+            if prior_spec.get("public_api_session_cu_cap") is not None
+            else self._config.public_api_session_cu_cap
+        )
         return {
             "schema_version": ADAPTER_JOB_SPEC_SCHEMA_VERSION,
             "mode": "reconnect",
+            "boot_backend": eff_backend,
+            "gpu_type": eff_gpu,
+            "boot_attempts_ledger": eff_ledger,
+            "public_api_max_runtime_s": int(eff_max_rt) if eff_max_rt is not None else None,
+            "public_api_session_cu_cap": float(eff_cu_cap) if eff_cu_cap is not None else None,
+            "gpu_wait_poll_interval_s": float(
+                prior_spec.get("gpu_wait_poll_interval_s") or self._config.gpu_wait_poll_interval_s
+            ),
+            "gpu_wait_max_attempts": int(
+                prior_spec.get("gpu_wait_max_attempts") or self._config.gpu_wait_max_attempts
+            ),
             "session_id": session_id,
             "active_session_name": active_session_name,
             "reconnect_attempts": int(reconnect_attempts),
@@ -1458,6 +1564,7 @@ class DetachedC3RunnerAdapter:
             "request_models_hint": models_hint,
             "extra_runner_config": extra_cfg,
             "status_path": str(self._status_path(request.run_key, session_id)),
+            "receipt_path": str(self._receipt_path(request.run_key, session_id)),
             "created_at": _utc_now_iso(self._now_fn),
         }
 
@@ -1502,6 +1609,9 @@ class DetachedC3RunnerAdapter:
         now_iso = _utc_now_iso(self._now_fn)
         initial_status: dict[str, Any] = {
             "schema_version": ADAPTER_STATUS_SCHEMA_VERSION,
+            "boot_backend": job_spec["boot_backend"],
+            "gpu_type": job_spec["gpu_type"],
+            "max_runtime_s": job_spec.get("public_api_max_runtime_s"),
             "session_id": session_id,
             "run_key": request.run_key,
             "cohort_id": request.cohort_id,
@@ -1518,6 +1628,23 @@ class DetachedC3RunnerAdapter:
             "updated_at": now_iso,
         }
         atomic_write_json_0600(status_path, initial_status)
+        atomic_write_json_0600(
+            self._receipt_path(request.run_key, session_id),
+            {
+                "schema_version": ADAPTER_RECEIPT_SCHEMA_VERSION,
+                "boot_backend": job_spec["boot_backend"],
+                "gpu_type": job_spec["gpu_type"],
+                "max_runtime_s": job_spec.get("public_api_max_runtime_s"),
+                "session_id": session_id,
+                "run_key": request.run_key,
+                "cohort_id": request.cohort_id,
+                "request_kind": request.request_kind,
+                "request_sha256": request.request_sha256,
+                "status": "running",
+                "c3_status": "starting",
+                "updated_at": now_iso,
+            },
+        )
 
         try:
             proc = self._spawn_worker_process(job_spec_path=job_spec_path, log_path=log_path)
@@ -1863,16 +1990,35 @@ class DetachedC3RunnerAdapter:
 
         c3_state = self._read_c3_session_state(request.run_key)
         target_session = session_id
+        active_backend = normalize_boot_backend(self._config.boot_backend)
+        active_runtime_id = ""
         if isinstance(c3_state, dict) and isinstance(c3_state.get("active_session"), Mapping):
-            active_name = str(c3_state["active_session"].get("session_name") or "").strip()
+            active_sess = c3_state["active_session"]
+            active_name = str(active_sess.get("session_name") or "").strip()
             if active_name:
                 target_session = active_name
+            if active_sess.get("boot_backend"):
+                try:
+                    active_backend = normalize_boot_backend(active_sess.get("boot_backend"))
+                except ValueError:
+                    pass
+            active_runtime_id = str(
+                active_sess.get("runtime_id") or active_sess.get("endpoint") or ""
+            ).strip()
 
-        colab_bin = self._resolved_colab_bin()
-        try:
-            self._command_runner([colab_bin, "stop", "-s", target_session], 120.0)
-        except Exception:
-            pass
+        if active_backend == "public_api" and active_runtime_id:
+            try:
+                pub_mod = importlib.import_module("scripts.r33_colab.runner.public_api")
+                client = pub_mod.ColabPublicApiClient()
+                client.delete_runtime(active_runtime_id)
+            except Exception:
+                pass
+        elif active_backend != "public_api":
+            colab_bin = self._resolved_colab_bin()
+            try:
+                self._command_runner([colab_bin, "stop", "-s", target_session], 120.0)
+            except Exception:
+                pass
 
         if data is not None:
             stopped_status = dict(data)

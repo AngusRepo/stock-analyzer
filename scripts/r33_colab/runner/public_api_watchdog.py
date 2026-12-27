@@ -82,6 +82,7 @@ DEFAULT_WATCHDOG_READY_POLL_INTERVAL_S = 0.25
 DEFAULT_WATCHDOG_DELETE_BACKOFF_S: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 30.0, 60.0)
 MAX_WATCHDOG_DELETE_BACKOFF_S = 60.0
 WATCHDOG_NOTIFY_FAILURE_THRESHOLD = 5
+MAX_WATCHDOG_RUNTIME_S = 30 * 3600  # 108,000 s (30h hard max, matching monthly MAX_VM_WALL_S; Card #992 §5)
 _OWNER_ONLY_MODE = 0o600
 
 
@@ -523,9 +524,10 @@ def arm_watchdog_state(
         raise ValueError("boot_attempts_ledger_must_be_non_empty")
     clean_rt_id = validate_runtime_id(runtime_id)
     eff_max_s = float(max_runtime_s)
-    if eff_max_s <= 0.0 or eff_max_s > float(MAX_TEN_YEAR_SINGLE_VM_RUNTIME_S):
+    hard_cap_s = max(float(MAX_TEN_YEAR_SINGLE_VM_RUNTIME_S), float(MAX_WATCHDOG_RUNTIME_S))
+    if eff_max_s <= 0.0 or eff_max_s > hard_cap_s:
         raise ValueError(
-            f"invalid_max_runtime_s:{max_runtime_s!r}:must_be_in_(0,{MAX_TEN_YEAR_SINGLE_VM_RUNTIME_S}]"
+            f"invalid_max_runtime_s:{max_runtime_s!r}:must_be_in_(0,{int(hard_cap_s)}]"
         )
     boot_dt = boot_requested_at_utc.astimezone(timezone.utc)
     boot_epoch = float(boot_dt.timestamp())

@@ -124,10 +124,10 @@ from .transport import (
     shield_termination_signals,
 )
 
-# Card #702 stdlib-only Public API defaults (F5: zero top-level import of `requests`/`filelock`).
+# Card #702 / Card #992 §5 stdlib-only Public API defaults (F5: zero top-level import of `requests`/`filelock`).
 DEFAULT_PUBLIC_API_BASE = "https://colaboratory.googleapis.com"
 DEFAULT_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
-HARD_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
+HARD_PUBLIC_API_MAX_RUNTIME_S = MAX_VM_WALL_S  # 30h = 108,000s (Card #992 §5: configurable for ~24h 30-model monthly runs)
 DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
 HARD_PUBLIC_API_SESSION_CU_CAP = 15.0
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60
@@ -1223,6 +1223,7 @@ class RunnerConfig:
     boot_cooldown_s: float = DEFAULT_BOOT_COOLDOWN_S
     assign_retries: int = 0
     boot_card_id: str = ""
+    gpu_type: str | None = None
 
     def __post_init__(self) -> None:
         raw_siblings = self.sibling_runs_roots

@@ -66,11 +66,21 @@ from .keychain import (
     load_poller_secrets_config,
     read_discord_webhook_url,
     read_totp_secret,
+    resolve_public_api_quota_project,
     validate_runtime_user_isolation,
 )
 from .redact import RedactingLogFilter, redact_sensitive_text
 
 EXTERNAL_HEARTBEAT_SCHEMA_VERSION = "r33-external-heartbeat-v1"
+FORBIDDEN_NON_SECRET_CONFIG_KEYS: tuple[str, ...] = (
+    "colab_public_api_quota_project",
+    "quota_project",
+    "quota_project_id",
+    "google_cloud_project",
+    "oauth_token",
+    "refresh_token",
+    "proxy_token",
+)
 DEFAULT_COHORTS_PREFIX = "walk_forward/oof_cohorts/"
 DEFAULT_STATE_PATH = Path.home() / ".local" / "state" / "stockvision" / "r33_colab_poller_state.json"
 
@@ -651,9 +661,15 @@ def build_confirmation_card_body(
     *,
     requires_resume: bool = False,
     bucket_names: Iterable[str] = (),
+    boot_backend: str = "cli",
+    gpu_type: str = "A100",
+    max_runtime_s: int | None = None,
+    extra_secrets: Iterable[str] = (),
 ) -> str:
-    """Render confirmation card body with all SPEC §2.1 / C7 fields and zero secrets."""
+    """Render confirmation card body with all SPEC §2.1 / C7 / Card #992 fields and zero secrets."""
     kind_label = "Part 1 (OOF)" if request.request_kind == "oof" else "Part 2 (Full-Fit)"
+    eff_backend = str(boot_backend or "cli").strip().lower() or "cli"
+    eff_gpu = str(gpu_type or "A100").strip().upper() or "A100"
     cu_text = (
         f"{cu_balance.remaining_cu:.2f} CU ({cu_balance.summary})"
         if cu_balance.remaining_cu is not None
@@ -666,14 +682,23 @@ def build_confirmation_card_body(
     )
     expected_action = "resume" if requires_resume else "go"
 
-    raw_body = "\n".join(
+    meta_lines = [
+        "Parent: #663",
+        "",
+        "## R33 Colab 月訓授權確認卡",
+        "",
+        f"- **Cohort**: `{request.cohort_id}`",
+        f"- **Stage**: `{kind_label}`",
+        f"- **Boot Backend**: `{eff_backend}`",
+        f"- **GPU 機型**: `{eff_gpu}`（等不到時每 45 分鐘重試、最多 8 次後回報 `gpu_unavailable`，不自動改換其他機型）",
+    ]
+    if max_runtime_s is not None:
+        hours_str = f"{float(max_runtime_s) / 3600.0:.2f}".rstrip("0").rstrip(".")
+        meta_lines.append(
+            f"- **單次時間上限**: `{int(max_runtime_s)}s`（約 `{hours_str}h`，看守強制關機同步）"
+        )
+    meta_lines.extend(
         [
-            "Parent: #663",
-            "",
-            "## R33 Colab 月訓授權確認卡",
-            "",
-            f"- **Cohort**: `{request.cohort_id}`",
-            f"- **Stage**: `{kind_label}`",
             f"- **候選模型數**: `{len(request.candidate_models)}`",
             f"- **目前 CU 餘額**: `{cu_text}`",
             f"- **預估 CU / 時間**: `{request.estimated_cu_range}` / `{request.estimated_wall_hours}`（stage cap: `{request.stage_cu_cap} CU`）",
@@ -689,7 +714,12 @@ def build_confirmation_card_body(
             "- 本卡為一次性工作項目，run 完成或終止後將自動移至 Done。",
         ]
     )
-    return redact_sensitive_text(raw_body, bucket_names=bucket_names)
+    raw_body = "\n".join(meta_lines)
+    return redact_sensitive_text(
+        raw_body,
+        extra_secrets=extra_secrets,
+        bucket_names=bucket_names,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -714,6 +744,10 @@ class ColabPoller:
         keychain_service: str = DEFAULT_KEYCHAIN_SERVICE,
         totp_account: str = DEFAULT_TOTP_ACCOUNT,
         bucket_names: Iterable[str] = (),
+        extra_secrets: Iterable[str] = (),
+        boot_backend: str = "cli",
+        gpu_type: str = "A100",
+        max_runtime_s: int | None = None,
         card_labels: Sequence[str] = ("r33-colab-confirm",),
         max_comment_age_seconds: int = DEFAULT_MAX_COMMENT_AGE_SECONDS,
         max_failed_totp_attempts: int = DEFAULT_MAX_FAILED_TOTP_ATTEMPTS,
@@ -734,6 +768,10 @@ class ColabPoller:
         self._keychain_service = keychain_service
         self._totp_account = totp_account
         self._bucket_names = tuple(b for b in bucket_names if b)
+        self._extra_secrets = tuple(s for s in extra_secrets if isinstance(s, str) and s.strip())
+        self._boot_backend = str(boot_backend or "cli").strip().lower() or "cli"
+        self._gpu_type = str(gpu_type or "A100").strip().upper() or "A100"
+        self._max_runtime_s = int(max_runtime_s) if max_runtime_s is not None else None
         self._card_labels = tuple(
             lbl.strip() for lbl in card_labels if isinstance(lbl, str) and lbl.strip()
         )
@@ -745,14 +783,18 @@ class ColabPoller:
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
 
         self._logger = logger or logging.getLogger("scripts.r33_colab.poller")
-        self._log_filter = RedactingLogFilter(bucket_names=self._bucket_names)
+        self._log_filter = RedactingLogFilter(
+            extra_secrets=self._extra_secrets,
+            bucket_names=self._bucket_names,
+        )
         if not any(isinstance(f, RedactingLogFilter) for f in self._logger.filters):
             self._logger.addFilter(self._log_filter)
 
     def _redact(self, text: str, *, extra_secrets: Iterable[str] = ()) -> str:
+        merged_secrets = (*self._extra_secrets, *extra_secrets)
         return redact_sensitive_text(
             text,
-            extra_secrets=extra_secrets,
+            extra_secrets=merged_secrets,
             bucket_names=self._bucket_names,
         )
 
@@ -837,10 +879,14 @@ class ColabPoller:
             "schema_version": EXTERNAL_HEARTBEAT_SCHEMA_VERSION,
             "cohort_id": cohort_id,
             "producer": "colab",
+            "boot_backend": self._boot_backend,
+            "gpu_type": self._gpu_type,
             "updated_at": self._now().isoformat(),
             "stage": stage,
             "run_key": run_key,
         }
+        if self._max_runtime_s is not None:
+            payload["max_runtime_s"] = self._max_runtime_s
         if authorized_at:
             payload["authorized_at"] = authorized_at
         if session_id:
@@ -1127,6 +1173,10 @@ class ColabPoller:
             cu_balance,
             requires_resume=False,
             bucket_names=self._bucket_names,
+            boot_backend=self._boot_backend,
+            gpu_type=self._gpu_type,
+            max_runtime_s=self._max_runtime_s,
+            extra_secrets=self._extra_secrets,
         )
         if self._dry_run:
             self._logger.info(
@@ -1155,6 +1205,9 @@ class ColabPoller:
             session_count=0,
             requires_resume=False,
             parent_oof_run_key=prior_oof.run_key if prior_oof else None,
+            boot_backend=self._boot_backend,
+            gpu_type=self._gpu_type,
+            max_runtime_s=self._max_runtime_s,
         )
         self._auth_store.upsert_run(record, now=self._now())
         report.cards_opened.append(request.run_key)
@@ -1988,6 +2041,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path or executable name for official `colab` CLI (default: colab; auto-checks ~/.local/bin/colab).",
     )
     parser.add_argument(
+        "--boot-backend",
+        choices=("cli", "public_api"),
+        default=None,
+        help="VM boot backend passed to C3 runner ('cli' default legacy flow, or 'public_api' official Colab Public API).",
+    )
+    parser.add_argument(
+        "--gpu-type",
+        choices=("A100", "L4"),
+        default=None,
+        help="Target GPU type recorded in confirmation card/receipt and forwarded to runner (default: A100).",
+    )
+    parser.add_argument(
+        "--boot-attempts-ledger",
+        type=Path,
+        default=None,
+        help="Shared cross-user JSONL boot attempts ledger path (e.g. /Users/Shared/stockvision-r33-boot/boot_attempts.jsonl).",
+    )
+    parser.add_argument(
+        "--shared-boot-group",
+        default=None,
+        help="Optional macOS group name enforced on shared boot ledger & directory (e.g. r33boot).",
+    )
+    parser.add_argument(
+        "--public-api-max-runtime-s",
+        type=int,
+        default=None,
+        help="Configurable Public API wall-time cap in seconds synced to watchdog force-delete deadline (e.g. 86400 for 24h; max 108000 = 30h).",
+    )
+    parser.add_argument(
+        "--public-api-session-cu-cap",
+        type=float,
+        default=None,
+        help="Optional single-session CU cap override for public_api mode.",
+    )
+    parser.add_argument(
         "--unlock-card",
         default=None,
         help="Manually unlock a locked confirmation card by run_key in local state JSON and exit (S4).",
@@ -2030,6 +2118,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         cfg = _load_non_secret_config(args.config_file)
+        leaked_cfg_keys = [
+            k for k in FORBIDDEN_NON_SECRET_CONFIG_KEYS
+            if k in cfg and str(cfg.get(k) or "").strip()
+        ]
+        if leaked_cfg_keys:
+            logger.error(
+                "Non-secret poller config MUST NOT store credentials or quota project keys (%s); "
+                "move them to r33poller 0600 secrets file or r33poller env.",
+                ",".join(leaked_cfg_keys),
+            )
+            return 2
 
         # S1: Cross-process non-blocking flock so overlapping launchd / manual runs never race.
         lock_path = Path(args.state_path).with_suffix(Path(args.state_path).suffix + ".lock")
@@ -2128,6 +2227,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else MacOSKeychainReader()
             )
             discord: DiscordNotifier
+            secrets_cfg = None
             if secrets_config_path is not None:
                 try:
                     secrets_cfg = load_poller_secrets_config(secrets_config_path)
@@ -2160,6 +2260,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     bucket_names=(bucket_name,),
                 )
 
+            quota_project_val = resolve_public_api_quota_project(secrets_cfg)
+            if quota_project_val:
+                extra_secret_values.append(quota_project_val)
+                redacting_filter.register_secret(quota_project_val)
+
             try:
                 from google.cloud import storage  # type: ignore[import-not-found]
             except ImportError as exc:
@@ -2170,6 +2275,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 C3AdapterConfig,
                 ColabCliCuBalanceProvider,
                 DetachedC3RunnerAdapter,
+                DEFAULT_BOOT_BACKEND,
+                DEFAULT_GPU_TYPE,
+                normalize_boot_backend,
+                normalize_gpu_type,
             )
 
             client = storage.Client()
@@ -2231,6 +2340,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             stage_oof_raw = str(_resolve_opt(args.stage_oof, cfg, "stage_oof", "monthly_oof")).strip() or "monthly_oof"
             stage_full_fit_raw = str(_resolve_opt(args.stage_full_fit, cfg, "stage_full_fit", "monthly_full_fit")).strip() or "monthly_full_fit"
             extra_runner_cfg = cfg.get("extra_runner_config") if isinstance(cfg.get("extra_runner_config"), dict) else {}
+            boot_backend_val = normalize_boot_backend(
+                _resolve_opt(args.boot_backend, cfg, "boot_backend", DEFAULT_BOOT_BACKEND)
+            )
+            gpu_type_val = normalize_gpu_type(
+                _resolve_opt(args.gpu_type, cfg, "gpu_type", DEFAULT_GPU_TYPE)
+            )
+            boot_ledger_raw = _resolve_opt(args.boot_attempts_ledger, cfg, "boot_attempts_ledger")
+            shared_boot_group_raw = _resolve_opt(args.shared_boot_group, cfg, "shared_boot_group")
+            max_runtime_raw = _resolve_opt(args.public_api_max_runtime_s, cfg, "public_api_max_runtime_s")
+            max_runtime_val = int(max_runtime_raw) if max_runtime_raw is not None else None
+            session_cu_cap_raw = _resolve_opt(args.public_api_session_cu_cap, cfg, "public_api_session_cu_cap")
+            session_cu_cap_val = float(session_cu_cap_raw) if session_cu_cap_raw is not None else None
 
             adapter_cfg = C3AdapterConfig(
                 runs_root=Path(runs_root_raw),
@@ -2252,6 +2373,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config_path=Path(args.config_file) if args.config_file is not None else None,
                 gh_bin=gh_bin_raw,
                 colab_bin=colab_bin_raw,
+                boot_backend=boot_backend_val,
+                gpu_type=gpu_type_val,
+                boot_attempts_ledger=Path(boot_ledger_raw) if boot_ledger_raw else None,
+                shared_boot_group=str(shared_boot_group_raw).strip() if shared_boot_group_raw else None,
+                public_api_max_runtime_s=max_runtime_val,
+                public_api_session_cu_cap=session_cu_cap_val,
                 extra_runner_config=extra_runner_cfg,
             )
             preflight_issues = adapter_cfg.validate_preflight(require_producer_source_sha=False)
@@ -2297,6 +2424,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 keychain_service=args.keychain_service,
                 totp_account=args.totp_account,
                 bucket_names=(bucket_name,),
+                extra_secrets=tuple(extra_secret_values),
+                boot_backend=boot_backend_val,
+                gpu_type=gpu_type_val,
+                max_runtime_s=max_runtime_val,
                 card_labels=card_labels,
                 max_comment_age_seconds=max_age_s,
                 max_failed_totp_attempts=max_failed,

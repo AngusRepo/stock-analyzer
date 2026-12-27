@@ -1393,6 +1393,7 @@ rec = run_ephemeral_modal_load(
     output_dir=out_dir,
     card_id="704",
     candidates=("TabM",),
+    live_sha="a" * 40,
     repo_root=repo_root,
     modal_module=fake,
 )

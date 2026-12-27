@@ -14,7 +14,7 @@ Card #726, board#888, and CR r1 fixes (F2 & S1):
 - Verifies Modal `image_id` on BOTH consolidated receipt and every per-model receipt matches
   `resolve_verified_image_id` (`modal_app.py` == `lock_receipt.json`).
 - Verifies Modal ephemeral-only (`deployed=False`, `ephemeral_only=True`), hard USD budget caps
-  (`#704 <= US$1.00`, `#726 <= US$2.00`), AND that `total_cost_usd` equals the exact sum of
+  (`#704 <= US$1.00`, `#726 <= US$3.30`), AND that `total_cost_usd` equals the exact sum of
   per-model `cost_usd` across all receipts.
 - Runs real controller validators `validate_release_training_contract`,
   `validate_release_artifact_receipts`, and `artifacts_missing_pit_binding` covering EVERY compared
@@ -60,6 +60,7 @@ from .modal_ephemeral_loader import (
     CARD_BUDGET_CAPS_USD,
     D7_DEC29_NEW_ALIASES,
     D7_REQUIRED_NEW_ALIASES,
+    DEFAULT_MODAL_GPU_TYPE,
     MIN_SERVING_FIXTURE_ROWS,
     ModelTypeSpec,
     UnknownModelTypeError,
@@ -458,6 +459,17 @@ def _resolve_alias_expected_fixture(
     return alias_rows, alias_symbols
 
 
+def _check_serving_gpu(spec: ModelTypeSpec, receipt: Mapping[str, Any]) -> list[str]:
+    """Formal serving runs on L4: a GPU model loaded on any other tier does not prove serving parity."""
+    if not spec.requires_gpu:
+        return []
+    rec_gpu = str(receipt.get("gpu_type") or "").strip()
+    rec_tier = str(receipt.get("compute_tier") or "").strip()
+    if rec_gpu == DEFAULT_MODAL_GPU_TYPE and rec_tier == f"gpu_{DEFAULT_MODAL_GPU_TYPE.lower()}":
+        return []
+    return [f"modal_gpu_not_serving_type:gpu_type={rec_gpu or '<missing>'}:tier={rec_tier or '<missing>'}"]
+
+
 def _check_v3_type_invariants(
     spec: ModelTypeSpec,
     receipt: Mapping[str, Any],
@@ -752,6 +764,7 @@ def _evaluate_gate(
     prior_spent_usd: float,
     require_release_receipts: bool,
     repo_root: Path | None,
+    claimed_live_sha: str | None = None,
 ) -> tuple[GateRow, dict[str, Any]]:
     provenance: dict[str, Any] = {}
     try:
@@ -817,6 +830,11 @@ def _evaluate_gate(
         expected_image_id = resolve_verified_image_id(repo_root=repo_root)
         fixture_doc = _load_optional_serving_fixture_doc(input_dir)
         expected_live_sha = str(receipts_doc.get("live_sha") or "").strip().lower() or None
+        claimed_sha = str(claimed_live_sha or "").strip().lower()
+        if expected_live_sha is None:
+            failures.append("modal_receipts_live_sha_missing")
+        elif claimed_sha and claimed_sha != expected_live_sha:
+            failures.append(f"modal_receipts_live_sha_not_claimed:receipts={expected_live_sha}:claimed={claimed_sha}")
 
         # Consolidated receipt checks: ephemeral-only, verified prod image_id, budget cap, and exact cost sum.
         if receipts_doc.get("ephemeral_only") is not True or receipts_doc.get("deployed") is not False:
@@ -952,7 +970,7 @@ def _evaluate_gate(
                     rec,
                     expected_image_id=expected_image_id,
                     expected_live_sha=expected_live_sha,
-                )
+                ) + _check_serving_gpu(spec, rec)
                 if inv_errs:
                     invariant_failures[alias] = inv_errs
 
@@ -994,6 +1012,8 @@ def _evaluate_gate(
             unverified_aliases.sort()
             failures.extend(val_errs)
 
+        # Loaded but outside this gate's list: not compared here, so say so instead of passing silently.
+        not_compared = sorted(set(receipts_map) - set(target_aliases))
         unique_exp_rows = sorted(set(expected_rows_by_alias.values()))
         passed = not failures
         reason = f"{gate_name.lower()}_forward_equivalence_and_serving_load_passed" if passed else ";".join(failures)
@@ -1004,6 +1024,7 @@ def _evaluate_gate(
             metrics={
                 "expected_model_type_count": len(target_aliases),
                 "compared_count": len(grades),
+                "loaded_not_compared_count": len(not_compared),
                 "expected_forward_rows": unique_exp_rows[0] if len(unique_exp_rows) == 1 else None,
                 "expected_forward_rows_distinct_count": len(unique_exp_rows),
                 "receipt_file_count": len(resolved_receipt_paths),
@@ -1031,6 +1052,7 @@ def _evaluate_gate(
                 "expected_forward_rows_by_alias": expected_rows_by_alias,
                 "source_receipt_files": list(receipts_doc.get("source_receipt_files") or []),
                 "unknown_types": unknown_types,
+                "loaded_not_compared": not_compared,
                 "missing_files": missing_files,
                 "forward_contract_errors": forward_contract_errors,
                 "drift_aliases": drift_aliases,
@@ -1102,6 +1124,7 @@ def check_gc2_d7(
                 prior_spent_usd=prior_spent_usd,
                 require_release_receipts=require_release_receipts,
                 repo_root=repo_root,
+                claimed_live_sha=live_sha,
             )
             gates.append(row)
             merged_prov.update({k: v for k, v in prov.items() if v})
@@ -1122,6 +1145,7 @@ def check_gc2_d7(
                 prior_spent_usd=prior_spent_usd,
                 require_release_receipts=require_release_receipts,
                 repo_root=repo_root,
+                claimed_live_sha=live_sha,
             )
             gates.append(row)
             merged_prov.update({k: v for k, v in prov.items() if v})
@@ -1139,7 +1163,7 @@ def check_gc2_d7(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="check_gc2_d7",
-        description="G-C2 (#704, $1 cap) & D7 (#726, $2 cap) Colab vs Modal serving forward checker",
+        description="G-C2 (#704, $1 cap) & D7 (#726, $3.30 cap) Colab vs Modal serving forward checker",
     )
     parser.add_argument("--input-dir", required=True, type=Path, help="Input directory with colab_forward/, modal_forward/, modal_load_receipts.json")
     parser.add_argument("--gate", choices=("G-C2", "D7", "both"), default="G-C2", help="Gate(s) to evaluate")

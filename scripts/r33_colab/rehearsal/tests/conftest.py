@@ -788,6 +788,8 @@ def make_valid_v3_receipt_entry(
         "budget_card": card_id,
         "cost_usd": cost_usd,
         "elapsed_s": 1.25,
+        "gpu_type": "L4" if spec.requires_gpu else None,
+        "compute_tier": "gpu_l4" if spec.requires_gpu else "cpu_2",
         "loaded_ok": True,
         "weights_only_loaded": weights_only,
         "invariants": invariants,

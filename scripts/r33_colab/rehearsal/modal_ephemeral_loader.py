@@ -17,7 +17,7 @@ board#888, and CR r1 fixes (F1 & S1):
   estimated cost for actual spend.
 - Hard, unbypassable USD budget caps enforced in code:
     * Card `#704` (C10 G-C2): US$1.00 (`BUDGET_CAP_704_USD = 1.00`)
-    * Card `#726` (D7):       US$2.00 (`BUDGET_CAP_726_USD = 2.00`)
+    * Card `#726` (D7):       US$3.30 (`BUDGET_CAP_726_USD = 3.30`, Wei 2026-12-27)
 - Verifies `modal_app.py` `Image.from_id(...)` matches `scripts/r33_colab/env/lock/lock_receipt.json`.
 """
 from __future__ import annotations
@@ -71,7 +71,7 @@ from .modal_container_worker import (
 
 # Hard USD budget caps per Wei D7 / board#888 (NOT overridable upward).
 BUDGET_CAP_704_USD: float = 1.00
-BUDGET_CAP_726_USD: float = 2.00
+BUDGET_CAP_726_USD: float = 3.30  # Wei 2026-12-27 (was 2.00)
 CARD_BUDGET_CAPS_USD: Mapping[str, float] = {
     "704": BUDGET_CAP_704_USD,
     "726": BUDGET_CAP_726_USD,
@@ -111,6 +111,12 @@ _HEAVY_FIXTURE_DATA_KEYS: frozenset[str] = frozenset({
 # Pre-call conservative admission estimates (used ONLY for pre-flight cap gate, NEVER recorded as actual spend).
 DEFAULT_GPU_LOAD_ESTIMATE_USD: float = 0.04
 DEFAULT_CPU_LOAD_ESTIMATE_USD: float = 0.01
+
+# Hard per-call timeout given to Modal; a call can never bill more function time than this.
+MODAL_CALL_TIMEOUT_S: int = 300
+# TimeXer's real fixture peaks at ~4 GB in the container; same request as the prod L4 function.
+MODAL_CONTAINER_MEMORY_MIB: int = 8192
+SPEND_LEDGER_FILENAME: str = "modal_spend_ledger.json"
 
 EPHEMERAL_APP_NAME_PREFIX = "stockvision-r33-ephemeral-loader"
 CPU_FUNCTION_NAME = "load_serving_cpu"
@@ -324,7 +330,7 @@ def resolve_model_type_spec(alias: str) -> ModelTypeSpec:
 
 
 def resolve_hard_budget_cap(card_id: str, *, max_budget_usd: float | None = None) -> float:
-    """Enforce hard USD budget cap (`#704` = $1.00, `#726` = $2.00); overrides may only tighten."""
+    """Enforce hard USD budget cap (`#704` = $1.00, `#726` = $3.30); overrides may only tighten."""
     clean_card = str(card_id or "").strip().lstrip("#")
     if clean_card not in CARD_BUDGET_CAPS_USD:
         raise BudgetCapExceededError(
@@ -395,6 +401,11 @@ def compute_modal_cost_usd(
     else:
         hourly_rate = MODAL_CPU_USD_PER_HOUR
     return round(max(1e-6, (secs / 3600.0) * hourly_rate), 6)
+
+
+def worst_case_call_cost_usd(*, requires_gpu: bool, gpu_type: str = DEFAULT_MODAL_GPU_TYPE) -> float:
+    """Cost of one call that runs until the Modal timeout (what the pre-call cap gate must assume)."""
+    return compute_modal_cost_usd(elapsed_s=MODAL_CALL_TIMEOUT_S, requires_gpu=requires_gpu, gpu_type=gpu_type)
 
 
 def resolve_verified_image_id(
@@ -627,7 +638,14 @@ def run_ephemeral_modal_load(
     if not target_aliases:
         raise ValueError("candidate_list_empty")
 
-    resolved_live_sha = live_sha or manifest_doc.get("live_sha")
+    # Receipts without a code SHA are rejected by `check_gc2_d7`; stop here, before any spend.
+    resolved_live_sha = str(live_sha or manifest_doc.get("live_sha") or "").strip().lower()
+    if len(resolved_live_sha) != 40 or any(ch not in "0123456789abcdef" for ch in resolved_live_sha):
+        raise ValueError(f"live_sha_missing_or_invalid:{resolved_live_sha or '<missing>'}")
+    # One output dir per run: a second run would overwrite the first run's receipts and spend record.
+    for stale_name in ("modal_load_receipts.json", SPEND_LEDGER_FILENAME):
+        if (out / stale_name).exists():
+            raise ValueError(f"output_dir_already_used:{stale_name}")
 
     # Fail-closed validation of ALL aliases, artifact files, metadata files, and per-alias fixtures
     # BEFORE touching Modal or spending $0.01.
@@ -697,6 +715,15 @@ def run_ephemeral_modal_load(
             f"estimated={total_estimated}:cumulative_estimated={round(prior_spent + total_estimated, 6)}:cap={hard_cap_usd}"
         )
 
+    largest_call = max(
+        worst_case_call_cost_usd(requires_gpu=spec.requires_gpu, gpu_type=resolved_gpu_type) for spec, _ in resolved_items
+    )
+    if prior_spent + largest_call > hard_cap_usd + 1e-9:
+        raise BudgetCapExceededError(
+            f"worst_case_call_exceeds_hard_cap:card={card_id}:prior_spent={prior_spent}:"
+            f"worst_case_call={largest_call}:cap={hard_cap_usd}"
+        )
+
     if modal_module is None:
         import modal as _real_modal  # noqa: PLC0415
 
@@ -730,6 +757,21 @@ def run_ephemeral_modal_load(
 
     spent_usd = 0.0
     per_model_receipts: dict[str, dict[str, Any]] = {}
+
+    def _write_spend_ledger(in_flight_alias: str | None, in_flight_worst_usd: float) -> None:
+        """Persist spend before and after every call, so a failed run still tells the next `--prior-spent-usd`."""
+        (out / SPEND_LEDGER_FILENAME).write_text(
+            json.dumps({
+                "schema_version": "r33-colab-modal-spend-ledger-v1",
+                "budget_card": str(card_id).lstrip("#"),
+                "prior_spent_usd": prior_spent,
+                "run_spent_usd": spent_usd,
+                "in_flight_alias": in_flight_alias,
+                "in_flight_worst_case_usd": in_flight_worst_usd,
+                "next_prior_spent_usd": round(prior_spent + spent_usd + in_flight_worst_usd, 6),
+            }, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     with ExitStack() as stack:
         fn_volumes: dict[str, Any] = {}
@@ -766,7 +808,8 @@ def run_ephemeral_modal_load(
             name=CPU_FUNCTION_NAME,
             image=dep_image,
             cpu=2,
-            timeout=300,
+            memory=MODAL_CONTAINER_MEMORY_MIB,
+            timeout=MODAL_CALL_TIMEOUT_S,
             **vol_kwargs,
         )(_load_serving_in_modal_cpu)
         remote_gpu_fn = app.function(
@@ -774,14 +817,16 @@ def run_ephemeral_modal_load(
             image=dep_image,
             gpu=resolved_gpu_type,
             cpu=2,
-            timeout=300,
+            memory=MODAL_CONTAINER_MEMORY_MIB,
+            timeout=MODAL_CALL_TIMEOUT_S,
             **vol_kwargs,
         )(_load_serving_in_modal_gpu)
 
         with app.run():
             for spec, item in resolved_items:
                 alias = item["alias"]
-                next_est = float(item["estimated_cost_usd"])
+                next_worst = worst_case_call_cost_usd(requires_gpu=spec.requires_gpu, gpu_type=resolved_gpu_type)
+                next_est = max(float(item["estimated_cost_usd"]), next_worst)
                 if prior_spent + spent_usd + next_est > hard_cap_usd + 1e-9:
                     raise BudgetCapExceededError(
                         f"pre_call_budget_cap_exceeded:card={card_id}:alias={alias}:"
@@ -813,6 +858,7 @@ def run_ephemeral_modal_load(
                     rpc_payload["fixture_payload"] = item["fixture_payload"]
 
                 target_fn = remote_gpu_fn if spec.requires_gpu else remote_cpu_fn
+                _write_spend_ledger(alias, next_worst)
                 remote_res = target_fn.remote(rpc_payload)
                 if not isinstance(remote_res, dict):
                     raise ValueError(f"modal_remote_result_not_object:{alias}")
@@ -859,6 +905,7 @@ def run_ephemeral_modal_load(
 
                 spent_usd = round(spent_usd + actual_cost, 6)
                 cumulative_spent_usd = round(prior_spent + spent_usd, 6)
+                _write_spend_ledger(None, 0.0)
                 if cumulative_spent_usd > hard_cap_usd + 1e-9:
                     raise BudgetCapExceededError(
                         f"post_call_budget_cap_exceeded:card={card_id}:alias={alias}:"
@@ -950,13 +997,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser = argparse.ArgumentParser(
         prog="modal_ephemeral_loader",
-        description="Ephemeral Modal serving loader for G-C2 (#704, $1 cap) and D7 (#726, $2 cap). NEVER deploys.",
+        description="Ephemeral Modal serving loader for G-C2 (#704, $1 cap) and D7 (#726, $3.30 cap). NEVER deploys.",
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--input-dir", required=True, type=Path, help="Input directory containing load_manifest.json")
     parser.add_argument("--output-dir", required=True, type=Path, help="Output directory for modal_forward/ & receipts")
-    parser.add_argument("--card", required=True, choices=("704", "726"), help="Budget owner card (#704=$1, #726=$2)")
+    parser.add_argument("--card", required=True, choices=("704", "726"), help="Budget owner card (#704=$1, #726=$3.30)")
     parser.add_argument("--max-budget-usd", type=float, default=None, help="Optional tighter USD cap (<= card hard cap)")
     parser.add_argument(
         "--prior-spent-usd",

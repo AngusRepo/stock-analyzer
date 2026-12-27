@@ -6,7 +6,7 @@ Covers all five Card #704 items (Claude SA 2026-12-27):
 2. Per-alias fixture slicing + ephemeral Modal Volume transport for large payloads (TimeXer ~412 MB class).
 3. Merging multiple `modal_load_receipts.json` files (fail-closed on duplicate model, different image_id,
    different live_sha, missing live_sha, per-shard cost mismatch, or combined budget cap exceeded).
-4. Cumulative `--prior-spent-usd` budget cap enforcement (without raising hard card caps $1 / $2).
+4. Cumulative `--prior-spent-usd` budget cap enforcement (hard card caps $1 / $3.30).
 5. `--gpu-type` L4 selection & invalid GPU type fail-closed validation.
 """
 from __future__ import annotations
@@ -782,9 +782,9 @@ def test_multi_receipt_merge_pass_and_all_failure_modes(tmp_path: Path) -> None:
 
 
 def test_prior_spent_usd_cumulative_budget_cap_loader_and_checker(tmp_path: Path) -> None:
-    # Hard caps MUST NOT be raised!
+    # Hard caps: #704 unchanged; #726 raised to US$3.30 by Wei on 2026-12-27.
     assert BUDGET_CAP_704_USD == 1.00
-    assert BUDGET_CAP_726_USD == 2.00
+    assert BUDGET_CAP_726_USD == 3.30
 
     in_dir, _, _, _, _ = _build_two_tree_manifest_with_different_counts(tmp_path / "prior_in", est_cost=0.25)
     fake_modal = _FakeModalModule(volume_root=tmp_path / "vols_prior")

@@ -20,6 +20,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -860,7 +861,7 @@ class ColabTransport:
     monotonic_fn: Callable[[], float] = time.monotonic
     use_public_api: bool = False
     assign_retries: int = 0
-    before_cli_hook: Callable[[str], None] | None = None
+    before_cli_hook: Callable[..., None] | None = None
     on_session_not_found_hook: Callable[[str, str], bool] | None = None
 
     def __post_init__(self) -> None:
@@ -899,9 +900,35 @@ class ColabTransport:
         """
         return ["--public-api"] if self.use_public_api else []
 
-    def _run_before_cli_hook(self, op: str) -> None:
-        if self.before_cli_hook is not None:
-            self.before_cli_hook(op)
+    def _run_before_cli_hook(self, op: str, timeout_s: float | None = None) -> None:
+        hook = self.before_cli_hook
+        if hook is None:
+            return
+        eff_timeout = max(0.0, float(timeout_s or 0.0))
+        accepts_timeout = False
+        try:
+            sig = inspect.signature(hook)
+            params = list(sig.parameters.values())
+            pos_count = sum(
+                1
+                for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            has_kw = any(
+                p.name == "cmd_timeout_s" or p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params
+            )
+            accepts_timeout = has_varargs or pos_count >= 2 or has_kw
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            try:
+                hook(op, eff_timeout)
+                return
+            except TypeError:
+                pass
+        hook(op)
 
     def _build_cli_env(self) -> dict[str, str]:
         """Force `COLAB_CLI_ASSIGN_RETRIES=0` on every `colab` CLI subprocess call (Wei 12/26 AQ)."""
@@ -934,7 +961,7 @@ class ColabTransport:
     ) -> str:
         eff_timeout = self.cli_timeout_s if timeout is None else timeout
         if op in ("sessions", "upload", "download", "ls", "exec"):
-            self._run_before_cli_hook(op)
+            self._run_before_cli_hook(op, eff_timeout)
         proc = self._cli(cli_args, timeout=eff_timeout)
         if proc.returncode != 0:
             raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
@@ -1455,7 +1482,7 @@ class ColabTransport:
 
         Ported from `colab-mining/repo/orchestrator/session.py:ColabRunner._exec_script`.
         """
-        self._run_before_cli_hook("exec")
+        self._run_before_cli_hook("exec", timeout)
         cmd = [
             self.colab_bin,
             *self._public_api_prefix(),
@@ -1524,9 +1551,12 @@ class ColabTransport:
         - Enforces `idle_timeout_s` (default 180s) max gap between subsequent stdout lines.
         - Passes `--timeout <idle_timeout_s>` to `colab exec` as second line of defense.
         """
-        self._run_before_cli_hook("exec")
         eff_start = self.fold_start_deadline_s if start_deadline_s is None else float(start_deadline_s)
         eff_idle = self.fold_idle_timeout_s if idle_timeout_s is None else float(idle_timeout_s)
+        self._run_before_cli_hook(
+            "exec",
+            min(max(0.0, float(overall_timeout_s)), max(eff_idle, float(self.cli_timeout_s))),
+        )
         cmd = [
             self.colab_bin,
             *self._public_api_prefix(),

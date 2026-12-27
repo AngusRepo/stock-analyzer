@@ -2,22 +2,31 @@
 """Card #990 (W4): Inventory-Derived Per-Role Least-Privilege Grants & Connection Budget Generator.
 
 Source SPECs:
-  - `output/cloudsql-wiring-20261227/SPEC.md` §5 (W4)
+  - `output/cloudsql-wiring-20261227/SPEC.md` §5 & §5.1 (W4, 2026-12-27 SA amendment)
   - `output/pg-migrations-cd-74-20261227/SPEC.md` §4 (Card #74 vs Card #990 division of responsibility)
 
 Generates and verifies (`--check`):
   1. `scripts/cloudsql/w4_role_grants_matrix.json` — machine-readable privilege matrix derived from
-     `scripts/cloudsql/all_sql_inventory.json`, 7-domain PG logical schemas, `pg_mirror_schema.sql`,
-     and `Dockerfile.execution-gateway`.
+     `scripts/cloudsql/all_sql_inventory.json`, PG-native SQL/row-lock scans, trigger side-effect
+     analysis, 7-domain PG logical schemas, `pg_mirror_schema.sql`, and `Dockerfile.execution-gateway`.
   2. `scripts/cloudsql/roles_w4.sql` — idempotent Cloud SQL PG16 role DDL (`#972`/`#978` format)
-     for all 6 runtime roles (`sv_trade`, `sv_worker_bg`, `sv_controller`, `sv_readonly`,
-     `sv_gateway`, `sv_m1c_ops`), preserving NOLOGIN & Cloud SQL F1 compatibility.
+     for all 6 runtime roles (`sv_trade` [unified Worker role], `sv_worker_bg` [dormant, merged
+     into `sv_trade`, `CONNECTION LIMIT 0`, NOLOGIN], `sv_controller`, `sv_readonly`,
+     `sv_gateway`, `sv_m1c_ops`), preserving existing LOGIN state & Cloud SQL F1 compatibility.
   3. `scripts/cloudsql/grants_w4.sql` — idempotent per-table least-privilege GRANT SQL
-     (`#972`/`#978` format). STRICTLY FORBIDS whole-schema `ON ALL TABLES IN SCHEMA` write grants
-     and whole-schema `ON ALL SEQUENCES IN SCHEMA` grants.
-  4. `scripts/cloudsql/w4_connection_budget.json` — machine-readable connection budget proving
+     (`#972`/`#978` format). STRICTLY FORBIDS whole-schema `ON ALL TABLES IN SCHEMA` write grants,
+     whole-schema `ON ALL SEQUENCES IN SCHEMA` grants, `WITH GRANT OPTION`, and clears default
+     privileges for both `current_user` and Card #74's `sv_owner`.
+  4. `scripts/cloudsql/login_roles_w4_template.sql` — per-LOGIN-role timeout, read-only,
+     `search_path`, and `CONNECTION LIMIT` template for M1-c (`SET ROLE` does not inherit
+     `ALTER ROLE ... SET` or `rolconnlimit` in PG16, SPEC §5.1 #3).
+  5. `scripts/cloudsql/w4_connection_budget.json` — machine-readable connection budget proving
      `sum(all_role_connection_limits) < 0.70 * db_max_connections` on `db-custom-2-8192`.
-  5. `scripts/cloudsql/w4_connection_budget.md` — human-readable connection budget & formula doc.
+  6. `scripts/cloudsql/w4_connection_budget.md` — human-readable connection budget & formula doc.
+
+Canonical formal execution order (SPEC §5.1 #4):
+  `SHOW max_connections` -> `roles_w4.sql` -> Card #74 `roles_cd_74.sql` -> `grants_w4.sql`
+  -> per-login-role settings (`apply_formal_sql.py configure-w4-logins` / `login_roles_w4_template.sql`).
 
 Division of responsibility (Card #74 §4):
   - Card #74 adds `sv_owner` (NOLOGIN) and 2 CD IAM logins (`sv_cd_migrate`, `sv_cd_check`, 2 conns each).
@@ -26,8 +35,10 @@ Division of responsibility (Card #74 §4):
 
 Security & Hygiene Invariants:
   - Zero passwords, DSNs, GCP project IDs, or SA email literals in any output.
-  - Zero `ON ALL TABLES IN SCHEMA` write grants or `ALTER DEFAULT PRIVILEGES` write grants.
-  - `sv_readonly`: strictly `SELECT`-only (0 INSERT/UPDATE/DELETE/DDL privileges).
+  - Zero `ON ALL TABLES IN SCHEMA` write grants, zero `ON ALL SEQUENCES IN SCHEMA` grants,
+    zero `WITH GRANT OPTION`, and zero `ALTER DEFAULT PRIVILEGES` grants (incl. `sv_owner`).
+  - `sv_worker_bg`: dormant per SPEC §5.1 #1 (merged into `sv_trade`; NOLOGIN, `CONNECTION LIMIT 0`, 0 grants).
+  - `sv_readonly`: strictly `SELECT`-only (0 INSERT/UPDATE/DELETE/DDL privileges; `default_transaction_read_only = on`).
   - `sv_gateway`: strictly `SELECT, INSERT, UPDATE` on the 3 `execution.broker_execution_*`
     tables verified from `Dockerfile.execution-gateway` (0 `paper`, 0 `learning`, 0 `market`,
     0 `core`, 0 `ops`, 0 `research`, 0 `sv_mirror`, 0 `execution.risk_audit_log`, 0 `DELETE`).
@@ -36,6 +47,7 @@ Security & Hygiene Invariants:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -49,11 +61,13 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import build_pg_ddl as bpd  # noqa: E402
+import inventory_all_sql as inv_sql  # noqa: E402
 import schema_logical as sl  # noqa: E402
+import translate_triggers as tt  # noqa: E402
 
-SCHEMA_VERSION_MATRIX = "stockvision-cloudsql-w4-role-grants-matrix-v1"
-SCHEMA_VERSION_BUDGET = "stockvision-cloudsql-w4-connection-budget-v1"
-SPEC_REF = "output/cloudsql-wiring-20261227/SPEC.md §5 (Card #990)"
+SCHEMA_VERSION_MATRIX = "stockvision-cloudsql-w4-role-grants-matrix-v2"
+SCHEMA_VERSION_BUDGET = "stockvision-cloudsql-w4-connection-budget-v2"
+SPEC_REF = "output/cloudsql-wiring-20261227/SPEC.md §5 & §5.1 (Card #990)"
 
 INVENTORY_PATH = SCRIPT_DIR / "all_sql_inventory.json"
 PG_MIRROR_SCHEMA_PATH = SCRIPT_DIR / "pg_mirror_schema.sql"
@@ -62,6 +76,7 @@ DOCKERFILE_GATEWAY_PATH = REPO_ROOT / "Dockerfile.execution-gateway"
 OUT_MATRIX_PATH = SCRIPT_DIR / "w4_role_grants_matrix.json"
 OUT_ROLES_SQL_PATH = SCRIPT_DIR / "roles_w4.sql"
 OUT_GRANTS_SQL_PATH = SCRIPT_DIR / "grants_w4.sql"
+OUT_LOGIN_TEMPLATE_SQL_PATH = SCRIPT_DIR / "login_roles_w4_template.sql"
 OUT_BUDGET_JSON_PATH = SCRIPT_DIR / "w4_connection_budget.json"
 OUT_BUDGET_MD_PATH = SCRIPT_DIR / "w4_connection_budget.md"
 
@@ -85,6 +100,17 @@ DB_MAX_CONNECTIONS = 200
 CLOUDSQL_SYSTEM_RESERVED_CONNECTIONS = 15
 EFFECTIVE_USABLE_MAX_CONNECTIONS = DB_MAX_CONNECTIONS - CLOUDSQL_SYSTEM_RESERVED_CONNECTIONS
 BUDGET_CEILING_RATIO = 0.70
+
+# sv_controller worst case: every ml-controller instance plus every overlapping Job at pool cap
+PG_POOL_MAX_PER_PROCESS = 4
+MAX_OVERLAPPING_CONTROLLER_JOBS = 4
+RUNTIME_SCALING_PATH = REPO_ROOT / "infra" / "gcp-runtime-scaling.json"
+ML_CONTROLLER_MAX_INSTANCES = int(
+    json.loads(RUNTIME_SCALING_PATH.read_text(encoding="utf-8"))["service_policies"]["ml-controller"]["max"]
+)
+SV_CONTROLLER_WORST_CASE_CONNECTIONS = PG_POOL_MAX_PER_PROCESS * (
+    ML_CONTROLLER_MAX_INSTANCES + MAX_OVERLAPPING_CONTROLLER_JOBS
+)
 
 # 10 Cloud Run Jobs deployed under the pipeline runtime identity (all granted `sv_controller`)
 CLOUD_RUN_JOBS: tuple[dict[str, Any], ...] = (
@@ -165,60 +191,68 @@ MANAGED_ROLE_SPECS: tuple[dict[str, Any], ...] = (
         "role": "sv_trade",
         "managed_by": "card-990",
         "category": "runtime_app",
+        "status": "active",
         "can_login": False,
-        "connection_limit": 25,
-        "statement_timeout": "5s",
-        "lock_timeout": "2s",
-        "idle_in_transaction_session_timeout": "30s",
-        "default_transaction_read_only": "off",
-        "callers": [
-            "stockvision-worker (Hyperdrive Config #1: premarket/intraday trading, paper execution, risk audit, API/dashboard/auth routes)"
-        ],
-        "sizing_rationale": "Premarket/intraday Worker Hyperdrive pool: 10-15 concurrent invocations + burst headroom; B1 trading isolation preserves >=25% headroom over background roles.",
-    },
-    {
-        "role": "sv_worker_bg",
-        "managed_by": "card-990",
-        "category": "runtime_app",
-        "can_login": False,
-        "connection_limit": 15,
+        "connection_limit": 40,
         "statement_timeout": "60s",
         "lock_timeout": "5s",
         "idle_in_transaction_session_timeout": "60s",
         "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
         "callers": [
-            "stockvision-worker (Hyperdrive Config #2: evening chain, scheduled cron orchestrator, queue consumers, strategy-learning, admin config/write routes)"
+            "stockvision-worker (Single HYPERDRIVE binding per SPEC §5.1 #1: union of foreground premarket/intraday trading, paper execution, risk audit, API/dashboard/auth routes + background evening chain, cron orchestrator, queue consumers, strategy-learning, admin config/write routes)"
         ],
-        "sizing_rationale": "Evening chain + cron/queue fanout <= 10-12 parallel workers + buffer; bounded so background spikes cannot exhaust pool for sv_trade/sv_gateway.",
+        "sizing_rationale": "Unified stockvision-worker single-Hyperdrive budget (SPEC §5.1 #1): foreground trading (25) + background evening chain/cron/queue fanout (15) merged into sv_trade = 40; statement_timeout=60s & lock_timeout=5s accommodate both cron/evening chain and withDomainTransaction (SPEC §4 #2).",
+    },
+    {
+        "role": "sv_worker_bg",
+        "managed_by": "card-990",
+        "category": "runtime_dormant",
+        "status": "dormant",
+        "can_login": False,
+        "connection_limit": 0,
+        "statement_timeout": "60s",
+        "lock_timeout": "5s",
+        "idle_in_transaction_session_timeout": "60s",
+        "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
+        "callers": [
+            "DORMANT (SPEC §5.1 #1): privileges and 15-connection Worker budget folded into sv_trade; login disabled (NOLOGIN, CONNECTION LIMIT 0, 0 grants) until a future split card."
+        ],
+        "sizing_rationale": "Dormant placeholder retained as NOLOGIN with CONNECTION LIMIT 0 and 0 grants so Stage 1 / Card #74 references do not break while preventing any login or double-counted connection allocation.",
     },
     {
         "role": "sv_controller",
         "managed_by": "card-990",
         "category": "runtime_app",
+        "status": "active",
         "can_login": False,
-        "connection_limit": 20,
+        "connection_limit": 40,
         "statement_timeout": "120s",
         "lock_timeout": "10s",
         "idle_in_transaction_session_timeout": "60s",
         "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
         "callers": [
             "ml-controller Cloud Run service (controller IAM identity, psycopg_pool max_size=4/process)",
             "10 Cloud Run Jobs (pipeline IAM identity: pipeline-v2, verify-v2, screener-v2, s12-structure-batch, optuna-research-sweep, weekly-backtest-research, strategy-mining-research, active8-oof-materialize, l4-distribution-refresh, dataset-snapshot-export; each max_size=4/process)",
         ],
-        "sizing_rationale": "1 warm ml-controller instance (4) + max 4 overlapping Cloud Run Jobs in evening/weekend windows (4x4=16) = 20; aligned with Stage 0/1 roles.sql & Card #972. Hard PG cap prevents controller burst from starving sv_trade or sv_gateway.",
+        "sizing_rationale": "ml-controller max 5 instances (infra/gcp-runtime-scaling.json) x 4 = 20 + max 4 overlapping Cloud Run Jobs x 4 = 16 -> worst case 36, plus 4 headroom = 40.",
     },
     {
         "role": "sv_readonly",
         "managed_by": "card-990",
         "category": "runtime_readonly",
+        "status": "active",
         "can_login": False,
         "connection_limit": 5,
         "statement_timeout": "10s",
         "lock_timeout": "2s",
         "idle_in_transaction_session_timeout": "30s",
         "default_transaction_read_only": "on",
+        "search_path": "sv_compat, pg_catalog",
         "callers": [
-            "stockvision-monitoring Worker (Hyperdrive Config #3: worker/src/monitoring/*, strictly read-only)",
+            "stockvision-monitoring Worker (dedicated read-only Hyperdrive binding: worker/src/monitoring/*, strictly SELECT-only)",
             "Grafana dashboards & ad-hoc read-only diagnostics",
         ],
         "sizing_rationale": "Low-concurrency monitoring health probes and dashboards; default_transaction_read_only=on + SELECT-only table grants enforce defense-in-depth B2 isolation.",
@@ -227,12 +261,14 @@ MANAGED_ROLE_SPECS: tuple[dict[str, Any], ...] = (
         "role": "sv_gateway",
         "managed_by": "card-990",
         "category": "runtime_execution",
+        "status": "active",
         "can_login": False,
         "connection_limit": 4,
         "statement_timeout": "5s",
         "lock_timeout": "2s",
         "idle_in_transaction_session_timeout": "15s",
         "default_transaction_read_only": "off",
+        "search_path": "execution, sv_compat, pg_catalog",
         "callers": [
             "stockvision-execution-gateway Cloud Run service (execution_gateway IAM identity, max=1, concurrency=1, workers=1)"
         ],
@@ -242,16 +278,117 @@ MANAGED_ROLE_SPECS: tuple[dict[str, Any], ...] = (
         "role": "sv_m1c_ops",
         "managed_by": "card-990",
         "category": "ops_tools",
+        "status": "active",
         "can_login": False,
         "connection_limit": 6,
         "statement_timeout": "300s",
         "lock_timeout": "10s",
         "idle_in_transaction_session_timeout": "60s",
         "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
         "callers": [
             "M1-c operational backfill, parity verification, and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)"
         ],
         "sizing_rationale": "Up to 1-2 concurrent M1-c maintenance runs x 2-3 connections; keeps routine data tools off the postgres superuser/admin login.",
+    },
+)
+
+DORMANT_ROLE_NAMES: frozenset[str] = frozenset(
+    r["role"] for r in MANAGED_ROLE_SPECS if r.get("status") == "dormant"
+)
+ACTIVE_MANAGED_ROLE_NAMES: tuple[str, ...] = tuple(
+    r["role"] for r in MANAGED_ROLE_SPECS if r.get("status") != "dormant"
+)
+
+# Per-authenticated-LOGIN-role configuration profiles (SPEC §5.1 #3):
+# PostgreSQL enforces `rolconnlimit` and `ALTER ROLE ... SET` GUC values ONLY on the
+# authenticated LOGIN role at session start (NOT on a NOLOGIN group entered via `SET ROLE`).
+# Single source of truth shared with `apply_formal_sql.py configure-w4-logins` and
+# `scripts/cloudsql/login_roles_w4_template.sql`.
+LOGIN_ROLE_PROFILES: tuple[dict[str, Any], ...] = (
+    {
+        "profile": "trade",
+        "group_role": "sv_trade",
+        "placeholder_var": "trade_login",
+        "auth_mode": "hyperdrive_direct_or_member",
+        "sa_prefix": None,
+        "connection_limit": 40,
+        "statement_timeout": "60s",
+        "lock_timeout": "5s",
+        "idle_in_transaction_session_timeout": "60s",
+        "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
+        "notes": "stockvision-worker single Hyperdrive login (sv_trade directly via worker_path.py, or dedicated member login).",
+    },
+    {
+        "profile": "monitoring_readonly",
+        "group_role": "sv_readonly",
+        "placeholder_var": "readonly_login",
+        "auth_mode": "hyperdrive_direct_or_member",
+        "sa_prefix": None,
+        "connection_limit": 5,
+        "statement_timeout": "10s",
+        "lock_timeout": "2s",
+        "idle_in_transaction_session_timeout": "30s",
+        "default_transaction_read_only": "on",
+        "search_path": "sv_compat, pg_catalog",
+        "notes": "stockvision-monitoring Worker read-only Hyperdrive login (default_transaction_read_only=on).",
+    },
+    {
+        "profile": "controller",
+        "group_role": "sv_controller",
+        "placeholder_var": "controller_login",
+        "auth_mode": "cloud_sql_iam",
+        "sa_prefix": "stockvision-ml-controller",
+        "connection_limit": 22,
+        "statement_timeout": "120s",
+        "lock_timeout": "10s",
+        "idle_in_transaction_session_timeout": "60s",
+        "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
+        "notes": "ml-controller Cloud Run service IAM login (max 5 instances x 4 = 20 + 2 headroom; controller 22 + pipeline 18 = 40).",
+    },
+    {
+        "profile": "pipeline",
+        "group_role": "sv_controller",
+        "placeholder_var": "pipeline_login",
+        "auth_mode": "cloud_sql_iam",
+        "sa_prefix": "stockvision-pipeline",
+        "connection_limit": 18,
+        "statement_timeout": "120s",
+        "lock_timeout": "10s",
+        "idle_in_transaction_session_timeout": "60s",
+        "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
+        "notes": "10 Cloud Run Jobs IAM login (max 4 overlapping Jobs x 4 = 16 + 2 headroom; controller 22 + pipeline 18 = 40).",
+    },
+    {
+        "profile": "gateway",
+        "group_role": "sv_gateway",
+        "placeholder_var": "gateway_login",
+        "auth_mode": "cloud_sql_iam",
+        "sa_prefix": "stockvision-execution-gateway",
+        "connection_limit": 4,
+        "statement_timeout": "5s",
+        "lock_timeout": "2s",
+        "idle_in_transaction_session_timeout": "15s",
+        "default_transaction_read_only": "off",
+        "search_path": "execution, sv_compat, pg_catalog",
+        "notes": "stockvision-execution-gateway Cloud Run singleton IAM login (strictly 3 execution.broker_execution_* tables).",
+    },
+    {
+        "profile": "m1c_ops",
+        "group_role": "sv_m1c_ops",
+        "placeholder_var": "m1c_ops_login",
+        "auth_mode": "operator_login",
+        "sa_prefix": None,
+        "connection_limit": 6,
+        "statement_timeout": "300s",
+        "lock_timeout": "10s",
+        "idle_in_transaction_session_timeout": "60s",
+        "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
+        "notes": "M1-c operational backfill/parity/repair login (keeps routine scripts off postgres admin login).",
     },
 )
 
@@ -564,6 +701,178 @@ def load_domain_schema_catalog(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# SQL-text derived privileges (CR r1): the inventory keeps only the leading verb, which hides
+# ON CONFLICT DO UPDATE, row locks, LOCK TABLE, data-modifying CTEs, and dynamic table names.
+# ---------------------------------------------------------------------------
+_SQL_NOISE_RE = re.compile(r"'(?:''|[^'])*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
+_UPSERT_RE = re.compile(r"\bON\s+CONFLICT\b.*?\bDO\s+UPDATE\b", re.IGNORECASE | re.DOTALL)
+_WRITE_TARGET_RE = re.compile(
+    r"\b(INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|DELETE\s+FROM|(?<!DO\s)(?<!FOR\s)(?<!KEY\s)UPDATE(?:\s+OR\s+\w+)?)"
+    r"\s+(?:ONLY\s+)?((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)",
+    re.IGNORECASE,
+)
+_PG_TABLE_RE = re.compile(
+    r"\b(?:" + "|".join(ALL_DATA_SCHEMAS) + r")\.[a-z_][a-z0-9_]*", re.IGNORECASE
+)
+_ROW_LOCK_RE = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b", re.IGNORECASE)
+_LOCK_TABLE_RE = re.compile(r"^\s*LOCK\s+(?:TABLE\s+)?", re.IGNORECASE)
+_DYNAMIC_TABLE_RE = re.compile(
+    r"\b(?:FROM|JOIN|INTO|UPDATE)\s+[\"`]?(?:[A-Za-z_]\w*\.)?[\"`]?(?:\$?\{|\$\{)", re.IGNORECASE
+)
+
+
+def _strip_sql_noise(sql: str) -> str:
+    return _SQL_NOISE_RE.sub("''", sql).replace('"', "").replace("`", "")
+
+
+def _write_privs_by_target(sql: str) -> dict[str, set[str]]:
+    """Map each literal write target (`table` or `schema.table`) to the write privileges PG16 requires."""
+    text = _strip_sql_noise(sql)
+    out: dict[str, set[str]] = {}
+    matches = list(_WRITE_TARGET_RE.finditer(text))
+    for idx, m in enumerate(matches):
+        verb = " ".join(m.group(1).upper().split())
+        segment = text[m.start(): matches[idx + 1].start() if idx + 1 < len(matches) else len(text)]
+        privs = out.setdefault(m.group(2).lower(), set())
+        if verb.startswith(("INSERT", "REPLACE")):
+            privs.add("INSERT")
+            if "REPLACE" in verb or _UPSERT_RE.search(segment):
+                privs.add("UPDATE")
+        elif verb.startswith("DELETE"):
+            privs.add("DELETE")
+        else:
+            privs.add("UPDATE")
+    return out
+
+
+def _enclosing_level(text: str, pos: int) -> str:
+    """Return the text of the parenthesis level containing `pos`, with nested groups removed."""
+    depth, start = 0, 0
+    for i in range(pos - 1, -1, -1):
+        if text[i] == ")":
+            depth += 1
+        elif text[i] == "(":
+            if depth == 0:
+                start = i + 1
+                break
+            depth -= 1
+    out, depth = [], 0
+    for ch in text[start:pos]:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def pg_native_privs(sql: str) -> dict[tuple[str, str], set[str]]:
+    """Privileges PG16 checks for one schema-qualified PG-native statement."""
+    text = _strip_sql_noise(sql)
+    out: dict[tuple[str, str], set[str]] = {}
+
+    def add(qualified: str, *privs: str) -> None:
+        schema, _, table = qualified.lower().partition(".")
+        out.setdefault((schema, table), set()).update(privs)
+
+    tables = _PG_TABLE_RE.findall(text)
+    if _LOCK_TABLE_RE.match(text):
+        # SHARE ROW EXCLUSIVE and stronger need UPDATE, DELETE, or TRUNCATE
+        for q in tables:
+            add(q, "SELECT", "UPDATE")
+        return out
+    for q in tables:
+        add(q, "SELECT")
+    for target, privs in _write_privs_by_target(sql).items():
+        if _PG_TABLE_RE.fullmatch(target):
+            add(target, *privs)
+    for m in _ROW_LOCK_RE.finditer(text):
+        # FOR UPDATE / FOR SHARE need UPDATE on the locked tables, even when they are only read
+        for q in _PG_TABLE_RE.findall(_enclosing_level(text, m.start())):
+            add(q, "UPDATE")
+    return out
+
+
+def scan_source_sql(repo_root: Path = REPO_ROOT) -> tuple[dict[str, str], dict[str, list[str]], dict[str, set[str]]]:
+    """Re-run the inventory extractors and keep the SQL text.
+
+    Returns `(d1_sql_by_digest, pg_native_sql_by_file, string_words_by_dynamic_file)`.
+    """
+    d1_by_digest: dict[str, str] = {}
+    pg_by_file: dict[str, list[str]] = {}
+    dynamic_words: dict[str, set[str]] = {}
+    for root in inv_sql.SCAN_ROOTS:
+        root_dir = repo_root / root
+        if not root_dir.exists():
+            continue
+        for fpath in sorted(root_dir.rglob("*")):
+            if not fpath.is_file() or fpath.suffix not in (".ts", ".tsx", ".js", ".mjs", ".py"):
+                continue
+            rel = fpath.relative_to(repo_root).as_posix()
+            if inv_sql.EXCLUDED_PATH_RE.search(rel):
+                continue
+            txt = fpath.read_text(encoding="utf-8-sig")
+            extracted = (
+                inv_sql._extract_python_sql_literals(txt, rel)
+                if fpath.suffix == ".py"
+                else inv_sql._extract_ts_sql_literals(txt, rel)
+            )
+            occ: Counter[tuple[str, str, str]] = Counter()
+            is_dynamic = False
+            for fn_name, raw_sql in extracted:
+                if _DYNAMIC_TABLE_RE.search(raw_sql):
+                    is_dynamic = True
+                if inv_sql._is_pg_native_sql(raw_sql):
+                    pg_by_file.setdefault(rel, []).append(raw_sql)
+                    continue
+                norm_sql = inv_sql._normalize_sql_whitespace(raw_sql)
+                if len(norm_sql) < 12:
+                    continue
+                direction, verb = inv_sql._determine_direction_and_verb(norm_sql)
+                sig = (fn_name, direction, norm_sql)
+                digest = _sha256_bytes(
+                    f"{rel}|{fn_name}|{direction}|{verb}|{norm_sql}|{occ[sig]}".encode("utf-8")
+                )[:16]
+                occ[sig] += 1
+                d1_by_digest[digest] = norm_sql
+            # Row-lock / LOCK TABLE constants do not start with a verb the inventory extractor accepts
+            for m in re.finditer(r"(['\"`])\s*(LOCK\s+TABLE\s+[^'\"`]+)\1", txt):
+                pg_by_file.setdefault(rel, []).append(m.group(2))
+            if is_dynamic:
+                dynamic_words[rel] = {w for w in re.findall(r"['\"`]([a-z][a-z0-9_]{3,})['\"`]", txt)}
+    return d1_by_digest, pg_by_file, dynamic_words
+
+
+def load_trigger_side_effects(repo_root: Path = REPO_ROOT) -> dict[tuple[str, str], list[tuple[str, dict[tuple[str, str], set[str]]]]]:
+    """`(schema, table) -> [(event privilege, privileges the invoker needs inside the trigger function)]`."""
+    out: dict[tuple[str, str], list[tuple[str, dict[tuple[str, str], set[str]]]]] = {}
+    for dom in ALL_DOMAIN_SCHEMAS:
+        logical = sl.extract_logical_from_repo(dom, rev="HEAD", repo_root=repo_root)
+        ddl_sql = tt.translate_domain_triggers(logical)["sql"]
+        fn_bodies = {
+            m.group(1).replace('"', "").lower(): m.group(2)
+            for m in re.finditer(
+                r"CREATE OR REPLACE FUNCTION\s+([^\s(]+)\s*\(\).*?AS\s+\$\w*\$(.*?)\$\w*\$", ddl_sql, re.DOTALL
+            )
+        }
+        for m in re.finditer(
+            r"CREATE TRIGGER\s+\S+\s+(?:BEFORE|AFTER)\s+(INSERT|UPDATE|DELETE)\b.*?\bON\s+([^\s]+).*?"
+            r"EXECUTE FUNCTION\s+([^\s(]+)\s*\(",
+            ddl_sql,
+            re.DOTALL,
+        ):
+            schema, _, table = m.group(2).replace('"', "").lower().partition(".")
+            fn = m.group(3).replace('"', "").lower()
+            if fn not in fn_bodies:
+                raise RuntimeError(f"Trigger function body not found: {fn}")
+            needs = pg_native_privs(fn_bodies[fn])
+            if needs:
+                out.setdefault((schema, table), []).append((m.group(1), needs))
+    return out
+
+
 def _privs_for_statement(stmt: dict[str, Any]) -> tuple[str, ...]:
     verb = (stmt.get("verb") or "").strip().upper()
     if verb in ("SELECT", "WITH_SELECT"):
@@ -681,6 +990,9 @@ def build_role_grants_matrix(
     gateway_files = set(load_gateway_packaged_files(repo_root=repo_root))
     trade_ts_files = trace_ts_imports(WORKER_TRADE_ENTRYPOINTS, repo_root=repo_root)
     bg_ts_files = trace_ts_imports(WORKER_BG_ENTRYPOINTS, repo_root=repo_root)
+    # SPEC §5.1 #1 (2026-12-27 SA): Worker uses a single Hyperdrive binding -> sv_trade holds
+    # the union of foreground + background Worker privileges; sv_worker_bg stays dormant (0 grants).
+    worker_union_ts_files = trade_ts_files | bg_ts_files
     node_runner_ts_files = trace_ts_imports(NODE_RUNNER_PROXY_ENTRYPOINTS, repo_root=repo_root)
 
     # role -> schema -> table -> set[priv]
@@ -696,6 +1008,33 @@ def build_role_grants_matrix(
     security_exclusions: list[dict[str, Any]] = []
     statement_role_counts: dict[str, int] = {r: 0 for r in MANAGED_ROLE_NAMES}
     unmapped_statements: list[dict[str, Any]] = []
+    d1_sql_by_digest, pg_sql_by_file, dynamic_words = scan_source_sql(repo_root=repo_root)
+
+    def _roles_for_file(rel_file: str, rt: str) -> list[str]:
+        if rel_file in SEALED_OFFLINE_FILES:
+            return []
+        if rel_file == "ml-controller/services/broker_execution_repository.py":
+            return ["sv_gateway"]
+        if rt == "monitoring_worker":
+            return ["sv_readonly"]
+        if rt == "worker":
+            if rel_file.startswith("worker/scripts/"):
+                return ["sv_m1c_ops"]
+            return [
+                role
+                for role, files in (
+                    ("sv_trade", worker_union_ts_files),
+                    ("sv_controller", node_runner_ts_files),
+                )
+                if rel_file in files
+            ]
+        if rt in ("node_runner", "controller", "ml_service"):
+            return ["sv_controller"]
+        if rt == "controller_script":
+            return ["sv_controller", "sv_m1c_ops"]
+        if rt == "tools_scripts":
+            return ["sv_m1c_ops"]
+        return []
 
     def _grant(role: str, schema: str, table: str, privs: tuple[str, ...] | list[str], source_file: str) -> None:
         # Views strictly receive SELECT only (never INSERT/UPDATE/DELETE)
@@ -752,11 +1091,8 @@ def build_role_grants_matrix(
                 target_roles.append("sv_m1c_ops")
             else:
                 matched_worker = False
-                if rel_file in trade_ts_files:
+                if rel_file in worker_union_ts_files:
                     target_roles.append("sv_trade")
-                    matched_worker = True
-                if rel_file in bg_ts_files:
-                    target_roles.append("sv_worker_bg")
                     matched_worker = True
                 # Node-runner jobs (screener-v2, s12-structure-batch) proxy through controller Python -> sv_controller
                 if rel_file in node_runner_ts_files:
@@ -790,10 +1126,23 @@ def build_role_grants_matrix(
         targets, skipped = _resolve_statement_targets(stmt, catalog)
         skipped_non_schema.extend(skipped)
 
+        digest = stmt["statement_key"].rsplit(":", 1)[-1]
+        if digest not in d1_sql_by_digest:
+            raise RuntimeError(f"Inventory statement text not found in source: {stmt['statement_key']} ({rel_file})")
+        literal_targets = _write_privs_by_target(d1_sql_by_digest[digest])
+        resolved_names = {tbl for _, tbl in targets}
+        target_is_literal = bool(resolved_names & set(literal_targets))
+        upsert = _UPSERT_RE.search(_strip_sql_noise(d1_sql_by_digest[digest])) is not None
+
         for role in target_roles:
             statement_role_counts[role] += 1
             for schema, tbl in targets:
-                _grant(role, schema, tbl, privs, rel_file)
+                if target_is_literal:
+                    # Write only the real target; source tables of INSERT ... SELECT etc. are SELECT-only
+                    stmt_privs = {"SELECT"} | literal_targets.get(tbl, set())
+                else:
+                    stmt_privs = set(privs) | ({"UPDATE"} if upsert and "INSERT" in privs else set())
+                _grant(role, schema, tbl, _sort_privs(stmt_privs), rel_file)
 
     if unmapped_statements:
         raise RuntimeError(
@@ -804,6 +1153,49 @@ def build_role_grants_matrix(
     for role, tbl_map in SV_MIRROR_ROLE_GRANTS.items():
         for tbl, privs in tbl_map.items():
             _grant(role, "sv_mirror", tbl, privs, "scripts/cloudsql/pg_mirror_schema.sql")
+
+    # PG-native statements and row locks (not in the D1 inventory) from the same runtime files
+    domain_tables: dict[str, set[str]] = catalog["domain_tables"]
+    for rel_file, sqls in sorted(pg_sql_by_file.items()):
+        rt = inv_sql._classify_runtime(rel_file)
+        for role in _roles_for_file(rel_file, rt):
+            for sql in sqls:
+                for (schema, tbl), need in sorted(pg_native_privs(sql).items()):
+                    if schema == "sv_mirror" or tbl not in domain_tables[schema] | domain_views[schema]:
+                        continue
+                    if role == "sv_readonly" and need != {"SELECT"}:
+                        raise RuntimeError(f"SECURITY VIOLATION: monitoring_worker PG write/lock in {rel_file}: {schema}.{tbl}")
+                    _grant(role, schema, tbl, _sort_privs(need), rel_file)
+
+    # Dynamic `FROM ${table}` reads: every known table named as a string literal in that file is readable
+    for rel_file, words in sorted(dynamic_words.items()):
+        for role in _roles_for_file(rel_file, inv_sql._classify_runtime(rel_file)):
+            if role in ("sv_gateway", "sv_m1c_ops"):
+                continue  # gateway is a fixed 3-table list; operator tools name their tables explicitly
+            for word in sorted(words):
+                for schema in sorted(catalog["table_to_domains"].get(word, ())):
+                    _grant(role, schema, word, ("SELECT",), rel_file)
+
+    # Learning dual-write (`ml-controller/pg_mirror`) replays EVERY learning writer as sv_controller,
+    # including Worker-only tables. Its SQL is built at runtime, so no inventory statement names them.
+    for tbl in sorted(domain_tables["learning"]):
+        _grant("sv_controller", "learning", tbl, PRIV_ORDER, "ml-controller/pg_mirror/apply.py")
+
+    # Trigger functions run as the invoker: the writer also needs the tables its triggers touch
+    trigger_effects = load_trigger_side_effects(repo_root=repo_root)
+    for role in MANAGED_ROLE_NAMES:
+        changed = True
+        while changed:
+            changed = False
+            for (schema, tbl), effects in trigger_effects.items():
+                held = role_privs[role].get(schema, {}).get(tbl, set())
+                for event, needs in effects:
+                    if event not in held:
+                        continue
+                    for (n_schema, n_tbl), need in needs.items():
+                        if need - role_privs[role].get(n_schema, {}).get(n_tbl, set()):
+                            _grant(role, n_schema, n_tbl, _sort_privs(need), f"trigger:{schema}.{tbl}")
+                            changed = True
 
     # Verify sv_gateway paper/domain isolation against Dockerfile.execution-gateway
     gateway_inventory_files = sorted(
@@ -859,14 +1251,16 @@ def build_role_grants_matrix(
             "role": rname,
             "managed_by": spec["managed_by"],
             "category": spec["category"],
+            "status": spec.get("status", "active"),
             "can_login": spec["can_login"],
             "connection_limit": spec["connection_limit"],
             "statement_timeout": spec["statement_timeout"],
             "lock_timeout": spec["lock_timeout"],
             "idle_in_transaction_session_timeout": spec["idle_in_transaction_session_timeout"],
             "default_transaction_read_only": spec["default_transaction_read_only"],
+            "search_path": spec["search_path"],
             "callers": spec["callers"],
-            "sv_compat_execute": True,
+            "sv_compat_execute": rname not in DORMANT_ROLE_NAMES,
             "allowed_schemas": sorted(schemas_out.keys()),
             "denied_schemas": [s for s in ALL_DATA_SCHEMAS if s not in schemas_out],
             "summary": {
@@ -882,6 +1276,12 @@ def build_role_grants_matrix(
         }
 
     # Hard fail-closed assertions on derived matrix
+    bg_summary = roles_output["sv_worker_bg"]["summary"]
+    if bg_summary["total_objects"] != 0 or bg_summary["identity_sequences"] != 0:
+        raise RuntimeError(
+            f"SECURITY VIOLATION: dormant sv_worker_bg must hold 0 grants (merged into sv_trade per SPEC §5.1 #1), got {bg_summary}"
+        )
+
     ro_summary = roles_output["sv_readonly"]["summary"]
     if ro_summary["write_tables"] != 0 or ro_summary["identity_sequences"] != 0:
         raise RuntimeError(f"SECURITY VIOLATION: sv_readonly has write privileges: {ro_summary}")
@@ -952,17 +1352,27 @@ def render_roles_w4_sql(matrix: dict[str, Any]) -> str:
         f"-- Source SPEC: {SPEC_REF}",
         f"-- Inventory SHA-256: {matrix['inventory_sha256']}",
         "--",
-        "-- Execution policy (#972 / #978 compatible):",
-        "--   - Applied by M1-c as admin (cloudsqlsuperuser / table owner) BEFORE grants_w4.sql.",
+        "-- Execution policy (#972 / #978 / SPEC §5.1 compatible):",
+        "--   - Canonical rollout order (SPEC §5.1 #4):",
+        "--       1. SHOW max_connections (verify >= 200)",
+        "--       2. scripts/cloudsql/roles_w4.sql (this file)",
+        "--       3. scripts/cloudsql/roles_cd_74.sql (Card #74: sv_owner + sv_cd_migrate + sv_cd_check)",
+        "--       4. scripts/cloudsql/grants_w4.sql (clears Stage 1 + sv_owner default privs, applies W4)",
+        "--       5. Per-login-role limits/timeouts (apply_formal_sql.py configure-w4-logins or",
+        "--          scripts/cloudsql/login_roles_w4_template.sql)",
         "--   - 100% idempotent (safe to re-apply in a single transaction).",
         "--   - Contains ZERO passwords, DSNs, GCP project IDs, or SA email literals.",
-        "--   - ALL 6 roles remain NOLOGIN; IAM/Hyperdrive login users receive membership",
-        "--     via controlled M1-c `GRANT <sv_role> TO <login_user>` at cutover.",
-        "--   - PG16 CONNECTION LIMIT NOTE: PostgreSQL enforces `rolconnlimit` on the",
-        "--     authenticated LOGIN role (not on a NOLOGIN group entered via SET ROLE).",
-        "--     M1-c MUST mirror the role's CONNECTION LIMIT onto each LOGIN user at",
-        "--     cutover (e.g. controller + pipeline IAM logins sum <= 20; gateway IAM",
-        "--     login = 4; Hyperdrive logins = 25 / 15 / 5).",
+        "--   - Roles are CREATED NOLOGIN. ALTER ROLE never touches LOGIN/PASSWORD: Card #978",
+        "--     `worker_path.py` enables LOGIN on `sv_trade` (and `sv_readonly` if Hyperdrive logs in",
+        "--     directly), so a re-run of this file must not lock the production Worker out.",
+        "--   - `sv_worker_bg` is DORMANT per SPEC §5.1 #1 (merged into `sv_trade`; NOLOGIN,",
+        "--     CONNECTION LIMIT 0, 0 grants).",
+        "--   - IAM logins receive membership and run SET ROLE. PostgreSQL applies ALTER ROLE ... SET",
+        "--     values and CONNECTION LIMIT ONLY on the authenticated LOGIN role at session start,",
+        "--     so M1-c MUST apply scripts/cloudsql/login_roles_w4_template.sql (or run",
+        "--     `apply_formal_sql.py configure-w4-logins`) onto every LOGIN user (SPEC §5.1 #3):",
+        "--     sv_trade=40, sv_readonly=5 (default_transaction_read_only=on), controller=22 +",
+        "--     pipeline=18 (sum=40 <= sv_controller), gateway=4, m1c_ops=6.",
         "--   - Cloud SQL F1 compatibility: CREATE ROLE keeps NOSUPERUSER; ALTER ROLE",
         "--     omits NOSUPERUSER because cloudsqlsuperuser is non-SUPERUSER in PG16.",
         "--   - Card #74 division of responsibility: `sv_owner`, `sv_cd_migrate`, and",
@@ -990,7 +1400,7 @@ def render_roles_w4_sql(matrix: dict[str, Any]) -> str:
                 "END",
                 "$$;",
                 "",
-                f"ALTER ROLE {r} NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT {conn_limit};",
+                f"ALTER ROLE {r} NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT {conn_limit};",
                 f"ALTER ROLE {r} SET statement_timeout = '{stmt_to}';",
                 f"ALTER ROLE {r} SET lock_timeout = '{lock_to}';",
                 f"ALTER ROLE {r} SET idle_in_transaction_session_timeout = '{idle_to}';",
@@ -1013,8 +1423,9 @@ def render_roles_w4_sql(matrix: dict[str, Any]) -> str:
 
 
 def render_grants_w4_sql(matrix: dict[str, Any]) -> str:
-    """Render idempotent per-table grants_w4.sql in #972/#978 Cloud SQL format."""
+    """Render idempotent per-table grants_w4.sql in #972/#978/SPEC §5.1 Cloud SQL format."""
     all_roles_sql_arr = ", ".join(f"'{_q_ident(r)}'" for r in MANAGED_ROLE_NAMES)
+    active_roles_sql_arr = ", ".join(f"'{_q_ident(r)}'" for r in ACTIVE_MANAGED_ROLE_NAMES)
     all_schemas_sql_arr = ", ".join(f"'{_q_ident(s)}'" for s in ALL_DATA_SCHEMAS)
 
     lines: list[str] = [
@@ -1024,13 +1435,20 @@ def render_grants_w4_sql(matrix: dict[str, Any]) -> str:
         f"-- Inventory SHA-256: {matrix['inventory_sha256']}",
         "-- GENERATED BY scripts/cloudsql/build_w4_grants.py — DO NOT HAND-EDIT!",
         "--",
-        "-- Execution policy (#972 / #978 compatible):",
-        "--   - Applied by M1-c as admin (schema/table owner) AFTER roles_w4.sql,",
-        "--     all 7 domain DDLs (including sv_compat), and pg_mirror_schema.sql.",
-        "--   - 100% idempotent (revokes stale/Stage-1 broad grants first, then applies",
-        "--     exact per-table grants; safe to re-run inside a single transaction).",
+        "-- Execution policy (#972 / #978 / SPEC §5.1 compatible):",
+        "--   - Canonical rollout order (SPEC §5.1 #4):",
+        "--       1. SHOW max_connections -> 2. roles_w4.sql -> 3. roles_cd_74.sql (Card #74)",
+        "--       -> 4. grants_w4.sql (this file) -> 5. login_roles_w4_template.sql / configure-w4-logins.",
+        "--   - Applied by M1-c as admin (schema/table owner, or member of sv_owner with INHERIT",
+        "--     after Card #74 roles_cd_74.sql) AFTER all 7 domain DDLs, sv_compat, and pg_mirror_schema.sql.",
+        "--   - Once grants_w4.sql is applied, re-running grants_stage1.sql is FORBIDDEN and blocked",
+        "--     by both apply_formal_sql.py and grants_stage1.sql itself.",
+        "--   - 100% idempotent (revokes stale/Stage-1 broad grants and clears default privileges",
+        "--     for BOTH current_user AND Card #74 sv_owner, then applies exact per-table grants).",
         "--   - ZERO passwords, DSNs, GCP project IDs, SA emails, or hardcoded DB names.",
-        "--   - ZERO whole-schema table write grants and ZERO whole-schema sequence grants.",
+        "--   - ZERO whole-schema table write grants, ZERO whole-schema sequence grants, ZERO grantable privileges.",
+        "--   - `sv_trade`: unified Worker role (single Hyperdrive binding, SPEC §5.1 #1).",
+        "--   - `sv_worker_bg`: DORMANT (merged into `sv_trade`; NOLOGIN, CONNECTION LIMIT 0, 0 grants).",
         "--   - `sv_readonly`: strictly SELECT-only across allowed monitoring tables.",
         "--   - `sv_gateway`: strictly SELECT, INSERT, UPDATE on the 3 execution ledger",
         "--     tables (`broker_execution_intents`, `broker_execution_legs`,",
@@ -1044,12 +1462,15 @@ def render_grants_w4_sql(matrix: dict[str, Any]) -> str:
         "DECLARE",
         "  v_db text := current_database();",
         "  v_owner text := current_user;",
+        "  v_def_owners text[] := ARRAY[current_user];",
+        "  v_def_owner text;",
         "  v_role text;",
         "  v_schema text;",
         "  v_seq text;",
         "  v_cnt integer := 0;",
+        "  v_is_super boolean := false;",
         "BEGIN",
-        "  -- 0. Preconditions: verify all 6 W4 runtime roles and all required schemas exist",
+        "  -- 0. Preconditions: verify all 6 W4 runtime roles, required schemas, and sv_owner membership (Card #74)",
         f"  FOREACH v_role IN ARRAY ARRAY[{all_roles_sql_arr}] LOOP",
         "    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN",
         "      RAISE EXCEPTION 'grants_w4 requires role % (apply scripts/cloudsql/roles_w4.sql first)', v_role;",
@@ -1062,34 +1483,56 @@ def render_grants_w4_sql(matrix: dict[str, Any]) -> str:
         "    END IF;",
         "  END LOOP;",
         "",
-        "  -- 1. Database-level least privilege",
+        "  -- Card #74 compatibility (SPEC §5.1 #5): if sv_owner exists, admin MUST be able to manage",
+        "  -- sv_owner-owned objects & default privileges (roles_cd_74.sql grants sv_owner to CURRENT_USER).",
+        "  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_owner') THEN",
+        "    SELECT rolsuper INTO v_is_super FROM pg_roles WHERE rolname = v_owner;",
+        "    IF NOT v_is_super AND v_owner <> 'sv_owner' AND NOT pg_has_role(v_owner, 'sv_owner', 'USAGE') THEN",
+        "      RAISE EXCEPTION 'grants_w4: role sv_owner exists (Card #74) but current_user (%) lacks USAGE/INHERIT membership in sv_owner; run scripts/cloudsql/roles_cd_74.sql before grants_w4.sql', v_owner;",
+        "    END IF;",
+        "    IF v_owner <> 'sv_owner' THEN",
+        "      v_def_owners := array_append(v_def_owners, 'sv_owner');",
+        "    END IF;",
+        "  END IF;",
+        "",
+        "  -- 1. Database-level least privilege (CONNECT only to the 5 active roles; dormant sv_worker_bg gets 0)",
         "  EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', v_db);",
         f"  FOREACH v_role IN ARRAY ARRAY[{all_roles_sql_arr}] LOOP",
         "    EXECUTE format('REVOKE ALL ON DATABASE %I FROM %I', v_db, v_role);",
+        "  END LOOP;",
+        f"  FOREACH v_role IN ARRAY ARRAY[{active_roles_sql_arr}] LOOP",
         "    EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', v_db, v_role);",
         "  END LOOP;",
         "",
-        "  -- 2. Clean slate: revoke PUBLIC schema creation & revoke all prior grants for W4 roles",
+        "  -- 2. Clean slate: revoke PUBLIC schema creation, revoke all prior grants for all 6 W4 roles,",
+        "  --    and clear default privileges for BOTH current_user AND Card #74 sv_owner.",
         "  REVOKE CREATE ON SCHEMA public FROM PUBLIC;",
         "  REVOKE ALL ON SCHEMA sv_compat FROM PUBLIC;",
         f"  FOREACH v_schema IN ARRAY ARRAY[{all_schemas_sql_arr}] LOOP",
         "    EXECUTE format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', v_schema);",
         "    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC', v_schema);",
         "    EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC', v_schema);",
-        "    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON TABLES FROM PUBLIC', v_owner, v_schema);",
-        "    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON SEQUENCES FROM PUBLIC', v_owner, v_schema);",
+        "    FOREACH v_def_owner IN ARRAY v_def_owners LOOP",
+        "      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON TABLES FROM PUBLIC', v_def_owner, v_schema);",
+        "      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON SEQUENCES FROM PUBLIC', v_def_owner, v_schema);",
+        "    END LOOP;",
         f"    FOREACH v_role IN ARRAY ARRAY[{all_roles_sql_arr}] LOOP",
         "      EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', v_schema, v_role);",
         "      EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %I', v_schema, v_role);",
         "      EXECUTE format('REVOKE ALL ON SCHEMA %I FROM %I', v_schema, v_role);",
-        "      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON TABLES FROM %I', v_owner, v_schema, v_role);",
-        "      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON SEQUENCES FROM %I', v_owner, v_schema, v_role);",
+        "      FOREACH v_def_owner IN ARRAY v_def_owners LOOP",
+        "        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON TABLES FROM %I', v_def_owner, v_schema, v_role);",
+        "        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON SEQUENCES FROM %I', v_def_owner, v_schema, v_role);",
+        "      END LOOP;",
         "    END LOOP;",
         "  END LOOP;",
         "",
-        "  -- 3. sv_compat: strictly USAGE + EXECUTE on compatibility functions (zero CREATE)",
+        "  -- 3. sv_compat: strictly USAGE + EXECUTE on compatibility functions for active roles (zero CREATE; dormant sv_worker_bg revoked)",
         f"  FOREACH v_role IN ARRAY ARRAY[{all_roles_sql_arr}] LOOP",
+        "    EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA sv_compat FROM %I', v_role);",
         "    EXECUTE format('REVOKE ALL ON SCHEMA sv_compat FROM %I', v_role);",
+        "  END LOOP;",
+        f"  FOREACH v_role IN ARRAY ARRAY[{active_roles_sql_arr}] LOOP",
         "    EXECUTE format('GRANT USAGE ON SCHEMA sv_compat TO %I', v_role);",
         "    EXECUTE format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA sv_compat TO %I', v_role);",
         "  END LOOP;",
@@ -1207,6 +1650,44 @@ def render_grants_w4_sql(matrix: dict[str, Any]) -> str:
             "  IF v_cnt > 0 THEN",
             "    RAISE EXCEPTION 'SECURITY VIOLATION (W4): runtime role holds % TRUNCATE/TRIGGER/REFERENCES privilege(s)', v_cnt;",
             "  END IF;",
+            "",
+            "  -- 5f. Dormant sv_worker_bg MUST stay NOLOGIN, CONNECTION LIMIT 0, and hold 0 table privileges (SPEC §5.1 #1)",
+            "  SELECT count(*) INTO v_cnt",
+            "    FROM pg_roles",
+            "   WHERE rolname = 'sv_worker_bg' AND (rolcanlogin OR rolconnlimit <> 0);",
+            "  IF v_cnt > 0 THEN",
+            "    RAISE EXCEPTION 'SECURITY VIOLATION (W4): dormant sv_worker_bg must be NOLOGIN with CONNECTION LIMIT 0';",
+            "  END IF;",
+            "  SELECT count(*) INTO v_cnt",
+            "    FROM information_schema.role_table_grants",
+            "   WHERE grantee = 'sv_worker_bg';",
+            "  IF v_cnt > 0 THEN",
+            "    RAISE EXCEPTION 'SECURITY VIOLATION (W4): dormant sv_worker_bg holds % unexpected table privilege(s)', v_cnt;",
+            "  END IF;",
+            "",
+            "  -- 5g. ZERO residual default table/sequence privileges for PUBLIC or any W4 role (incl. sv_owner, SPEC §5.1 #5)",
+            "  SELECT count(*) INTO v_cnt",
+            "    FROM pg_default_acl d",
+            "    JOIN pg_namespace n ON n.oid = d.defaclnamespace",
+            "    CROSS JOIN LATERAL aclexplode(d.defaclacl) AS acl",
+            f"   WHERE n.nspname = ANY(ARRAY[{all_schemas_sql_arr}])",
+            "     AND d.defaclobjtype IN ('r', 'S')",
+            "     AND (",
+            "       acl.grantee = 0",
+            f"       OR pg_get_userbyid(acl.grantee) = ANY(ARRAY[{all_roles_sql_arr}])",
+            "     );",
+            "  IF v_cnt > 0 THEN",
+            "    RAISE EXCEPTION 'SECURITY VIOLATION (W4): % residual default table/sequence privilege(s) found in pg_default_acl (check sv_owner/admin)', v_cnt;",
+            "  END IF;",
+            "",
+            "  -- 5h. ZERO runtime roles may hold grantable table privileges (is_grantable = 'YES')",
+            "  SELECT count(*) INTO v_cnt",
+            "    FROM information_schema.role_table_grants",
+            f"   WHERE grantee = ANY(ARRAY[{all_roles_sql_arr}])",
+            "     AND is_grantable = 'YES';",
+            "  IF v_cnt > 0 THEN",
+            "    RAISE EXCEPTION 'SECURITY VIOLATION (W4): runtime role holds % grantable (is_grantable=YES) privilege(s)', v_cnt;",
+            "  END IF;",
             "END",
             "$$;",
             "",
@@ -1223,6 +1704,123 @@ def render_grants_w4_sql(matrix: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_login_roles_w4_template_sql(matrix: dict[str, Any]) -> str:
+    """Render per-LOGIN-role timeout, read-only, search_path & CONNECTION LIMIT template (SPEC §5.1 #3)."""
+    lines: list[str] = [
+        "-- ============================================================================",
+        "-- Card #990 (W4, SPEC §5.1 #3): Per-Authenticated-LOGIN-Role Limits & GUCs",
+        f"-- Source SPEC: {SPEC_REF}",
+        f"-- Inventory SHA-256: {matrix['inventory_sha256']}",
+        "-- GENERATED BY scripts/cloudsql/build_w4_grants.py — DO NOT HAND-EDIT!",
+        "--",
+        "-- WHY THIS FILE EXISTS (PG16 Behavior — Verified Live in CR r1 #8):",
+        "--   PostgreSQL enforces `rolconnlimit` and applies `ALTER ROLE ... SET` GUC",
+        "--   values (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`,",
+        "--   `default_transaction_read_only`, `search_path`) ONLY on the authenticated LOGIN",
+        "--   role at session startup — NEVER on a NOLOGIN group role entered via `SET ROLE`.",
+        "--",
+        "-- EXECUTION POLICY:",
+        "--   - Preferred automated path (zero manual copy-paste, secret-redacted):",
+        "--       python3 scripts/cloudsql/apply_formal_sql.py configure-w4-logins \\",
+        "--         --formal-target --formal-instance stockvision-pg-formal \\",
+        "--         --formal-db stockvision --formal-proxy-port <PORT> --execute",
+        "--   - Manual psql template path (supply login names via `-v <var>=<login>` at runtime;",
+        "--     ZERO GCP project IDs, SA emails, or passwords are committed to this file):",
+        "--       psql -v ON_ERROR_STOP=1 \\",
+        "--         -v trade_login=sv_trade \\",
+        "--         -v readonly_login=sv_readonly \\",
+        "--         -v controller_login=<controller-iam-login> \\",
+        "--         -v pipeline_login=<pipeline-iam-login> \\",
+        "--         -v gateway_login=<gateway-iam-login> \\",
+        "--         -v m1c_ops_login=<m1c-ops-login> \\",
+        "--         -f scripts/cloudsql/login_roles_w4_template.sql",
+        "--   - Canonical rollout order (SPEC §5.1 #4):",
+        "--       SHOW max_connections -> roles_w4.sql -> roles_cd_74.sql -> grants_w4.sql -> THIS FILE.",
+        "--   - `sv_worker_bg` is DORMANT (SPEC §5.1 #1): DO NOT create or bind any login to `sv_worker_bg`.",
+        "--   - Card #74 CD logins (`sv_cd_migrate` cap=2, `sv_cd_check` cap=2 read-only) are configured",
+        "--     separately by Card #74 after `roles_cd_74.sql`.",
+        "-- ============================================================================",
+        "",
+        "BEGIN;",
+        "",
+    ]
+
+    for prof in LOGIN_ROLE_PROFILES:
+        var = prof["placeholder_var"]
+        grp = _q_ident(prof["group_role"])
+        conn_limit = int(prof["connection_limit"])
+        stmt_to = prof["statement_timeout"]
+        lock_to = prof["lock_timeout"]
+        idle_to = prof["idle_in_transaction_session_timeout"]
+        ro = prof["default_transaction_read_only"]
+        sp = prof["search_path"]
+        lines.extend(
+            [
+                f"-- Profile: {prof['profile']} (group={grp}, auth_mode={prof['auth_mode']}, cap={conn_limit})",
+                f"-- {prof['notes']}",
+                f"-- Skip GRANT if the login role IS the group role itself (e.g. direct Hyperdrive login as {grp}):",
+                "DO $$",
+                "DECLARE",
+                f"  v_login text := :'{var}';",
+                f"  v_group text := '{grp}';",
+                "  v_can_login boolean;",
+                "BEGIN",
+                "  SELECT rolcanlogin INTO v_can_login FROM pg_roles WHERE rolname = v_login;",
+                "  IF v_can_login IS NULL THEN",
+                "    RAISE EXCEPTION 'W4 login profile %: role % does not exist', v_group, v_login;",
+                "  END IF;",
+                "  IF NOT v_can_login THEN",
+                "    RAISE EXCEPTION 'W4 login profile %: role % has rolcanlogin=false', v_group, v_login;",
+                "  END IF;",
+                "  IF v_login <> v_group THEN",
+                "    EXECUTE format('GRANT %I TO %I', v_group, v_login);",
+                "  END IF;",
+                "END",
+                "$$;",
+                f'ALTER ROLE :"{var}" NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT {conn_limit};',
+                f"ALTER ROLE :\"{var}\" SET statement_timeout = '{stmt_to}';",
+                f"ALTER ROLE :\"{var}\" SET lock_timeout = '{lock_to}';",
+                f"ALTER ROLE :\"{var}\" SET idle_in_transaction_session_timeout = '{idle_to}';",
+                f'ALTER ROLE :"{var}" SET default_transaction_read_only = {ro};',
+                f'ALTER ROLE :"{var}" SET search_path = {sp};',
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "-- Fail-closed cap check: controller + pipeline IAM logins MUST NOT exceed sv_controller cap (40)",
+            "DO $$",
+            "DECLARE",
+            "  v_ctrl_sum integer;",
+            "  v_ro_cfg text[];",
+            "BEGIN",
+            "  SELECT COALESCE(SUM(rolconnlimit), 0) INTO v_ctrl_sum",
+            "    FROM pg_roles",
+            "   WHERE rolname IN (:'controller_login', :'pipeline_login');",
+            "  IF v_ctrl_sum > 40 THEN",
+            "    RAISE EXCEPTION 'W4 LOGIN BUDGET VIOLATION: controller + pipeline connection limits (%) > 40', v_ctrl_sum;",
+            "  END IF;",
+            "  SELECT rolconfig INTO v_ro_cfg FROM pg_roles WHERE rolname = :'readonly_login';",
+            "  IF NOT ('default_transaction_read_only=on' = ANY(COALESCE(v_ro_cfg, ARRAY[]::text[]))) THEN",
+            "    RAISE EXCEPTION 'W4 LOGIN SECURITY VIOLATION: readonly_login missing default_transaction_read_only=on';",
+            "  END IF;",
+            "END",
+            "$$;",
+            "",
+            "COMMIT;",
+            "",
+            "-- Readback query (run after COMMIT; never paste real SA emails into public tickets):",
+            "-- SELECT rolname, rolcanlogin, rolconnlimit, rolconfig",
+            "--   FROM pg_roles",
+            "--  WHERE rolname IN (:'trade_login', :'readonly_login', :'controller_login', :'pipeline_login', :'gateway_login', :'m1c_ops_login')",
+            "--  ORDER BY rolname;",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def build_connection_budget() -> dict[str, Any]:
     """Compute exact connection budget across all runtime, CD (#74), and M1-c roles."""
     all_entries: list[dict[str, Any]] = []
@@ -1232,10 +1830,13 @@ def build_connection_budget() -> dict[str, Any]:
                 "role": spec["role"],
                 "managed_by": spec["managed_by"],
                 "category": spec["category"],
+                "status": spec.get("status", "active"),
                 "connection_limit": spec["connection_limit"],
                 "pct_of_db_max": round(spec["connection_limit"] / DB_MAX_CONNECTIONS * 100.0, 2),
                 "statement_timeout": spec["statement_timeout"],
                 "lock_timeout": spec["lock_timeout"],
+                "idle_in_transaction_session_timeout": spec["idle_in_transaction_session_timeout"],
+                "default_transaction_read_only": spec["default_transaction_read_only"],
                 "callers": spec["callers"],
                 "sizing_rationale": spec["sizing_rationale"],
             }
@@ -1246,10 +1847,13 @@ def build_connection_budget() -> dict[str, Any]:
                 "role": spec["role"],
                 "managed_by": spec["managed_by"],
                 "category": spec["category"],
+                "status": "reserved",
                 "connection_limit": spec["connection_limit"],
                 "pct_of_db_max": round(spec["connection_limit"] / DB_MAX_CONNECTIONS * 100.0, 2),
                 "statement_timeout": None,
                 "lock_timeout": None,
+                "idle_in_transaction_session_timeout": None,
+                "default_transaction_read_only": None,
                 "callers": spec["callers"],
                 "sizing_rationale": spec["sizing_rationale"],
             }
@@ -1309,6 +1913,7 @@ def build_connection_budget() -> dict[str, Any]:
             and (ratio_effective < BUDGET_CEILING_RATIO),
         },
         "cloud_run_jobs": list(CLOUD_RUN_JOBS),
+        "login_role_profiles": list(LOGIN_ROLE_PROFILES),
         "roles": all_entries,
     }
 
@@ -1363,19 +1968,19 @@ def render_connection_budget_md(budget: dict[str, Any], matrix: dict[str, Any]) 
             "### Budget Proof (`sum < 70% * db_max_connections`)",
             "",
             "```text",
-            f"Runtime app roles (sv_trade + sv_worker_bg + sv_controller + sv_readonly + sv_gateway) = {tot['runtime_app_roles_connections']}",
-            f"+ M1-c ops tools (sv_m1c_ops)                                                           = {tot['w4_managed_roles_connections'] - tot['runtime_app_roles_connections']}",
-            f"+ Card #74 CD roles (sv_cd_migrate=2 + sv_cd_check=2; sv_owner is NOLOGIN=0)            = {tot['card_74_cd_reserved_connections']}",
-            f"+ Admin emergency reserve (M1-c DDL/break-glass)                                        = {tot['admin_emergency_reserved_connections']}",
-            f"-----------------------------------------------------------------------------------------",
-            f"TOTAL BUDGETED CONNECTIONS                                                              = {tot['total_budgeted_connections']}",
+            f"Runtime app roles (sv_trade=40 [unified Worker] + sv_worker_bg=0 [dormant] + sv_controller=40 + sv_readonly=5 + sv_gateway=4) = {tot['runtime_app_roles_connections']}",
+            f"+ M1-c ops tools (sv_m1c_ops)                                                                                                  = {tot['w4_managed_roles_connections'] - tot['runtime_app_roles_connections']}",
+            f"+ Card #74 CD roles (sv_cd_migrate=2 + sv_cd_check=2; sv_owner is NOLOGIN=0)                                                   = {tot['card_74_cd_reserved_connections']}",
+            f"+ Admin emergency reserve (M1-c DDL/break-glass)                                                                               = {tot['admin_emergency_reserved_connections']}",
+            f"-------------------------------------------------------------------------------------------------------------------------------",
+            f"TOTAL BUDGETED CONNECTIONS                                                                                                     = {tot['total_budgeted_connections']}",
             f"Ratio vs db_max_connections (200)          = {tot['total_budgeted_connections']} / 200 = {tot['pct_of_db_max_connections']:.2f}%  (< 70.00% PASS; {tot['headroom_below_70pct_ceiling']} conns below 70% ceiling)",
             f"Ratio vs effective usable pool (185)       = {tot['total_budgeted_connections']} / 185 = {tot['pct_of_effective_usable_connections']:.2f}%  (< 70.00% PASS)",
             "```",
             "",
-            "## 3. Cloud Run Jobs Mapping (`sv_controller` = 20 Connections)",
+            "## 3. Cloud Run Jobs Mapping (`sv_controller` = 40 Connections)",
             "",
-            "All 10 Cloud Run Jobs use `psycopg_pool` capped at `max_size <= 4` per process (SPEC §2.1 & §2.5 #6) and are staggered across schedules in `infra/gcp-scheduler-jobs.json` (at most 4 jobs overlap concurrently = 16 connections + 1 warm `ml-controller` service = 4 connections -> 20 total). Modal (`ml-service`) receives **0 DB connections** (SPEC §2: controller assembles payload/GCS).",
+            "All 10 Cloud Run Jobs use `psycopg_pool` capped at `max_size <= 4` per process (SPEC §2.1 & §2.5 #6) and are staggered across schedules in `infra/gcp-scheduler-jobs.json` (at most 4 jobs overlap concurrently = 16 connections + `ml-controller` max 5 instances = 20 connections -> 36, limit 40). Modal (`ml-service`) receives **0 DB connections** (SPEC §2: controller assembles payload/GCS).",
             "",
             "| # | Cloud Run Job | Entrypoint | PG Role | Pool Cap / Proc | Peak Window |",
             "|---:|---|---|---|---:|---|",
@@ -1414,18 +2019,35 @@ def render_connection_budget_md(budget: dict[str, Any], matrix: dict[str, Any]) 
             "- `paper` schema tables accessed directly by gateway: **0** (gateway receives paper-derived intent via HMAC-signed HTTP packet and never queries or mutates `paper` tables).",
             "- Denied schemas: `paper`, `learning`, `market`, `core`, `ops`, `research`, `sv_mirror` (plus `execution.risk_audit_log`, `execution.execution_retention_releases_v1`, `execution.data_domain_cutover_probe_canary`).",
             "",
-            "### Production Rollout Boundary",
+            "### Per-Authenticated-LOGIN-Role Settings (SPEC §5.1 #3)",
             "",
-            "- **PG16 `CONNECTION LIMIT` enforcement note**: PostgreSQL enforces `rolconnlimit` on the authenticated `LOGIN` role at session startup (not on a `NOLOGIN` group role entered via `SET ROLE`). Therefore, when M1-c binds IAM/Hyperdrive `LOGIN` users at cutover, M1-c MUST mirror each role's cap onto the `LOGIN` user(s) (e.g., Hyperdrive trade login = 25, bg login = 15, monitoring login = 5; gateway IAM login = 4; controller + pipeline IAM logins split <= 20, e.g. controller = 8 + pipeline = 12).",
-            "- AGY delivers generated SQL, matrix JSON, connection budget, and local PG16 live allow/deny + connection-limit test verification only.",
-            "- Formal Cloud SQL execution (`roles_w4.sql`, `grants_w4.sql`, IAM login membership grants) is performed exclusively by M1-c after explicit Wei go.",
+            "PostgreSQL applies `CONNECTION LIMIT`, `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `default_transaction_read_only`, and `search_path` ONLY on the authenticated `LOGIN` role at session start (NOT via `SET ROLE`). M1-c applies these via `apply_formal_sql.py configure-w4-logins` (or `scripts/cloudsql/login_roles_w4_template.sql`):",
+            "",
+            "| Login Profile | Group Role | Auth Mode | `CONNECTION LIMIT` | `statement_timeout` | `lock_timeout` | `idle_in_tx_timeout` | `read_only` | `search_path` |",
+            "|---|---|---|---:|---|---|---|---|---|",
+            *[
+                f"| `{p['profile']}` | `{p['group_role']}` | `{p['auth_mode']}` | **{p['connection_limit']}** | `{p['statement_timeout']}` | `{p['lock_timeout']}` | `{p['idle_in_transaction_session_timeout']}` | `{p['default_transaction_read_only']}` | `{p['search_path']}` |"
+                for p in LOGIN_ROLE_PROFILES
+            ],
+            "",
+            "### Production Rollout Boundary (SPEC §5.1 #4)",
+            "",
+            "- **Canonical formal rollout order**: `SHOW max_connections` → `roles_w4.sql` → Card #74 `roles_cd_74.sql` → `grants_w4.sql` → `apply_formal_sql.py configure-w4-logins` (or `login_roles_w4_template.sql`).",
+            "- **Stage 1 block after W4**: once `grants_w4.sql` is applied, both `apply_formal_sql.py` and `grants_stage1.sql` refuse to re-run `grants_stage1.sql`.",
+            "- **Worker single Hyperdrive binding (SPEC §5.1 #1)**: `sv_trade` holds the union of foreground + background Worker privileges (`CONNECTION LIMIT 40`); `sv_worker_bg` stays dormant (`NOLOGIN`, `CONNECTION LIMIT 0`, 0 grants).",
+            "- AGY delivers generated SQL, matrix JSON, connection budget, formal-tool W4 integration, and local PG16 live allow/deny + login-GUC + connection-limit test verification only.",
+            "- Formal Cloud SQL execution is performed exclusively by M1-c after explicit Wei go.",
             "",
         ]
     )
     return "\n".join(lines)
 
 
-def validate_sql_policy(grants_sql: str, roles_sql: str) -> list[str]:
+def validate_sql_policy(
+    grants_sql: str,
+    roles_sql: str,
+    login_template_sql: str | None = None,
+) -> list[str]:
     """Fail-closed static policy & secret hygiene checker on generated W4 SQL."""
     errors: list[str] = []
 
@@ -1435,6 +2057,21 @@ def validate_sql_policy(grants_sql: str, roles_sql: str) -> list[str]:
         errors.append("POLICY_VIOLATION: forbidden whole-schema `ON ALL SEQUENCES IN SCHEMA` grant detected")
     if _FORBIDDEN_DEFAULT_PRIV_WRITE_RE.search(grants_sql):
         errors.append("POLICY_VIOLATION: forbidden `ALTER DEFAULT PRIVILEGES ... GRANT` write grant detected")
+    if re.search(r"\bWITH\s+GRANT\s+OPTION\b", grants_sql, re.IGNORECASE):
+        errors.append("POLICY_VIOLATION: forbidden `WITH GRANT OPTION` detected in grants_w4.sql")
+
+    for required_needle, label in (
+        ("REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM PUBLIC", "missing PUBLIC table revoke"),
+        ("REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC", "missing PUBLIC sequence revoke"),
+        ("REVOKE ALL ON TABLES FROM %I", "missing default-privilege table revoke"),
+        ("REVOKE ALL ON SEQUENCES FROM %I", "missing default-privilege sequence revoke"),
+        ("sv_owner", "missing Card #74 sv_owner default-privilege handling"),
+        ("SECURITY VIOLATION (W4): sv_gateway", "missing sv_gateway fail-closed security assertion"),
+        ("SECURITY VIOLATION (W4): dormant sv_worker_bg", "missing dormant sv_worker_bg fail-closed assertion"),
+        ("pg_default_acl", "missing pg_default_acl fail-closed verification"),
+    ):
+        if required_needle not in grants_sql:
+            errors.append(f"POLICY_VIOLATION: grants_w4.sql {label} ({required_needle!r})")
 
     # Check every non-comment GRANT line in grants_sql
     for lineno, raw in enumerate(grants_sql.splitlines(), 1):
@@ -1444,6 +2081,8 @@ def validate_sql_policy(grants_sql: str, roles_sql: str) -> list[str]:
         if re.match(r"^(?:EXECUTE\s+format\(')?GRANT\b", line, re.IGNORECASE):
             if _FORBIDDEN_RUNTIME_DDL_GRANT_RE.search(line):
                 errors.append(f"POLICY_VIOLATION: forbidden DDL/TRUNCATE/TRIGGER/REFERENCES grant at line {lineno}: {line}")
+            if re.search(r"\bTO\s+sv_worker_bg\b", line, re.IGNORECASE):
+                errors.append(f"POLICY_VIOLATION: dormant sv_worker_bg received grant at line {lineno}: {line}")
             if re.search(r"\bTO\s+sv_readonly\b", line, re.IGNORECASE):
                 if re.search(r"\b(INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALL)\b", line, re.IGNORECASE):
                     errors.append(f"POLICY_VIOLATION: sv_readonly write grant at line {lineno}: {line}")
@@ -1468,17 +2107,41 @@ def validate_sql_policy(grants_sql: str, roles_sql: str) -> list[str]:
                 if not allowed_gw or re.search(r"\bDELETE\b", line, re.IGNORECASE):
                     errors.append(f"POLICY_VIOLATION: sv_gateway forbidden grant at line {lineno}: {line}")
 
-    # Check roles_sql enforces NOLOGIN, NOCREATEDB, NOCREATEROLE, NOINHERIT
+    # Check roles_sql enforces NOCREATEDB, NOCREATEROLE, NOINHERIT, non-zero timeouts, and never resets LOGIN
+    for line in roles_sql.splitlines():
+        if line.startswith("ALTER ROLE") and re.search(r"\b(?:NO)?LOGIN\b", line):
+            errors.append(f"POLICY_VIOLATION: roles_w4.sql ALTER ROLE must not touch LOGIN state: {line}")
+
     for role in MANAGED_ROLE_NAMES:
         m = re.search(
-            rf"ALTER ROLE {re.escape(role)} NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT (\d+);",
+            rf"ALTER ROLE {re.escape(role)} NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT (\d+);",
             roles_sql,
         )
         if not m:
             errors.append(f"POLICY_VIOLATION: roles_w4.sql missing hardened ALTER ROLE for {role}")
+        for guc in ("statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"):
+            if not re.search(rf"ALTER ROLE {re.escape(role)} SET {guc} = '[1-9][0-9]*(ms|s|min)';", roles_sql):
+                errors.append(f"POLICY_VIOLATION: roles_w4.sql missing non-zero {guc} for {role}")
+    if "ALTER ROLE sv_readonly SET default_transaction_read_only = on;" not in roles_sql:
+        errors.append("POLICY_VIOLATION: roles_w4.sql missing default_transaction_read_only = on for sv_readonly")
 
-    # Secret / hygiene scan on both SQL files
-    for label, text in (("grants_w4.sql", grants_sql), ("roles_w4.sql", roles_sql)):
+    if login_template_sql is not None:
+        if "default_transaction_read_only = on" not in login_template_sql:
+            errors.append("POLICY_VIOLATION: login_roles_w4_template.sql missing default_transaction_read_only = on")
+        for prof in LOGIN_ROLE_PROFILES:
+            var = prof["placeholder_var"]
+            for guc in ("statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"):
+                if not re.search(
+                    rf'ALTER ROLE :"{re.escape(var)}" SET {guc} = \'[1-9][0-9]*(ms|s|min)\';',
+                    login_template_sql,
+                ):
+                    errors.append(f"POLICY_VIOLATION: login_roles_w4_template.sql missing non-zero {guc} for {var}")
+
+    # Secret / hygiene scan on all generated SQL files
+    sql_targets: list[tuple[str, str]] = [("grants_w4.sql", grants_sql), ("roles_w4.sql", roles_sql)]
+    if login_template_sql is not None:
+        sql_targets.append(("login_roles_w4_template.sql", login_template_sql))
+    for label, text in sql_targets:
         for pat_name, pat in _FORBIDDEN_SECRET_PATTERNS:
             if pat.search(text):
                 errors.append(f"HYGIENE_VIOLATION: {label} matched forbidden pattern {pat_name}")
@@ -1506,13 +2169,35 @@ def validate_connection_budget(budget: dict[str, Any], roles_sql: str | None = N
     total = 0
     for entry in roles:
         r = entry.get("role", "")
-        lim = int(entry.get("connection_limit", 0))
+        lim = int(entry.get("connection_limit", -1))
+        is_dormant = (entry.get("status") == "dormant") or (r in DORMANT_ROLE_NAMES)
         if not r or r in seen:
             errors.append(f"BUDGET_ERROR: duplicate or empty role {r!r}")
         seen.add(r)
-        if lim <= 0:
+        if is_dormant:
+            if lim != 0:
+                errors.append(f"BUDGET_ERROR: dormant role {r!r} must have connection_limit=0, got {lim}")
+        elif lim <= 0:
             errors.append(f"BUDGET_ERROR: role {r!r} has non-positive connection_limit={lim}")
         total += lim
+
+    # Verify per-group LOGIN profile caps never exceed their group role cap
+    group_limits = {e.get("role", ""): int(e.get("connection_limit", 0)) for e in roles}
+    login_sums: dict[str, int] = {}
+    for prof in budget.get("login_role_profiles", []):
+        grp = str(prof.get("group_role", ""))
+        plim = int(prof.get("connection_limit", 0))
+        if grp in DORMANT_ROLE_NAMES:
+            errors.append(f"BUDGET_ERROR: dormant role {grp!r} must not have a login profile")
+        if plim <= 0:
+            errors.append(f"BUDGET_ERROR: login profile {prof.get('profile')!r} has non-positive limit={plim}")
+        login_sums[grp] = login_sums.get(grp, 0) + plim
+    for grp, lsum in sorted(login_sums.items()):
+        glim = group_limits.get(grp, 0)
+        if lsum > glim:
+            errors.append(
+                f"BUDGET_LOGIN_OVERFLOW: login profiles for {grp!r} sum={lsum} > group limit={glim}"
+            )
 
     reported_total = int(budget.get("totals", {}).get("total_budgeted_connections", -1))
     if reported_total != total:
@@ -1529,6 +2214,13 @@ def validate_connection_budget(budget: dict[str, Any], roles_sql: str | None = N
         errors.append(
             f"BUDGET_EFFECTIVE_CEILING_EXCEEDED: total_budgeted_connections={total} / effective_usable={eff_max} "
             f"({total / eff_max:.4%}) >= {ceiling:.2%} hard ceiling"
+        )
+
+    controller_limit = next((int(e["connection_limit"]) for e in roles if e.get("role") == "sv_controller"), 0)
+    if controller_limit < SV_CONTROLLER_WORST_CASE_CONNECTIONS:
+        errors.append(
+            f"BUDGET_CONTROLLER_PEAK: sv_controller limit={controller_limit} < worst case "
+            f"{SV_CONTROLLER_WORST_CASE_CONNECTIONS} (instances and Jobs at pool cap)"
         )
 
     # Verify required CD #74 reservation is present
@@ -1556,14 +2248,15 @@ def generate_all_artifacts(
     repo_root: Path = REPO_ROOT,
     inventory_path: Path = INVENTORY_PATH,
 ) -> dict[Path, str]:
-    """Generate all 5 W4 artifacts in memory and validate all policies before returning."""
+    """Generate all 6 W4 artifacts in memory and validate all policies before returning."""
     matrix = build_role_grants_matrix(repo_root=repo_root, inventory_path=inventory_path)
     roles_sql = render_roles_w4_sql(matrix)
     grants_sql = render_grants_w4_sql(matrix)
+    login_template_sql = render_login_roles_w4_template_sql(matrix)
     budget = build_connection_budget()
     budget_md = render_connection_budget_md(budget, matrix)
 
-    policy_errs = validate_sql_policy(grants_sql, roles_sql)
+    policy_errs = validate_sql_policy(grants_sql, roles_sql, login_template_sql=login_template_sql)
     budget_errs = validate_connection_budget(budget, roles_sql=roles_sql)
     all_errs = policy_errs + budget_errs
     if all_errs:
@@ -1587,6 +2280,7 @@ def generate_all_artifacts(
         base / "w4_role_grants_matrix.json": matrix_json,
         base / "roles_w4.sql": roles_sql,
         base / "grants_w4.sql": grants_sql,
+        base / "login_roles_w4_template.sql": login_template_sql,
         base / "w4_connection_budget.json": budget_json,
         base / "w4_connection_budget.md": budget_md,
     }
@@ -1608,9 +2302,16 @@ def check_artifacts(*, repo_root: Path = REPO_ROOT, inventory_path: Path = INVEN
     # Also run policy validator directly on on-disk SQL (catches manual tampering)
     grants_path = repo_root / "scripts" / "cloudsql" / "grants_w4.sql"
     roles_path = repo_root / "scripts" / "cloudsql" / "roles_w4.sql"
+    login_tpl_path = repo_root / "scripts" / "cloudsql" / "login_roles_w4_template.sql"
     budget_path = repo_root / "scripts" / "cloudsql" / "w4_connection_budget.json"
     if grants_path.is_file() and roles_path.is_file():
-        diffs.extend(validate_sql_policy(grants_path.read_text("utf-8"), roles_path.read_text("utf-8")))
+        diffs.extend(
+            validate_sql_policy(
+                grants_path.read_text("utf-8"),
+                roles_path.read_text("utf-8"),
+                login_template_sql=login_tpl_path.read_text("utf-8") if login_tpl_path.is_file() else None,
+            )
+        )
     if budget_path.is_file() and roles_path.is_file():
         diffs.extend(
             validate_connection_budget(

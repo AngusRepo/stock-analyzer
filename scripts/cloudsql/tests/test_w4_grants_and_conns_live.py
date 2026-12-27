@@ -50,10 +50,13 @@ REPO_ROOT = CLOUDSQL_DIR.parents[1]
 if str(CLOUDSQL_DIR) not in sys.path:
     sys.path.insert(0, str(CLOUDSQL_DIR))
 
+import apply_formal_sql as afs  # noqa: E402
 import build_pg_ddl as bpd  # noqa: E402
 import build_w4_grants as bwg  # noqa: E402
+import formal_pg_conn as fpc  # noqa: E402
 import pg_catalog_diff as pcd  # noqa: E402
 import schema_logical as sl  # noqa: E402
+import translate_triggers as tt  # noqa: E402
 
 psycopg: Any = None
 pg_errors: Any = None
@@ -73,13 +76,13 @@ def _require_dsn() -> str:
 
 def _replace_dsn_user_password(dsn: str, user: str, password: str) -> str:
     """Build a local test connection string for a non-superuser role from the base local DSN."""
-    from urllib.parse import urlparse, urlunparse
+    from urllib.parse import quote, urlparse, urlunparse
 
     parsed = urlparse(dsn)
     if parsed.scheme in ("postgres", "postgresql"):
         host = parsed.hostname or "127.0.0.1"
         port = f":{parsed.port}" if parsed.port else ""
-        netloc = f"{user}:{password}@{host}{port}"
+        netloc = f"{quote(user, safe='')}:{quote(password, safe='')}@{host}{port}"
         return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
     # Fallback libpq conninfo style
     return f"{dsn} user={user} password={password}"
@@ -120,6 +123,7 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                     sql_txt = bundle.get(fname, "").strip()
                     if sql_txt:
                         conn.execute(sql_txt)
+                conn.execute(tt.translate_domain_triggers(logical)["sql"])
 
             # Bootstrap sv_mirror + applied_sql_v1 (Card #972 / #74 ledger table)
             conn.execute(cls.mirror_schema_sql)
@@ -133,11 +137,14 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                 """
             )
 
-            # Apply roles_w4.sql twice (idempotency), apply Stage 1 grants_stage1.sql first
-            # to prove grants_w4.sql cleanly supersedes Stage 1 broad ALL TABLES grants,
-            # then apply grants_w4.sql twice in transactions!
+            # Apply roles_w4.sql twice (idempotency), inject a stale PUBLIC table grant AND apply
+            # Stage 1 grants_stage1.sql first to prove grants_w4.sql cleanly supersedes Stage 1
+            # broad ALL TABLES / sequence default privileges and revokes PUBLIC grants, then apply
+            # grants_w4.sql twice in transactions!
             conn.execute(cls.roles_sql)
             conn.execute(cls.roles_sql)
+            conn.execute("GRANT USAGE ON SCHEMA core TO PUBLIC")
+            conn.execute("GRANT SELECT ON TABLE core.stocks TO PUBLIC")
             conn.execute(cls.stage1_grants_sql)
 
         with psycopg.connect(cls.dsn) as conn:
@@ -281,12 +288,13 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                     )
                     self.assertFalse(has_create, f"SECURITY VIOLATION: {role} has CREATE on schema {schema}")
 
-                # sv_compat USAGE=True, CREATE=False
+                # sv_compat USAGE matches active vs dormant status; CREATE is always False
                 compat_usage, compat_create = conn.execute(
                     "SELECT has_schema_privilege(%s, 'sv_compat', 'USAGE'), has_schema_privilege(%s, 'sv_compat', 'CREATE')",
                     (role, role),
                 ).fetchone()
-                self.assertTrue(compat_usage, f"{role} missing USAGE on sv_compat")
+                expected_compat = role not in bwg.DORMANT_ROLE_NAMES
+                self.assertEqual(compat_usage, expected_compat, f"{role} sv_compat USAGE mismatch")
                 self.assertFalse(compat_create, f"{role} must not have CREATE on sv_compat")
 
                 # Every single table/view privilege check in one batched SQL query per role
@@ -361,10 +369,38 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                         f"actual={has_seq_usage}, expected_insert={expected_insert}",
                     )
 
-            # Verify Stage-1 ALTER DEFAULT PRIVILEGES on learning were cleared:
-            # creating a brand-new table in learning as admin MUST NOT auto-grant writes to sv_controller!
+            # Verify PUBLIC holds 0 table privileges across all 8 schemas (stale pre-W4 PUBLIC grant revoked!)
+            pub_tbl_cnt = conn.execute(
+                """
+                SELECT count(*)
+                  FROM pg_class c
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = ANY(%s)
+                   AND c.relkind IN ('r', 'p', 'v')
+                   AND has_table_privilege('public', c.oid, 'SELECT')
+                """,
+                (list(bwg.ALL_DATA_SCHEMAS),),
+            ).fetchone()[0]
+            self.assertEqual(pub_tbl_cnt, 0, "PUBLIC must hold 0 table privileges after grants_w4.sql")
+
+            # Verify ZERO WITH GRANT OPTION (is_grantable = 'YES') for any W4 runtime role
+            grantable_cnt = conn.execute(
+                """
+                SELECT count(*)
+                  FROM information_schema.role_table_grants
+                 WHERE grantee = ANY(%s) AND is_grantable = 'YES'
+                """,
+                (list(bwg.MANAGED_ROLE_NAMES),),
+            ).fetchone()[0]
+            self.assertEqual(grantable_cnt, 0, "Runtime roles must hold 0 grantable (WITH GRANT OPTION) privileges")
+
+            # Verify Stage-1 ALTER DEFAULT PRIVILEGES on learning (BOTH tables AND sequences!) were cleared:
+            # creating a brand-new table with an IDENTITY column in learning as admin MUST NOT auto-grant
+            # table writes OR sequence USAGE/SELECT to sv_controller!
             with conn.transaction():
-                conn.execute("CREATE TABLE learning._w4_default_priv_probe (id BIGINT PRIMARY KEY)")
+                conn.execute(
+                    "CREATE TABLE learning._w4_default_priv_probe (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY)"
+                )
                 for priv in ("SELECT", "INSERT", "UPDATE", "DELETE"):
                     has_p = conn.execute(
                         "SELECT has_table_privilege('sv_controller', 'learning._w4_default_priv_probe', %s)",
@@ -373,6 +409,19 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                     self.assertFalse(
                         has_p,
                         f"Stale ALTER DEFAULT PRIVILEGES leaked {priv} on new learning table to sv_controller",
+                    )
+                probe_seq = conn.execute(
+                    "SELECT pg_get_serial_sequence('learning._w4_default_priv_probe', 'id')"
+                ).fetchone()[0]
+                self.assertIsNotNone(probe_seq)
+                for spriv in ("USAGE", "SELECT"):
+                    has_sp = conn.execute(
+                        "SELECT has_sequence_privilege('sv_controller', %s, %s)",
+                        (probe_seq, spriv),
+                    ).fetchone()[0]
+                    self.assertFalse(
+                        has_sp,
+                        f"Stale Stage 1 sequence default privilege leaked {spriv} on {probe_seq} to sv_controller",
                     )
                 conn.execute("DROP TABLE learning._w4_default_priv_probe")
 
@@ -513,10 +562,11 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                         conn.rollback()
 
     def test_05_sv_trade_sv_worker_bg_sv_controller_sv_m1c_ops_live_allow_and_deny(self) -> None:
-        # --- sv_trade: allowed identity INSERT + UPDATE + DELETE on execution.risk_audit_log & paper.paper_accounts ---
+        # --- sv_trade (unified Worker role, SPEC §5.1 #1): foreground + background union allowed;
+        #     execution broker ledger writes, research writes, and sv_mirror access strictly denied ---
         with self._connect_as_role("sv_trade") as conn:
             self.assertEqual(conn.execute("SELECT sv_compat.sqlite_datetime('2026-12-27T08:00:00Z')").fetchone()[0], "2026-12-27 08:00:00")
-            # ALLOWED: read execution.broker_execution_intents, write execution.risk_audit_log (with identity sequence!)
+            # ALLOWED (foreground): read execution.broker_execution_intents, write execution.risk_audit_log (with identity sequence!)
             self.assertEqual(conn.execute("SELECT count(*) FROM execution.broker_execution_intents").fetchone()[0], 0)
             row = conn.execute(
                 """
@@ -526,13 +576,40 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
             ).fetchone()
             self.assertGreaterEqual(row[0], 1)
             conn.execute("DELETE FROM execution.risk_audit_log WHERE id = %s", (row[0],))
-            # ALLOWED: read research.backtest_results
+            # ALLOWED (foreground): read research.backtest_results
             self.assertEqual(conn.execute("SELECT count(*) FROM research.backtest_results").fetchone()[0], 0)
+            # ALLOWED (merged background): read learning.strategy_evidence_gap_dispositions_v1 (PR #930),
+            # append-only INSERT on ops.system_logs (UPDATE/DELETE denied!), full DML on ops.scheduler_locks
+            self.assertEqual(conn.execute("SELECT count(*) FROM learning.strategy_evidence_gap_dispositions_v1").fetchone()[0], 0)
+            log_row = conn.execute(
+                """
+                INSERT INTO ops.system_logs (level, cron_name, message)
+                VALUES ('info', 'w4_trade_union_probe', 'ok') RETURNING id
+                """
+            ).fetchone()
+            self.assertGreaterEqual(log_row[0], 1)
+            for forbidden in (
+                "UPDATE ops.system_logs SET message = 'w4_probe_2' WHERE id = %s",
+                "DELETE FROM ops.system_logs WHERE id = %s",
+            ):
+                with self.assertRaises(pg_errors.InsufficientPrivilege):
+                    with conn.transaction():
+                        conn.execute(forbidden, (log_row[0],))
+            conn.execute(
+                """
+                INSERT INTO ops.scheduler_locks (lock_key, owner, expires_at)
+                VALUES ('w4_union_lock', 'test', '2099-01-01 00:00:00')
+                """
+            )
+            conn.execute("UPDATE ops.scheduler_locks SET owner = 'test2' WHERE lock_key = 'w4_union_lock'")
+            conn.execute("DELETE FROM ops.scheduler_locks WHERE lock_key = 'w4_union_lock'")
             conn.rollback()
 
-            # DENIED: write execution.broker_execution_intents, write research.backtest_results, access sv_mirror
+            # DENIED: write/lock execution.broker_execution_*, write research.backtest_results, access sv_mirror
             for sql in (
                 "INSERT INTO execution.broker_execution_intents (intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, approval_scope, requested_shares, limit_price, intent_json, packet_json) VALUES ('x','x',1,'2026-12-27','2330','buy','RESERVED','h','s',1,1.0,'{}','{}')",
+                "SELECT 1 FROM execution.broker_execution_events FOR UPDATE",
+                "DELETE FROM execution.broker_execution_events WHERE 1 = 0",
                 "DELETE FROM research.backtest_results WHERE 1 = 0",
                 "SELECT 1 FROM sv_mirror.applied_flush_v1 LIMIT 1",
             ):
@@ -540,59 +617,20 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                     with conn.transaction():
                         conn.execute(sql)
 
-            # DENIED: bg-only write table (verify real isolation between sv_trade and sv_worker_bg!)
-            bg_only_writes = [
-                (s, t)
-                for s, tbls in self.matrix["roles"]["sv_worker_bg"]["schemas"].items()
-                for t, meta in tbls.items()
-                if any(p in ("INSERT", "UPDATE", "DELETE") for p in meta["privileges"])
-                and not any(
-                    p in ("INSERT", "UPDATE", "DELETE")
-                    for p in self.matrix["roles"]["sv_trade"]["schemas"].get(s, {}).get(t, {}).get("privileges", [])
-                )
-            ]
-            self.assertGreater(len(bg_only_writes), 0, "Expected at least 1 bg-only write table for isolation test")
-            bg_s, bg_t = bg_only_writes[0]
-            with self.assertRaises(pg_errors.InsufficientPrivilege):
-                with conn.transaction():
-                    conn.execute(f"DELETE FROM {bg_s}.{bg_t} WHERE 1 = 0")
-
-        # --- sv_worker_bg: allowed identity INSERT on append-only ops.system_logs (UPDATE/DELETE denied!),
-        #     plus full INSERT/UPDATE/DELETE on ops.scheduler_locks; denied execution ledger ---
+        # --- sv_worker_bg (DORMANT per SPEC §5.1 #1): 0 privileges across all schemas and sv_compat ---
         with self._connect_as_role("sv_worker_bg") as conn:
-            self.assertEqual(conn.execute("SELECT sv_compat.sqlite_date('2026-12-27T08:00:00Z')").fetchone()[0], "2026-12-27")
-            row = conn.execute(
-                """
-                INSERT INTO ops.system_logs (level, cron_name, message)
-                VALUES ('info', 'w4_bg_probe', 'ok') RETURNING id
-                """
-            ).fetchone()
-            self.assertGreaterEqual(row[0], 1)
-            # ops.system_logs is strictly append-only in inventory -> BOTH UPDATE and DELETE must be DENIED!
-            for forbidden in (
-                "UPDATE ops.system_logs SET message = 'w4_bg_probe_2' WHERE id = %s",
-                "DELETE FROM ops.system_logs WHERE id = %s",
-            ):
-                with self.assertRaises(pg_errors.InsufficientPrivilege):
-                    with conn.transaction():
-                        conn.execute(forbidden, (row[0],))
-            # ops.scheduler_locks has full SELECT/INSERT/UPDATE/DELETE + legacy_rowid sequence
-            conn.execute(
-                """
-                INSERT INTO ops.scheduler_locks (lock_key, owner, expires_at)
-                VALUES ('w4_bg_lock', 'test', '2099-01-01 00:00:00')
-                """
-            )
-            conn.execute("UPDATE ops.scheduler_locks SET owner = 'test2' WHERE lock_key = 'w4_bg_lock'")
-            conn.execute("DELETE FROM ops.scheduler_locks WHERE lock_key = 'w4_bg_lock'")
-            conn.rollback()
-
             for sql in (
-                "UPDATE execution.broker_execution_intents SET status = 'X' WHERE 1 = 0",
-                "DELETE FROM research.backtest_results WHERE 1 = 0",
+                "SELECT sv_compat.sqlite_date('2026-12-27T08:00:00Z')",
+                "SELECT 1 FROM core.stocks LIMIT 1",
+                "SELECT 1 FROM market.stock_prices LIMIT 1",
+                "SELECT 1 FROM ops.system_logs LIMIT 1",
+                "SELECT 1 FROM paper.paper_orders LIMIT 1",
+                "SELECT 1 FROM learning.predictions LIMIT 1",
+                "SELECT 1 FROM execution.broker_execution_intents LIMIT 1",
+                "SELECT 1 FROM research.backtest_results LIMIT 1",
                 "SELECT 1 FROM sv_mirror.applied_flush_v1 LIMIT 1",
             ):
-                with self.assertRaises(pg_errors.InsufficientPrivilege, msg=f"sv_worker_bg must be denied: {sql}"):
+                with self.assertRaises(pg_errors.InsufficientPrivilege, msg=f"dormant sv_worker_bg must be denied: {sql}"):
                     with conn.transaction():
                         conn.execute(sql)
 
@@ -717,60 +755,312 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                     admin_conn.execute(f"ALTER ROLE {role} NOLOGIN")
 
     # ------------------------------------------------------------------
-    # 6. Live PG16 Mutation RED tests (tampering with grants triggers fail-closed error)
+    # 6. Live PG16 Mutation RED tests (execute ACTUAL section 5 assertions from grants_w4.sql!)
     # ------------------------------------------------------------------
+    def _extract_grants_w4_section5_do_block(self) -> str:
+        marker = "  -- 5. Fail-closed security invariants"
+        idx = self.grants_sql.index(marker)
+        end_idx = self.grants_sql.index("$$;", idx)
+        body = self.grants_sql[idx:end_idx]
+        return f"DO $$\nDECLARE\n  v_cnt integer := 0;\nBEGIN\n{body}\n$$;"
+
     def test_08_live_mutation_red_fail_closed_assertions(self) -> None:
-        # Extract section 5 assertions from grants_w4.sql or run equivalent fail-closed check
-        # Mutation A: grant INSERT to sv_readonly -> fail-closed assertion MUST raise!
+        sec5_sql = self._extract_grants_w4_section5_do_block()
+
+        # Mutation A: grant INSERT to sv_readonly -> actual grants_w4.sql section 5 MUST raise!
         with psycopg.connect(self.dsn) as conn:
             conn.execute("GRANT INSERT ON TABLE learning.predictions TO sv_readonly")
             with self.assertRaises(pg_errors.RaiseException) as ctx:
-                conn.execute(
-                    """
-                    DO $$
-                    DECLARE v_cnt integer;
-                    BEGIN
-                      SELECT count(*) INTO v_cnt
-                        FROM information_schema.role_table_grants
-                       WHERE grantee = 'sv_readonly'
-                         AND privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'TRIGGER', 'REFERENCES');
-                      IF v_cnt > 0 THEN
-                        RAISE EXCEPTION 'SECURITY VIOLATION (W4): sv_readonly holds % write/DDL privilege(s)', v_cnt;
-                      END IF;
-                    END
-                    $$;
-                    """
-                )
+                conn.execute(sec5_sql)
             self.assertIn("SECURITY VIOLATION (W4): sv_readonly", str(ctx.exception))
             conn.rollback()
 
-        # Mutation B: grant SELECT on paper.paper_orders to sv_gateway -> fail-closed assertion MUST raise!
+        # Mutation B: grant SELECT on paper.paper_orders to sv_gateway -> actual grants_w4.sql section 5 MUST raise!
         with psycopg.connect(self.dsn) as conn:
             conn.execute("GRANT USAGE ON SCHEMA paper TO sv_gateway")
             conn.execute("GRANT SELECT ON TABLE paper.paper_orders TO sv_gateway")
             with self.assertRaises(pg_errors.RaiseException) as ctx:
+                conn.execute(sec5_sql)
+            self.assertIn("SECURITY VIOLATION (W4): sv_gateway", str(ctx.exception))
+            conn.rollback()
+
+        # Mutation C: grant WITH GRANT OPTION to sv_trade -> actual grants_w4.sql section 5 MUST raise!
+        with psycopg.connect(self.dsn) as conn:
+            conn.execute("GRANT SELECT ON TABLE core.stocks TO sv_trade WITH GRANT OPTION")
+            with self.assertRaises(pg_errors.RaiseException) as ctx:
+                conn.execute(sec5_sql)
+            self.assertIn("SECURITY VIOLATION (W4): runtime role holds", str(ctx.exception))
+            conn.rollback()
+
+        # Mutation D: grant SELECT to dormant sv_worker_bg -> actual grants_w4.sql section 5 MUST raise!
+        with psycopg.connect(self.dsn) as conn:
+            conn.execute("GRANT USAGE ON SCHEMA core TO sv_worker_bg")
+            conn.execute("GRANT SELECT ON TABLE core.stocks TO sv_worker_bg")
+            with self.assertRaises(pg_errors.RaiseException) as ctx:
+                conn.execute(sec5_sql)
+            self.assertIn("SECURITY VIOLATION (W4): dormant sv_worker_bg", str(ctx.exception))
+            conn.rollback()
+
+    # ------------------------------------------------------------------
+    # 7. CR r1: upsert, trigger side effects, and LOGIN survival on re-run
+    # ------------------------------------------------------------------
+    def test_09_upsert_and_trigger_side_effects_as_each_runtime_role(self) -> None:
+        upsert = (
+            "INSERT INTO learning.model_champion_pointers (model_name, champion_version) VALUES ('w4_probe', 'v1') "
+            "ON CONFLICT (model_name) DO UPDATE SET champion_version = excluded.champion_version"
+        )
+        for role in ("sv_trade", "sv_controller"):
+            with self._connect_as_role(role) as conn:
+                conn.execute(upsert)
+                conn.execute(upsert)
+                self.assertGreaterEqual(
+                    conn.execute(
+                        "SELECT revision FROM learning.data_domain_control_revisions WHERE table_name = 'model_champion_pointers'"
+                    ).fetchone()[0],
+                    1,
+                )
+                conn.rollback()
+
+    def test_10_roles_rerun_keeps_worker_login(self) -> None:
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("ALTER ROLE sv_trade LOGIN")
+            try:
+                conn.execute(self.roles_sql)
+                self.assertTrue(
+                    conn.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname = 'sv_trade'").fetchone()[0]
+                )
+            finally:
+                conn.execute("ALTER ROLE sv_trade NOLOGIN")
+
+    # ------------------------------------------------------------------
+    # 8. Card #74 sv_owner default privileges & non-superuser membership (CR #7, SPEC §5.1 #5)
+    # ------------------------------------------------------------------
+    def test_11_card_74_sv_owner_default_privileges_cleared_and_guarded(self) -> None:
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            # Simulate Card #74 roles_cd_74.sql: create sv_owner, grant to current_user,
+            # and set broad ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner (like PR #975 does).
+            conn.execute(
+                """
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_owner') THEN
+                    CREATE ROLE sv_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+                  END IF;
+                END
+                $$;
+                """
+            )
+            conn.execute("GRANT sv_owner TO CURRENT_USER WITH INHERIT TRUE, SET TRUE")
+            for sch in ("learning", "paper", "market", "sv_mirror"):
+                conn.execute(f"GRANT USAGE, CREATE ON SCHEMA {sch} TO sv_owner")
+                conn.execute(f"ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA {sch} GRANT SELECT ON TABLES TO sv_readonly")
+                conn.execute(f"ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA {sch} GRANT SELECT ON TABLES TO sv_trade")
+                conn.execute(f"ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA {sch} GRANT SELECT ON TABLES TO sv_worker_bg")
+            conn.execute(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA learning GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO sv_controller"
+            )
+            conn.execute(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA learning GRANT USAGE, SELECT ON SEQUENCES TO sv_controller"
+            )
+
+            # Create a non-superuser admin WITHOUT sv_owner membership and prove grants_w4.sql refuses cleanly
+            conn.execute(
+                f"""
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'w4_non_member_admin') THEN
+                    CREATE ROLE w4_non_member_admin LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '{TEST_LOGIN_PW}';
+                  END IF;
+                END
+                $$;
+                """
+            )
+            conn.execute(f"GRANT CONNECT ON DATABASE {conn.info.dbname} TO w4_non_member_admin")
+
+        try:
+            non_member_dsn = _replace_dsn_user_password(self.dsn, "w4_non_member_admin", TEST_LOGIN_PW)
+            with psycopg.connect(non_member_dsn) as nm_conn:
+                with self.assertRaises(pg_errors.RaiseException) as ctx:
+                    nm_conn.execute(self.grants_sql)
+                self.assertIn("lacks USAGE/INHERIT membership in sv_owner", str(ctx.exception))
+                nm_conn.rollback()
+
+            # Now run grants_w4.sql as admin (member of sv_owner) -> MUST succeed and clear ALL sv_owner default privs!
+            with psycopg.connect(self.dsn) as conn:
+                conn.execute(self.grants_sql)
+                conn.commit()
+
+                # Create a brand-new table with IDENTITY sequence AS sv_owner -> ZERO runtime roles may get access!
+                with conn.transaction():
+                    conn.execute("SET LOCAL ROLE sv_owner")
+                    conn.execute(
+                        "CREATE TABLE learning._w4_sv_owner_probe (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY)"
+                    )
+                    conn.execute("RESET ROLE")
+                    probe_seq = conn.execute(
+                        "SELECT pg_get_serial_sequence('learning._w4_sv_owner_probe', 'id')"
+                    ).fetchone()[0]
+                    for role in (*bwg.MANAGED_ROLE_NAMES, "public"):
+                        for priv in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                            has_p = conn.execute(
+                                "SELECT has_table_privilege(%s, 'learning._w4_sv_owner_probe', %s)",
+                                (role, priv),
+                            ).fetchone()[0]
+                            self.assertFalse(has_p, f"sv_owner default priv leaked {priv} to {role}")
+                        for spriv in ("USAGE", "SELECT"):
+                            has_sp = conn.execute(
+                                "SELECT has_sequence_privilege(%s, %s, %s)",
+                                (role, probe_seq, spriv),
+                            ).fetchone()[0]
+                            self.assertFalse(has_sp, f"sv_owner default seq priv leaked {spriv} to {role}")
+                    conn.execute("DROP TABLE learning._w4_sv_owner_probe")
+        finally:
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(f"REVOKE ALL ON DATABASE {conn.info.dbname} FROM w4_non_member_admin")
+                conn.execute("DROP ROLE IF EXISTS w4_non_member_admin")
+                for sch in ("learning", "paper", "market", "sv_mirror"):
+                    conn.execute(f"REVOKE ALL ON SCHEMA {sch} FROM sv_owner")
+                conn.execute("DROP ROLE IF EXISTS sv_owner")
+
+    # ------------------------------------------------------------------
+    # 9. apply_formal_sql.py W4 check/apply/readback & Stage 1 block (CR #7, SPEC §5.1 #4-#5)
+    # ------------------------------------------------------------------
+    def test_12_apply_formal_sql_w4_and_stage1_block(self) -> None:
+        pg_spec = fpc.PgConnSpec(mode="dsn", dsn=self.dsn)
+        ctrl_login = "stockvision-ml-controller@w4-local-test.iam"
+        pipe_login = "stockvision-pipeline@w4-local-test.iam"
+        gw_login = "stockvision-execution-gateway@w4-local-test.iam"
+        ro_login = "w4_login_readonly_user"
+        m1c_login = "w4_login_m1c_ops_user"
+
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            for lname in (ctrl_login, pipe_login, gw_login, ro_login, m1c_login):
                 conn.execute(
-                    """
+                    f"""
                     DO $$
-                    DECLARE v_cnt integer;
                     BEGIN
-                      SELECT count(*) INTO v_cnt
-                        FROM information_schema.role_table_grants
-                       WHERE grantee = 'sv_gateway'
-                         AND NOT (
-                           table_schema = 'execution'
-                           AND table_name IN ('broker_execution_intents', 'broker_execution_legs', 'broker_execution_events')
-                           AND privilege_type IN ('SELECT', 'INSERT', 'UPDATE')
-                         );
-                      IF v_cnt > 0 THEN
-                        RAISE EXCEPTION 'SECURITY VIOLATION (W4): sv_gateway holds % forbidden table privilege(s)', v_cnt;
+                      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{lname}') THEN
+                        CREATE ROLE "{lname}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '{TEST_LOGIN_PW}';
+                      ELSE
+                        ALTER ROLE "{lname}" LOGIN NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '{TEST_LOGIN_PW}';
                       END IF;
                     END
                     $$;
                     """
                 )
-            self.assertIn("SECURITY VIOLATION (W4): sv_gateway", str(ctx.exception))
-            conn.rollback()
+                conn.execute(f'GRANT CONNECT ON DATABASE {conn.info.dbname} TO "{lname}"')
+
+        try:
+            # 1. Direct grants_stage1.sql MUST be refused by its own W4 guard (even before ledger entry!)
+            with psycopg.connect(self.dsn) as conn:
+                with self.assertRaises(pg_errors.RaiseException) as ctx:
+                    conn.execute(self.stage1_grants_sql)
+                self.assertIn("REFUSED (W4 guard)", str(ctx.exception))
+                conn.rollback()
+
+            # 2. apply_formal_sql.py check/apply of Stage 1 grants_stage1.sql or roles.sql MUST be REFUSED!
+            for forbidden_s1 in ("grants_stage1.sql", "roles.sql"):
+                files = afs.resolve_target_files(repo_root=REPO_ROOT, explicit_files=[forbidden_s1])
+                with self.assertRaises(afs.ApplySqlError) as ctx:
+                    afs._execute_batch(
+                        pg_spec,
+                        repo_root=REPO_ROOT,
+                        files=files,
+                        commit=False,
+                        git_info={"git_head": "0" * 40},
+                    )
+                self.assertEqual(ctx.exception.exit_code, afs.EXIT_REFUSED)
+                self.assertIn("after W4 grants are active", str(ctx.exception))
+
+            # 3. apply_formal_sql.py W4 batch check + apply (records grants_w4.sql in sv_mirror.applied_sql_v1)
+            w4_files = afs.resolve_target_files(repo_root=REPO_ROOT, stage="w4")
+            chk = afs._execute_batch(
+                pg_spec,
+                repo_root=REPO_ROOT,
+                files=w4_files,
+                commit=False,
+                git_info={"git_head": "0" * 40},
+            )
+            self.assertEqual(chk["status"], "CHECK_OK")
+            app = afs._execute_batch(
+                pg_spec,
+                repo_root=REPO_ROOT,
+                files=w4_files,
+                commit=True,
+                git_info={"git_head": "0" * 40},
+            )
+            self.assertEqual(app["status"], "APPLY_OK")
+
+            # 4. configure-w4-logins applies timeouts, default_transaction_read_only & CONNECTION LIMITs atomically!
+            cfg_res, _ = afs.cmd_configure_w4_logins(
+                pg_spec,
+                execute=True,
+                login_overrides={
+                    "controller": ctrl_login,
+                    "pipeline": pipe_login,
+                    "gateway": gw_login,
+                    "readonly": ro_login,
+                    "m1c_ops": m1c_login,
+                },
+            )
+            self.assertEqual(cfg_res["status"], "CONFIGURE_W4_LOGINS_OK")
+            self.assertEqual(cfg_res["profiles"]["readonly"]["default_transaction_read_only"], "on")
+            self.assertEqual(cfg_res["profiles"]["controller"]["connection_limit"], 22)
+            self.assertEqual(cfg_res["profiles"]["pipeline"]["connection_limit"], 18)
+
+            # 5. Live session verification: IAM/member LOGIN + SET ROLE ACTUALLY enforces timeouts & read-only!
+            ro_dsn = _replace_dsn_user_password(self.dsn, ro_login, TEST_LOGIN_PW)
+            with psycopg.connect(ro_dsn) as rconn:
+                rconn.execute("SET ROLE sv_readonly")
+                self.assertEqual(rconn.execute("SHOW statement_timeout").fetchone()[0], "10s")
+                self.assertEqual(rconn.execute("SHOW lock_timeout").fetchone()[0], "2s")
+                self.assertEqual(rconn.execute("SHOW idle_in_transaction_session_timeout").fetchone()[0], "30s")
+                self.assertEqual(rconn.execute("SHOW default_transaction_read_only").fetchone()[0], "on")
+
+            ctrl_dsn = _replace_dsn_user_password(self.dsn, ctrl_login, TEST_LOGIN_PW)
+            with psycopg.connect(ctrl_dsn) as cconn:
+                cconn.execute("SET ROLE sv_controller")
+                self.assertEqual(cconn.execute("SHOW statement_timeout").fetchone()[0], "2min")
+                self.assertEqual(cconn.execute("SHOW lock_timeout").fetchone()[0], "10s")
+                self.assertEqual(cconn.execute("SHOW idle_in_transaction_session_timeout").fetchone()[0], "1min")
+                self.assertEqual(cconn.execute("SHOW default_transaction_read_only").fetchone()[0], "off")
+
+            # Gateway login enforces timeouts AND live CONNECTION LIMIT 4 on the authenticated LOGIN user!
+            gw_dsn = _replace_dsn_user_password(self.dsn, gw_login, TEST_LOGIN_PW)
+            opened_gw: list[Any] = []
+            try:
+                for _ in range(4):
+                    c = psycopg.connect(gw_dsn)
+                    c.execute("SET ROLE sv_gateway")
+                    opened_gw.append(c)
+                self.assertEqual(opened_gw[0].execute("SHOW statement_timeout").fetchone()[0], "5s")
+                self.assertEqual(opened_gw[0].execute("SHOW lock_timeout").fetchone()[0], "2s")
+                self.assertEqual(opened_gw[0].execute("SHOW idle_in_transaction_session_timeout").fetchone()[0], "15s")
+                with self.assertRaises((pg_errors.TooManyConnections, psycopg.OperationalError)):
+                    opened_gw.append(psycopg.connect(gw_dsn))
+            finally:
+                for c in opened_gw:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+
+            # 6. apply_formal_sql.py readback (auto-detects W4!) passes with 0 failures!
+            rb, _ = afs.cmd_readback(
+                pg_spec,
+                controller_login_override=ctrl_login,
+                pipeline_login_override=pipe_login,
+                stage="auto",
+            )
+            self.assertEqual(rb["stage"], "w4")
+            self.assertEqual(rb["status"], "READBACK_OK", f"W4 readback failures: {rb['failures']}")
+            self.assertEqual(rb["failures"], [])
+        finally:
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("DELETE FROM sv_mirror.applied_sql_v1 WHERE filename IN ('roles_w4.sql', 'grants_w4.sql')")
+                for lname in (ctrl_login, pipe_login, gw_login, ro_login, m1c_login):
+                    conn.execute(f'REVOKE ALL ON DATABASE {conn.info.dbname} FROM "{lname}"')
+                    conn.execute(f'DROP ROLE IF EXISTS "{lname}"')
 
 
 if __name__ == "__main__":

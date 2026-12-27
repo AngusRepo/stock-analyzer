@@ -488,8 +488,16 @@ def verify(query):
         self.assertEqual(len(by_file_rowid["ml-controller/services/oof_storage_archive.py"][0]["target_tables"]), 3)
         self.assertEqual(by_file_rowid["worker/src/lib/retentionMarketScan.ts"][0]["key_mode"], "UNIFORM_ALIAS")
         self.assertEqual(len(by_file_rowid["worker/src/lib/retentionMarketScan.ts"][0]["target_tables"]), 4)
-        self.assertEqual(by_file_rowid["worker/src/lib/retentionExactRows.ts"][0]["key_mode"], "MIXED_KEY")
-        self.assertIn("keyColumn", by_file_rowid["worker/src/lib/retentionExactRows.ts"][0]["pg_rewrite_sql"])
+        exact_hits = by_file_rowid["worker/src/lib/retentionExactRows.ts"]
+        self.assertEqual(len(exact_hits), 2)
+        # Line 3 is a host-language string-equality guard (`deleteKeyColumn !== 'rowid'`), not SQL.
+        self.assertEqual(exact_hits[0]["category"], "comment_or_var_name")
+        self.assertFalse(exact_hits[0]["requires_pg_rewrite"])
+        # Line 4 is the actual SQL DELETE ... WHERE rowid IN ... RETURNING rowid statement.
+        self.assertEqual(exact_hits[1]["category"], "where_rowid_lookup")
+        self.assertTrue(exact_hits[1]["requires_pg_rewrite"])
+        self.assertEqual(exact_hits[1]["key_mode"], "MIXED_KEY")
+        self.assertIn("keyColumn", exact_hits[1]["pg_rewrite_sql"])
         self.assertEqual(by_file_rowid["worker/src/monitoring/dataReadiness.ts"][0]["key_mode"], "MIXED_KEY")
         self.assertEqual(by_file_rowid["worker/src/lib/legacyHotDataRetirement.ts"][0]["key_mode"], "SINGLE_LEGACY_ROWID")
         self.assertEqual(by_file_rowid["worker/src/lib/legacyHotDataRetirement.ts"][0]["target_table"], "allocator_ev_feature_snapshot_staging")
@@ -879,6 +887,90 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
         rc_unclass, _, err_unclass = self._run_main(["--repo-root", str(self.tmp_dir), "--no-write"])
         self.assertEqual(rc_unclass, 1)
         self.assertIn("AUDIT_INCOMPLETE", err_unclass)
+
+    def test_rowid_string_equality_comparison_is_non_sql_but_where_rowid_in_same_file_is_red(self) -> None:
+        rel_path = self.tmp_dir / "worker" / "src" / "lib" / "retentionSourceRelease.ts"
+        # String-equality comparisons against 'rowid' are host-language checks, not SQL queries.
+        rel_path.write_text(
+            "\n".join(
+                [
+                    "export function validateRelease(source: { deleteTable?: string; deleteKeyColumn?: string }) {",
+                    "  if (!source.deleteTable || source.deleteKeyColumn !== 'rowid') {",
+                    "    throw new Error('retention_exact_delete_contract_invalid')",
+                    "  }",
+                    "  return source.deleteKeyColumn === 'rowid' && 'rowid' === source.deleteKeyColumn",
+                    "}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        plan, counts = scanner.run_audit(self.tmp_dir)
+        self.assertEqual(plan["rowid_summary"]["unclassified_lines"], 0)
+        self.assertEqual(plan["rowid_summary"]["unresolved_dynamic_lines"], 0)
+        self.assertEqual(counts["ratchet_metrics"]["rowid_sql"], 1)  # only sample.ts, not retentionSourceRelease.ts
+        hits = [h for h in plan["rowid_hits"] if h["file"] == "worker/src/lib/retentionSourceRelease.ts"]
+        self.assertEqual(len(hits), 2)
+        for h in hits:
+            self.assertEqual(h["category"], "comment_or_var_name")
+            self.assertFalse(h["requires_pg_rewrite"])
+        out_dir = self.tmp_dir / "out_rowid_cmp"
+        rc_clean, _, err_clean = self._run_main(["--repo-root", str(self.tmp_dir), "--out-dir", str(out_dir)])
+        self.assertEqual(rc_clean, 0, err_clean)
+        baseline_path = out_dir / "dialect_counts.json"
+
+        # Reverse test 1: actual `WHERE rowid = ?` in the SAME file MUST still be flagged as SQL & trip ratchet!
+        rel_path.write_text(
+            "\n".join(
+                [
+                    "export function validateAndDelete(db: any, source: { deleteTable?: string; deleteKeyColumn?: string }) {",
+                    "  if (!source.deleteTable || source.deleteKeyColumn !== 'rowid') {",
+                    "    throw new Error('retention_exact_delete_contract_invalid')",
+                    "  }",
+                    "  return db.prepare('DELETE FROM sample_legacy WHERE rowid = ?').bind(1).run()",
+                    "}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        plan_sql, _ = scanner.run_audit(self.tmp_dir)
+        sql_hits = [
+            h
+            for h in plan_sql["rowid_hits"]
+            if h["file"] == "worker/src/lib/retentionSourceRelease.ts" and h["requires_pg_rewrite"]
+        ]
+        self.assertEqual(len(sql_hits), 1)
+        self.assertEqual(sql_hits[0]["category"], "where_rowid_lookup")
+        self.assertEqual(sql_hits[0]["target_table"], "sample_legacy")
+        rc_ratchet, _, err_ratchet = self._run_main(
+            ["--repo-root", str(self.tmp_dir), "--baseline", str(baseline_path), "--no-write"]
+        )
+        self.assertEqual(rc_ratchet, 1, f"Expected ratchet fail for WHERE rowid = ?; stderr={err_ratchet}")
+        self.assertIn("RATCHET_FAIL", err_ratchet)
+        self.assertIn("rowid_sql", err_ratchet)
+
+        # Reverse test 2: same-line combination of string comparison + real `WHERE rowid = ?` MUST still be red!
+        rel_path.write_text(
+            "export const bad = (db: any, s: any) => s.deleteKeyColumn === 'rowid' ? db.prepare('DELETE FROM sample_legacy WHERE rowid = ?') : null\n",
+            encoding="utf-8",
+        )
+        plan_mixed, _ = scanner.run_audit(self.tmp_dir)
+        mixed_hits = [h for h in plan_mixed["rowid_hits"] if h["file"] == "worker/src/lib/retentionSourceRelease.ts"]
+        self.assertEqual(len(mixed_hits), 1)
+        self.assertEqual(mixed_hits[0]["category"], "where_rowid_lookup")
+        self.assertTrue(mixed_hits[0]["requires_pg_rewrite"])
+
+        # Reverse test 3: unresolved dynamic `WHERE rowid = ?` in the SAME file MUST fail audit (`unresolved_dynamic_lines=1`)!
+        rel_path.write_text(
+            "export const dyn = (db: any, tbl: string) => db.prepare(`DELETE FROM ${tbl} WHERE rowid = ?`)\n",
+            encoding="utf-8",
+        )
+        plan_dyn, _ = scanner.run_audit(self.tmp_dir)
+        self.assertEqual(plan_dyn["rowid_summary"]["unresolved_dynamic_lines"], 1)
+        rc_dyn, _, err_dyn = self._run_main(["--repo-root", str(self.tmp_dir), "--no-write"])
+        self.assertEqual(rc_dyn, 1)
+        self.assertIn("AUDIT_INCOMPLETE", err_dyn)
 
     def test_e1_public_repo_hygiene_no_secrets_or_dsns(self) -> None:
         forbidden = (

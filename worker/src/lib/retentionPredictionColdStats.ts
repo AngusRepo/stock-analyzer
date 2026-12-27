@@ -87,3 +87,59 @@ export function predictionColdStatsStatement(db: D1Database, rows: Record<string
     columns: ['stock_id', 'model_name', ...names, 'archived_rows', 'updated_at'],
   })
 }
+
+// ── Card #954 (P1 learning Batch 3) + Card #798 PR-B: PG-native cold stats rollup (D1 unchanged) ──
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const RETENTION_PREDICTION_COLD_STATS_LOCK_TIMEOUT_PG_SQL = ({
+  pgSql: "SET LOCAL lock_timeout = '5s'",
+}).pgSql
+
+export const RETENTION_PREDICTION_COLD_STATS_ADVISORY_LOCK_PG_SQL = ({
+  pgSql: "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+}).pgSql
+
+export const RETENTION_PREDICTION_COLD_STATS_ROW_LOCK_PG_SQL = ({
+  pgSql: `
+SELECT id
+  FROM learning.predictions
+ WHERE id IN (
+   SELECT value::bigint
+     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+ )
+ ORDER BY id ASC
+   FOR UPDATE
+`.trim(),
+}).pgSql
+
+function mergePg(name: string, kind: 'count' | 'sum' | 'max' | 'min'): string {
+  const col = `prediction_cold_stats_v1.${name}`
+  if (kind === 'count') return `${name} = ${col} + EXCLUDED.${name}`
+  const both = kind === 'sum'
+    ? `${col} + EXCLUDED.${name}`
+    : kind === 'max'
+      ? `GREATEST(${col}, EXCLUDED.${name})`
+      : `LEAST(${col}, EXCLUDED.${name})`
+  return `${name} = CASE WHEN ${col} IS NULL THEN EXCLUDED.${name} WHEN EXCLUDED.${name} IS NULL THEN ${col} ELSE ${both} END`
+}
+
+export const PREDICTION_COLD_STATS_UPSERT_PG_SQL = (() => {
+  const names = PREDICTION_COLD_STATS_COLUMNS.map(([name]) => name)
+  return ({
+    pgSql: `
+INSERT INTO learning.prediction_cold_stats_v1 (stock_id, model_name, ${names.join(', ')}, archived_rows)
+SELECT p.stock_id, p.model_name, ${PREDICTION_COLD_STATS_COLUMNS.map(([, , sql]) => sql).join(', ')}, COUNT(*)
+  FROM learning.predictions p
+ WHERE p.id IN (
+   SELECT value::bigint
+     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+ )
+ GROUP BY p.stock_id, p.model_name
+ ORDER BY p.stock_id ASC, p.model_name ASC
+ON CONFLICT (stock_id, model_name) DO UPDATE SET
+  ${PREDICTION_COLD_STATS_COLUMNS.map(([name, kind]) => mergePg(name, kind)).join(',\n  ')},
+  archived_rows = prediction_cold_stats_v1.archived_rows + EXCLUDED.archived_rows,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim(),
+  }).pgSql
+})()

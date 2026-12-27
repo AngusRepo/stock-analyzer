@@ -1,3 +1,5 @@
+import { pgExecutorForDatabase } from './pgD1Adapter'
+
 export type RetentionCursor = {
   policy_id: string
   dataset_id: string
@@ -17,6 +19,11 @@ export async function beginRetentionRun(
   db: D1Database,
   input: { runId: string; policyId: string; businessDate: string },
 ): Promise<void> {
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    await pg.execute(RETENTION_RUN_LEDGER_PG_SQL.beginRun.pgSql, [input.runId, input.policyId, input.businessDate])
+    return
+  }
   await db.prepare(`
     INSERT INTO data_retention_runs(run_id, policy_id, business_date, status)
     VALUES (?, ?, ?, 'running')
@@ -30,7 +37,10 @@ export async function loadRetentionCursor(
   policyId: string,
   datasetId: string,
 ): Promise<RetentionCursor | null> {
-  const row = await db.prepare(`
+  const pg = pgExecutorForDatabase(db)
+  const row = pg
+    ? ((await pg.query<Record<string, unknown>>(RETENTION_RUN_LEDGER_PG_SQL.loadCursor.pgSql, [policyId, datasetId])).rows[0] ?? null)
+    : await db.prepare(`
     SELECT policy_id, dataset_id, status, cursor_date, cursor_key, cycle, backlog_remaining
       FROM data_retention_cursors
      WHERE policy_id=? AND dataset_id=?
@@ -81,6 +91,34 @@ export async function checkpointRetentionItem(
     : input.cycleComplete
       ? 'cycle_complete'
       : 'running'
+
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    const itemParams = [
+      input.runId, input.datasetId, input.status, scannedRows, archivedRows, scrubbedRows,
+      deletedRows, archivedBytes, cursorDate, cursorKey, input.backlogRemaining ? 1 : 0,
+      JSON.stringify(input.evidence ?? {}), input.error?.slice(0, 1000) ?? null,
+    ]
+    const cursorParams = [
+      input.policyId, input.datasetId, cursorStatus, cursorDate, cursorKey,
+      input.cycleComplete ? 1 : 0, scannedRows, archivedRows, scrubbedRows, deletedRows,
+      input.backlogRemaining ? 1 : 0, input.runId, input.error?.slice(0, 1000) ?? null,
+    ]
+    const stmts = [
+      { sql: RETENTION_RUN_LEDGER_PG_SQL.checkpointRunItem.pgSql, params: itemParams },
+      ...(input.preserveCursor ? [] : [{ sql: RETENTION_RUN_LEDGER_PG_SQL.checkpointCursor.pgSql, params: cursorParams }]),
+    ]
+    if (typeof pg.batch === 'function') {
+      await pg.batch(stmts)
+    } else if (typeof pg.transaction === 'function') {
+      await pg.transaction(async (tx) => {
+        for (const s of stmts) await tx.execute(s.sql, s.params)
+      })
+    } else {
+      for (const s of stmts) await pg.execute(s.sql, s.params)
+    }
+    return
+  }
 
   const statements = [
     db.prepare(`
@@ -141,6 +179,20 @@ export async function finishRetentionRun(
     error?: string | null
   },
 ): Promise<void> {
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    await pg.execute(RETENTION_RUN_LEDGER_PG_SQL.finishRun.pgSql, [
+      input.status,
+      nonNegativeInt(input.scannedRows),
+      nonNegativeInt(input.archivedRows),
+      nonNegativeInt(input.scrubbedRows),
+      nonNegativeInt(input.deletedRows),
+      nonNegativeInt(input.archivedBytes),
+      input.error?.slice(0, 1000) ?? null,
+      input.runId,
+    ])
+    return
+  }
   await db.prepare(`
     UPDATE data_retention_runs
        SET status=?, scanned_rows=?, archived_rows=?, scrubbed_rows=?, deleted_rows=?,
@@ -157,3 +209,77 @@ export async function finishRetentionRun(
     input.runId,
   ).run()
 }
+
+// Card #956 (P3 ops Batch 1) + Card #798 PR-B: PG-native retention ledger SQL (D1 unchanged).
+const PG_LEDGER_NOW_UTC = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const RETENTION_RUN_LEDGER_PG_SQL = {
+  beginRun: {
+    statementKey: 'ops:write:a14b48512ceee39f',
+    pgSql: `INSERT INTO ops.data_retention_runs (run_id, policy_id, business_date, status)
+VALUES ($1, $2, $3, 'running')
+ON CONFLICT (run_id) DO UPDATE SET
+  status = 'running', last_error = NULL, completed_at = NULL`,
+  },
+  loadCursor: {
+    statementKey: 'ops:read:e2bcbc54502b8eaf',
+    pgSql: `SELECT policy_id, dataset_id, status, cursor_date, cursor_key, cycle, backlog_remaining
+  FROM ops.data_retention_cursors
+ WHERE policy_id = $1 AND dataset_id = $2`,
+  },
+  checkpointRunItem: {
+    statementKey: 'ops:write:c87f659b85e3c462',
+    pgSql: `INSERT INTO ops.data_retention_run_items (
+  run_id, dataset_id, status, scanned_rows, archived_rows, scrubbed_rows,
+  deleted_rows, archived_bytes, cursor_date, cursor_key, backlog_remaining,
+  evidence_json, last_error
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+ON CONFLICT (run_id, dataset_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  scanned_rows = EXCLUDED.scanned_rows,
+  archived_rows = EXCLUDED.archived_rows,
+  scrubbed_rows = EXCLUDED.scrubbed_rows,
+  deleted_rows = EXCLUDED.deleted_rows,
+  archived_bytes = EXCLUDED.archived_bytes,
+  cursor_date = EXCLUDED.cursor_date,
+  cursor_key = EXCLUDED.cursor_key,
+  backlog_remaining = EXCLUDED.backlog_remaining,
+  evidence_json = EXCLUDED.evidence_json,
+  last_error = EXCLUDED.last_error,
+  completed_at = ${PG_LEDGER_NOW_UTC}`,
+  },
+  checkpointCursor: {
+    statementKey: 'ops:write:c8a8832c6737574c',
+    pgSql: `INSERT INTO ops.data_retention_cursors (
+  policy_id, dataset_id, status, cursor_date, cursor_key, cycle,
+  scanned_rows, archived_rows, scrubbed_rows, deleted_rows,
+  backlog_remaining, last_run_id, last_error
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+ON CONFLICT (policy_id, dataset_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  cursor_date = CASE WHEN EXCLUDED.status = 'cycle_complete' THEN NULL ELSE EXCLUDED.cursor_date END,
+  cursor_key = CASE WHEN EXCLUDED.status = 'cycle_complete' THEN NULL ELSE EXCLUDED.cursor_key END,
+  cycle = data_retention_cursors.cycle + CASE WHEN EXCLUDED.status = 'cycle_complete' THEN 1 ELSE 0 END,
+  scanned_rows = data_retention_cursors.scanned_rows + EXCLUDED.scanned_rows,
+  archived_rows = data_retention_cursors.archived_rows + EXCLUDED.archived_rows,
+  scrubbed_rows = data_retention_cursors.scrubbed_rows + EXCLUDED.scrubbed_rows,
+  deleted_rows = data_retention_cursors.deleted_rows + EXCLUDED.deleted_rows,
+  backlog_remaining = EXCLUDED.backlog_remaining,
+  last_run_id = EXCLUDED.last_run_id,
+  last_error = EXCLUDED.last_error,
+  updated_at = ${PG_LEDGER_NOW_UTC}`,
+  },
+  finishRun: {
+    statementKey: 'ops:write:9f87c3b2ad2a97ab',
+    pgSql: `UPDATE ops.data_retention_runs
+   SET status = $1,
+       scanned_rows = $2,
+       archived_rows = $3,
+       scrubbed_rows = $4,
+       deleted_rows = $5,
+       archived_bytes = $6,
+       last_error = $7,
+       completed_at = ${PG_LEDGER_NOW_UTC}
+ WHERE run_id = $8`,
+  },
+} as const

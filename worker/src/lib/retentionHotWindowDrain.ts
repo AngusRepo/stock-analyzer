@@ -16,9 +16,22 @@ import {
 } from './retentionLearningDrainGates'
 import { resolveSessionCutoffDate } from './retentionSessionCutoff'
 import { writeEvidenceArtifact } from './artifactLifecycle'
-import { databaseForDataDomain } from './dataDomainRegistry'
+import { databaseForDataDomain, type DataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
-import { buildBoundedRetentionSelect, RETENTION_CHUNK_MAX_BYTES, buildRetentionBacklogProbe, retentionCandidateScan } from './retentionExactRows'
+import {
+  buildBoundedRetentionSelect,
+  buildBoundedRetentionSelectPg,
+  RETENTION_CHUNK_MAX_BYTES,
+  buildRetentionBacklogProbe,
+  buildRetentionBacklogProbePg,
+  qualifySimplePgTableRef,
+  resolvePgCandidateScan,
+  resolvePgEligibilityPredicate,
+  resolvePgRetentionDomain,
+  resolvePgRetentionKeyColumn,
+  resolvePgRetentionTableName,
+  retentionCandidateScan,
+} from './retentionExactRows'
 import {
   retentionR2PolicyConfig,
   retentionSourceAtCutoff,
@@ -31,6 +44,15 @@ import {
   checkpointRetentionItem,
   finishRetentionRun,
 } from './retentionRunLedger'
+import { isPgD1Database, pgExecutorForDatabase } from './pgD1Adapter'
+import {
+  readRetentionOwnerAtRoundStart,
+  RETENTION_EXECUTION_REQUIRES_GATEWAY,
+  retentionReceiptOwnerFields,
+  retentionSourceRequiresGateway,
+  type RetentionOwnerContext,
+} from './retentionOwnerGuard'
+import { resolveRetentionRestoreSchemaSql } from './retentionRestoreSchemaRegistry'
 
 export const RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE =
   'DRAIN_VERIFIED_D1_HOT_WINDOWS_V1' as const
@@ -174,6 +196,8 @@ type PolicyRow = {
 type DrainDatasetResult = {
   dataset_id: string
   source_domain: string
+  source_engine?: 'd1' | 'pg'
+  routing_revision?: string
   cutoff_date: string | null
   candidates: number
   archived_rows: number
@@ -211,11 +235,17 @@ async function pilotCutoff(db: D1Database, source: RetentionArchiveSource, cutof
   const key = `${source.sourceDomain}:${source.datasetId}`
   const pinned = pilot.get(key)
   if (pinned) return pinned
-  // Same bounded scan as the candidate select (market sources: archive-only form, not per-symbol anchors).
-  const scan = retentionCandidateScan(source)
-  const row = await db.prepare(`SELECT MIN(${source.dateExpression}) AS oldest FROM ${source.fromSql}
-    WHERE (${scan.eligibilitySql}) AND ${source.dateExpression}<${scan.upperBound}`)
-    .bind(cutoffDate).first<{ oldest: string | null }>()
+  const pg = pgExecutorForDatabase(db)
+  let row: { oldest: string | null } | null = null
+  if (pg) {
+    row = (await pg.query<{ oldest: string | null }>(buildRetentionPilotCutoffPgSql(source), [cutoffDate])).rows[0] ?? null
+  } else {
+    // Same bounded scan as the candidate select (market sources: archive-only form, not per-symbol anchors).
+    const scan = retentionCandidateScan(source)
+    row = await db.prepare(`SELECT MIN(${source.dateExpression}) AS oldest FROM ${source.fromSql}
+      WHERE (${scan.eligibilitySql}) AND ${source.dateExpression}<${scan.upperBound}`)
+      .bind(cutoffDate).first<{ oldest: string | null }>()
+  }
   const oldest = String(row?.oldest ?? '').slice(0, 10)
   const next = /^\d{4}-\d{2}-\d{2}$/.test(oldest) ? dateOffset(oldest, 1) : cutoffDate
   const cutoff = next < cutoffDate ? next : cutoffDate
@@ -225,6 +255,11 @@ async function pilotCutoff(db: D1Database, source: RetentionArchiveSource, cutof
 
 async function rowsRemainBefore(db: D1Database, source: RetentionArchiveSource, from: string, cutoffDate: string) {
   if (from >= cutoffDate) return false
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    const res = await pg.query(buildRetentionRowsRemainBeforePgSql(source), [from, cutoffDate])
+    return res.rows.length > 0
+  }
   const scan = retentionCandidateScan(source)
   return await db.prepare(`SELECT 1 FROM ${source.fromSql} WHERE (${scan.eligibilitySql})
     AND ${source.dateExpression}>=? AND ${source.dateExpression}<${scan.upperBound} LIMIT 1`).bind(from, cutoffDate).first() != null
@@ -263,7 +298,10 @@ async function loadPolicy(
   opsDb: D1Database,
   policyId: RetentionHotWindowDrainPolicyId,
 ): Promise<PolicyRow> {
-  const row = await opsDb.prepare(`
+  const pg = pgExecutorForDatabase(opsDb)
+  const row = pg
+    ? ((await pg.query<PolicyRow>(RETENTION_HOT_WINDOW_DRAIN_PG_SQL.loadPolicy.pgSql, [policyId])).rows[0] ?? null)
+    : await opsDb.prepare(`
     SELECT policy_id, hot_retention_days, cold_retention_days, archive_store,
            action, hard_reference_protected, status
       FROM data_retention_policies
@@ -292,6 +330,29 @@ async function loadCandidates(
   cutoffDate: string,
   limit: number,
 ): Promise<{ rows: Record<string, unknown>[]; hasMore: boolean }> {
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    const domain = resolvePgRetentionDomain(source)
+    if (!source.deleteTable) throw new Error('retention_bounded_select_contract_invalid')
+    const colRes = await pg.query<{ name: string }>(
+      RETENTION_HOT_WINDOW_DRAIN_PG_SQL.readTableColumns.pgSql,
+      [domain, source.deleteTable],
+    )
+    const columns = colRes.rows.map((r) => r.name)
+    const sql = buildBoundedRetentionSelectPg(source, columns)
+    const res = await pg.query<Record<string, unknown>>(sql, [cutoffDate, limit, RETENTION_CHUNK_MAX_BYTES])
+    const rows = res.rows
+    const last = rows.at(-1)
+    const dateColumn = source.dateExpression.split('.')[1]
+    if (!dateColumn || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(dateColumn)) throw new Error('retention_source_date_invalid')
+    const binds = !last ? [cutoffDate]
+      : source.candidateDayOrder?.length ? [cutoffDate, JSON.stringify(rows.map((row) => row.__cursor_key))]
+        : [cutoffDate, last[dateColumn], last[dateColumn], last.__cursor_key]
+    const probeRes = await pg.query(buildRetentionBacklogProbePg(source, last != null), binds)
+    const hasNext = probeRes.rows.length > 0
+    if (!rows.length && hasNext) throw new Error(`retention_row_requires_large_object_path:${source.datasetId}`)
+    return { rows, hasMore: hasNext }
+  }
   const info = await db.prepare('SELECT name FROM pragma_table_info(?)')
     .bind(source.deleteTable).all<{ name: string }>()
   const sql = buildBoundedRetentionSelect(source, (info.results ?? []).map(row => row.name))
@@ -331,13 +392,21 @@ async function assertRowsUnchanged(
   cutoffDate: string,
   archivedRows: Record<string, unknown>[],
 ): Promise<void> {
+  const pg = pgExecutorForDatabase(db)
+  const pgColumns = pg && archivedRows.length
+    ? Object.keys(archivedRows[0]).filter((k) => k !== '__cursor_key' && k !== '__archive_date')
+    : null
   for (let offset = 0; offset < archivedRows.length; offset += 40) {
     const chunk = archivedRows.slice(offset, offset + 40)
     const keys = chunk.map((row) => row.__cursor_key)
-    const current = await db.prepare(recheckQuery(source, keys.length))
-      .bind(cutoffDate, ...keys)
-      .all<Record<string, unknown>>()
-    const currentRows = current.results ?? []
+    const currentRows = pg && pgColumns
+      ? (await pg.query<Record<string, unknown>>(
+        buildRetentionRecheckQueryPgSql(source, keys.length, pgColumns),
+        [cutoffDate, ...keys],
+      )).rows
+      : ((await db.prepare(recheckQuery(source, keys.length))
+        .bind(cutoffDate, ...keys)
+        .all<Record<string, unknown>>()).results ?? [])
     const [expectedChecksum, currentChecksum] = await Promise.all([
       sha256Text(JSON.stringify(chunk)),
       sha256Text(JSON.stringify(currentRows)),
@@ -358,9 +427,10 @@ async function deleteVerifiedRows(
   rows: Record<string, unknown>[],
   artifact: { artifact_id: string; checksum: string },
   projection?: ReplayReleaseProjection,
+  ownerContext?: RetentionOwnerContext,
 ): Promise<number> {
   await assertRowsUnchanged(db, source, cutoffDate, rows)
-  return releaseArchivedRows(db, source, cutoffDate, rows, artifact, projection)
+  return releaseArchivedRows(db, source, cutoffDate, rows, artifact, projection, ownerContext)
 }
 
 type CheckpointInput = Parameters<typeof checkpointRetentionItem>[1]
@@ -369,6 +439,14 @@ type CursorState = { status: string; backlog_remaining: number; last_error: stri
 type DeferredCheckpoint = { input: CheckpointInput; blocked: boolean; cursorStatus: 'running' | 'cycle_complete' }
 
 async function loadPolicyCursors(opsDb: D1Database, policyId: string): Promise<Map<string, CursorState>> {
+  const pg = pgExecutorForDatabase(opsDb)
+  if (pg) {
+    const res = await pg.query<CursorState & { dataset_id: string }>(
+      RETENTION_HOT_WINDOW_DRAIN_PG_SQL.loadPolicyCursors.pgSql,
+      [policyId],
+    )
+    return new Map(res.rows.map((row) => [row.dataset_id, row]))
+  }
   // PRIMARY KEY(policy_id, dataset_id) prefix seek; one row per dataset of the policy.
   const { results } = await opsDb.prepare(`
     SELECT dataset_id, status, backlog_remaining, last_error,
@@ -441,12 +519,20 @@ async function runPolicy(
     const resolved = config.sources.filter(source => !datasetIds || datasetIds.has(source.datasetId)).map(source => {
       if (!datasetIds && retentionHotDrainExplicitOnly(policyId, source.datasetId))
         return { source, hotRetentionDays: null, hotWindowUnit: 'days' as const, blockedReason: 'dataset_requires_explicit_filter' }
+      if (source.sourceDomain === 'execution' && retentionSourceRequiresGateway('execution', retentionSourceDatabase(env, 'execution')))
+        return { source, hotRetentionDays: null, hotWindowUnit: 'days' as const, blockedReason: RETENTION_EXECUTION_REQUIRES_GATEWAY }
       const item = resolvePolicyDrainSource(policyId, source, gates)
       return gateReadFailed && item.blockedReason === 'gate_missing' ? { ...item, blockedReason: 'gate_read_failed' } : item
     })
     const drainSources = resolved.filter(item => !item.blockedReason && item.source.deleteTable && item.source.deleteKeyColumn)
     for (const { source, blockedReason } of resolved.filter(item => !drainSources.includes(item))) {
-      const message = `cold_reader_not_verified:${source.datasetId}${blockedReason ? `:${blockedReason}` : ''}`
+      const gatewayRequired = blockedReason === RETENTION_EXECUTION_REQUIRES_GATEWAY
+      const message = gatewayRequired
+        ? RETENTION_EXECUTION_REQUIRES_GATEWAY
+        : `cold_reader_not_verified:${source.datasetId}${blockedReason ? `:${blockedReason}` : ''}`
+      if (gatewayRequired) {
+        console.warn('retention_hot_drain_skipped_gateway_required', policyId, source.datasetId, RETENTION_EXECUTION_REQUIRES_GATEWAY)
+      }
       blockedDatasets.push(source.datasetId)
       const blockedWin = policyDatasetHotWindow(policyId, source.datasetId, Number(policy.hot_retention_days))
       const blockedCutoff = dateOffset(businessDate, -blockedWin.days)
@@ -454,7 +540,7 @@ async function runPolicy(
       datasets.push({ dataset_id: source.datasetId, source_domain: source.sourceDomain,
         cutoff_date: blockedCutoff, candidates: 0, archived_rows: 0, deleted_rows: 0,
         archived_bytes: 0, artifact_id: null, checksum: null, backlog_remaining: true,
-        status: 'blocked', error: message })
+        status: gatewayRequired ? 'skipped' : 'blocked', error: message })
       if (!dryRun) deferred.push({ blocked: true, cursorStatus: 'running', input: {
         runId, policyId, datasetId: `hot-drain:${source.datasetId}`, status: 'skipped',
         backlogRemaining: true, error: message,
@@ -521,6 +607,14 @@ async function runPolicy(
           continue
         }
         sourceDb = retentionSourceDatabase(env, configured.sourceDomain)
+        // G6 single-owner check — SPEC v2 §5 #1-#2. Read domain routing ONCE at round start
+        // and verify handle ownership before touching candidates or transactions.
+        let roundOwner: Awaited<ReturnType<typeof readRetentionOwnerAtRoundStart>> | null = null
+        if (configured.sourceDomain !== 'legacy') {
+          roundOwner = await readRetentionOwnerAtRoundStart(env, configured.sourceDomain as DataDomain, sourceDb)
+        }
+        let ownerFields: Partial<{ readonly source_engine: 'd1' | 'pg'; readonly routing_revision: string }> = {}
+        if (roundOwner) ownerFields = retentionReceiptOwnerFields(roundOwner)
         const sourceCutoff = pilot
           ? await pilotCutoff(sourceDb, retentionSourceAtCutoff(configured, floorCutoff), floorCutoff, pilot) : floorCutoff
         const source = retentionSourceAtCutoff(configured, sourceCutoff)
@@ -535,6 +629,7 @@ async function runPolicy(
           datasets.push({
             dataset_id: source.datasetId,
             source_domain: source.sourceDomain,
+            ...ownerFields,
             cutoff_date: sourceCutoff,
             candidates: rows.length,
             archived_rows: 0,
@@ -551,6 +646,7 @@ async function runPolicy(
           datasets.push({
             dataset_id: source.datasetId,
             source_domain: source.sourceDomain,
+            ...ownerFields,
             cutoff_date: sourceCutoff,
             candidates: 0,
             archived_rows: 0,
@@ -573,6 +669,7 @@ async function runPolicy(
               schema_version: 'd1-retention-hot-window-drain-v1',
               delete_executor: true,
               dry_run: false,
+              ...ownerFields,
               cutoff_date: sourceCutoff,
               reason: 'no_eligible_rows',
             },
@@ -582,10 +679,18 @@ async function runPolicy(
 
         const first = rows[0]
         const last = rows[rows.length - 1]
-        const schema = await sourceDb.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
-          .bind(source.deleteTable).first<{ sql: string }>()
-        if (!schema?.sql) throw new Error(`retention_restore_schema_missing:${source.datasetId}`)
-        if (new TextEncoder().encode(JSON.stringify({ rows, source_schema_sql: schema.sql })).length > 7 * 1024 * 1024)
+        // G5 — SPEC v2 §3 G5 & §7 PR-B. In PG mode read checked-in restore DDL from
+        // worker/domain-schemas/*.sql (NEVER query sqlite_master on PG).
+        let schemaSql: string | undefined
+        if (isPgD1Database(sourceDb)) {
+          schemaSql = resolveRetentionRestoreSchemaSql(source.sourceDomain, source.deleteTable!)
+        } else {
+          const schema = await sourceDb.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
+            .bind(source.deleteTable).first<{ sql: string }>()
+          schemaSql = schema?.sql
+        }
+        if (!schemaSql) throw new Error(`retention_restore_schema_missing:${source.datasetId}`)
+        if (new TextEncoder().encode(JSON.stringify({ rows, source_schema_sql: schemaSql })).length > 7 * 1024 * 1024)
           throw new Error(`retention_archive_envelope_too_large:${source.datasetId}`)
         const artifact = await writeEvidenceArtifact(env, {
           domain: `retention_${policyId}_${source.datasetId}`,
@@ -603,7 +708,7 @@ async function runPolicy(
             cutoff_date: sourceCutoff,
             hot_retention_days: hotDays,
             cold_retention_days: Number(policy.cold_retention_days),
-            source_schema_sql: schema.sql,
+            source_schema_sql: schemaSql,
             row_checksum: await sha256Text(JSON.stringify(rows)),
             coverage_start: first.__archive_date,
             coverage_end: last.__archive_date,
@@ -630,7 +735,8 @@ async function runPolicy(
         const compact = source.sourceDomain === 'learning' && source.datasetId === 's12_replay_trade_outcomes'
           ? await prepareReplayReleaseProjection(env, rows, artifact) : undefined
         unreleased = { artifact_id: artifact.artifact_id, checksum: artifact.checksum }
-        const deleted = await deleteVerifiedRows(sourceDb, source, sourceCutoff, rows, artifact, compact)
+        const ownerContext = roundOwner ? { env, roundOwner } : undefined
+        const deleted = await deleteVerifiedRows(sourceDb, source, sourceCutoff, rows, artifact, compact, ownerContext)
         unreleased = null
         const backlogRemaining = hasMore
         archivedRows += rows.length
@@ -641,6 +747,7 @@ async function runPolicy(
         datasets.push({
           dataset_id: source.datasetId,
           source_domain: source.sourceDomain,
+          ...ownerFields,
           cutoff_date: sourceCutoff,
           candidates: rows.length,
           archived_rows: rows.length,
@@ -666,6 +773,7 @@ async function runPolicy(
             schema_version: 'd1-retention-hot-window-drain-v1',
             delete_executor: true,
             dry_run: false,
+            ...ownerFields,
             artifact_id: artifact.artifact_id,
             r2_key: artifact.r2_key,
             checksum: artifact.checksum,
@@ -897,3 +1005,124 @@ export function summarizeRetentionHotWindowDrain(
     `blocked=${result.blocked_datasets.length}`,
   ].join(' ')
 }
+
+// Card #798 PR-B (SPEC v2 §3 G2/G5): PG-native hot-window drain SQL builders reusing PR #927's
+// canonical `resolvePgCandidateScan` & `resolvePgEligibilityPredicate` (zero duplicate builder).
+const PG_HOT_DRAIN_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+export function buildRetentionPilotCutoffPgSql(source: RetentionArchiveSource): string {
+  const domain = resolvePgRetentionDomain(source)
+  const tableName = resolvePgRetentionTableName(source)
+  if (!tableName || !PG_HOT_DRAIN_IDENT_RE.test(tableName)) {
+    throw new Error(`retention_hot_drain_pg_table_invalid:${source.datasetId}`)
+  }
+  const qualifiedTable = `${domain}."${tableName}"`
+  const pgDateExpr = qualifySimplePgTableRef(source.dateExpression, tableName, domain)
+  const scan = resolvePgCandidateScan(source, domain, undefined, '$1')
+  return ({
+    pgSql: `SELECT MIN(${pgDateExpr}) AS oldest
+  FROM ${qualifiedTable}
+ WHERE (${scan.eligibilitySql})
+   AND ${pgDateExpr} < ${scan.upperBound}`,
+  }).pgSql
+}
+
+export function buildRetentionRowsRemainBeforePgSql(source: RetentionArchiveSource): string {
+  const domain = resolvePgRetentionDomain(source)
+  const tableName = resolvePgRetentionTableName(source)
+  if (!tableName || !PG_HOT_DRAIN_IDENT_RE.test(tableName)) {
+    throw new Error(`retention_hot_drain_pg_table_invalid:${source.datasetId}`)
+  }
+  const qualifiedTable = `${domain}."${tableName}"`
+  const pgDateExpr = qualifySimplePgTableRef(source.dateExpression, tableName, domain)
+  const scan = resolvePgCandidateScan(source, domain, undefined, '$2')
+  return ({
+    pgSql: `SELECT 1 AS "1"
+  FROM ${qualifiedTable}
+ WHERE (${scan.eligibilitySql})
+   AND ${pgDateExpr} >= $1
+   AND ${pgDateExpr} < ${scan.upperBound}
+ LIMIT 1`,
+  }).pgSql
+}
+
+export function buildRetentionRecheckQueryPgSql(
+  source: RetentionArchiveSource,
+  keyCount: number,
+  columns: readonly string[],
+): string {
+  if (!Number.isSafeInteger(keyCount) || keyCount < 1 || keyCount > 250) {
+    throw new Error(`retention_hot_drain_pg_recheck_key_count_invalid:${keyCount}`)
+  }
+  if (!columns.length || columns.some((c) => !PG_HOT_DRAIN_IDENT_RE.test(c))) {
+    throw new Error('retention_hot_drain_pg_recheck_columns_invalid')
+  }
+  const domain = resolvePgRetentionDomain(source)
+  const tableName = resolvePgRetentionTableName(source)
+  if (!tableName || !PG_HOT_DRAIN_IDENT_RE.test(tableName)) {
+    throw new Error(`retention_hot_drain_pg_table_invalid:${source.datasetId}`)
+  }
+  const keyCol = resolvePgRetentionKeyColumn(source)
+  const dateColumn = source.dateExpression.split('.')[1]
+  if (!dateColumn || !PG_HOT_DRAIN_IDENT_RE.test(dateColumn)) {
+    throw new Error('retention_source_date_invalid')
+  }
+  const qualifiedTable = `${domain}."${tableName}"`
+  const pgDateExpr = qualifySimplePgTableRef(source.dateExpression, tableName, domain)
+  const pgKeyExpr = `${qualifiedTable}."${keyCol}"`
+  const pgEligibility = resolvePgEligibilityPredicate(
+    source,
+    domain,
+    tableName,
+    undefined,
+    source.eligibilitySql,
+    'eligibility',
+  )
+  const innerSelectCols = columns.map((c) => `${qualifiedTable}."${c}"`).join(', ')
+  const outerSelectCols = columns.map((c) => `archive_rows."${c}"`).join(', ')
+  const placeholders = Array.from({ length: keyCount }, (_, index) => `$${index + 2}::bigint`).join(', ')
+  return ({
+    pgSql: `SELECT archive_rows.__cursor_key, archive_rows.__archive_date, ${outerSelectCols}
+  FROM (
+    SELECT ${pgKeyExpr} AS __cursor_key,
+           substr(${pgDateExpr}, 1, 10) AS __archive_date,
+           ${innerSelectCols}
+      FROM ${qualifiedTable}
+     WHERE (${pgEligibility})
+  ) AS archive_rows
+ WHERE archive_rows.__archive_date IS NOT NULL
+   AND archive_rows.__archive_date < $1
+   AND archive_rows.__cursor_key IN (${placeholders})
+ ORDER BY archive_rows."${dateColumn}" ASC, archive_rows.__cursor_key ASC`,
+  }).pgSql
+}
+
+export const RETENTION_HOT_WINDOW_DRAIN_PG_SQL = {
+  loadPolicy: {
+    statementKey: 'ops:read:8eee013912c503b9',
+    pgSql: `SELECT policy_id, hot_retention_days, cold_retention_days, archive_store,
+       action, hard_reference_protected, status
+  FROM ops.data_retention_policies
+ WHERE policy_id = $1`,
+  },
+  loadPolicyCursors: {
+    statementKey: 'ops:read:fd83b11fbc16a506',
+    pgSql: `SELECT dataset_id, status, backlog_remaining, last_error,
+       CASE
+         WHEN sv_compat.sqlite_date(updated_at) IS NULL THEN NULL
+         WHEN sv_compat.sqlite_date(updated_at) = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD') THEN 1
+         ELSE 0
+       END AS updated_today
+  FROM ops.data_retention_cursors
+ WHERE policy_id = $1`,
+  },
+  readTableColumns: {
+    statementKey: 'system_meta:read:706685f2288ccb2e',
+    pgSql: `SELECT column_name AS name
+  FROM information_schema.columns
+ WHERE table_schema = $1
+   AND table_name = $2
+   AND column_name <> 'legacy_rowid'
+ ORDER BY ordinal_position ASC`,
+  },
+} as const

@@ -1,6 +1,7 @@
 import { paperExecutionDate } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
+import { pgExecutorForDatabase } from './pgD1Adapter'
 
 export type SnapshotPrimaryStore = 'd1' | 'gcs' | 'r2'
 export type SnapshotAccessTier = 'serving' | 'compute' | 'report' | 'preview' | 'archive'
@@ -239,7 +240,55 @@ export async function upsertDatasetSnapshotManifest(
     throw new Error(`dataset_snapshot_manifest_invalid:${manifest.kind}:${errors.join(',')}`)
   }
 
-  await databaseForDataDomain(env, 'learning').prepare(`
+  const learningDb = databaseForDataDomain(env, 'learning')
+  const learningPg = pgExecutorForDatabase(learningDb)
+  if (learningPg) {
+    await learningPg.execute(
+      ({
+        pgSql: `
+    INSERT INTO learning.dataset_snapshots (
+      snapshot_id, kind, business_date, market_segment, schema_version,
+      row_count, checksum, primary_store, access_tier, gcs_uri, r2_key,
+      producer_run_id, status, metadata_json, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+    ON CONFLICT (snapshot_id) DO UPDATE SET
+      kind = EXCLUDED.kind,
+      business_date = EXCLUDED.business_date,
+      market_segment = EXCLUDED.market_segment,
+      schema_version = EXCLUDED.schema_version,
+      row_count = EXCLUDED.row_count,
+      checksum = EXCLUDED.checksum,
+      primary_store = EXCLUDED.primary_store,
+      access_tier = EXCLUDED.access_tier,
+      gcs_uri = EXCLUDED.gcs_uri,
+      r2_key = EXCLUDED.r2_key,
+      producer_run_id = EXCLUDED.producer_run_id,
+      status = EXCLUDED.status,
+      metadata_json = EXCLUDED.metadata_json,
+      updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  `,
+      }).pgSql,
+      [
+        manifest.snapshot_id,
+        manifest.kind,
+        manifest.business_date,
+        manifest.market_segment ?? null,
+        manifest.schema_version,
+        manifest.row_count,
+        manifest.checksum,
+        manifest.primary_store,
+        manifest.access_tier,
+        manifest.gcs_uri ?? null,
+        manifest.r2_key ?? null,
+        manifest.producer_run_id,
+        manifest.status,
+        manifest.metadata_json ?? null,
+      ],
+    )
+    return
+  }
+
+  await learningDb.prepare(`
     INSERT OR REPLACE INTO dataset_snapshots (
       snapshot_id, kind, business_date, market_segment, schema_version,
       row_count, checksum, primary_store, access_tier, gcs_uri, r2_key,

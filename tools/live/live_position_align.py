@@ -241,31 +241,17 @@ def _validate_missed_fill_inputs(
     }
 
 
-def _dry_run_missed_fill_check(
-    query_fn: Callable[[str, list[Any] | None, float], list[dict[str, Any]]],
-    validated: Mapping[str, Any],
-    broker_holdings: Mapping[str, int],
-    *,
-    account_scope: str | None = None,
-    now_utc: datetime | None = None,
-) -> dict[str, Any]:
-    return dry_run_missed_fill(
-        query_fn,
-        broker_order_id=str(validated["broker_order_id"]),
-        shares=int(validated["shares"]),
-        price=float(validated["price"]),
-        filled_at=str(validated["filled_at"]),
-        request_id=str(validated["request_id"]),
-        broker_holdings=broker_holdings,
-        business_date=str(validated["business_date"]),
-        fill_seq=validated.get("fill_seq"),
-        symbol=validated.get("symbol"),
-        side=validated.get("side"),
-        trade_date=validated.get("trade_date"),
-        account_scope=account_scope,
-        payload=validated,
-        now_utc=now_utc,
-    )
+def _load_companion_fills(raw_path: str) -> list[dict[str, Any]]:
+    """Other missed fills of the same symbol, recorded together with the main one (board + odd legs, several prices)."""
+    if not str(raw_path or "").strip():
+        return []
+    try:
+        rows = json.loads(Path(raw_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("missed_fill_also_fills_file_invalid") from exc
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("missed_fill_also_fills_file_invalid")
+    return rows
 
 
 def _validate_inputs(
@@ -654,6 +640,19 @@ def run_cli(
     parser.add_argument("--fill-seq", default="", help="Optional broker fill/exchange sequence ID for --kind missed_fill")
     parser.add_argument("--side", default="", help="Optional side (buy|sell) cross-check for --kind missed_fill")
     parser.add_argument("--trade-date", default="", help="Optional original trade date YYYY-MM-DD cross-check for --kind missed_fill")
+    parser.add_argument(
+        "--client-tag",
+        default="",
+        help="For --kind missed_fill when the submit ack was lost and the leg has no broker order ID yet: the 6-char "
+        "client tag sent to the broker (needs --symbol, --side, --trade-date)",
+    )
+    parser.add_argument(
+        "--also-fills-file",
+        default="",
+        help="For --kind missed_fill: JSON list of the OTHER missed fills of the same symbol "
+        "(broker_order_id, shares, price, filled_at, optional fill_seq/fee/tax/client_tag/side/trade_date). "
+        "Needed when one fill alone cannot explain the broker holdings (board + odd legs, several prices)",
+    )
     parser.add_argument("--fee", default=None, help="Optional exact broker commission in TWD for --kind missed_fill")
     parser.add_argument("--tax", default=None, help="Optional exact broker transaction tax in TWD for --kind missed_fill")
     parser.add_argument(
@@ -809,17 +808,73 @@ def run_cli(
             clean_scope = str(args.account_scope or "").strip() or None
             if clean_scope and not clean_scope.startswith("live:sinopac:"):
                 return 2, {"ok": False, "mode": mode, "applied": False, "reason": "live_ledger_scope_invalid"}
-            if not args.apply:
-                result = _dry_run_missed_fill_check(
-                    q_fn,
-                    validated,
-                    broker_holdings,
-                    account_scope=clean_scope,
+            shared = {
+                "actor": validated["actor"],
+                "evidence_sha256": validated["evidence_sha256"],
+                "evidence_note": validated["evidence_note"],
+                "wei_approval": validated["wei_approval"],
+                "business_date": validated["business_date"],
+                "account_scope": clean_scope,
+            }
+            per_fill_keys = (
+                "broker_order_id", "shares", "price", "filled_at", "request_id", "fill_seq", "symbol", "side",
+                "trade_date", "fee_twd", "tax_twd", "net_proceeds_twd",
+            )
+            fills = [{**{k: validated[k] for k in per_fill_keys}, "client_tag": args.client_tag or None}]
+            for row in _load_companion_fills(args.also_fills_file):
+                also = _validate_missed_fill_inputs(
+                    broker_order_id=row.get("broker_order_id"),
+                    shares=row.get("shares"),
+                    price=row.get("price"),
+                    filled_at=row.get("filled_at"),
+                    evidence_sha256=evidence_sha,
+                    evidence_note=args.evidence_note,
+                    wei_approval_text=args.wei_approval_text,
+                    symbol=row.get("symbol") or validated["symbol"],
+                    side=row.get("side"),
+                    trade_date=row.get("trade_date"),
+                    expected_delta_shares=None,
+                    fee_twd=row.get("fee"),
+                    tax_twd=row.get("tax"),
+                    net_proceeds_twd=row.get("net_proceeds"),
+                    fill_seq=row.get("fill_seq"),
+                    business_date=validated["business_date"],
+                    request_id=row.get("request_id"),
+                    actor=args.actor,
+                    today_tw=today_tw,
                     now_utc=now_utc,
                 )
-                return (0 if result["ok"] else 1), result
+                fills.append({**{k: also[k] for k in per_fill_keys}, "client_tag": row.get("client_tag")})
+
+            # Check every fill first (zero writes). Alone a fill may not explain the holdings; together they must.
+            checks = [
+                dry_run_missed_fill(q_fn, payload=fill, now_utc=now_utc, enforce_unclosed_snapshot=bool(clean_scope),
+                                    broker_holdings=None, **fill, **shared)
+                for fill in fills
+            ]
+            bad = next((c for c in checks if not c["ok"]), None)
+            if bad is not None:
+                return 1, {**bad, "mode": mode}
+            new_checks = [c for c in checks if not c["idempotent_existing"]]
+            for leg_id in {c["leg_id"] for c in new_checks}:
+                same_leg = [c for c in new_checks if c["leg_id"] == leg_id]
+                if sum(c["pending_shares"] for c in same_leg) > same_leg[0]["remaining_unfilled_shares"]:
+                    return 1, {"ok": False, "mode": mode, "applied": False, "reason": "missed_fill_exceeds_requested_shares",
+                               "broker_order_id": same_leg[0]["broker_order_id"]}
+            if len({f["request_id"] for f in fills}) != len(fills):
+                return 2, {"ok": False, "mode": mode, "applied": False, "reason": "missed_fill_duplicate_fill_in_request"}
+            pending = [
+                {"symbol": c["symbol"], "side": c["side"], "shares": c["pending_shares"]} for c in checks
+            ]
+            result = dry_run_missed_fill(
+                q_fn, payload=validated, now_utc=now_utc, enforce_unclosed_snapshot=bool(clean_scope),
+                broker_holdings=broker_holdings, companion_fills=pending[1:], **fills[0], **shared,
+            )
+            if not result["ok"] or not args.apply:
+                return (0 if result["ok"] else 1), {**result, "mode": mode}
             if not clean_scope and query_fn is None and not args.sqlite_path:
                 return 2, {"ok": False, "mode": mode, "applied": False, "reason": "live_position_align_account_scope_required"}
+            pg_ledger = None
             if args.target == "pg" and clean_scope and query_fn is None and execute_fn is None:
                 from services.live_ledger import LIVE_LEDGER_LOCK_TIMEOUT, PgLiveLedger
                 import psycopg
@@ -835,62 +890,41 @@ def run_cli(
                     lock_timeout=LIVE_LEDGER_LOCK_TIMEOUT,
                     now=lambda: now_utc.astimezone(TW),
                 )
-                res = pg_ledger.record_missed_fill(
-                    account_scope=clean_scope,
-                    business_date=validated["business_date"],
-                    broker_order_id=validated["broker_order_id"],
-                    shares=validated["shares"],
-                    price=validated["price"],
-                    filled_at=validated["filled_at"],
-                    actor=validated["actor"],
-                    request_id=validated["request_id"],
-                    fill_seq=validated["fill_seq"],
-                    symbol=validated["symbol"],
-                    side=validated["side"],
-                    trade_date=validated["trade_date"],
-                    fee_twd=validated["fee_twd"],
-                    tax_twd=validated["tax_twd"],
-                    net_proceeds_twd=validated["net_proceeds_twd"],
-                    evidence_sha256=validated["evidence_sha256"],
-                    evidence_note=validated["evidence_note"],
-                    wei_approval=validated["wei_approval"],
-                    broker_holdings=broker_holdings,
-                    finalize_partial=True,
-                )
-            else:
-                res = record_missed_fill(
-                    q_fn,
-                    x_fn,
-                    broker_order_id=validated["broker_order_id"],
-                    shares=validated["shares"],
-                    price=validated["price"],
-                    filled_at=validated["filled_at"],
-                    actor=validated["actor"],
-                    source=MISSED_FILL_MANUAL_SOURCE,
-                    request_id=validated["request_id"],
-                    fill_seq=validated["fill_seq"],
-                    symbol=validated["symbol"],
-                    side=validated["side"],
-                    trade_date=validated["trade_date"],
-                    fee_twd=validated["fee_twd"],
-                    tax_twd=validated["tax_twd"],
-                    net_proceeds_twd=validated["net_proceeds_twd"],
-                    evidence_sha256=validated["evidence_sha256"],
-                    evidence_note=validated["evidence_note"],
-                    wei_approval=validated["wei_approval"],
-                    broker_holdings=broker_holdings,
-                    business_date=validated["business_date"],
-                    account_scope=clean_scope,
-                    enforce_unclosed_snapshot=bool(clean_scope),
-                    finalize_partial=True,
-                    now=now_utc,
-                )
+            results = []
+            for idx, fill in enumerate(fills):
+                common = {**fill, **shared, "broker_holdings": broker_holdings,
+                          "companion_fills": pending[idx + 1:], "finalize_partial": True}
+                if pg_ledger is not None:
+                    res = pg_ledger.record_missed_fill(**common)
+                else:
+                    res = record_missed_fill(
+                        q_fn, x_fn, source=MISSED_FILL_MANUAL_SOURCE,
+                        enforce_unclosed_snapshot=bool(clean_scope), now=now_utc, **common,
+                    )
+                results.append(res)
+                if not res.get("ok"):
+                    break
+            if len(fills) > 1 and all(r.get("ok") for r in results):
+                applied = any(r["status"] == "backfilled" or r.get("healed") for r in results)
+                return 0, {
+                    "ok": True,
+                    "mode": "apply",
+                    "applied": applied,
+                    "idempotent_replay": not applied,
+                    "alignment_kind": "missed_fill",
+                    "symbol": res["symbol"],
+                    "fills": [
+                        {k: r.get(k) for k in ("broker_order_id", "request_id", "status", "leg_filled_shares", "leg_status")}
+                        for r in results
+                    ],
+                    "can_resume_buys": bool((res.get("after") or {}).get("can_resume_buys")),
+                }
             status = str(res.get("status") or "")
             if status in {"backfilled", "idempotent_replay"}:
                 return 0, {
                     "ok": True,
                     "mode": "apply",
-                    "applied": status == "backfilled",
+                    "applied": status == "backfilled" or bool(res.get("healed")),
                     "idempotent_replay": status == "idempotent_replay",
                     "alignment_kind": "missed_fill",
                     "alignment_id": res["request_id"],

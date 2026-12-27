@@ -870,7 +870,7 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
         *,
         intent_id: str,
         leg_id: str,
-        broker_order_id: str,
+        broker_order_id: str | None,
         symbol: str = "2330",
         side: str = "buy",
         requested_shares: int = 500,
@@ -1058,6 +1058,52 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
                 os.environ.pop("EXECUTION_PG_CUTOVER_ACTIVE", None)
             else:
                 os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = prev_cutover
+
+    def test_card985_missed_fill_pg16_two_legs_and_lost_ack(self) -> None:
+        """Board + odd legs need `--also-fills-file`; a leg without broker_order_id needs `--client-tag`."""
+        import importlib.util
+        import tempfile
+        from datetime import datetime
+
+        spec = importlib.util.spec_from_file_location(
+            "live_position_align_pg985b", REPO_ROOT / "tools" / "live" / "live_position_align.py"
+        )
+        assert spec is not None and spec.loader is not None
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        self._seed_unfilled_leg(intent_id="i-board", leg_id="leg-board", broker_order_id="BO-B", requested_shares=1000)
+        self._seed_unfilled_leg(intent_id="i-odd", leg_id="leg-odd", broker_order_id=None, requested_shares=500)
+        also = [{"broker_order_id": "BO-O", "shares": 500, "price": 101.0, "filled_at": "2026-12-14T10:06:00+08:00",
+                 "client_tag": "Tg-odd", "symbol": "2330", "side": "buy", "trade_date": "2026-12-14"}]
+        prev = os.environ.get("EXECUTION_PG_CUTOVER_ACTIVE")
+        os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = "1"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "also.json"
+                path.write_text(json.dumps(also), encoding="utf-8")
+                base = [
+                    "--target", "pg", "--pg-dsn", self.dsn, "--pg-schema", TEST_SCHEMA, "--account-scope", SCOPE_A,
+                    "--kind", "missed_fill", "--business-date", "2026-12-15", "--evidence-note", "statement",
+                    "--broker-order-id", "BO-B", "--shares", "1000", "--price", "100.0",
+                    "--filled-at", "2026-12-14T10:05:00+08:00", "--broker-holdings", '{"2330": 1500}', "--apply",
+                ]
+                now = datetime.fromisoformat("2026-12-15T08:50:00+08:00")
+                code, out = cli.run_cli(base, now=now)
+                self.assertEqual((code, out["reason"]), (1, "missed_fill_post_backfill_holdings_mismatch"))
+                code, out = cli.run_cli([*base, "--also-fills-file", str(path)], now=now)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out["can_resume_buys"])
+                code, out = cli.run_cli([*base, "--also-fills-file", str(path)], now=now)
+                self.assertEqual((code, out["applied"]), (0, False), out)
+        finally:
+            if prev is None:
+                os.environ.pop("EXECUTION_PG_CUTOVER_ACTIVE", None)
+            else:
+                os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = prev
+        with psycopg.connect(self.dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f'SELECT broker_order_id, filled_shares, status FROM "{TEST_SCHEMA}".broker_execution_legs ORDER BY 1')
+                self.assertEqual(cur.fetchall(), [("BO-B", 1000, "FILLED"), ("BO-O", 500, "FILLED")])
 
     def test_card985_race_missed_fill_vs_snapshot_both_orderings(self) -> None:
         """Card #985 PG16 2-connection READ COMMITTED race: pg_advisory_xact_lock serializes

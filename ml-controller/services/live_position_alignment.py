@@ -37,10 +37,11 @@ ALIGNMENT_SCHEMA_VERSION = "live-position-alignment-v1"
 ALIGNMENT_EVENT_TYPE = "RECOVERY"
 ALIGNMENT_EVENT_SOURCE = "broker_holdings_alignment"
 ALIGNMENT_EVENT_STATUS = "aligned"
-ALIGNMENT_KINDS = frozenset({"manual_sell", "stock_dividend", "capital_reduction", "reconciliation", "missed_fill"})
+ALIGNMENT_KINDS = frozenset({"manual_sell", "stock_dividend", "capital_reduction", "reconciliation"})
 MISSED_FILL_SCHEMA_VERSION = "live-missed-fill-v1"
 MISSED_FILL_AUTO_SOURCE = "broker_fill_history_auto_backfill"
 MISSED_FILL_MANUAL_SOURCE = "manual_missed_fill_backfill"
+MISSED_FILL_MANUAL_ACTORS = frozenset({"m1-c", "wei"})
 MISSED_FILL_SOURCES = frozenset({MISSED_FILL_AUTO_SOURCE, MISSED_FILL_MANUAL_SOURCE})
 
 _ACTIVE_OPEN_LEG_STATES = frozenset({"RESERVED", "SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "UNKNOWN"})
@@ -582,15 +583,14 @@ def _alignment_event_id(alignment_id: str) -> str:
     return hashlib.sha256(f"{ALIGNMENT_EVENT_TYPE}:{ALIGNMENT_EVENT_SOURCE}:{alignment_id}".encode("utf-8")).hexdigest()
 
 
-def _refresh_intent_status_for_alignment(
+def _compute_intent_status_for_alignment(
     query_fn: QueryFn,
-    execute_fn: ExecuteFn,
     intent_id: str,
     *,
     timeout: float = 5.0,
-) -> None:
+) -> str | None:
     if not intent_id:
-        return
+        return None
     legs = query_fn(
         "SELECT status FROM broker_execution_legs WHERE intent_id = ?",
         [intent_id],
@@ -598,23 +598,34 @@ def _refresh_intent_status_for_alignment(
     )
     statuses = {str(leg.get("status") or "RESERVED") for leg in legs}
     if not statuses:
-        return
+        return None
     if statuses == {"FILLED"}:
-        status = "FILLED"
-    elif "UNKNOWN" in statuses:
-        status = "UNKNOWN"
-    elif "PARTIALLY_FILLED" in statuses or "FILLED" in statuses:
-        status = "PARTIALLY_FILLED"
-    elif "SUBMITTING" in statuses:
-        status = "SUBMITTING"
-    elif statuses <= {"REJECTED"}:
-        status = "REJECTED"
-    elif statuses <= {"CANCELLED"}:
-        status = "CANCELLED"
-    elif statuses & {"ACKNOWLEDGED"}:
-        status = "ACKNOWLEDGED"
-    else:
-        status = "RESERVED"
+        return "FILLED"
+    if "UNKNOWN" in statuses:
+        return "UNKNOWN"
+    if "PARTIALLY_FILLED" in statuses or "FILLED" in statuses:
+        return "PARTIALLY_FILLED"
+    if "SUBMITTING" in statuses:
+        return "SUBMITTING"
+    if statuses <= {"REJECTED"}:
+        return "REJECTED"
+    if statuses <= {"CANCELLED"}:
+        return "CANCELLED"
+    if statuses & {"ACKNOWLEDGED"}:
+        return "ACKNOWLEDGED"
+    return "RESERVED"
+
+
+def _refresh_intent_status_for_alignment(
+    query_fn: QueryFn,
+    execute_fn: ExecuteFn,
+    intent_id: str,
+    *,
+    timeout: float = 5.0,
+) -> None:
+    status = _compute_intent_status_for_alignment(query_fn, intent_id, timeout=timeout)
+    if not status:
+        return
     execute_fn(
         "UPDATE broker_execution_intents SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE intent_id = ?",
         [status, intent_id],
@@ -1414,6 +1425,7 @@ def _recompute_deal_fill_totals(events: Iterable[Mapping[str, Any]]) -> dict[str
     deal_notional = 0.0
     deal_priced_shares = 0
     deal_fingerprints: set[tuple[str, str, int, float]] = set()
+    unsequenced_fingerprints: set[tuple[str, str, int, float]] = set()
     deal_seqs: set[str] = set()
     for row in events:
         if not isinstance(row, Mapping):
@@ -1462,6 +1474,8 @@ def _recompute_deal_fill_totals(events: Iterable[Mapping[str, Any]]) -> dict[str
         ev_time_norm = ev_time_dt.astimezone(timezone.utc).isoformat() if ev_time_dt is not None else str(ev_time_raw or "").strip()
         if qty > 0 and price_f is not None:
             deal_fingerprints.add((boid, ev_time_norm, qty, round(price_f, 6)))
+            if not raw_fseq and (not seq or seq.startswith("missed_fill:")):
+                unsequenced_fingerprints.add((boid, ev_time_norm, qty, round(price_f, 6)))
             deal_notional += qty * price_f
             deal_priced_shares += qty
         deal_shares += qty
@@ -1471,8 +1485,80 @@ def _recompute_deal_fill_totals(events: Iterable[Mapping[str, Any]]) -> dict[str
         "deal_priced_shares": deal_priced_shares,
         "average_fill_price": (deal_notional / deal_priced_shares) if deal_priced_shares > 0 else None,
         "deal_fingerprints": deal_fingerprints,
+        "unsequenced_fingerprints": unsequenced_fingerprints,
         "deal_seqs": deal_seqs,
     }
+
+
+def _apply_missed_fill_to_leg(
+    query_fn: QueryFn,
+    execute_fn: ExecuteFn,
+    *,
+    leg: Mapping[str, Any],
+    broker_order_id: str,
+    source: str,
+    request_id: str,
+    dedupe_token: str,
+    leg_after: Mapping[str, Any],
+    timeout: float,
+) -> None:
+    """Move the leg and its intent to `leg_after`. Every statement can be repeated safely."""
+    leg_id = str(leg["leg_id"])
+    intent_id = str(leg["intent_id"])
+    status = str(leg_after["status"])
+    if leg_after.get("needs_reconcile_event"):
+        recon_seq = f"missed_fill_reconcile:{request_id}"
+        recon_payload = {
+            "broker_order_id": broker_order_id,
+            "leg_id": leg_id,
+            "client_tag": leg.get("client_tag"),
+            "status": "Filled" if status == "FILLED" else "Cancelled",
+            "filled_shares": leg_after["filled_shares"],
+            "average_fill_price": leg_after["average_fill_price"],
+            "exchange_sequence": recon_seq,
+        }
+        execute_fn(
+            """INSERT INTO broker_execution_events
+               (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
+                event_status, event_time, exchange_sequence, payload_json, source)
+               VALUES (?, ?, ?, ?, ?, 'STATUS_RECONCILIATION', ?, ?, ?, ?, ?)
+               ON CONFLICT(event_id) DO NOTHING""",
+            [
+                _missed_fill_event_id(source, broker_order_id, f"reconcile:{dedupe_token}"),
+                intent_id,
+                leg_id,
+                broker_order_id,
+                leg.get("client_tag"),
+                status.lower(),
+                _utc_now().isoformat(),
+                recon_seq,
+                canonical_json(recon_payload),
+                source,
+            ],
+            timeout,
+        )
+    execute_fn(
+        """UPDATE broker_execution_legs
+           SET status = ?,
+               filled_shares = ?,
+               average_fill_price = ?,
+               completed_at = COALESCE(completed_at, ?),
+               last_error = ?,
+               broker_order_id = COALESCE(broker_order_id, ?),
+               updated_at = CURRENT_TIMESTAMP
+           WHERE leg_id = ?""",
+        [
+            status,
+            leg_after["filled_shares"],
+            leg_after["average_fill_price"],
+            leg_after.get("completed_at"),
+            leg_after.get("last_error"),
+            broker_order_id,
+            leg_id,
+        ],
+        timeout,
+    )
+    _refresh_intent_status_for_alignment(query_fn, execute_fn, intent_id, timeout=timeout)
 
 
 def record_missed_fill(
@@ -1501,6 +1587,10 @@ def record_missed_fill(
     account_scope: str | None = None,
     enforce_unclosed_snapshot: bool = False,
     finalize_partial: bool = True,
+    client_tag: str | None = None,
+    companion_fills: Iterable[Mapping[str, Any]] = (),
+    order_total_known: bool = False,
+    dry_run: bool = False,
     now: datetime | None = None,
     timeout: float = 5.0,
 ) -> dict[str, Any]:
@@ -1524,6 +1614,13 @@ def record_missed_fill(
     7. 4-way consistency: writes `broker_execution_events` (`DEAL_CALLBACK`), updates `broker_execution_legs`
        (`filled_shares`, weighted `average_fill_price`, `status`), refreshes `broker_execution_intents.status`,
        and verifies system position ledger matches `broker_holdings`.
+
+    `companion_fills`: the OTHER missed fills of the same symbol that are recorded together with this one
+    (board + odd legs, several prices). They only join the holdings check; each is still written by its own call.
+    `client_tag`: finds a leg whose submit ack was lost, so it has no broker_order_id yet. It needs
+    symbol + side + trade_date and binds `broker_order_id` to that leg.
+    `order_total_known`: the caller recorded every fill of the order as deals, so an earlier aggregate-only
+    `filled_shares` is replaced by the deal total instead of being added on top of it.
     """
     clean_boid = str(broker_order_id or "").strip()
     if not clean_boid or len(clean_boid) > 128:
@@ -1538,6 +1635,8 @@ def record_missed_fill(
     clean_actor = str(actor or "").strip()
     if not clean_actor or len(clean_actor) > 160:
         raise ValueError("missed_fill_actor_invalid")
+    if clean_source == MISSED_FILL_MANUAL_SOURCE and clean_actor.lower() not in MISSED_FILL_MANUAL_ACTORS:
+        raise ValueError("missed_fill_actor_not_authorized")
 
     current = (now or _utc_now()).astimezone(timezone.utc)
     normalized_filled_at = _parse_strict_filled_at(filled_at, now_utc=current)
@@ -1593,7 +1692,7 @@ def record_missed_fill(
         """SELECT
              l.leg_id, l.intent_id, l.client_tag, l.lot_type, l.requested_shares,
              l.filled_shares, l.average_fill_price, l.status, l.broker_order_id, l.last_error,
-             i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json
+             i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json, i.status AS intent_status
            FROM broker_execution_legs l
            JOIN broker_execution_intents i ON i.intent_id = l.intent_id
            WHERE l.broker_order_id = ?
@@ -1601,6 +1700,23 @@ def record_missed_fill(
         [clean_boid],
         timeout,
     )
+    clean_tag = str(client_tag or "").strip()
+    if not leg_rows and clean_tag:
+        if not (symbol and side and trade_date):
+            raise ValueError("missed_fill_client_tag_requires_symbol_side_trade_date")
+        leg_rows = query_fn(
+            """SELECT
+                 l.leg_id, l.intent_id, l.client_tag, l.lot_type, l.requested_shares,
+                 l.filled_shares, l.average_fill_price, l.status, l.broker_order_id, l.last_error,
+                 i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json, i.status AS intent_status
+               FROM broker_execution_legs l
+               JOIN broker_execution_intents i ON i.intent_id = l.intent_id
+               WHERE l.client_tag = ? AND i.trade_date = ? AND COALESCE(l.broker_order_id, '') = ''
+                 AND l.status NOT IN ('RESERVED', 'REJECTED')
+               LIMIT 2""",
+            [clean_tag, str(trade_date).strip()],
+            timeout,
+        )
     if not leg_rows:
         return {
             "status": "rejected",
@@ -1735,6 +1851,33 @@ def record_missed_fill(
                 "request_id": resolved_req_id,
                 "event_id": event_id,
             }
+        # The event may have been stored by a run that died before the leg or parent intent was updated: finish it now.
+        leg_after = saved.get("leg_after")
+        leg_needs_heal = isinstance(leg_after, Mapping) and (
+            int(leg.get("filled_shares") or 0) < int(leg_after.get("filled_shares") or 0)
+            or (
+                int(leg.get("filled_shares") or 0) == int(leg_after.get("filled_shares") or 0)
+                and str(leg.get("status") or "").upper() == "UNKNOWN"
+                and str(leg_after.get("status") or "").upper() != "UNKNOWN"
+            )
+            or not str(leg.get("broker_order_id") or "").strip()
+        )
+        intent_needs_heal = False
+        if not leg_needs_heal and isinstance(leg_after, Mapping):
+            target_intent_status = _compute_intent_status_for_alignment(query_fn, intent_id, timeout=timeout)
+            intent_needs_heal = bool(
+                target_intent_status
+                and str(leg.get("intent_status") or "").upper() != target_intent_status.upper()
+            )
+        healed = leg_needs_heal or intent_needs_heal
+        if leg_needs_heal and not dry_run:
+            _apply_missed_fill_to_leg(
+                query_fn, execute_fn, leg=leg, broker_order_id=clean_boid, source=clean_source,
+                request_id=resolved_req_id, dedupe_token=dedupe_token, leg_after=leg_after, timeout=timeout,
+            )
+            leg.update({k: leg_after.get(k) for k in ("filled_shares", "average_fill_price", "status")})
+        elif intent_needs_heal and not dry_run:
+            _refresh_intent_status_for_alignment(query_fn, execute_fn, intent_id, timeout=timeout)
         after = (
             check_broker_ledger_alignment(query_fn, broker_map, today=resolved_bdate, now=current, timeout=timeout)
             if broker_map is not None
@@ -1744,6 +1887,12 @@ def record_missed_fill(
             "status": "idempotent_replay",
             "ok": True,
             "replayed": True,
+            "healed": bool(healed and not dry_run),
+            "pending_shares": (
+                max(0, int(leg_after["filled_shares"]) - int(leg.get("filled_shares") or 0))
+                if leg_needs_heal and dry_run
+                else 0
+            ),
             "alignment_kind": "missed_fill",
             "alignment_id": resolved_req_id,
             "request_id": resolved_req_id,
@@ -1800,7 +1949,8 @@ def record_missed_fill(
             "fill_seq": clean_fill_seq,
         }
     fingerprint = (clean_boid, normalized_filled_at, shares, round(fill_price, 6))
-    if fingerprint in deal_stats["deal_fingerprints"]:
+    # Two real fills can share time, shares and price; the broker's own sequence tells them apart.
+    if fingerprint in deal_stats["unsequenced_fingerprints" if clean_fill_seq else "deal_fingerprints"]:
         return {
             "status": "rejected",
             "ok": False,
@@ -1813,9 +1963,13 @@ def record_missed_fill(
 
     existing_leg_filled = max(0, int(leg.get("filled_shares") or 0))
     existing_deal_filled = int(deal_stats["deal_shares"])
-    existing_filled = max(existing_leg_filled, existing_deal_filled)
-    new_total_filled = existing_filled + shares
-    if new_total_filled > requested:
+    if order_total_known:
+        existing_filled = existing_deal_filled
+        new_total_filled = max(existing_leg_filled, existing_deal_filled + shares)
+    else:
+        existing_filled = max(existing_leg_filled, existing_deal_filled)
+        new_total_filled = existing_filled + shares
+    if existing_filled + shares > requested:
         return {
             "status": "rejected",
             "ok": False,
@@ -1833,8 +1987,15 @@ def record_missed_fill(
             query_fn, today=resolved_bdate, now=current, timeout=timeout
         )
         sym_rec = all_ledgers_before.get(leg_symbol, _empty_ledger(leg_symbol))
-        sim_buy = int(sym_rec["filled_buy_shares"]) + (shares if leg_side == "buy" else 0)
-        sim_sell = int(sym_rec["filled_sell_shares"]) + (shares if leg_side == "sell" else 0)
+        pending = {"buy": 0, "sell": 0}
+        pending[leg_side] += new_total_filled - existing_leg_filled
+        for other in companion_fills:
+            other_side = str(other.get("side") or "").strip().lower()
+            if other_side not in pending or str(other.get("symbol") or "").strip().upper() != leg_symbol:
+                raise ValueError("missed_fill_companion_fills_must_share_symbol")
+            pending[other_side] += int(other["shares"])
+        sim_buy = int(sym_rec["filled_buy_shares"]) + pending["buy"]
+        sim_sell = int(sym_rec["filled_sell_shares"]) + pending["sell"]
         sim_ledger_shares = max(0, sim_buy - sim_sell + int(sym_rec["alignment_delta_shares"]))
         actual_broker_shares = int(broker_map.get(leg_symbol, 0))
         if sim_ledger_shares != actual_broker_shares:
@@ -1852,7 +2013,9 @@ def record_missed_fill(
             }
 
     # 7. Compute exact weighted average price & terminal leg status.
-    if existing_leg_filled > existing_deal_filled:
+    if order_total_known and existing_leg_filled > existing_deal_filled + shares:
+        new_avg_price = leg.get("average_fill_price")
+    elif not order_total_known and existing_leg_filled > existing_deal_filled:
         prior_avg_raw = leg.get("average_fill_price")
         prior_avg = float(prior_avg_raw) if prior_avg_raw is not None and float(prior_avg_raw) > 0 else fill_price
         new_avg_price = ((existing_leg_filled * prior_avg) + (shares * fill_price)) / new_total_filled
@@ -1875,6 +2038,15 @@ def record_missed_fill(
         next_last_error = None
         completed_at = None
 
+    leg_after = {
+        "filled_shares": new_total_filled,
+        "average_fill_price": new_avg_price,
+        "status": next_leg_status,
+        "last_error": next_last_error,
+        "completed_at": completed_at,
+        # Earlier fills existed only as an aggregate: a companion STATUS_RECONCILIATION keeps recomputation exact.
+        "needs_reconcile_event": bool(not order_total_known and existing_leg_filled > existing_deal_filled),
+    }
     approval_record = (
         {str(k): v for k, v in wei_approval.items()}
         if isinstance(wei_approval, Mapping)
@@ -1901,6 +2073,7 @@ def record_missed_fill(
         "actor": clean_actor,
         "recorded_at": recorded_at,
         "status": "deal",
+        "leg_after": leg_after,
     }
     if clean_fill_seq is not None:
         event_payload["fill_seq"] = clean_fill_seq
@@ -1918,6 +2091,20 @@ def record_missed_fill(
         event_payload["evidence_note"] = clean_note
     if approval_record is not None:
         event_payload["wei_approval"] = approval_record
+
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "ok": True,
+            "leg_id": leg_id,
+            "broker_order_id": clean_boid,
+            "symbol": leg_symbol,
+            "side": leg_side,
+            "trade_date": intent_trade_date,
+            "leg_filled_shares": new_total_filled,
+            "pending_shares": new_total_filled - existing_leg_filled,
+            "remaining_unfilled_shares": requested - existing_filled,
+        }
 
     # 8. Persist DEAL_CALLBACK event atomically (with SQL closed-day guard when enabled).
     if enforce_unclosed_snapshot and clean_scope:
@@ -1981,55 +2168,11 @@ def record_missed_fill(
             timeout,
         )
 
-    # If earlier partial fills existed only in STATUS_RECONCILIATION / leg column (no DEAL_CALLBACK),
-    # append a companion STATUS_RECONCILIATION row so future event-based recomputation stays exact.
-    if existing_leg_filled > existing_deal_filled:
-        recon_eid = _missed_fill_event_id(clean_source, clean_boid, f"reconcile:{dedupe_token}")
-        recon_payload = {
-            "broker_order_id": clean_boid,
-            "leg_id": leg_id,
-            "client_tag": leg.get("client_tag"),
-            "status": "Filled" if next_leg_status == "FILLED" else "Cancelled",
-            "filled_shares": new_total_filled,
-            "average_fill_price": new_avg_price,
-            "event_time": recorded_at,
-            "exchange_sequence": f"missed_fill_reconcile:{resolved_req_id}",
-        }
-        execute_fn(
-            """INSERT INTO broker_execution_events
-               (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
-                event_status, event_time, exchange_sequence, payload_json, source)
-               VALUES (?, ?, ?, ?, ?, 'STATUS_RECONCILIATION', ?, ?, ?, ?, ?)
-               ON CONFLICT(event_id) DO NOTHING""",
-            [
-                recon_eid,
-                intent_id,
-                leg_id,
-                clean_boid,
-                leg.get("client_tag"),
-                next_leg_status.lower(),
-                recorded_at,
-                f"missed_fill_reconcile:{resolved_req_id}",
-                canonical_json(recon_payload),
-                clean_source,
-            ],
-            timeout,
-        )
-
-    # 9. Update broker_execution_legs and parent broker_execution_intents (4-way consistency).
-    execute_fn(
-        """UPDATE broker_execution_legs
-           SET status = ?,
-               filled_shares = ?,
-               average_fill_price = ?,
-               completed_at = COALESCE(completed_at, ?),
-               last_error = ?,
-               updated_at = CURRENT_TIMESTAMP
-           WHERE leg_id = ?""",
-        [next_leg_status, new_total_filled, new_avg_price, completed_at, next_last_error, leg_id],
-        timeout,
+    # 9. Update leg + parent intent (4-way consistency). A rerun after a crash here finishes from `leg_after`.
+    _apply_missed_fill_to_leg(
+        query_fn, execute_fn, leg=leg, broker_order_id=clean_boid, source=clean_source,
+        request_id=resolved_req_id, dedupe_token=dedupe_token, leg_after=leg_after, timeout=timeout,
     )
-    _refresh_intent_status_for_alignment(query_fn, execute_fn, intent_id, timeout=timeout)
 
     after = (
         check_broker_ledger_alignment(query_fn, broker_map, today=resolved_bdate, now=current, timeout=timeout)
@@ -2068,6 +2211,92 @@ def record_missed_fill(
     }
 
 
+def plan_order_backfill(
+    query_fn: QueryFn,
+    *,
+    leg: Mapping[str, Any],
+    records: Iterable[Mapping[str, Any]],
+    source: str,
+    account_scope: str | None,
+    now: datetime,
+    timeout: float = 5.0,
+) -> tuple[dict[str, Any], str | None]:
+    """Validate the broker's COMPLETE fill list of one order and drop the fills we already received (zero writes).
+
+    Returns `({"tranches", "added_shares"}, None)` or `({}, reason)`.
+    """
+    boid = str(leg.get("broker_order_id") or "").strip()
+    symbol = str(leg.get("symbol") or "").strip().upper()
+    side = str(leg.get("side") or "").strip().lower()
+    events = query_fn(
+        """SELECT event_id, leg_id, broker_order_id, event_type, event_time, exchange_sequence, payload_json, source
+           FROM broker_execution_events WHERE leg_id = ? OR broker_order_id = ?""",
+        [leg.get("leg_id"), boid],
+        timeout,
+    )
+    stats = _recompute_deal_fill_totals(events)
+    event_ids = {str(row.get("event_id") or "") for row in events}
+    tranches: list[dict[str, Any]] = []
+    history_total = 0
+    new_shares = 0
+    for item in records:
+        shares = item.get("filled_shares") if "filled_shares" in item else item.get("shares")
+        if isinstance(shares, bool) or not isinstance(shares, int) or shares <= 0:
+            return {}, "missed_fill_shares_invalid"
+        try:
+            price = _finite_pos_float(
+                item.get("price") if "price" in item else item.get("fill_price"), err="missed_fill_price_invalid"
+            )
+            filled_at = _parse_strict_filled_at(
+                item.get("filled_at") or item.get("event_time") or item.get("ts"), now_utc=now
+            )
+            fee = item.get("fee_twd") if "fee_twd" in item else item.get("fee")
+            tax = item.get("tax_twd") if "tax_twd" in item else item.get("tax")
+            fee = _finite_non_neg_float(fee, err="missed_fill_fee_invalid") if fee is not None else None
+            tax = _finite_non_neg_float(tax, err="missed_fill_tax_invalid") if tax is not None else None
+            if side == "buy" and tax:
+                raise ValueError("missed_fill_buy_rejects_tax")
+        except ValueError as exc:
+            return {}, str(exc)
+        rec_symbol = item.get("symbol") or item.get("code")
+        rec_side = item.get("side") or item.get("action")
+        rec_scope = str(item.get("account_scope") or "").strip()
+        if rec_symbol is not None and str(rec_symbol).strip().upper() != symbol:
+            return {}, "missed_fill_symbol_mismatch"
+        if rec_side is not None and str(rec_side).strip().lower() != side:
+            return {}, "missed_fill_side_mismatch"
+        if account_scope and rec_scope and rec_scope != account_scope:
+            return {}, "missed_fill_account_scope_mismatch"
+        seq = str(item.get("fill_seq") or item.get("exchange_sequence") or item.get("deal_id") or "").strip() or None
+        history_total += shares
+        token = f"seq:{seq}" if seq else f"fill:{filled_at}:{shares}:{price:.6f}"
+        ours = _missed_fill_event_id(source, boid, token) in event_ids  # replay it: heals a half-finished write
+        fingerprint = (boid, filled_at, shares, round(price, 6))
+        known = (seq is not None and seq in stats["deal_seqs"]) or (
+            fingerprint in stats["unsequenced_fingerprints" if seq else "deal_fingerprints"]
+        )
+        if known and not ours:
+            continue
+        if not known:
+            new_shares += shares
+        tranches.append({
+            "shares": shares,
+            "price": price,
+            "filled_at": filled_at,
+            "fill_seq": seq,
+            "fee_twd": fee,
+            "tax_twd": tax,
+            "account_scope": account_scope or rec_scope or None,
+        })
+    recorded = max(0, int(leg.get("filled_shares") or 0))
+    total = max(recorded, int(stats["deal_shares"]) + new_shares)
+    if total > int(leg.get("requested_shares") or 0):
+        return {}, "missed_fill_exceeds_requested_shares"
+    if history_total < recorded:
+        return {}, "missed_fill_history_incomplete"
+    return {"tranches": tranches, "added_shares": total - recorded}, None
+
+
 def lookup_leg_symbol_by_broker_order_id(
     query_fn: QueryFn,
     broker_order_id: str,
@@ -2094,135 +2323,26 @@ def lookup_leg_symbol_by_broker_order_id(
 def dry_run_missed_fill(
     query_fn: QueryFn,
     *,
-    broker_order_id: str,
-    shares: int,
-    price: float,
-    filled_at: str,
-    request_id: str,
-    broker_holdings: Mapping[str, int],
-    business_date: str,
-    fill_seq: str | None = None,
-    symbol: str | None = None,
-    side: str | None = None,
-    trade_date: str | None = None,
-    account_scope: str | None = None,
     payload: Mapping[str, Any] | None = None,
     now_utc: datetime | None = None,
-    timeout: float = 5.0,
+    **fill: Any,
 ) -> dict[str, Any]:
-    """Read-only dry-run preflight for manual `--kind missed_fill` (zero writes)."""
-    boid = str(broker_order_id).strip()
-    current = (now_utc or _utc_now()).astimezone(timezone.utc)
-    leg_rows = query_fn(
-        """SELECT l.leg_id, l.intent_id, l.requested_shares, l.filled_shares, l.status, l.broker_order_id,
-                  i.trade_date, i.symbol, i.side
-           FROM broker_execution_legs l
-           JOIN broker_execution_intents i ON i.intent_id = l.intent_id
-           WHERE l.broker_order_id = ? LIMIT 2""",
-        [boid],
-        timeout,
-    )
-    if not leg_rows:
-        return {"ok": False, "mode": "dry_run", "applied": False, "reason": "missed_fill_broker_order_id_not_found", "broker_order_id": boid}
-    leg = dict(leg_rows[0])
-    leg_symbol = str(leg["symbol"]).strip().upper()
-    leg_side = str(leg["side"]).strip().lower()
-    leg_date = str(leg["trade_date"]).strip()
-    requested = int(leg.get("requested_shares") or 0)
-    if symbol and str(symbol).strip().upper() != leg_symbol:
-        return {"ok": False, "mode": "dry_run", "applied": False, "reason": "missed_fill_symbol_mismatch", "broker_order_id": boid}
-    if side and str(side).strip().lower() != leg_side:
-        return {"ok": False, "mode": "dry_run", "applied": False, "reason": "missed_fill_side_mismatch", "broker_order_id": boid}
-    if trade_date and str(trade_date).strip() != leg_date:
-        return {"ok": False, "mode": "dry_run", "applied": False, "reason": "missed_fill_trade_date_mismatch", "broker_order_id": boid}
+    """Read-only preflight for manual `--kind missed_fill`: the checks of `record_missed_fill`, zero writes."""
 
-    event_id = _missed_fill_event_id(MISSED_FILL_MANUAL_SOURCE, boid, f"req:{request_id}")
-    existing = query_fn("SELECT event_id, payload_json FROM broker_execution_events WHERE event_id = ? LIMIT 1", [event_id], timeout)
-    if existing:
-        try:
-            saved = json.loads(str(existing[0].get("payload_json") or "{}"))
-        except (TypeError, ValueError):
-            saved = {}
-        same = (
-            isinstance(saved, Mapping)
-            and str(saved.get("broker_order_id") or "") == boid
-            and int(saved.get("filled_shares") or 0) == int(shares)
-            and abs(float(saved.get("price") or 0.0) - float(price)) <= 1e-9
-            and str(saved.get("filled_at") or "") == str(filled_at)
-        )
-        if not same:
-            return {"ok": False, "mode": "dry_run", "applied": False, "reason": "missed_fill_request_id_conflict", "request_id": request_id}
-        return {"ok": True, "mode": "dry_run", "applied": False, "idempotent_existing": True, "request_id": request_id, "event_id": event_id, "broker_order_id": boid}
+    def _no_write(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("missed_fill_dry_run_must_not_write")
 
-    if account_scope:
-        guard_date = min(leg_date, business_date)
-        closed = query_fn(
-            "SELECT business_date FROM live_daily_snapshots_v1 WHERE account_scope = ? AND business_date >= ? LIMIT 1",
-            [account_scope, guard_date],
-            timeout,
-        )
-        if closed:
-            return {"ok": False, "mode": "dry_run", "applied": False, "reason": "live_missed_fill_date_already_closed", "broker_order_id": boid}
-
-    leg_events = query_fn(
-        "SELECT event_id, leg_id, broker_order_id, event_type, event_time, exchange_sequence, payload_json, source "
-        "FROM broker_execution_events WHERE leg_id = ? OR broker_order_id = ?",
-        [leg["leg_id"], boid],
-        timeout,
-    )
-    deal_stats = _recompute_deal_fill_totals(leg_events)
-    if fill_seq and fill_seq in deal_stats["deal_seqs"]:
-        return {"ok": False, "mode": "dry_run", "applied": False, "reason": "missed_fill_duplicate_fill_seq", "broker_order_id": boid}
-    if (boid, filled_at, int(shares), round(float(price), 6)) in deal_stats["deal_fingerprints"]:
-        return {"ok": False, "mode": "dry_run", "applied": False, "reason": "missed_fill_duplicate_fill_already_recorded", "broker_order_id": boid}
-
-    existing_filled = max(int(leg.get("filled_shares") or 0), int(deal_stats["deal_shares"]))
-    if existing_filled + int(shares) > requested:
-        return {
-            "ok": False,
-            "mode": "dry_run",
-            "applied": False,
-            "reason": "missed_fill_exceeds_requested_shares",
-            "broker_order_id": boid,
-            "requested_shares": requested,
-            "existing_filled_shares": existing_filled,
-            "attempted_shares": int(shares),
-        }
-
-    ledgers_before = compute_all_system_position_ledgers(query_fn, today=business_date, now=current, timeout=timeout)
-    sym_rec = ledgers_before.get(leg_symbol, _empty_ledger(leg_symbol))
-    sim_buy = int(sym_rec["filled_buy_shares"]) + (int(shares) if leg_side == "buy" else 0)
-    sim_sell = int(sym_rec["filled_sell_shares"]) + (int(shares) if leg_side == "sell" else 0)
-    sim_ledger = max(0, sim_buy - sim_sell + int(sym_rec["alignment_delta_shares"]))
-    broker_shares = int(broker_holdings.get(leg_symbol, 0))
-    if sim_ledger != broker_shares:
-        return {
-            "ok": False,
-            "mode": "dry_run",
-            "applied": False,
-            "reason": "missed_fill_post_backfill_holdings_mismatch",
-            "broker_order_id": boid,
-            "symbol": leg_symbol,
-            "projected_ledger_shares": sim_ledger,
-            "broker_shares": broker_shares,
-        }
-
+    try:
+        res = record_missed_fill(query_fn, _no_write, dry_run=True, now=now_utc, **fill)
+    except ValueError as exc:
+        res = {"ok": False, "reason": str(exc), "broker_order_id": fill.get("broker_order_id")}
+    replay = res.get("status") == "idempotent_replay"
     return {
-        "ok": True,
+        **res,
         "mode": "dry_run",
         "applied": False,
-        "idempotent_existing": False,
         "alignment_kind": "missed_fill",
-        "request_id": request_id,
-        "broker_order_id": boid,
-        "leg_id": leg["leg_id"],
-        "symbol": leg_symbol,
-        "side": leg_side,
-        "trade_date": leg_date,
-        "shares": int(shares),
-        "price": float(price),
-        "filled_at": filled_at,
-        "projected_ledger_shares": sim_ledger,
-        "broker_shares": broker_shares,
+        "idempotent_existing": replay,
+        "request_id": fill.get("request_id"),
         "payload": dict(payload or {}),
     }

@@ -644,7 +644,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 1046,
+      "line": 1050,
       "verb": "INSERT INTO",
       "table": "live_daily_snapshots_v1",
       "context": "C1/C2",
@@ -667,7 +667,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 1086,
+      "line": 1090,
       "verb": "INSERT INTO",
       "table": "live_daily_snapshots_v1",
       "context": "C1/C2",
@@ -690,7 +690,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 2500,
+      "line": 2508,
       "verb": "INSERT INTO",
       "table": "live_cash_flows_v1",
       "context": "C1/C2",
@@ -713,7 +713,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 2599,
+      "line": 2607,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -736,7 +736,7 @@
     },
     {
       "file": "ml-controller/services/live_ledger.py",
-      "line": 3115,
+      "line": 3127,
       "verb": "INSERT INTO",
       "table": "live_daily_snapshots_v1",
       "context": "C1/C2",
@@ -757,7 +757,7 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 619,
+      "line": 630,
       "verb": "UPDATE",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -780,7 +780,7 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 1039,
+      "line": 1050,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -803,7 +803,7 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 1124,
+      "line": 1140,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -827,7 +827,7 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 1162,
+      "line": 1193,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -850,7 +850,53 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 1905,
+      "line": 1521,
+      "verb": "INSERT INTO",
+      "table": "broker_execution_events",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "line": 1541,
+      "verb": "UPDATE",
+      "table": "broker_execution_legs",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "line": 2112,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -874,7 +920,7 @@
     },
     {
       "file": "ml-controller/services/live_position_alignment.py",
-      "line": 1945,
+      "line": 2152,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -892,52 +938,6 @@
         "on_conflict"
       ],
       "insert_shape": "single_row_values",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "ml-controller/services/live_position_alignment.py",
-      "line": 1979,
-      "verb": "INSERT INTO",
-      "table": "broker_execution_events",
-      "context": "C1/C2",
-      "runtimes": [
-        "controller"
-      ],
-      "d1_execution_path": [
-        "controller_client"
-      ],
-      "writes_domain_db": true,
-      "non_domain_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "on_conflict"
-      ],
-      "insert_shape": "single_row_values",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "ml-controller/services/live_position_alignment.py",
-      "line": 2001,
-      "verb": "UPDATE",
-      "table": "broker_execution_legs",
-      "context": "C1/C2",
-      "runtimes": [
-        "controller"
-      ],
-      "d1_execution_path": [
-        "controller_client"
-      ],
-      "writes_domain_db": true,
-      "non_domain_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "server_clock"
-      ],
-      "insert_shape": "non_insert",
       "is_multi_row_insert": false,
       "omits_rowid_alias_pk": false
     },

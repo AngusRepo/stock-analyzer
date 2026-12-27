@@ -753,6 +753,8 @@ class LiveLedger:
         wei_approval: Mapping[str, Any] | None = None,
         broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]] | None = None,
         finalize_partial: bool = True,
+        client_tag: str | None = None,
+        companion_fills: Iterable[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         scope = _scope(account_scope)
         day = _iso_day(business_date, "business_date")
@@ -781,6 +783,8 @@ class LiveLedger:
             account_scope=scope,
             enforce_unclosed_snapshot=True,
             finalize_partial=finalize_partial,
+            client_tag=client_tag,
+            companion_fills=companion_fills,
             now=self._now().astimezone(timezone.utc),
         )
 
@@ -2403,6 +2407,8 @@ class PgLiveLedger:
         wei_approval: Mapping[str, Any] | None = None,
         broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]] | None = None,
         finalize_partial: bool = True,
+        client_tag: str | None = None,
+        companion_fills: Iterable[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         scope = _scope(account_scope)
         day = _iso_day(business_date, "business_date")
@@ -2431,6 +2437,8 @@ class PgLiveLedger:
             account_scope=scope,
             enforce_unclosed_snapshot=True,
             finalize_partial=finalize_partial,
+            client_tag=client_tag,
+            companion_fills=companion_fills,
             now=self._now().astimezone(timezone.utc),
         )
 
@@ -2811,6 +2819,8 @@ class PgLiveLedger:
         wei_approval: Mapping[str, Any] | None = None,
         broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]] | None = None,
         finalize_partial: bool = True,
+        client_tag: str | None = None,
+        companion_fills: Iterable[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         """Atomic manual missed-fill backfill under pg_advisory_xact_lock(account_scope) + 5s lock_timeout (Card #985)."""
         scope = _scope(account_scope)
@@ -2852,6 +2862,8 @@ class PgLiveLedger:
                     account_scope=scope,
                     enforce_unclosed_snapshot=True,
                     finalize_partial=finalize_partial,
+                    client_tag=client_tag,
+                    companion_fills=companion_fills,
                     now=self._now().astimezone(timezone.utc),
                 )
                 if res.get("ok"):

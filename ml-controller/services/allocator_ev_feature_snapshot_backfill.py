@@ -1140,24 +1140,27 @@ def build_allocator_ev_feature_snapshots_for_date(
             forecast_archive['status'] = 'verified' if forecast_archive['artifact_count'] else 'retained_inline'
             for (_, values), forecast in zip(statements, forecasts, strict=True):
                 values[4] = forecast
-            write_result = writer(statements)
-            _assert_complete_write(write_result, len(statements), phase="staging")
-            staged_rows = learning_query(
-                "SELECT COUNT(*) AS row_count FROM allocator_ev_feature_snapshot_staging WHERE run_id=?",
-                [run_id],
-            )
-            staged_count = int((staged_rows[0] if staged_rows else {}).get("row_count") or 0)
-            if staged_count != candidate_total:
-                raise RuntimeError(
-                    "allocator_snapshot_staging_count_mismatch:"
-                    f"run_id={run_id}:expected={candidate_total}:actual={staged_count}"
-                )
             from services.pg_d1_adapter import advisory_lock, with_domain_transaction
 
+            # PR #983 CR #8 fix: use canonical lock key `learning:allocator_ev_snapshot_publish:<date>:<source>`
+            # and keep staging writes + count verify + atomic publish inside the SAME PG transaction
+            # (R2/GCS forecast archive stays outside the DB lock; bounded <= ~100 candidates/day, <= 5s lock_timeout).
             with with_domain_transaction(
                 "learning",
-                [advisory_lock("learning", f"learning:allocator_ev_snapshot:{snapshot_date}")],
+                [advisory_lock("learning", f"learning:allocator_ev_snapshot_publish:{snapshot_date}:{SNAPSHOT_SOURCE}")],
             ):
+                write_result = writer(statements)
+                _assert_complete_write(write_result, len(statements), phase="staging")
+                staged_rows = learning_query(
+                    "SELECT COUNT(*) AS row_count FROM allocator_ev_feature_snapshot_staging WHERE run_id=?",
+                    [run_id],
+                )
+                staged_count = int((staged_rows[0] if staged_rows else {}).get("row_count") or 0)
+                if staged_count != candidate_total:
+                    raise RuntimeError(
+                        "allocator_snapshot_staging_count_mismatch:"
+                        f"run_id={run_id}:expected={candidate_total}:actual={staged_count}"
+                    )
                 publish_statements = _snapshot_publish_statements(
                     run_id=run_id,
                     snapshot_date=snapshot_date,

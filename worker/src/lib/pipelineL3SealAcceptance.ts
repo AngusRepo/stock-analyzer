@@ -1,3 +1,5 @@
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
+
 /** Upstream evening-chain DAG stages that must complete before L3 seal and overnight retention. */
 export const EVENING_CHAIN_UPSTREAM_STAGES = [
   'finlab_market',
@@ -23,14 +25,19 @@ const EVENING_CHAIN_UPSTREAM_STAGE_SQL_LIST = EVENING_CHAIN_UPSTREAM_STAGES.map(
  * after recovery. Only these exact errors yield to a genuine same-run L3 seal.
  */
 export async function acceptPipelineL3Seal(db: D1Database, businessDate: string, runId: string): Promise<boolean> {
-  const saved = await db.prepare(`UPDATE pipeline_stage_runs
+  const saved = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:pipeline_execution_stage:${businessDate}`)],
+    () => db.prepare(`UPDATE pipeline_stage_runs
     SET status='waiting',last_error='awaiting_premarket',updated_at=CURRENT_TIMESTAMP
     WHERE business_date=? AND stage='pipeline_execution' AND canonical_run_id=?
       AND (status IN ('running','waiting') OR
         (status='error' AND last_error IN ('pipeline_modal_recovery_source_changed',
           'pipeline_input_continuation_unfinished:failed',
           'pipeline_input_continuation_unfinished:succeeded')))
-    RETURNING canonical_run_id`).bind(businessDate, runId).first()
+    RETURNING canonical_run_id`).bind(businessDate, runId).first(),
+  )
   return Boolean(saved)
 }
 
@@ -40,7 +47,11 @@ export async function acceptPipelineL3Seal(db: D1Database, businessDate: string,
 export async function acceptEveningRootL3Wait(
   db: D1Database, businessDate: string, runId: string, checksum: string,
 ): Promise<boolean> {
-  const saved = await db.prepare(`UPDATE scheduler_execution_tickets_v1
+  const saved = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:pipeline_execution_stage:${businessDate}`)],
+    () => db.prepare(`UPDATE scheduler_execution_tickets_v1
     SET status='triggered',status_authority='durable_pipeline_stage',
       metadata_json=json_set(metadata_json,
         '$.l3_previous_error',COALESCE(last_error,json_extract(metadata_json,'$.l3_previous_error')),
@@ -66,6 +77,7 @@ export async function acceptEveningRootL3Wait(
         AND status IN ('error','blocked','skipped'))
     RETURNING ticket_id`).bind(runId,checksum,
       `awaiting_premarket l3_sealed=true cloud_compute_stopped=true run_id=${runId}`,
-      businessDate,businessDate,runId,businessDate,businessDate,runId).first()
+      businessDate,businessDate,runId,businessDate,businessDate,runId).first(),
+  )
   return Boolean(saved)
 }

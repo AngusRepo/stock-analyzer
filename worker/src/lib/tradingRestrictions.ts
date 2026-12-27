@@ -1,5 +1,6 @@
 import { paperAccountId, paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { twToday } from './dateUtils'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
@@ -603,6 +604,10 @@ function reconcileStatements(
   return [...closures, ...untracked, close, ...upserts]
 }
 
+// Bounded tx chunking for official trading restrictions reconciliation:
+// max 200 statements (4 D1 batches of 50) per PG transaction, <= 5s lock_timeout.
+export const TRADING_RESTRICTIONS_TX_MAX_STATEMENTS = 200
+
 async function reconcileOfficialRestrictions(
   env: Bindings,
   tradeDate: string,
@@ -612,33 +617,46 @@ async function reconcileOfficialRestrictions(
 ): Promise<void> {
   const marketDb = databaseForDataDomain(env, 'market')
   const nowIso = paperExecutionDate().toISOString()
-  const existingAttentionBySymbol = new Map<string, OfficialAttentionAnnouncement[]>()
-  if (snapshot.type === 'attention') {
-    const { results } = await marketDb.prepare(EXISTING_ATTENTION_SNAPSHOT_SQL)
-      .bind(snapshot.source, tradeDate)
-      .all<{ symbol: string | null; title: string | null; lineage_json: string | null; created_at: string | null }>()
-    for (const row of results ?? []) {
-      const sym = cleanSymbol(row.symbol)
-      if (!sym) continue
-      const fallbackSeen = normalizeTimestampIso(row.created_at, nowIso)
-      const parsed = extractRowAnnouncements(row.lineage_json, row.title, fallbackSeen)
-      if (parsed.length > 0) {
-        const prior = existingAttentionBySymbol.get(sym) ?? []
-        existingAttentionBySymbol.set(sym, [...prior, ...parsed])
+  const lock = advisoryLock('market', `market:canonical_trading_restrictions:${snapshot.source}`)
+  const statements = await withDomainTransaction(marketDb, 'market', [lock], async () => {
+    const existingAttentionBySymbol = new Map<string, OfficialAttentionAnnouncement[]>()
+    if (snapshot.type === 'attention') {
+      const { results } = await marketDb.prepare(EXISTING_ATTENTION_SNAPSHOT_SQL)
+        .bind(snapshot.source, tradeDate)
+        .all<{ symbol: string | null; title: string | null; lineage_json: string | null; created_at: string | null }>()
+      for (const row of results ?? []) {
+        const sym = cleanSymbol(row.symbol)
+        if (!sym) continue
+        const fallbackSeen = normalizeTimestampIso(row.created_at, nowIso)
+        const parsed = extractRowAnnouncements(row.lineage_json, row.title, fallbackSeen)
+        if (parsed.length > 0) {
+          const prior = existingAttentionBySymbol.get(sym) ?? []
+          existingAttentionBySymbol.set(sym, [...prior, ...parsed])
+        }
       }
     }
-  }
-  const statements = reconcileStatements(
-    marketDb,
-    tradeDate,
-    snapshot,
-    openSymbols,
-    untrackedOpenSymbols,
-    existingAttentionBySymbol,
-    nowIso,
-  )
-  for (let i = 0; i < statements.length; i += 50) {
-    await marketDb.batch(statements.slice(i, i + 50))
+    const built = reconcileStatements(
+      marketDb,
+      tradeDate,
+      snapshot,
+      openSymbols,
+      untrackedOpenSymbols,
+      existingAttentionBySymbol,
+      nowIso,
+    )
+    const firstChunk = built.slice(0, TRADING_RESTRICTIONS_TX_MAX_STATEMENTS)
+    for (let i = 0; i < firstChunk.length; i += 50) {
+      await marketDb.batch(firstChunk.slice(i, i + 50))
+    }
+    return built
+  })
+  for (let start = TRADING_RESTRICTIONS_TX_MAX_STATEMENTS; start < statements.length; start += TRADING_RESTRICTIONS_TX_MAX_STATEMENTS) {
+    const chunk = statements.slice(start, start + TRADING_RESTRICTIONS_TX_MAX_STATEMENTS)
+    await withDomainTransaction(marketDb, 'market', [lock], async () => {
+      for (let i = 0; i < chunk.length; i += 50) {
+        await marketDb.batch(chunk.slice(i, i + 50))
+      }
+    })
   }
 }
 

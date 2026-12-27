@@ -63,7 +63,16 @@ def _code_takes_lock(repo_root: Path, flow: dict[str, Any]) -> bool:
         )
     m = re.search(r"'([^']+)'", flow["lock_expression"])
     if not m:
-        return False
+        # Dynamic 32-bit hashtext($1::text) advisory locks declare their exact literal key in lock_key_literal.
+        key_literal = str(flow.get("lock_key_literal") or "").strip()
+        if not key_literal or "hashtext" not in flow["lock_expression"]:
+            return False
+        has_tx_call = bool(
+            TS_TX_CALL_RE.search(source)
+            or PY_TX_CALL_RE.search(source)
+            or "_optional_market_domain_tx(" in source
+        )
+        return key_literal in source and "hashtext" in source and has_tx_call
     key = m.group(1)
     if key in source:
         return True
@@ -85,7 +94,7 @@ def _scan_production_tx_callers(repo_root: Path) -> set[str]:
             continue
         if TS_TX_CALL_RE.search(ts_file.read_text(encoding="utf-8")):
             callers.add(rel)
-    for py_dir in ("ml-controller/services", "ml-controller/routers", "ml-controller/scripts"):
+    for py_dir in ("ml-controller/services", "ml-controller/routers", "ml-controller/scripts", "tools"):
         base = repo_root / py_dir
         if not base.is_dir():
             continue
@@ -122,9 +131,10 @@ def evaluate_w3_locked_flows_ratchet(
         if pair not in listed_locks:
             errors.append(f"unlisted_sql_write_lock_rule:{pair[0]}:{pair[1]}")
 
-    # 2. Every live check-then-write statement (requires_lock=True, not explicit single_row)
+    # 2. Every live check-then-write statement (requires_lock=True, not explicit single_row-only file)
     #    MUST have its file registered in w3_locked_flows_manifest.json.
-    single_row_files = {r["file"] for r in lock_rules if r.get("lock") == "single_row"}
+    non_single_rule_files = {r["file"] for r in lock_rules if r.get("lock") not in (None, "", "single_row")}
+    single_row_files = {r["file"] for r in lock_rules if r.get("lock") == "single_row"} - non_single_rule_files
     unregistered_ctw: set[str] = set()
     for st in live_statements:
         if st.get("direction") != "write" or not st.get("requires_lock"):
@@ -141,10 +151,15 @@ def evaluate_w3_locked_flows_ratchet(
     for rel in sorted(tx_caller_files - manifest_files):
         errors.append(f"unregistered_tx_caller:{rel}")
 
-    # 4. Every flow marked wired_in_w3=True MUST take its declared lock in code.
+    # 4. Every flow marked wired_in_w3=True MUST take its declared lock in code,
+    #    and every unwired flow MUST carry explicit deferral_category & deferral_rationale.
     for flow in flows:
-        if flow.get("wired_in_w3") and not _code_takes_lock(repo_root, flow):
-            errors.append(f"wired_flow_missing_lock_in_code:{flow['flow_id']}:{flow['file']}")
+        if flow.get("wired_in_w3"):
+            if not _code_takes_lock(repo_root, flow):
+                errors.append(f"wired_flow_missing_lock_in_code:{flow['flow_id']}:{flow['file']}")
+        else:
+            if not str(flow.get("deferral_category") or "").strip() or not str(flow.get("deferral_rationale") or "").strip():
+                errors.append(f"unwired_flow_missing_deferral_metadata:{flow['flow_id']}:{flow['file']}")
 
     # 5. Summary counts MUST match flows exactly.
     summary = manifest.get("summary", {})
@@ -190,7 +205,7 @@ class TestW3LockedFlowsRatchet(unittest.TestCase):
             [],
             f"W3 check-then-write manifest ratchet failed ({len(errors)} violations): {errors[:10]}",
         )
-        self.assertEqual(self.manifest["summary"]["wired_flows_count"], 32)
+        self.assertEqual(self.manifest["summary"]["wired_flows_count"], 63)
 
     def test_mutation_red_unregistered_check_then_write_sql_fails(self) -> None:
         # Simulate adding a new production file with an INSERT ... SELECT ... WHERE NOT EXISTS statement

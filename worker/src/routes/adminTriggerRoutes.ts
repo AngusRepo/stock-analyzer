@@ -7,6 +7,8 @@ import type { Bindings, Variables } from '../types'
 import type { SchedulerCallbackContext, TaskHandler } from '../lib/adminTriggerTaskMap'
 import { resolveNextTwSessionClosure, shouldRunScheduledTask } from '../lib/schedulerPolicy'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { buildShadowManifestDisabledPayload } from '../lib/dataDomainShadowManifest'
+import { listActivePgRoutedDomains } from '../lib/pgD1Adapter'
 import { setOpsRuntimeTicket } from '../lib/opsRuntimeScope'
 import { parseActive8TriggerProducers } from '../lib/active8OofProducerPolicy'
 import {
@@ -183,6 +185,18 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     if (retiredReason) {
       console.warn(`[admin-trigger] retired task ${task} acknowledged without work scheduler_job=${c.req.header('X-CloudScheduler-JobName') ?? 'manual'}`)
       return c.json({ success: true, skipped: true, retired: true, task, reason: retiredReason }, 200)
+    }
+    // Card #1010 / PR #985 SA #5: shadow-backfill/manifest endpoints MUST return disabled (HTTP 410)
+    // and MUST NOT read D1 once PG cutover is active for the target domain(s).
+    if (task === 'data-domain-shadow-backfill' || task === 'data-domain-shadow-backfill-next') {
+      const requestedDomain = task === 'data-domain-shadow-backfill' ? (c.req.query('domain') ?? null) : null
+      const pgCutoverDomains = listActivePgRoutedDomains(requestedDomain)
+      if (pgCutoverDomains.length > 0) {
+        return c.json(
+          buildShadowManifestDisabledPayload({ cutoverDomains: pgCutoverDomains, task }),
+          410,
+        )
+      }
     }
     const maintenanceBackfill = task === 'data-domain-shadow-backfill'
     const minuteTask = task === 'intraday-check' || task === 'paired-native-execution' || task === 'strategy-nav-execution'

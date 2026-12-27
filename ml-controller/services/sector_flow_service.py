@@ -1094,12 +1094,19 @@ def write_sector_flow(
             ],
         ))
 
-    if len(statements) == 1:
-        # An empty canonical membership is still a complete replacement: clear
-        # any rows left by the prior owner for this date/classification.
-        MARKET_D1_CLIENT.batch_execute(statements)
-        return 0
-    result = MARKET_D1_CLIENT.batch_execute(statements)
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    # Bounded slice replacement (~30-150 tags per classification, max <= 250 rows/tx, <= 5s lock_timeout).
+    with with_domain_transaction(
+        "market",
+        [advisory_lock("market", "market:finlab_taxonomy_owner:repair", hash_fn="hashtext")],
+    ):
+        if len(statements) == 1:
+            # An empty canonical membership is still a complete replacement: clear
+            # any rows left by the prior owner for this date/classification.
+            MARKET_D1_CLIENT.batch_execute(statements)
+            return 0
+        result = MARKET_D1_CLIENT.batch_execute(statements)
     written = max(0, int(result.get("success_count") or result.get("total") or 0) - 1)
     logger.info(f"[sector_flow] Wrote {written} {classification} rows for {as_of_date}")
     return written
@@ -1353,12 +1360,18 @@ SECTOR_FLOW_CLAIM_MINUTES = 15
 
 def _claim_sector_flow_closure(as_of_date: str) -> str | None:
     """Claim the date in one statement; None while another fresh run holds it."""
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
     claim_id = (
         f"sector-flow-claim:{as_of_date}:"
         f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"
     )
-    result = OPS_D1_CLIENT.execute(
-        """
+    with with_domain_transaction(
+        "ops",
+        [advisory_lock("ops", f"ops:sector_flow_closure:{as_of_date}")],
+    ):
+        result = OPS_D1_CLIENT.execute(
+            """
         INSERT INTO sector_flow_pit_rebuild_runs_v1 (
           run_id, signal_date, status, reconstruction_mode,
           taxonomy_snapshot_ids_json, membership_checksums_json
@@ -1370,8 +1383,8 @@ def _claim_sector_flow_closure(as_of_date: str) -> str | None:
               AND started_at > datetime('now', ?)
          )
         """,
-        [claim_id, as_of_date, as_of_date, f"-{SECTOR_FLOW_CLAIM_MINUTES} minutes"],
-    )
+            [claim_id, as_of_date, as_of_date, f"-{SECTOR_FLOW_CLAIM_MINUTES} minutes"],
+        )
     return claim_id if int((result.get("meta") or {}).get("changes") or 0) > 0 else None
 
 

@@ -1,0 +1,2547 @@
+#!/usr/bin/env python3
+"""Card #74 (P1): Cloud SQL PostgreSQL 16 Migration Engine, Static Classifier & 7-Domain Pairing CLI.
+
+Source SPEC: `output/pg-migrations-cd-74-20261227/SPEC.md` (§3, §4, §5, §6, §7, §8, §9, §10, §11).
+
+Subcommands:
+  - `check-ci`          : Offline CI gate — validates directory/filename conventions, required 2 headers,
+                          topological `after=` dependencies (no cycles), static additive/destructive
+                          classification, unqualified bulk UPDATE/DELETE ban, `tx=off` single-statement
+                          CONCURRENTLY rules, mixed additive+destructive PR ban, and 7-domain D1<->PG
+                          pairing (`exempt.json` + `scripts/d1/retired_domains.json`).
+  - `plan`              : Read-only plan against live `sv_mirror.applied_sql_v1`; fails closed on
+                          applied/baseline SHA drift, ledger files missing from repo, or prior
+                          unfinished (`running`/`failed`) migrations.
+  - `apply`             : Applies pending `additive` migrations under a session advisory lock within
+                          the TW execution window (weekday 15:05-21:30, weekend anytime). Reports
+                          pending `destructive` migrations as `destructive_pending` without applying
+                          or blocking deploy.
+  - `apply-destructive` : Applies strictly ONE `destructive` migration after verifying domain D1
+                          retirement (`retired_domains.json`), 24h backup & PITR preconditions, and
+                          explicit confirmation flags.
+  - `baseline`          : Records all migrations at `--commit <sha>` as `status='baseline'` in
+                          `sv_mirror.applied_sql_v1`; refuses unless `pg_catalog_diff` reports 0 diffs.
+
+Reuse & Security Invariants (SPEC §10):
+  - Reuses `apply_formal_sql.py` for SHA-256, `sv_mirror.applied_sql_v1` ledger operations, and
+    invalid-index queries (ZERO duplication, ZERO second version table).
+  - Reuses `formal_pg_conn.py` for connection resolution and strict secret/DSN/username redaction.
+  - Zero DSNs, passwords, role usernames, SA emails, project IDs, or raw SQL bodies in stdout,
+    stderr, JSON receipts, or Markdown summaries.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import datetime as dt
+import heapq
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Iterable, Sequence
+from zoneinfo import ZoneInfo
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_REPO_ROOT = SCRIPT_DIR.parents[1]
+D1_SCRIPTS_DIR = DEFAULT_REPO_ROOT / "scripts" / "d1"
+for _p in (str(SCRIPT_DIR), str(D1_SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import apply_formal_sql as afs  # noqa: E402
+import formal_pg_conn as fpc  # noqa: E402
+import migrations as d1_migrations  # noqa: E402
+
+EXIT_OK = afs.EXIT_OK
+EXIT_ERROR = afs.EXIT_ERROR
+EXIT_REFUSED = afs.EXIT_REFUSED
+
+# SPEC §3 #1 & #4: canonical domain apply order
+MIGRATION_DOMAINS: tuple[str, ...] = (
+    "sv_compat",
+    "core",
+    "market",
+    "research",
+    "execution",
+    "ops",
+    "paper",
+    "learning",
+)
+D1_PAIRED_DOMAINS: tuple[str, ...] = (
+    "core",
+    "market",
+    "research",
+    "execution",
+    "ops",
+    "paper",
+    "learning",
+)
+DOMAIN_ORDER_INDEX: dict[str, int] = {d: i for i, d in enumerate(MIGRATION_DOMAINS)}
+
+VALID_KINDS: frozenset[str] = frozenset({"additive", "destructive"})
+VALID_TX_MODES: frozenset[str] = frozenset({"on", "off"})
+
+MIGRATION_FILENAME_RE = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
+HEADER_DIRECTIVE_RE = re.compile(r"^--\s*pg-migrate\s*:\s*(.+?)\s*$", re.IGNORECASE)
+EXEMPT_SCHEMA_VERSION = "stockvision-pg-migrations-exempt-v1"
+_SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+# SPEC §6: session advisory lock key & timeout defaults
+PG_MIGRATE_ADVISORY_LOCK_KEY = 740020261227
+DEFAULT_ADVISORY_WAIT_SEC = 600.0
+DEFAULT_ADVISORY_POLL_SEC = 0.5
+
+DEFAULT_TX_ON_LOCK_TIMEOUT_MS = 3000
+DEFAULT_TX_ON_STATEMENT_TIMEOUT_MS = 600_000
+DEFAULT_TX_ON_IDLE_TX_TIMEOUT_MS = 60_000
+DEFAULT_LOCK_MAX_ATTEMPTS = 5
+DEFAULT_LOCK_RETRY_BACKOFF_SEC = 20.0
+
+DEFAULT_TX_OFF_STATEMENT_TIMEOUT_MS = 3_600_000
+DEFAULT_TX_OFF_LOCK_TIMEOUT_MS = 300_000
+
+TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+WEEKDAY_WINDOW_START = dt.time(15, 5)
+WEEKDAY_WINDOW_END = dt.time(21, 30)
+
+RUNTIME_ROLES: tuple[str, ...] = ("sv_trade", "sv_worker_bg", "sv_controller", "sv_readonly")
+
+# SQLite-only dialect guard (aligned with scan_learning_writers.py Q4 ratchet)
+_SQLITE_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("sqlite_autoincrement", re.compile(r"\bAUTOINCREMENT\b", re.IGNORECASE)),
+    ("sqlite_without_rowid", re.compile(r"\bWITHOUT\s+ROWID\b", re.IGNORECASE)),
+    ("sqlite_pragma", re.compile(r"\bPRAGMA\b", re.IGNORECASE)),
+    ("sqlite_insert_or", re.compile(r"\bINSERT\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK)\b", re.IGNORECASE)),
+    ("sqlite_datetime_now", re.compile(r"\bdatetime\s*\(\s*'now'", re.IGNORECASE)),
+)
+
+
+class PgMigrateError(RuntimeError):
+    """Fail-closed error carrying a stable machine-readable error_code and optional receipt."""
+
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        *,
+        exit_code: int = EXIT_ERROR,
+        receipt: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.exit_code = exit_code
+        self.receipt = receipt
+
+
+@dataclass(frozen=True)
+class MigrationHeader:
+    kind: str
+    tx: str
+    after: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ClassificationResult:
+    kind: str  # "additive" | "destructive"
+    reasons: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()  # Hard CI errors (e.g. unqualified bulk UPDATE/DELETE, tx=off violations)
+    statement_count: int = 0
+    tx_off_target: tuple[str, str, str] | None = None  # (op_type, schema, index_name) when tx=off valid
+
+
+@dataclass(frozen=True)
+class MigrationFile:
+    domain: str
+    basename: str
+    number: int
+    ledger_key: str  # "pg_migrations/<domain>/<basename>"
+    short_key: str  # "<domain>/<basename>"
+    abs_path: Path
+    sha256: str
+    header: MigrationHeader
+    classification: ClassificationResult
+
+
+# ---------------------------------------------------------------------------
+# Window Guard (SPEC §5)
+# ---------------------------------------------------------------------------
+def check_migrate_window(now_utc: dt.datetime | None = None) -> tuple[bool, dict[str, Any]]:
+    """Return (allowed, info). Weekdays 15:05-21:30 Asia/Taipei; weekends anytime."""
+    now = dt.datetime.now(dt.timezone.utc) if now_utc is None else now_utc
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.timezone.utc)
+    local = now.astimezone(TAIPEI_TZ)
+    weekday = local.weekday()  # 0=Mon .. 6=Sun
+    is_weekend = weekday >= 5
+    local_t = local.time().replace(tzinfo=None)
+    if is_weekend:
+        allowed = True
+        reason = "weekend_always_allowed"
+    else:
+        allowed = WEEKDAY_WINDOW_START <= local_t <= WEEKDAY_WINDOW_END
+        reason = "within_weekday_window" if allowed else "outside_pg_migrate_window"
+    return allowed, {
+        "allowed": allowed,
+        "reason": reason,
+        "taipei_time": local.isoformat(timespec="seconds"),
+        "weekday": weekday,
+        "is_weekend": is_weekend,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Header Parsing (SPEC §3 #3-4)
+# ---------------------------------------------------------------------------
+def parse_migration_header(sql_text: str, *, context_name: str = "<sql>") -> tuple[MigrationHeader | None, list[str]]:
+    """Parse required `-- pg-migrate: kind=...` and `-- pg-migrate: tx=...` and optional `after=` lines."""
+    errors: list[str] = []
+    kind: str | None = None
+    tx: str | None = None
+    after_list: list[str] = []
+
+    for lineno, raw_line in enumerate(sql_text.splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("--"):
+            # Stop scanning header directives once SQL begins
+            break
+        m = HEADER_DIRECTIVE_RE.match(stripped)
+        if not m:
+            continue
+        body = m.group(1).strip()
+        if "=" not in body:
+            errors.append(f"{context_name}:L{lineno}: invalid pg-migrate directive (expected key=value)")
+            continue
+        key, val = body.split("=", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if key == "kind":
+            if kind is not None:
+                errors.append(f"{context_name}:L{lineno}: duplicate pg-migrate kind directive")
+            elif val not in VALID_KINDS:
+                errors.append(f"{context_name}:L{lineno}: invalid kind={val!r} (expected additive|destructive)")
+            else:
+                kind = val
+        elif key == "tx":
+            if tx is not None:
+                errors.append(f"{context_name}:L{lineno}: duplicate pg-migrate tx directive")
+            elif val not in VALID_TX_MODES:
+                errors.append(f"{context_name}:L{lineno}: invalid tx={val!r} (expected on|off)")
+            else:
+                tx = val
+        elif key == "after":
+            for raw_dep in val.split(","):
+                dep = raw_dep.strip().replace("\\", "/")
+                if dep.startswith("pg_migrations/"):
+                    dep = dep[len("pg_migrations/") :]
+                if not dep or dep.count("/") != 1:
+                    errors.append(
+                        f"{context_name}:L{lineno}: invalid after={raw_dep!r} (expected <domain>/<filename>.sql)"
+                    )
+                    continue
+                dep_dom, dep_base = dep.split("/", 1)
+                if dep_dom not in DOMAIN_ORDER_INDEX or not MIGRATION_FILENAME_RE.match(dep_base):
+                    errors.append(f"{context_name}:L{lineno}: invalid after target {dep!r}")
+                    continue
+                if dep not in after_list:
+                    after_list.append(dep)
+        else:
+            errors.append(f"{context_name}:L{lineno}: unknown pg-migrate directive key {key!r}")
+
+    if kind is None:
+        errors.append(f"{context_name}: missing required header `-- pg-migrate: kind=additive|destructive`")
+    if tx is None:
+        errors.append(f"{context_name}: missing required header `-- pg-migrate: tx=on|off`")
+    if errors or kind is None or tx is None:
+        return None, errors
+    return MigrationHeader(kind=kind, tx=tx, after=tuple(after_list)), []
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL SQL Lexer & Static Classifier (SPEC §6 & §7)
+# ---------------------------------------------------------------------------
+@dataclass
+class _LexedStatement:
+    cleaned: str  # Comments stripped, string literals -> '__STR__', dollar-quoted -> '$__DOLLAR__$'
+    raw_no_comments: str  # Comments stripped, literals preserved (for identifier extraction)
+    dollar_bodies: list[str] = field(default_factory=list)
+
+
+_DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def _lex_pg_statements(sql: str) -> list[_LexedStatement] | None:
+    """Split PostgreSQL SQL into top-level statements, stripping comments and tracking dollar quotes.
+
+    Returns None on unterminated strings, dollar-quotes, or nested block comments (fail-closed).
+    """
+    stmts: list[_LexedStatement] = []
+    clean_buf: list[str] = []
+    raw_buf: list[str] = []
+    dollar_bodies: list[str] = []
+
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        # Line comment -- ...
+        if ch == "-" and nxt == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            clean_buf.append(" ")
+            raw_buf.append(" ")
+            continue
+
+        # Nested block comment /* ... */
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth != 0:
+                return None
+            clean_buf.append(" ")
+            raw_buf.append(" ")
+            continue
+
+        # E'...' escape string literal
+        if ch in ("E", "e") and nxt == "'" and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
+            start = i
+            i += 2
+            closed = False
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None
+            clean_buf.append("'__STR__'")
+            raw_buf.append(sql[start:i])
+            continue
+
+        # Standard single-quoted string literal '...'
+        if ch == "'":
+            start = i
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None
+            clean_buf.append("'__STR__'")
+            raw_buf.append(sql[start:i])
+            continue
+
+        # Double-quoted identifier "..."
+        if ch == '"':
+            start = i
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None
+            ident_raw = sql[start:i]
+            clean_buf.append(ident_raw)
+            raw_buf.append(ident_raw)
+            continue
+
+        # Dollar-quoted string $tag$...$tag$
+        if ch == "$":
+            dm = _DOLLAR_TAG_RE.match(sql, i)
+            if dm:
+                tag = dm.group(0)
+                body_start = dm.end()
+                end_pos = sql.find(tag, body_start)
+                if end_pos == -1:
+                    return None
+                body = sql[body_start:end_pos]
+                dollar_bodies.append(body)
+                clean_buf.append("$__DOLLAR__$")
+                raw_buf.append(sql[i : end_pos + len(tag)])
+                i = end_pos + len(tag)
+                continue
+
+        # Statement terminator ;
+        if ch == ";":
+            c_txt = "".join(clean_buf).strip()
+            r_txt = "".join(raw_buf).strip()
+            if c_txt:
+                stmts.append(_LexedStatement(cleaned=c_txt, raw_no_comments=r_txt, dollar_bodies=list(dollar_bodies)))
+            clean_buf = []
+            raw_buf = []
+            dollar_bodies = []
+            i += 1
+            continue
+
+        clean_buf.append(ch)
+        raw_buf.append(ch)
+        i += 1
+
+    c_tail = "".join(clean_buf).strip()
+    r_tail = "".join(raw_buf).strip()
+    if c_tail:
+        stmts.append(_LexedStatement(cleaned=c_tail, raw_no_comments=r_tail, dollar_bodies=list(dollar_bodies)))
+    return stmts
+
+
+def _norm_ident(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1].replace('""', '"')
+    return s.lower()
+
+
+def _norm_qualified_name(raw: str) -> str:
+    parts = [p.strip() for p in raw.split(".") if p.strip()]
+    return ".".join(_norm_ident(p) for p in parts)
+
+
+def _has_top_level_keyword(cleaned_sql: str, keyword: str) -> bool:
+    """Return True iff `keyword` appears at parenthesis depth 0 in `cleaned_sql`."""
+    pat = re.compile(rf"\b{re.escape(keyword)}\b", re.IGNORECASE)
+    depth = 0
+    i = 0
+    n = len(cleaned_sql)
+    while i < n:
+        ch = cleaned_sql[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+        elif depth == 0:
+            m = pat.match(cleaned_sql, i)
+            if m and (i == 0 or not (cleaned_sql[i - 1].isalnum() or cleaned_sql[i - 1] == "_")):
+                return True
+            i += 1
+        else:
+            i += 1
+    return False
+
+
+def _strip_comments_and_strings_simple(sql: str) -> str | None:
+    """Strip comments & single-quoted literals from a PL/pgSQL body (fail-closed on unclosed quotes)."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if ch == "-" and nxt == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth != 0:
+                return None
+            out.append(" ")
+        elif ch == "'":
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None
+            out.append("'__STR__'")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+_IDENT_PAT = r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)'
+_QUAL_IDENT_PAT = rf"{_IDENT_PAT}(?:\s*\.\s*{_IDENT_PAT})?"
+
+_DROP_TRIGGER_RE = re.compile(
+    rf"^\s*DROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?(?P<trg>{_IDENT_PAT})\s+ON\s+(?P<tbl>{_QUAL_IDENT_PAT})\b",
+    re.IGNORECASE,
+)
+_CREATE_TRIGGER_RE = re.compile(
+    rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\s+(?P<trg>{_IDENT_PAT})\b.*?\bON\s+(?P<tbl>{_QUAL_IDENT_PAT})\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_CREATE_INDEX_CONC_RE = re.compile(
+    rf"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<idx>{_IDENT_PAT})\s+ON\s+(?:ONLY\s+)?(?P<tbl>{_QUAL_IDENT_PAT})\b",
+    re.IGNORECASE,
+)
+_DROP_INDEX_CONC_RE = re.compile(
+    rf"^\s*DROP\s+INDEX\s+CONCURRENTLY\s+(?:IF\s+EXISTS\s+)?(?P<idx>{_QUAL_IDENT_PAT})(?:\s+(?:CASCADE|RESTRICT))?\s*$",
+    re.IGNORECASE,
+)
+_REINDEX_CONC_RE = re.compile(
+    rf"^\s*REINDEX\s+(?:\([^)]*\)\s+)?(?P<obj_kind>INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+CONCURRENTLY\s+(?P<target>{_QUAL_IDENT_PAT})\s*$",
+    re.IGNORECASE,
+)
+_ANY_CONCURRENT_RE = re.compile(
+    r"^\s*(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|REINDEX(?:\s*\([^)]*\))?\s+(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM))\s+CONCURRENTLY\b",
+    re.IGNORECASE,
+)
+_DYNAMIC_EXECUTE_RE = re.compile(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)", re.IGNORECASE)
+
+
+def _extract_tx_off_target(cleaned_stmt: str) -> tuple[str, str, str] | None:
+    """Parse allowed `tx=off` single CONCURRENTLY statement into (op_type, schema, object_name)."""
+    m_ci = _CREATE_INDEX_CONC_RE.match(cleaned_stmt)
+    if m_ci:
+        tbl_parts = [p.strip() for p in m_ci.group("tbl").split(".")]
+        if len(tbl_parts) != 2:
+            return None
+        return ("create_index_concurrently", _norm_ident(tbl_parts[0]), _norm_ident(m_ci.group("idx")))
+
+    m_di = _DROP_INDEX_CONC_RE.match(cleaned_stmt)
+    if m_di:
+        idx_parts = [p.strip() for p in m_di.group("idx").split(".")]
+        if len(idx_parts) != 2:
+            return None
+        return ("drop_index_concurrently", _norm_ident(idx_parts[0]), _norm_ident(idx_parts[1]))
+
+    m_ri = _REINDEX_CONC_RE.match(cleaned_stmt)
+    if m_ri:
+        obj_kind = m_ri.group("obj_kind").upper()
+        t_parts = [p.strip() for p in m_ri.group("target").split(".")]
+        if obj_kind == "INDEX":
+            if len(t_parts) != 2:
+                return None
+            return ("reindex_index_concurrently", _norm_ident(t_parts[0]), _norm_ident(t_parts[1]))
+        if obj_kind == "TABLE":
+            if len(t_parts) != 2:
+                return None
+            return ("reindex_table_concurrently", _norm_ident(t_parts[0]), _norm_ident(t_parts[1]))
+        return (f"reindex_{obj_kind.lower()}_concurrently", _norm_ident(t_parts[0]), "")
+
+    return None
+
+
+def _classify_alter_table(cleaned: str) -> tuple[str, list[str]]:
+    """Classify an ALTER TABLE statement inspecting every comma-separated sub-action."""
+    m = re.match(
+        rf"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{_QUAL_IDENT_PAT}\s+(?P<rest>.+)$",
+        cleaned,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not m:
+        return "destructive", ["unparseable_alter_table"]
+    rest = m.group("rest").strip()
+    if re.match(r"^RENAME\b", rest, re.IGNORECASE):
+        return "destructive", ["alter_table_rename"]
+
+    reasons: list[str] = []
+    actions = _split_top_level_commas(rest)
+    if not actions:
+        return "destructive", ["empty_alter_table"]
+
+    for act in actions:
+        a = act.strip()
+        if re.match(r"^RENAME\b", a, re.IGNORECASE):
+            reasons.append("alter_table_rename")
+            continue
+        if re.match(r"^DROP\s+CONSTRAINT\b", a, re.IGNORECASE):
+            reasons.append("alter_table_drop_constraint")
+            continue
+        if re.match(r"^DROP\s+(?:COLUMN\b|IF\s+EXISTS\b|" + _IDENT_PAT + r"\b)", a, re.IGNORECASE):
+            reasons.append("alter_table_drop_column")
+            continue
+        m_ac = re.match(
+            rf"^ALTER\s+(?:COLUMN\s+)?{_IDENT_PAT}\s+(?P<op>.+)$",
+            a,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_ac:
+            op = m_ac.group("op").strip()
+            if re.match(r"^(?:SET\s+DATA\s+)?TYPE\b", op, re.IGNORECASE):
+                reasons.append("alter_column_type")
+            elif re.match(r"^SET\s+NOT\s+NULL\b", op, re.IGNORECASE):
+                reasons.append("alter_column_set_not_null")
+            elif re.match(r"^(?:SET\s+DEFAULT|DROP\s+DEFAULT|DROP\s+NOT\s+NULL|SET\s+STATISTICS|SET\s+STORAGE)\b", op, re.IGNORECASE):
+                pass  # Additive-safe column default/relaxation
+            else:
+                reasons.append("alter_column_unrecognized")
+            continue
+        if re.match(r"^ADD\s+(?:COLUMN\b|CONSTRAINT\b|CHECK\b|UNIQUE\b|FOREIGN\s+KEY\b|PRIMARY\s+KEY\b|" + _IDENT_PAT + r"\b)", a, re.IGNORECASE):
+            # Adding a column or constraint is additive
+            continue
+        if re.match(r"^VALIDATE\s+CONSTRAINT\b", a, re.IGNORECASE):
+            continue
+        if re.match(r"^(?:ENABLE|DISABLE)\s+ROW\s+LEVEL\s+SECURITY\b", a, re.IGNORECASE):
+            reasons.append("alter_table_rls_change")
+            continue
+        reasons.append("alter_table_unrecognized_action")
+
+    if reasons:
+        return "destructive", reasons
+    return "additive", []
+
+
+def _scan_plpgsql_body(body: str, *, is_do_block: bool) -> tuple[list[str], list[str]]:
+    """Scan a PL/pgSQL dollar-quoted body for dynamic EXECUTE and (in DO blocks) destructive DDL/DML."""
+    reasons: list[str] = []
+    errors: list[str] = []
+    stripped = _strip_comments_and_strings_simple(body)
+    if stripped is None:
+        reasons.append("unparseable_plpgsql_body")
+        return reasons, errors
+
+    if _DYNAMIC_EXECUTE_RE.search(stripped):
+        reasons.append("dynamic_execute")
+
+    if is_do_block:
+        # Check destructive DDL/DML keywords inside DO block
+        if re.search(r"\bTRUNCATE\b", stripped, re.IGNORECASE):
+            reasons.append("do_block_truncate")
+        if re.search(r"\bREVOKE\b", stripped, re.IGNORECASE):
+            reasons.append("do_block_revoke")
+        if re.search(r"\bRENAME\b", stripped, re.IGNORECASE):
+            reasons.append("do_block_rename")
+        if re.search(r"\bSET\s+NOT\s+NULL\b", stripped, re.IGNORECASE):
+            reasons.append("do_block_set_not_null")
+        if re.search(r"\bALTER\s+(?:COLUMN\s+)?" + _IDENT_PAT + r"\s+(?:SET\s+DATA\s+)?TYPE\b", stripped, re.IGNORECASE):
+            reasons.append("do_block_alter_column_type")
+        if re.search(r"\bDROP\s+(?:TABLE|SCHEMA|COLUMN|CONSTRAINT|FUNCTION|PROCEDURE|VIEW|INDEX|TRIGGER|SEQUENCE|TYPE|ROLE|EXTENSION)\b", stripped, re.IGNORECASE):
+            reasons.append("do_block_drop")
+        # Scan statements inside DO block for DELETE or unqualified UPDATE
+        for sub in stripped.split(";"):
+            s = sub.strip()
+            if not s:
+                continue
+            if re.search(r"\bDELETE\s+FROM\b", s, re.IGNORECASE):
+                reasons.append("do_block_delete")
+                if not _has_top_level_keyword(s, "WHERE"):
+                    errors.append("unqualified_bulk_delete")
+            if re.search(r"\bUPDATE\s+" + _QUAL_IDENT_PAT + r"\s+(?:AS\s+\w+\s+)?SET\b", s, re.IGNORECASE):
+                if not _has_top_level_keyword(s, "WHERE"):
+                    errors.append("unqualified_bulk_update")
+    return reasons, errors
+
+
+def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> ClassificationResult:
+    """Statically classify a PG migration file as `additive` or `destructive` (SPEC §6 & §7).
+
+    Fail-closed: unparseable SQL, unrecognized statements, and dynamic `EXECUTE` are ALWAYS `destructive`.
+    """
+    stmts = _lex_pg_statements(sql_text)
+    if stmts is None:
+        return ClassificationResult(
+            kind="destructive",
+            reasons=("unparseable_sql",),
+            errors=("unparseable_sql",),
+            statement_count=0,
+        )
+    if not stmts:
+        return ClassificationResult(
+            kind="destructive",
+            reasons=("empty_migration_sql",),
+            errors=("empty_migration_sql",),
+            statement_count=0,
+        )
+
+    reasons: list[str] = []
+    errors: list[str] = []
+    # Track DROP TRIGGER / CREATE TRIGGER pairing in file order (SPEC §7 exception)
+    dropped_triggers: dict[tuple[str, str], bool] = {}  # (table, trigger) -> recreated_after_drop
+
+    # Check SQLite-only dialect errors on comment-stripped text
+    all_raw_no_comments = "\n".join(st.raw_no_comments for st in stmts)
+    for err_code, pat in _SQLITE_FORBIDDEN_PATTERNS:
+        if pat.search(all_raw_no_comments):
+            errors.append(err_code)
+
+    tx_off_target: tuple[str, str, str] | None = None
+    if tx_mode == "off":
+        if len(stmts) != 1:
+            errors.append(f"tx_off_must_be_single_statement:found={len(stmts)}")
+        else:
+            tx_off_target = _extract_tx_off_target(stmts[0].cleaned)
+            if tx_off_target is None:
+                errors.append("tx_off_disallowed_statement")
+
+    for st in stmts:
+        c = st.cleaned.strip()
+        if tx_mode == "on" and _ANY_CONCURRENT_RE.match(c):
+            errors.append("concurrent_op_requires_tx_off")
+
+        # 1. DROP TRIGGER (check same-file recreate exception)
+        m_dt = _DROP_TRIGGER_RE.match(c)
+        if m_dt:
+            key = (_norm_qualified_name(m_dt.group("tbl")), _norm_ident(m_dt.group("trg")))
+            dropped_triggers[key] = False
+            continue
+
+        # 2. CREATE TRIGGER (marks prior DROP TRIGGER as recreated)
+        m_ct = _CREATE_TRIGGER_RE.match(c)
+        if m_ct:
+            key = (_norm_qualified_name(m_ct.group("tbl")), _norm_ident(m_ct.group("trg")))
+            if key in dropped_triggers:
+                dropped_triggers[key] = True
+            continue
+
+        # 3. DROP INDEX CONCURRENTLY (SPEC §7 explicit additive exception)
+        if _DROP_INDEX_CONC_RE.match(c):
+            continue
+
+        # 4. REINDEX ... CONCURRENTLY (additive)
+        if _REINDEX_CONC_RE.match(c):
+            continue
+
+        # 5. Any other DROP ... -> destructive
+        if re.match(r"^\s*DROP\b", c, re.IGNORECASE):
+            m_what = re.match(r"^\s*DROP\s+(?:MATERIALIZED\s+)?([A-Z_]+)", c, re.IGNORECASE)
+            obj = m_what.group(1).lower() if m_what else "object"
+            reasons.append(f"drop_{obj}")
+            continue
+
+        # 6. TRUNCATE -> destructive
+        if re.match(r"^\s*TRUNCATE\b", c, re.IGNORECASE):
+            reasons.append("truncate")
+            continue
+
+        # 7. REVOKE -> destructive
+        if re.match(r"^\s*REVOKE\b", c, re.IGNORECASE):
+            reasons.append("revoke")
+            continue
+
+        # 8. Top-level EXECUTE -> destructive
+        if re.match(r"^\s*EXECUTE\b", c, re.IGNORECASE):
+            reasons.append("dynamic_execute")
+            continue
+
+        # 9. DELETE -> destructive AND check unqualified bulk DELETE (SPEC §6 & §7)
+        if re.match(r"^\s*DELETE\b", c, re.IGNORECASE):
+            reasons.append("delete")
+            if not _has_top_level_keyword(c, "WHERE"):
+                errors.append("unqualified_bulk_delete")
+            continue
+
+        # 10. UPDATE -> additive ONLY with top-level WHERE; without WHERE -> CI RED (SPEC §6)
+        if re.match(r"^\s*UPDATE\b", c, re.IGNORECASE):
+            if not _has_top_level_keyword(c, "WHERE"):
+                errors.append("unqualified_bulk_update")
+            continue
+
+        # 11. ALTER TABLE -> inspect sub-actions
+        if re.match(r"^\s*ALTER\s+TABLE\b", c, re.IGNORECASE):
+            _, alt_reasons = _classify_alter_table(c)
+            reasons.extend(alt_reasons)
+            continue
+
+        # 12. Any other ALTER ... -> RENAME is destructive; unrecognized ALTER is destructive (fail-closed)
+        if re.match(r"^\s*ALTER\b", c, re.IGNORECASE):
+            if re.search(r"\bRENAME\b", c, re.IGNORECASE):
+                reasons.append("alter_rename")
+            elif re.match(r"^\s*ALTER\s+INDEX\b.*\bSET\s+TABLESPACE\b", c, re.IGNORECASE):
+                pass
+            elif re.match(r"^\s*ALTER\s+FUNCTION\b.*\bSET\s+search_path\b", c, re.IGNORECASE):
+                pass
+            elif re.match(r"^\s*ALTER\s+SEQUENCE\b", c, re.IGNORECASE):
+                pass
+            elif re.match(r"^\s*ALTER\s+TYPE\b.*\bADD\s+VALUE\b", c, re.IGNORECASE):
+                pass
+            else:
+                reasons.append("unrecognized_alter")
+            continue
+
+        # 13. DO $$ ... $$ block
+        if re.match(r"^\s*DO\b", c, re.IGNORECASE):
+            if not st.dollar_bodies:
+                # DO 'string literal' — dynamic string, fail-closed as destructive
+                reasons.append("do_block_non_dollar_body")
+            else:
+                for body in st.dollar_bodies:
+                    b_reasons, b_errors = _scan_plpgsql_body(body, is_do_block=True)
+                    reasons.extend(b_reasons)
+                    errors.extend(b_errors)
+            continue
+
+        # 14. CREATE FUNCTION / PROCEDURE -> scan dollar-quoted body for dynamic EXECUTE
+        if re.match(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\b", c, re.IGNORECASE):
+            if re.search(r"\bRETURNS\s+TRIGGER\b", c, re.IGNORECASE):
+                if not re.search(r"\bSET\s+search_path\s*=", c, re.IGNORECASE):
+                    errors.append("trigger_function_missing_search_path")
+            for body in st.dollar_bodies:
+                b_reasons, b_errors = _scan_plpgsql_body(body, is_do_block=False)
+                reasons.extend(b_reasons)
+                errors.extend(b_errors)
+            continue
+
+        # 15. Explicit additive DDL/DML allowlist
+        if re.match(
+            r"^\s*(?:"
+            r"CREATE\s+(?:SCHEMA|(?:UNLOGGED\s+)?TABLE|(?:UNIQUE\s+)?INDEX|(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW|SEQUENCE|TYPE|DOMAIN|EXTENSION|POLICY)"
+            r"|COMMENT\s+ON"
+            r"|GRANT"
+            r"|ANALYZE"
+            r"|INSERT\s+INTO"
+            r")\b",
+            c,
+            re.IGNORECASE,
+        ):
+            continue
+
+        # 16. Fail-closed: any unrecognized statement -> destructive (SPEC §7)
+        lead_tok = re.match(r"^\s*([A-Za-z_]+)", c)
+        lead = lead_tok.group(1).lower() if lead_tok else "unknown"
+        reasons.append(f"unrecognized_statement:{lead}")
+
+    # Any DROP TRIGGER without a subsequent CREATE TRIGGER in the same file -> destructive!
+    for (tbl, trg), recreated in sorted(dropped_triggers.items()):
+        if not recreated:
+            reasons.append(f"drop_trigger_without_recreate:{tbl}.{trg}")
+
+    # Deduplicate preserving order
+    uniq_reasons = tuple(dict.fromkeys(reasons))
+    uniq_errors = tuple(dict.fromkeys(errors))
+    inferred_kind = "destructive" if uniq_reasons else "additive"
+    return ClassificationResult(
+        kind=inferred_kind,
+        reasons=uniq_reasons,
+        errors=uniq_errors,
+        statement_count=len(stmts),
+        tx_off_target=tx_off_target,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Migration Discovery & Deterministic Topological Ordering (SPEC §3)
+# ---------------------------------------------------------------------------
+def discover_migrations(
+    repo_root: Path,
+    *,
+    migrations_dir: Path | None = None,
+) -> tuple[list[MigrationFile], list[str]]:
+    """Discover, parse, classify, and topologically sort all PG migrations under `pg_migrations/`."""
+    base_dir = (repo_root / "scripts" / "cloudsql" / "pg_migrations") if migrations_dir is None else migrations_dir
+    errors: list[str] = []
+    if not base_dir.is_dir():
+        return [], [f"missing_pg_migrations_dir:{base_dir}"]
+
+    # Validate no unexpected subdirectories or loose .sql files directly under pg_migrations/
+    for child in sorted(base_dir.iterdir()):
+        if child.is_file():
+            if child.name in ("README.md", "exempt.json"):
+                continue
+            errors.append(f"unexpected_file_in_pg_migrations_root:{child.name}")
+        elif child.is_dir():
+            if child.name not in DOMAIN_ORDER_INDEX:
+                errors.append(f"unknown_pg_migrations_domain_dir:{child.name}")
+
+    discovered: dict[str, MigrationFile] = {}
+    for dom in MIGRATION_DOMAINS:
+        dom_dir = base_dir / dom
+        if not dom_dir.is_dir():
+            continue
+        for child in sorted(dom_dir.iterdir()):
+            if child.is_dir():
+                errors.append(f"unexpected_subdir_in_domain:{dom}/{child.name}")
+                continue
+            if child.name == "README.md":
+                continue
+            if not child.name.endswith(".sql"):
+                errors.append(f"unexpected_non_sql_file:{dom}/{child.name}")
+                continue
+            m = MIGRATION_FILENAME_RE.match(child.name)
+            if not m:
+                errors.append(f"invalid_migration_filename:{dom}/{child.name}")
+                continue
+            num = int(m.group(1))
+            short_key = f"{dom}/{child.name}"
+            ledger_key = f"pg_migrations/{short_key}"
+            sql_text = child.read_text(encoding="utf-8")
+            header, h_errs = parse_migration_header(sql_text, context_name=short_key)
+            if h_errs or header is None:
+                errors.extend(h_errs)
+                continue
+            cls_res = classify_migration_sql(sql_text, tx_mode=header.tx)
+            for cerr in cls_res.errors:
+                errors.append(f"{short_key}:{cerr}")
+            if header.kind != cls_res.kind:
+                errors.append(
+                    f"{short_key}:header_kind_mismatch:header={header.kind}:classified={cls_res.kind}:reasons={list(cls_res.reasons)}"
+                )
+            discovered[short_key] = MigrationFile(
+                domain=dom,
+                basename=child.name,
+                number=num,
+                ledger_key=ledger_key,
+                short_key=short_key,
+                abs_path=child.resolve(),
+                sha256=afs.sha256_file(child),
+                header=header,
+                classification=cls_res,
+            )
+
+    # Topological sort honoring canonical domain/number priority AND `after=` dependencies
+    in_degree: dict[str, int] = {k: 0 for k in discovered}
+    dependents: dict[str, list[str]] = {k: [] for k in discovered}
+    for key, mf in discovered.items():
+        for dep in mf.header.after:
+            if dep == key:
+                errors.append(f"{key}:self_dependency_after:{dep}")
+                continue
+            if dep not in discovered:
+                errors.append(f"{key}:missing_after_dependency:{dep}")
+                continue
+            in_degree[key] += 1
+            dependents[dep].append(key)
+
+    def _prio(k: str) -> tuple[int, int, str]:
+        mf = discovered[k]
+        return (DOMAIN_ORDER_INDEX[mf.domain], mf.number, mf.basename)
+
+    heap: list[tuple[tuple[int, int, str], str]] = []
+    for k, deg in in_degree.items():
+        if deg == 0:
+            heapq.heappush(heap, (_prio(k), k))
+
+    ordered: list[MigrationFile] = []
+    while heap:
+        _, cur_key = heapq.heappop(heap)
+        ordered.append(discovered[cur_key])
+        for nxt in dependents[cur_key]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                heapq.heappush(heap, (_prio(nxt), nxt))
+
+    if len(ordered) != len(discovered):
+        cycled = sorted(k for k, deg in in_degree.items() if deg > 0)
+        errors.append(f"dependency_cycle:{','.join(cycled)}")
+
+    return ordered, errors
+
+
+# ---------------------------------------------------------------------------
+# 7-Domain D1 <-> PG Pairing Check & exempt.json Validation (SPEC §3 & §9)
+# ---------------------------------------------------------------------------
+def load_exempt_entries(exempt_path: Path) -> tuple[dict[str, str], list[str]]:
+    errors: list[str] = []
+    if not exempt_path.is_file():
+        return {}, [f"missing_exempt_json:{exempt_path}"]
+    try:
+        doc = json.loads(exempt_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {}, [f"invalid_exempt_json:{exc}"]
+    if not isinstance(doc, dict):
+        return {}, ["exempt_json_must_be_object"]
+    if doc.get("schema_version") != EXEMPT_SCHEMA_VERSION:
+        errors.append(f"exempt_json_bad_schema_version:{doc.get('schema_version')!r}")
+    entries_raw = doc.get("entries")
+    if not isinstance(entries_raw, dict):
+        return {}, errors + ["exempt_json_entries_must_be_object"]
+
+    clean: dict[str, str] = {}
+    for k, reason in entries_raw.items():
+        if not isinstance(k, str) or k.count("/") != 1:
+            errors.append(f"exempt_invalid_key:{k!r}")
+            continue
+        dom, fname = k.split("/", 1)
+        if dom not in D1_PAIRED_DOMAINS:
+            errors.append(f"exempt_unknown_domain:{k}")
+            continue
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append(f"exempt_blank_reason:{k}")
+            continue
+        clean[k] = reason.strip()
+    return clean, errors
+
+
+def check_d1_pg_pairing(
+    repo_root: Path,
+    *,
+    exempt_path: Path | None = None,
+    retired_path: Path | None = None,
+    migrations_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate 7-domain D1 <-> PG migration pairing against `exempt.json` and `retired_domains.json`."""
+    ex_path = (repo_root / "scripts" / "cloudsql" / "pg_migrations" / "exempt.json") if exempt_path is None else exempt_path
+    ret_path = (repo_root / "scripts" / "d1" / "retired_domains.json") if retired_path is None else retired_path
+    pg_root = (repo_root / "scripts" / "cloudsql" / "pg_migrations") if migrations_dir is None else migrations_dir
+
+    errors: list[str] = []
+    exempt_map, ex_errors = load_exempt_entries(ex_path)
+    errors.extend(ex_errors)
+
+    try:
+        retired_domains = d1_migrations.load_retired_domains(ret_path)
+    except Exception as exc:
+        errors.append(str(exc))
+        retired_domains = set()
+
+    per_domain: dict[str, dict[str, Any]] = {}
+    seen_d1_keys: set[str] = set()
+    seen_pg_keys: set[str] = set()
+
+    for dom in D1_PAIRED_DOMAINS:
+        d1_dir = repo_root / "worker" / "domain-migrations" / dom
+        pg_dir = pg_root / dom
+        d1_files = sorted(p.name for p in d1_dir.glob("*.sql")) if d1_dir.is_dir() else []
+        pg_files = sorted(p.name for p in pg_dir.glob("*.sql")) if pg_dir.is_dir() else []
+        d1_set = set(d1_files)
+        pg_set = set(pg_files)
+        for name in d1_files:
+            seen_d1_keys.add(f"{dom}/{name}")
+        for name in pg_files:
+            seen_pg_keys.add(f"{dom}/{name}")
+
+        is_retired = dom in retired_domains
+        missing_pg: list[str] = []
+        orphan_pg: list[str] = []
+
+        if not is_retired:
+            for name in d1_files:
+                key = f"{dom}/{name}"
+                if name not in pg_set and key not in exempt_map:
+                    missing_pg.append(key)
+                    errors.append(f"d1_pg_pairing_missing_pg:{key}")
+            for name in pg_files:
+                key = f"{dom}/{name}"
+                if name not in d1_set:
+                    orphan_pg.append(key)
+                    errors.append(f"d1_pg_pairing_orphan_pg:{key}")
+
+        per_domain[dom] = {
+            "retired": is_retired,
+            "d1_count": len(d1_files),
+            "pg_count": len(pg_files),
+            "missing_pg": missing_pg,
+            "orphan_pg": orphan_pg,
+        }
+
+    # Verify exempt entries refer to real D1 files (for non-retired domains) and don't contradict existing PG files
+    for key in sorted(exempt_map):
+        dom = key.split("/", 1)[0]
+        if key in seen_pg_keys:
+            errors.append(f"exempt_conflicts_with_existing_pg_migration:{key}")
+        if dom not in retired_domains and key not in seen_d1_keys:
+            errors.append(f"exempt_entry_missing_d1_file:{key}")
+
+    return {
+        "ok": len(errors) == 0,
+        "retired_domains": sorted(retired_domains),
+        "exempt_count": len(exempt_map),
+        "domains": per_domain,
+        "errors": errors,
+    }
+
+
+def check_pr_no_mixed_kinds(
+    ordered_migrations: Sequence[MigrationFile],
+    changed_paths: Sequence[str],
+) -> list[str]:
+    """SPEC §7: A single PR MUST NOT mix additive and destructive PG migration files."""
+    by_repo_rel = {f"scripts/cloudsql/{mf.ledger_key}": mf for mf in ordered_migrations}
+    by_ledger_key = {mf.ledger_key: mf for mf in ordered_migrations}
+    by_short_key = {mf.short_key: mf for mf in ordered_migrations}
+
+    kinds_seen: dict[str, list[str]] = {"additive": [], "destructive": []}
+    for raw in changed_paths:
+        norm = raw.strip().replace("\\", "/")
+        mf = by_repo_rel.get(norm) or by_ledger_key.get(norm) or by_short_key.get(norm)
+        if mf is None:
+            continue
+        kinds_seen[mf.classification.kind].append(mf.short_key)
+
+    if kinds_seen["additive"] and kinds_seen["destructive"]:
+        return [
+            "mixed_additive_and_destructive_pr:"
+            f"additive={sorted(kinds_seen['additive'])}:destructive={sorted(kinds_seen['destructive'])}"
+        ]
+    return []
+
+
+def cmd_check_ci(
+    *,
+    repo_root: Path,
+    changed_files: Sequence[str] | None = None,
+    base_ref: str | None = None,
+    exempt_path: Path | None = None,
+    retired_path: Path | None = None,
+    migrations_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run all offline CI static checks (headers, classifier, DAG, mixed-PR, 7-domain pairing)."""
+    ordered, mig_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
+    pairing = check_d1_pg_pairing(
+        repo_root,
+        exempt_path=exempt_path,
+        retired_path=retired_path,
+        migrations_dir=migrations_dir,
+    )
+
+    pr_files: list[str] = list(changed_files or [])
+    if not pr_files and base_ref:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--name-only", f"{base_ref}...HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode == 0:
+            pr_files = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+    mix_errors = check_pr_no_mixed_kinds(ordered, pr_files) if pr_files else []
+    all_errors = [*mig_errors, *pairing["errors"], *mix_errors]
+    return {
+        "command": "check-ci",
+        "status": "CHECK_CI_OK" if not all_errors else "CHECK_CI_FAIL",
+        "migrations_checked": len(ordered),
+        "apply_order": [
+            {
+                "filename": mf.ledger_key,
+                "domain": mf.domain,
+                "kind": mf.header.kind,
+                "tx": mf.header.tx,
+                "after": list(mf.header.after),
+                "sha256": mf.sha256,
+            }
+            for mf in ordered
+        ],
+        "pairing": pairing,
+        "mixed_pr_errors": mix_errors,
+        "errors": all_errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Connection & Session Advisory Lock Helpers (SPEC §6 & §8)
+# ---------------------------------------------------------------------------
+def _open_conn_fail_closed(pg_spec: fpc.PgConnSpec, *, autocommit: bool) -> Any:
+    try:
+        return pg_spec.open_connection(autocommit=autocommit)
+    except Exception as exc:
+        safe = fpc.format_safe_pg_error(exc, dsn=pg_spec.dsn, secrets=pg_spec.secrets)
+        raise PgMigrateError(
+            "pg_unreachable",
+            f"pg_unreachable: unable to connect to PostgreSQL ({safe})",
+            exit_code=EXIT_ERROR,
+        ) from None
+
+
+def _acquire_advisory_lock(
+    conn: Any,
+    *,
+    lock_key: int = PG_MIGRATE_ADVISORY_LOCK_KEY,
+    wait_sec: float = DEFAULT_ADVISORY_WAIT_SEC,
+    poll_sec: float = DEFAULT_ADVISORY_POLL_SEC,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Acquire session-level advisory lock, waiting up to `wait_sec` before failing `pg_migrate_busy`."""
+    deadline = time.monotonic() + max(0.0, float(wait_sec))
+    while True:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+            row = cur.fetchone()
+            if row and bool(row[0]):
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise PgMigrateError(
+                "pg_migrate_busy",
+                f"pg_migrate_busy: another pg_migrate runner holds advisory lock after {wait_sec:.1f}s wait",
+                exit_code=EXIT_ERROR,
+            )
+        sleep_fn(min(max(0.05, float(poll_sec)), remaining))
+
+
+def _release_advisory_lock(conn: Any, *, lock_key: int = PG_MIGRATE_ADVISORY_LOCK_KEY) -> None:
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+    except Exception:
+        pass
+
+
+def _apply_session_role(conn: Any, set_role: str | None) -> None:
+    if not set_role:
+        return
+    q_role = afs.q_ident(set_role)
+    with conn.cursor() as cur:
+        cur.execute(f"SET ROLE {q_role}")
+
+
+def _query_index_status(cur: Any, schema: str, index_name: str) -> dict[str, Any]:
+    cur.execute(
+        """
+        SELECT i.indisvalid, i.indisready
+          FROM pg_index i
+          JOIN pg_class c ON c.oid = i.indexrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = %s AND c.relname = %s
+        """,
+        (schema, index_name),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return {"exists": False, "indisvalid": False, "indisready": False}
+    return {"exists": True, "indisvalid": bool(row[0]), "indisready": bool(row[1])}
+
+
+def _maybe_drop_invalid_index_for_retry(
+    cur: Any,
+    schema: str,
+    index_name: str,
+) -> str:
+    """SPEC §6 safety invariant: ONLY drop a same-name index when `indisvalid = false`.
+
+    NEVER drops a valid index (`indisvalid = true`)!
+    Returns one of: 'absent', 'dropped_invalid', 'valid_exists_refused'.
+    """
+    info = _query_index_status(cur, schema, index_name)
+    if not info["exists"]:
+        return "absent"
+    if info["indisvalid"]:
+        return "valid_exists_refused"
+    q_schema = afs.q_ident(schema)
+    q_idx = afs.q_ident(index_name)
+    cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {q_schema}.{q_idx}")
+    after = _query_index_status(cur, schema, index_name)
+    if after["exists"]:
+        raise PgMigrateError(
+            "invalid_index_drop_failed",
+            f"Failed to drop invalid index {schema}.{index_name} prior to retry",
+            exit_code=EXIT_ERROR,
+        )
+    return "dropped_invalid"
+
+
+def verify_owner_and_runtime_privileges(
+    cur: Any,
+    *,
+    expected_owner: str = "sv_owner",
+    schemas: Sequence[str] = MIGRATION_DOMAINS + (afs.LEDGER_SCHEMA,),
+) -> tuple[dict[str, Any], list[str]]:
+    """SPEC §4 post-apply readback: verify table ownership and runtime roles lack CREATE/TRUNCATE."""
+    failures: list[str] = []
+    checked_schemas: list[str] = []
+    non_owner_tables: list[str] = []
+    runtime_violations: list[str] = []
+
+    for sch in schemas:
+        cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (sch,))
+        if cur.fetchone() is None:
+            continue
+        checked_schemas.append(sch)
+        cur.execute(
+            """
+            SELECT c.relname, pg_get_userbyid(c.relowner)
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = %s AND c.relkind IN ('r', 'p')
+             ORDER BY c.relname
+            """,
+            (sch,),
+        )
+        for tbl_name, owner in cur.fetchall():
+            if str(owner) != expected_owner:
+                non_owner_tables.append(f"{sch}.{tbl_name}:owner={owner}")
+                failures.append(f"table_owner_mismatch:{sch}.{tbl_name}:owner={owner}:expected={expected_owner}")
+
+        for rrole in RUNTIME_ROLES:
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (rrole,))
+            if cur.fetchone() is None:
+                continue
+            cur.execute("SELECT has_schema_privilege(%s, %s, 'CREATE')", (rrole, sch))
+            if bool((cur.fetchone() or [False])[0]):
+                runtime_violations.append(f"{rrole}:CREATE:{sch}")
+                failures.append(f"runtime_role_schema_create:{rrole}:{sch}")
+            cur.execute(
+                """
+                SELECT c.relname
+                  FROM pg_class c
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = %s
+                   AND c.relkind IN ('r', 'p')
+                   AND has_table_privilege(%s, c.oid, 'TRUNCATE')
+                 ORDER BY c.relname
+                """,
+                (sch, rrole),
+            )
+            for (bad_tbl,) in cur.fetchall():
+                runtime_violations.append(f"{rrole}:TRUNCATE:{sch}.{bad_tbl}")
+                failures.append(f"runtime_role_table_truncate:{rrole}:{sch}.{bad_tbl}")
+
+    return (
+        {
+            "expected_owner": expected_owner,
+            "checked_schemas": checked_schemas,
+            "non_owner_tables": non_owner_tables,
+            "runtime_violations": runtime_violations,
+        },
+        failures,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Plan Evaluation (Shared by `plan` & `apply`)
+# ---------------------------------------------------------------------------
+def _evaluate_plan(
+    ordered: Sequence[MigrationFile],
+    ledger: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Evaluate every migration file against `sv_mirror.applied_sql_v1` rows."""
+    disk_keys = {mf.ledger_key for mf in ordered}
+    blockers: list[str] = []
+
+    # Check for pg_migrations/* rows in ledger that no longer exist on disk in main
+    for fname in sorted(ledger):
+        if fname.startswith("pg_migrations/") and fname not in disk_keys:
+            blockers.append(f"ledger_file_missing_from_repo:{fname}")
+
+    entries: list[dict[str, Any]] = []
+    for mf in ordered:
+        prev = ledger.get(mf.ledger_key)
+        if prev is None:
+            entries.append(
+                {
+                    "filename": mf.ledger_key,
+                    "domain": mf.domain,
+                    "kind": mf.header.kind,
+                    "tx": mf.header.tx,
+                    "sha256": mf.sha256,
+                    "ledger_status": None,
+                    "plan_action": "pending_destructive" if mf.header.kind == "destructive" else "pending_apply",
+                }
+            )
+            continue
+
+        prev_status = str(prev.get("status") or "applied")
+        prev_sha = str(prev.get("sha256") or "")
+        sha_same = prev_sha == mf.sha256
+
+        if prev_status in ("applied", "baseline"):
+            if not sha_same:
+                blockers.append(f"sha_mismatch_applied:{mf.ledger_key}")
+                action = "blocked_sha_mismatch"
+            else:
+                action = "up_to_date"
+        elif prev_status == "failed":
+            if sha_same:
+                action = "blocked_failed_same_sha"
+            else:
+                # SPEC §8: failed file MAY change sha256 to fix!
+                action = "pending_retry_failed_new_sha"
+        elif prev_status == "running":
+            action = "blocked_prior_running"
+        else:
+            blockers.append(f"unknown_ledger_status:{mf.ledger_key}:{prev_status}")
+            action = "blocked_unknown_status"
+
+        entries.append(
+            {
+                "filename": mf.ledger_key,
+                "domain": mf.domain,
+                "kind": mf.header.kind,
+                "tx": mf.header.tx,
+                "sha256": mf.sha256,
+                "recorded_sha256": prev_sha,
+                "sha_changed": not sha_same,
+                "ledger_status": prev_status,
+                "error_code": prev.get("error_code"),
+                "plan_action": action,
+            }
+        )
+    return entries, blockers
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: `plan` (Read-Only, SPEC §5 #4)
+# ---------------------------------------------------------------------------
+def cmd_plan(
+    pg_spec: fpc.PgConnSpec,
+    *,
+    repo_root: Path,
+    migrations_dir: Path | None = None,
+) -> dict[str, Any]:
+    ordered, static_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
+    if static_errors:
+        raise PgMigrateError(
+            "static_check_failed",
+            f"Static migration validation failed: {'; '.join(static_errors)}",
+            exit_code=EXIT_REFUSED,
+        )
+
+    conn = _open_conn_fail_closed(pg_spec, autocommit=False)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            ledger = afs.fetch_ledger(cur)
+        conn.rollback()
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    entries, blockers = _evaluate_plan(ordered, ledger)
+    # In strict read-only `plan` (SPEC §5 #4), ANY prior `running` or `failed` stops plan!
+    for e in entries:
+        if e["ledger_status"] in ("running", "failed"):
+            blockers.append(f"prior_unfinished_migration:{e['filename']}:status={e['ledger_status']}")
+
+    pending_additive = [e["filename"] for e in entries if e["plan_action"] in ("pending_apply", "pending_retry_failed_new_sha") and e["kind"] == "additive"]
+    pending_destructive = [e["filename"] for e in entries if e["plan_action"] == "pending_destructive"]
+
+    return {
+        "command": "plan",
+        "status": "PLAN_OK" if not blockers else "PLAN_BLOCKED",
+        "ledger_table": f"{afs.LEDGER_SCHEMA}.{afs.LEDGER_TABLE}",
+        "total_files": len(entries),
+        "pending_additive": pending_additive,
+        "pending_destructive": pending_destructive,
+        "blockers": blockers,
+        "files": entries,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: `apply` (Additive Migrations, SPEC §5 & §6)
+# ---------------------------------------------------------------------------
+def _execute_tx_on_file(
+    conn: Any,
+    mf: MigrationFile,
+    *,
+    pg_spec: fpc.PgConnSpec,
+    git_sha: str | None,
+    run_id: str | None,
+    lock_timeout_ms: int,
+    statement_timeout_ms: int,
+    idle_tx_timeout_ms: int,
+    max_lock_attempts: int,
+    lock_retry_backoff_sec: float,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Execute one `tx=on` migration in a single transaction with lock_timeout retry."""
+    sql_text = mf.abs_path.read_text(encoding="utf-8")
+    t0 = time.monotonic()
+    started_iso = afs.utc_now_iso()
+    attempts = 0
+    conn.autocommit = False
+
+    while attempts < max(1, max_lock_attempts):
+        attempts += 1
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'")
+                cur.execute(f"SET LOCAL statement_timeout = '{int(statement_timeout_ms)}ms'")
+                cur.execute(f"SET LOCAL idle_in_transaction_session_timeout = '{int(idle_tx_timeout_ms)}ms'")
+                cur.execute(sql_text)
+                finished_iso = afs.utc_now_iso()
+                afs.upsert_ledger_row(
+                    cur,
+                    filename=mf.ledger_key,
+                    sha256=mf.sha256,
+                    applied_at=finished_iso,
+                    status="applied",
+                    kind=mf.header.kind,
+                    git_sha=git_sha,
+                    run_id=run_id,
+                    started_at=started_iso,
+                    finished_at=finished_iso,
+                    error_code=None,
+                )
+            conn.commit()
+            return {
+                "filename": mf.ledger_key,
+                "kind": mf.header.kind,
+                "tx": mf.header.tx,
+                "sha256": mf.sha256,
+                "status": "applied",
+                "attempts": attempts,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate == "55P03":
+                if attempts < max_lock_attempts:
+                    sleep_fn(max(0.0, float(lock_retry_backoff_sec)))
+                    continue
+                raise PgMigrateError(
+                    "lock_timeout_55P03",
+                    f"lock_timeout_55P03: {mf.ledger_key} failed after {attempts} attempts (0 partial changes left)",
+                    exit_code=EXIT_ERROR,
+                ) from None
+
+            # Non-lock SQL error: rollback already restored DDL cleanly; record `failed` in ledger for audit & SHA-change fix!
+            err_code = f"pg_{sqlstate}" if sqlstate else type(exc).__name__
+            safe_err = fpc.format_safe_pg_error(exc, dsn=pg_spec.dsn, secrets=pg_spec.secrets)
+            try:
+                finished_iso = afs.utc_now_iso()
+                with conn.cursor() as cur:
+                    afs.upsert_ledger_row(
+                        cur,
+                        filename=mf.ledger_key,
+                        sha256=mf.sha256,
+                        applied_at=finished_iso,
+                        status="failed",
+                        kind=mf.header.kind,
+                        git_sha=git_sha,
+                        run_id=run_id,
+                        started_at=started_iso,
+                        finished_at=finished_iso,
+                        error_code=err_code,
+                    )
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise PgMigrateError(
+                err_code,
+                f"Migration failed on {mf.ledger_key} ({safe_err})",
+                exit_code=EXIT_ERROR,
+            ) from None
+
+    raise AssertionError("unreachable")
+
+
+def _execute_tx_off_file(
+    conn: Any,
+    mf: MigrationFile,
+    *,
+    pg_spec: fpc.PgConnSpec,
+    prior_status: str | None,
+    git_sha: str | None,
+    run_id: str | None,
+    statement_timeout_ms: int,
+    lock_timeout_ms: int,
+) -> dict[str, Any]:
+    """Execute one `tx=off` single-statement CONCURRENTLY migration with invalid-index recovery."""
+    if mf.classification.tx_off_target is None:
+        raise PgMigrateError(
+            "tx_off_disallowed_statement",
+            f"REFUSED: {mf.ledger_key} has invalid tx=off statement",
+            exit_code=EXIT_REFUSED,
+        )
+    op_type, target_schema, target_obj = mf.classification.tx_off_target
+    sql_text = mf.abs_path.read_text(encoding="utf-8")
+    t0 = time.monotonic()
+    started_iso = afs.utc_now_iso()
+    conn.autocommit = True
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SET statement_timeout = '{int(statement_timeout_ms)}ms'")
+            cur.execute(f"SET lock_timeout = '{int(lock_timeout_ms)}ms'")
+
+            # Pre-execution index check for CREATE INDEX CONCURRENTLY (SPEC §6)
+            if op_type == "create_index_concurrently":
+                drop_outcome = _maybe_drop_invalid_index_for_retry(cur, target_schema, target_obj)
+                if drop_outcome == "valid_exists_refused":
+                    if prior_status == "running":
+                        # Runner died AFTER PG finished building a valid index, BEFORE marking applied!
+                        finished_iso = afs.utc_now_iso()
+                        afs.upsert_ledger_row(
+                            cur,
+                            filename=mf.ledger_key,
+                            sha256=mf.sha256,
+                            applied_at=finished_iso,
+                            status="applied",
+                            kind=mf.header.kind,
+                            git_sha=git_sha,
+                            run_id=run_id,
+                            started_at=started_iso,
+                            finished_at=finished_iso,
+                            error_code=None,
+                        )
+                        return {
+                            "filename": mf.ledger_key,
+                            "kind": mf.header.kind,
+                            "tx": mf.header.tx,
+                            "sha256": mf.sha256,
+                            "status": "applied",
+                            "recovered_valid_index": True,
+                            "elapsed_sec": round(time.monotonic() - t0, 3),
+                        }
+                    # NEVER drop an existing valid index!
+                    raise PgMigrateError(
+                        "valid_index_already_exists_refused_drop",
+                        f"REFUSED: valid index {target_schema}.{target_obj} already exists (indisvalid=true); will NEVER drop a valid index",
+                        exit_code=EXIT_REFUSED,
+                    )
+
+            # 1. Record status='running' & commit immediately (autocommit=True)
+            afs.upsert_ledger_row(
+                cur,
+                filename=mf.ledger_key,
+                sha256=mf.sha256,
+                applied_at=started_iso,
+                status="running",
+                kind=mf.header.kind,
+                git_sha=git_sha,
+                run_id=run_id,
+                started_at=started_iso,
+                finished_at=None,
+                error_code=None,
+            )
+
+            # 2. Run CONCURRENTLY statement outside any transaction block
+            try:
+                cur.execute(sql_text)
+            except Exception as exc:
+                sqlstate = getattr(exc, "sqlstate", None)
+                err_code = f"pg_{sqlstate}" if sqlstate else type(exc).__name__
+                safe_err = fpc.format_safe_pg_error(exc, dsn=pg_spec.dsn, secrets=pg_spec.secrets)
+                finished_iso = afs.utc_now_iso()
+                afs.upsert_ledger_row(
+                    cur,
+                    filename=mf.ledger_key,
+                    sha256=mf.sha256,
+                    applied_at=finished_iso,
+                    status="failed",
+                    kind=mf.header.kind,
+                    git_sha=git_sha,
+                    run_id=run_id,
+                    started_at=started_iso,
+                    finished_at=finished_iso,
+                    error_code=err_code,
+                )
+                raise PgMigrateError(
+                    err_code,
+                    f"tx=off migration failed on {mf.ledger_key} ({safe_err})",
+                    exit_code=EXIT_ERROR,
+                ) from None
+
+            # 3. Verify pg_index.indisvalid before marking applied
+            if op_type in ("create_index_concurrently", "reindex_index_concurrently"):
+                idx_info = _query_index_status(cur, target_schema, target_obj)
+                if not idx_info["exists"] or not idx_info["indisvalid"]:
+                    finished_iso = afs.utc_now_iso()
+                    afs.upsert_ledger_row(
+                        cur,
+                        filename=mf.ledger_key,
+                        sha256=mf.sha256,
+                        applied_at=finished_iso,
+                        status="failed",
+                        kind=mf.header.kind,
+                        git_sha=git_sha,
+                        run_id=run_id,
+                        started_at=started_iso,
+                        finished_at=finished_iso,
+                        error_code="index_invalid_after_concurrent_op",
+                    )
+                    raise PgMigrateError(
+                        "index_invalid_after_concurrent_op",
+                        f"Index {target_schema}.{target_obj} is missing or invalid after {op_type}",
+                        exit_code=EXIT_ERROR,
+                    )
+            elif op_type == "drop_index_concurrently":
+                idx_info = _query_index_status(cur, target_schema, target_obj)
+                if idx_info["exists"]:
+                    finished_iso = afs.utc_now_iso()
+                    afs.upsert_ledger_row(
+                        cur,
+                        filename=mf.ledger_key,
+                        sha256=mf.sha256,
+                        applied_at=finished_iso,
+                        status="failed",
+                        kind=mf.header.kind,
+                        git_sha=git_sha,
+                        run_id=run_id,
+                        started_at=started_iso,
+                        finished_at=finished_iso,
+                        error_code="index_still_exists_after_drop",
+                    )
+                    raise PgMigrateError(
+                        "index_still_exists_after_drop",
+                        f"Index {target_schema}.{target_obj} still exists after DROP INDEX CONCURRENTLY",
+                        exit_code=EXIT_ERROR,
+                    )
+
+            # 4. Mark applied
+            finished_iso = afs.utc_now_iso()
+            afs.upsert_ledger_row(
+                cur,
+                filename=mf.ledger_key,
+                sha256=mf.sha256,
+                applied_at=finished_iso,
+                status="applied",
+                kind=mf.header.kind,
+                git_sha=git_sha,
+                run_id=run_id,
+                started_at=started_iso,
+                finished_at=finished_iso,
+                error_code=None,
+            )
+            return {
+                "filename": mf.ledger_key,
+                "kind": mf.header.kind,
+                "tx": mf.header.tx,
+                "sha256": mf.sha256,
+                "status": "applied",
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+    finally:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("RESET statement_timeout")
+                cur.execute("RESET lock_timeout")
+        except Exception:
+            pass
+
+
+def cmd_apply(
+    pg_spec: fpc.PgConnSpec,
+    *,
+    repo_root: Path,
+    migrations_dir: Path | None = None,
+    git_sha: str | None = None,
+    run_id: str | None = None,
+    set_role: str | None = None,
+    verify_owner: str | None = None,
+    allow_outside_window: bool = False,
+    now_utc: dt.datetime | None = None,
+    advisory_wait_sec: float = DEFAULT_ADVISORY_WAIT_SEC,
+    advisory_poll_sec: float = DEFAULT_ADVISORY_POLL_SEC,
+    lock_timeout_ms: int = DEFAULT_TX_ON_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = DEFAULT_TX_ON_STATEMENT_TIMEOUT_MS,
+    idle_tx_timeout_ms: int = DEFAULT_TX_ON_IDLE_TX_TIMEOUT_MS,
+    max_lock_attempts: int = DEFAULT_LOCK_MAX_ATTEMPTS,
+    lock_retry_backoff_sec: float = DEFAULT_LOCK_RETRY_BACKOFF_SEC,
+    tx_off_statement_timeout_ms: int = DEFAULT_TX_OFF_STATEMENT_TIMEOUT_MS,
+    tx_off_lock_timeout_ms: int = DEFAULT_TX_OFF_LOCK_TIMEOUT_MS,
+    recover_failed: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Apply pending additive migrations safely under session advisory lock & window guard."""
+    win_ok, win_info = check_migrate_window(now_utc)
+    if not win_ok and not allow_outside_window:
+        raise PgMigrateError(
+            "outside_pg_migrate_window",
+            f"outside_pg_migrate_window: current Taipei time {win_info['taipei_time']} is outside weekday 15:05-21:30 window",
+            exit_code=EXIT_REFUSED,
+        )
+
+    ordered, static_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
+    if static_errors:
+        raise PgMigrateError(
+            "static_check_failed",
+            f"Static migration validation failed: {'; '.join(static_errors)}",
+            exit_code=EXIT_REFUSED,
+        )
+
+    conn = _open_conn_fail_closed(pg_spec, autocommit=True)
+    lock_acquired = False
+    applied_results: list[dict[str, Any]] = []
+    skipped_files: list[str] = []
+    destructive_pending: list[str] = []
+
+    try:
+        _apply_session_role(conn, set_role)
+        _acquire_advisory_lock(
+            conn,
+            wait_sec=advisory_wait_sec,
+            poll_sec=advisory_poll_sec,
+            sleep_fn=sleep_fn,
+        )
+        lock_acquired = True
+
+        with conn.cursor() as cur:
+            afs.ensure_ledger_table(cur)
+            ledger = afs.fetch_ledger(cur)
+
+        entries, hard_blockers = _evaluate_plan(ordered, ledger)
+        if hard_blockers:
+            raise PgMigrateError(
+                "plan_blocked",
+                f"REFUSED: plan blocked by integrity violation(s): {'; '.join(hard_blockers)}",
+                exit_code=EXIT_REFUSED,
+            )
+
+        by_key = {mf.ledger_key: mf for mf in ordered}
+        unapplied_destructive_short: set[str] = set()
+
+        for e in entries:
+            mf = by_key[e["filename"]]
+            action = e["plan_action"]
+            prior_status = e["ledger_status"]
+
+            if action == "up_to_date":
+                skipped_files.append(mf.ledger_key)
+                continue
+
+            if mf.header.kind == "destructive":
+                destructive_pending.append(mf.ledger_key)
+                unapplied_destructive_short.add(mf.short_key)
+                continue
+
+            # Additive file cannot run if it explicitly depends on an unapplied destructive file
+            blocked_deps = [d for d in mf.header.after if d in unapplied_destructive_short]
+            if blocked_deps:
+                raise PgMigrateError(
+                    "additive_depends_on_unapplied_destructive",
+                    f"REFUSED: additive {mf.ledger_key} depends on unapplied destructive migration(s): {blocked_deps}",
+                    exit_code=EXIT_REFUSED,
+                )
+
+            # Check prior running/failed rules
+            if action == "blocked_failed_same_sha":
+                # tx=off failed allows automatic invalid-index recovery; tx=on with unchanged sha requires --recover or a new sha!
+                if mf.header.tx != "off" and not recover_failed:
+                    raise PgMigrateError(
+                        "prior_failed_same_sha",
+                        f"REFUSED: {mf.ledger_key} previously failed with the same SHA-256; push a fix PR (new SHA) or pass --recover",
+                        exit_code=EXIT_REFUSED,
+                    )
+            elif action == "blocked_prior_running":
+                # tx=off left running recovers via indisvalid inspection; tx=on left running is abnormal and requires --recover
+                if mf.header.tx != "off" and not recover_failed:
+                    raise PgMigrateError(
+                        "prior_running_tx_on",
+                        f"REFUSED: {mf.ledger_key} is still marked status='running' in ledger",
+                        exit_code=EXIT_REFUSED,
+                    )
+
+            if mf.header.tx == "on":
+                res = _execute_tx_on_file(
+                    conn,
+                    mf,
+                    pg_spec=pg_spec,
+                    git_sha=git_sha,
+                    run_id=run_id,
+                    lock_timeout_ms=lock_timeout_ms,
+                    statement_timeout_ms=statement_timeout_ms,
+                    idle_tx_timeout_ms=idle_tx_timeout_ms,
+                    max_lock_attempts=max_lock_attempts,
+                    lock_retry_backoff_sec=lock_retry_backoff_sec,
+                    sleep_fn=sleep_fn,
+                )
+            else:
+                res = _execute_tx_off_file(
+                    conn,
+                    mf,
+                    pg_spec=pg_spec,
+                    prior_status=prior_status,
+                    git_sha=git_sha,
+                    run_id=run_id,
+                    statement_timeout_ms=tx_off_statement_timeout_ms,
+                    lock_timeout_ms=tx_off_lock_timeout_ms,
+                )
+            applied_results.append(res)
+
+        # Post-apply readback: 0 invalid indexes + optional owner/privilege verification (SPEC §4 & §5 #8)
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            invalid_indexes = afs.query_invalid_indexes(cur)
+            if invalid_indexes:
+                raise PgMigrateError(
+                    "invalid_indexes_nonzero",
+                    f"Post-apply readback detected invalid index(es): {invalid_indexes}",
+                    exit_code=EXIT_ERROR,
+                )
+            owner_check: dict[str, Any] | None = None
+            target_owner = verify_owner or (set_role if set_role == "sv_owner" else None)
+            if target_owner:
+                owner_check, priv_failures = verify_owner_and_runtime_privileges(cur, expected_owner=target_owner)
+                if priv_failures:
+                    raise PgMigrateError(
+                        "owner_privilege_check_failed",
+                        f"Post-apply ownership/privilege check failed: {'; '.join(priv_failures)}",
+                        exit_code=EXIT_ERROR,
+                    )
+
+        overall_status = "destructive_pending" if destructive_pending else "APPLY_OK"
+        return {
+            "command": "apply",
+            "status": overall_status,
+            "window": win_info,
+            "applied_count": len(applied_results),
+            "skipped_count": len(skipped_files),
+            "destructive_pending_count": len(destructive_pending),
+            "applied": applied_results,
+            "skipped": skipped_files,
+            "destructive_pending": destructive_pending,
+            "invalid_indexes_count": 0,
+            "owner_check": owner_check,
+        }
+    finally:
+        if lock_acquired:
+            try:
+                conn.autocommit = True
+            except Exception:
+                pass
+            _release_advisory_lock(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: `apply-destructive` (Single Destructive File, SPEC §7)
+# ---------------------------------------------------------------------------
+def cmd_apply_destructive(
+    pg_spec: fpc.PgConnSpec,
+    *,
+    repo_root: Path,
+    target_file: str,
+    execute: bool,
+    confirm_destructive: bool,
+    backup_verified_at: str | None,
+    pitr_enabled: bool,
+    migrations_dir: Path | None = None,
+    retired_path: Path | None = None,
+    git_sha: str | None = None,
+    run_id: str | None = None,
+    set_role: str | None = None,
+    allow_outside_window: bool = False,
+    now_utc: dt.datetime | None = None,
+    advisory_wait_sec: float = DEFAULT_ADVISORY_WAIT_SEC,
+    advisory_poll_sec: float = DEFAULT_ADVISORY_POLL_SEC,
+    lock_timeout_ms: int = DEFAULT_TX_ON_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = DEFAULT_TX_ON_STATEMENT_TIMEOUT_MS,
+    idle_tx_timeout_ms: int = DEFAULT_TX_ON_IDLE_TX_TIMEOUT_MS,
+    max_lock_attempts: int = DEFAULT_LOCK_MAX_ATTEMPTS,
+    lock_retry_backoff_sec: float = DEFAULT_LOCK_RETRY_BACKOFF_SEC,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Execute strictly ONE destructive migration after coexistence + backup/PITR checks."""
+    if not execute or not confirm_destructive:
+        raise PgMigrateError(
+            "destructive_confirmation_required",
+            "REFUSED: apply-destructive requires both --execute and --confirm-destructive",
+            exit_code=EXIT_REFUSED,
+        )
+
+    win_ok, win_info = check_migrate_window(now_utc)
+    if not win_ok and not allow_outside_window:
+        raise PgMigrateError(
+            "outside_pg_migrate_window",
+            f"outside_pg_migrate_window: current Taipei time {win_info['taipei_time']} is outside window",
+            exit_code=EXIT_REFUSED,
+        )
+
+    # SPEC §7: 24h backup + PITR enabled required
+    if not pitr_enabled or not (backup_verified_at or "").strip():
+        raise PgMigrateError(
+            "destructive_missing_backup_precondition",
+            "REFUSED: apply-destructive requires --pitr-enabled and --backup-verified-at (<24h UTC ISO-8601)",
+            exit_code=EXIT_REFUSED,
+        )
+    try:
+        b_ts = dt.datetime.fromisoformat(backup_verified_at.strip().replace("Z", "+00:00"))
+        if b_ts.tzinfo is None:
+            b_ts = b_ts.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        raise PgMigrateError(
+            "destructive_invalid_backup_timestamp",
+            "REFUSED: --backup-verified-at must be valid ISO-8601 UTC timestamp",
+            exit_code=EXIT_REFUSED,
+        ) from None
+    now = dt.datetime.now(dt.timezone.utc) if now_utc is None else now_utc
+    age_sec = (now - b_ts).total_seconds()
+    if age_sec < -300 or age_sec > 86400:
+        raise PgMigrateError(
+            "destructive_backup_too_old",
+            "REFUSED: verified backup must be within the last 24 hours",
+            exit_code=EXIT_REFUSED,
+        )
+
+    ordered, static_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
+    if static_errors:
+        raise PgMigrateError(
+            "static_check_failed",
+            f"Static migration validation failed: {'; '.join(static_errors)}",
+            exit_code=EXIT_REFUSED,
+        )
+
+    norm_target = target_file.strip().replace("\\", "/")
+    if norm_target.startswith("scripts/cloudsql/"):
+        norm_target = norm_target[len("scripts/cloudsql/") :]
+    if not norm_target.startswith("pg_migrations/"):
+        norm_target = f"pg_migrations/{norm_target}"
+
+    mf = next((m for m in ordered if m.ledger_key == norm_target), None)
+    if mf is None:
+        raise PgMigrateError(
+            "destructive_file_not_found",
+            f"REFUSED: migration file {norm_target!r} not found",
+            exit_code=EXIT_REFUSED,
+        )
+    if mf.header.kind != "destructive":
+        raise PgMigrateError(
+            "not_a_destructive_migration",
+            f"REFUSED: {mf.ledger_key} is kind={mf.header.kind!r}, use `apply` instead",
+            exit_code=EXIT_REFUSED,
+        )
+
+    # SPEC §7: During coexistence (domain not in retired_domains.json), NO destructive PG migrations!
+    if mf.domain in D1_PAIRED_DOMAINS:
+        ret_path = (repo_root / "scripts" / "d1" / "retired_domains.json") if retired_path is None else retired_path
+        retired = d1_migrations.load_retired_domains(ret_path)
+        if mf.domain not in retired:
+            raise PgMigrateError(
+                "destructive_blocked_during_coexistence",
+                f"REFUSED: domain {mf.domain!r} is NOT in scripts/d1/retired_domains.json (destructive blocked during coexistence)",
+                exit_code=EXIT_REFUSED,
+            )
+
+    conn = _open_conn_fail_closed(pg_spec, autocommit=True)
+    lock_acquired = False
+    try:
+        _apply_session_role(conn, set_role)
+        _acquire_advisory_lock(conn, wait_sec=advisory_wait_sec, poll_sec=advisory_poll_sec, sleep_fn=sleep_fn)
+        lock_acquired = True
+        with conn.cursor() as cur:
+            afs.ensure_ledger_table(cur)
+            ledger = afs.fetch_ledger(cur)
+        prev = ledger.get(mf.ledger_key)
+        if prev is not None and prev.get("status") in ("applied", "baseline"):
+            if prev.get("sha256") != mf.sha256:
+                raise PgMigrateError("sha_mismatch_applied", f"REFUSED: {mf.ledger_key} SHA changed after apply", exit_code=EXIT_REFUSED)
+            return {
+                "command": "apply-destructive",
+                "status": "ALREADY_APPLIED",
+                "filename": mf.ledger_key,
+            }
+        res = _execute_tx_on_file(
+            conn,
+            mf,
+            pg_spec=pg_spec,
+            git_sha=git_sha,
+            run_id=run_id,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+            idle_tx_timeout_ms=idle_tx_timeout_ms,
+            max_lock_attempts=max_lock_attempts,
+            lock_retry_backoff_sec=lock_retry_backoff_sec,
+            sleep_fn=sleep_fn,
+        )
+        return {
+            "command": "apply-destructive",
+            "status": "APPLY_DESTRUCTIVE_OK",
+            "result": res,
+        }
+    finally:
+        if lock_acquired:
+            try:
+                conn.autocommit = True
+            except Exception:
+                pass
+            _release_advisory_lock(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: `baseline` (SPEC §3 #7)
+# ---------------------------------------------------------------------------
+def _verify_catalog_diff_zero(
+    conn: Any,
+    *,
+    catalog_diff_reports: Sequence[Path] | None = None,
+    logical_dir: Path | None = None,
+    exclusions_path: Path | None = None,
+    domains: Sequence[str] = D1_PAIRED_DOMAINS,
+) -> dict[str, Any]:
+    """Verify `pg_catalog_diff` == 0 across target domains (from JSON reports OR live catalog diff)."""
+    checked: dict[str, int] = {}
+
+    if catalog_diff_reports:
+        for rp in catalog_diff_reports:
+            if not rp.is_file():
+                raise PgMigrateError(
+                    "baseline_missing_catalog_diff_report",
+                    f"REFUSED: catalog diff report not found: {rp}",
+                    exit_code=EXIT_REFUSED,
+                )
+            doc = json.loads(rp.read_text(encoding="utf-8"))
+            dom = str(doc.get("domain") or rp.stem)
+            diff_count = doc.get("diff_count")
+            if not isinstance(diff_count, int):
+                raise PgMigrateError(
+                    "baseline_invalid_catalog_diff_report",
+                    f"REFUSED: catalog diff report {rp} missing integer diff_count",
+                    exit_code=EXIT_REFUSED,
+                )
+            checked[dom] = diff_count
+            if diff_count != 0:
+                raise PgMigrateError(
+                    "baseline_refused_catalog_diff_nonzero",
+                    f"REFUSED: pg_catalog_diff for domain {dom!r} reported diff_count={diff_count} (must be 0)",
+                    exit_code=EXIT_REFUSED,
+                )
+        return {"mode": "reports", "domains_checked": checked}
+
+    if logical_dir is not None:
+        import build_pg_ddl as bpd
+        import pg_catalog_diff as pcd
+
+        excl = bpd.load_exclusions(exclusions_path)
+        found_any = False
+        for dom in domains:
+            lpath = logical_dir / f"{dom}.logical.json"
+            if not lpath.is_file():
+                lpath = logical_dir / f"{dom}.json"
+            if not lpath.is_file():
+                continue
+            found_any = True
+            logical = json.loads(lpath.read_text(encoding="utf-8"))
+            pg_cat = pcd.inspect_pg_domain_catalog(conn, dom)
+            report = pcd.diff_pg_catalog_against_logical(pg_cat, logical, exclusions=excl)
+            dc = int(report["diff_count"])
+            checked[dom] = dc
+            if dc != 0:
+                raise PgMigrateError(
+                    "baseline_refused_catalog_diff_nonzero",
+                    f"REFUSED: live pg_catalog_diff for domain {dom!r} reported diff_count={dc} (must be 0)",
+                    exit_code=EXIT_REFUSED,
+                )
+        if not found_any:
+            raise PgMigrateError(
+                "baseline_no_logical_schemas_found",
+                f"REFUSED: no domain logical schema JSON files found under {logical_dir}",
+                exit_code=EXIT_REFUSED,
+            )
+        return {"mode": "live_catalog_diff", "domains_checked": checked}
+
+    raise PgMigrateError(
+        "baseline_requires_catalog_diff_verification",
+        "REFUSED: baseline requires --catalog-diff-report <json> or --logical-dir <dir> proving pg_catalog_diff == 0",
+        exit_code=EXIT_REFUSED,
+    )
+
+
+def cmd_baseline(
+    pg_spec: fpc.PgConnSpec,
+    *,
+    repo_root: Path,
+    commit_sha: str,
+    migrations_dir: Path | None = None,
+    catalog_diff_reports: Sequence[Path] | None = None,
+    logical_dir: Path | None = None,
+    exclusions_path: Path | None = None,
+    run_id: str | None = None,
+    set_role: str | None = None,
+    advisory_wait_sec: float = DEFAULT_ADVISORY_WAIT_SEC,
+) -> dict[str, Any]:
+    """Mark all migrations at `--commit <sha>` as `status='baseline'` iff pg_catalog_diff == 0."""
+    sha_clean = (commit_sha or "").strip().lower()
+    if not _SHA_HEX_RE.fullmatch(sha_clean):
+        raise PgMigrateError(
+            "baseline_invalid_commit_sha",
+            f"REFUSED: --commit must be a 7-40 hex git SHA, got {commit_sha!r}",
+            exit_code=EXIT_REFUSED,
+        )
+
+    ordered, static_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
+    if static_errors:
+        raise PgMigrateError(
+            "static_check_failed",
+            f"Static migration validation failed: {'; '.join(static_errors)}",
+            exit_code=EXIT_REFUSED,
+        )
+
+    conn = _open_conn_fail_closed(pg_spec, autocommit=True)
+    lock_acquired = False
+    try:
+        _apply_session_role(conn, set_role)
+        _acquire_advisory_lock(conn, wait_sec=advisory_wait_sec)
+        lock_acquired = True
+
+        diff_info = _verify_catalog_diff_zero(
+            conn,
+            catalog_diff_reports=catalog_diff_reports,
+            logical_dir=logical_dir,
+            exclusions_path=exclusions_path,
+        )
+
+        now_iso = afs.utc_now_iso()
+        recorded: list[str] = []
+        conn.autocommit = False
+        try:
+            with conn.cursor() as cur:
+                afs.ensure_ledger_table(cur)
+                existing = afs.fetch_ledger(cur)
+                for mf in ordered:
+                    prev = existing.get(mf.ledger_key)
+                    if prev is not None and prev.get("status") in ("applied", "baseline"):
+                        if prev.get("sha256") != mf.sha256:
+                            raise PgMigrateError(
+                                "sha_mismatch_applied",
+                                f"REFUSED: {mf.ledger_key} already recorded with different SHA-256",
+                                exit_code=EXIT_REFUSED,
+                            )
+                        continue
+                    afs.upsert_ledger_row(
+                        cur,
+                        filename=mf.ledger_key,
+                        sha256=mf.sha256,
+                        applied_at=now_iso,
+                        status="baseline",
+                        kind=mf.header.kind,
+                        git_sha=sha_clean,
+                        run_id=run_id,
+                        started_at=now_iso,
+                        finished_at=now_iso,
+                        error_code=None,
+                    )
+                    recorded.append(mf.ledger_key)
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+        return {
+            "command": "baseline",
+            "status": "BASELINE_OK",
+            "commit": sha_clean,
+            "catalog_diff": diff_info,
+            "recorded_count": len(recorded),
+            "recorded": recorded,
+        }
+    finally:
+        if lock_acquired:
+            try:
+                conn.autocommit = True
+            except Exception:
+                pass
+            _release_advisory_lock(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Safe Markdown Summary (SPEC §5 #8: filename, status, seconds ONLY)
+# ---------------------------------------------------------------------------
+def render_safe_summary(result: dict[str, Any]) -> str:
+    """Render concise Markdown summary with ONLY filename, kind, status, and elapsed seconds."""
+    cmd = str(result.get("command") or "pg_migrate")
+    status = str(result.get("status") or "UNKNOWN")
+    lines = [f"### pg_migrate `{cmd}` — `{status}`", ""]
+    rows = result.get("applied") or result.get("files") or []
+    if rows:
+        lines.append("| File | Kind | Status | Seconds |")
+        lines.append("|---|---|---|---|")
+        for r in rows:
+            fname = str(r.get("filename", ""))
+            kind = str(r.get("kind", ""))
+            st = str(r.get("status") or r.get("plan_action") or "")
+            sec = r.get("elapsed_sec")
+            sec_s = f"{sec:.3f}" if isinstance(sec, (int, float)) else "-"
+            lines.append(f"| `{fname}` | `{kind}` | `{st}` | {sec_s} |")
+    if result.get("destructive_pending"):
+        lines.append("")
+        lines.append(f"Pending destructive migrations (not applied): {len(result['destructive_pending'])}")
+        for df in result["destructive_pending"]:
+            lines.append(f"- `{df}`")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI Wiring
+# ---------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Card #74: Cloud SQL PG16 migration engine, static classifier & 7-domain pairing CLI."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def _add_common(p: argparse.ArgumentParser) -> None:
+        fpc.add_formal_target_args(p)
+        p.add_argument("--cd-iam-user", default=None, help="CD IAM database user (connects via 127.0.0.1 proxy).")
+        p.add_argument("--cd-db", default=fpc.FORMAL_DB_ALLOWLIST, help="CD IAM database name.")
+        p.add_argument("--cd-proxy-port", type=int, default=5432, help="Local cloud-sql-proxy TCP port for CD IAM.")
+        p.add_argument("--set-role", default=None, help="Optional PostgreSQL role to SET ROLE (e.g. sv_owner).")
+        p.add_argument("--repo-root", type=Path, default=DEFAULT_REPO_ROOT, help=argparse.SUPPRESS)
+        p.add_argument("--migrations-dir", type=Path, default=None, help=argparse.SUPPRESS)
+        p.add_argument("--out", type=Path, default=None, help="Optional JSON receipt output path.")
+        p.add_argument("--summary-out", type=Path, default=None, help="Optional Markdown job summary path.")
+
+    p_ci = sub.add_parser("check-ci", help="Run offline static classifier, header, DAG & 7-domain pairing checks.")
+    p_ci.add_argument("--repo-root", type=Path, default=DEFAULT_REPO_ROOT, help=argparse.SUPPRESS)
+    p_ci.add_argument("--migrations-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    p_ci.add_argument("--exempt-path", type=Path, default=None, help=argparse.SUPPRESS)
+    p_ci.add_argument("--retired-path", type=Path, default=None, help=argparse.SUPPRESS)
+    p_ci.add_argument("--base-ref", default=None, help="Git base ref to detect changed PR files for mixed-kind ban.")
+    p_ci.add_argument("--changed-file", action="append", default=None, help="Explicit changed file path (repeatable).")
+    p_ci.add_argument("--out", type=Path, default=None, help="Optional JSON receipt output path.")
+
+    p_plan = sub.add_parser("plan", help="Read-only migration plan against live sv_mirror.applied_sql_v1.")
+    _add_common(p_plan)
+
+    p_apply = sub.add_parser("apply", help="Apply pending additive PG migrations under advisory lock.")
+    _add_common(p_apply)
+    p_apply.add_argument("--git-sha", default=None, help="Git commit SHA recorded in ledger.")
+    p_apply.add_argument("--run-id", default=None, help="CI/CD run identifier recorded in ledger.")
+    p_apply.add_argument("--verify-owner", default=None, help="Verify schema tables owned by role (e.g. sv_owner).")
+    p_apply.add_argument("--allow-outside-window", action="store_true", help="Manual emergency override (Wei go required).")
+    p_apply.add_argument("--recover", action="store_true", help="Allow retry of a prior failed/running tx=on file.")
+    p_apply.add_argument("--advisory-wait-sec", type=float, default=DEFAULT_ADVISORY_WAIT_SEC)
+    p_apply.add_argument("--advisory-poll-sec", type=float, default=DEFAULT_ADVISORY_POLL_SEC)
+    p_apply.add_argument("--lock-timeout-ms", type=int, default=DEFAULT_TX_ON_LOCK_TIMEOUT_MS)
+    p_apply.add_argument("--statement-timeout-ms", type=int, default=DEFAULT_TX_ON_STATEMENT_TIMEOUT_MS)
+    p_apply.add_argument("--idle-tx-timeout-ms", type=int, default=DEFAULT_TX_ON_IDLE_TX_TIMEOUT_MS)
+    p_apply.add_argument("--max-lock-attempts", type=int, default=DEFAULT_LOCK_MAX_ATTEMPTS)
+    p_apply.add_argument("--lock-retry-backoff-sec", type=float, default=DEFAULT_LOCK_RETRY_BACKOFF_SEC)
+    p_apply.add_argument("--tx-off-statement-timeout-ms", type=int, default=DEFAULT_TX_OFF_STATEMENT_TIMEOUT_MS)
+    p_apply.add_argument("--tx-off-lock-timeout-ms", type=int, default=DEFAULT_TX_OFF_LOCK_TIMEOUT_MS)
+
+    p_dest = sub.add_parser("apply-destructive", help="Apply a single destructive migration with manual approval guards.")
+    _add_common(p_dest)
+    p_dest.add_argument("--file", required=True, help="Single destructive migration file path.")
+    p_dest.add_argument("--execute", action="store_true", required=False)
+    p_dest.add_argument("--confirm-destructive", action="store_true", required=False)
+    p_dest.add_argument("--backup-verified-at", default=None, help="ISO-8601 UTC timestamp of latest backup (<24h).")
+    p_dest.add_argument("--pitr-enabled", action="store_true", help="Assert PITR is verified enabled.")
+    p_dest.add_argument("--retired-path", type=Path, default=None, help=argparse.SUPPRESS)
+    p_dest.add_argument("--git-sha", default=None)
+    p_dest.add_argument("--run-id", default=None)
+    p_dest.add_argument("--allow-outside-window", action="store_true")
+    p_dest.add_argument("--advisory-wait-sec", type=float, default=DEFAULT_ADVISORY_WAIT_SEC)
+
+    p_base = sub.add_parser("baseline", help="Mark migrations at --commit as status='baseline' (requires 0 catalog diffs).")
+    _add_common(p_base)
+    p_base.add_argument("--commit", required=True, help="Git commit SHA captured in baseline import.")
+    p_base.add_argument("--catalog-diff-report", type=Path, action="append", default=None)
+    p_base.add_argument("--logical-dir", type=Path, default=None)
+    p_base.add_argument("--exclusions", type=Path, default=None)
+    p_base.add_argument("--run-id", default=None)
+    p_base.add_argument("--advisory-wait-sec", type=float, default=DEFAULT_ADVISORY_WAIT_SEC)
+
+    return parser
+
+
+def _resolve_target_and_secrets(args: argparse.Namespace) -> tuple[fpc.PgConnSpec, str, list[str]]:
+    secrets: list[str] = []
+    cd_user = getattr(args, "cd_iam_user", None)
+    if cd_user:
+        if fpc.has_any_formal_flag(args):
+            raise PgMigrateError(
+                "invalid_connection_args",
+                "REFUSED: cannot combine --cd-iam-user with --formal-target flags",
+                exit_code=EXIT_REFUSED,
+            )
+        pg_spec = fpc.build_cd_iam_conn_spec(
+            user=cd_user,
+            dbname=args.cd_db,
+            proxy_port=args.cd_proxy_port,
+        )
+        secrets.extend(pg_spec.secrets)
+        return pg_spec, "", secrets
+
+    pg_spec = fpc.resolve_cli_pg_target(args, require_connection=True, require_local_test_dsn=True)
+    assert pg_spec is not None
+    dsn = pg_spec.dsn
+    secrets.extend(pg_spec.secrets)
+    if dsn:
+        secrets.extend(fpc.extract_dsn_secrets_with_user(dsn))
+    if pg_spec.connect_kwargs:
+        for k in ("user", "password", "host"):
+            v = pg_spec.connect_kwargs.get(k)
+            if isinstance(v, str) and v:
+                secrets.append(v)
+    return pg_spec, dsn, secrets
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    dsn_for_redact = ""
+    secrets: list[str] = []
+    # Pre-seed secrets from env DSN / CLI args even if resolution fails early (zero-leak invariant!)
+    for env_k in ("PG_DSN", "CLOUDSQL_TEST_PG_DSN"):
+        ev = (os.environ.get(env_k) or "").strip()
+        if ev:
+            dsn_for_redact = dsn_for_redact or ev
+            secrets.extend(fpc.extract_dsn_secrets_with_user(ev))
+    if getattr(args, "cd_iam_user", None):
+        secrets.append(str(args.cd_iam_user))
+
+    try:
+        if args.command == "check-ci":
+            result = cmd_check_ci(
+                repo_root=args.repo_root,
+                changed_files=args.changed_file,
+                base_ref=args.base_ref,
+                exempt_path=args.exempt_path,
+                retired_path=args.retired_path,
+                migrations_dir=args.migrations_dir,
+            )
+        else:
+            pg_spec, dsn_for_redact, extra_sec = _resolve_target_and_secrets(args)
+            secrets.extend(extra_sec)
+            if args.command == "plan":
+                result = cmd_plan(
+                    pg_spec,
+                    repo_root=args.repo_root,
+                    migrations_dir=args.migrations_dir,
+                )
+            elif args.command == "apply":
+                result = cmd_apply(
+                    pg_spec,
+                    repo_root=args.repo_root,
+                    migrations_dir=args.migrations_dir,
+                    git_sha=args.git_sha,
+                    run_id=args.run_id,
+                    set_role=args.set_role,
+                    verify_owner=args.verify_owner,
+                    allow_outside_window=args.allow_outside_window,
+                    advisory_wait_sec=args.advisory_wait_sec,
+                    advisory_poll_sec=args.advisory_poll_sec,
+                    lock_timeout_ms=args.lock_timeout_ms,
+                    statement_timeout_ms=args.statement_timeout_ms,
+                    idle_tx_timeout_ms=args.idle_tx_timeout_ms,
+                    max_lock_attempts=args.max_lock_attempts,
+                    lock_retry_backoff_sec=args.lock_retry_backoff_sec,
+                    tx_off_statement_timeout_ms=args.tx_off_statement_timeout_ms,
+                    tx_off_lock_timeout_ms=args.tx_off_lock_timeout_ms,
+                    recover_failed=args.recover,
+                )
+            elif args.command == "apply-destructive":
+                result = cmd_apply_destructive(
+                    pg_spec,
+                    repo_root=args.repo_root,
+                    target_file=args.file,
+                    execute=args.execute,
+                    confirm_destructive=args.confirm_destructive,
+                    backup_verified_at=args.backup_verified_at,
+                    pitr_enabled=args.pitr_enabled,
+                    migrations_dir=args.migrations_dir,
+                    retired_path=args.retired_path,
+                    git_sha=args.git_sha,
+                    run_id=args.run_id,
+                    set_role=args.set_role,
+                    allow_outside_window=args.allow_outside_window,
+                    advisory_wait_sec=args.advisory_wait_sec,
+                )
+            elif args.command == "baseline":
+                result = cmd_baseline(
+                    pg_spec,
+                    repo_root=args.repo_root,
+                    commit_sha=args.commit,
+                    migrations_dir=args.migrations_dir,
+                    catalog_diff_reports=args.catalog_diff_report,
+                    logical_dir=args.logical_dir,
+                    exclusions_path=args.exclusions,
+                    run_id=args.run_id,
+                    set_role=args.set_role,
+                    advisory_wait_sec=args.advisory_wait_sec,
+                )
+            else:  # pragma: no cover
+                raise PgMigrateError("unknown_command", f"Unknown command {args.command!r}", exit_code=EXIT_REFUSED)
+    except PgMigrateError as exc:
+        msg = fpc.sanitize_error_text(str(exc), dsn=dsn_for_redact, secrets=secrets)
+        if exc.receipt is not None:
+            redacted_fail = fpc.redact_json_obj(exc.receipt, dsn=dsn_for_redact, secrets=secrets)
+            if getattr(args, "out", None) is not None:
+                afs.atomic_write_json(args.out, redacted_fail)
+            print(json.dumps(redacted_fail, indent=2, ensure_ascii=False))
+        sys.stderr.write(f"PG_MIGRATE_FAILED [{exc.error_code}]: {msg}\n")
+        return exc.exit_code
+    except RuntimeError as exc:
+        msg = fpc.sanitize_error_text(str(exc), dsn=dsn_for_redact, secrets=secrets)
+        sys.stderr.write(f"PG_MIGRATE_FAILED: {msg}\n")
+        return EXIT_REFUSED
+    except Exception as exc:
+        msg = fpc.format_safe_pg_error(exc, dsn=dsn_for_redact, secrets=secrets)
+        sys.stderr.write(f"PG_MIGRATE_FAILED: {msg}\n")
+        return EXIT_ERROR
+
+    redacted = fpc.redact_json_obj(result, dsn=dsn_for_redact, secrets=secrets)
+    if getattr(args, "out", None) is not None:
+        afs.atomic_write_json(args.out, redacted)
+    if getattr(args, "summary_out", None) is not None:
+        summary_text = fpc.sanitize_error_text(render_safe_summary(redacted), dsn=dsn_for_redact, secrets=secrets)
+        args.summary_out.parent.mkdir(parents=True, exist_ok=True)
+        args.summary_out.write_text(summary_text, encoding="utf-8")
+    print(json.dumps(redacted, indent=2, ensure_ascii=False))
+
+    if args.command == "check-ci" and redacted.get("status") != "CHECK_CI_OK":
+        return EXIT_ERROR
+    if args.command == "plan" and redacted.get("status") != "PLAN_OK":
+        return EXIT_ERROR
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

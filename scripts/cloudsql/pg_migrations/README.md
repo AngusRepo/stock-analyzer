@@ -1,0 +1,42 @@
+# Cloud SQL PostgreSQL 16 Migrations (`pg_migrate.py`)
+
+Source SPEC: `output/pg-migrations-cd-74-20261227/SPEC.md` (Card #74).
+
+## Directory & Naming Convention
+
+- Path: `scripts/cloudsql/pg_migrations/<domain>/<NNNN>_<name>.sql`
+- Valid `<domain>` values (canonical apply order):
+  `sv_compat` → `core` → `market` → `research` → `execution` → `ops` → `paper` → `learning`
+- Within each domain, files apply in numeric prefix order (`NNNN`), honoring any explicit cross-domain dependencies via `-- pg-migrate: after=<domain>/<filename>.sql`.
+- During the D1 ↔ PG coexistence period, every new D1 migration in any of the 7 domain databases (`core`, `market`, `research`, `execution`, `ops`, `paper`, `learning`) MUST have a same-basename PG migration here (or a justified entry with a non-empty reason in `scripts/cloudsql/pg_migrations/exempt.json`). Conversely, any PG migration in a non-retired domain must have a matching D1 migration unless that domain has been added to `scripts/d1/retired_domains.json`.
+
+## Required File Headers
+
+Every `.sql` file under `scripts/cloudsql/pg_migrations/` MUST declare both header directives at the top of the file:
+
+```sql
+-- pg-migrate: kind=additive|destructive
+-- pg-migrate: tx=on|off
+```
+
+Optional dependency directive (repeatable):
+
+```sql
+-- pg-migrate: after=<domain>/<NNNN>_<name>.sql
+```
+
+CI (`scripts/cloudsql/pg_migrate.py check-ci`) fails closed if:
+1. Either required header is missing or invalid;
+2. The static classifier disagrees with `kind=` (destructive syntax includes `DROP`, `TRUNCATE`, `RENAME`, `ALTER COLUMN ... TYPE`, `SET NOT NULL`, `DELETE`, `REVOKE`, dynamic `EXECUTE`, or unparseable/unrecognized statements; `DROP INDEX CONCURRENTLY` and `DROP TRIGGER` recreated in the same file are additive);
+3. Any `UPDATE` or `DELETE` omits a `WHERE` clause (bulk backfill belongs in an independent batch job);
+4. A `tx=off` file contains != 1 statement or anything other than `CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, or `REINDEX ... CONCURRENTLY`;
+5. A single PR mixes `additive` and `destructive` migration files;
+6. Any of the 7 domains violates D1 ↔ PG pairing, or `exempt.json` contains a blank reason.
+
+## Execution & Roles
+
+- **Version table**: `sv_mirror.applied_sql_v1` (shared in-place with `scripts/cloudsql/apply_formal_sql.py`; runtime roles & `sv_cd_check` are SELECT-only).
+- **Roles**: `scripts/cloudsql/roles_cd_74.sql` defines `sv_owner` (NOLOGIN table/schema owner), `sv_cd_migrate` (CONNECTION LIMIT 2, `SET ROLE sv_owner` only), and `sv_cd_check` (CONNECTION LIMIT 2, SELECT on `sv_mirror.applied_sql_v1` only), plus `ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner`.
+- **Execution window**: Weekdays `15:05–21:30` Asia/Taipei; weekends anytime (`outside_pg_migrate_window` otherwise).
+- **Baseline**: After the formal DB import passes `pg_catalog_diff.py` with 0 diffs, M1-c runs `pg_migrate.py baseline --commit <sha>` to mark committed migrations as `baseline`.
+- **Destructive migrations**: Never applied automatically during deploy; executed one file at a time via `apply-destructive` after the domain is retired from D1 (`scripts/d1/retired_domains.json`) and backup/PITR preconditions are verified.

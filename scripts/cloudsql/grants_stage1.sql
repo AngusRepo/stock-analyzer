@@ -134,6 +134,22 @@ BEGIN
     v_owner
   );
 
+  -- 7b. Card #74 SPEC §4: When sv_owner exists, keep ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner
+  --     in sync so tables created by CD (`SET ROLE sv_owner`) are immediately usable by runtime roles.
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_owner') THEN
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA learning REVOKE ALL ON TABLES FROM PUBLIC;
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA learning REVOKE ALL ON TABLES FROM sv_controller;
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA learning GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO sv_controller;
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA learning REVOKE ALL ON SEQUENCES FROM PUBLIC;
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA learning REVOKE ALL ON SEQUENCES FROM sv_controller;
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA learning GRANT USAGE, SELECT ON SEQUENCES TO sv_controller;
+
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA sv_mirror REVOKE ALL ON TABLES FROM PUBLIC;
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA sv_mirror REVOKE ALL ON TABLES FROM sv_controller;
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA sv_mirror GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO sv_controller;
+    ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA sv_mirror GRANT USAGE, SELECT ON SEQUENCES TO sv_controller;
+  END IF;
+
   -- 8. Other domain schemas: ensure zero Stage 1 grants to sv_controller
   FOREACH v_dom IN ARRAY ARRAY['market', 'core', 'ops', 'paper', 'execution', 'research'] LOOP
     IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = v_dom) THEN

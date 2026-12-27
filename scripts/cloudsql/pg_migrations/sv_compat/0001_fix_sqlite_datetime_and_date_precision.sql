@@ -1,3 +1,5 @@
+-- pg-migrate: kind=additive
+-- pg-migrate: tx=on
 -- ============================================================================
 -- Card #962 (cloudsql-migration): Fix float64 Julian-day -1s / -1d drift in
 -- `sv_compat.sqlite_date(text)` and `sv_compat.sqlite_datetime(text, text)`.

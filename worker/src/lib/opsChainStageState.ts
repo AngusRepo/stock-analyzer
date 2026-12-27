@@ -15,6 +15,7 @@
  * Contract: audits/grafana-obs-eval-20261124/p2p3_contract.md.
  */
 import type { Bindings } from '../types'
+import { shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import {
   DAILY_READINESS_CHAIN_ID,
   DAILY_READINESS_STAGE_CATALOG,
@@ -399,7 +400,7 @@ export async function recordChainStage(input: ChainStageRecordInput, envArg?: Bi
     const env = envArg ?? opsRuntimeEnv()
     if (!env) return 'no_env'
     if (!chainStageWritesEnabled(env)) return 'disabled'
-    const db = env.OPS_DB
+    const db = shadowDatabaseForDataDomain(env, 'ops')
     if (!db) return 'no_db'
     const chain = chainDefinition(input.chainId ?? DAILY_READINESS_CHAIN_ID)
     const entry = chain && chainStage(chain.chainId, input.stageId)
@@ -473,7 +474,8 @@ export async function recordSchedulerRunChainStage(task: string, entry: Schedule
     // Cheap checks first: only a cataloged result with writes on costs the canonical read.
     const scoped = env ?? opsRuntimeEnv()
     const replay = entry.run_scope === 'historical_replay'
-    if (replay && (!chainStageWritesEnabled(scoped) || !await isCanonicalChainRun(scoped?.OPS_DB, entry.run_date, entry.run_id))) return
+    const opsDb = scoped ? shadowDatabaseForDataDomain(scoped, 'ops') : null
+    if (replay && (!chainStageWritesEnabled(scoped) || !await isCanonicalChainRun(opsDb ?? undefined, entry.run_date, entry.run_id))) return
     for (const chainId of chains) {
       await recordChainStage({ chainId, stageId: task, businessDate: entry.run_date, dateKind: 'run_date', status: status!,
         attempt: attemptFromId(entry.attempt_id), runId: entry.run_id, summary: chainStageWaitSummary(entry), error: entry.error,
@@ -561,7 +563,8 @@ async function createChainOnFirstWrite(env: Bindings, db: D1Database, chain: Cha
 export async function precreateDailyReadinessChainForDate(env: Bindings, businessDate: string): Promise<string> {
   try {
     if (!chainStageWritesEnabled(env)) return 'chain_state=disabled'
-    if (!env.OPS_DB) return 'chain_state=no_db'
+    const opsDb = shadowDatabaseForDataDomain(env, 'ops')
+    if (!opsDb) return 'chain_state=no_db'
     const { resolveTwTradingSession, nextTwTradingDate } = await import('./schedulerPolicy')
     const session = await resolveTwTradingSession(env.KV, businessDate, env)
     if (!session.trading) return `chain_state=skipped_non_trading:${session.reason}`
@@ -569,7 +572,7 @@ export async function precreateDailyReadinessChainForDate(env: Bindings, busines
     try { next = await nextTwTradingDate(env.KV, businessDate) } catch (error) {
       warn(`next trading day unresolved after ${businessDate}; T+1 deadlines left NULL`, error)
     }
-    const result = await precreateDailyReadinessChain(env.OPS_DB, { businessDate, nextTradingDate: next })
+    const result = await precreateDailyReadinessChain(opsDb, { businessDate, nextTradingDate: next })
     return `chain_state=precreated:${result.inserted} retention_deleted=${result.deletedState}+${result.deletedTransitions}`
   } catch (error) {
     warn(`pre-create failed (ignored) date=${businessDate}`, error)

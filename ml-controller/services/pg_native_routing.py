@@ -91,6 +91,14 @@ class DomainRoutingDecision:
     release_ref: str | None = None
 
 
+# `release_ref` of a decision that did not come from a KV value (key missing, or KV unreadable before cutover).
+ROUTING_DEFAULT_REF = "routing_default"
+
+
+def is_routing_default(decision: DomainRoutingDecision) -> bool:
+    return decision.release_ref == ROUTING_DEFAULT_REF
+
+
 @dataclass(frozen=True)
 class DualSql:
     """Explicit checked-in pair of D1 (SQLite) and PG-native SQL statements."""
@@ -317,10 +325,16 @@ def freeze_flow_routing(
     `services.kv_client.get(key, strict=True)`. Fails closed if any requested
     domain's config is missing, unreadable, or invalid.
     """
+    # One request / job, one decision: reuse what the enclosing scope already read from KV.
+    enclosing = _FLOW_ROUTING_CTX.get() if kv_reader is None else None
     decisions: dict[str, DomainRoutingDecision] = {}
     for raw_dom in domains:
         norm = _assert_valid_domain(raw_dom)
         if norm in decisions:
+            continue
+        frozen = enclosing.domains.get(norm) if enclosing is not None else None
+        if frozen is not None and not is_routing_default(frozen):
+            decisions[norm] = frozen
             continue
         decisions[norm] = resolve_domain_routing_from_kv(norm, kv_reader)
     return FlowRoutingContext(
@@ -431,13 +445,28 @@ def flow_routing_scope(ctx: FlowRoutingContext) -> Iterator[FlowRoutingContext]:
         _FLOW_ROUTING_CTX.reset(token)
 
 
+def bind_flow_routing(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Carry the caller's frozen routing into pool threads (a ContextVar is not inherited there)."""
+    ctx = _FLOW_ROUTING_CTX.get()
+    if ctx is None:
+        return fn
+
+    def _bound(*args: Any, **kwargs: Any) -> Any:
+        with flow_routing_scope(ctx):
+            return fn(*args, **kwargs)
+
+    return _bound
+
+
 def flow_routing_dependency(domains: Sequence[str]):
     """Build a FastAPI dependency that freezes `domains` once per request into `flow_routing_scope`."""
     frozen_domains = tuple(_assert_valid_domain(dom) for dom in domains)
 
     async def _freeze_request_routing():
         existing = _FLOW_ROUTING_CTX.get()
-        if existing is not None and all(dom in existing.domains for dom in frozen_domains):
+        if existing is not None and all(
+            dom in existing.domains and not is_routing_default(existing.domains[dom]) for dom in frozen_domains
+        ):
             yield existing
             return
         ctx = await freeze_flow_routing_async(frozen_domains)

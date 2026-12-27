@@ -6,7 +6,13 @@ main = "src/monitoring/index.ts"
 compatibility_date = "2024-09-23"
 # global_fetch_strictly_public: /v1/cicd/status reads the main Worker's /api/health on the same workers.dev subdomain
 # (without it that fetch is error 1042, same-zone Worker to Worker).
-compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+# SPEC §2.6: ignore_custom_ports + internal_writable_stream_abort_does_not_clear_queue for Hyperdrive/PG over workerd.
+compatibility_flags = [
+  "nodejs_compat",
+  "global_fetch_strictly_public",
+  "ignore_custom_ports",
+  "internal_writable_stream_abort_does_not_clear_queue",
+]
 
 # /v1/cicd/status reads its own source SHA from the version tag the deploy script sets (--tag <sha>).
 [version_metadata]

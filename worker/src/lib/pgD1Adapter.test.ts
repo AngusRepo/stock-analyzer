@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import type { Bindings } from '../types'
-import { DATA_DOMAINS, databaseForDataDomain } from './dataDomainRegistry'
+import { DATA_DOMAINS, databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import {
@@ -27,7 +27,7 @@ import {
   type PgQueryConfigLike,
   type PgRawQueryResult,
 } from './pgD1Adapter'
-import { DomainRoutingConfigError } from './pgNativeRouting'
+import { DomainRoutingConfigError, freezeFlowRouting } from './pgNativeRouting'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from '../monitoring/monitoringAuth.testSupport'
 import { createMonitoringHandler } from '../monitoring/index'
@@ -173,8 +173,8 @@ test('strict ON fails closed on missing domain routing KV key; corrupt JSON alwa
 
   await runWithDbRouting(env, 'queue', async () => {
     assert.strictEqual(databaseForDataDomain(env, 'core'), env.CORE_DB)
-    assert.throws(
-      () => databaseForDataDomain(env, 'market'),
+    await assert.rejects(
+      databaseForDataDomain(env, 'market').prepare('SELECT 1').first(),
       (err: unknown) => err instanceof DomainRoutingConfigError && err.code === 'routing_config_missing' && err.domain === 'market',
     )
   })
@@ -185,8 +185,8 @@ test('strict ON fails closed on missing domain routing KV key; corrupt JSON alwa
   await kv2.put('db:routing:v1:ops', '{not-valid-json')
   const env2 = makeBaseEnv(kv2)
   await runWithDbRouting(env2, 'fetch', async () => {
-    assert.throws(
-      () => databaseForDataDomain(env2, 'ops'),
+    await assert.rejects(
+      databaseForDataDomain(env2, 'ops').prepare('SELECT 1').first(),
       (err: unknown) => err instanceof DomainRoutingConfigError && err.code === 'routing_config_invalid_json',
     )
   })
@@ -371,6 +371,205 @@ test('dynamic template pattern normalization + paramMap remapping hook (W2 contr
 })
 
 // ─── Live PG16 Integration Tests (run against ephemeral PG16 on port 55535) ──
+
+// ─── CR r1 (PR #969): zero change before cutover, fail closed after it ───────
+
+const FAKE_DSN = ['postgres://u', 'p@127.0.0.1:5432/sv_test'].join(':')
+
+function kvFailing(values: Record<string, string>, failing: (key: string) => boolean, state = { reads: 0 }): KVNamespace {
+  return {
+    async get(key: string) {
+      state.reads += 1
+      if (failing(key)) throw new Error('kv_503')
+      return values[key] ?? null
+    },
+  } as unknown as KVNamespace
+}
+
+function countingClient(log: string[], fail?: (text: string) => Error | null) {
+  return (): PgClientLike => ({
+    async connect() { log.push('connect') },
+    async query(cfg: string | PgQueryConfigLike): Promise<PgRawQueryResult> {
+      const text = typeof cfg === 'string' ? cfg : cfg.text
+      log.push(text)
+      const err = fail?.(text)
+      if (err) throw err
+      return { rows: [{ ok: 1 }], rowCount: 1, fields: [{ name: 'ok', dataTypeID: PG_OID.INT4 }] }
+    },
+    async end() { log.push('end') },
+  })
+}
+
+test('CR r1: KV unreadable keeps D1 only while no PG marker is deployed; with a marker it fails closed', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const before = makeBaseEnv(kvFailing({}, () => true))
+  await runWithDbRouting(before, 'fetch', async () => {
+    for (const domain of DATA_DOMAINS) assert.ok(databaseForDataDomain(before, domain) === before[`${domain.toUpperCase()}_DB` as 'OPS_DB'])
+  })
+  for (const marker of [{ HYPERDRIVE: { connectionString: FAKE_DSN } }, { DB_ROUTING_STRICT: 'true' }]) {
+    resetDbRoutingScopeMissingCounts()
+    const cutover = makeBaseEnv(kvFailing({}, () => true), marker as Partial<Bindings>)
+    await runWithDbRouting(cutover, 'fetch', async () => {
+      const db = databaseForDataDomain(cutover, 'execution')
+      assert.notStrictEqual(db, cutover.EXECUTION_DB)
+      await assert.rejects(db.prepare('SELECT 1').bind(1).run(), /routing_config_unreadable:execution/)
+      await assert.rejects(db.batch([db.prepare('SELECT 1')]), /routing_config_unreadable:execution/)
+    })
+  }
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r1: one failed KV read is retried; a longer outage keeps the last PG decision, never D1', async () => {
+  resetDbRoutingScopeMissingCounts()
+  let mode: 'ok' | 'once' | 'down' = 'once'
+  let failed = false
+  const env = makeBaseEnv(kvFailing({ 'db:routing:v1:ops': '{"mode":"pg_only"}' }, (key) => {
+    if (key !== 'db:routing:v1:ops' || mode === 'ok') return false
+    if (mode === 'down') return true
+    if (failed) return false
+    failed = true
+    return true
+  }), { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
+  const read = () => runWithDbRouting(env, 'fetch', async () => databaseForDataDomain(env, 'ops') instanceof PgD1Adapter)
+  assert.equal(await read(), true)
+  assert.equal(failed, true)
+  mode = 'down'
+  assert.equal(await read(), true)
+  resetDbRoutingScopeMissingCounts()
+  await runWithDbRouting(env, 'fetch', async () => {
+    await assert.rejects(databaseForDataDomain(env, 'ops').prepare('SELECT 1').first(), /routing_config_unreadable:ops/)
+  })
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r1: an unknown strict value is strict, and unscoped lookups refresh strict at most once a minute', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const env = makeBaseEnv(kvFailing({ [DB_ROUTING_STRICT_KV_KEY]: 'enabled!' }, () => false))
+  await runWithDbRouting(env, 'fetch', async () => assert.equal(currentDbRoutingScope()?.strict, true))
+  resetDbRoutingScopeMissingCounts()
+  const state = { reads: 0 }
+  const job = makeBaseEnv(kvFailing({}, () => false, state))
+  for (let i = 0; i < 50; i += 1) {
+    assert.strictEqual(databaseForDataDomain(job, 'ops'), job.OPS_DB)
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.equal(state.reads, 1)
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r1: waitUntil work after the response still runs, and every client it opens is closed', async () => {
+  const kv = createMemoryKV()
+  await kv.put('db:routing:v1:ops', '{"mode":"pg_only"}')
+  const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
+  const registry = createStaticPgSqlRegistry([{ domain: 'ops', d1Sql: 'q', pgSql: 'SELECT 1 AS ok', direction: 'read' }])
+  const log: string[] = []
+  let background: Promise<unknown> = Promise.resolve()
+  await runWithDbRouting(env, 'fetch', async () => {
+    await databaseForDataDomain(env, 'ops').prepare('q').first()
+    background = (async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      await databaseForDataDomain(env, 'ops').prepare('q').first()
+      return databaseForDataDomain(env, 'ops').prepare('q').first()
+    })()
+  }, { clientFactory: countingClient(log), registry })
+  assert.equal(log.filter((line) => line === 'end').length, 1)
+  assert.deepEqual(await background, { ok: 1 })
+  assert.equal(log.filter((line) => line === 'connect').length, log.filter((line) => line === 'end').length)
+})
+
+test('CR r1: a finished write is not reported as failed because its id is TEXT; advisory-lock SQL never runs unlocked', async () => {
+  const kv = createMemoryKV()
+  await kv.put('db:routing:v1:ops', '{"mode":"pg_only"}')
+  const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
+  const log: string[] = []
+  const registry = createStaticPgSqlRegistry([
+    { domain: 'ops', d1Sql: 'ins ? ?', pgSql: 'INSERT INTO t(id, flag) VALUES ($1, $2) RETURNING id', direction: 'write' },
+    { domain: 'ops', d1Sql: 'locked', pgSql: 'INSERT INTO t(id) VALUES (1)', direction: 'write', locks: ['pg_advisory_xact_lock(1)'] },
+  ])
+  const seen: unknown[][] = []
+  const factory = (): PgClientLike => ({
+    async connect() {},
+    async query(cfg) {
+      if (typeof cfg !== 'string') { log.push(cfg.text); seen.push(cfg.values ?? []) }
+      return { rows: [{ id: 'uuid-1' }], rowCount: 1, fields: [{ name: 'id', dataTypeID: PG_OID.TEXT }] }
+    },
+    async end() {},
+  })
+  await runWithDbRouting(env, 'fetch', async () => {
+    const db = databaseForDataDomain(env, 'ops')
+    const result = await db.prepare('ins ? ?').bind('uuid-1', true).run()
+    assert.equal(result.meta.changes, 1)
+    assert.throws(() => result.meta.last_row_id, /pg_last_row_id_invalid/)
+    assert.deepEqual(seen, [['uuid-1', 1]])
+    assert.throws(() => db.prepare('ins ? ?').bind('x', new Date(0)), /pg_bind_unsupported_param/)
+    assert.throws(() => db.prepare('ins ? ?').bind('x', { a: 1 }), /pg_bind_unsupported_param/)
+    await assert.rejects(db.prepare('locked').run(), /pg_lock_required/)
+    assert.equal(log.length, 1)
+  }, { clientFactory: factory, registry })
+})
+
+test('CR r1: a batch whose returned value D1 cannot hold is rolled back, never committed', async () => {
+  const env = makeBaseEnv(kvFailing({ 'db:routing:v1:ops': '{"mode":"pg_only"}' }, () => false), { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
+  const log: string[] = []
+  const registry = createStaticPgSqlRegistry([
+    { domain: 'ops', d1Sql: 'w1', pgSql: 'INSERT INTO t(a) VALUES (1)', direction: 'write' },
+    { domain: 'ops', d1Sql: 'r1', pgSql: 'SELECT big FROM t', direction: 'read' },
+  ])
+  const factory = (): PgClientLike => ({
+    async connect() {},
+    async query(cfg) {
+      const text = typeof cfg === 'string' ? cfg : cfg.text
+      log.push(text)
+      return text === 'SELECT big FROM t'
+        ? { rows: [{ big: '9007199254740993' }], rowCount: 1, fields: [{ name: 'big', dataTypeID: PG_OID.INT8 }] }
+        : { rows: [], rowCount: 1, fields: [] }
+    },
+    async end() {},
+  })
+  await runWithDbRouting(env, 'fetch', async () => {
+    const db = databaseForDataDomain(env, 'ops')
+    await assert.rejects(db.batch([db.prepare('w1'), db.prepare('r1')]), /pg_bigint_unsafe_integer/)
+  }, { clientFactory: factory, registry })
+  assert.equal(log.at(-1), 'ROLLBACK')
+  assert.ok(!log.includes('COMMIT'))
+})
+
+test('CR r1: freezeFlowRouting reuses the invocation decision and its PG connection; shadow handles follow the route', async () => {
+  const values: Record<string, string> = { 'db:routing:v1:execution': '{"mode":"pg_only"}' }
+  const env = makeBaseEnv(kvFailing(values, () => false), { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
+  const log: string[] = []
+  await runWithDbRouting(env, 'fetch', async () => {
+    values['db:routing:v1:execution'] = '{"mode":"d1_only"}'
+    const flow = await freezeFlowRouting(env, ['execution'])
+    assert.equal(flow.getEngine('execution'), 'pg')
+    const pg = flow.getPgExecutor('execution')
+    assert.equal((await pg.query('SELECT 1 AS ok', [])).rowCount, 1)
+    await pg.transaction!(async (tx) => { await tx.execute('W1', []); await tx.execute('W2', []) })
+    await assert.rejects(pg.transaction!(async (tx) => { await tx.execute('BAD', []) }), (err: any) => err.code === '55P03')
+    assert.deepEqual(log, ['connect', 'SELECT 1 AS ok', 'BEGIN', 'W1', 'W2', 'COMMIT', 'BEGIN', 'BAD', 'ROLLBACK'])
+    assert.ok(shadowDatabaseForDataDomain(env, 'execution') instanceof PgD1Adapter)
+    assert.strictEqual(shadowDatabaseForDataDomain(env, 'ops'), env.OPS_DB)
+  }, {
+    clientFactory: countingClient(log, (text) => text === 'BAD' ? Object.assign(new Error('secret'), { code: '55P03' }) : null),
+  })
+})
+
+test('CR r1: a client timeout fails the call once, drops that client, and is not retried', async () => {
+  const kv = createMemoryKV()
+  await kv.put('db:routing:v1:ops', '{"mode":"pg_only"}')
+  const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
+  const registry = createStaticPgSqlRegistry([
+    { domain: 'ops', d1Sql: 'slow', pgSql: 'SLOW', direction: 'write' },
+    { domain: 'ops', d1Sql: 'q', pgSql: 'SELECT 1 AS ok', direction: 'read' },
+  ])
+  const log: string[] = []
+  await runWithDbRouting(env, 'fetch', async () => {
+    const db = databaseForDataDomain(env, 'ops')
+    await assert.rejects(db.prepare('slow').run(), /pg_adapter_error:timeout:ops/)
+    assert.deepEqual(await db.prepare('q').first(), { ok: 1 })
+  }, { clientFactory: countingClient(log, (text) => text === 'SLOW' ? new Error('Query read timeout') : null), registry })
+  assert.deepEqual(log, ['connect', 'SLOW', 'end', 'connect', 'SELECT 1 AS ok', 'end'])
+})
 
 const LIVE_PG_DSN = process.env.PG988_TEST_DSN || ''
 
@@ -725,3 +924,42 @@ if (LIVE_PG_DSN) {
     assert.deepEqual(getDbRoutingScopeMissingCounts(), {})
   })
 }
+
+test('CR r1 Live PG16: an idle connection killed by the server does not crash the process; the next statement reconnects', { skip: !LIVE_PG_DSN }, async () => {
+  const pgMod = await import('pg') as any
+  const admin = new (pgMod.Client ?? pgMod.default.Client)({ connectionString: LIVE_PG_DSN })
+  await admin.connect()
+  try {
+    const kv = createMemoryKV()
+    await kv.put('db:routing:v1:ops', '{"mode":"pg_only"}')
+    const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: LIVE_PG_DSN } } as Partial<Bindings>)
+    const registry = createStaticPgSqlRegistry([{ domain: 'ops', d1Sql: 'pid', pgSql: 'SELECT pg_backend_pid() AS pid', direction: 'read' }])
+    await runWithDbRouting(env, 'fetch', async () => {
+      const db = databaseForDataDomain(env, 'ops')
+      const first = await db.prepare('pid').first<number>('pid')
+      await admin.query('SELECT pg_terminate_backend($1)', [first])
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      const second = await db.prepare('pid').first<number>('pid')
+      assert.notEqual(second, first)
+    }, { registry })
+  } finally {
+    await admin.end()
+  }
+})
+
+test('S1 Live PG16: repeated PgD1Adapter queries remain unnamed (0 pg_prepared_statements after 10 runs)', { skip: !LIVE_PG_DSN }, async () => {
+  const kv = createMemoryKV()
+  await kv.put('db:routing:v1:ops', '{"mode":"pg_only"}')
+  const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: LIVE_PG_DSN } } as Partial<Bindings>)
+  const registry = createStaticPgSqlRegistry([
+    { domain: 'ops', d1Sql: 'echo ?', pgSql: 'SELECT $1::integer AS n', direction: 'read' },
+    { domain: 'ops', d1Sql: 'prep_count', pgSql: 'SELECT COUNT(*)::integer AS cnt FROM pg_prepared_statements', direction: 'read' },
+  ])
+  await runWithDbRouting(env, 'fetch', async () => {
+    const db = databaseForDataDomain(env, 'ops')
+    for (let i = 0; i < 10; i += 1) {
+      assert.equal(await db.prepare('echo ?').bind(i).first<number>('n'), i)
+    }
+    assert.equal(await db.prepare('prep_count').first<number>('cnt'), 0)
+  }, { registry })
+})

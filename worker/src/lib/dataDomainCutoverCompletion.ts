@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import { activeDataDomains } from './dataDomainRegistry'
+import { activeDataDomains, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import { inspectDataDomainCutoverReadiness } from './dataDomainCutoverReadiness'
 import { inspectLatestEveningChainClosure } from './dataDomainShadowBackfillDrain'
 import { requireLegacyShadowSource } from './legacyDatabase'
@@ -16,7 +16,7 @@ export async function inspectLearningDataDomainCompletion(
   const readiness = await inspectDataDomainCutoverReadiness(legacyShadowSource(env), 'learning', {
     upstreamTerminalReady: latestEveningChain.terminalSuccess,
     parityNotBefore: latestEveningChain.timestamp,
-    learningTargetDb: env.LEARNING_DB,
+    learningTargetDb: shadowDatabaseForDataDomain(env, 'learning') ?? undefined,
   })
   const domain = readiness.domains[0] ?? null
   const active = activeDataDomains(env).has('learning')

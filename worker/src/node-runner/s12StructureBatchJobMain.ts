@@ -10,6 +10,7 @@ import {
 import {
   runS12ResearchStructureSnapshots,
 } from '../lib/s12ResearchStructureSnapshots'
+import { runWithDbRouting } from '../lib/pgD1Adapter'
 import { withNodeSpoolLearningMirror } from '../lib/learningMirrorNodeSpool'
 import { NODE_S12_LEARNING_WRITE_TABLES } from '../lib/learningMirrorRouting'
 
@@ -95,7 +96,7 @@ async function main(): Promise<void> {
   const researchSymbols = symbols.length > 0
     ? symbols.map((symbol) => ({ symbol }))
     : undefined
-  const summary = await withNodeSpoolLearningMirror(
+  const summary = await runWithDbRouting(baseBindings, 'job:node-s12-structure', () => withNodeSpoolLearningMirror(
     baseBindings,
     {
       source: 'node:s12',
@@ -111,7 +112,7 @@ async function main(): Promise<void> {
           : 's12_research_structure_snapshot',
         pendingRunId: runId,
       }),
-  )
+  ))
   console.log(JSON.stringify({
     task: 's12-structure-batch',
     status: 'success',

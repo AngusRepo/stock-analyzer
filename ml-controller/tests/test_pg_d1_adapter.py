@@ -9,6 +9,7 @@ import json
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -480,3 +481,189 @@ def test_live_pg16_all_5_d1_client_functions_and_11_fidelity_rules(monkeypatch: 
         with psycopg.connect(LIVE_PG_DSN, autocommit=True) as cleanup_conn:
             with cleanup_conn.cursor() as cur:
                 cur.execute("DROP TABLE IF EXISTS ctl_w1_items; DROP TABLE IF EXISTS ctl_w1_batch;")
+
+
+# ─── CR r1 (PR #969) ─────────────────────────────────────────────────────────
+
+
+def _kv_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("CF_API_TOKEN", "CF_ACCOUNT_ID", "CF_KV_NAMESPACE_ID"):
+        monkeypatch.setenv(key, "test")
+    monkeypatch.delenv("DB_ROUTING_STRICT", raising=False)
+
+
+def _down(_key: str) -> str | None:
+    raise RuntimeError("kv_503")
+
+
+def test_kv_unreadable_never_means_stale_d1_once_pg_marker_is_deployed(monkeypatch: pytest.MonkeyPatch) -> None:
+    reset_db_routing_scope_missing_counts()
+    _kv_env(monkeypatch)
+    # Before cutover (no marker): same D1 behaviour as today.
+    assert {d.engine for d in freeze_controller_db_routing(kv_reader=_down).domains.values()} == {"d1"}
+    # After cutover: a fresh process with KV down must stop, not read the old D1.
+    monkeypatch.setenv("DB_ROUTING_STRICT", "true")
+    with pytest.raises(DomainRoutingConfigError, match="routing_config_unreadable"):
+        freeze_controller_db_routing(kv_reader=_down)
+    # A warm process keeps the PG decision it last read.
+    freeze_controller_db_routing(kv_reader=lambda key: '{"mode":"pg_only"}' if key.startswith("db:routing:v1:") else "true")
+    assert {d.engine for d in freeze_controller_db_routing(kv_reader=_down).domains.values()} == {"pg"}
+    reset_db_routing_scope_missing_counts()
+
+
+def test_single_kv_failure_is_retried_and_unknown_strict_value_is_strict(monkeypatch: pytest.MonkeyPatch) -> None:
+    reset_db_routing_scope_missing_counts()
+    _kv_env(monkeypatch)
+    seen: dict[str, int] = {}
+
+    def flaky(key: str) -> str | None:
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] == 1:
+            raise RuntimeError("kv_503")
+        return '{"mode":"pg_only"}' if key == "db:routing:v1:ops" else None
+
+    assert freeze_controller_db_routing(kv_reader=flaky).get_engine("ops") == "pg"
+    reset_db_routing_scope_missing_counts()
+    with pytest.raises(DomainRoutingConfigError, match="routing_config_missing"):
+        freeze_controller_db_routing(kv_reader=lambda key: "enabled!" if key == DB_ROUTING_STRICT_KV_KEY else None)
+    reset_db_routing_scope_missing_counts()
+
+
+def test_middleware_shares_one_kv_snapshot_and_never_caches_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services import kv_client
+
+    reset_db_routing_scope_missing_counts()
+    _kv_env(monkeypatch)
+    calls: list[str] = []
+    broken = {"on": True}
+
+    def fake_get(key: str, timeout: float = 30.0, *, strict: bool = False) -> str | None:
+        calls.append(key)
+        if broken["on"]:
+            raise RuntimeError("kv_503")
+        return None
+
+    monkeypatch.setattr(kv_client, "get", fake_get)
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        assert current_flow_routing().get_engine("ops") == "d1"
+
+    async def hit(n: int) -> None:
+        for _ in range(n):
+            await DbRoutingMiddleware(app)({"type": "http", "path": "/x"}, None, None)
+
+    asyncio.run(hit(2))
+    assert len(calls) == 32  # 8 keys x 2 tries x 2 requests: a failure is not cached
+    broken["on"] = False
+    calls.clear()
+    asyncio.run(hit(50))
+    assert len(calls) == 8
+    reset_db_routing_scope_missing_counts()
+
+
+def test_nested_freeze_reuses_the_request_decision_but_defaults_still_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services import pg_native_routing as routing
+
+    reset_db_routing_scope_missing_counts()
+    monkeypatch.setattr(routing, "_default_kv_reader", lambda key: None)
+    raw = {"db:routing:v1:research": '{"mode":"pg_only"}'}
+    with controller_db_routing_scope("http", kv_reader=raw.get, require=("research",)):
+        assert routing.freeze_flow_routing(["research"]).get_engine("research") == "pg"
+        with pytest.raises(DomainRoutingConfigError, match="routing_config_missing:execution"):
+            routing.freeze_flow_routing(["execution"])
+    with pytest.raises(DomainRoutingConfigError, match="routing_config_missing:research"):
+        with controller_db_routing_scope("job", kv_reader=lambda key: None, require=("research",)):
+            pass
+    reset_db_routing_scope_missing_counts()
+
+
+def test_registry_shape_lock_bind_and_text_id_rules() -> None:
+    from services import pg_d1_adapter as adapter
+
+    with pytest.raises(ValueError, match="pg_sql_registry_shape_unsupported"):
+        PgSqlRegistry.from_json_payload({"static": [{"d1_sql": "a"}]})
+    locked = PgSqlRegistry([PgSqlRegistryEntry(d1_sql="w", pg_sql="W", domain="ops", direction="write", locks=("pg_advisory_xact_lock(1)",))])
+    with pytest.raises(PgExecutionError, match="pg_lock_required"):
+        locked.resolve("ops", "w")
+    assert adapter._validate_bind_params([True, False, 1], "ops", "x") == ("1", "0", 1)
+    meta = adapter._build_execute_meta(changes=1, rows=[{"id": "uuid"}], pg_sql="INSERT .. RETURNING id", returns_id=True, domain="ops", sha8="x")
+    assert meta["changes"] == 1
+    with pytest.raises(PgExecutionError, match="pg_last_row_id_unavailable"):
+        meta["last_row_id"]
+
+
+def test_routed_helpers_get_a_pooled_transport_when_the_process_registers_pg() -> None:
+    from services import pg_d1_adapter as adapter
+
+    try:
+        adapter.register_default_pg_connect_fn(lambda: None)
+        ctx = create_frozen_flow_routing({"research": "pg"})
+        assert isinstance(ctx.get_pg_transport("research"), adapter._PooledPgTransport)
+    finally:
+        adapter.register_default_pg_connect_fn(None)
+
+
+@pytest.mark.skipif(not os.environ.get("PG988_TEST_DSN"), reason="PG988_TEST_DSN not set")
+def test_live_pg16_bool_into_integer_column_and_text_id_write_once() -> None:
+    import psycopg
+
+    from services import pg_d1_adapter as adapter
+
+    dsn = os.environ["PG988_TEST_DSN"]
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute("DROP TABLE IF EXISTS cr969_probe")
+        admin.execute("CREATE TABLE cr969_probe(id text primary key, flag integer)")
+    pool = PgConnectionPool(connect_fn=lambda: psycopg.connect(dsn))
+    registry = PgSqlRegistry([
+        PgSqlRegistryEntry(d1_sql="ins", pg_sql="INSERT INTO cr969_probe(id, flag) VALUES ($1, $2) RETURNING id", domain="ops", direction="write"),
+        PgSqlRegistryEntry(d1_sql="sel", pg_sql="SELECT id, flag FROM cr969_probe", domain="ops", direction="read"),
+    ])
+    try:
+        result = adapter.pg_execute("ops", "ins", ["uuid-1", True], pool=pool, registry=registry)
+        assert result["meta"]["changes"] == 1
+        assert adapter.pg_query("ops", "sel", pool=pool, registry=registry) == [{"id": "uuid-1", "flag": 1}]
+    finally:
+        pool.close_all()
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute("DROP TABLE cr969_probe")
+
+
+def test_pool_threads_keep_the_frozen_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from services import pg_native_routing
+    from services.pg_native_routing import bind_flow_routing
+
+    ctx = create_frozen_flow_routing({"market": "pg"})
+    with flow_routing_scope(ctx), ThreadPoolExecutor(2) as pool:
+        assert set(pool.map(bind_flow_routing(lambda _: current_flow_routing()), range(4))) == {ctx}
+        assert set(pool.map(lambda _: current_flow_routing(), range(4))) == {None}
+    services_dir = Path(pg_native_routing.__file__).parent
+    for name in ("dataset_snapshot_exporter.py", "paired_native_runtime.py"):
+        source = (services_dir / name).read_text(encoding="utf-8")
+        assert source.count("pool.map(") == source.count("pool.map(bind_flow_routing(")
+
+
+@pytest.mark.skipif(not os.environ.get("PG988_TEST_DSN"), reason="PG988_TEST_DSN not set")
+def test_s1_live_pg16_pooled_queries_stay_unnamed_after_10_runs() -> None:
+    import psycopg
+
+    from services import pg_d1_adapter as adapter
+
+    dsn = os.environ["PG988_TEST_DSN"]
+    pool = PgConnectionPool(max_size=1, connect_fn=lambda: psycopg.connect(dsn))
+    registry = PgSqlRegistry([
+        PgSqlRegistryEntry(d1_sql="echo ?", pg_sql="SELECT $1::integer AS n", domain="ops", direction="read"),
+        PgSqlRegistryEntry(
+            d1_sql="prep_count",
+            pg_sql="SELECT COUNT(*)::integer AS cnt FROM pg_prepared_statements",
+            domain="ops",
+            direction="read",
+        ),
+    ])
+    try:
+        for i in range(10):
+            assert adapter.pg_query("ops", "echo ?", [i], pool=pool, registry=registry) == [{"n": i}]
+        assert adapter.pg_query("ops", "prep_count", pool=pool, registry=registry) == [{"cnt": 0}]
+    finally:
+        pool.close_all()

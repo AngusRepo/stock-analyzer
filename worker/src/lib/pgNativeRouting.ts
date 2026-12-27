@@ -96,6 +96,18 @@ export function setDefaultPgExecutorResolver(resolver: PgExecutorResolver | null
   _defaultPgExecutorResolver = resolver
 }
 
+/** Supplied by `pgD1Adapter.ts`: the decisions and the one PG connection frozen by `runWithDbRouting`. */
+export interface ScopedRoutingBridge {
+  decision(domain: DataDomain): DomainRoutingDecision | null
+  executor(domain: DataDomain): PgQueryExecutor | null
+}
+
+let _scopedRoutingBridge: ScopedRoutingBridge | null = null
+
+export function setScopedRoutingBridge(bridge: ScopedRoutingBridge | null): void {
+  _scopedRoutingBridge = bridge
+}
+
 export interface DualSqlSpec {
   readonly id?: string
   readonly d1Sql: string
@@ -238,6 +250,9 @@ export async function resolveDomainRouting(
   domain: DataDomain,
 ): Promise<DomainRoutingDecision> {
   assertValidDomain(domain)
+  // One invocation, one decision: reuse what `runWithDbRouting` already read from KV.
+  const scoped = _scopedRoutingBridge?.decision(domain)
+  if (scoped) return scoped
   const kv = env?.KV
   if (!kv || typeof kv.get !== 'function') {
     throw new DomainRoutingConfigError('routing_kv_binding_missing', domain)
@@ -297,6 +312,7 @@ function buildFrozenContext(
       const executor = executorSnapshot[domain]
         ?? resolver?.(domain)
         ?? _defaultPgExecutorResolver?.(domain)
+        ?? _scopedRoutingBridge?.executor(domain)
         ?? null
       if (!executor) {
         throw new PgTransportUnavailableError('pg_transport_not_configured', domain)

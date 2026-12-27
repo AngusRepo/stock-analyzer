@@ -851,14 +851,15 @@ def _log_job_resource(started_at: float) -> None:
 
 def main() -> None:
     from pg_mirror.hook import install as install_pg_mirror_hook
-    from services.pg_native_routing import flow_routing_scope, freeze_flow_routing
+    from pg_mirror import connect as _pg_connect
+    from services.pg_d1_adapter import controller_db_routing_scope, register_default_pg_connect_fn
 
     job_name = os.environ.get("CLOUD_RUN_JOB", "").strip() or "optuna-research-sweep"
     install_pg_mirror_hook(source=f"controller:{job_name}")
+    register_default_pg_connect_fn(_pg_connect.connect)
     started_at = time.monotonic()
     try:
-        routing_ctx = freeze_flow_routing(["research"])
-        with flow_routing_scope(routing_ctx):
+        with controller_db_routing_scope(f"job:{job_name}", require=("research",)):
             raise SystemExit(asyncio.run(_run()))
     finally:
         _log_job_resource(started_at)

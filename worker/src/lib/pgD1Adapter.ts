@@ -39,6 +39,9 @@ import {
   DomainRoutingConfigError,
   parseDomainRoutingRaw,
   pgNativeRoutingKvKey,
+  setScopedRoutingBridge,
+  type PgQueryExecutor,
+  type PgQueryResult,
   type DbEngine,
   type DomainRoutingDecision,
 } from './pgNativeRouting'
@@ -55,6 +58,10 @@ const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER) // 2^53 - 1 = 9007199254
 const MIN_SAFE_BIGINT = -MAX_SAFE_BIGINT
 
 const SQLSTATE_RE = /^[0-9A-Z]{5}$/
+
+/** An unresponsive PG must fail the call instead of holding the request open. */
+export const PG_CONNECT_TIMEOUT_MS = 10_000
+export const PG_QUERY_TIMEOUT_MS = 30_000
 const RETURNING_ID_RE = /\bRETURNING\b[\s\S]*?\b(?:id|"id")\b/i
 
 // PostgreSQL built-in OIDs requiring explicit D1-compatible parsing
@@ -101,6 +108,11 @@ export interface PgRawQueryResult {
   readonly fields?: readonly PgFieldDef[]
 }
 
+/**
+ * Unnamed-query config (PR #936 S1): intentionally omits `name` so `node-postgres` never creates
+ * named prepared statements and PG16 does not switch partial-index queries to a generic Seq Scan
+ * after 5 executions.
+ */
 export interface PgQueryConfigLike {
   readonly text: string
   readonly values?: unknown[]
@@ -109,6 +121,7 @@ export interface PgQueryConfigLike {
 }
 
 export interface PgClientLike {
+  on?(event: 'error', listener: (err: unknown) => void): unknown
   connect(): Promise<void>
   query(config: string | PgQueryConfigLike): Promise<PgRawQueryResult>
   end(): Promise<void>
@@ -516,6 +529,15 @@ function validateBindParams(
     if (v === undefined) {
       throw new PgD1AdapterError('pg_bind_undefined_param', domain, sha8)
     }
+    // D1 stores booleans as 0/1 and rejects Date / plain objects; PG would otherwise fail on
+    // integer columns or silently store the driver's own text form.
+    if (typeof v === 'boolean') {
+      out[i] = v ? 1 : 0
+      continue
+    }
+    if (typeof v === 'object' && v !== null && !(v instanceof ArrayBuffer) && !ArrayBuffer.isView(v)) {
+      throw new PgD1AdapterError('pg_bind_unsupported_param', domain, sha8)
+    }
     out[i] = v
   }
   return out
@@ -537,7 +559,8 @@ function classifyPgDriverError(
       return new PgD1AdapterError(`pg_${rawCode}`, domain, sha8, rawCode)
     }
     const name = typeof rec.name === 'string' ? rec.name : ''
-    if (/timeout/i.test(name) || rawCode === 'ETIMEDOUT') {
+    const message = typeof rec.message === 'string' ? rec.message : ''
+    if (/timeout/i.test(name) || /timeout/i.test(message) || rawCode === 'ETIMEDOUT') {
       return new PgD1AdapterError('timeout', domain, sha8)
     }
     if (rawCode === 'ECONNREFUSED' || rawCode === 'ECONNRESET' || rawCode === 'ENOTFOUND') {
@@ -578,23 +601,33 @@ function buildD1Meta(input: {
       : undefined
 
   if (rawId !== undefined) {
-    let lastRowId: number
-    if (typeof rawId === 'number') {
-      if (!Number.isSafeInteger(rawId)) {
-        throw new PgD1AdapterError('pg_bigint_unsafe_integer', input.domain, input.sha8)
-      }
+    let lastRowId: number | null = null
+    let code = 'pg_last_row_id_invalid'
+    if (typeof rawId === 'number' && Number.isSafeInteger(rawId)) {
       lastRowId = rawId
-    } else if (typeof rawId === 'bigint') {
-      if (rawId > MAX_SAFE_BIGINT || rawId < MIN_SAFE_BIGINT) {
-        throw new PgD1AdapterError('pg_bigint_unsafe_integer', input.domain, input.sha8)
-      }
-      lastRowId = Number(rawId)
-    } else if (typeof rawId === 'string') {
-      lastRowId = parseSafeBigIntString(rawId, input.domain, input.sha8)
     } else {
-      throw new PgD1AdapterError('pg_last_row_id_invalid', input.domain, input.sha8)
+      // The statement has already run (and autocommitted) here, so a TEXT/UUID `id` or an unsafe
+      // integer must not turn a finished write into an error the caller would retry.
+      // Only reading last_row_id fails.
+      try {
+        if (typeof rawId === 'bigint' || typeof rawId === 'string') {
+          lastRowId = parseSafeBigIntString(String(rawId), input.domain, input.sha8)
+        }
+      } catch (err) {
+        if (err instanceof PgD1AdapterError && err.code === 'pg_bigint_unsafe_integer') code = err.code
+      }
     }
-    meta.last_row_id = lastRowId
+    if (lastRowId !== null) {
+      meta.last_row_id = lastRowId
+    } else {
+      Object.defineProperty(meta, 'last_row_id', {
+        configurable: true,
+        enumerable: false,
+        get() {
+          throw new PgD1AdapterError(code, input.domain, input.sha8)
+        },
+      })
+    }
   } else {
     // SPEC §2: last_row_id MUST ONLY come from RETURNING id; accessing it without
     // RETURNING id MUST throw (never silently fill 0).
@@ -625,6 +658,8 @@ async function createDefaultPgClient(
   return new PgClientCtor({
     connectionString,
     types,
+    connectionTimeoutMillis: PG_CONNECT_TIMEOUT_MS,
+    query_timeout: PG_QUERY_TIMEOUT_MS,
   })
 }
 
@@ -636,6 +671,7 @@ export class InvocationPgConnection {
   private closed = false
   private queue: Promise<void> = Promise.resolve()
   private openedCount = 0
+  private readonly broken = new WeakSet<PgClientLike>()
 
   constructor(
     private readonly connectionString: string,
@@ -652,9 +688,7 @@ export class InvocationPgConnection {
   }
 
   private async ensureConnected(domain: DataDomain, sha8: string): Promise<PgClientLike> {
-    if (this.closed) {
-      throw new PgD1AdapterError('pg_connection_closed', domain, sha8)
-    }
+    if (this.client && this.broken.has(this.client)) await this.discardClient()
     if (this.client) return this.client
     if (!this.connectPromise) {
       this.connectPromise = (async () => {
@@ -662,6 +696,9 @@ export class InvocationPgConnection {
         let client: PgClientLike
         try {
           client = await this.clientFactory(this.connectionString, defaultTypes)
+          // Without a listener an idle disconnect is an uncaught 'error' event that kills the isolate/process.
+          const opened = client
+          opened.on?.('error', () => this.broken.add(opened))
           await client.connect()
           this.openedCount += 1
           if (this.readOnly) {
@@ -689,12 +726,35 @@ export class InvocationPgConnection {
       release = resolve
     })
     await prev
+    let client: PgClientLike | null = null
     try {
-      const client = await this.ensureConnected(domain, sha8)
+      client = await this.ensureConnected(domain, sha8)
       return await fn(client)
+    } catch (err) {
+      // After a timeout or lost socket the session state is unknown: never reuse it, never retry the statement.
+      const code = err instanceof PgD1AdapterError ? err.code : ''
+      if (client && (code === 'timeout' || code === 'connect_failed' || code.startsWith('pg_08') || code.startsWith('pg_57P'))) {
+        this.broken.add(client)
+      }
+      throw err
     } finally {
+      // `ctx.waitUntil()` work outlives the handler: once the invocation connection is closed, each later
+      // operation opens its own short-lived client and closes it here.
+      if (this.closed || (client && this.broken.has(client))) await this.discardClient()
       release()
     }
+  }
+
+  private async discardClient(): Promise<void> {
+    const target = this.client
+    this.client = null
+    this.connectPromise = null
+    if (!target) return
+    const ended = Promise.resolve().then(() => target.end()).catch(() => undefined)
+    // A dead peer never answers Terminate; do not let teardown hang the request.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([ended, new Promise<void>((resolve) => { timer = setTimeout(resolve, 2_000) })])
+    if (timer !== undefined) clearTimeout(timer)
   }
 
   async close(): Promise<void> {
@@ -705,17 +765,28 @@ export class InvocationPgConnection {
     } catch {
       // ignore prior query errors
     }
-    const target = this.client ?? (this.connectPromise ? await this.connectPromise.catch(() => null) : null)
-    this.client = null
-    this.connectPromise = null
-    if (target) {
-      try {
-        await target.end()
-      } catch {
-        // never leak raw close errors
-      }
-    }
+    await this.discardClient()
   }
+}
+
+/** D1 handle for a domain whose routing cannot be resolved: nothing runs, every use rejects with the routing error. */
+function createUnavailableDatabase(error: Error): D1Database {
+  const fail = async (): Promise<never> => {
+    throw error
+  }
+  const statement = {
+    bind: () => statement,
+    first: fail,
+    all: fail,
+    run: fail,
+    raw: fail,
+  } as unknown as D1PreparedStatement
+  return {
+    prepare: () => statement,
+    batch: fail,
+    exec: fail,
+    dump: fail,
+  } as unknown as D1Database
 }
 
 // ─── D1-Compatible Adapter (`PgD1Adapter`) ────────────────────────────────────
@@ -760,6 +831,10 @@ export class PgD1Adapter implements D1Database {
     }
     if (this.readOnly && resolved.direction === 'write') {
       throw new PgD1AdapterError('pg_readonly_write_forbidden', this.domain, resolved.sha8)
+    }
+    if (resolved.locks?.some((lock) => /advisory/i.test(lock))) {
+      // Locked flows go through withDomainTransaction (card #989); never run them unlocked from here.
+      throw new PgD1AdapterError('pg_lock_required', this.domain, resolved.sha8)
     }
     return resolved
   }
@@ -955,6 +1030,8 @@ export interface DbRoutingScopeOptions {
 interface DomainRoutingSlot {
   readonly decision: DomainRoutingDecision | null
   readonly error: DomainRoutingConfigError | null
+  /** True only when the decision was parsed from a value read from KV in this invocation. */
+  readonly fromKv?: boolean
 }
 
 interface DbRoutingScopeState {
@@ -975,6 +1052,9 @@ const routingStorage = new AsyncLocalStorage<DbRoutingScopeState>()
 let _cachedStrictMode: boolean | null = null
 let _strictModeExplicitOverride: boolean | null = null
 let _strictRefreshInFlight = false
+let _strictRefreshedAt = -Infinity
+const LAST_GOOD_PG_MAX_AGE_MS = 10 * 60_000
+const _lastGoodPg = new Map<DataDomain, { decision: DomainRoutingDecision; at: number }>()
 const _scopeMissingCounts = new Map<string, number>()
 const _scopeMissingWarned = new Set<string>()
 let _telemetrySink: ((metric: string, detail: { entry: string; domain: DataDomain }) => void) | null = null
@@ -996,9 +1076,10 @@ export function parseDbRoutingStrictRaw(raw: string | null | undefined): boolean
       if (typeof rec.enabled === 'boolean') return rec.enabled
     }
   } catch {
-    // non-JSON truthy/unknown string fails closed as strict=true? No: only explicit true/1/on/yes.
+    // fall through
   }
-  return false
+  // A value is present but not understood: strict, so nothing is guessed as D1.
+  return true
 }
 
 export function setDbRoutingStrictForTesting(enabled: boolean | null): void {
@@ -1021,6 +1102,32 @@ export function resetDbRoutingScopeMissingCounts(): void {
   _scopeMissingWarned.clear()
   _cachedStrictMode = null
   _strictModeExplicitOverride = null
+  _strictRefreshedAt = -Infinity
+  _lastGoodPg.clear()
+}
+
+/** One retry: a single failed KV read must not change what the invocation does. */
+async function readKvText(kv: KVNamespace, key: string): Promise<string | null> {
+  try {
+    return await kv.get(key, 'text')
+  } catch {
+    return await kv.get(key, 'text')
+  }
+}
+
+/**
+ * Deploy-time marker that PG may be in use: a Hyperdrive binding or `DB_ROUTING_STRICT`.
+ * Until one of them is deployed no domain can be on PG, so an unreadable KV keeps the D1 path
+ * (production is unchanged). Once present, an unreadable KV never falls back to D1.
+ */
+function pgMayBeInUse(env: Partial<Bindings> | null | undefined, options: DbRoutingScopeOptions): boolean {
+  if (options.hyperdriveBinding || env?.HYPERDRIVE) return true
+  const marker = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_STRICT
+  return typeof marker === 'string' && parseDbRoutingStrictRaw(marker)
+}
+
+function d1Decision(domain: DataDomain, releaseRef: string | null = null): DomainRoutingDecision {
+  return Object.freeze({ domain, engine: 'd1' as const, rawMode: 'd1' as const, updatedAt: null, releaseRef })
 }
 
 function recordScopeMissing(entry: string, domain: DataDomain): void {
@@ -1045,8 +1152,12 @@ function triggerBackgroundStrictRefresh(kv: KVNamespace | undefined): void {
   if (!kv || typeof kv.get !== 'function' || _strictRefreshInFlight || _strictModeExplicitOverride !== null) {
     return
   }
+  // Unscoped callers may loop over thousands of lookups (Node job runners): at most one refresh a minute.
+  if (performance.now() - _strictRefreshedAt < 60_000) return
+  _strictRefreshedAt = performance.now()
   _strictRefreshInFlight = true
-  Promise.resolve(kv.get(DB_ROUTING_STRICT_KV_KEY, 'text'))
+  Promise.resolve()
+    .then(() => kv.get(DB_ROUTING_STRICT_KV_KEY, 'text'))
     .then((raw) => {
       _cachedStrictMode = parseDbRoutingStrictRaw(raw)
     })
@@ -1092,16 +1203,17 @@ async function readRoutingStateOnce(
   }
 
   const kv = env?.KV
-  let strict = _strictModeExplicitOverride ?? false
+  const failClosed = pgMayBeInUse(env, options)
+  let strict = _strictModeExplicitOverride ?? _cachedStrictMode ?? failClosed
   if (kv && typeof kv.get === 'function') {
     try {
-      const strictRaw = await kv.get(DB_ROUTING_STRICT_KV_KEY, 'text')
+      const strictRaw = await readKvText(kv, DB_ROUTING_STRICT_KV_KEY)
       if (_strictModeExplicitOverride === null) {
         strict = parseDbRoutingStrictRaw(strictRaw)
         _cachedStrictMode = strict
       }
     } catch {
-      // If strict key itself cannot be read, keep previous cached strict or fail closed on domain reads below
+      // Unreadable: keep the last value seen by this isolate, else the deploy-time marker.
     }
   }
 
@@ -1125,8 +1237,18 @@ async function readRoutingStateOnce(
       }
       let raw: string | null = null
       try {
-        raw = await kv.get(pgNativeRoutingKvKey(domain), 'text')
+        raw = await readKvText(kv, pgNativeRoutingKvKey(domain))
       } catch {
+        const lastGood = _lastGoodPg.get(domain)
+        if (lastGood && performance.now() - lastGood.at <= LAST_GOOD_PG_MAX_AGE_MS) {
+          slots[domain] = { decision: lastGood.decision, error: null }
+          return
+        }
+        if (!strict && !failClosed) {
+          console.warn(`[pgD1Adapter] routing_config_unreadable:${domain} entry=${entryName} engine=d1`)
+          slots[domain] = { decision: d1Decision(domain, 'kv_unreadable_pg_not_enabled'), error: null }
+          return
+        }
         slots[domain] = {
           decision: null,
           error: new DomainRoutingConfigError('routing_config_unreadable', domain),
@@ -1154,10 +1276,10 @@ async function readRoutingStateOnce(
         return
       }
       try {
-        slots[domain] = {
-          decision: parseDomainRoutingRaw(domain, raw),
-          error: null,
-        }
+        const decision = parseDomainRoutingRaw(domain, raw)
+        if (decision.engine === 'pg') _lastGoodPg.set(domain, { decision, at: performance.now() })
+        else _lastGoodPg.delete(domain)
+        slots[domain] = { decision, error: null, fromKv: true }
       } catch (err) {
         slots[domain] = {
           decision: null,
@@ -1244,6 +1366,96 @@ export function currentDbRoutingScope(): {
   }
 }
 
+function scopeConnection(
+  store: DbRoutingScopeState,
+  env?: Partial<Bindings> | null,
+): InvocationPgConnection | null {
+  if (store.connection) return store.connection
+  const connectionString = (store.hyperdrive ?? env?.HYPERDRIVE)?.connectionString?.trim() ?? ''
+  if (!connectionString) return null
+  store.connection = new InvocationPgConnection(connectionString, store.clientFactory, store.readOnly)
+  return store.connection
+}
+
+function driverSafeError(err: unknown, domain: DataDomain): Error {
+  const classified = classifyPgDriverError(err, domain, '')
+  // `routed*` helpers classify by the 5-character SQLSTATE on `.code`.
+  return Object.assign(new Error(classified.message), {
+    name: classified.code === 'timeout' ? 'TimeoutError' : 'PgScopedExecutorError',
+    code: classified.sqlstate ?? classified.code,
+  })
+}
+
+/** `PgQueryExecutor` for the PR #895 `routed*` helpers, on the invocation's single connection. */
+function createScopedPgExecutor(domain: DataDomain, connection: InvocationPgConnection): PgQueryExecutor {
+  const types = createPgD1TypeParsers(domain, '')
+  const onClient = (client: PgClientLike): PgQueryExecutor => {
+    const send = async (sql: string, params: readonly unknown[]) => {
+      const raw = await client.query({ text: sql, values: [...params], types })
+      return { rows: raw.rows ?? [], rowCount: raw.rowCount ?? 0 }
+    }
+    return {
+      query: async <T = Record<string, unknown>>(sql: string, params: readonly unknown[]) =>
+        await send(sql, params) as PgQueryResult<T>,
+      execute: async (sql, params) => await send(sql, params) as PgQueryResult,
+    }
+  }
+  const locked = async <T>(fn: (client: PgClientLike) => Promise<T>): Promise<T> => {
+    try {
+      return await connection.withLock(domain, '', async (client) => {
+        try {
+          return await fn(client)
+        } catch (err) {
+          const classified = classifyPgDriverError(err, domain, '')
+          if (classified.code === 'query_failed') throw err
+          throw classified
+        }
+      })
+    } catch (err) {
+      if (err instanceof PgD1AdapterError) throw driverSafeError(sqlstateCarrier(err), domain)
+      throw err
+    }
+  }
+  const transaction = <T>(fn: (tx: PgQueryExecutor) => Promise<T>): Promise<T> => locked(async (client) => {
+    await client.query('BEGIN')
+    try {
+      const out = await fn(onClient(client))
+      await client.query('COMMIT')
+      return out
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined)
+      throw err
+    }
+  })
+  return {
+    query: (sql, params) => locked((client) => onClient(client).query(sql, params)),
+    execute: (sql, params) => locked((client) => onClient(client).execute(sql, params)),
+    transaction,
+    batch: (statements) => transaction(async (tx) => {
+      const out: PgQueryResult[] = []
+      for (const statement of statements) out.push(await tx.query(statement.sql, statement.params))
+      return out
+    }),
+  }
+}
+
+function sqlstateCarrier(err: PgD1AdapterError): unknown {
+  return err.sqlstate ? { code: err.sqlstate } : err
+}
+
+setScopedRoutingBridge({
+  decision(domain) {
+    const slot = routingStorage.getStore()?.domains[domain]
+    return slot?.fromKv ? slot.decision : null
+  },
+  executor(domain) {
+    const store = routingStorage.getStore()
+    if (!store || scopedPaperAccountId() !== null) return null
+    const connection = scopeConnection(store)
+    return connection ? createScopedPgExecutor(domain, connection) : null
+  },
+})
+
 /**
  * Called synchronously by `databaseForDataDomain(env, domain)`.
  *
@@ -1275,12 +1487,12 @@ export function resolvePgD1AdapterForDomain(
     return null
   }
 
+  // Routing errors surface when the handle is USED, not when it is looked up: callers evaluate
+  // `databaseForDataDomain()` as an argument, outside the buffer-and-continue path that keeps
+  // sells going when only the audit domain is unavailable.
   const slot = store.domains[domain]
-  if (slot.error) {
-    throw slot.error
-  }
-  if (!slot.decision) {
-    throw new DomainRoutingConfigError('routing_config_missing', domain)
+  if (slot.error || !slot.decision) {
+    return createUnavailableDatabase(slot.error ?? new DomainRoutingConfigError('routing_config_missing', domain))
   }
   if (slot.decision.engine === 'd1') {
     return null
@@ -1289,22 +1501,13 @@ export function resolvePgD1AdapterForDomain(
   const existing = store.adapters[domain]
   if (existing) return existing
 
-  const hyperdrive = store.hyperdrive ?? env?.HYPERDRIVE
-  const connectionString = hyperdrive?.connectionString?.trim() ?? ''
-  if (!connectionString) {
-    throw new PgD1AdapterError('pg_hyperdrive_binding_missing', domain, '')
-  }
-
-  if (!store.connection) {
-    store.connection = new InvocationPgConnection(
-      connectionString,
-      store.clientFactory,
-      store.readOnly,
-    )
+  const connection = scopeConnection(store, env)
+  if (!connection) {
+    return createUnavailableDatabase(new PgD1AdapterError('pg_hyperdrive_binding_missing', domain, ''))
   }
   const adapter = new PgD1Adapter({
     domain,
-    connection: store.connection,
+    connection,
     registry: store.registry,
     readOnly: store.readOnly,
   })

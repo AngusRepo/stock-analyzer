@@ -102,11 +102,10 @@ export function isAllowedMonitoringKvKey(key: string): boolean {
 function toMonitoringDomainEnv(env: Partial<MonitoringEnv>): Pick<Bindings, 'DB'> & Partial<Bindings> {
   return {
     ...(env as unknown as Partial<Bindings>),
-    DB: env.DB,
     HYPERDRIVE: env.HYPERDRIVE_MONITORING,
     MULTI_D1_ACTIVE_DOMAINS: DATA_DOMAINS.join(','),
     MULTI_D1_STRICT: 'true',
-  }
+  } as Pick<Bindings, 'DB'> & Partial<Bindings>
 }
 
 /** Expose only allowlisted KV.get() on MonitoringEnv (no put/delete, no MONITORING_CACHE). */

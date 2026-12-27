@@ -516,7 +516,7 @@ export function dependentTablesForDataDomainShadowBackfill(
     ))
 }
 
-function domainBindings(env: Pick<Bindings, 'DB'> & Partial<Bindings>): Partial<Record<DataDomain, D1Database | undefined>> {
+function domainBindings(env: Partial<Bindings>): Partial<Record<DataDomain, D1Database | undefined>> {
   return {
     core: env.CORE_DB,
     market: env.MARKET_DB,
@@ -566,10 +566,11 @@ export function resolveDataDomainRoute(input: {
 }
 
 export function shadowDatabaseForDataDomain(
-  env: Pick<Bindings, 'DB'> & Partial<Bindings>,
+  env: Partial<Bindings>,
   domain: DataDomain,
 ): D1Database | null {
-  return domainBindings(env)[domain] ?? null
+  // Same routing as databaseForDataDomain: after a domain moves to PG its D1 copy is stale.
+  return resolvePgD1AdapterForDomain(env, domain) ?? domainBindings(env)[domain] ?? null
 }
 
 export function databaseForDataDomain(

@@ -11,6 +11,7 @@ import re
 from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 
+from services.pg_native_routing import bind_flow_routing
 from services.paired_nav_journal import digest, read_snapshot, reuse_frozen_snapshot, _timestamp
 from services.paired_native_registration import register_allocation_pair
 
@@ -171,7 +172,7 @@ def collect_due_execution_frames(*, session_date, query, writer, objects,
         # Independent immutable comparison chains; one pair never shares a
         # private account with a sibling. Preserve census order and every failure.
         with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix='strategy-nav') as pool:
-            results = [result for result in pool.map(collect_pair, rows) if result is not None]
+            results = [result for result in pool.map(bind_flow_routing(collect_pair), rows) if result is not None]
     return {'status': 'failed' if any(r['status'] == 'failed' for r in results) else 'ok',
         'session_date': session_date, 'pairs': results, 'production_effect': False,
         'promotion_allowed': False, 'ev_prediction_dates_added': 0}

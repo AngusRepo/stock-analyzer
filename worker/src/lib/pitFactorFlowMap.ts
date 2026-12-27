@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import { databaseForDataDomain } from './dataDomainRegistry'
+import { databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 
 const RESIDUAL_STAGE = 'pit_residual_momentum_shadow'
 export const PIT_FACTOR_MAX_SYMBOLS = 30
@@ -368,9 +368,10 @@ async function loadStockSeries(
   funnelPoints: PitFactorFunnelPoint[],
 ) {
   if (!symbols.length) return []
-  if (!env.LEARNING_DB) throw new Error('pit_residual_learning_db_binding_required')
+  const learningDb = shadowDatabaseForDataDomain(env, 'learning')
+  if (!learningDb) throw new Error('pit_residual_learning_db_binding_required')
   const placeholders = symbols.map(() => '?').join(',')
-  const { results } = await env.LEARNING_DB.prepare(
+  const { results } = await learningDb.prepare(
     `WITH recent_dates AS (
        SELECT DISTINCT signal_date
          FROM pit_factor_shadow_daily_v1

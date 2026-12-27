@@ -36,6 +36,8 @@ import os
 import queue
 import re
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -45,11 +47,16 @@ from services.pg_native_routing import (
     DomainRoutingDecision,
     FlowRoutingContext,
     PgExecutionError,
+    PsycopgPgTransport,
+    ROUTING_DEFAULT_REF,
     VALID_DOMAINS,
     current_flow_routing,
     flow_routing_scope,
+    is_routing_default,
     parse_domain_routing_raw,
+    resolve_domain_routing_from_kv,
     routing_kv_key,
+    set_default_pg_transport_resolver,
 )
 
 logger = logging.getLogger(__name__)
@@ -214,7 +221,10 @@ class PgSqlRegistry:
         payload: Mapping[str, Any] | Sequence[Mapping[str, Any]],
         dynamic_templates: Sequence[PgDynamicSqlTemplate] = (),
     ) -> "PgSqlRegistry":
-        raw_entries = payload.get("entries", []) if isinstance(payload, Mapping) else payload
+        if isinstance(payload, Mapping) and not isinstance(payload.get("entries"), list):
+            # A registry in another shape must not load as "zero statements".
+            raise ValueError("pg_sql_registry_shape_unsupported")
+        raw_entries = payload["entries"] if isinstance(payload, Mapping) else payload
         parsed: list[PgSqlRegistryEntry] = []
         for item in raw_entries:
             if not isinstance(item, Mapping):
@@ -256,6 +266,18 @@ class PgSqlRegistry:
         return cls.from_json_payload(data, dynamic_templates)
 
     def resolve(
+        self,
+        domain: str,
+        d1_sql: str,
+        params: Sequence[Any] = (),
+    ) -> PgResolvedSql:
+        resolved = self._resolve(domain, d1_sql, params)
+        if any("advisory" in lock.lower() for lock in resolved.locks):
+            # Locked flows go through the transaction wrapper (card #989); never run them unlocked from here.
+            raise PgExecutionError("pg_lock_required", str(domain or "").strip().lower(), resolved.sha8)
+        return resolved
+
+    def _resolve(
         self,
         domain: str,
         d1_sql: str,
@@ -328,6 +350,22 @@ def register_default_pg_connect_fn(connect_fn: Callable[[], Any] | None) -> None
     """Register the process-level psycopg connection factory (wired by main.py / Cloud Run Jobs)."""
     global _DEFAULT_CONNECT_FN
     _DEFAULT_CONNECT_FN = connect_fn
+    # The PR #895 `routed_*` statements share the same process pool.
+    set_default_pg_transport_resolver(
+        (lambda domain: _PooledPgTransport(domain)) if connect_fn is not None else None
+    )
+
+
+class _PooledPgTransport(PsycopgPgTransport):
+    """`PgTransport` for `routed_*` helpers, borrowing from the process pool (max 4 connections)."""
+
+    def __init__(self, domain: str) -> None:
+        super().__init__(connect_fn=_default_pg_connect, domain=domain)
+
+    @contextlib.contextmanager
+    def _acquire_conn(self) -> Iterator[Any]:
+        with get_process_pg_pool().connection(domain=self._domain) as conn:
+            yield conn
 
 
 def _default_pg_connect() -> Any:
@@ -426,6 +464,10 @@ class PgConnectionPool:
             if conn is None:
                 try:
                     conn = self._connect_fn()
+                    # Unnamed queries only (PR #936 S1): disable psycopg3 auto-PREPARE so PG16
+                    # never switches partial-index queries to a generic Seq Scan after 5 executions.
+                    if hasattr(conn, "prepare_threshold"):
+                        conn.prepare_threshold = None
                 except PgExecutionError:
                     raise
                 except Exception as exc:
@@ -508,7 +550,8 @@ def _validate_bind_params(params: Sequence[Any] | None, domain: str, sha8: str) 
             raise PgExecutionError("pg_bind_undefined_param", domain, sha8)
         if item is not None and not isinstance(item, (str, int, float, bool, bytes, bytearray, memoryview)):
             raise PgExecutionError("pg_bind_unsupported_param", domain, sha8)
-        out.append(item)
+        # D1 stores booleans as 0/1. psycopg sends `str` untyped, so "1" fits INTEGER and BOOLEAN columns alike.
+        out.append(("1" if item else "0") if isinstance(item, bool) else item)
     return tuple(out)
 
 
@@ -610,12 +653,10 @@ def _build_execute_meta(
     has_returning = returns_id or bool(_RETURNING_ID_RE.search(pg_sql))
     if has_returning and rows and "id" in rows[0] and rows[0]["id"] is not None:
         raw_id = rows[0]["id"]
-        if isinstance(raw_id, bool) or not isinstance(raw_id, int):
-            raise PgExecutionError("pg_last_row_id_invalid", domain, sha8)
-        if raw_id > MAX_SAFE_BIGINT or raw_id < MIN_SAFE_BIGINT:
-            raise PgExecutionError("pg_bigint_unsafe_integer", domain, sha8)
-        base["last_row_id"] = raw_id
-        return _PgExecuteMeta(base, has_last_row_id=True, domain=domain, sha8=sha8)
+        # The write is already committed: a TEXT/UUID id only makes `last_row_id` unreadable.
+        if isinstance(raw_id, int) and MIN_SAFE_BIGINT <= raw_id <= MAX_SAFE_BIGINT:
+            base["last_row_id"] = raw_id
+            return _PgExecuteMeta(base, has_last_row_id=True, domain=domain, sha8=sha8)
     return _PgExecuteMeta(base, has_last_row_id=False, domain=domain, sha8=sha8)
 
 
@@ -834,6 +875,11 @@ _CACHED_STRICT_MODE: bool | None = None
 _STRICT_OVERRIDE: bool | None = None
 _SCOPE_MISSING_COUNTS: dict[str, int] = {}
 _SCOPE_MISSING_WARNED: set[str] = set()
+LAST_GOOD_PG_MAX_AGE_SECONDS = 600.0
+HTTP_ROUTING_CACHE_SECONDS = 30.0
+_LAST_GOOD_PG: dict[str, tuple[DomainRoutingDecision, float]] = {}
+_HTTP_KV_LOCK = threading.Lock()
+_HTTP_KV_CACHE: dict[str, Any] = {}
 
 
 def parse_db_routing_strict_raw(raw: str | None) -> bool:
@@ -853,7 +899,8 @@ def parse_db_routing_strict_raw(raw: str | None) -> bool:
                 return parsed["enabled"]
     except Exception:
         pass
-    return False
+    # Present but not understood: strict, so nothing is guessed as D1.
+    return True
 
 
 def set_db_routing_strict_for_testing(enabled: bool | None) -> None:
@@ -876,6 +923,60 @@ def reset_db_routing_scope_missing_counts() -> None:
         _SCOPE_MISSING_WARNED.clear()
         _CACHED_STRICT_MODE = None
         _STRICT_OVERRIDE = None
+        _LAST_GOOD_PG.clear()
+        _HTTP_KV_CACHE.clear()
+
+
+def _pg_marker_deployed() -> bool:
+    """Deploy-time marker (`DB_ROUTING_STRICT` env) that PG may be in use.
+
+    Until it is deployed no domain can be on PG, so an unreadable KV keeps the D1 path unchanged.
+    Once deployed, an unreadable KV never falls back to the stale D1.
+    """
+    return parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
+
+
+def _read_with_retry(reader: Callable[[str], str | None], key: str) -> str | None:
+    try:
+        return reader(key)
+    except Exception:
+        return reader(key)
+
+
+def _cached_http_kv_reader() -> Callable[[str], str | None]:
+    """All 8 keys in one parallel read, shared by requests of this process for a few seconds.
+
+    Errors are never cached. Without this every HTTP request made 8 sequential Cloudflare API calls.
+    """
+    from services import kv_client
+
+    keys = [DB_ROUTING_STRICT_KV_KEY, *(routing_kv_key(domain) for domain in sorted(VALID_DOMAINS))]
+    with _HTTP_KV_LOCK:
+        now = time.monotonic()
+        if not _HTTP_KV_CACHE or now - _HTTP_KV_CACHE["at"] > HTTP_ROUTING_CACHE_SECONDS:
+            def _read(key: str) -> tuple[str, str | None, bool]:
+                try:
+                    return key, _read_with_retry(lambda k: kv_client.get(k, timeout=5.0, strict=True), key), True
+                except Exception:
+                    return key, None, False
+
+            with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+                results = list(pool.map(_read, keys))
+            snapshot = {key: (value, ok) for key, value, ok in results}
+            if all(ok for _, _, ok in results):
+                _HTTP_KV_CACHE.update(at=now, values=snapshot)
+            else:
+                _HTTP_KV_CACHE.clear()
+        else:
+            snapshot = _HTTP_KV_CACHE["values"]
+
+    def _reader(key: str) -> str | None:
+        value, ok = snapshot[key]
+        if not ok:
+            raise RuntimeError("kv_unreadable")
+        return value
+
+    return _reader
 
 
 def _is_strict_enabled() -> bool:
@@ -936,7 +1037,7 @@ def freeze_controller_db_routing(
         strict = override
     elif reader is not None:
         try:
-            strict = parse_db_routing_strict_raw(reader(DB_ROUTING_STRICT_KV_KEY))
+            strict = parse_db_routing_strict_raw(_read_with_retry(reader, DB_ROUTING_STRICT_KV_KEY))
             with _STRICT_LOCK:
                 _CACHED_STRICT_MODE = strict
         except Exception:
@@ -949,29 +1050,44 @@ def freeze_controller_db_routing(
         if reader is None:
             if strict:
                 raise DomainRoutingConfigError("routing_kv_reader_missing", domain)
-            decisions[domain] = DomainRoutingDecision(domain=domain, engine="d1", raw_mode="d1_only")
+            decisions[domain] = _default_d1_decision(domain)
             continue
 
         try:
-            raw = reader(routing_kv_key(domain))
+            raw = _read_with_retry(reader, routing_kv_key(domain))
         except DomainRoutingConfigError:
             raise
         except Exception:
-            if strict:
+            last_good = _LAST_GOOD_PG.get(domain)
+            if last_good is not None and time.monotonic() - last_good[1] <= LAST_GOOD_PG_MAX_AGE_SECONDS:
+                decisions[domain] = last_good[0]
+                continue
+            if strict or _pg_marker_deployed():
                 raise DomainRoutingConfigError("routing_config_unreadable", domain) from None
-            decisions[domain] = DomainRoutingDecision(domain=domain, engine="d1", raw_mode="d1_only")
+            logger.warning("[pg_d1_adapter] routing_config_unreadable domain=%s engine=d1", domain)
+            decisions[domain] = _default_d1_decision(domain)
             continue
 
         if raw is None or not isinstance(raw, str) or not raw.strip():
             if strict:
                 raise DomainRoutingConfigError("routing_config_missing", domain)
-            decisions[domain] = DomainRoutingDecision(domain=domain, engine="d1", raw_mode="d1_only")
+            decisions[domain] = _default_d1_decision(domain)
             continue
 
         # Present value MUST parse cleanly regardless of strict flag (never silently ignore corrupt JSON).
         decisions[domain] = parse_domain_routing_raw(domain, raw)
+        if decisions[domain].engine == "pg":
+            _LAST_GOOD_PG[domain] = (decisions[domain], time.monotonic())
+        else:
+            _LAST_GOOD_PG.pop(domain, None)
 
     return FlowRoutingContext(decisions, flow_id=flow_id)
+
+
+def _default_d1_decision(domain: str) -> DomainRoutingDecision:
+    return DomainRoutingDecision(
+        domain=domain, engine="d1", raw_mode="d1_only", release_ref=ROUTING_DEFAULT_REF
+    )
 
 
 @contextlib.contextmanager
@@ -979,13 +1095,22 @@ def controller_db_routing_scope(
     entry_name: str,
     *,
     kv_reader: Callable[[str], str | None] | None = None,
+    require: Sequence[str] = (),
 ) -> Iterator[FlowRoutingContext]:
-    """Bind a frozen all-domain FlowRoutingContext once for a Cloud Run Job or controller flow."""
+    """Bind a frozen all-domain FlowRoutingContext once for a Cloud Run Job or controller flow.
+
+    `require`: domains whose routing must come from a KV value (no pre-cutover default).
+    """
     existing = current_flow_routing()
     if existing is not None and VALID_DOMAINS.issubset(existing.domains.keys()):
         yield existing
         return
     ctx = freeze_controller_db_routing(kv_reader=kv_reader, flow_id=entry_name)
+    defaulted = [domain for domain in require if is_routing_default(ctx.get_decision(domain))]
+    if defaulted:
+        # Same fail-closed read as `freeze_flow_routing`: a missing / unreadable key stops the job.
+        resolved = {domain: resolve_domain_routing_from_kv(domain, kv_reader) for domain in defaulted}
+        ctx = FlowRoutingContext({**ctx.domains, **resolved}, flow_id=entry_name)
     with flow_routing_scope(ctx):
         yield ctx
 
@@ -1044,9 +1169,12 @@ class DbRoutingMiddleware:
         if existing is not None and VALID_DOMAINS.issubset(existing.domains.keys()):
             await self.app(scope, receive, send)
             return
+        flow_id = f"http:{scope.get('path') or '/'}"
         ctx = await asyncio.to_thread(
-            freeze_controller_db_routing,
-            flow_id=f"http:{scope.get('path') or '/'}",
+            lambda: freeze_controller_db_routing(
+                flow_id=flow_id,
+                kv_reader=_cached_http_kv_reader() if _kv_env_configured() else None,
+            )
         )
         with flow_routing_scope(ctx):
             await self.app(scope, receive, send)

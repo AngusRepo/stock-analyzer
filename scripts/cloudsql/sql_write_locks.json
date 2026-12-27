@@ -32,6 +32,246 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "ml-controller/services/active8_oof_cohort_materializer.py",
+      "sql_contains": "INSERT INTO active8_oof_cohorts",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+        "ACTIVE8_OOF_COHORT_LOCK_TIMEOUT_PG_SQL",
+        "ACTIVE8_OOF_COHORT_ADVISORY_LOCK_PG_SQL",
+        "ACTIVE8_OOF_COHORT_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared cohort lifecycle writer on active8_oof_cohorts and active8_oof_fold_artifacts; serialized per cohort_id with l4_oof_lifecycle.py (954-b3, PR #937) via shared 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/active8_oof_cohort_materializer.py",
+      "sql_contains": "INSERT INTO active8_oof_fold_artifacts",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+        "ACTIVE8_OOF_COHORT_LOCK_TIMEOUT_PG_SQL",
+        "ACTIVE8_OOF_COHORT_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared writer on active8_oof_fold_artifacts; serialized per cohort_id with l4_oof_lifecycle.py (954-b3, PR #937) via shared 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock."
+    },
+    {
+      "file": "ml-controller/services/active8_oof_cohort_materializer.py",
+      "sql_contains": "UPDATE active8_oof_cohorts",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+        "ACTIVE8_OOF_COHORT_LOCK_TIMEOUT_PG_SQL",
+        "ACTIVE8_OOF_COHORT_ADVISORY_LOCK_PG_SQL",
+        "ACTIVE8_OOF_COHORT_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared cohort status transition on active8_oof_cohorts (refresh ready / mark ready); serialized per cohort_id with l4_oof_lifecycle.py (954-b3, PR #937) via shared 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "sql_contains": "INSERT INTO allocator_ev_feature_snapshot_staging",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+        "ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL",
+        "ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL",
+        "ALLOCATOR_EV_SNAPSHOT_GUARD_LOCK_RUN_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-table EXISTS write stages rows into allocator_ev_feature_snapshot_staging gated by allocator_ev_snapshot_runs.status='writing'; serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + FOR SHARE guard on allocator_ev_snapshot_runs."
+    },
+    {
+      "file": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "sql_contains": "INSERT INTO allocator_ev_feature_snapshots",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+        "ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_RUNS_PG_SQL",
+        "ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_SNAPSHOTS_PG_SQL"
+      ],
+      "rationale": "Atomic snapshot publish INSERT..SELECT into allocator_ev_feature_snapshots gated by latest run_id subquery on allocator_ev_snapshot_runs; serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + FOR UPDATE row locks."
+    },
+    {
+      "file": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "sql_contains": "DELETE FROM allocator_ev_feature_snapshots",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+        "ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_RUNS_PG_SQL",
+        "ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_SNAPSHOTS_PG_SQL"
+      ],
+      "rationale": "Stale snapshot row DELETE on allocator_ev_feature_snapshots gated by latest run_id + NOT IN staging; serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + standalone FOR UPDATE row lock before DELETE."
+    },
+    {
+      "file": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "sql_contains": "SET status='ready', staged_rows=?, published_rows=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+        "ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_RUNS_PG_SQL"
+      ],
+      "rationale": "Publish completion UPDATE on allocator_ev_snapshot_runs gated by latest run_id subquery; serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + standalone FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "sql_contains": "DELETE FROM allocator_ev_feature_snapshot_staging",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+        "ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_STAGING_PG_SQL"
+      ],
+      "rationale": "Post-publish staging cleanup DELETE on allocator_ev_feature_snapshot_staging gated by EXISTS (own_run.status='ready'); serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + standalone FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/observabilityEvents.ts",
+      "sql_contains": "INSERT INTO observability_events",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))",
+        "OBSERVABILITY_EVENT_LOCK_TIMEOUT_PG_SQL",
+        "OBSERVABILITY_EVENT_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Deduplicated select-then-insert on ops.observability_events shared with strategyMarginalEdgeV4.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock."
+    },
+    {
+      "file": "worker/src/lib/parameterCandidateRegistry.ts",
+      "sql_contains": "INSERT INTO parameter_candidate_evidence",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+        "PARAMETER_CANDIDATE_LOCK_TIMEOUT_PG_SQL",
+        "PARAMETER_CANDIDATE_ADVISORY_LOCK_PG_SQL",
+        "PARAMETER_CANDIDATE_ROW_LOCK_REGISTRY_PG_SQL"
+      ],
+      "rationale": "CAS-guarded INSERT into parameter_candidate_evidence inspecting parameter_candidate_registry (shared with config_pool.py 954-b6 and gaProductionShadow.ts 954-b6); serialized per candidate_id via 64-bit learning:parameter_candidate:<candidate_id> advisory lock + standalone SELECT candidate_id ... FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLabelMatrixRunSummary.ts",
+      "sql_contains": "UPDATE strategy_label_matrix_runs_v4 AS mr",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "MATRIX_RUN_SUMMARY_LOCK_TIMEOUT_PG_SQL",
+        "MATRIX_RUN_SUMMARY_ADVISORY_LOCK_PG_SQL",
+        "MATRIX_RUN_SUMMARY_ROW_LOCK_HEADER_PG_SQL",
+        "MATRIX_RUN_SUMMARY_GUARD_LOCK_MATRIX_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared writer on strategy_label_matrix_runs_v4 aggregating strategy_label_matrix_v4; serialized per producer_run_id with selectionReferenceEvidence.ts (954-b3, PR #937), selectionReferenceRepair.ts (954-b4), and strategyLearningCutoverContinuity.ts (954-b6) via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock + FOR SHARE matrix lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLabelMatrixRunSummary.ts",
+      "sql_contains": "SET summary_version=NULL",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "MATRIX_RUN_SUMMARY_ROW_LOCK_HEADER_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared writer clearing summary_version on strategy_label_matrix_runs_v4 before cell mutations; serialized per producer_run_id under shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "sql_contains": "INSERT INTO strategy_replacement_cutover_guards_v5",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "STRATEGY_MARGINAL_EDGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_MARGINAL_EDGE_LOCK_NAV_ADOPTION_PG_SQL",
+        "STRATEGY_MARGINAL_EDGE_GUARD_LOCK_SPECS_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 / 954-b2 and Batch 1): pre/post/portfolio_post cutover guards inspect strategy_spec_registry inside the atomic replacement transaction; serialized with strategyAtomicNavAdoption.ts (Batch 1), strategyRouteNavAdoption.ts (Batch 1), strategyRouteCalibration.ts (Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyLearning.ts (954-b2) via shared 64-bit learning:nav_adoption advisory lock + FOR SHARE on strategy_spec_registry."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "sql_contains": "UPDATE strategy_spec_registry",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "STRATEGY_MARGINAL_EDGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_MARGINAL_EDGE_LOCK_NAV_ADOPTION_PG_SQL",
+        "STRATEGY_MARGINAL_EDGE_ROW_LOCK_SPEC_PAIR_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 / 954-b2 and Batch 1): atomic one-in-one-out promotion/demotion UPDATEs on strategy_spec_registry (2 stmts); serialized with strategyAtomicNavAdoption.ts (Batch 1), strategyRouteNavAdoption.ts (Batch 1), strategyRouteCalibration.ts (Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyLearning.ts (954-b2) via shared 64-bit learning:nav_adoption advisory lock + standalone FOR UPDATE row lock on the candidate/incumbent pair."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "sql_contains": "INSERT INTO observability_events",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))",
+        "STRATEGY_MARGINAL_EDGE_LOCK_OBS_EVENT_PG_SQL",
+        "STRATEGY_MARGINAL_EDGE_GUARD_LOCK_OBS_SHARE_PG_SQL"
+      ],
+      "rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard."
+    },
+    {
+      "file": "worker/src/lib/strategyMetricSnapshots.ts",
+      "sql_contains": "INSERT OR IGNORE INTO strategy_evidence_metric_snapshot_rows_v2",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_metric_snapshot_v2:' || $1::text || ':' || $2::text || ':' || $3::text || ':' || $4::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_metric_snapshot_v2:' || $1::text || ':' || $2::text || ':' || $3::text || ':' || $4::text, 0))",
+        "STRATEGY_METRIC_SNAPSHOT_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_METRIC_SNAPSHOT_ADVISORY_LOCK_PG_SQL",
+        "STRATEGY_METRIC_SNAPSHOT_GUARD_LOCK_RUN_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-table EXISTS write inserts snapshot rows into strategy_evidence_metric_snapshot_rows_v2 only when the winning receipt in strategy_evidence_metric_snapshot_runs_v2 matches (snapshot_run_id, payload_checksum); serialized per (date, definition, mode, scope) via 64-bit advisory lock + FOR SHARE receipt guard."
+    },
+    {
+      "file": "worker/src/lib/strategyMultiHorizonOutcomes.ts",
+      "sql_contains": "INSERT INTO canonical_selection_outcomes_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:canonical_selection_outcomes:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:canonical_selection_outcomes:' || $1::text || ':' || $2::text, 0))",
+        "MULTI_HORIZON_OUTCOMES_LOCK_TIMEOUT_PG_SQL",
+        "MULTI_HORIZON_OUTCOMES_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Batch json_each upsert into canonical_selection_outcomes_v1 serialized with concurrent retireRejectedOutcomes deletes per (horizon_days, label_schema_version) via 64-bit learning:canonical_selection_outcomes:<horizon_days>:<label_schema_version> advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyMultiHorizonOutcomes.ts",
+      "sql_contains": "DELETE FROM canonical_selection_outcomes_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:canonical_selection_outcomes:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:canonical_selection_outcomes:' || $1::text || ':' || $2::text, 0))",
+        "MULTI_HORIZON_OUTCOMES_ROW_LOCK_DELETE_PG_SQL",
+        "MULTI_HORIZON_OUTCOMES_GUARD_LOCK_REJECTIONS_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-table EXISTS/NOT EXISTS/released-floor guarded DELETE on canonical_selection_outcomes_v1 serialized with persistOutcomes per (horizon_days, label_schema_version) via 64-bit advisory lock + standalone FOR UPDATE row lock before DELETE + FOR SHARE guard on price_horizon_label_rejections_v2."
     }
   ]
 }

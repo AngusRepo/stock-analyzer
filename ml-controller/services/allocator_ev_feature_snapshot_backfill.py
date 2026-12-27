@@ -1318,3 +1318,360 @@ def backfill_allocator_ev_feature_snapshots(
         "skip_reasons": aggregate_skip_reasons,
         "results": rows,
     }
+
+
+# ── Card #954 (P1 learning Batch 5): PG-native SQL & locks (additive; D1 unchanged) ──
+#
+# Shared writers on `learning.allocator_ev_snapshot_runs`,
+# `learning.allocator_ev_feature_snapshot_staging`, and
+# `learning.allocator_ev_feature_snapshots`:
+#   - ml-controller/services/allocator_ev_feature_snapshot_backfill.py (954-b5; sole writer)
+#
+# Transaction lock sequence (READ COMMITTED):
+#   Staging write (`_snapshot_staging_statement`):
+#     1. ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#     2. ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL (`learning:allocator_ev_snapshot_publish:<snapshot_date>:<snapshot_source>`)
+#     3. ALLOCATOR_EV_SNAPSHOT_GUARD_LOCK_RUN_SHARE_PG_SQL (`FOR SHARE` on `allocator_ev_snapshot_runs`)
+#     4. ALLOCATOR_EV_SNAPSHOT_STAGING_UPSERT_PG_SQL
+#   Publish batch (`_snapshot_publish_statements`):
+#     1. ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#     2. ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL (`learning:allocator_ev_snapshot_publish:<snapshot_date>:<snapshot_source>`)
+#     3. ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_RUNS_PG_SQL (`FOR UPDATE` on `allocator_ev_snapshot_runs`)
+#     4. ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_SNAPSHOTS_PG_SQL (`FOR UPDATE` on `allocator_ev_feature_snapshots`)
+#     5. ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_STAGING_PG_SQL (`FOR UPDATE` on `allocator_ev_feature_snapshot_staging`)
+#     6. build_allocator_ev_snapshot_publish_upsert_pg_sql(),
+#        ALLOCATOR_EV_SNAPSHOT_PUBLISH_DELETE_STALE_PG_SQL,
+#        ALLOCATOR_EV_SNAPSHOT_PUBLISH_MARK_READY_PG_SQL,
+#        ALLOCATOR_EV_SNAPSHOT_PUBLISH_DELETE_STAGING_PG_SQL
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+ALLOCATOR_EV_SNAPSHOT_PUBLISH_COLUMNS_PG: tuple[str, ...] = (
+    "snapshot_date",
+    "stock_id",
+    "symbol",
+    "forecast_data",
+    "score",
+    "score_components",
+    "alpha_context",
+    "alpha_allocation",
+    "market_heat_expected_return",
+    "market_segment",
+    "recommendation_lane",
+    "snapshot_source",
+    "l4_model_version",
+    "s12_source",
+    "as_of_guard",
+    "source_recommendation_date",
+    "generated_at",
+    "lineage_cohort_id",
+    "generation_mode",
+    "model_set_signature",
+    "target_semantic_version",
+)
+
+ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))"
+)
+
+ALLOCATOR_EV_SNAPSHOT_GUARD_LOCK_RUN_SHARE_PG_SQL = """
+SELECT run_id
+  FROM learning.allocator_ev_snapshot_runs
+ WHERE run_id = $1
+ ORDER BY run_id ASC
+   FOR SHARE
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_RUNS_PG_SQL = """
+SELECT run_id
+  FROM learning.allocator_ev_snapshot_runs
+ WHERE snapshot_date = $1
+   AND snapshot_source = $2
+ ORDER BY run_id ASC
+   FOR UPDATE
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_SNAPSHOTS_PG_SQL = """
+SELECT snapshot_date, stock_id, snapshot_source
+  FROM learning.allocator_ev_feature_snapshots
+ WHERE snapshot_date = $1
+   AND snapshot_source = $2
+ ORDER BY snapshot_date ASC, stock_id ASC, snapshot_source ASC
+   FOR UPDATE
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_STAGING_PG_SQL = """
+SELECT run_id, stock_id
+  FROM learning.allocator_ev_feature_snapshot_staging
+ WHERE run_id = $1
+ ORDER BY run_id ASC, stock_id ASC
+   FOR UPDATE
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_NEXT_SESSION_PG_SQL = """
+SELECT MIN(date) AS next_session_date
+  FROM market.canonical_market_daily
+ WHERE stock_id = '0050'
+   AND source = 'finlab.price'
+   AND sv_compat.sqlite_date(date) > sv_compat.sqlite_date($1)
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_CANONICAL_RUN_HEAD_PG_SQL = """
+SELECT run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key = $1
+ ORDER BY logical_run_key ASC
+ LIMIT 1
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_REFERENCES_PG_SQL = """
+SELECT symbol, signal_date, score_v2, score_components, market_segment,
+       producer_run_id, feature_contract_version, feature_available,
+       feature_rejection_reason, strategy_challenger_route_version,
+       strategy_challenger_route_score
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date >= $1
+   AND signal_date < $2
+   AND score_components IS NOT NULL
+   AND (CASE WHEN sv_compat.json_valid(score_components) THEN score_components::jsonb END ->> 'version') = 'score_v2'
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_RECOMMENDATIONS_PG_SQL = """
+SELECT COALESCE(dr.stock_id, st.id) AS stock_id, dr.symbol, dr.score,
+       dr.alpha_context, dr.alpha_allocation AS existing_alpha_allocation,
+       dr.market_segment, dr.recommendation_lane, dr.current_price,
+       dr.confidence, dr.chip_score, dr.tech_score, dr.ml_score, dr.rank
+  FROM core.daily_recommendations dr
+  LEFT JOIN core.stocks st ON st.symbol = dr.symbol
+ WHERE dr.date = $1
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_PREDICTIONS_PG_SQL = """
+SELECT id, stock_id, generated_at, forecast_data
+  FROM learning.predictions
+ WHERE prediction_date >= $1
+   AND prediction_date < $2
+   AND model_name = 'ensemble'
+   AND forecast_data IS NOT NULL
+   AND (
+     sv_compat.sqlite_date(sv_compat.sqlite_datetime(generated_at, '+8 hours')) <= substr(prediction_date, 1, 10)
+     OR sv_compat.sqlite_datetime(generated_at) < sv_compat.sqlite_datetime($3::text || ' 01:00:00')
+   )
+ ORDER BY stock_id ASC NULLS FIRST,
+          sv_compat.sqlite_datetime(generated_at) DESC NULLS LAST,
+          id DESC
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_STAGING_UPSERT_PG_SQL = """
+INSERT INTO learning.allocator_ev_feature_snapshot_staging (
+    run_id,
+    snapshot_date,
+    stock_id,
+    symbol,
+    forecast_data,
+    score,
+    score_components,
+    alpha_context,
+    alpha_allocation,
+    market_heat_expected_return,
+    market_segment,
+    recommendation_lane,
+    snapshot_source,
+    l4_model_version,
+    s12_source,
+    as_of_guard,
+    source_recommendation_date,
+    generated_at,
+    lineage_cohort_id,
+    generation_mode,
+    model_set_signature,
+    target_semantic_version
+)
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+ WHERE EXISTS (
+   SELECT 1
+     FROM learning.allocator_ev_snapshot_runs r
+    WHERE r.run_id = $23
+      AND r.status = 'writing'
+ )
+ON CONFLICT (run_id, stock_id) DO UPDATE SET
+    snapshot_date = EXCLUDED.snapshot_date,
+    symbol = EXCLUDED.symbol,
+    forecast_data = EXCLUDED.forecast_data,
+    score = EXCLUDED.score,
+    score_components = EXCLUDED.score_components,
+    alpha_context = EXCLUDED.alpha_context,
+    alpha_allocation = EXCLUDED.alpha_allocation,
+    market_heat_expected_return = EXCLUDED.market_heat_expected_return,
+    market_segment = EXCLUDED.market_segment,
+    recommendation_lane = EXCLUDED.recommendation_lane,
+    snapshot_source = EXCLUDED.snapshot_source,
+    l4_model_version = EXCLUDED.l4_model_version,
+    s12_source = EXCLUDED.s12_source,
+    as_of_guard = EXCLUDED.as_of_guard,
+    source_recommendation_date = EXCLUDED.source_recommendation_date,
+    generated_at = EXCLUDED.generated_at,
+    lineage_cohort_id = EXCLUDED.lineage_cohort_id,
+    generation_mode = EXCLUDED.generation_mode,
+    model_set_signature = EXCLUDED.model_set_signature,
+    target_semantic_version = EXCLUDED.target_semantic_version
+WHERE EXISTS (
+  SELECT 1
+    FROM learning.allocator_ev_snapshot_runs r
+   WHERE r.run_id = EXCLUDED.run_id
+     AND r.status = 'writing'
+)
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_RUN_START_PG_SQL = f"""
+INSERT INTO learning.allocator_ev_snapshot_runs (
+    run_id, snapshot_date, snapshot_source, as_of_guard, status,
+    expected_rows, staged_rows, published_rows,
+    native_lineage_rows, reconstructed_lineage_rows, rejected_lineage_rows,
+    error_code, created_at, updated_at
+) VALUES (
+    $1, $2, $3, $4, 'writing',
+    $5, 0, 0,
+    $6, $7, $8,
+    NULL, {_PG_NOW_UTC_EXPR}, {_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (run_id) DO UPDATE SET
+    status = 'writing',
+    expected_rows = EXCLUDED.expected_rows,
+    staged_rows = 0,
+    published_rows = 0,
+    native_lineage_rows = EXCLUDED.native_lineage_rows,
+    reconstructed_lineage_rows = EXCLUDED.reconstructed_lineage_rows,
+    rejected_lineage_rows = EXCLUDED.rejected_lineage_rows,
+    error_code = NULL,
+    updated_at = {_PG_NOW_UTC_EXPR}
+WHERE learning.allocator_ev_snapshot_runs.status = 'writing'
+""".strip()
+
+
+def build_allocator_ev_snapshot_publish_upsert_pg_sql() -> str:
+    cols = ", ".join(ALLOCATOR_EV_SNAPSHOT_PUBLISH_COLUMNS_PG)
+    return f"""
+INSERT INTO learning.allocator_ev_feature_snapshots ({cols})
+SELECT {cols}
+  FROM learning.allocator_ev_feature_snapshot_staging
+ WHERE run_id = $1
+   AND EXISTS (
+     SELECT 1
+       FROM learning.allocator_ev_snapshot_runs own_run
+      WHERE own_run.run_id = learning.allocator_ev_feature_snapshot_staging.run_id
+        AND own_run.status = 'writing'
+   )
+   AND run_id = (
+     SELECT latest.run_id
+       FROM learning.allocator_ev_snapshot_runs latest
+      WHERE latest.snapshot_date = $2
+        AND latest.snapshot_source = $3
+        AND latest.status IN ('writing', 'ready')
+      ORDER BY sv_compat.sqlite_datetime(latest.created_at) DESC NULLS LAST,
+               latest.run_id DESC
+      LIMIT 1
+   )
+ON CONFLICT (snapshot_date, stock_id, snapshot_source) DO UPDATE SET
+    symbol = EXCLUDED.symbol,
+    forecast_data = EXCLUDED.forecast_data,
+    score = EXCLUDED.score,
+    score_components = EXCLUDED.score_components,
+    alpha_context = EXCLUDED.alpha_context,
+    alpha_allocation = EXCLUDED.alpha_allocation,
+    market_heat_expected_return = EXCLUDED.market_heat_expected_return,
+    market_segment = EXCLUDED.market_segment,
+    recommendation_lane = EXCLUDED.recommendation_lane,
+    l4_model_version = EXCLUDED.l4_model_version,
+    s12_source = EXCLUDED.s12_source,
+    as_of_guard = EXCLUDED.as_of_guard,
+    source_recommendation_date = EXCLUDED.source_recommendation_date,
+    generated_at = EXCLUDED.generated_at,
+    lineage_cohort_id = EXCLUDED.lineage_cohort_id,
+    generation_mode = EXCLUDED.generation_mode,
+    model_set_signature = EXCLUDED.model_set_signature,
+    target_semantic_version = EXCLUDED.target_semantic_version
+""".strip()
+
+
+ALLOCATOR_EV_SNAPSHOT_PUBLISH_DELETE_STALE_PG_SQL = """
+DELETE FROM learning.allocator_ev_feature_snapshots
+ WHERE snapshot_date = $1
+   AND snapshot_source = $2
+   AND EXISTS (
+     SELECT 1
+       FROM learning.allocator_ev_snapshot_runs own_run
+      WHERE own_run.run_id = $3
+        AND own_run.status = 'writing'
+   )
+   AND $4 = (
+     SELECT latest.run_id
+       FROM learning.allocator_ev_snapshot_runs latest
+      WHERE latest.snapshot_date = $5
+        AND latest.snapshot_source = $6
+        AND latest.status IN ('writing', 'ready')
+      ORDER BY sv_compat.sqlite_datetime(latest.created_at) DESC NULLS LAST,
+               latest.run_id DESC
+      LIMIT 1
+   )
+   AND stock_id NOT IN (
+     SELECT stock_id
+       FROM learning.allocator_ev_feature_snapshot_staging
+      WHERE run_id = $7
+   )
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_PUBLISH_MARK_READY_PG_SQL = f"""
+UPDATE learning.allocator_ev_snapshot_runs
+   SET status = 'ready',
+       staged_rows = $1,
+       published_rows = $2,
+       published_at = {_PG_NOW_UTC_EXPR},
+       updated_at = {_PG_NOW_UTC_EXPR}
+ WHERE run_id = $3
+   AND status = 'writing'
+   AND run_id = (
+     SELECT latest.run_id
+       FROM learning.allocator_ev_snapshot_runs latest
+      WHERE latest.snapshot_date = $4
+        AND latest.snapshot_source = $5
+        AND latest.status IN ('writing', 'ready')
+      ORDER BY sv_compat.sqlite_datetime(latest.created_at) DESC NULLS LAST,
+               latest.run_id DESC
+      LIMIT 1
+   )
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_PUBLISH_DELETE_STAGING_PG_SQL = """
+DELETE FROM learning.allocator_ev_feature_snapshot_staging
+ WHERE run_id = $1
+   AND EXISTS (
+     SELECT 1
+       FROM learning.allocator_ev_snapshot_runs own_run
+      WHERE own_run.run_id = learning.allocator_ev_feature_snapshot_staging.run_id
+        AND own_run.status = 'ready'
+   )
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_RUN_FAIL_PG_SQL = f"""
+UPDATE learning.allocator_ev_snapshot_runs
+   SET status = 'failed',
+       error_code = $1,
+       updated_at = {_PG_NOW_UTC_EXPR}
+ WHERE run_id = $2
+   AND status = 'writing'
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_STAGED_COUNT_PG_SQL = """
+SELECT COUNT(*)::bigint AS row_count
+  FROM learning.allocator_ev_feature_snapshot_staging
+ WHERE run_id = $1
+""".strip()
+
+ALLOCATOR_EV_SNAPSHOT_PUBLISHED_READBACK_PG_SQL = """
+SELECT status, published_rows
+  FROM learning.allocator_ev_snapshot_runs
+ WHERE run_id = $1
+""".strip()

@@ -343,3 +343,51 @@ export async function buildShadowEvidenceClockReport(
     clocks: results,
   }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+export const SHADOW_A_CLOCK_CURRENT_PG_SQL = `
+SELECT run_id, artifact_version, candidate_route_version, as_of_date, status,
+       sample_count, date_count, train_start_date, train_end_date,
+       oos_start_date, oos_end_date,
+       paired_sample_count, paired_date_count, challenger_incumbent_delta,
+       challenger_incumbent_delta_lcb90, gate_json, evidence_artifact_id
+  FROM learning.strategy_route_calibration_runs_v1
+ WHERE candidate_route_version = $1
+ ORDER BY as_of_date DESC NULLS LAST, created_at DESC NULLS LAST, run_id DESC
+ LIMIT 1
+`.trim()
+
+export const SHADOW_A_CLOCK_PRIOR_PG_SQL = `
+SELECT run_id, artifact_version, candidate_route_version, as_of_date, status,
+       sample_count, date_count, paired_sample_count, paired_date_count
+  FROM learning.strategy_route_calibration_runs_v1
+ WHERE candidate_route_version <> $1
+ ORDER BY as_of_date DESC NULLS LAST, created_at DESC NULLS LAST, run_id DESC
+ LIMIT 1
+`.trim()
+
+// Single-parse MATERIALIZED CTE for `alpha_allocation::jsonb` (Card #979).
+// SQLite EXPLAIN QUERY PLAN scans `idx_rec_date` (`date DESC`) forward (`id ASC`) + stable TEMP B-TREE on `rank ASC`.
+export const RFS_CLOCK_DAILY_RECOMMENDATIONS_PG_SQL = `
+WITH parsed AS MATERIALIZED (
+  SELECT id, date, rank, market_segment,
+         CASE WHEN sv_compat.json_valid(alpha_allocation) THEN alpha_allocation::jsonb END AS alloc_j
+    FROM core.daily_recommendations
+   WHERE alpha_allocation IS NOT NULL
+)
+SELECT date,
+       market_segment,
+       (alloc_j -> 'rfs_shadow_challenger')::text AS evidence
+  FROM parsed
+ WHERE jsonb_typeof(alloc_j -> 'rfs_shadow_challenger') = 'object'
+ ORDER BY date DESC NULLS LAST, rank ASC NULLS FIRST, id ASC
+ LIMIT 5000
+`.trim()
+
+export const PAPER_ORDER_INTENTS_30D_PG_SQL = `
+SELECT trade_date, symbol, LOWER(side) AS side, status
+  FROM paper.paper_order_intents
+ WHERE trade_date >= to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-30 days', 'YYYY-MM-DD')
+ ORDER BY trade_date DESC NULLS LAST, symbol ASC NULLS FIRST, legacy_rowid DESC
+`.trim()

@@ -105,3 +105,90 @@ def run_audit(query_fn: QueryFn) -> dict[str, Any]:
         "failed_checks": failed,
         "checks": checks,
     }
+
+
+# ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+NO_LOOKAHEAD_AUDIT_CHECKS_PG: tuple[tuple[str, str, list[Any]], ...] = (
+    ("active8_oof", """
+SELECT COUNT(*)::bigint AS violations
+  FROM learning.active8_oof_predictions
+ WHERE train_end >= prediction_date
+    OR test_start > prediction_date
+    OR test_end < prediction_date
+    OR label_known_date <= prediction_date
+""".strip(), []),
+    ("l4_oof", """
+SELECT COUNT(*)::bigint AS violations
+  FROM learning.l4_oof_predictions
+ WHERE trained_until >= prediction_date
+""".strip(), []),
+    ("allocator_oof", """
+SELECT COUNT(*)::bigint AS violations
+  FROM learning.allocator_ev_oof_snapshots
+ WHERE s12_asof_date > snapshot_date
+    OR label_known_date <= snapshot_date
+""".strip(), []),
+    ("price_horizon", """
+SELECT COUNT(*)::bigint AS violations
+  FROM learning.price_horizon_labels_v1
+ WHERE entry_date <= price_date
+    OR exit_date < entry_date
+    OR outcome_known_date < exit_date
+""".strip(), []),
+    ("fundamental_pit", """
+SELECT COUNT(*)::bigint AS violations
+  FROM market.canonical_fundamental_features
+ WHERE available_date > as_of_date
+""".strip(), []),
+    ("allocator_native_l4", """
+WITH parsed AS MATERIALIZED (
+  SELECT snapshot_date,
+         CASE WHEN sv_compat.json_valid(alpha_allocation) THEN alpha_allocation::jsonb END AS alloc_j
+    FROM learning.allocator_ev_feature_snapshots
+)
+SELECT COUNT(*)::bigint AS violations
+  FROM parsed
+ WHERE (alloc_j #>> '{l4_alpha_ev,trained_until}') IS NOT NULL
+   AND (alloc_j #>> '{l4_alpha_ev,trained_until}') >= snapshot_date
+""".strip(), []),
+    ("allocator_native_source_date", """
+SELECT COUNT(*)::bigint AS violations
+  FROM learning.allocator_ev_feature_snapshots
+ WHERE source_recommendation_date IS NOT NULL
+   AND source_recommendation_date > snapshot_date
+""".strip(), []),
+    ("canonical_prediction_label", """
+SELECT COUNT(*)::bigint AS violations
+  FROM learning.predictions
+ WHERE verification_label_schema_version = $1
+   AND (
+     prediction_date IS NULL
+     OR verification_label_end_date < prediction_date
+     OR verification_label_known_date <= prediction_date
+   )
+""".strip(), [CANONICAL_LABEL_VERSION]),
+    ("canonical_prediction_label_archived", """
+SELECT COALESCE(SUM(label_v4_violations), 0)::bigint AS violations
+  FROM learning.prediction_cold_stats_v1
+""".strip(), []),
+    ("canonical_selection_label", """
+SELECT COUNT(*)::bigint AS violations
+  FROM learning.canonical_selection_labels_v4
+ WHERE entry_date <= signal_date
+    OR exit_date < entry_date
+    OR outcome_known_date < exit_date
+    OR sv_compat.sqlite_date(created_at) < outcome_known_date
+""".strip(), []),
+    ("strategy_matrix_lineage", """
+SELECT COUNT(*)::bigint AS violations
+  FROM learning.strategy_label_matrix_v4 m
+  LEFT JOIN learning.selection_reference_snapshots_v1 r
+    ON r.signal_date = m.signal_date
+   AND r.symbol = m.symbol
+   AND r.producer_run_id = m.producer_run_id
+ WHERE r.symbol IS NULL
+    OR r.strategy_matrix_status <> 'ready'
+    OR m.strategy_registry_checksum <> r.strategy_registry_checksum
+""".strip(), []),
+)

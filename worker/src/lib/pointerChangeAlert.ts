@@ -68,3 +68,36 @@ export async function alertPointerChangesGuarded(env: Bindings, timeoutMs = 10_0
     return null
   } finally { clearTimeout(timer) }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+export const POINTER_CHANGE_ALERT_CHAMPIONS_PG_SQL = `
+SELECT 'champion:' || model_name AS pointer,
+       champion_artifact_id AS artifact_id,
+       champion_version AS version,
+       promoted_at,
+       promotion_reason AS reason
+  FROM learning.model_champion_pointers
+ WHERE promoted_at >= sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $1)
+    OR updated_at >= sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $2)
+`.trim()
+
+export const POINTER_CHANGE_ALERT_ENSEMBLE_PG_SQL = `
+SELECT 'ensemble' AS pointer,
+       artifact_id,
+       payload_checksum AS version,
+       promoted_at,
+       promotion_reason AS reason
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   AND promoted_at >= sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $1)
+`.trim()
+
+export const POINTER_CHANGE_ALERT_SEEN_LOG_PG_SQL = `
+SELECT 1 AS seen
+  FROM ops.system_logs
+ WHERE cron_name = $1
+   AND message = $2
+ ORDER BY id ASC
+ LIMIT 1
+`.trim()

@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 42
       },
       "market": {
         "total": 569,
@@ -69,7 +69,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 736,
         "writes_requiring_lock": 48,
-        "writes_missing_lock": 48
+        "writes_missing_lock": 47
       },
       "core": {
         "total": 240,
@@ -8280,8 +8280,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared cohort status transition on active8_oof_cohorts (refresh ready / mark ready); serialized per cohort_id with l4_oof_lifecycle.py (954-b3, PR #937) via shared 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:7bc2e5798bd7d4f0",
@@ -8302,8 +8302,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared writer on active8_oof_fold_artifacts; serialized per cohort_id with l4_oof_lifecycle.py (954-b3, PR #937) via shared 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock."
     },
     {
       "statement_key": "learning:write:9e5bce04100ed35c",
@@ -8324,8 +8324,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared cohort lifecycle writer on active8_oof_cohorts and active8_oof_fold_artifacts; serialized per cohort_id with l4_oof_lifecycle.py (954-b3, PR #937) via shared 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:ca974289200bda19",
@@ -8346,8 +8346,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared cohort status transition on active8_oof_cohorts (refresh ready / mark ready); serialized per cohort_id with l4_oof_lifecycle.py (954-b3, PR #937) via shared 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:ec5b2bf67adebe9c",
@@ -8546,8 +8546,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Atomic snapshot publish INSERT..SELECT into allocator_ev_feature_snapshots gated by latest run_id subquery on allocator_ev_snapshot_runs; serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + FOR UPDATE row locks."
     },
     {
       "statement_key": "learning:write:23dfaacc2cce2227",
@@ -8570,8 +8570,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Stale snapshot row DELETE on allocator_ev_feature_snapshots gated by latest run_id + NOT IN staging; serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + standalone FOR UPDATE row lock before DELETE."
     },
     {
       "statement_key": "learning:write:87c2d6fa01483d95",
@@ -8593,8 +8593,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Post-publish staging cleanup DELETE on allocator_ev_feature_snapshot_staging gated by EXISTS (own_run.status='ready'); serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + standalone FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:cd0d4523fbbf3a72",
@@ -8615,8 +8615,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Publish completion UPDATE on allocator_ev_snapshot_runs gated by latest run_id subquery; serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + standalone FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:038b656c8f8891af",
@@ -8682,8 +8682,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Cross-table EXISTS write stages rows into allocator_ev_feature_snapshot_staging gated by allocator_ev_snapshot_runs.status='writing'; serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + FOR SHARE guard on allocator_ev_snapshot_runs."
     },
     {
       "statement_key": "learning:read:82f841f39051df3f",
@@ -21425,8 +21425,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+      "lock_rationale": "CAS-guarded INSERT into parameter_candidate_evidence inspecting parameter_candidate_registry (shared with config_pool.py 954-b6 and gaProductionShadow.ts 954-b6); serialized per candidate_id via 64-bit learning:parameter_candidate:<candidate_id> advisory lock + standalone SELECT candidate_id ... FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:9dfca58214b0d562",
@@ -26574,8 +26574,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared writer clearing summary_version on strategy_label_matrix_runs_v4 before cell mutations; serialized per producer_run_id under shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock."
     },
     {
       "statement_key": "learning:write:736b9ce1e6dcab4b",
@@ -26597,8 +26597,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared writer on strategy_label_matrix_runs_v4 aggregating strategy_label_matrix_v4; serialized per producer_run_id with selectionReferenceEvidence.ts (954-b3, PR #937), selectionReferenceRepair.ts (954-b4), and strategyLearningCutoverContinuity.ts (954-b6) via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock + FOR SHARE matrix lock."
     },
     {
       "statement_key": "learning:read:3752a079933103d8",
@@ -28513,8 +28513,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 / 954-b2 and Batch 1): pre/post/portfolio_post cutover guards inspect strategy_spec_registry inside the atomic replacement transaction; serialized with strategyAtomicNavAdoption.ts (Batch 1), strategyRouteNavAdoption.ts (Batch 1), strategyRouteCalibration.ts (Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyLearning.ts (954-b2) via shared 64-bit learning:nav_adoption advisory lock + FOR SHARE on strategy_spec_registry."
     },
     {
       "statement_key": "learning:write:3e3160e74fc553cd",
@@ -28535,8 +28535,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 / 954-b2 and Batch 1): atomic one-in-one-out promotion/demotion UPDATEs on strategy_spec_registry (2 stmts); serialized with strategyAtomicNavAdoption.ts (Batch 1), strategyRouteNavAdoption.ts (Batch 1), strategyRouteCalibration.ts (Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyLearning.ts (954-b2) via shared 64-bit learning:nav_adoption advisory lock + standalone FOR UPDATE row lock on the candidate/incumbent pair."
     },
     {
       "statement_key": "learning:write:4ff3a68f826c43f6",
@@ -28602,8 +28602,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 / 954-b2 and Batch 1): pre/post/portfolio_post cutover guards inspect strategy_spec_registry inside the atomic replacement transaction; serialized with strategyAtomicNavAdoption.ts (Batch 1), strategyRouteNavAdoption.ts (Batch 1), strategyRouteCalibration.ts (Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyLearning.ts (954-b2) via shared 64-bit learning:nav_adoption advisory lock + FOR SHARE on strategy_spec_registry."
     },
     {
       "statement_key": "learning:write:60e630fbe4e5598d",
@@ -28712,8 +28712,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 / 954-b2 and Batch 1): atomic one-in-one-out promotion/demotion UPDATEs on strategy_spec_registry (2 stmts); serialized with strategyAtomicNavAdoption.ts (Batch 1), strategyRouteNavAdoption.ts (Batch 1), strategyRouteCalibration.ts (Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyLearning.ts (954-b2) via shared 64-bit learning:nav_adoption advisory lock + standalone FOR UPDATE row lock on the candidate/incumbent pair."
     },
     {
       "statement_key": "learning:write:fd04235fa4a2ca54",
@@ -28735,8 +28735,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 / 954-b2 and Batch 1): pre/post/portfolio_post cutover guards inspect strategy_spec_registry inside the atomic replacement transaction; serialized with strategyAtomicNavAdoption.ts (Batch 1), strategyRouteNavAdoption.ts (Batch 1), strategyRouteCalibration.ts (Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyLearning.ts (954-b2) via shared 64-bit learning:nav_adoption advisory lock + FOR SHARE on strategy_spec_registry."
     },
     {
       "statement_key": "learning:read:754dbebd44a504e0",
@@ -28805,8 +28805,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_metric_snapshot_v2:' || $1::text || ':' || $2::text || ':' || $3::text || ':' || $4::text, 0))",
+      "lock_rationale": "Cross-table EXISTS write inserts snapshot rows into strategy_evidence_metric_snapshot_rows_v2 only when the winning receipt in strategy_evidence_metric_snapshot_runs_v2 matches (snapshot_run_id, payload_checksum); serialized per (date, definition, mode, scope) via 64-bit advisory lock + FOR SHARE receipt guard."
     },
     {
       "statement_key": "learning:read:0a8ce918fc1d4ac2",
@@ -28937,8 +28937,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:canonical_selection_outcomes:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Batch json_each upsert into canonical_selection_outcomes_v1 serialized with concurrent retireRejectedOutcomes deletes per (horizon_days, label_schema_version) via 64-bit learning:canonical_selection_outcomes:<horizon_days>:<label_schema_version> advisory lock."
     },
     {
       "statement_key": "learning:write:d8186c05fdef1a58",
@@ -28959,8 +28959,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:canonical_selection_outcomes:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Cross-table EXISTS/NOT EXISTS/released-floor guarded DELETE on canonical_selection_outcomes_v1 serialized with persistOutcomes per (horizon_days, label_schema_version) via 64-bit advisory lock + standalone FOR UPDATE row lock before DELETE + FOR SHARE guard on price_horizon_label_rejections_v2."
     },
     {
       "statement_key": "learning:write:032bd6121e68a013",
@@ -56244,8 +56244,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Deduplicated select-then-insert on ops.observability_events shared with strategyMarginalEdgeV4.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock."
     },
     {
       "statement_key": "ops:read:d7172fd95584d8ac",
@@ -61692,8 +61692,8 @@
       "untranslatable_reason": "insert_select_missing_identity",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard."
     },
     {
       "statement_key": "ops:read:d194a3672406ffcb",

@@ -176,3 +176,99 @@ def combine_prediction_partials(hot: dict, cold: dict | None) -> dict:
         else:
             combined[name] = a + b if kind == 'sum' else (max(a, b) if kind == 'max' else min(a, b))
     return combined
+
+
+# ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+RETENTION_PREDICTION_COLD_STATS_COLUMNS_PG: tuple[str, ...] = (
+    "stock_id",
+    "model_name",
+    "d_total",
+    "d_correct",
+    "d_err_sum",
+    "d_err_n",
+    "d_low_total",
+    "d_low_correct",
+    "d_high_total",
+    "d_high_correct",
+    "d_win_sum",
+    "d_win_n",
+    "d_loss_sum",
+    "d_loss_n",
+    "d_pnl_sum",
+    "d_pnl_n",
+    "d_r_sum",
+    "d_r_n",
+    "d_gross_profit",
+    "d_gross_loss",
+    "d_hit_target",
+    "d_hit_stop",
+    "t_total",
+    "t_wins",
+    "t_losses",
+    "t_pnl_sum",
+    "t_win_sum",
+    "t_loss_sum",
+    "t_max",
+    "t_min",
+    "t_gross_profit",
+    "t_gross_loss",
+    "t_r_sum",
+    "t_r_n",
+    "t_hit_t1",
+    "t_hit_t2",
+    "t_hit_stop",
+    "t_expired",
+    "t_mfe_sum",
+    "t_mfe_n",
+    "t_mae_sum",
+    "t_mae_n",
+    "label_v4_violations",
+    "archived_rows",
+    "updated_at",
+)
+
+RETENTION_ARCHIVED_PREDICTIONS_OVERLAP_PG_SQL = """
+WITH parsed AS MATERIALIZED (
+  SELECT a.artifact_id,
+         CASE WHEN sv_compat.json_valid(a.metadata_json) THEN a.metadata_json::jsonb END AS meta_j
+    FROM ops.run_artifacts a
+   WHERE a.domain = $1
+     AND a.schema_version = $2
+     AND a.retention_class = 'ten_year_cold_archive'
+     AND a.status = 'ready'
+     AND a.payload_deleted_at IS NULL
+)
+SELECT 1 AS hit
+  FROM parsed
+ WHERE COALESCE(meta_j ->> 'coverage_end', '9999-12-31') >= $3
+   AND COALESCE(meta_j ->> 'coverage_start', '0000-01-01') <= $4
+ ORDER BY artifact_id ASC
+ LIMIT 1
+""".strip()
+
+RETENTION_LOAD_PREDICTION_COLD_STATS_PG_SQL = (
+    "SELECT "
+    + ", ".join(RETENTION_PREDICTION_COLD_STATS_COLUMNS_PG)
+    + "\n  FROM learning.prediction_cold_stats_v1\n"
+    " WHERE (stock_id, model_name) > ($1, $2)\n"
+    " ORDER BY stock_id ASC, model_name ASC\n"
+    " LIMIT 2000"
+)
+
+
+def build_hot_prediction_partials_pg_sql() -> str:
+    """Pure PG-native builder for `hot_prediction_partials` derived directly from PREDICTION_COLD_STATS_EXPRESSIONS."""
+    select_parts: list[str] = []
+    for name, kind, expr in PREDICTION_COLD_STATS_EXPRESSIONS:
+        if kind == "count":
+            select_parts.append(f"CAST({expr} AS BIGINT) AS {name}")
+        else:
+            select_parts.append(f"CAST({expr} AS DOUBLE PRECISION) AS {name}")
+    return (
+        "SELECT "
+        + ", ".join(select_parts)
+        + "\n  FROM learning.predictions p\n"
+        " WHERE p.stock_id = $1\n"
+        "   AND p.model_name = $2"
+    )

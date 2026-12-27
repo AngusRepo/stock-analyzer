@@ -360,3 +360,32 @@ async function clearBusy(env: Bindings, businessDate: string) {
   } catch { /* the delete below still ends the streak */ }
   try { await env.KV.delete(opbReplayBusySinceKey(businessDate)) } catch { /* last_clear_at marks it stale */ }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+//
+// Explicit column projection (excludes PG-only `legacy_rowid`).
+// SQLite EXPLAIN QUERY PLAN scans `idx_l4_opb_arm_replay_runs_v1_context_finished` /
+// `idx_l4_opb_arm_replay_runs_v1_finished` backwards -> tie-break by `legacy_rowid DESC`.
+
+export const OPB_REPLAY_RUN_COLUMNS_PG = [
+  'business_date', 'execution_id', 'schema_version', 'status', 'complete',
+  'progress', 'failed_dates_json', 'deferred_dates_json', 'rejected_dates_json',
+  'missing_price_dates_json', 'finished_at', 'warm_start_json', 'context_identity',
+] as const
+
+export const OPB_REPLAY_LATEST_BY_CONTEXT_PG_SQL = `
+SELECT ${OPB_REPLAY_RUN_COLUMNS_PG.join(', ')}
+  FROM learning.l4_opb_arm_replay_runs_v1
+ WHERE business_date = $1
+   AND context_identity = $2
+ ORDER BY finished_at DESC NULLS LAST, legacy_rowid DESC
+ LIMIT 1
+`.trim()
+
+export const OPB_REPLAY_LATEST_LEGACY_PG_SQL = `
+SELECT ${OPB_REPLAY_RUN_COLUMNS_PG.join(', ')}
+  FROM learning.l4_opb_arm_replay_runs_v1
+ WHERE business_date = $1
+ ORDER BY finished_at DESC NULLS LAST, legacy_rowid DESC
+ LIMIT 1
+`.trim()

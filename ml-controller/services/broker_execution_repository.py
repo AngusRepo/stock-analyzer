@@ -11,6 +11,11 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping, Protocol
 
 from services.broker_execution_contract import canonical_json, packet_hash, reduce_leg_state
+from services.live_gateway_backfill_adapter import (
+    is_mapping_like,
+    sanitize_sensitive_text,
+    serialize_broker_event_payload_json,
+)
 from services.live_position_alignment import (
     ALIGNMENT_EVENT_SOURCE,
     ALIGNMENT_EVENT_STATUS,
@@ -717,6 +722,7 @@ class D1BrokerExecutionRepository:
         return current
 
     def mark_submit_unknown(self, leg_id: str, error: str, payload: Mapping[str, Any]) -> None:
+        error = sanitize_sensitive_text(error)  # broker exceptions can carry the Account repr
         self._execute(
             "UPDATE broker_execution_legs SET status='UNKNOWN',last_error=?,updated_at=CURRENT_TIMESTAMP WHERE leg_id=?",
             [error[:500], leg_id],
@@ -760,6 +766,7 @@ class D1BrokerExecutionRepository:
         return {**leg, "status": "UNKNOWN", "last_error": clean_reason}
 
     def mark_submit_rejected(self, leg_id: str, error: str, payload: Mapping[str, Any]) -> None:
+        error = sanitize_sensitive_text(error)
         self._execute(
             """UPDATE broker_execution_legs SET status='REJECTED',last_error=?,completed_at=CURRENT_TIMESTAMP,
                updated_at=CURRENT_TIMESTAMP WHERE leg_id=?""",
@@ -772,11 +779,20 @@ class D1BrokerExecutionRepository:
         self.record_broker_event("SUBMIT_REJECTED", {**dict(payload), "leg_id": leg_id, "error": error[:500]}, source="execution_gateway")
 
     def record_broker_event(self, event_type: str, payload: Mapping[str, Any], *, source: str) -> dict[str, Any]:
-        broker_order_id = str(payload.get("broker_order_id") or payload.get("trade_id") or payload.get("id") or "").strip() or None
-        client_tag = str(payload.get("client_tag") or payload.get("custom_field") or "").strip() or None
-        event_time = str(payload.get("event_time") or payload.get("datetime") or payload.get("ts") or _utc_now())
-        exchange_sequence = _extract_exchange_seqno(payload) or None
-        leg_id_hint = str(payload.get("leg_id") or "").strip() or None
+        raw_mapping: dict[str, Any] = {}
+        if is_mapping_like(payload):
+            try:
+                if isinstance(payload, Mapping):
+                    raw_mapping = dict(payload)
+                else:
+                    raw_mapping = {k: payload.get(k) for k in payload.keys()}
+            except Exception:
+                raw_mapping = {}
+        broker_order_id = str(raw_mapping.get("broker_order_id") or raw_mapping.get("trade_id") or raw_mapping.get("id") or "").strip() or None
+        client_tag = str(raw_mapping.get("client_tag") or raw_mapping.get("custom_field") or "").strip() or None
+        event_time = str(raw_mapping.get("event_time") or raw_mapping.get("datetime") or raw_mapping.get("ts") or _utc_now())
+        exchange_sequence = _extract_exchange_seqno(raw_mapping) or None
+        leg_id_hint = str(raw_mapping.get("leg_id") or "").strip() or None
         legs: list[dict[str, Any]] = []
         if broker_order_id:
             legs = self._query(
@@ -805,7 +821,17 @@ class D1BrokerExecutionRepository:
                 5.0,
             )
             leg = {**leg, "broker_order_id": broker_order_id}
-        event_id = _event_id({**dict(payload), "broker_order_id": broker_order_id, "exchange_sequence": exchange_sequence}, event_type)
+        payload_json = serialize_broker_event_payload_json(payload, event_type=event_type, redact_text=True)
+        try:
+            persisted_payload = json.loads(payload_json)
+        except (TypeError, ValueError):
+            persisted_payload = {}
+        if not isinstance(persisted_payload, Mapping):
+            persisted_payload = {}
+        event_id = _event_id(
+            {**persisted_payload, "broker_order_id": broker_order_id, "exchange_sequence": exchange_sequence},
+            event_type,
+        )
         existing = self._query("SELECT event_id,leg_id FROM broker_execution_events WHERE event_id=? LIMIT 1", [event_id], 5.0)
         if existing:
             # CR r4 F7: even when the event row already exists (e.g. prior retry crashed after
@@ -817,7 +843,7 @@ class D1BrokerExecutionRepository:
                     [leg.get("leg_id"), leg.get("intent_id"), event_id],
                     5.0,
                 )
-            updated = self._apply_event_to_leg(leg, event_type, payload) if leg else None
+            updated = self._apply_event_to_leg(leg, event_type, persisted_payload) if leg else None
             return {
                 "event_id": event_id,
                 "matched": bool(leg or existing[0].get("leg_id")),
@@ -831,20 +857,20 @@ class D1BrokerExecutionRepository:
                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING""",
             [
                 event_id,
-                leg.get("intent_id") if leg else payload.get("intent_id"),
-                leg.get("leg_id") if leg else payload.get("leg_id"),
+                leg.get("intent_id") if leg else persisted_payload.get("intent_id"),
+                leg.get("leg_id") if leg else persisted_payload.get("leg_id"),
                 broker_order_id,
                 client_tag,
                 event_type,
-                str(payload.get("status") or "received"),
+                str(persisted_payload.get("status") or "received"),
                 event_time,
                 exchange_sequence,
-                canonical_json(payload),
+                payload_json,
                 source,
             ],
             5.0,
         )
-        updated = self._apply_event_to_leg(leg, event_type, payload) if leg else None
+        updated = self._apply_event_to_leg(leg, event_type, persisted_payload) if leg else None
         return {"event_id": event_id, "matched": bool(leg), "leg": updated}
 
     def recoverable_legs(self) -> list[dict[str, Any]]:

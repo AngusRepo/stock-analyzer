@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
+from services.live_gateway_backfill_adapter import serialize_broker_event_payload_json
 from services.live_position_alignment import (
     ALIGNMENT_EVENT_SOURCE,
     ALIGNMENT_EVENT_STATUS,
@@ -591,7 +592,11 @@ class LiveLedger:
                     CORPORATE_ACTION_CONFIRMATION_STATUS,
                     confirmed_at,
                     validated["confirmation_id"],
-                    _canonical(record),
+                    serialize_broker_event_payload_json(
+                        record,
+                        event_type=CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                        allow_nan=False,
+                    ),
                     CORPORATE_ACTION_CONFIRMATION_SOURCE,
                     validated["account_scope"],
                     validated["business_date"],
@@ -2616,7 +2621,11 @@ class PgLiveLedger:
                             CORPORATE_ACTION_CONFIRMATION_STATUS,
                             confirmed_at,
                             validated["confirmation_id"],
-                            _canonical(record),
+                            serialize_broker_event_payload_json(
+                                record,
+                                event_type=CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                                allow_nan=False,
+                            ),
                             CORPORATE_ACTION_CONFIRMATION_SOURCE,
                             scope,
                             validated["business_date"],

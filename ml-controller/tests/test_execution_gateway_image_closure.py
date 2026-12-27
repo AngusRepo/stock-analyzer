@@ -78,13 +78,31 @@ def _closure() -> tuple[set[str], set[str]]:
     return seen, third_party
 
 
+def _missing_services(copied: dict[str, str], services: set[str]) -> list[str]:
+    return sorted(f"services/{name}.py" for name in services if f"services/{name}.py" not in copied)
+
+
 def test_gateway_image_copies_every_reachable_services_module() -> None:
     copied = _image_files()
     services, _ = _closure()
     assert "execution_gateway_app.py" in copied
     assert "services/__init__.py" in copied
-    missing = sorted(f"services/{name}.py" for name in services if f"services/{name}.py" not in copied)
+    # Card #987 AC4: auto-backfill converter & wiring module must be reachable and copied.
+    assert "live_gateway_backfill_adapter" in services
+    assert "services/live_gateway_backfill_adapter.py" in copied
+    missing = _missing_services(copied, services)
     assert missing == [], f"Dockerfile.execution-gateway must COPY {missing}"
+
+
+def test_gateway_image_closure_fails_red_if_any_reachable_module_is_missing() -> None:
+    """Card #987 AC4: removing ANY reachable services module from the Dockerfile allowlist turns RED."""
+    copied = _image_files()
+    services, _ = _closure()
+    assert services, "expected non-empty reachable services closure"
+    for name in sorted(services):
+        rel = f"services/{name}.py"
+        dropped = {k: v for k, v in copied.items() if k != rel}
+        assert _missing_services(dropped, services) == [rel]
 
 
 def test_gateway_third_party_imports_are_pinned_in_gateway_requirements() -> None:
@@ -117,6 +135,13 @@ def test_gateway_control_plane_reads_import_inside_image_layout(tmp_path: Path) 
         assert D1BrokerExecutionRepository().daily_side_order_count("2026-11-30", "sell") == 0
         from services.finlab_execution_shadow_service import _default_risk_loader
         assert _default_risk_loader() == {"system": {}}
+        from services.live_gateway_backfill_adapter import convert_broker_fill_records
+        assert convert_broker_fill_records([])["status"] == "not_found"
+        import execution_gateway_app as gw_app
+        assert callable(gw_app.gateway._fill_history_query)
+        assert callable(gw_app.gateway._intraday_trades_query)
+        assert callable(gw_app.gateway._holdings_query)
+        assert callable(gw_app.gateway._alert_callback)
         print("ok")
         """
     )

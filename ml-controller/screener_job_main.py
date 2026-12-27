@@ -206,6 +206,10 @@ def _run_node_screener(run_date: str, run_id: str) -> dict:
 
 
 async def _run() -> int:
+    from services.write_freeze import async_guard_cloud_run_job_write_freeze
+
+    if await async_guard_cloud_run_job_write_freeze("screener-v2") is not None:
+        return 0
     run_date = os.environ.get("SCREENER_RUN_DATE", "") or ""
     run_id = os.environ.get(
         "SCREENER_RUN_ID",

@@ -249,6 +249,10 @@ def _read_premarket_redispatch_decision(uri: str) -> dict:
 
 async def _run() -> int:
     """Execute run_pipeline_v2, callback Worker, return process exit code."""
+    from services.write_freeze import async_guard_cloud_run_job_write_freeze
+
+    if await async_guard_cloud_run_job_write_freeze("pipeline-v2") is not None:
+        return 0
     from graphs.daily_pipeline_v2 import (
         run_pipeline_v2,
         run_pipeline_v2_from_modal_prediction_callback,

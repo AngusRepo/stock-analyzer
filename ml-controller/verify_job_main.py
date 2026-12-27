@@ -91,6 +91,10 @@ def classify_verify_callback_status(
 
 
 async def _run() -> int:
+    from services.write_freeze import async_guard_cloud_run_job_write_freeze
+
+    if await async_guard_cloud_run_job_write_freeze("verify-v2") is not None:
+        return 0
     from graphs.verify_pipeline import run_verify_v2
 
     run_date = os.environ.get("VERIFY_RUN_DATE", "") or ""

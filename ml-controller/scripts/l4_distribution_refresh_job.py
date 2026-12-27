@@ -169,8 +169,11 @@ def prepare_anchor(manifest, bucket, parent, identity, as_of, cadence, source, r
 
 def main() -> None:
     from pg_mirror.hook import install as install_pg_mirror_hook
+    from services.write_freeze import guard_cloud_run_job_write_freeze
 
     install_pg_mirror_hook(source="controller:l4-distribution-refresh")
+    if guard_cloud_run_job_write_freeze("l4-distribution-refresh") is not None:
+        return
     print(json.dumps(execute(as_of=os.environ['L4_REFRESH_DATE'],cadence=os.environ['L4_REFRESH_CADENCE'],target_l3_artifact_id=os.environ.get('L4_PARENT_ARTIFACT_ID'),strategy_role=os.environ['L4_STRATEGY_ROLE'],model_family=os.environ.get('L4_MODEL_FAMILY')),sort_keys=True))
 
 

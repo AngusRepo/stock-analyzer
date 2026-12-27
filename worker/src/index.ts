@@ -63,6 +63,11 @@ import { paper } from './routes/paper'
 import { runIntradayCheck } from './lib/paperEntryTasks'
 import { setupMorningPendingBuys } from './lib/pendingBuyOrchestrator'
 import { workerErrorResponse } from './lib/workerErrorResponse'
+import {
+  checkWriteFreeze,
+  WRITE_FREEZE_KV_KEY,
+  writeFreezeMiddleware,
+} from './lib/writeFreeze'
 
 export const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 app.onError(workerErrorResponse)
@@ -147,6 +152,9 @@ app.use('*', async (c, next) => {
   }
 })
 
+// Card #1019 (SPEC §8.2 #1–#3): Global write-freeze gate for all non-allowlisted mutating HTTP routes.
+app.use('*', writeFreezeMiddleware())
+
 app.route('/api/auth',      auth)
 app.route('/api/stocks',    stocks)
 app.route('/api/market',    market)
@@ -192,7 +200,19 @@ export default {
       return
     }
     await withWorkerLearningMirror(env, ctx, (effectiveEnv) =>
-      withOpsRuntimeScope(effectiveEnv, () => handleScheduledCron(event, effectiveEnv, ctx)),
+      withOpsRuntimeScope(effectiveEnv, async () => {
+        const freeze = await checkWriteFreeze(effectiveEnv)
+        if (freeze.frozen) {
+          console.warn(JSON.stringify({
+            event: 'write_freeze_scheduled_skipped',
+            key: WRITE_FREEZE_KV_KEY,
+            cron: event.cron,
+            checked_at_utc: freeze.checkedAtUtc,
+          }))
+          return
+        }
+        return handleScheduledCron(event, effectiveEnv, ctx)
+      }),
     )
   },
 
@@ -202,6 +222,20 @@ export default {
     ctx: ExecutionContext,
   ): Promise<void> {
     await withWorkerLearningMirror(env, ctx, async (effectiveEnv) => {
+      const freeze = await checkWriteFreeze(effectiveEnv)
+      if (freeze.frozen) {
+        console.warn(JSON.stringify({
+          event: 'write_freeze_queue_dropped',
+          key: WRITE_FREEZE_KV_KEY,
+          batch_size: batch.messages.length,
+          message_types: batch.messages.map((m) => m.body?.type ?? 'unknown').slice(0, 20),
+          checked_at_utc: freeze.checkedAtUtc,
+        }))
+        for (const msg of batch.messages) {
+          msg.ack()
+        }
+        return
+      }
       // One scope per message: a ticket bound while handling one message never leaks into the next.
       for (const msg of batch.messages) {
         await withOpsRuntimeScope(effectiveEnv, async () => {

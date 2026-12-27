@@ -19,6 +19,7 @@ from services.broker_execution_repository import D1BrokerExecutionRepository
 from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
 from services.finlab_live_submit_service import run_finlab_live_submit
 from services.finlab_execution_shadow_service import run_finlab_execution_shadow
+from services.write_freeze import WriteFreezeMiddleware
 
 
 SERVICE_ROLE = os.environ.get("EXECUTION_GATEWAY_SERVICE_ROLE", "")
@@ -58,6 +59,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="StockVision Execution Gateway", version="1.0.0", lifespan=lifespan)
+app.add_middleware(WriteFreezeMiddleware)
 
 
 @app.get("/health")

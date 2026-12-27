@@ -306,6 +306,10 @@ async def _run_corporate_history_weekly() -> int:
 
 
 async def _run() -> int:
+    from services.write_freeze import async_guard_cloud_run_job_write_freeze
+
+    if await async_guard_cloud_run_job_write_freeze("dataset-snapshot-export") is not None:
+        return 0
     if os.environ.get("DATASET_SNAPSHOT_MODE", "").strip() == CORPORATE_HISTORY_WEEKLY_MODE:
         return await _run_corporate_history_weekly()
     run_date = os.environ.get("DATASET_SNAPSHOT_RUN_DATE", "") or os.environ.get("PIPELINE_RUN_DATE", "") or ""

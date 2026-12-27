@@ -960,6 +960,10 @@ def _resolve_callback_producer_metadata_sync(
 
 
 async def _run() -> int:
+    from services.write_freeze import async_guard_cloud_run_job_write_freeze
+
+    if await async_guard_cloud_run_job_write_freeze("active8-oof-materialize") is not None:
+        return 0
     mode = os.environ.get("OOF_MATERIALIZE_MODE", "oof_lifecycle").strip().lower()
     cadence = os.environ.get("OOF_MATERIALIZE_CADENCE", "daily").strip().lower()
     start_date = os.environ.get("OOF_MATERIALIZE_START_DATE", "").strip() or None

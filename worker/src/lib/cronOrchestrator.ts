@@ -13,6 +13,7 @@ import { isTwIntradayTradingMinute } from './twMarketSession'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { settlePaperT2 } from './paperSettlementTasks'
 import { runIntradayRescore } from './paperRescoreTasks'
+import { checkWriteFreeze, WRITE_FREEZE_KV_KEY } from './writeFreeze'
 export { settlePaperT2 } from './paperSettlementTasks'
 
 function twNow() {
@@ -210,6 +211,16 @@ export async function handleScheduledCron(
   env: Bindings,
   ctx: ExecutionContext,
 ) {
+  const freeze = await checkWriteFreeze(env)
+  if (freeze.frozen) {
+    console.warn(JSON.stringify({
+      event: 'write_freeze_scheduled_skipped',
+      key: WRITE_FREEZE_KV_KEY,
+      cron: event.cron,
+      checked_at_utc: freeze.checkedAtUtc,
+    }))
+    return
+  }
   const cron = event.cron
   const twTodayStr = twDateString()
   const twDayOfWeek = twNow().getUTCDay()

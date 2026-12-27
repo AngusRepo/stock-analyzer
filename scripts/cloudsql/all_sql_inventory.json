@@ -69,7 +69,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 736,
         "writes_requiring_lock": 48,
-        "writes_missing_lock": 48
+        "writes_missing_lock": 38
       },
       "core": {
         "total": 240,
@@ -50356,8 +50356,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): `markPayloadDeleted` inspects `ops.artifact_deletion_claims_v1` in an EXISTS predicate while settling `ops.run_artifacts`; serialized via shared `ops:artifact_hard_ref:<artifact_id>` advisory lock + standalone `FOR UPDATE` row locks (`ops.run_artifacts` then `ops.artifact_deletion_claims_v1`)."
     },
     {
       "statement_key": "ops:write:1e1cd8705ef7aacd",
@@ -50379,8 +50379,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): `markDeletionClaimDone` inspects `ops.run_artifacts` (`status='payload_deleted'`) in the same atomic transaction as `markPayloadDeleted`; serialized under shared `ops:artifact_hard_ref:<artifact_id>` advisory lock + standalone `FOR UPDATE` row locks."
     },
     {
       "statement_key": "ops:write:7e8a07716c78c2c4",
@@ -50424,8 +50424,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): `insertDeletionClaim` checks `run_artifacts.hard_ref_count = 0 AND NOT EXISTS(active artifact_hard_references)` before inserting a deletion claim; without `ops:artifact_hard_ref:<artifact_id>` shared byte-for-byte with `artifactLifecycle.ts` and `allocatorEvFeatureArchive.ts`, a concurrent hard-ref retain and expiry claim both succeed under PG READ COMMITTED causing R2 data loss."
     },
     {
       "statement_key": "ops:write:cedd9e1888b04ae4",
@@ -50446,8 +50446,8 @@
       "untranslatable_reason": "unexpected_expression_token",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Scalar 2-arg MIN(3600, 30*(1 << MIN(attempts, 7))) backoff calculation on a single PRIMARY KEY row (`WHERE artifact_id = ? AND owner_id = ? AND status = 'pending'`) in `ops.artifact_deletion_claims_v1`; does not inspect other rows or tables."
     },
     {
       "statement_key": "ops:write:ffa005fad73082e1",
@@ -50468,8 +50468,8 @@
       "untranslatable_reason": "unexpected_expression_token",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Scalar 2-arg MIN(60, 1 << MIN(attempts, 5)) backoff calculation on a single PRIMARY KEY row (`WHERE scrub_id = ?`) in `ops.artifact_d1_scrub_queue`; does not inspect other rows or tables."
     },
     {
       "statement_key": "ops:read:9c33ac6f99f3b0cc",
@@ -50558,8 +50558,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): All 4 `hard_ref_count` recompute updates in `artifactLifecycle.ts` (retainArtifactHardReference, releaseArtifactHardReferencesByOwner, promoteCanonicalRun new/previous) aggregate active rows in `ops.artifact_hard_references`; serialized via per-artifact `ops:artifact_hard_ref:<artifact_id>` advisory lock shared byte-for-byte with `allocatorEvFeatureArchive.ts` (PR #928) and `artifactExpiry.ts` (956-ng), acquired in sorted ascending `artifact_id` order (after `ops:canonical_run_head:<logical_run_key>` for promotions)."
     },
     {
       "statement_key": "ops:write:5708ad0d579bdb54",
@@ -50581,8 +50581,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): All 4 `hard_ref_count` recompute updates in `artifactLifecycle.ts` (retainArtifactHardReference, releaseArtifactHardReferencesByOwner, promoteCanonicalRun new/previous) aggregate active rows in `ops.artifact_hard_references`; serialized via per-artifact `ops:artifact_hard_ref:<artifact_id>` advisory lock shared byte-for-byte with `allocatorEvFeatureArchive.ts` (PR #928) and `artifactExpiry.ts` (956-ng), acquired in sorted ascending `artifact_id` order (after `ops:canonical_run_head:<logical_run_key>` for promotions)."
     },
     {
       "statement_key": "ops:write:76943b2947c1eca6",
@@ -50780,8 +50780,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): All 4 `hard_ref_count` recompute updates in `artifactLifecycle.ts` (retainArtifactHardReference, releaseArtifactHardReferencesByOwner, promoteCanonicalRun new/previous) aggregate active rows in `ops.artifact_hard_references`; serialized via per-artifact `ops:artifact_hard_ref:<artifact_id>` advisory lock shared byte-for-byte with `allocatorEvFeatureArchive.ts` (PR #928) and `artifactExpiry.ts` (956-ng), acquired in sorted ascending `artifact_id` order (after `ops:canonical_run_head:<logical_run_key>` for promotions)."
     },
     {
       "statement_key": "ops:write:ec4ee3825363e906",
@@ -50847,8 +50847,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): All 4 `hard_ref_count` recompute updates in `artifactLifecycle.ts` (retainArtifactHardReference, releaseArtifactHardReferencesByOwner, promoteCanonicalRun new/previous) aggregate active rows in `ops.artifact_hard_references`; serialized via per-artifact `ops:artifact_hard_ref:<artifact_id>` advisory lock shared byte-for-byte with `allocatorEvFeatureArchive.ts` (PR #928) and `artifactExpiry.ts` (956-ng), acquired in sorted ascending `artifact_id` order (after `ops:canonical_run_head:<logical_run_key>` for promotions)."
     },
     {
       "statement_key": "ops:read:6b5e42a954790264",
@@ -50936,8 +50936,8 @@
       "untranslatable_reason": "unexpected_expression_token",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Scalar 2-arg MIN(1440, 1 << MIN(attempts, 10)) backoff calculation on a single PRIMARY KEY row (`WHERE dlq_id = ?`) in `ops.artifact_cleanup_dlq`; does not inspect other rows or tables."
     },
     {
       "statement_key": "ops:write:c2c11f38b36dad3e",

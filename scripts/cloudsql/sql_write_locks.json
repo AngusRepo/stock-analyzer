@@ -32,6 +32,84 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "worker/src/lib/artifactLifecycle.ts",
+      "sql_contains": "SET hard_ref_count=( SELECT COUNT(*) FROM artifact_hard_references r WHERE r.artifact_id=run_artifacts.artifact_id AND r.active=1 )",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+        "ARTIFACT_LIFECYCLE_LOCK_TIMEOUT_PG_SQL",
+        "ARTIFACT_HARD_REF_LOCK_PG_SQL",
+        "CANONICAL_RUN_HEAD_LOCK_PG_SQL",
+        "ARTIFACT_LIFECYCLE_HARD_REF_OWNER_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): All 4 `hard_ref_count` recompute updates in `artifactLifecycle.ts` (retainArtifactHardReference, releaseArtifactHardReferencesByOwner, promoteCanonicalRun new/previous) aggregate active rows in `ops.artifact_hard_references`; serialized via per-artifact `ops:artifact_hard_ref:<artifact_id>` advisory lock shared byte-for-byte with `allocatorEvFeatureArchive.ts` (PR #928) and `artifactExpiry.ts` (956-ng), acquired in sorted ascending `artifact_id` order (after `ops:canonical_run_head:<logical_run_key>` for promotions)."
+    },
+    {
+      "file": "worker/src/lib/artifactLifecycle.ts",
+      "sql_contains": "next_attempt_at=datetime('now', '+' || MIN(60, 1 << MIN(attempts, 5)) || ' minutes')",
+      "lock": "single_row",
+      "rationale": "Scalar 2-arg MIN(60, 1 << MIN(attempts, 5)) backoff calculation on a single PRIMARY KEY row (`WHERE scrub_id = ?`) in `ops.artifact_d1_scrub_queue`; does not inspect other rows or tables."
+    },
+    {
+      "file": "worker/src/lib/artifactLifecycle.ts",
+      "sql_contains": "next_attempt_at=datetime('now', '+' || MIN(1440, 1 << MIN(attempts, 10)) || ' minutes')",
+      "lock": "single_row",
+      "rationale": "Scalar 2-arg MIN(1440, 1 << MIN(attempts, 10)) backoff calculation on a single PRIMARY KEY row (`WHERE dlq_id = ?`) in `ops.artifact_cleanup_dlq`; does not inspect other rows or tables."
+    },
+    {
+      "file": "worker/src/lib/artifactExpiry.ts",
+      "sql_contains": "INSERT INTO artifact_deletion_claims_v1 (artifact_id,r2_key,checksum,status,lease_until,next_attempt_at,claimed_at)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+        "ARTIFACT_EXPIRY_LOCK_TIMEOUT_PG_SQL",
+        "ARTIFACT_EXPIRY_LOCK_PG_SQL",
+        "ARTIFACT_EXPIRY_ARTIFACT_ROW_LOCK_PG_SQL",
+        "ARTIFACT_EXPIRY_CLAIM_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): `insertDeletionClaim` checks `run_artifacts.hard_ref_count = 0 AND NOT EXISTS(active artifact_hard_references)` before inserting a deletion claim; without `ops:artifact_hard_ref:<artifact_id>` shared byte-for-byte with `artifactLifecycle.ts` and `allocatorEvFeatureArchive.ts`, a concurrent hard-ref retain and expiry claim both succeed under PG READ COMMITTED causing R2 data loss."
+    },
+    {
+      "file": "worker/src/lib/artifactExpiry.ts",
+      "sql_contains": "UPDATE run_artifacts SET status='payload_deleted',payload_deleted_at=?,updated_at=CURRENT_TIMESTAMP",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+        "ARTIFACT_EXPIRY_LOCK_TIMEOUT_PG_SQL",
+        "ARTIFACT_EXPIRY_LOCK_PG_SQL",
+        "ARTIFACT_EXPIRY_ARTIFACT_ROW_LOCK_PG_SQL",
+        "ARTIFACT_EXPIRY_CLAIM_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): `markPayloadDeleted` inspects `ops.artifact_deletion_claims_v1` in an EXISTS predicate while settling `ops.run_artifacts`; serialized via shared `ops:artifact_hard_ref:<artifact_id>` advisory lock + standalone `FOR UPDATE` row locks (`ops.run_artifacts` then `ops.artifact_deletion_claims_v1`)."
+    },
+    {
+      "file": "worker/src/lib/artifactExpiry.ts",
+      "sql_contains": "UPDATE artifact_deletion_claims_v1 SET status='done',completed_at=?,owner_id=NULL,",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+        "ARTIFACT_EXPIRY_LOCK_TIMEOUT_PG_SQL",
+        "ARTIFACT_EXPIRY_LOCK_PG_SQL",
+        "ARTIFACT_EXPIRY_ARTIFACT_ROW_LOCK_PG_SQL",
+        "ARTIFACT_EXPIRY_CLAIM_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-ng (SPEC #2-#5, PR #928 S2): `markDeletionClaimDone` inspects `ops.run_artifacts` (`status='payload_deleted'`) in the same atomic transaction as `markPayloadDeleted`; serialized under shared `ops:artifact_hard_ref:<artifact_id>` advisory lock + standalone `FOR UPDATE` row locks."
+    },
+    {
+      "file": "worker/src/lib/artifactExpiry.ts",
+      "sql_contains": "next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ',?,'+' || MIN(3600,30*(1 << MIN(attempts,7))) || ' seconds')",
+      "lock": "single_row",
+      "rationale": "Scalar 2-arg MIN(3600, 30*(1 << MIN(attempts, 7))) backoff calculation on a single PRIMARY KEY row (`WHERE artifact_id = ? AND owner_id = ? AND status = 'pending'`) in `ops.artifact_deletion_claims_v1`; does not inspect other rows or tables."
     }
   ]
 }

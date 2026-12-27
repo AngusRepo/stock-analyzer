@@ -37,7 +37,47 @@ CUTOVER_DOMAIN_ORDER: tuple[str, ...] = (
     "ops",
     "paper",
 )
+# SA Decision #2: Fixed 6-domain rollback write-back order (financial/trading domains first).
+ROLLBACK_DOMAIN_ORDER: tuple[str, ...] = (
+    "execution",
+    "paper",
+    "core",
+    "research",
+    "market",
+    "ops",
+)
 ALL_7_DOMAINS: tuple[str, ...] = CUTOVER_DOMAIN_ORDER + ("learning",)
+
+# SA Decision #7: 1/2 trial import MUST target separate DB `sv_trial_20270102`, NEVER prod DB `stockvision`!
+PROD_FORMAL_DB_NAME = "stockvision"
+TRIAL_FORMAL_DB_NAME = "sv_trial_20270102"
+
+# SA Decision #1: Changelog migration & table metadata.
+CHANGELOG_MIGRATION_PATH: Path = (
+    SCRIPT_DIR / "pg_migrations" / "sv_compat" / "0003_p5_cutover_changelog_triggers.sql"
+)
+CHANGELOG_TABLE_FQN = "sv_compat.p5_cutover_changelog_v1"
+CHANGELOG_TRIGGER_PREFIX = "p5_chg_trg_"
+
+# SA Decision #9: All originally-enabled jobs must be restored before 2027-01-10 20:00 TW.
+SCHEDULER_RESTORE_DEADLINE_TW = "2027-01-10T20:00:00+08:00"
+
+# M1-c Card #991: Wide-table default page sizes for auto-page-shrink D1 export.
+WIDE_TABLE_DEFAULT_PAGE_SIZES: dict[str, int] = {
+    "l4_portfolio_plans_v1": 8,
+    "daily_recommendations": 200,
+}
+DEFAULT_WIDE_EXPORT_PAGE_SIZE = 500
+DEFAULT_GENERAL_EXPORT_PAGE_SIZE = 5000
+D1_RESPONSE_LIMIT_BYTES = 50 * 1024 * 1024  # 50 MB D1 payload limit
+
+# SA Decision #2: D1 REST API batch statement cap.
+D1_MAX_BATCH_STATEMENTS = 100
+
+# SA Decision #11 / CR #15: KV cache propagation & readback retry defaults (prod).
+PROD_KV_CACHE_TTL_WAIT_SEC = 65.0
+PROD_KV_READBACK_RETRY_TIMEOUT_SEC = 75.0
+PROD_KV_READBACK_RETRY_INTERVAL_SEC = 2.0
 
 # SPEC §8 #1: ops & paper MUST be re-captured from current main and rebuilt via build_pg_ddl.py
 # so stale DDL never overwrites Card #962 fixes.
@@ -90,14 +130,20 @@ READONLY_MONITOR_JOBS: frozenset[str] = frozenset(
     }
 )
 
-# SPEC §8 #3: Learning dual-write mirror queue tables in ops.
+# SA Decision #6: Learning dual-write mirror queue tables stay hardcoded on D1 until
+# learning stops dual-writing. Never use an unread KV key; exclude from rollback diff!
 LEARNING_MIRROR_OUTBOX_TABLES: tuple[str, ...] = (
     "pg_mirror_outbox_v1",
     "pg_mirror_outbox_parts_v1",
 )
-OPS_LEARNING_MIRROR_OUTBOX_ROUTING_KEY = "db:routing:v1:ops:learning_mirror_outbox"
+HARDCODED_D1_ONLY_OPS_TABLES: frozenset[str] = frozenset(LEARNING_MIRROR_OUTBOX_TABLES)
 ROUTING_STRICT_KEY = "db:routing:strict"
 ROUTING_KEY_PREFIX = "db:routing:v1:"
+KV_ROUTING_RUNTIME_REGISTRY_PATH: Path = SCRIPT_DIR / "kv_routing_runtime_registry.json"
+REGISTERED_ROUTING_KV_KEYS: tuple[str, ...] = tuple(
+    f"{ROUTING_KEY_PREFIX}{d}" for d in ALL_7_DOMAINS
+) + (ROUTING_STRICT_KEY,)
+WRITE_FREEZE_KV_KEY = "db:maintenance:write_freeze"
 
 # #798 SPEC §6 Rule 3: Post-T0 retention artifacts excluded from PG->D1 backfill.
 RETENTION_RELEASE_TABLES: frozenset[str] = frozenset(
@@ -120,7 +166,10 @@ OPS_RETENTION_LEDGER_TABLES: frozenset[str] = frozenset(
     }
 )
 EXCLUDED_BACKFILL_TABLES: frozenset[str] = (
-    RETENTION_RELEASE_TABLES | COLD_AGGREGATE_TABLES | OPS_RETENTION_LEDGER_TABLES
+    RETENTION_RELEASE_TABLES
+    | COLD_AGGREGATE_TABLES
+    | OPS_RETENTION_LEDGER_TABLES
+    | HARDCODED_D1_ONLY_OPS_TABLES
 )
 
 ARCHIVE_RUN_ARTIFACT_RETENTION_CLASSES: frozenset[str] = frozenset(
@@ -162,6 +211,10 @@ REQUIRED_DENY_DATES_DEFAULT: tuple[str, ...] = (
     "2027-02-06",
 )
 
+# The import gate only needs the cutover weekend. 2/6 is a later move of the same deny window
+# (SPEC §8 #6), so requiring it here would refuse the import when P0.2 is followed exactly.
+CUTOVER_DENY_DATES: tuple[str, ...] = REQUIRED_DENY_DATES_DEFAULT[:3]
+
 ROLLBACK_SLA_MAX_SECONDS: float = 1800.0  # 30 minutes (SPEC §8 #5 & 母 SPEC #7)
 
 # Redaction & secret-leak detection patterns (aligned with E1, Card #972, p12_secret_scan.ps1).
@@ -171,6 +224,13 @@ REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "conninfo_password",
         re.compile(r"(?i)\bpassword\s*=\s*(?:'(?:\\'|[^'])*'|\"(?:\\\"|[^\"])*\"|\S+)"),
     ),
+    ("pgpassword_env", re.compile(r"(?i)\bPGPASSWORD\s*=\s*\S+")),
+    # PG puts row values in DETAIL/CONTEXT.
+    ("pg_error_detail", re.compile(r"(?im)^\s*(?:DETAIL|CONTEXT):.*$")),
+    ("bucket_uri", re.compile(r"(?i)\b(?:gs|r2|s3)://[^\s'\"<>]+")),
+    ("gcp_project_name", re.compile(r"(?i)\bproject\s*[=:\[ ]\s*\[?[a-z][a-z0-9]*-[a-z0-9-]+")),
+    ("gcp_project_number", re.compile(r"\b\d{12}\b")),
+    ("uuid", re.compile(r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")),
     ("anthropic_key", re.compile(r"sk-ant-api[0-9A-Za-z_\-]+")),
     ("github_pat", re.compile(r"github_pat_[0-9A-Za-z_]+")),
     ("cf_user_token", re.compile(r"cfut_[0-9A-Za-z]+")),
@@ -178,6 +238,7 @@ REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("modal_token", re.compile(r"\bas-[0-9A-Za-z]{20,}\b")),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")),
     ("sa_email", re.compile(r"[A-Za-z0-9._+-]+@[A-Za-z0-9._-]+\.(?:iam|developer)\.gserviceaccount\.com\b", re.IGNORECASE)),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")),
     ("gcp_project_path", re.compile(r"\bprojects/[A-Za-z0-9._-]+\b")),
     ("cloudsql_conn_name", re.compile(r"\b[a-z][a-z0-9-]{4,29}:[a-z]+-[a-z0-9-]+:[A-Za-z0-9._-]+\b")),
     ("cf_account_path", re.compile(r"/accounts/[0-9a-f]{20,}", re.IGNORECASE)),
@@ -193,6 +254,10 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 class RedactionViolationError(RuntimeError):
     """Raised fail-closed when a receipt or log payload contains unredacted secrets/PII."""
+
+
+class ProdStepNotImplementedError(RuntimeError):
+    """Raised fail-closed when a prod step would report success without doing the work."""
 
 
 class GoFlagRequiredError(RuntimeError):
@@ -516,6 +581,52 @@ def check_deny_period_coverage(
             else []
         ),
     }
+
+
+def load_kv_routing_runtime_registry(path: Path | None = None) -> dict[str, Any]:
+    """Load & validate SA Decision #8 runtime-owned KV routing registry (all 7 domains + strict)."""
+    reg_path = path or KV_ROUTING_RUNTIME_REGISTRY_PATH
+    data = json.loads(reg_path.read_text(encoding="utf-8"))
+    if data.get("schema_version") != "stockvision-kv-routing-runtime-registry-v1":
+        raise ValueError(f"Invalid kv_routing_runtime_registry schema_version: {data.get('schema_version')!r}")
+    keys = data.get("keys")
+    if not isinstance(keys, dict):
+        raise ValueError("kv_routing_runtime_registry missing keys map")
+    missing = [k for k in REGISTERED_ROUTING_KV_KEYS if k not in keys]
+    if missing:
+        raise ValueError(f"kv_routing_runtime_registry missing required runtime keys: {missing}")
+    for k in REGISTERED_ROUTING_KV_KEYS:
+        entry = keys[k]
+        if entry.get("ownership") != "runtime_owned" or entry.get("drift_policy") != "alert_only_no_auto_writeback":
+            raise ValueError(f"kv_routing_runtime_registry invalid policy for {k}: {entry!r}")
+    return data
+
+
+def resolve_d1_database_names_from_wrangler(wrangler_toml: Path | None = None) -> dict[str, str]:
+    """Resolve real Cloudflare D1 database_name per StockVision domain from worker/wrangler.toml."""
+    import tomllib
+
+    toml_path = wrangler_toml or (REPO_ROOT / "worker" / "wrangler.toml")
+    cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    binding_to_domain = {
+        "CORE_DB": "core",
+        "MARKET_DB": "market",
+        "RESEARCH_DB": "research",
+        "EXECUTION_DB": "execution",
+        "OPS_DB": "ops",
+        "PAPER_DB": "paper",
+        "LEARNING_DB": "learning",
+    }
+    resolved: dict[str, str] = {}
+    for entry in cfg.get("d1_databases") or []:
+        binding = str(entry.get("binding") or "").strip().upper()
+        db_name = str(entry.get("database_name") or "").strip()
+        if binding in binding_to_domain and db_name:
+            resolved[binding_to_domain[binding]] = db_name
+    for d in ALL_7_DOMAINS:
+        if d not in resolved:
+            resolved[d] = f"stockvision-{d}-db"
+    return resolved
 
 
 def load_scheduler_jobs(scheduler_json_path: Path | None = None) -> list[dict[str, Any]]:

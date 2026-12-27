@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
-"""Card #958 (P5, Tool 1): Pre-Cutover Write Freeze, Retention Pause & Baseline Receipt.
+"""Card #958 (P5, Tool 1): Full Write Freeze, Retention Pause, In-Flight Drain & State-Preserving Restore.
 
-SPEC references:
-  - output/cloudsql-pg-native-cutover-20261225/SPEC.md (#6 切換方式: 週末停寫)
-  - output/pg-retention-798-20261227/SPEC.md §2 & §9 (暫停 10 個開著的工作，等進行中的批次結束，記下表列數)
-
-Modes:
-  - `--plan` (default): Zero mutations; prints planned scheduler pauses, all 10 active
-    retention jobs, and target domains/tables.
-  - `--apply`:
-      * `--target local`: Mutates local scheduler state JSON file (`--scheduler-state-file`),
-        drains simulated in-flight batches, and records exact SQLite baseline row counts.
-      * `--target prod`: Requires explicit `--go` (Wei approval!). Pauses GCP Cloud Scheduler
-        write jobs + all 10 active retention jobs via `gcloud scheduler jobs pause`, waits for
-        in-flight batches to drain, and writes a redacted baseline receipt JSON.
+SPEC & Claude SA Decisions:
+  - SA #3 (Full write freeze): Check & pause/drain ALL write classes:
+      1. GCP Cloud Scheduler write jobs + 10 active retention jobs (only pausing currently-ENABLED jobs!)
+      2. In-flight Cloud Run Jobs executions
+      3. Cloudflare Queues backlog
+      4. Modal callbacks / active runs
+      5. Worker HTTP / Admin write APIs freeze gate
+      6. Learning mirror / hook quiescence check
+    Fail closed: if ANY writer/in-flight status is unreadable, missing, or unknown ->
+    assume still writing (`WriteFreezeProbeUnknownError`) and ABORT!
+  - SA #9 / CR #17 / CR #18: Save original scheduler job states BEFORE pausing;
+    skip already-paused jobs (e.g. `pg-mirror-catchup`); write `FREEZE_INCOMPLETE` receipt
+    on mid-way pause failure; restore ONLY originally-ENABLED jobs (never enabling dormant
+    or originally-paused jobs, and keeping `r2-retention-sweep` & `orphan-reachability-gc`
+    PAUSED until no-rollback) with live readback verification before `2027-01-10 20:00 TW`!
 """
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -33,10 +39,29 @@ if str(SCRIPT_DIR) not in sys.path:
 import p5_common as common  # noqa: E402
 
 SCHEMA_VERSION = "stockvision-p5-freeze-receipt-v1"
+UNFREEZE_SCHEMA_VERSION = "stockvision-p5-unfreeze-receipt-v1"
+REQUIRED_WRITER_PROBES: tuple[str, ...] = (
+    "cloud_run_jobs",
+    "cloudflare_queues",
+    "modal_callbacks",
+    "admin_apis",
+)
 
 
 class FreezeDrainTimeoutError(RuntimeError):
     """Raised fail-closed if in-flight batches do not drain within the deadline."""
+
+
+class WriteFreezeProbeUnknownError(RuntimeError):
+    """Raised fail-closed (SA #3) when ANY writer/in-flight status is unknown/unreadable."""
+
+
+class FreezeIncompleteError(RuntimeError):
+    """Raised when pausing schedulers fails mid-way after writing a partial receipt."""
+
+
+class UnfreezeError(RuntimeError):
+    """Raised fail-closed when scheduler restore or readback fails."""
 
 
 def _default_local_scheduler_state(
@@ -47,6 +72,7 @@ def _default_local_scheduler_state(
     for j in targets["active_retention_jobs_10"]:
         jobs_state[j] = "ENABLED"
     for j in targets["write_schedulers"]:
+        # Respect explicit paused/disabled annotations in manifest if present.
         jobs_state[j] = "ENABLED"
     for j in targets["dormant_retention_jobs_8"]:
         jobs_state[j] = "PAUSED"
@@ -55,6 +81,8 @@ def _default_local_scheduler_state(
     return {
         "jobs": jobs_state,
         "in_flight_batches": 0,
+        "writer_probes": {k: 0 for k in REQUIRED_WRITER_PROBES},
+        "admin_write_freeze": False,
         "pg_retention_enabled": False,
         "updated_at": common.utc_now_iso(),
     }
@@ -69,6 +97,43 @@ def load_or_init_local_scheduler_state(
     state = _default_local_scheduler_state(scheduler_jobs)
     common.atomic_write_json(state_file, state)
     return state
+
+
+def list_scheduler_states_gcloud(*, location: str = "asia-east1") -> dict[str, str]:
+    """Query live Cloud Scheduler job states (`ENABLED` / `PAUSED` / etc.) via gcloud."""
+    res = subprocess.run(
+        [
+            "gcloud",
+            "scheduler",
+            "jobs",
+            "list",
+            f"--location={location}",
+            "--format=json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if res.returncode != 0:
+        err = common.sanitize_text(res.stderr or res.stdout)
+        raise WriteFreezeProbeUnknownError(f"gcloud_scheduler_list_failed:{err[:200]}")
+    try:
+        items = json.loads(res.stdout or "[]")
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(f"gcloud_scheduler_list_invalid_json:{type(exc).__name__}") from exc
+    if not isinstance(items, list):
+        raise WriteFreezeProbeUnknownError("gcloud_scheduler_list_not_a_list")
+    out: dict[str, str] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_name = str(item.get("name") or "").strip()
+        jid = raw_name.rsplit("/", 1)[-1] if "/" in raw_name else raw_name
+        state = str(item.get("state") or "UNKNOWN").strip().upper()
+        if jid:
+            out[jid] = state
+    return out
 
 
 def pause_job_gcloud(job_id: str, *, location: str = "asia-east1") -> None:
@@ -90,6 +155,219 @@ def pause_job_gcloud(job_id: str, *, location: str = "asia-east1") -> None:
     if res.returncode != 0:
         err = common.sanitize_text(res.stderr or res.stdout)
         raise RuntimeError(f"gcloud_pause_failed:{job_id}:{err[:200]}")
+
+
+def resume_job_gcloud(job_id: str, *, location: str = "asia-east1") -> None:
+    res = subprocess.run(
+        [
+            "gcloud",
+            "scheduler",
+            "jobs",
+            "resume",
+            job_id,
+            f"--location={location}",
+            "--quiet",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if res.returncode != 0:
+        err = common.sanitize_text(res.stderr or res.stdout)
+        raise RuntimeError(f"gcloud_resume_failed:{job_id}:{err[:200]}")
+
+
+def probe_cloud_run_inflight_gcloud(*, region: str = "asia-east1") -> int:
+    """Count running/active Cloud Run Job executions; fail closed on any error."""
+    res = subprocess.run(
+        [
+            "gcloud",
+            "run",
+            "jobs",
+            "executions",
+            "list",
+            f"--region={region}",
+            "--format=json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if res.returncode != 0:
+        err = common.sanitize_text(res.stderr or res.stdout)
+        raise WriteFreezeProbeUnknownError(f"cloud_run_executions_probe_failed:{err[:180]}")
+    try:
+        items = json.loads(res.stdout or "[]")
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(f"cloud_run_executions_invalid_json:{type(exc).__name__}") from exc
+    if not isinstance(items, list):
+        raise WriteFreezeProbeUnknownError("cloud_run_executions_not_a_list")
+    active = 0
+    for ex in items:
+        if not isinstance(ex, dict):
+            continue
+        status = ex.get("status") or {}
+        if int(status.get("runningCount") or 0) > 0:
+            active += 1
+            continue
+        if not status.get("completionTime"):
+            conds = status.get("conditions") or []
+            completed = any(
+                c.get("type") == "Completed" and c.get("status") in ("True", "False")
+                for c in conds
+                if isinstance(c, dict)
+            )
+            if not completed:
+                active += 1
+    return active
+
+
+def probe_cloudflare_queues_rest(
+    *,
+    account_id: str | None = None,
+    api_token: str | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> int:
+    """Query Cloudflare Queues backlog via REST API; fail closed if unreachable/unconfigured."""
+    acct = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    tok = (api_token or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+    if not acct or not tok:
+        raise WriteFreezeProbeUnknownError(
+            "cloudflare_queues_probe_unconfigured: missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN"
+        )
+    url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/queues"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+    )
+    fn = opener or urllib.request.urlopen
+    try:
+        with fn(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(
+            f"cloudflare_queues_probe_failed:{common.sanitize_text(str(exc), (tok, acct))[:160]}"
+        ) from exc
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise WriteFreezeProbeUnknownError("cloudflare_queues_probe_unsuccessful")
+    queues = payload.get("result")
+    if not isinstance(queues, list):
+        raise WriteFreezeProbeUnknownError("cloudflare_queues_probe_invalid_result")
+    pending = 0
+    for q in queues:
+        if not isinstance(q, dict):
+            continue
+        # Fail closed if queue reports messages_count / backlog > 0 or unknown negative value.
+        for key in ("messages_count", "backlog_messages", "pending_messages"):
+            if key in q and q[key] is not None:
+                val = int(q[key])
+                if val < 0:
+                    raise WriteFreezeProbeUnknownError(f"cloudflare_queue_unknown_backlog:{q.get('queue_name')}")
+                pending += val
+                break
+    return pending
+
+
+def probe_http_inflight_endpoint(
+    *,
+    probe_name: str,
+    url: str | None,
+    bearer_token: str | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> int:
+    """Query a status endpoint (Modal callback status / Worker admin freeze gate); fail closed on unknown."""
+    clean_url = str(url or "").strip()
+    if not clean_url:
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_probe_unconfigured: status URL missing")
+    headers = {"Accept": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    req = urllib.request.Request(clean_url, method="GET", headers=headers)
+    fn = opener or urllib.request.urlopen
+    try:
+        with fn(req, timeout=30) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(
+            f"{probe_name}_probe_failed:{common.sanitize_text(str(exc), (bearer_token or '',))[:160]}"
+        ) from exc
+    if not isinstance(body, dict):
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_probe_invalid_json")
+    if body.get("status") == "unknown" or body.get("unknown") is True:
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_status_unknown")
+    if "active_count" in body:
+        val = body["active_count"]
+    elif "in_flight" in body:
+        val = body["in_flight"]
+    elif "write_freeze_active" in body:
+        if body["write_freeze_active"] is True:
+            val = 0
+        else:
+            raise WriteFreezeProbeUnknownError(f"{probe_name}_write_freeze_not_active")
+    else:
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_missing_count_field")
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_invalid_count:{val!r}")
+    return val
+
+
+def build_prod_writer_probes(
+    *,
+    region: str = "asia-east1",
+    modal_status_url: str | None = None,
+    admin_status_url: str | None = None,
+    admin_token: str | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> dict[str, Callable[[], int | None]]:
+    """Construct real prod fail-closed writer probes across all 4 non-scheduler classes (SA #3)."""
+    modal_url = modal_status_url or os.environ.get("STOCKVISION_MODAL_STATUS_URL")
+    admin_url = admin_status_url or os.environ.get("STOCKVISION_ADMIN_FREEZE_STATUS_URL")
+    token = admin_token or os.environ.get("STOCKVISION_ADMIN_API_TOKEN")
+    return {
+        "cloud_run_jobs": lambda: probe_cloud_run_inflight_gcloud(region=region),
+        "cloudflare_queues": lambda: probe_cloudflare_queues_rest(opener=opener),
+        "modal_callbacks": lambda: probe_http_inflight_endpoint(
+            probe_name="modal_callbacks", url=modal_url, bearer_token=token, opener=opener
+        ),
+        "admin_apis": lambda: probe_http_inflight_endpoint(
+            probe_name="admin_apis", url=admin_url, bearer_token=token, opener=opener
+        ),
+    }
+
+
+def evaluate_writer_probes_fail_closed(
+    writer_probes: Mapping[str, Callable[[], Any]],
+    *,
+    required_probes: Sequence[str] = REQUIRED_WRITER_PROBES,
+) -> tuple[int, dict[str, int]]:
+    """Run every required writer probe; ANY missing/None/exception/negative value aborts fail-closed!"""
+    missing = [name for name in required_probes if name not in writer_probes]
+    if missing:
+        raise WriteFreezeProbeUnknownError(
+            f"REFUSED (SA #3): missing mandatory writer freeze probe(s): {missing}; assuming still writing"
+        )
+    counts: dict[str, int] = {}
+    total = 0
+    for name, fn in writer_probes.items():
+        try:
+            raw = fn()
+        except WriteFreezeProbeUnknownError:
+            raise
+        except Exception as exc:
+            raise WriteFreezeProbeUnknownError(
+                f"REFUSED (SA #3): writer probe {name!r} unreadable ({type(exc).__name__}: "
+                f"{common.sanitize_text(str(exc))[:140]}); assuming still writing"
+            ) from exc
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise WriteFreezeProbeUnknownError(
+                f"REFUSED (SA #3): writer probe {name!r} returned unknown/invalid value {raw!r}; assuming still writing"
+            )
+        counts[name] = raw
+        total += raw
+    return total, counts
 
 
 def collect_local_sqlite_baseline_counts(
@@ -118,23 +396,55 @@ def collect_local_sqlite_baseline_counts(
     return counts
 
 
+def collect_local_sqlite_table_digests(
+    sqlite_dir: Path,
+    domains: Sequence[str],
+    *,
+    excluded_tables_by_domain: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Record per-table (row_count, canonical_sha256) at T0 for CR #12 leaked-D1-writer detection."""
+    excl_map = excluded_tables_by_domain or {"core": ("stock_analysis_reports",)}
+    digests: dict[str, dict[str, dict[str, Any]]] = {}
+    for domain in domains:
+        db_path = sqlite_dir / f"{domain}.sqlite"
+        if not db_path.exists():
+            raise FileNotFoundError(f"Missing local SQLite domain DB: {db_path.name}")
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            tables = common.get_sqlite_user_tables(conn, excluded=excl_map.get(domain, ()))
+            dom_dig: dict[str, dict[str, Any]] = {}
+            for tbl in tables:
+                if common.is_excluded_backfill_table(tbl):
+                    continue
+                cnt, sha = common.compute_sqlite_table_checksum(conn, tbl)
+                dom_dig[tbl] = {"rows": cnt, "sha256": sha}
+            digests[domain] = dom_dig
+        finally:
+            conn.close()
+    return digests
+
+
 def wait_for_inflight_drain(
     probe_fn: Callable[[], int],
     *,
     timeout_sec: float = 120.0,
     poll_interval_sec: float = 0.05,
 ) -> tuple[int, float]:
-    """Poll in-flight batch count until 0; fail closed on timeout."""
+    """Poll in-flight batch count until 0; fail closed on timeout or unknown value."""
     t0 = time.monotonic()
     polls = 0
     while True:
         polls += 1
-        inflight = int(probe_fn())
-        if inflight <= 0:
+        raw = probe_fn()
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise WriteFreezeProbeUnknownError(
+                f"REFUSED (SA #3): in-flight probe returned unknown status {raw!r}; assuming still writing"
+            )
+        if raw == 0:
             return polls, round(time.monotonic() - t0, 4)
         if (time.monotonic() - t0) >= timeout_sec:
             raise FreezeDrainTimeoutError(
-                f"in_flight_drain_timeout:remaining={inflight}:elapsed={round(time.monotonic() - t0, 2)}s"
+                f"in_flight_drain_timeout:remaining={raw}:elapsed={round(time.monotonic() - t0, 2)}s"
             )
         time.sleep(poll_interval_sec)
 
@@ -152,9 +462,14 @@ def run_freeze_writes(
     location: str = "asia-east1",
     drain_timeout_sec: float = 120.0,
     inflight_probe_fn: Callable[[], int] | None = None,
+    writer_probes: Mapping[str, Callable[[], Any]] | None = None,
+    list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
     pause_fn: Callable[[str], None] | None = None,
+    kv_put: Callable[[str, str], None] | None = None,
+    kv_get: Callable[[str], str | None] | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
+    """Freeze ALL writers (SA #3), preserve original scheduler states (SA #9), and record T0."""
     common.require_explicit_go(target, apply, go, "p5_freeze_writes")
 
     t_start = time.monotonic()
@@ -168,11 +483,16 @@ def run_freeze_writes(
 
     mode = "apply" if apply else "plan"
     t0_utc = common.utc_now_iso()
+    original_job_states: dict[str, str] = {}
     paused_retention_verified: list[str] = []
     paused_write_verified: list[str] = []
+    already_paused_skipped: list[str] = []
     drain_polls = 0
     drain_elapsed_sec = 0.0
+    writer_probe_counts: dict[str, int] = {}
     baseline_counts: dict[str, dict[str, int]] = {}
+    baseline_digests: dict[str, dict[str, dict[str, Any]]] = {}
+    admin_write_freeze_verified = False
 
     if apply:
         if target == "local":
@@ -180,15 +500,56 @@ def run_freeze_writes(
                 raise ValueError("--scheduler-state-file is required in --target local --apply mode")
             state = load_or_init_local_scheduler_state(scheduler_state_file, scheduler_jobs)
             jobs_map: dict[str, str] = state.setdefault("jobs", {})
-            for jid in jobs_to_pause:
-                if pause_fn is not None:
-                    pause_fn(jid)
-                jobs_map[jid] = "PAUSED"
-            # Ensure dormant 8 retention jobs remain PAUSED (never accidentally enabled).
+            # SA #9 / CR #18: snapshot original states BEFORE any mutation!
+            for jid in sorted(set(jobs_to_pause) | set(dormant_ret_8) | set(jobs_map.keys())):
+                original_job_states[jid] = str(jobs_map.get(jid) or "PAUSED").upper()
+
+            paused_so_far: list[str] = []
+            try:
+                for jid in jobs_to_pause:
+                    orig = original_job_states.get(jid, "ENABLED")
+                    if orig == "PAUSED":
+                        already_paused_skipped.append(jid)
+                        continue
+                    if pause_fn is not None:
+                        pause_fn(jid)
+                    jobs_map[jid] = "PAUSED"
+                    paused_so_far.append(jid)
+            except Exception as exc:
+                state["updated_at"] = common.utc_now_iso()
+                common.atomic_write_json(scheduler_state_file, state)
+                partial = {
+                    "schema_version": SCHEMA_VERSION,
+                    "mode": "apply",
+                    "target": target,
+                    "git_sha": common.git_head_sha(),
+                    "original_job_states": original_job_states,
+                    "paused_before_failure": paused_so_far,
+                    "already_paused_skipped": already_paused_skipped,
+                    "error": common.sanitize_text(str(exc))[:200],
+                    "status": "FREEZE_INCOMPLETE",
+                }
+                if out_path is not None:
+                    common.atomic_write_json(out_path, partial)
+                raise FreezeIncompleteError(
+                    f"FREEZE_INCOMPLETE: paused={len(paused_so_far)} failed={common.sanitize_text(str(exc))[:140]}"
+                ) from exc
+
             for jid in dormant_ret_8:
                 jobs_map[jid] = "PAUSED"
+            state["admin_write_freeze"] = True
             state["updated_at"] = common.utc_now_iso()
             common.atomic_write_json(scheduler_state_file, state)
+
+            if kv_put is not None:
+                kv_put(common.WRITE_FREEZE_KV_KEY, json.dumps({"frozen": True, "at": common.utc_now_iso()}))
+                if kv_get is not None:
+                    rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
+                    admin_write_freeze_verified = rb_wf.get("frozen") is True
+                else:
+                    admin_write_freeze_verified = True
+            else:
+                admin_write_freeze_verified = True
 
             # Readback verification on local state file.
             readback = json.loads(scheduler_state_file.read_text(encoding="utf-8"))
@@ -202,33 +563,140 @@ def run_freeze_writes(
                     raise RuntimeError(f"freeze_readback_failed:write_scheduler_not_paused:{jid}")
                 paused_write_verified.append(jid)
 
-            probe = inflight_probe_fn or (
-                lambda: int(
-                    json.loads(scheduler_state_file.read_text(encoding="utf-8")).get(
-                        "in_flight_batches", 0
-                    )
-                )
-            )
+            # SA #3: Check ALL writer probes (or local state writer_probes + inflight_probe_fn).
+            def _local_combined_probe() -> int:
+                nonlocal writer_probe_counts
+                total = 0
+                if writer_probes is not None:
+                    sub_total, counts = evaluate_writer_probes_fail_closed(writer_probes)
+                    writer_probe_counts = counts
+                    total += sub_total
+                else:
+                    st_now = json.loads(scheduler_state_file.read_text(encoding="utf-8"))
+                    wp = st_now.get("writer_probes")
+                    if isinstance(wp, dict):
+                        sub_total, counts = evaluate_writer_probes_fail_closed(
+                            {k: (lambda v=v: v) for k, v in wp.items()}
+                        )
+                        writer_probe_counts = counts
+                        total += sub_total
+                    else:
+                        writer_probe_counts = {k: 0 for k in REQUIRED_WRITER_PROBES}
+                if inflight_probe_fn is not None:
+                    v = inflight_probe_fn()
+                    if v is None or isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                        raise WriteFreezeProbeUnknownError(
+                            f"REFUSED (SA #3): inflight_probe_fn returned unknown status {v!r}"
+                        )
+                    total += v
+                else:
+                    st_now = json.loads(scheduler_state_file.read_text(encoding="utf-8"))
+                    total += int(st_now.get("in_flight_batches", 0))
+                return total
+
             drain_polls, drain_elapsed_sec = wait_for_inflight_drain(
-                probe, timeout_sec=drain_timeout_sec
+                _local_combined_probe, timeout_sec=drain_timeout_sec
             )
-            # Record T0 AFTER pause + in-flight drain completes (clean quiescent boundary).
+            # Record T0 AFTER pause + ALL writer drains complete (clean quiescent boundary).
             t0_utc = common.utc_now_iso()
             if sqlite_dir is not None:
                 baseline_counts = collect_local_sqlite_baseline_counts(sqlite_dir, domains)
+                baseline_digests = collect_local_sqlite_table_digests(sqlite_dir, domains)
             elif baseline_counts_file is not None:
                 baseline_counts = json.loads(baseline_counts_file.read_text(encoding="utf-8"))
+
         elif target == "prod":
+            # SA #3: Prod freeze MUST have real writer probes across all classes!
+            # Before pausing ANY job, verify probes are supplied or resolvable (fail-closed!).
+            effective_probes: Mapping[str, Callable[[], Any]] | None = writer_probes
+            if effective_probes is None and inflight_probe_fn is None:
+                effective_probes = build_prod_writer_probes(region=location)
+                # Pre-flight probe check so missing credentials/endpoints abort BEFORE pausing any job!
+                evaluate_writer_probes_fail_closed(effective_probes)
+
+            # SA #9 / CR #18: Query live scheduler states BEFORE pausing!
+            list_fn = list_scheduler_states_fn or (lambda: list_scheduler_states_gcloud(location=location))
+            live_states_before = dict(list_fn())
+            for jid in sorted(set(jobs_to_pause) | set(dormant_ret_8)):
+                st_val = live_states_before.get(jid)
+                if st_val is None:
+                    raise WriteFreezeProbeUnknownError(
+                        f"REFUSED (SA #3/CR #18): scheduler job {jid!r} state missing/unknown in live Cloud Scheduler"
+                    )
+                original_job_states[jid] = str(st_val).strip().upper()
+                if original_job_states[jid] not in ("ENABLED", "PAUSED", "DISABLED"):
+                    raise WriteFreezeProbeUnknownError(
+                        f"REFUSED (SA #3): scheduler job {jid!r} has unknown state {original_job_states[jid]!r}"
+                    )
+
             pauser = pause_fn or (lambda jid: pause_job_gcloud(jid, location=location))
+            paused_so_far = []
+            try:
+                for jid in jobs_to_pause:
+                    if original_job_states[jid] == "PAUSED":
+                        already_paused_skipped.append(jid)
+                        continue
+                    pauser(jid)
+                    paused_so_far.append(jid)
+            except Exception as exc:
+                partial = {
+                    "schema_version": SCHEMA_VERSION,
+                    "mode": "apply",
+                    "target": target,
+                    "git_sha": common.git_head_sha(),
+                    "original_job_states": original_job_states,
+                    "paused_before_failure": paused_so_far,
+                    "already_paused_skipped": already_paused_skipped,
+                    "error": common.sanitize_text(str(exc))[:200],
+                    "status": "FREEZE_INCOMPLETE",
+                }
+                if out_path is not None:
+                    common.atomic_write_json(out_path, partial)
+                raise FreezeIncompleteError(
+                    f"FREEZE_INCOMPLETE: paused={len(paused_so_far)} failed={common.sanitize_text(str(exc))[:140]}"
+                ) from exc
+
+            # Set admin API write-freeze flag in KV if store hooks supplied.
+            if kv_put is not None:
+                kv_put(common.WRITE_FREEZE_KV_KEY, json.dumps({"frozen": True, "at": common.utc_now_iso()}))
+                if kv_get is not None:
+                    rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
+                    if rb_wf.get("frozen") is not True:
+                        raise WriteFreezeProbeUnknownError("admin_write_freeze_kv_readback_failed")
+                admin_write_freeze_verified = True
+            else:
+                # Verified via admin_apis probe below (or caller-managed API freeze).
+                admin_write_freeze_verified = effective_probes is not None and "admin_apis" in effective_probes
+
+            # Readback verify EVERY target job is PAUSED after pausing!
+            live_states_after = dict(list_fn())
             for jid in active_ret_10:
-                pauser(jid)
+                if str(live_states_after.get(jid) or "").upper() != "PAUSED":
+                    raise RuntimeError(f"freeze_readback_failed:retention_job_not_paused:{jid}")
                 paused_retention_verified.append(jid)
             for jid in write_schedulers:
-                pauser(jid)
+                if str(live_states_after.get(jid) or "").upper() != "PAUSED":
+                    raise RuntimeError(f"freeze_readback_failed:write_scheduler_not_paused:{jid}")
                 paused_write_verified.append(jid)
-            probe = inflight_probe_fn or (lambda: 0)
+
+            def _prod_combined_probe() -> int:
+                nonlocal writer_probe_counts
+                total = 0
+                if effective_probes is not None:
+                    sub_total, counts = evaluate_writer_probes_fail_closed(effective_probes)
+                    writer_probe_counts = counts
+                    total += sub_total
+                if inflight_probe_fn is not None:
+                    v = inflight_probe_fn()
+                    if v is None or isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                        raise WriteFreezeProbeUnknownError(
+                            f"REFUSED (SA #3): inflight_probe_fn returned unknown status {v!r}"
+                        )
+                    total += v
+                return total
+
             drain_polls, drain_elapsed_sec = wait_for_inflight_drain(
-                probe, timeout_sec=drain_timeout_sec
+                _prod_combined_probe, timeout_sec=drain_timeout_sec
             )
             t0_utc = common.utc_now_iso()
             if baseline_counts_file is not None:
@@ -253,8 +721,12 @@ def run_freeze_writes(
         "planned_pause_retention_jobs_10": active_ret_10,
         "dormant_retention_jobs_8_verified_paused": dormant_ret_8,
         "planned_pause_write_scheduler_count": len(write_schedulers),
+        "original_job_states": original_job_states,
+        "already_paused_skipped": already_paused_skipped,
         "paused_retention_jobs": paused_retention_verified,
         "paused_write_schedulers": paused_write_verified,
+        "admin_write_freeze_verified": admin_write_freeze_verified,
+        "writer_probe_counts": writer_probe_counts,
         "in_flight_drained": bool(apply),
         "drain_polls": drain_polls,
         "drain_elapsed_sec": drain_elapsed_sec,
@@ -264,6 +736,7 @@ def run_freeze_writes(
             "total_rows": total_rows,
         },
         "baseline_row_counts": baseline_counts,
+        "baseline_table_digests": baseline_digests,
         "elapsed_sec": round(time.monotonic() - t_start, 4),
         "status": "FROZEN_OK" if apply else "PLAN_OK",
     }
@@ -274,13 +747,147 @@ def run_freeze_writes(
     return receipt
 
 
+def run_unfreeze_writes(
+    *,
+    freeze_receipt: Mapping[str, Any],
+    target: str = "local",
+    apply: bool = False,
+    go: bool = False,
+    include_resumable_retention_8: bool = True,
+    scheduler_state_file: Path | None = None,
+    location: str = "asia-east1",
+    list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
+    resume_fn: Callable[[str], None] | None = None,
+    kv_put: Callable[[str, str], None] | None = None,
+    kv_get: Callable[[str], str | None] | None = None,
+    now_utc: dt.datetime | None = None,
+    deadline_tw: str = common.SCHEDULER_RESTORE_DEADLINE_TW,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """SA #9 / CR #17: Restore ONLY originally-ENABLED jobs from freeze receipt + readback verify!
+
+    NEVER enables:
+      - `HOLD_PAUSED_UNTIL_NO_ROLLBACK_JOBS` (`r2-retention-sweep`, `orphan-reachability-gc`)
+      - `DORMANT_RETENTION_JOBS_8`
+      - Any job whose saved `original_job_states[jid]` != `"ENABLED"` (e.g. `pg-mirror-catchup`)
+    """
+    common.require_explicit_go(target, apply, go, "p5_freeze_writes:unfreeze")
+
+    if freeze_receipt.get("schema_version") != SCHEMA_VERSION:
+        raise UnfreezeError(f"Invalid freeze receipt schema_version: {freeze_receipt.get('schema_version')!r}")
+    orig_states = freeze_receipt.get("original_job_states")
+    if not isinstance(orig_states, Mapping) or not orig_states:
+        raise UnfreezeError("Freeze receipt missing original_job_states; refusing blind restore")
+
+    t_start = time.monotonic()
+    hold_set = set(common.HOLD_PAUSED_UNTIL_NO_ROLLBACK_JOBS)
+    dormant_set = set(common.DORMANT_RETENTION_JOBS_8)
+    ret8_set = set(common.RESUMABLE_RETENTION_JOBS_8)
+
+    # Determine exact restore candidates: ONLY originally ENABLED jobs that were paused by freeze!
+    paused_targets = set(freeze_receipt.get("paused_write_schedulers") or ())
+    if include_resumable_retention_8:
+        paused_targets |= set(freeze_receipt.get("paused_retention_jobs") or ()) & ret8_set
+
+    jobs_to_restore: list[str] = []
+    kept_paused_originally_paused: list[str] = []
+    kept_paused_hold_and_dormant: list[str] = []
+
+    for jid in sorted(orig_states.keys()):
+        st = str(orig_states[jid]).strip().upper()
+        if jid in hold_set or jid in dormant_set:
+            kept_paused_hold_and_dormant.append(jid)
+            continue
+        if st != "ENABLED":
+            kept_paused_originally_paused.append(jid)
+            continue
+        if jid in paused_targets:
+            jobs_to_restore.append(jid)
+
+    restored_verified: list[str] = []
+    if apply:
+        if target == "local":
+            if scheduler_state_file is None or not scheduler_state_file.exists():
+                raise ValueError("--scheduler-state-file is required for local unfreeze")
+            state = json.loads(scheduler_state_file.read_text(encoding="utf-8"))
+            jobs_map = state.setdefault("jobs", {})
+            for jid in jobs_to_restore:
+                if resume_fn is not None:
+                    resume_fn(jid)
+                jobs_map[jid] = "ENABLED"
+            for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
+                jobs_map[jid] = "PAUSED"
+            state["admin_write_freeze"] = False
+            state["updated_at"] = common.utc_now_iso()
+            common.atomic_write_json(scheduler_state_file, state)
+
+            rb = json.loads(scheduler_state_file.read_text(encoding="utf-8")).get("jobs", {})
+            for jid in jobs_to_restore:
+                if rb.get(jid) != "ENABLED":
+                    raise UnfreezeError(f"unfreeze_readback_failed:not_enabled:{jid}")
+                restored_verified.append(jid)
+            for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
+                if rb.get(jid) != "PAUSED":
+                    raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
+        elif target == "prod":
+            resumer = resume_fn or (lambda jid: resume_job_gcloud(jid, location=location))
+            list_fn = list_scheduler_states_fn or (lambda: list_scheduler_states_gcloud(location=location))
+            for jid in jobs_to_restore:
+                resumer(jid)
+            rb = dict(list_fn())
+            for jid in jobs_to_restore:
+                if str(rb.get(jid) or "").upper() != "ENABLED":
+                    raise UnfreezeError(f"unfreeze_readback_failed:not_enabled:{jid}")
+                restored_verified.append(jid)
+            for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
+                if str(rb.get(jid) or "").upper() == "ENABLED":
+                    raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
+        else:
+            raise ValueError(f"Unsupported target: {target!r}")
+
+        if kv_put is not None:
+            kv_put(common.WRITE_FREEZE_KV_KEY, json.dumps({"frozen": False, "at": common.utc_now_iso()}))
+            if kv_get is not None:
+                rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
+                if rb_wf.get("frozen") is not False:
+                    raise UnfreezeError("admin_write_unfreeze_kv_readback_failed")
+
+    completed_dt = now_utc or dt.datetime.now(dt.timezone.utc)
+    if completed_dt.tzinfo is None:
+        completed_dt = completed_dt.replace(tzinfo=dt.timezone.utc)
+    deadline_dt = common.parse_utc_iso(deadline_tw)
+    before_deadline = completed_dt <= deadline_dt
+
+    receipt: dict[str, Any] = {
+        "schema_version": UNFREEZE_SCHEMA_VERSION,
+        "mode": "apply" if apply else "plan",
+        "target": target,
+        "git_sha": common.git_head_sha(),
+        "completed_at_utc": completed_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "restore_deadline_tw": deadline_tw,
+        "completed_before_deadline": before_deadline,
+        "planned_restore_jobs": jobs_to_restore,
+        "restored_verified_jobs": restored_verified,
+        "kept_paused_originally_paused": kept_paused_originally_paused,
+        "kept_paused_hold_and_dormant": kept_paused_hold_and_dormant,
+        "elapsed_sec": round(time.monotonic() - t_start, 4),
+        "status": "UNFROZEN_OK" if apply else "PLAN_OK",
+    }
+    common.assert_receipt_clean(receipt)
+    if out_path is not None:
+        common.atomic_write_json(out_path, receipt)
+    return receipt
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="P5 Tool 1: Freeze write schedulers & 10 active retention jobs, drain in-flight batches, record T0 baseline."
+        description="P5 Tool 1: Freeze all writers & 10 active retention jobs (saving original states), drain in-flight batches, or restore originally-enabled jobs."
     )
     mode_grp = p.add_mutually_exclusive_group()
     mode_grp.add_argument("--plan", action="store_true", help="Dry-run plan only (default; 0 mutations)")
-    mode_grp.add_argument("--apply", action="store_true", help="Execute freeze & drain")
+    mode_grp.add_argument("--apply", action="store_true", help="Execute freeze/drain or restore")
+    p.add_argument("--restore-from-receipt", type=Path, default=None, help="Restore ONLY originally-enabled jobs saved in a freeze receipt (SA #9)")
+    p.add_argument("--no-resume-retention-8", action="store_true", help="During restore, skip the 8 resumable retention jobs")
     p.add_argument("--target", choices=("local", "prod"), default="local")
     p.add_argument("--go", action="store_true", help="Explicit Wei-go confirmation required for --target prod --apply")
     p.add_argument(
@@ -300,21 +907,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    domains = [d.strip() for d in args.domains.split(",") if d.strip()]
     try:
-        receipt = run_freeze_writes(
-            domains=domains,
-            target=args.target,
-            apply=bool(args.apply),
-            go=bool(args.go),
-            scheduler_json=args.scheduler_json,
-            scheduler_state_file=args.scheduler_state_file,
-            sqlite_dir=args.sqlite_dir,
-            baseline_counts_file=args.baseline_counts_file,
-            location=args.location,
-            drain_timeout_sec=args.drain_timeout_sec,
-            out_path=args.out,
-        )
+        if args.restore_from_receipt is not None:
+            freeze_receipt = json.loads(args.restore_from_receipt.read_text(encoding="utf-8"))
+            receipt = run_unfreeze_writes(
+                freeze_receipt=freeze_receipt,
+                target=args.target,
+                apply=bool(args.apply),
+                go=bool(args.go),
+                include_resumable_retention_8=not args.no_resume_retention_8,
+                scheduler_state_file=args.scheduler_state_file,
+                location=args.location,
+                out_path=args.out,
+            )
+        else:
+            domains = [d.strip() for d in args.domains.split(",") if d.strip()]
+            receipt = run_freeze_writes(
+                domains=domains,
+                target=args.target,
+                apply=bool(args.apply),
+                go=bool(args.go),
+                scheduler_json=args.scheduler_json,
+                scheduler_state_file=args.scheduler_state_file,
+                sqlite_dir=args.sqlite_dir,
+                baseline_counts_file=args.baseline_counts_file,
+                location=args.location,
+                drain_timeout_sec=args.drain_timeout_sec,
+                out_path=args.out,
+            )
         print(json.dumps(receipt, indent=2, ensure_ascii=False))
         return 0
     except Exception as exc:

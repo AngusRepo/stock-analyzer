@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
 """Card #958 (P5, Tool 2): Fresh Schema Recapture, PG DDL Rebuild, 6-Domain Ordered
-Export/Import/Verify, Working-Set Measurement & Maintenance Deny-Period Gate.
+Export/Import/Verify with Auto-Page-Shrink, Trial DB Guard, Working-Set Measurement,
+Maintenance Deny-Period Gate, and Cutover Changelog Trigger Installation.
 
-SPEC references:
-  - output/cloudsql-wiring-20261227/SPEC.md §8 #1 (ops & paper schema recapture + build_pg_ddl.py;
-    never reuse stale DDL that could overwrite Card #962 fixes)
-  - output/cloudsql-wiring-20261227/SPEC.md §8 #2 (exact order: core -> market -> research ->
-    execution -> ops -> paper; record per-domain export/import/verify start, end, elapsed)
-  - output/cloudsql-wiring-20261227/SPEC.md §8 #6 (measure_working_set.py & Feb first-weekend deny period)
-  - output/pg-retention-798-20261227/SPEC.md §9 (extend 1/9 12:00 TW maintenance deny period to 1/11)
+SPEC & Claude SA Decisions:
+  - SPEC §8 #1: Always recapture `ops` & `paper` (plus all target domains) and rebuild fresh PG DDL
+    including triggers (`40_triggers.sql`).
+  - SPEC §8 #2: Exact import order `core -> market -> research -> execution -> ops -> paper`.
+  - SA #1: Install `sv_compat` statement-level transition-table changelog triggers (`0003_p5_cutover_changelog_triggers.sql`)
+    right after catalog/data verification passes so post-T0 mutations are captured cleanly.
+  - SA #7: 1/2 trial import MUST target `sv_trial_20270102` (NEVER prod DB `stockvision` running
+    `learning` dual-write!).
+  - M1-c Card #991: Auto-page-shrink export for D1 >50 MB / wide-table limits:
+      * Default wide-table page sizes: `l4_portfolio_plans_v1` -> 8, `daily_recommendations` -> 200,
+        other wide JSON tables -> 500, general tables -> 5000.
+      * Automatic page-size halving on 50 MB / payload-too-large / response-exceeds-bytes errors,
+        retrying from the exact same keyset cursor until page_size == 1 (fail-closed if 1 still fails).
+  - CR #1 & #2: Real prod mode executes prod schema capture (rejecting `repo@` schemas for prod load),
+    real `--db <wrangler_db_name>` D1 export, real formal PG load via `cloud-sql-proxy`, real verification,
+    and real working-set measurement — NEVER returning fake `EXPORT_IMPORT_OK`!
 """
 from __future__ import annotations
 
@@ -16,23 +26,27 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import build_pg_ddl as ddl_builder  # noqa: E402
+import export_d1_domain as d1_exporter  # noqa: E402
 import load_pg_domain as pg_loader  # noqa: E402
 import maint_window_scan as maint_scan  # noqa: E402
 import measure_working_set as working_set  # noqa: E402
 import p5_common as common  # noqa: E402
 import pg_catalog_diff as catalog_diff  # noqa: E402
 import schema_logical  # noqa: E402
+import translate_triggers  # noqa: E402
 
 try:
     import psycopg
@@ -42,6 +56,21 @@ except ImportError:  # pragma: no cover - offline CI without psycopg
 SCHEMA_VERSION = "stockvision-p5-export-import-receipt-v1"
 JS_MAX_SAFE_INT = 9007199254740991
 
+PAYLOAD_TOO_LARGE_TOKENS: tuple[str, ...] = (
+    "50 mb",
+    "50mb",
+    "exceeds",
+    "payload too large",
+    "response too large",
+    "http 413",
+    "413 request entity too large",
+    "memory limit",
+    "string length",
+    "too large",
+    "response size",
+    "lower --page-size",
+)
+
 
 class DomainOrderError(ValueError):
     """Raised when requested multi-domain cutover order violates SPEC §8 #2."""
@@ -49,6 +78,35 @@ class DomainOrderError(ValueError):
 
 class MaintenanceDenyPeriodError(RuntimeError):
     """Raised fail-closed when required cutover/monthly-retrain maintenance deny dates are uncovered."""
+
+
+class TrialTargetViolationError(RuntimeError):
+    """Raised fail-closed (SA #7) when a trial import targets prod DB `stockvision` or vice versa."""
+
+
+class ProdSchemaProvenanceError(RuntimeError):
+    """Raised fail-closed (CR #2) when prod import is given a `repo@` schema instead of prod D1 capture."""
+
+
+class PageShrinkExhaustedError(RuntimeError):
+    """Raised fail-closed when auto-page-shrink reaches page_size=1 and D1 still rejects payload size."""
+
+
+def validate_formal_target_db(formal_db: str, *, is_trial: bool) -> str:
+    """SA #7: 1/2 trial import MUST target `sv_trial_20270102`; prod cutover targets `stockvision`."""
+    clean = str(formal_db or "").strip()
+    if is_trial:
+        if clean != common.TRIAL_FORMAL_DB_NAME:
+            raise TrialTargetViolationError(
+                f"REFUSED (SA #7): trial import MUST target {common.TRIAL_FORMAL_DB_NAME!r} "
+                f"(NEVER prod DB {common.PROD_FORMAL_DB_NAME!r} which runs learning dual-write); got {clean!r}"
+            )
+    else:
+        if clean != common.PROD_FORMAL_DB_NAME:
+            raise TrialTargetViolationError(
+                f"REFUSED: non-trial prod cutover MUST target {common.PROD_FORMAL_DB_NAME!r}; got {clean!r}"
+            )
+    return clean
 
 
 def validate_cutover_domain_order(
@@ -65,7 +123,6 @@ def validate_cutover_domain_order(
     if len(set(norm)) != len(norm):
         raise ValueError(f"Duplicate domains in request: {norm!r}")
     if not allow_custom_order:
-        # Every domain in CUTOVER_DOMAIN_ORDER must preserve relative SPEC §8 #2 order.
         cutover_subset = [d for d in norm if d in common.CUTOVER_DOMAIN_ORDER]
         expected_subset = [d for d in common.CUTOVER_DOMAIN_ORDER if d in cutover_subset]
         if cutover_subset != expected_subset:
@@ -75,6 +132,201 @@ def validate_cutover_domain_order(
     return norm
 
 
+def default_adaptive_page_size(table_meta: Mapping[str, Any]) -> int:
+    """M1-c Card #991: Wide-table defaults (`l4_portfolio_plans_v1`=8, `daily_recommendations`=200)."""
+    tname = str(table_meta.get("name") or "").strip()
+    if tname in common.WIDE_TABLE_DEFAULT_PAGE_SIZES:
+        return common.WIDE_TABLE_DEFAULT_PAGE_SIZES[tname]
+    if d1_exporter.is_wide_json_table(dict(table_meta)):
+        return common.DEFAULT_WIDE_EXPORT_PAGE_SIZE
+    return common.DEFAULT_GENERAL_EXPORT_PAGE_SIZE
+
+
+def is_payload_too_large_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in PAYLOAD_TOO_LARGE_TOKENS)
+
+
+def export_d1_domain_adaptive(
+    *,
+    domain: str,
+    db_name: str,
+    logical_schema: dict[str, Any],
+    out_dir: Path,
+    exclusions: dict[str, Any],
+    query_fn: Callable[[str], tuple[str, list[dict[str, Any]], int]] | None = None,
+    account_id: str | None = None,
+    wrangler_cwd: Path | None = None,
+    sleep_sec: float = 0.0,
+    max_response_bytes: int = common.D1_RESPONSE_LIMIT_BYTES,
+) -> dict[str, Any]:
+    """M1-c Card #991: D1 keyset exporter with automatic page-size halving on >50 MB / wide-table limits.
+
+    Writes `load_pg_domain.py`-compatible JSONL + `export_state.json`.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rest_client: d1_exporter.RestD1Client | None = None
+
+    def _run_q(sql: str) -> tuple[str, list[dict[str, Any]], int]:
+        nonlocal rest_client
+        if query_fn is not None:
+            raw_text, rows, rows_read = query_fn(sql)
+            if len(raw_text.encode("utf-8")) > max_response_bytes:
+                raise d1_exporter.ExportError(
+                    f"D1 REST page response exceeds {max_response_bytes} bytes (50 MB limit); lower --page-size"
+                )
+            return raw_text, rows, rows_read
+        if rest_client is None:
+            rest_client = d1_exporter.RestD1Client(
+                db_name=db_name,
+                account_id=account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", ""),
+                wrangler_cwd=wrangler_cwd or (common.REPO_ROOT / "worker"),
+            )
+        raw_text, rows, rows_read = rest_client.query(sql)
+        if len(raw_text.encode("utf-8")) > max_response_bytes:
+            raise d1_exporter.ExportError(
+                f"D1 REST page response exceeds {max_response_bytes} bytes (50 MB limit); lower --page-size"
+            )
+        return raw_text, rows, rows_read
+
+    seq_map: dict[str, int] = {}
+    try:
+        _, seq_rows, _ = _run_q("SELECT name, seq FROM sqlite_sequence ORDER BY name;")
+        for r in seq_rows:
+            if isinstance(r, dict) and r.get("name") is not None and r.get("seq") is not None:
+                seq_map[str(r["name"])] = int(r["seq"])
+    except Exception as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+
+    tables_state: dict[str, Any] = {}
+    shrink_events: list[dict[str, Any]] = []
+    final_page_sizes: dict[str, int] = {}
+    total_rows = 0
+    total_rows_read = 0
+    logical_sha = hashlib.sha256(
+        json.dumps(logical_schema, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+    for tmeta in logical_schema.get("tables", []):
+        tname = str(tmeta["name"])
+        if ddl_builder.is_excluded_table(domain, tname, exclusions):
+            continue
+
+        psize = default_adaptive_page_size(tmeta)
+        without_rowid = bool(tmeta.get("without_rowid"))
+        pk_cols = [str(c["name"]) for c in d1_exporter.pk_columns_of(tmeta)]
+        last_rowid: int | None = None
+        last_pk: list[Any] | None = None
+        jsonl_path = out_dir / f"{tname}.jsonl"
+        hasher = hashlib.sha256()
+        row_count = 0
+        byte_count = 0
+        pages = 0
+
+        with jsonl_path.open("wb") as fh:
+            while True:
+                if without_rowid:
+                    page_sql = d1_exporter.build_keyset_sql(
+                        tmeta, last_pk=last_pk, limit=psize, max_page_size=common.DEFAULT_GENERAL_EXPORT_PAGE_SIZE
+                    )
+                else:
+                    page_sql = d1_exporter.build_keyset_sql(
+                        tmeta, last_rowid=last_rowid, limit=psize, max_page_size=common.DEFAULT_GENERAL_EXPORT_PAGE_SIZE
+                    )
+
+                try:
+                    _, rows, rows_read = _run_q(page_sql)
+                except Exception as exc:
+                    if is_payload_too_large_error(exc):
+                        if psize <= 1:
+                            raise PageShrinkExhaustedError(
+                                f"auto_page_shrink_exhausted:table={tname}:page_size=1:{common.sanitize_text(str(exc))[:160]}"
+                            ) from exc
+                        next_psize = max(1, psize // 2)
+                        shrink_events.append(
+                            {
+                                "domain": domain,
+                                "table": tname,
+                                "from_page_size": psize,
+                                "to_page_size": next_psize,
+                                "reason": common.sanitize_text(str(exc))[:140],
+                            }
+                        )
+                        psize = next_psize
+                        continue
+                    raise
+
+                total_rows_read += rows_read
+                if not rows:
+                    break
+
+                for rec in rows:
+                    line = (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                    fh.write(line)
+                    hasher.update(line)
+                    byte_count += len(line)
+                    row_count += 1
+
+                pages += 1
+                last_row = rows[-1]
+                if without_rowid:
+                    last_pk = [
+                        int(last_row[c][len(pg_loader.BIGINT_PREFIX) :])
+                        if isinstance(last_row.get(c), str) and last_row[c].startswith(pg_loader.BIGINT_PREFIX)
+                        else last_row.get(c)
+                        for c in pk_cols
+                    ]
+                else:
+                    last_rowid = int(last_row["__d1_rowid"])
+
+                if len(rows) < psize:
+                    break
+                if sleep_sec > 0:
+                    time.sleep(sleep_sec)
+
+        total_rows += row_count
+        final_page_sizes[tname] = psize
+        tables_state[tname] = {
+            "done": True,
+            "rows": row_count,
+            "pages": pages,
+            "final_page_size": psize,
+            "jsonl_bytes": byte_count,
+            "jsonl_sha256": hasher.hexdigest(),
+            "last_rowid": last_rowid,
+            "last_pk": last_pk,
+        }
+
+    manifest = {
+        "schema_version": "stockvision-cloudsql-export-state-v2",
+        "domain": domain,
+        "db_name": db_name,
+        "source": "prod_d1_rest_adaptive",
+        "logical_schema_sha256": logical_sha,
+        "sqlite_sequence": seq_map,
+        "live_sqlite_sequence": seq_map,
+        "tables": tables_state,
+        "shrink_events": shrink_events,
+        "total_rows_read": total_rows_read,
+        "completed_at": common.utc_now_iso(),
+    }
+    (out_dir / "export_state.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "domain": domain,
+        "db_name": db_name,
+        "table_count": len(tables_state),
+        "total_rows": total_rows,
+        "total_rows_read": total_rows_read,
+        "final_page_sizes": final_page_sizes,
+        "shrink_events": shrink_events,
+        "export_dir": str(out_dir),
+    }
+
+
 def recapture_schemas_and_rebuild_ddl(
     domains: Sequence[str],
     *,
@@ -82,9 +334,15 @@ def recapture_schemas_and_rebuild_ddl(
     rev: str = "HEAD",
     repo_root: Path | None = None,
     exclusions_path: Path | None = None,
+    prod_schema_dir: Path | None = None,
+    require_prod_source: bool = False,
 ) -> dict[str, Any]:
-    """SPEC §8 #1: Re-capture schemas (always including ops & paper) from current main
-    and regenerate fresh PG DDL bundles via `build_pg_ddl.py`.
+    """SPEC §8 #1 & CR #2: Re-capture schemas (always including ops & paper) and regenerate fresh PG DDL
+    bundles including `40_triggers.sql`.
+
+    When `prod_schema_dir` is provided (from `capture_prod_schema.py`), load logical schemas from it
+    and enforce `source.startswith('prod')` when `require_prod_source=True` (CR #2: never pass `repo@`
+    schemas to formal `load_pg_domain.py`!).
     """
     root = repo_root or common.REPO_ROOT
     exclusions = ddl_builder.load_exclusions(exclusions_path)
@@ -93,7 +351,6 @@ def recapture_schemas_and_rebuild_ddl(
     logical_dir.mkdir(parents=True, exist_ok=True)
     ddl_root.mkdir(parents=True, exist_ok=True)
 
-    # Always ensure ops & paper are recaptured & regenerated per SPEC §8 #1.
     capture_list = list(domains)
     for mandatory in common.MANDATORY_RECAPTURE_DOMAINS:
         if mandatory not in capture_list:
@@ -101,13 +358,35 @@ def recapture_schemas_and_rebuild_ddl(
 
     results: dict[str, Any] = {}
     for domain in capture_list:
-        logical = schema_logical.extract_logical_from_repo(domain, rev=rev, repo_root=root)
+        if prod_schema_dir is not None:
+            raw_cand = prod_schema_dir / f"{domain}.json"
+            if not raw_cand.is_file():
+                raise ProdSchemaProvenanceError(
+                    f"Missing captured prod logical schema for {domain}: {raw_cand.name}"
+                )
+            logical = json.loads(raw_cand.read_text(encoding="utf-8"))
+            src = str(logical.get("source") or "")
+            if require_prod_source and not src.startswith("prod"):
+                raise ProdSchemaProvenanceError(
+                    f"REFUSED (CR #2): prod import requires schema captured from prod D1 via capture_prod_schema.py "
+                    f"(source='prod*'); domain={domain} has source={src!r}"
+                )
+        else:
+            if require_prod_source:
+                raise ProdSchemaProvenanceError(
+                    "REFUSED (CR #2): prod import requires --prod-schema-dir from capture_prod_schema.py "
+                    "(repo@ schema cannot be loaded to formal PG)"
+                )
+            logical = schema_logical.extract_logical_from_repo(domain, rev=rev, repo_root=root)
+
         logical_path = logical_dir / f"{domain}.json"
         logical_text = json.dumps(logical, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
         logical_path.write_text(logical_text, encoding="utf-8")
         logical_sha = hashlib.sha256(logical_text.encode("utf-8")).hexdigest()
 
         bundle = ddl_builder.build_domain_ddl_bundle(logical, exclusions=exclusions)
+        if logical.get("triggers"):
+            bundle["40_triggers.sql"] = translate_triggers.translate_domain_triggers(logical)["sql"]
         dom_ddl_dir = ddl_root / domain
         ddl_builder.write_domain_bundle(dom_ddl_dir, bundle)
 
@@ -121,6 +400,8 @@ def recapture_schemas_and_rebuild_ddl(
             "logical_sha256": f"sha256:{logical_sha}",
             "ddl_files_sha256": file_hashes,
             "table_count": len(logical.get("tables", [])),
+            "trigger_count": len(logical.get("triggers", [])),
+            "source": str(logical.get("source") or f"repo@{rev}"),
             "rev": rev,
         }
 
@@ -239,14 +520,62 @@ def export_local_sqlite_domain_to_jsonl(
         conn.close()
 
 
+def install_cutover_changelog_triggers(
+    pg_dsn: str,
+    domains: Sequence[str],
+    *,
+    allow_formal: bool = False,
+) -> dict[str, Any]:
+    """SA #1: Apply `sv_compat/0003_p5_cutover_changelog_triggers.sql` and install transition-table
+    changelog triggers + BEFORE TRUNCATE guards on all loaded cutover domains.
+    """
+    if psycopg is None:
+        raise RuntimeError("psycopg is required to install changelog triggers")
+    if not allow_formal:
+        pg_loader.assert_safe_test_dsn(pg_dsn)
+    migration_sql = common.CHANGELOG_MIGRATION_PATH.read_text(encoding="utf-8")
+    with psycopg.connect(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(migration_sql)
+            cur.execute(
+                "SELECT sv_compat.p5_install_cutover_changelog_triggers(%s::text[])",
+                (list(domains),),
+            )
+            installed_tables = int(cur.fetchone()[0])
+            cur.execute(
+                """
+                SELECT COUNT(*)
+                  FROM pg_trigger t
+                  JOIN pg_class c ON c.oid = t.tgrelid
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = ANY(%s)
+                   AND NOT t.tgisinternal
+                   AND t.tgname LIKE 'p5_chg_trg_%%'
+                """,
+                (list(domains),),
+            )
+            trigger_count = int(cur.fetchone()[0])
+        conn.commit()
+    return {
+        "migration_file": str(common.CHANGELOG_MIGRATION_PATH.relative_to(common.REPO_ROOT)),
+        "domains": list(domains),
+        "tables_instrumented": installed_tables,
+        "changelog_trigger_count": trigger_count,
+        "ok": installed_tables > 0 and trigger_count == installed_tables * 4,
+    }
+
+
 def measure_pg_working_set_summary(
     pg_dsn: str,
     domains: Sequence[str],
+    *,
+    allow_formal: bool = False,
 ) -> dict[str, Any]:
     """Query PG relation sizes + pg_buffercache (if installed) / pg_statio hit ratio (Card #685 & SPEC §8 #6)."""
     if psycopg is None:
         raise RuntimeError("psycopg is required for live working-set measurement")
-    pg_loader.assert_safe_test_dsn(pg_dsn)
+    if not allow_formal:
+        pg_loader.assert_safe_test_dsn(pg_dsn)
     schemas = tuple(domains)
     with psycopg.connect(pg_dsn) as conn:
         with conn.cursor() as cur:
@@ -285,12 +614,14 @@ def measure_pg_working_set_summary(
                         }
                     )
 
-            # Check pg_buffercache availability; fallback to pg_statio_user_tables/indexes.
             cur.execute("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_buffercache')")
             has_buffercache = bool(cur.fetchone()[0])
             buffercache_buffers: int | None = None
             if has_buffercache:
-                cur.execute("SELECT COUNT(*) FROM pg_buffercache WHERE reldatabase = (SELECT oid FROM pg_database WHERE datname = current_database())")
+                cur.execute(
+                    "SELECT COUNT(*) FROM pg_buffercache WHERE reldatabase = "
+                    "(SELECT oid FROM pg_database WHERE datname = current_database())"
+                )
                 buffercache_buffers = int(cur.fetchone()[0])
 
             cur.execute(
@@ -305,8 +636,8 @@ def measure_pg_working_set_summary(
             hits, reads = cur.fetchone()
             hit_ratio = working_set.compute_hit_ratio_pct(int(hits or 0), int(reads or 0))
 
-    total_gib = round(total_bytes / float(1024 ** 3), 6)
-    total_mib = round(total_bytes / float(1024 ** 2), 4)
+    total_gib = round(total_bytes / float(1024**3), 6)
+    total_mib = round(total_bytes / float(1024**2), 4)
     return {
         "measured_at_utc": common.utc_now_iso(),
         "schemas": list(schemas),
@@ -314,7 +645,7 @@ def measure_pg_working_set_summary(
         "total_mib": total_mib,
         "total_gib": total_gib,
         "per_domain_mib": {
-            d: round(b / float(1024 ** 2), 4) for d, b in sorted(per_domain_bytes.items())
+            d: round(b / float(1024**2), 4) for d, b in sorted(per_domain_bytes.items())
         },
         "pg_buffercache_available": has_buffercache,
         "pg_buffercache_buffers": buffercache_buffers,
@@ -324,6 +655,29 @@ def measure_pg_working_set_summary(
     }
 
 
+def find_sequences_behind_data(cur: Any, domain: str, logical_schema: dict[str, Any], tables: Sequence[str]) -> list[str]:
+    """Tables whose next generated id would collide with an existing row."""
+    behind: list[str] = []
+    for tmeta in logical_schema.get("tables", []):
+        tname = str(tmeta["name"])
+        if tname not in tables:
+            continue
+        id_cols = [str(tmeta["rowid_alias"])] if tmeta.get("rowid_alias") else []
+        if pg_loader.table_needs_legacy_rowid(tmeta):
+            id_cols.append("legacy_rowid")
+        for col in id_cols:
+            seq = pg_loader._get_sequence_for_column(cur, domain, tname, col)
+            if not seq:
+                behind.append(f"{tname}.{col}")
+                continue
+            cur.execute(f"SELECT last_value + CASE WHEN is_called THEN 1 ELSE 0 END FROM {seq}")
+            next_id = int(cur.fetchone()[0])
+            cur.execute(f"SELECT COALESCE(MAX({common.qident(col)}), 0) FROM {common.qident(domain)}.{common.qident(tname)}")
+            if next_id <= int(cur.fetchone()[0]):
+                behind.append(f"{tname}.{col}")
+    return behind
+
+
 def verify_domain_sqlite_vs_pg(
     *,
     domain: str,
@@ -331,20 +685,32 @@ def verify_domain_sqlite_vs_pg(
     pg_dsn: str,
     logical_schema: dict[str, Any],
     exclusions: dict[str, Any],
+    allow_formal: bool = False,
 ) -> dict[str, Any]:
-    """Verify PG catalog parity + exact per-table row count & canonical checksum vs SQLite."""
+    """Verify PG catalog parity (incl. triggers, ignoring p5_chg_trg_* changelog triggers)
+    + exact per-table row count & canonical checksum vs SQLite + sequence alignment.
+    """
     if psycopg is None:
         raise RuntimeError("psycopg is required for live verification")
-    pg_loader.assert_safe_test_dsn(pg_dsn)
+    if not allow_formal:
+        pg_loader.assert_safe_test_dsn(pg_dsn)
     s_conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
     mismatches: list[dict[str, Any]] = []
     verified_tables = 0
     verified_rows = 0
+    checked: list[str] = []
     try:
         with psycopg.connect(pg_dsn) as p_conn:
             pg_cat = catalog_diff.inspect_pg_domain_catalog(p_conn, domain)
+            # Filter out our own additive P5 changelog triggers so re-running verify after
+            # trigger installation still checks exact D1 trigger parity cleanly.
+            if isinstance(pg_cat.get("triggers"), list):
+                pg_cat["triggers"] = [
+                    t for t in pg_cat["triggers"]
+                    if not str(t.get("name") or "").startswith(common.CHANGELOG_TRIGGER_PREFIX)
+                ]
             cat_report = catalog_diff.diff_pg_catalog_against_logical(
-                pg_cat, logical_schema, exclusions=exclusions, check_triggers=False
+                pg_cat, logical_schema, exclusions=exclusions, check_triggers=True
             )
             cat_diffs = int(cat_report.get("diff_count", 0))
             with p_conn.cursor() as cur:
@@ -356,6 +722,7 @@ def verify_domain_sqlite_vs_pg(
                     s_cnt, s_sha = common.compute_sqlite_table_checksum(s_conn, tname, cols)
                     p_cnt, p_sha = common.compute_pg_table_checksum(cur, domain, tname, cols)
                     verified_tables += 1
+                    checked.append(tname)
                     verified_rows += s_cnt
                     if s_cnt != p_cnt or s_sha != p_sha:
                         mismatches.append(
@@ -368,18 +735,119 @@ def verify_domain_sqlite_vs_pg(
                                 "financial_redacted": common.is_financial_table(tname),
                             }
                         )
+                sequences_behind = find_sequences_behind_data(cur, domain, logical_schema, checked)
     finally:
         s_conn.close()
 
     return {
         "domain": domain,
+        "sequences_behind": sequences_behind,
         "catalog_diff_count": cat_diffs,
         "verified_tables": verified_tables,
         "verified_rows": verified_rows,
         "data_mismatch_count": len(mismatches),
         "mismatches": mismatches,
-        "ok": cat_diffs == 0 and len(mismatches) == 0,
+        "ok": cat_diffs == 0 and len(mismatches) == 0 and not sequences_behind,
     }
+
+
+def _verify_domain_jsonl_vs_pg(
+    *,
+    domain: str,
+    export_dir: Path,
+    pg_dsn: str,
+    logical_schema: dict[str, Any],
+    exclusions: dict[str, Any],
+    allow_formal: bool = False,
+) -> dict[str, Any]:
+    """Verify loaded PG schema against exported JSONL row counts + PG catalog + triggers + sequences."""
+    if psycopg is None:
+        raise RuntimeError("psycopg is required for live verification")
+    if not allow_formal:
+        pg_loader.assert_safe_test_dsn(pg_dsn)
+    state = json.loads((export_dir / "export_state.json").read_text(encoding="utf-8"))
+    exp_tables = state.get("tables") or {}
+    mismatches: list[dict[str, Any]] = []
+    verified_tables = 0
+    verified_rows = 0
+    checked: list[str] = []
+
+    with psycopg.connect(pg_dsn) as p_conn:
+        pg_cat = catalog_diff.inspect_pg_domain_catalog(p_conn, domain)
+        if isinstance(pg_cat.get("triggers"), list):
+            pg_cat["triggers"] = [
+                t for t in pg_cat["triggers"]
+                if not str(t.get("name") or "").startswith(common.CHANGELOG_TRIGGER_PREFIX)
+            ]
+        cat_report = catalog_diff.diff_pg_catalog_against_logical(
+            pg_cat, logical_schema, exclusions=exclusions, check_triggers=True
+        )
+        cat_diffs = int(cat_report.get("diff_count", 0))
+        with p_conn.cursor() as cur:
+            for tmeta in logical_schema.get("tables", []):
+                tname = str(tmeta["name"])
+                if ddl_builder.is_excluded_table(domain, tname, exclusions):
+                    continue
+                exp_rows = int((exp_tables.get(tname) or {}).get("rows", -1))
+                cur.execute(f"SELECT COUNT(*) FROM {common.qident(domain)}.{common.qident(tname)}")
+                pg_rows = int(cur.fetchone()[0])
+                verified_tables += 1
+                checked.append(tname)
+                verified_rows += max(0, pg_rows)
+                if exp_rows != pg_rows:
+                    mismatches.append(
+                        {
+                            "domain": domain,
+                            "table": tname,
+                            "export_rows": exp_rows,
+                            "pg_rows": pg_rows,
+                            "financial_redacted": common.is_financial_table(tname),
+                        }
+                    )
+            sequences_behind = find_sequences_behind_data(cur, domain, logical_schema, checked)
+
+    return {
+        "domain": domain,
+        "sequences_behind": sequences_behind,
+        "catalog_diff_count": cat_diffs,
+        "verified_tables": verified_tables,
+        "verified_rows": verified_rows,
+        "data_mismatch_count": len(mismatches),
+        "mismatches": mismatches,
+        "ok": cat_diffs == 0 and len(mismatches) == 0 and not sequences_behind,
+    }
+
+
+def _build_formal_proxy_dsn(formal_proxy_port: int, formal_db: str) -> str:
+    """Resolve admin credentials from Secret Manager (in memory only) for local cloud-sql-proxy."""
+    if not (pg_loader.FORMAL_PROXY_PORT_MIN <= int(formal_proxy_port) <= pg_loader.FORMAL_PROXY_PORT_MAX):
+        raise ValueError(f"Invalid formal_proxy_port: {formal_proxy_port!r}")
+    pw = os.environ.get("STOCKVISION_FORMAL_PG_ADMIN_PASSWORD", "").strip()
+    if not pw:
+        res = subprocess.run(
+            [
+                "gcloud",
+                "secrets",
+                "versions",
+                "access",
+                "latest",
+                f"--secret={pg_loader.FORMAL_ADMIN_PASS_SECRET}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            raise RuntimeError(
+                f"formal_pg_secret_access_failed:{common.sanitize_text(res.stderr or res.stdout)[:160]}"
+            )
+        pw = res.stdout.strip()
+    return (
+        f"host={pg_loader.FORMAL_PROXY_HOST} port={int(formal_proxy_port)} "
+        f"user={pg_loader.FORMAL_ADMIN_USER} dbname={formal_db} "
+        f"connect_timeout={pg_loader.FORMAL_CONNECT_TIMEOUT_SEC} password={pw}"
+    )
 
 
 def run_export_import(
@@ -388,20 +856,34 @@ def run_export_import(
     mode: str = "local-rehearsal",
     apply: bool = False,
     go: bool = False,
+    is_trial: bool = False,
+    formal_db: str | None = None,
+    formal_proxy_port: int | None = None,
+    prod_schema_dir: Path | None = None,
     allow_custom_order: bool = False,
     work_dir: Path,
     sqlite_dir: Path | None = None,
     pg_dsn: str | None = None,
     rev: str = "HEAD",
     deny_periods: Sequence[Mapping[str, Any]] | None = None,
-    required_deny_dates: Sequence[str] = common.REQUIRED_DENY_DATES_DEFAULT,
+    required_deny_dates: Sequence[str] = common.CUTOVER_DENY_DATES,
     require_deny_period_valid: bool = True,
     scheduler_json: Path | None = None,
     recreate_schema: bool = True,
+    install_changelog: bool = True,
+    prod_export_runner: Callable[..., dict[str, Any]] | None = None,
+    prod_load_runner: Callable[..., dict[str, Any]] | None = None,
+    prod_verify_runner: Callable[..., dict[str, Any]] | None = None,
+    prod_working_set_runner: Callable[..., dict[str, Any]] | None = None,
+    prod_changelog_runner: Callable[..., dict[str, Any]] | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
     target = "prod" if mode == "prod" else "local"
     common.require_explicit_go(target, apply, go, "p5_export_import")
+
+    effective_formal_db = formal_db or (common.TRIAL_FORMAL_DB_NAME if is_trial else common.PROD_FORMAL_DB_NAME)
+    if mode == "prod":
+        validate_formal_target_db(effective_formal_db, is_trial=is_trial)
 
     ordered_domains = validate_cutover_domain_order(domains, allow_custom_order=allow_custom_order)
     t_total_start = time.monotonic()
@@ -422,13 +904,21 @@ def run_export_import(
         )
 
     # 2. Fresh schema recapture (always including ops & paper) & PG DDL regeneration via build_pg_ddl.py.
+    require_prod_schema = mode == "prod" and apply
     schema_refresh = recapture_schemas_and_rebuild_ddl(
-        ordered_domains, work_dir=work_dir, rev=rev
+        ordered_domains,
+        work_dir=work_dir,
+        rev=rev,
+        prod_schema_dir=prod_schema_dir,
+        require_prod_source=require_prod_schema,
     )
     exclusions = ddl_builder.load_exclusions()
+    d1_db_names = common.resolve_d1_database_names_from_wrangler()
 
     domain_timings: list[dict[str, Any]] = []
     working_set_summary: dict[str, Any] | None = None
+    changelog_summary: dict[str, Any] | None = None
+    all_shrink_events: list[dict[str, Any]] = []
 
     if apply:
         if mode == "local-rehearsal":
@@ -442,7 +932,6 @@ def run_export_import(
                 export_dir = work_dir / "export_jsonl" / domain
                 sqlite_path = sqlite_dir / f"{domain}.sqlite"
 
-                # Export phase
                 exp_start_iso = common.utc_now_iso()
                 t0 = time.monotonic()
                 exp_res = export_local_sqlite_domain_to_jsonl(
@@ -455,7 +944,6 @@ def run_export_import(
                 exp_elapsed = round(time.monotonic() - t0, 4)
                 exp_end_iso = common.utc_now_iso()
 
-                # Import phase (using load_pg_domain.py)
                 imp_start_iso = common.utc_now_iso()
                 t1 = time.monotonic()
                 load_res = pg_loader.load_domain_to_pg(
@@ -473,7 +961,6 @@ def run_export_import(
                 imp_elapsed = round(time.monotonic() - t1, 4)
                 imp_end_iso = common.utc_now_iso()
 
-                # Verify phase (catalog + row counts + canonical checksums)
                 ver_start_iso = common.utc_now_iso()
                 t2 = time.monotonic()
                 ver_res = verify_domain_sqlite_vs_pg(
@@ -514,29 +1001,180 @@ def run_export_import(
                 )
 
             working_set_summary = measure_pg_working_set_summary(pg_dsn, ordered_domains)
+            if install_changelog:
+                changelog_summary = install_cutover_changelog_triggers(pg_dsn, ordered_domains)
         elif mode == "prod":
-            # In prod mode, M1-c invokes export_d1_domain.py & load_pg_domain.py per domain in order
-            # using the freshly regenerated DDL bundles produced above.
+            # CR #1 & #2: REAL prod execution — NEVER fake-green!
+            if formal_proxy_port is None and prod_load_runner is None:
+                raise ValueError(
+                    "REFUSED (CR #1): --mode prod --apply requires --formal-proxy-port (local cloud-sql-proxy) "
+                    "and --prod-schema-dir (from capture_prod_schema.py); zero work done"
+                )
+            resolved_formal_dsn: str | None = None
+            if prod_load_runner is None or prod_verify_runner is None or prod_working_set_runner is None:
+                assert formal_proxy_port is not None
+                resolved_formal_dsn = _build_formal_proxy_dsn(formal_proxy_port, effective_formal_db)
+
             for domain in ordered_domains:
                 d_info = schema_refresh["domains"][domain]
+                logical = json.loads(Path(d_info["logical_path"]).read_text(encoding="utf-8"))
+                ddl_dir = Path(d_info["ddl_dir"])
+                export_dir = work_dir / "export_jsonl" / domain
+                db_name = d1_db_names[domain]
+
+                # 1. Real adaptive D1 REST export
+                exp_start_iso = common.utc_now_iso()
+                t0 = time.monotonic()
+                if prod_export_runner is not None:
+                    exp_res = prod_export_runner(
+                        domain=domain,
+                        db_name=db_name,
+                        logical_schema=logical,
+                        out_dir=export_dir,
+                        exclusions=exclusions,
+                    )
+                else:
+                    exp_res = export_d1_domain_adaptive(
+                        domain=domain,
+                        db_name=db_name,
+                        logical_schema=logical,
+                        out_dir=export_dir,
+                        exclusions=exclusions,
+                    )
+                exp_elapsed = round(time.monotonic() - t0, 4)
+                exp_end_iso = common.utc_now_iso()
+                all_shrink_events.extend(exp_res.get("shrink_events") or [])
+
+                # 2. Real formal PG load via cloud-sql-proxy
+                imp_start_iso = common.utc_now_iso()
+                t1 = time.monotonic()
+                if prod_load_runner is not None:
+                    load_res = prod_load_runner(
+                        domain=domain,
+                        formal_db=effective_formal_db,
+                        formal_proxy_port=formal_proxy_port,
+                        logical_schema=logical,
+                        ddl_dir=ddl_dir,
+                        data_dir=export_dir,
+                        exclusions=exclusions,
+                    )
+                else:
+                    assert resolved_formal_dsn is not None
+                    load_res = pg_loader.load_domain_to_pg(
+                        dsn=resolved_formal_dsn,
+                        logical_schema=logical,
+                        ddl_dir=ddl_dir,
+                        data_dir=export_dir,
+                        schema_name=domain,
+                        apply_ddl=True,
+                        exclusions=exclusions,
+                        allow_repo_schema=False,
+                        recreate_schema=False,
+                        target_mode="formal",
+                    )
+                imp_elapsed = round(time.monotonic() - t1, 4)
+                imp_end_iso = common.utc_now_iso()
+
+                # 3. Real verification (catalog + triggers + row counts + sequences)
+                ver_start_iso = common.utc_now_iso()
+                t2 = time.monotonic()
+                if prod_verify_runner is not None:
+                    ver_res = prod_verify_runner(
+                        domain=domain,
+                        export_dir=export_dir,
+                        logical_schema=logical,
+                        exclusions=exclusions,
+                    )
+                else:
+                    assert resolved_formal_dsn is not None
+                    ver_res = _verify_domain_jsonl_vs_pg(
+                        domain=domain,
+                        export_dir=export_dir,
+                        pg_dsn=resolved_formal_dsn,
+                        logical_schema=logical,
+                        exclusions=exclusions,
+                        allow_formal=True,
+                    )
+                ver_elapsed = round(time.monotonic() - t2, 4)
+                ver_end_iso = common.utc_now_iso()
+
+                if not ver_res.get("ok"):
+                    raise RuntimeError(
+                        f"prod_domain_verify_failed:{domain}:cat_diffs={ver_res.get('catalog_diff_count')}:"
+                        f"data_mismatches={ver_res.get('data_mismatch_count')}:seq_behind={ver_res.get('sequences_behind')}"
+                    )
+
                 domain_timings.append(
                     {
                         "domain": domain,
+                        "db_name": db_name,
+                        "formal_db": effective_formal_db,
+                        "export_start": exp_start_iso,
+                        "export_end": exp_end_iso,
+                        "export_elapsed_sec": exp_elapsed,
+                        "import_start": imp_start_iso,
+                        "import_end": imp_end_iso,
+                        "import_elapsed_sec": imp_elapsed,
+                        "verify_start": ver_start_iso,
+                        "verify_end": ver_end_iso,
+                        "verify_elapsed_sec": ver_elapsed,
+                        "total_domain_elapsed_sec": round(exp_elapsed + imp_elapsed + ver_elapsed, 4),
+                        "tables_loaded": int(exp_res.get("table_count", 0)),
+                        "rows_loaded": int(exp_res.get("total_rows", 0)),
+                        "shrink_event_count": len(exp_res.get("shrink_events") or []),
+                        "load_status": load_res.get("status"),
+                        "verify_ok": True,
+                        "catalog_diff_count": int(ver_res.get("catalog_diff_count", 0)),
+                        "data_mismatch_count": int(ver_res.get("data_mismatch_count", 0)),
+                        "sequences_behind": list(ver_res.get("sequences_behind") or []),
+                    }
+                )
+
+            if prod_working_set_runner is not None:
+                working_set_summary = prod_working_set_runner(ordered_domains)
+            else:
+                assert resolved_formal_dsn is not None
+                working_set_summary = measure_pg_working_set_summary(
+                    resolved_formal_dsn, ordered_domains, allow_formal=True
+                )
+
+            if install_changelog:
+                if prod_changelog_runner is not None:
+                    changelog_summary = prod_changelog_runner(ordered_domains)
+                else:
+                    assert resolved_formal_dsn is not None
+                    changelog_summary = install_cutover_changelog_triggers(
+                        resolved_formal_dsn, ordered_domains, allow_formal=True
+                    )
+        else:
+            raise ValueError(f"Unsupported mode: {mode!r}")
+    else:
+        # Plan mode: generate exact runnable commands (CR #2: includes capture_prod_schema.py, --db, --formal-db!).
+        if mode == "prod":
+            for domain in ordered_domains:
+                d_info = schema_refresh["domains"][domain]
+                db_name = d1_db_names[domain]
+                domain_timings.append(
+                    {
+                        "domain": domain,
+                        "db_name": db_name,
+                        "formal_db": effective_formal_db,
                         "ddl_dir": d_info["ddl_dir"],
                         "logical_path": d_info["logical_path"],
                         "prod_commands": [
-                            f"python3 scripts/cloudsql/export_d1_domain.py --domain {domain} --logical-schema {d_info['logical_path']} --apply",
-                            f"python3 scripts/cloudsql/load_pg_domain.py --formal-target --formal-instance stockvision-pg-formal --formal-db stockvision --formal-proxy-port <PORT> --logical-schema {d_info['logical_path']} --ddl-dir {d_info['ddl_dir']} --data-dir <EXPORT_DIR>/{domain}",
+                            f"python3 scripts/cloudsql/capture_prod_schema.py --domains {domain} --apply --out-dir <PROD_SCHEMA_DIR>",
+                            f"python3 scripts/cloudsql/export_d1_domain.py --logical-schema <PROD_SCHEMA_DIR>/{domain}.json --db {db_name} --transport rest --max-rows-read-budget 50000000 --out-dir <EXPORT_DIR>/{domain}",
+                            f"python3 scripts/cloudsql/load_pg_domain.py --formal-target --formal-instance stockvision-pg-formal --formal-db {effective_formal_db} --formal-proxy-port <PORT> --logical-schema <PROD_SCHEMA_DIR>/{domain}.json --ddl-dir {d_info['ddl_dir']} --data-dir <EXPORT_DIR>/{domain}",
                         ],
                     }
                 )
-        else:
-            raise ValueError(f"Unsupported mode: {mode!r}")
 
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "mode": mode,
         "action": "apply" if apply else "plan",
+        "is_trial": bool(is_trial),
+        "formal_db": effective_formal_db if mode == "prod" else "local_test",
         "git_sha": common.git_head_sha(),
         "domains_order": ordered_domains,
         "schema_refresh": {
@@ -549,14 +1187,19 @@ def run_export_import(
             "domain_table_counts": {
                 d: info["table_count"] for d, info in sorted(schema_refresh["domains"].items())
             },
+            "domain_trigger_counts": {
+                d: info["trigger_count"] for d, info in sorted(schema_refresh["domains"].items())
+            },
         },
         "maintenance_deny_period_check": deny_check,
         "maintenance_scheduler_scan": {
             "uncovered_collision_count": len(maint_collision.get("uncovered_collisions", [])),
             "covered_by_deny_count": len(maint_collision.get("covered_by_deny_period", [])),
         },
+        "adaptive_page_shrink_events": all_shrink_events,
         "domain_timings": domain_timings,
         "working_set": working_set_summary,
+        "changelog_triggers": changelog_summary,
         "total_elapsed_sec": round(time.monotonic() - t_total_start, 4),
         "status": "EXPORT_IMPORT_OK" if apply else "PLAN_OK",
     }
@@ -569,13 +1212,17 @@ def run_export_import(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="P5 Tool 2: Recapture ops/paper schemas, rebuild PG DDL, run 6-domain ordered export/import/verify, measure working set, and check maintenance deny-period."
+        description="P5 Tool 2: Recapture schemas, rebuild PG DDL+triggers, run 6-domain ordered adaptive export/import/verify, measure working set, install changelog triggers."
     )
     mode_grp = p.add_mutually_exclusive_group()
     mode_grp.add_argument("--plan", action="store_true", help="Plan + fresh DDL rebuild only (default)")
-    mode_grp.add_argument("--apply", action="store_true", help="Run export -> import -> verify")
+    mode_grp.add_argument("--apply", action="store_true", help="Run export -> import -> verify -> changelog triggers")
     p.add_argument("--mode", choices=("local-rehearsal", "prod"), default="local-rehearsal")
     p.add_argument("--go", action="store_true", help="Explicit Wei-go confirmation for --mode prod --apply")
+    p.add_argument("--trial", action="store_true", help="1/2 Trial import mode: enforces target DB sv_trial_20270102 (SA #7)")
+    p.add_argument("--formal-db", default=None, help="Target Cloud SQL DB (stockvision for cutover; sv_trial_20270102 for --trial)")
+    p.add_argument("--formal-proxy-port", type=int, default=None, help="Local cloud-sql-proxy TCP port for --mode prod --apply")
+    p.add_argument("--prod-schema-dir", type=Path, default=None, help="Directory of prod D1 logical schemas captured via capture_prod_schema.py")
     p.add_argument("--domains", default=",".join(common.CUTOVER_DOMAIN_ORDER))
     p.add_argument("--allow-custom-order", action="store_true")
     p.add_argument("--work-dir", type=Path, required=True)
@@ -584,14 +1231,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rev", default="HEAD")
     p.add_argument("--deny-periods-json", type=Path, default=None)
     p.add_argument("--no-require-deny-period-valid", action="store_true")
+    p.add_argument("--no-install-changelog", action="store_true")
     p.add_argument("--scheduler-json", type=Path, default=None)
     p.add_argument("--out", type=Path, default=None)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    import os
-
     args = build_arg_parser().parse_args(argv)
     domains = [d.strip() for d in args.domains.split(",") if d.strip()]
     pg_dsn = args.pg_dsn or os.environ.get("CLOUDSQL_TEST_PG_DSN")
@@ -609,6 +1255,10 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
             apply=bool(args.apply),
             go=bool(args.go),
+            is_trial=bool(args.trial),
+            formal_db=args.formal_db,
+            formal_proxy_port=args.formal_proxy_port,
+            prod_schema_dir=args.prod_schema_dir,
             allow_custom_order=bool(args.allow_custom_order),
             work_dir=args.work_dir,
             sqlite_dir=args.sqlite_dir,
@@ -616,6 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
             rev=args.rev,
             deny_periods=deny_periods,
             require_deny_period_valid=not args.no_require_deny_period_valid,
+            install_changelog=not args.no_install_changelog,
             scheduler_json=args.scheduler_json,
             out_path=args.out,
         )

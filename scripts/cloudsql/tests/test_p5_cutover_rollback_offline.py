@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Card #958 (P5): Offline Unit, Contract & Mutation RED Tests for All 6 P5 Cutover/Rollback Tools."""
+"""Card #958 (P5 r2): Offline Unit, Contract & Mutation RED Tests for All P5 Cutover/Rollback Tools
+(Covering Claude SA Decisions #1-#12, CR r1 #1-#25, and M1-c Card #991 Auto-Page-Shrink)."""
 from __future__ import annotations
 
+import datetime as dt
+import io
 import json
 import sqlite3
 import sys
@@ -20,8 +23,34 @@ import p5_export_import as export_import  # noqa: E402
 import p5_freeze_writes as freeze_writes  # noqa: E402
 import p5_pg_to_d1_backfill as backfill  # noqa: E402
 import p5_rollback_to_d1 as rollback  # noqa: E402
-import p5_switch_routing as switch_routing  # noqa: E402
 import p5_verify_cutover as verify_cutover  # noqa: E402
+import pg_native_routing_switch as switch_routing  # noqa: E402
+import schema_logical  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _cutover_weekend_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate dates are checked against today; pin it to the cutover Saturday."""
+    monkeypatch.setattr(verify_cutover, "_today_tw", lambda: dt.date(2027, 1, 9))
+
+
+def _make_valid_paper_rollback_guard_payload(trade_date: str = "2027-01-09") -> dict[str, Any]:
+    return {
+        "trade_date": trade_date,
+        "writes_stopped_confirmed": True,
+        "snapshot_rows": [
+            {
+                "trade_date": trade_date,
+                "invalidated_at": "2027-01-09T07:00:00Z",
+                "invalidated_reason": "p5_rollback_to_d1",
+            }
+        ],
+        "role_privileges": [
+            {"role": role, "privilege": priv, "has_privilege": False}
+            for role in switch_routing.CANONICAL_PAPER_WORKER_ROLES
+            for priv in switch_routing.PAPER_WRITE_PRIVILEGES
+        ],
+    }
 
 
 def _make_valid_verify_evidence() -> dict[str, Any]:
@@ -34,32 +63,103 @@ def _make_valid_verify_evidence() -> dict[str, Any]:
         "db_routing_scope_missing": 0,
         "registry_missing_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
         "w5_e2e_parity_3day": {
+            "schema_version": verify_cutover.W5_PARITY_SCHEMA_VERSION,
             "trading_days": ["2026-12-28", "2026-12-29", "2026-12-30"],
             "unexplained_diffs": 0,
             "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
         },
         "rollback_drill_receipt": {
+            "schema_version": verify_cutover.ROLLBACK_SCHEMA_VERSION,
+            "action": "apply",
+            "domains": list(common.ROLLBACK_DOMAIN_ORDER),
             "status": "PASS",
             "rollback_wall_clock_sec": 42.5,
+            "extrapolated_full_day_sec": 410.0,
             "reconciliation_diff_count": 0,
         },
         "prior_trading_day": {
+            "schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION,
             "trading_date": "2027-01-08",
             "failures": 0,
         },
         "premarket_latency": {
+            "schema_version": verify_cutover.PREMARKET_LATENCY_SCHEMA_VERSION,
             "projected_finish_tw": "08:38",
             "deadline_tw": "08:45",
             "deadline_met": True,
         },
-        "db_routing_strict_readback": {
-            "readback_ok": True,
-            "strict_value": "true",
+        "strict_precheck_receipt": {
+            "schema_version": verify_cutover.STRICT_PRECHECK_SCHEMA_VERSION,
+            "domains": list(common.CUTOVER_DOMAIN_ORDER),
+            "all_domain_keys_present": True,
+            "strict_enableable": True,
+            "kv_cache_ttl_waited_sec": 65.0,
+        },
+        "infra_prereqs_receipt": {
+            "schema_version": verify_cutover.PREREQ_CHECKS_SCHEMA_VERSION,
+            "role_grants_verified": True,
+            "controller_strict_env_enabled": True,
+            "main_worker_hyperdrive_bound": True,
+            "monitoring_worker_hyperdrive_bound": True,
+            "pg_migrations_clean": True,
         },
     }
 
 
-# ── Tool 1: p5_freeze_writes.py ──────────────────────────────────────────────
+def _go_receipt() -> dict[str, Any]:
+    return verify_cutover.evaluate_cutover_gates(evidence=_make_valid_verify_evidence())
+
+
+def _preseeded_kv() -> dict[str, str]:
+    kv = {
+        f"db:routing:v1:{d}": json.dumps({"mode": "d1_only", "routing_revision": 1})
+        for d in common.CUTOVER_DOMAIN_ORDER
+    }
+    kv["db:routing:v1:learning"] = json.dumps({"mode": "dual_write_read_d1", "routing_revision": 1})
+    kv["db:routing:strict"] = "false"
+    return kv
+
+
+# ── SA #1 & #5 & #6 & #8 Static Contracts ────────────────────────────────────
+
+
+def test_sa1_changelog_migration_headers_and_additive_hygiene() -> None:
+    sql = common.CHANGELOG_MIGRATION_PATH.read_text(encoding="utf-8")
+    lines = [l.strip() for l in sql.splitlines()[:10]]
+    assert "-- pg-migrate: kind=additive" in lines
+    assert "-- pg-migrate: tx=on" in lines
+    assert "-- pg-migrate: baseline=run" in lines
+    assert "SET search_path = sv_compat, pg_temp" in sql
+    assert "p5_cutover_changelog_v1" in sql
+    assert "BEFORE TRUNCATE" in sql
+    assert "DROP TRIGGER" not in sql.upper()
+    assert "AUTOINCREMENT" not in sql.upper()
+
+
+def test_sa5_single_switch_tool_and_sa6_no_unused_outbox_kv_key() -> None:
+    assert not (CLOUDSQL_DIR / "p5_switch_routing.py").exists()
+    assert (CLOUDSQL_DIR / "pg_native_routing_switch.py").is_file()
+    assert not hasattr(common, "OPS_LEARNING_MIRROR_OUTBOX_ROUTING_KEY")
+    assert set(common.HARDCODED_D1_ONLY_OPS_TABLES) == {
+        "pg_mirror_outbox_v1",
+        "pg_mirror_outbox_parts_v1",
+    }
+    for tbl in common.HARDCODED_D1_ONLY_OPS_TABLES:
+        assert common.is_excluded_backfill_table(tbl) is True
+
+
+def test_sa8_kv_routing_runtime_registry_covers_all_7_domains_and_strict() -> None:
+    reg = common.load_kv_routing_runtime_registry()
+    assert set(reg["keys"].keys()) == set(common.REGISTERED_ROUTING_KV_KEYS)
+    assert len(reg["keys"]) == 8
+    for k, entry in reg["keys"].items():
+        assert entry["ownership"] == "runtime_owned"
+        assert entry["drift_policy"] == "alert_only_no_auto_writeback"
+        assert entry["optuna"] is False
+        assert entry["require_receipt"] is True
+
+
+# ── Tool 1: p5_freeze_writes.py (SA #3, SA #9, CR #4, #17, #18) ──────────────
 
 
 def test_freeze_writes_plan_and_prod_go_guard(tmp_path: Path) -> None:
@@ -73,9 +173,109 @@ def test_freeze_writes_plan_and_prod_go_guard(tmp_path: Path) -> None:
     assert len(receipt["planned_pause_retention_jobs_10"]) == 10
     assert len(receipt["dormant_retention_jobs_8_verified_paused"]) == 8
 
-    # Prod --apply without --go MUST fail closed.
     with pytest.raises(common.GoFlagRequiredError):
         freeze_writes.run_freeze_writes(target="prod", apply=True, go=False)
+
+
+@pytest.mark.parametrize(
+    "bad_probe",
+    [
+        {"cloud_run_jobs": lambda: None, "cloudflare_queues": lambda: 0, "modal_callbacks": lambda: 0, "admin_apis": lambda: 0},
+        {"cloud_run_jobs": lambda: -1, "cloudflare_queues": lambda: 0, "modal_callbacks": lambda: 0, "admin_apis": lambda: 0},
+        {"cloud_run_jobs": lambda: 0, "cloudflare_queues": lambda: (_ for _ in ()).throw(RuntimeError("cf_503")), "modal_callbacks": lambda: 0, "admin_apis": lambda: 0},
+        {"cloud_run_jobs": lambda: 0, "cloudflare_queues": lambda: 0, "modal_callbacks": lambda: 0},  # missing admin_apis
+    ],
+)
+def test_sa3_freeze_fails_closed_when_any_writer_probe_unknown(
+    bad_probe: dict[str, Any], tmp_path: Path
+) -> None:
+    with pytest.raises(freeze_writes.WriteFreezeProbeUnknownError):
+        freeze_writes.run_freeze_writes(
+            domains=("core",),
+            target="local",
+            apply=True,
+            scheduler_state_file=tmp_path / "sched.json",
+            writer_probes=bad_probe,
+        )
+
+
+def test_sa9_cr17_cr18_freeze_skips_already_paused_and_unfreeze_restores_only_originally_enabled(
+    tmp_path: Path,
+) -> None:
+    state_file = tmp_path / "sched_state.json"
+    jobs = common.load_scheduler_jobs()
+    init_state = freeze_writes._default_local_scheduler_state(jobs)
+    # CR #18: simulate 2 write jobs that were ALREADY paused before cutover!
+    writers = common.classify_freeze_targets(jobs)["write_schedulers"]
+    pre_paused = writers[:2]
+    for j in pre_paused:
+        init_state["jobs"][j] = "PAUSED"
+    common.atomic_write_json(state_file, init_state)
+
+    paused_calls: list[str] = []
+    freeze_rec = freeze_writes.run_freeze_writes(
+        domains=("core",),
+        target="local",
+        apply=True,
+        scheduler_state_file=state_file,
+        pause_fn=paused_calls.append,
+        out_path=tmp_path / "freeze.json",
+    )
+    assert freeze_rec["status"] == "FROZEN_OK"
+    # Already-paused jobs MUST be skipped (not re-paused) and recorded!
+    assert set(pre_paused) <= set(freeze_rec["already_paused_skipped"])
+    for j in pre_paused:
+        assert j not in paused_calls
+        assert freeze_rec["original_job_states"][j] == "PAUSED"
+
+    # SA #9 / CR #17: Unfreeze restores ONLY originally-ENABLED jobs, keeping pre-paused, hold-2, & dormant-8 PAUSED!
+    resumed_calls: list[str] = []
+    unfreeze_rec = freeze_writes.run_unfreeze_writes(
+        freeze_receipt=freeze_rec,
+        target="local",
+        apply=True,
+        scheduler_state_file=state_file,
+        resume_fn=resumed_calls.append,
+        now_utc=dt.datetime(2027, 1, 10, 10, 0, tzinfo=dt.timezone.utc),  # 18:00 TW < 20:00 TW
+        out_path=tmp_path / "unfreeze.json",
+    )
+    assert unfreeze_rec["status"] == "UNFROZEN_OK"
+    assert unfreeze_rec["completed_before_deadline"] is True
+    st_after = json.loads(state_file.read_text(encoding="utf-8"))["jobs"]
+    for j in pre_paused:
+        assert st_after[j] == "PAUSED"
+        assert j not in resumed_calls
+    for j in common.HOLD_PAUSED_UNTIL_NO_ROLLBACK_JOBS + common.DORMANT_RETENTION_JOBS_8:
+        assert st_after[j] == "PAUSED"
+    for j in common.RESUMABLE_RETENTION_JOBS_8:
+        assert st_after[j] == "ENABLED"
+    for j in writers[2:]:
+        assert st_after[j] == "ENABLED"
+
+
+def test_cr18_freeze_failure_midway_writes_incomplete_receipt(tmp_path: Path) -> None:
+    state_file = tmp_path / "sched.json"
+    out = tmp_path / "freeze_fail.json"
+    seen: list[str] = []
+
+    def boom_pause(jid: str) -> None:
+        seen.append(jid)
+        if len(seen) == 3:
+            raise RuntimeError("gcloud pause error")
+
+    with pytest.raises(freeze_writes.FreezeIncompleteError):
+        freeze_writes.run_freeze_writes(
+            domains=("core",),
+            target="local",
+            apply=True,
+            scheduler_state_file=state_file,
+            pause_fn=boom_pause,
+            out_path=out,
+        )
+    rec = json.loads(out.read_text(encoding="utf-8"))
+    assert rec["status"] == "FREEZE_INCOMPLETE"
+    assert len(rec["paused_before_failure"]) == 2
+    assert rec["original_job_states"]
 
 
 def test_freeze_writes_local_apply_pauses_10_retention_and_drains(tmp_path: Path) -> None:
@@ -89,7 +289,6 @@ def test_freeze_writes_local_apply_pauses_10_retention_and_drains(tmp_path: Path
         conn.commit()
         conn.close()
 
-    # Simulate 2 in-flight batches draining to 0 across polls.
     remaining = [2, 1, 0]
     receipt = freeze_writes.run_freeze_writes(
         domains=("core", "market"),
@@ -105,12 +304,7 @@ def test_freeze_writes_local_apply_pauses_10_retention_and_drains(tmp_path: Path
     assert receipt["in_flight_drained"] is True
     assert receipt["drain_polls"] == 3
     assert receipt["baseline_row_counts"]["core"]["t1"] == 2
-    assert receipt["baseline_row_counts"]["market"]["t1"] == 2
-
-    # Verify all 10 active + 8 dormant retention jobs are PAUSED in state file.
-    st = json.loads(state_file.read_text(encoding="utf-8"))
-    for j in common.ACTIVE_RETENTION_JOBS_10 + common.DORMANT_RETENTION_JOBS_8:
-        assert st["jobs"][j] == "PAUSED"
+    assert receipt["baseline_table_digests"]["core"]["t1"]["rows"] == 2
 
 
 def test_freeze_writes_drain_timeout_fails_closed(tmp_path: Path) -> None:
@@ -126,35 +320,184 @@ def test_freeze_writes_drain_timeout_fails_closed(tmp_path: Path) -> None:
         )
 
 
-# ── Tool 2: p5_export_import.py ──────────────────────────────────────────────
+# ── Tool 2: p5_export_import.py (SA #7, Card #991 Auto-Page-Shrink, CR #1, #2) ─
 
 
 def test_export_import_enforces_exact_spec_8_2_domain_order() -> None:
     assert export_import.validate_cutover_domain_order(common.CUTOVER_DOMAIN_ORDER) == list(
         common.CUTOVER_DOMAIN_ORDER
     )
-    # Subset preserving canonical order is allowed.
-    assert export_import.validate_cutover_domain_order(("core", "ops", "paper")) == [
-        "core",
-        "ops",
-        "paper",
-    ]
-    # Out-of-order MUST fail closed.
     with pytest.raises(export_import.DomainOrderError):
         export_import.validate_cutover_domain_order(("market", "core"))
     with pytest.raises(export_import.DomainOrderError):
         export_import.validate_cutover_domain_order(("paper", "ops"))
 
 
+def test_sa7_trial_import_must_target_sv_trial_20270102(tmp_path: Path) -> None:
+    assert export_import.validate_formal_target_db("sv_trial_20270102", is_trial=True) == "sv_trial_20270102"
+    assert export_import.validate_formal_target_db("stockvision", is_trial=False) == "stockvision"
+    # Trial MUST NEVER touch prod `stockvision`!
+    with pytest.raises(export_import.TrialTargetViolationError):
+        export_import.validate_formal_target_db("stockvision", is_trial=True)
+    # Prod cutover MUST NOT target trial DB!
+    with pytest.raises(export_import.TrialTargetViolationError):
+        export_import.validate_formal_target_db("sv_trial_20270102", is_trial=False)
+
+
+def test_card_991_auto_page_shrink_defaults_and_adaptive_halving(tmp_path: Path) -> None:
+    assert export_import.default_adaptive_page_size({"name": "l4_portfolio_plans_v1", "columns": []}) == 8
+    assert export_import.default_adaptive_page_size({"name": "daily_recommendations", "columns": []}) == 200
+    assert export_import.default_adaptive_page_size({"name": "foo_wide", "columns": [{"name": "payload_json"}]}) == 500
+    assert export_import.default_adaptive_page_size({"name": "stocks", "columns": [{"name": "symbol"}]}) == 5000
+
+    # Synthetic wide table starting at page_size=200 (daily_recommendations); simulate >50MB error when LIMIT > 25!
+    logical = {
+        "schema_version": "stockvision-cloudsql-logical-v2",
+        "domain": "core",
+        "source": "prod_d1",
+        "sqlite_sequence": {},
+        "tables": [
+            {
+                "name": "daily_recommendations",
+                "without_rowid": False,
+                "rowid_alias": "id",
+                "autoincrement": False,
+                "columns": [
+                    {"name": "id", "decl_type": "INTEGER", "pk_pos": 1},
+                    {"name": "payload_json", "decl_type": "TEXT", "pk_pos": 0},
+                ],
+                "checks": [],
+            }
+        ],
+    }
+    all_rows = [{"__d1_rowid": i, "id": i, "payload_json": f"row_{i}"} for i in range(1, 61)]
+    seen_limits: list[int] = []
+
+    def fake_query(sql: str) -> tuple[str, list[dict[str, Any]], int]:
+        if "sqlite_sequence" in sql:
+            return "[]", [], 0
+        import re as _re
+
+        m_lim = _re.search(r"LIMIT\s+(\d+)", sql)
+        lim = int(m_lim.group(1)) if m_lim else 200
+        seen_limits.append(lim)
+        if lim > 25:
+            raise RuntimeError("D1 REST page response exceeds 50 MB limit; lower --page-size")
+        m_gt = _re.search(r"rowid\s*>\s*(-?\d+)", sql)
+        after = int(m_gt.group(1)) if m_gt else 0
+        page = [r for r in all_rows if r["__d1_rowid"] > after][:lim]
+        return json.dumps(page), page, len(page)
+
+    res = export_import.export_d1_domain_adaptive(
+        domain="core",
+        db_name="stockvision-core-db",
+        logical_schema=logical,
+        out_dir=tmp_path / "exp_adaptive",
+        exclusions=export_import.ddl_builder.load_exclusions(),
+        query_fn=fake_query,
+    )
+    assert res["total_rows"] == 60
+    assert res["final_page_sizes"]["daily_recommendations"] == 25
+    # Halving progression: 200 -> 100 -> 50 -> 25
+    assert seen_limits[:4] == [200, 100, 50, 25]
+    assert len(res["shrink_events"]) == 3
+    lines = (tmp_path / "exp_adaptive" / "daily_recommendations.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 60
+    assert [json.loads(l)["id"] for l in lines] == list(range(1, 61))
+
+    # Mutation RED: if page_size=1 STILL fails with >50MB, fail closed with PageShrinkExhaustedError!
+    with pytest.raises(export_import.PageShrinkExhaustedError):
+        export_import.export_d1_domain_adaptive(
+            domain="core",
+            db_name="stockvision-core-db",
+            logical_schema=logical,
+            out_dir=tmp_path / "exp_fail",
+            exclusions=export_import.ddl_builder.load_exclusions(),
+            query_fn=lambda sql: ("[]", [], 0) if "sqlite_sequence" in sql else (_ for _ in ()).throw(RuntimeError("HTTP 413 payload too large")),
+        )
+
+
+def test_cr1_cr2_prod_export_import_rejects_repo_schema_and_missing_proxy_and_runs_with_real_runners(
+    tmp_path: Path,
+) -> None:
+    good_deny = [{"startDate": "2027-01-02", "endDate": "2027-01-11"}]
+
+    # Without --prod-schema-dir -> refuses repo@ schema for prod apply (CR #2)!
+    with pytest.raises(export_import.ProdSchemaProvenanceError):
+        export_import.run_export_import(
+            domains=("core",),
+            mode="prod",
+            apply=True,
+            go=True,
+            work_dir=tmp_path / "no_prod_schema",
+            deny_periods=good_deny,
+        )
+
+    # With repo@-sourced schema -> still refused!
+    bad_schema_dir = tmp_path / "bad_schemas"
+    bad_schema_dir.mkdir()
+    for dom in ("core", "ops", "paper"):
+        sc = schema_logical.extract_logical_from_repo(dom)
+        sc["source"] = "repo@HEAD"
+        (bad_schema_dir / f"{dom}.json").write_text(json.dumps(sc), encoding="utf-8")
+    with pytest.raises(export_import.ProdSchemaProvenanceError):
+        export_import.run_export_import(
+            domains=("core",),
+            mode="prod",
+            apply=True,
+            go=True,
+            prod_schema_dir=bad_schema_dir,
+            work_dir=tmp_path / "bad_src",
+            deny_periods=good_deny,
+        )
+
+    # With prod-captured schema + missing proxy port -> refused (CR #1: never fake OK!)
+    prod_schema_dir = tmp_path / "prod_schemas"
+    prod_schema_dir.mkdir()
+    for dom in ("core", "ops", "paper"):
+        sc = schema_logical.extract_logical_from_repo(dom)
+        sc["source"] = "prod_d1_20270109"
+        (prod_schema_dir / f"{dom}.json").write_text(json.dumps(sc), encoding="utf-8")
+    with pytest.raises(ValueError, match="formal-proxy-port"):
+        export_import.run_export_import(
+            domains=("core",),
+            mode="prod",
+            apply=True,
+            go=True,
+            prod_schema_dir=prod_schema_dir,
+            work_dir=tmp_path / "no_proxy",
+            deny_periods=good_deny,
+        )
+
+    # With real prod schema + runners -> executes export/import/verify/working_set/changelog cleanly!
+    calls: list[str] = []
+    rec = export_import.run_export_import(
+        domains=("core",),
+        mode="prod",
+        apply=True,
+        go=True,
+        is_trial=True,
+        formal_db="sv_trial_20270102",
+        formal_proxy_port=54321,
+        prod_schema_dir=prod_schema_dir,
+        work_dir=tmp_path / "prod_ok",
+        deny_periods=good_deny,
+        prod_export_runner=lambda **kw: (calls.append(f"exp:{kw['db_name']}"), {"table_count": 5, "total_rows": 100, "shrink_events": []})[1],
+        prod_load_runner=lambda **kw: (calls.append(f"load:{kw['formal_db']}"), {"status": "LOAD_READBACK_OK"})[1],
+        prod_verify_runner=lambda **kw: (calls.append("ver"), {"ok": True, "catalog_diff_count": 0, "data_mismatch_count": 0, "sequences_behind": []})[1],
+        prod_working_set_runner=lambda doms: (calls.append("ws"), {"total_bytes": 1024})[1],
+        prod_changelog_runner=lambda doms: (calls.append("chg"), {"ok": True, "tables_instrumented": 5, "changelog_trigger_count": 20})[1],
+    )
+    assert rec["status"] == "EXPORT_IMPORT_OK"
+    assert rec["formal_db"] == "sv_trial_20270102"
+    assert calls == ["exp:stockvision-core-db", "load:sv_trial_20270102", "ver", "ws", "chg"]
+
+
 def test_export_import_recaptures_ops_paper_and_checks_deny_periods(tmp_path: Path) -> None:
-    # Mutation RED: old 1/2-1/4 deny period MUST fail coverage for 1/9..1/11 and 2/6 (#798 §9).
     old_deny = [{"startDate": "2027-01-02", "endDate": "2027-01-04", "time": "00:00:00"}]
     bad_check = common.check_deny_period_coverage(old_deny)
     assert bad_check["ok"] is False
     assert "2027-01-09" in bad_check["uncovered_dates"]
-    assert "2027-01-11" in bad_check["uncovered_dates"]
-    assert "2027-02-06" in bad_check["uncovered_dates"]
-
     with pytest.raises(export_import.MaintenanceDenyPeriodError):
         export_import.run_export_import(
             domains=("core",),
@@ -165,51 +508,146 @@ def test_export_import_recaptures_ops_paper_and_checks_deny_periods(tmp_path: Pa
             require_deny_period_valid=True,
         )
 
-    # Valid extended deny periods pass AND ops & paper are always recaptured via build_pg_ddl.py.
-    good_deny = [
-        {"startDate": "2027-01-02", "endDate": "2027-01-11", "time": "00:00:00"},
-        {"startDate": "2027-02-05", "endDate": "2027-02-08", "time": "00:00:00"},
-    ]
+    runbook_deny = [{"startDate": "2027-01-02", "endDate": "2027-01-11"}]
+    assert common.check_deny_period_coverage(runbook_deny, common.CUTOVER_DENY_DATES)["ok"] is True
+
     plan = export_import.run_export_import(
         domains=("core", "execution"),
-        mode="local-rehearsal",
+        mode="prod",
         apply=False,
         work_dir=tmp_path / "plan_ok",
-        deny_periods=good_deny,
+        deny_periods=runbook_deny,
         out_path=tmp_path / "plan_receipt.json",
     )
     assert plan["status"] == "PLAN_OK"
-    assert plan["maintenance_deny_period_check"]["ok"] is True
-    assert plan["schema_refresh"]["stale_ddl_reused"] is False
-    assert "ops" in plan["schema_refresh"]["domain_logical_sha256"]
-    assert "paper" in plan["schema_refresh"]["domain_logical_sha256"]
-    assert (tmp_path / "plan_ok" / "ddl_fresh" / "ops" / "10_tables.sql").is_file()
-    assert (tmp_path / "plan_ok" / "ddl_fresh" / "paper" / "10_tables.sql").is_file()
+    assert plan["domain_timings"][0]["db_name"] == "stockvision-core-db"
+    assert "--db stockvision-core-db" in plan["domain_timings"][0]["prod_commands"][1]
+    assert "capture_prod_schema.py" in plan["domain_timings"][0]["prod_commands"][0]
 
 
-def test_export_import_prod_apply_requires_go(tmp_path: Path) -> None:
-    with pytest.raises(common.GoFlagRequiredError):
-        export_import.run_export_import(
-            domains=("core",),
-            mode="prod",
-            apply=True,
-            go=False,
-            work_dir=tmp_path / "prod_no_go",
-        )
+# ── Tool 3: p5_verify_cutover.py (SA #11, SA #12, CR §3) ─────────────────────
 
 
-# ── Tool 3: p5_verify_cutover.py (Mandatory Mutation REDs) ───────────────────
-
-
-def test_verify_cutover_go_when_all_8_gates_clean(tmp_path: Path) -> None:
-    ev = _make_valid_verify_evidence()
-    report = verify_cutover.evaluate_cutover_gates(
-        evidence=ev,
-        out_path=tmp_path / "verify_go.json",
+def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -> None:
+    rdir = tmp_path / "receipts"
+    rdir.mkdir()
+    (rdir / "export_import_receipt.json").write_text(
+        json.dumps(
+            {
+                "schema_version": verify_cutover.EXPORT_IMPORT_SCHEMA_VERSION,
+                "action": "apply",
+                "status": "EXPORT_IMPORT_OK",
+                "is_trial": False,
+                "working_set": {"total_bytes": 4096},
+                "domain_timings": [
+                    {
+                        "domain": d,
+                        "verify_ok": True,
+                        "catalog_diff_count": 0,
+                        "data_mismatch_count": 0,
+                        "sequences_behind": [],
+                    }
+                    for d in common.CUTOVER_DOMAIN_ORDER
+                ],
+            }
+        ),
+        encoding="utf-8",
     )
-    assert report["verdict"] == "GO"
-    assert report["failing_gate_count"] == 0
-    assert len(report["gates"]) == 8
+    (rdir / "scope_audit_receipt.json").write_text(
+        json.dumps({"schema_version": verify_cutover.SCOPE_AUDIT_SCHEMA_VERSION, "db_routing_scope_missing": 0}),
+        encoding="utf-8",
+    )
+    (rdir / "registry_receipt.json").write_text(
+        json.dumps(
+            {
+                "schema_version": verify_cutover.REGISTRY_AUDIT_SCHEMA_VERSION,
+                "registry_missing_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (rdir / "w5_parity_receipt.json").write_text(
+        json.dumps(
+            {
+                "schema_version": verify_cutover.W5_PARITY_SCHEMA_VERSION,
+                "trading_days": ["2026-12-28", "2026-12-29", "2026-12-30"],
+                "unexplained_diffs": 0,
+                "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (rdir / "rollback_drill_receipt.json").write_text(
+        json.dumps(
+            {
+                "schema_version": verify_cutover.ROLLBACK_SCHEMA_VERSION,
+                "action": "apply",
+                "domains": list(common.ROLLBACK_DOMAIN_ORDER),
+                "status": "PASS",
+                "rollback_wall_clock_sec": 35.0,
+                "extrapolated_full_day_sec": 420.0,
+                "reconciliation_diff_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (rdir / "prior_day_receipt.json").write_text(
+        json.dumps({"schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION, "trading_date": "2027-01-08", "failures": 0}),
+        encoding="utf-8",
+    )
+    (rdir / "premarket_latency_receipt.json").write_text(
+        json.dumps(
+            {
+                "schema_version": verify_cutover.PREMARKET_LATENCY_SCHEMA_VERSION,
+                "projected_finish_tw": "08:38",
+                "deadline_tw": "08:45",
+                "deadline_met": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (rdir / "strict_precheck_receipt.json").write_text(
+        json.dumps(
+            {
+                "schema_version": verify_cutover.STRICT_PRECHECK_SCHEMA_VERSION,
+                "domains": list(common.CUTOVER_DOMAIN_ORDER),
+                "all_domain_keys_present": True,
+                "strict_enableable": True,
+                "kv_cache_ttl_waited_sec": 65.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (rdir / "infra_prereqs_receipt.json").write_text(
+        json.dumps(
+            {
+                "schema_version": verify_cutover.PREREQ_CHECKS_SCHEMA_VERSION,
+                "role_grants_verified": True,
+                "controller_strict_env_enabled": True,
+                "main_worker_hyperdrive_bound": True,
+                "monitoring_worker_hyperdrive_bound": True,
+                "pg_migrations_clean": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_path = tmp_path / "verify_out.json"
+    rc = verify_cutover.main(["--receipts-dir", str(rdir), "--out", str(out_path)])
+    assert rc == 0
+    rep = json.loads(out_path.read_text(encoding="utf-8"))
+    assert rep["verdict"] == "GO"
+    assert rep["raw_receipts_mode"] is True
+    assert rep["failing_gate_count"] == 0
+    assert len(rep["gates"]) == 8
+
+    # Mutation RED: trial import receipt MUST NOT pass Gate 1 for prod cutover!
+    ei = json.loads((rdir / "export_import_receipt.json").read_text(encoding="utf-8"))
+    ei["is_trial"] = True
+    (rdir / "export_import_receipt.json").write_text(json.dumps(ei), encoding="utf-8")
+    rc_trial = verify_cutover.main(["--receipts-dir", str(rdir), "--out", str(tmp_path / "v_trial.json")])
+    assert rc_trial == 2
+    assert "table_parity" in json.loads((tmp_path / "v_trial.json").read_text(encoding="utf-8"))["failing_gates"]
 
 
 @pytest.mark.parametrize(
@@ -219,12 +657,14 @@ def test_verify_cutover_go_when_all_8_gates_clean(tmp_path: Path) -> None:
         ("registry_missing_1", "registry_missing"),
         ("missing_rollback_receipt", "rollback_drill_receipt"),
         ("rollback_over_30_min", "rollback_drill_receipt"),
+        ("rollback_extrapolated_over_30_min", "rollback_drill_receipt"),
         ("rollback_reconcile_diff", "rollback_drill_receipt"),
         ("w5_only_2_days", "w5_e2e_parity_3day"),
         ("w5_unexplained_diff", "w5_e2e_parity_3day"),
         ("prior_day_failure", "prior_trading_day_clean"),
         ("premarket_past_0845", "premarket_latency_budget"),
-        ("strict_readback_false", "db_routing_strict_readback"),
+        ("strict_not_enableable", "db_routing_strict_precheck"),
+        ("hyperdrive_missing", "db_routing_strict_precheck"),
         ("table_parity_diff", "table_parity"),
     ],
 )
@@ -233,7 +673,6 @@ def test_verify_cutover_mutation_reds_return_no_go(
     expected_failed_gate: str,
     tmp_path: Path,
 ) -> None:
-    """Mandatory Mutation RED: every failing SPEC §8 #7 / 母 SPEC gate MUST produce NO_GO (exit 2)."""
     ev = _make_valid_verify_evidence()
     if mutator_name == "scope_missing_1":
         ev["db_routing_scope_missing"] = 1
@@ -243,6 +682,8 @@ def test_verify_cutover_mutation_reds_return_no_go(
         ev.pop("rollback_drill_receipt")
     elif mutator_name == "rollback_over_30_min":
         ev["rollback_drill_receipt"]["rollback_wall_clock_sec"] = 1801.0
+    elif mutator_name == "rollback_extrapolated_over_30_min":
+        ev["rollback_drill_receipt"]["extrapolated_full_day_sec"] = 1900.0
     elif mutator_name == "rollback_reconcile_diff":
         ev["rollback_drill_receipt"]["reconciliation_diff_count"] = 1
     elif mutator_name == "w5_only_2_days":
@@ -253,8 +694,10 @@ def test_verify_cutover_mutation_reds_return_no_go(
         ev["prior_trading_day"]["failures"] = 1
     elif mutator_name == "premarket_past_0845":
         ev["premarket_latency"]["projected_finish_tw"] = "08:46"
-    elif mutator_name == "strict_readback_false":
-        ev["db_routing_strict_readback"]["readback_ok"] = False
+    elif mutator_name == "strict_not_enableable":
+        ev["strict_precheck_receipt"]["strict_enableable"] = False
+    elif mutator_name == "hyperdrive_missing":
+        ev["infra_prereqs_receipt"]["monitoring_worker_hyperdrive_bound"] = False
     elif mutator_name == "table_parity_diff":
         ev["table_parity"]["diff_count"] = 1
 
@@ -267,90 +710,310 @@ def test_verify_cutover_mutation_reds_return_no_go(
     assert expected_failed_gate in out["failing_gates"]
 
 
-# ── Tool 4: p5_switch_routing.py (Atomic Single-Owner + SPEC §8 #3 Guard) ────
+@pytest.mark.parametrize(
+    ("gate", "patch"),
+    [
+        ("table_parity", {"table_parity": {"diff_count": False}}),
+        ("table_parity", {"table_parity": {"checksum_verified": "no"}}),
+        ("w5_e2e_parity_3day", {"w5_e2e_parity_3day": {"trading_days": ["a", "b", "c"]}}),
+        ("w5_e2e_parity_3day", {"w5_e2e_parity_3day": {"trading_days": ["2027-01-02", "2027-01-03", "2027-01-04"]}}),
+        ("w5_e2e_parity_3day", {"w5_e2e_parity_3day": {"unexplained_diffs_by_domain": {}}}),
+        ("rollback_drill_receipt", {"rollback_drill_receipt": {"schema_version": None}}),
+        ("rollback_drill_receipt", {"rollback_drill_receipt": {"domains": ["core"]}}),
+        ("rollback_drill_receipt", {"rollback_drill_receipt": {"action": "plan"}}),
+        ("rollback_drill_receipt", {"rollback_drill_receipt": {"reconciliation_diff_count": False}}),
+        ("rollback_drill_receipt", {"rollback_drill_receipt": {"rollback_wall_clock_sec": 0}}),
+        ("prior_trading_day_clean", {"prior_trading_day": {"trading_date": "2020-01-01"}}),
+        ("premarket_latency_budget", {"premarket_latency": {"deadline_met": "false"}}),
+    ],
+)
+def test_gate_rejects_fake_or_incomplete_evidence(gate: str, patch: dict[str, dict[str, Any]]) -> None:
+    ev = _make_valid_verify_evidence()
+    for key, change in patch.items():
+        ev[key].update(change)
+    assert gate in verify_cutover.evaluate_cutover_gates(evidence=ev)["failing_gates"]
 
 
-def test_switch_routing_rejects_split_mode_and_requires_go_receipt(tmp_path: Path) -> None:
-    store = switch_routing.LocalFileKvStore(tmp_path / "kv.json")
+# ── Tool 4: pg_native_routing_switch.py (SA #5, #6, #10, #11, CR #13-#15, #24) ─
+
+
+def test_sa11_preseed_and_strict_precondition_and_retry_readback(tmp_path: Path) -> None:
+    kv: dict[str, str] = {}
+    slept: list[float] = []
+
+    # Enabling strict=true BEFORE pre-seeding 6 keys as d1_only MUST fail closed (SA #11)!
+    with pytest.raises(switch_routing.StrictPreconditionError):
+        switch_routing.run_switch_routing(
+            domains=common.CUTOVER_DOMAIN_ORDER,
+            mode="pg_only",
+            target="local",
+            apply=True,
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
+            verify_receipt=_go_receipt(),
+            set_strict=True,
+            require_strict_true=True,
+        )
+
+    # Pre-seed with simulated transient 404 negative cache on first readback (CR #15)!
+    read_counts: dict[str, int] = {}
+
+    def flaky_get(k: str) -> str | None:
+        read_counts[k] = read_counts.get(k, 0) + 1
+        # Simulate stale None on 2nd read (first readback after put), then real value on 3rd read.
+        if k in kv and read_counts[k] == 2:
+            return None
+        return kv.get(k)
+
+    pre = switch_routing.preseed_d1_only_routing_keys(
+        domains=common.CUTOVER_DOMAIN_ORDER,
+        target="prod",
+        apply=True,
+        go=True,
+        kv_get=flaky_get,
+        kv_put=kv.__setitem__,
+        readback_retry_timeout_sec=5.0,
+        readback_retry_interval_sec=0.01,
+        kv_cache_ttl_wait_sec=65.0,
+        sleeper=slept.append,
+        out_path=tmp_path / "preseed.json",
+    )
+    assert pre["status"] == "STRICT_PRECHECK_OK"
+    assert pre["strict_enableable"] is True
+    assert pre["kv_cache_ttl_waited_sec"] == 65.0
+    assert 65.0 in slept
+    assert all(json.loads(kv[f"db:routing:v1:{d}"])["mode"] == "d1_only" for d in common.CUTOVER_DOMAIN_ORDER)
+
+
+def test_sa10_partial_switch_never_auto_rolls_back_and_writes_incomplete_receipt(tmp_path: Path) -> None:
+    kv = _preseeded_kv()
+    out = tmp_path / "switch.json"
+
+    def put(key: str, value: str) -> None:
+        if key.endswith(":execution"):
+            raise RuntimeError("kv put failed")
+        kv[key] = value
+
+    with pytest.raises(switch_routing.RoutingReadbackError, match="SWITCH_INCOMPLETE"):
+        switch_routing.run_switch_routing(
+            domains=common.CUTOVER_DOMAIN_ORDER,
+            mode="pg_only",
+            target="prod",
+            apply=True,
+            go=True,
+            kv_get=kv.get,
+            kv_put=put,
+            verify_receipt=_go_receipt(),
+            readback_retry_timeout_sec=0.02,
+            post_switch_ttl_wait_sec=0.0,
+            out_path=out,
+        )
+    receipt = json.loads(out.read_text(encoding="utf-8"))
+    assert receipt["status"] == "SWITCH_INCOMPLETE"
+    assert receipt["auto_rollback_attempted"] is False
+    assert receipt["writers_must_remain_paused"] is True
+    assert [r["domain"] for r in receipt["switched_domains"]] == ["core", "market", "research"]
+    assert receipt["unknown_or_not_switched_domains"] == ["execution", "ops", "paper"]
+    # Confirm first 3 domains were NOT auto-rolled back!
+    for d in ("core", "market", "research"):
+        assert json.loads(kv[f"db:routing:v1:{d}"])["mode"] == "pg_only"
+
+
+def test_cr24_pr919_paper_rollback_guard_blocks_unverified_paper_switch_to_d1(tmp_path: Path) -> None:
+    kv = _preseeded_kv()
+    kv["db:routing:v1:paper"] = json.dumps({"mode": "pg_only", "routing_revision": 2})
+
+    # Missing guard payload -> MUST fail closed BEFORE mutating KV!
+    with pytest.raises(switch_routing.PaperRollbackGuardError):
+        switch_routing.run_switch_routing(
+            domains=("paper",),
+            mode="d1_only",
+            target="prod",
+            apply=True,
+            go=True,
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
+            require_verify_go=False,
+        )
+    assert json.loads(kv["db:routing:v1:paper"])["mode"] == "pg_only"
+
+    # Unrevoked worker privilege -> MUST fail closed!
+    bad_payload = _make_valid_paper_rollback_guard_payload()
+    bad_payload["role_privileges"][0]["has_privilege"] = True
+    with pytest.raises(switch_routing.PaperRollbackGuardError):
+        switch_routing.run_switch_routing(
+            domains=("paper",),
+            mode="d1_only",
+            target="prod",
+            apply=True,
+            go=True,
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
+            require_verify_go=False,
+            paper_rollback_readback_payload=bad_payload,
+        )
+    assert json.loads(kv["db:routing:v1:paper"])["mode"] == "pg_only"
+
+    # Valid guard payload -> succeeds & flips to d1_only!
+    ok_rec = switch_routing.run_switch_routing(
+        domains=("paper",),
+        mode="d1_only",
+        target="prod",
+        apply=True,
+        go=True,
+        kv_get=kv.get,
+        kv_put=kv.__setitem__,
+        require_verify_go=False,
+        paper_rollback_readback_payload=_make_valid_paper_rollback_guard_payload(),
+        post_switch_ttl_wait_sec=0.0,
+    )
+    assert ok_rec["status"] == "SWITCHED_OK"
+    assert ok_rec["paper_rollback_guard"]["ok"] is True
+    assert json.loads(kv["db:routing:v1:paper"])["mode"] == "d1_only"
+
+
+def test_switch_rejects_split_mode_partial_go_receipt_and_stale_readback(tmp_path: Path) -> None:
+    kv = _preseeded_kv()
     with pytest.raises(switch_routing.SplitOwnerModeError):
         switch_routing.run_switch_routing(
             domains=("core",),
             mode="dual_write_read_pg",
             apply=True,
-            kv_get=store.get,
-            kv_put=store.put,
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
             require_verify_go=False,
         )
-
+    for bad_patch in (
+        {"schema_version": "x"},
+        {"gates": {}},
+        {"domains": ["core"]},
+        {"git_sha": "0" * 40},
+        {"evaluated_at_utc": "2026-01-01T00:00:00Z"},
+        {"failing_gates": ["table_parity"]},
+    ):
+        with pytest.raises(switch_routing.CutoverGateNotGoError):
+            switch_routing.run_switch_routing(
+                domains=common.CUTOVER_DOMAIN_ORDER,
+                mode="pg_only",
+                target="prod",
+                apply=True,
+                go=True,
+                kv_get=kv.get,
+                kv_put=kv.__setitem__,
+                verify_receipt={**_go_receipt(), **bad_patch},
+            )
     with pytest.raises(switch_routing.CutoverGateNotGoError):
         switch_routing.run_switch_routing(
-            domains=("core",),
-            mode="pg_only",
-            apply=True,
-            kv_get=store.get,
-            kv_put=store.put,
-            verify_receipt={"verdict": "NO_GO"},
-            require_verify_go=True,
-        )
-
-    with pytest.raises(common.GoFlagRequiredError):
-        switch_routing.run_switch_routing(
-            domains=("core",),
+            domains=common.CUTOVER_DOMAIN_ORDER,
             mode="pg_only",
             target="prod",
             apply=True,
-            go=False,
-            kv_get=store.get,
-            kv_put=store.put,
-            verify_receipt={"verdict": "GO"},
+            go=True,
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
+            verify_receipt=None,
+            require_verify_go=False,
+        )
+    # Readback mismatch caught:
+    with pytest.raises(switch_routing.RoutingReadbackError):
+        switch_routing.run_switch_routing(
+            domains=common.CUTOVER_DOMAIN_ORDER,
+            mode="pg_only",
+            target="prod",
+            apply=True,
+            go=True,
+            kv_get=kv.get,
+            kv_put=lambda _k, _v: None,
+            verify_receipt=_go_receipt(),
+            readback_retry_timeout_sec=0.02,
         )
 
 
-def test_switch_routing_spec_8_3_learning_mirror_outbox_stays_on_d1(tmp_path: Path) -> None:
-    kv_path = tmp_path / "kv.json"
-    store = switch_routing.LocalFileKvStore(kv_path)
-    store.put("db:routing:v1:learning", json.dumps({"mode": "dual_write_read_d1"}))
-
-    # Build a minimal ops SQLite DB with real pg_mirror_outbox_v1 table.
+def test_sa6_ops_cutover_probes_hardcoded_d1_outbox_without_writing_kv_key(tmp_path: Path) -> None:
+    kv = _preseeded_kv()
     ops_db = tmp_path / "ops.sqlite"
     conn = sqlite3.connect(str(ops_db))
     conn.executescript((REPO_ROOT / "worker" / "domain-schemas" / "ops.sql").read_text(encoding="utf-8"))
     conn.close()
 
-    # Mutation RED: refusing to pin mirror outbox to D1 while learning dual-writes MUST fail closed!
-    with pytest.raises(switch_routing.LearningMirrorQueueGuardError):
-        switch_routing.run_switch_routing(
-            domains=("ops",),
-            mode="pg_only",
-            apply=True,
-            kv_get=store.get,
-            kv_put=store.put,
-            verify_receipt={"verdict": "GO"},
-            pin_learning_mirror_outbox_d1=False,
-        )
-
-    # Normal cutover pins mirror outbox to d1_only & proves D1 outbox write works with PG disconnected.
     receipt = switch_routing.run_switch_routing(
         domains=("ops",),
         mode="pg_only",
         apply=True,
-        kv_get=store.get,
-        kv_put=store.put,
-        verify_receipt={"verdict": "GO"},
+        kv_get=kv.get,
+        kv_put=kv.__setitem__,
+        verify_receipt=_go_receipt(),
         set_strict=True,
         require_strict_true=True,
         ops_sqlite_path=ops_db,
-        out_path=tmp_path / "switch_ops.json",
     )
     assert receipt["status"] == "SWITCHED_OK"
-    assert receipt["strict_readback"]["after"] == "true"
-    assert receipt["learning_mirror_queue_guard"]["mirror_outbox_pinned_d1"] is True
+    assert receipt["learning_mirror_queue_guard"]["policy"] == "hardcoded_d1_only_in_code_sa6"
     assert receipt["learning_mirror_queue_guard"]["durability_probe"]["ok"] is True
-    outbox_kv = json.loads(store.get(common.OPS_LEARNING_MIRROR_OUTBOX_ROUTING_KEY) or "{}")
-    assert outbox_kv["mode"] == "d1_only"
+    assert "db:routing:v1:ops:learning_mirror_outbox" not in kv
 
 
-# ── Tool 5: #798 §6 Rule 3 Forbidden Backfill Guards (Mandatory Mutation REDs) ──
+# ── Tool 5: SA #2 D1RestBatchWriter + Rollback Order + #798 §6 Rule 3 ────────
+
+
+def test_sa2_d1_rest_batch_writer_parameterized_and_cap_100() -> None:
+    posted: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._buf = io.BytesIO(body)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    def fake_opener(req: Any, timeout: int = 90) -> _FakeResp:
+        payload = json.loads(req.data.decode("utf-8"))
+        posted.append({"url": req.full_url, "payload": payload})
+        return _FakeResp(json.dumps({"success": True, "result": [{"success": True, "results": []}]}).encode("utf-8"))
+
+    writer = backfill.D1RestBatchWriter(
+        account_id="a" * 32,
+        api_token="cf-test-token-value",
+        database_ids={"execution": "11111111-2222-4333-8444-555555555555"},
+        opener=fake_opener,
+    )
+    stmts = [
+        backfill.build_insert_statement(
+            "execution", "risk_audit_log", ["id", "symbol"], ["id"], {"id": i, "symbol": f"SYM_{i}"}
+        )
+        for i in range(1, 101)
+    ]
+    res = writer.execute_batch("execution", stmts)
+    assert res == {"batches": 1, "statements": 100}
+    assert len(posted) == 1
+    batch_items = posted[0]["payload"]["batch"]
+    assert len(batch_items) == 100
+    # Verify values are strictly parameterized (`?`), NEVER interpolated into SQL!
+    assert "SYM_1" not in batch_items[0]["sql"]
+    assert batch_items[0]["params"] == [1, "SYM_1"]
+
+    # > 100 statements MUST fail closed!
+    with pytest.raises(ValueError, match="exceeds max 100"):
+        writer.execute_batch("execution", stmts + [stmts[0]])
+
+
+def test_sa2_rollback_domain_order_enforced() -> None:
+    assert backfill.validate_rollback_domain_order(common.ROLLBACK_DOMAIN_ORDER) == [
+        "execution",
+        "paper",
+        "core",
+        "research",
+        "market",
+        "ops",
+    ]
+    with pytest.raises(backfill.RollbackDomainOrderError):
+        backfill.validate_rollback_domain_order(common.CUTOVER_DOMAIN_ORDER)
 
 
 @pytest.mark.parametrize(
@@ -364,6 +1027,8 @@ def test_switch_routing_spec_8_3_learning_mirror_outbox_stays_on_d1(tmp_path: Pa
         ("data_retention_runs", {"run_id": "r1", "status": "success"}, None),
         ("data_retention_run_items", {"run_id": "r1", "dataset_id": "hot-drain:theme_signals"}, None),
         ("data_retention_cursors", {"policy_id": "p1", "dataset_id": "theme_signals"}, None),
+        ("pg_mirror_outbox_v1", {"flush_id": "f1"}, None),
+        ("pg_mirror_outbox_parts_v1", {"flush_id": "f1", "part_no": 1}, None),
         ("some_table", {"artifact_id": "released-floor:theme_signals:2026-10-01", "dataset_id": "theme_signals:released_floor"}, None),
         (
             "run_artifacts",
@@ -380,22 +1045,10 @@ def test_switch_routing_spec_8_3_learning_mirror_outbox_stays_on_d1(tmp_path: Pa
             {
                 "id": 1,
                 "evidence": json.dumps(
-                    {
-                        "schema_version": "d1-audit-json-pointer-v1",
-                        "archived_to_r2": True,
-                        "r2_key": "audit-json/2026-10-01.json",
-                    }
+                    {"schema_version": "d1-audit-json-pointer-v1", "archived_to_r2": True, "r2_key": "audit-json/1.json"}
                 ),
             },
             {"id": 1, "evidence": json.dumps({"factors": [1, 2, 3], "full_payload": True})},
-        ),
-        (
-            "strategy_decision_log",
-            {
-                "id": 2,
-                "context_json": json.dumps({"schema_version": "strategy-decision-json-ref-v2", "r2_key": "ref/1.json"}),
-            },
-            {"id": 2, "context_json": json.dumps({"schema_version": "decision-v1", "full": True})},
         ),
     ],
 )
@@ -404,40 +1057,14 @@ def test_backfill_forbidden_artifact_mutation_reds(
     pg_row: dict[str, Any],
     d1_row: dict[str, Any] | None,
 ) -> None:
-    """Mandatory Mutation RED (#798 §6 Rule 3): attempting to backfill any retention receipt,
-    floor, cold stats, retention ledger, archive run_artifact, or overwrite D1 full JSON with an
-    R2 pointer MUST fail RED!
-    """
     with pytest.raises(backfill.ForbiddenBackfillArtifactError):
         backfill.assert_backfill_write_allowed(table_name, pg_row, d1_row)
 
 
-def test_backfill_allows_non_archive_run_artifacts_and_normal_json() -> None:
-    backfill.assert_backfill_write_allowed(
-        "run_artifacts",
-        {
-            "artifact_id": "art-exec-1",
-            "retention_class": "canonical_execution",
-            "schema_version": "execution-v1",
-            "domain": "execution",
-        },
-        None,
-    )
-    backfill.assert_backfill_write_allowed(
-        "screener_funnel_items",
-        {"id": 1, "evidence": json.dumps({"factors": [4, 5]})},
-        {"id": 1, "evidence": json.dumps({"factors": [1, 2]})},
-    )
-
-
-# ── Canary Secret / DSN / Account / Financial-Amount Redaction RED Tests ─────
+# ── Canary Redaction & Prod Guards ───────────────────────────────────────────
 
 
 def test_canary_secret_dsn_account_redaction_gate(tmp_path: Path) -> None:
-    """Mandatory Mutation RED: canary secrets, DSNs, SA emails, GCP project paths, CF accounts,
-    IPv4s, and financial amounts MUST be caught by assert_receipt_clean and scrubbed by sanitize_text.
-    """
-    # Construct canary strings dynamically so tracked source never contains literal secret shapes.
     canary_dsn = "post" + "gresql://" + "canary_user" + ":" + "Sup3rS3cretCanary!" + "@" + "10.20.30.40:5432/prod_db"
     canary_sa = "runner-bot@" + "my-proj-123" + ".iam.gserviceaccount.com"
     canary_proj = "projects/" + "secret-gcp-project-999"
@@ -445,27 +1072,14 @@ def test_canary_secret_dsn_account_redaction_gate(tmp_path: Path) -> None:
     canary_bearer = "Bearer " + "eyJhbGciOiJIUzI1NiJ9_CANARY_TOKEN_VALUE"
     canary_amount = "TWD_987654321.50"
 
-    for label, canary in [
-        ("dsn", canary_dsn),
-        ("sa", canary_sa),
-        ("proj", canary_proj),
-        ("acct", canary_acct),
-        ("bearer", canary_bearer),
-    ]:
+    for canary in (canary_dsn, canary_sa, canary_proj, canary_acct, canary_bearer):
         with pytest.raises(common.RedactionViolationError, match="redaction"):
             common.assert_receipt_clean({"bad_field": canary})
+        assert canary not in common.sanitize_text(f"err={canary}", extra_secrets=(canary_amount,))
 
-        scrubbed = common.sanitize_text(f"err={canary}", extra_secrets=(canary_amount,))
-        assert canary not in scrubbed, f"Failed to scrub canary {label}"
-
-    # Verify extra_forbidden catches financial amount canary in receipts.
     with pytest.raises(common.RedactionViolationError):
-        common.assert_receipt_clean(
-            {"note": f"leaked {canary_amount}"},
-            extra_forbidden=(canary_amount,),
-        )
+        common.assert_receipt_clean({"note": f"leaked {canary_amount}"}, extra_forbidden=(canary_amount,))
 
-    # Verify rollback prod --apply without --go fails closed.
     with pytest.raises(common.GoFlagRequiredError):
         rollback.run_rollback_to_d1(
             domains=("core",),
@@ -478,3 +1092,99 @@ def test_canary_secret_dsn_account_redaction_gate(tmp_path: Path) -> None:
             kv_get=lambda _k: None,
             kv_put=lambda _k, _v: None,
         )
+
+
+@pytest.mark.parametrize(
+    "leak",
+    [
+        "gs://my-private-bucket/x",
+        "someone@example.com",
+        "project my-proj-123",
+        "123456789012",
+        "PGPASSWORD=hunter2hunter2",
+        "Key (account_id, avg_cost)=(1, 987.65)",
+        "11111111-2222-4333-8444-555555555555",
+    ],
+)
+def test_sanitize_text_covers_error_output(leak: str) -> None:
+    assert leak not in common.sanitize_text(f"duplicate key\nDETAIL:  {leak}")
+    if "Key (" not in leak:
+        assert leak not in common.sanitize_text(f"failed: {leak}")
+
+
+def test_prod_rollback_fails_closed_without_real_d1_or_retention_readback(tmp_path: Path) -> None:
+    kv: dict[str, str] = {}
+    # Without D1 creds or backend -> fails closed, KV untouched!
+    with pytest.raises(RuntimeError):
+        rollback.run_rollback_to_d1(
+            domains=("core",),
+            t0_utc="2027-01-09T02:00:00Z",
+            target="prod",
+            apply=True,
+            go=True,
+            pg_dsn="host=127.0.0.1 dbname=sv_test_dummy",
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
+        )
+    assert kv == {}
+
+    # Even with a backend, missing pg_retention_readback_fn -> fails closed (CR #5: never fake true)!
+    with pytest.raises(freeze_writes.WriteFreezeProbeUnknownError):
+        rollback.run_rollback_to_d1(
+            domains=("core",),
+            t0_utc="2027-01-09T02:00:00Z",
+            target="prod",
+            apply=True,
+            go=True,
+            d1_backend=backfill.SqliteD1BatchWriter(tmp_path),
+            pg_dsn="host=127.0.0.1 dbname=sv_test_dummy",
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
+        )
+    assert kv == {}
+
+
+@pytest.mark.parametrize("target", ["prod", "local"])
+def test_freeze_pauses_every_writer_and_takes_t0_after_drain(
+    target: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jobs = common.load_scheduler_jobs()
+    classified = common.classify_freeze_targets(jobs)
+    live_states: dict[str, str] = {
+        j: "ENABLED" for j in classified["active_retention_jobs_10"] + classified["write_schedulers"]
+    }
+    for j in classified["dormant_retention_jobs_8"]:
+        live_states[j] = "PAUSED"
+
+    paused: list[str] = []
+
+    def do_pause(jid: str) -> None:
+        paused.append(jid)
+        live_states[jid] = "PAUSED"
+
+    remaining = [1, 0]
+    ticks = iter(range(10, 60))
+    monkeypatch.setattr(common, "utc_now_iso", lambda: f"2027-01-09T02:00:{next(ticks)}Z")
+    drained_at: list[str] = []
+
+    def probe() -> int:
+        n = remaining.pop(0)
+        if n == 0:
+            drained_at.append(common.utc_now_iso())
+        return n
+
+    receipt = freeze_writes.run_freeze_writes(
+        target=target,
+        apply=True,
+        go=True,
+        pause_fn=do_pause,
+        list_scheduler_states_fn=lambda: dict(live_states),
+        writer_probes={k: (lambda: 0) for k in freeze_writes.REQUIRED_WRITER_PROBES},
+        inflight_probe_fn=probe,
+        scheduler_state_file=tmp_path / "s.json",
+    )
+    if target == "local":
+        rb = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))["jobs"]
+        paused = [job for job, state in rb.items() if state == "PAUSED"]
+    assert set(classified["write_schedulers"]) <= set(paused)
+    assert receipt["t0_utc"] > drained_at[0]

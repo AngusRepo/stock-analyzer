@@ -210,6 +210,13 @@ export interface L4PortfolioPlan {
   targets: Record<string, { weight: number; current_weight: number; locked: boolean; expected_return_gross: number | null }>
   forbidden_buys?: string[]
   forbidden_buy_reasons?: Record<string, string>
+  risk_limits?: {
+    buys_halted?: boolean
+    exposure_cap?: number | null
+    name_cap?: number | null
+    max_positions?: number | null
+    min_trade_value?: number | null
+  }
   constraints: { exposure_cap: number; name_cap: number; min_weight: number; max_positions: number | null; name_caps?: Record<string,number>; exposure_groups?: Record<string,L4ExposureGroup>;
     membership_groups?:Record<string,{symbols:string[];max_count:number;effective_count:number;inherited_count:number}>;excluded_pairs?:string[][];excluded_pairs_v2?:ExcludedPairsV2 }
   proof: { within_tolerance: boolean; absolute_objective_gap: number; tolerance: number; evaluated_candidate_count: number; preselection: boolean }

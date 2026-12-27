@@ -15,6 +15,61 @@ export interface PlanBackfillTransfer {
   roundTripCost: number
 }
 
+export type L4BackfillBlockedReason =
+  | 'plan_forbidden_buys_missing'
+  | 'risk_limits_buys_halted'
+
+export interface L4BackfillSelectionDiagnostics {
+  /** Non-null when backfill was aborted before candidate selection (missing forbidden_buys or risk_limits halt). */
+  blockedReason: L4BackfillBlockedReason | null
+  /** Count of structural backup candidates excluded by plan.forbidden_buys or runtime blockedSymbols. */
+  excludedBackupsCount: number
+  /** Per-reason-code count of excluded backup candidates (sorted keys). */
+  excludedReasonCounts: Record<string, number>
+  /** Sorted distinct reason codes for excluded backups (or [blockedReason] when aborted). */
+  excludedReasonCodes: string[]
+}
+
+export interface L4BackfillSelectionResult {
+  transfers: PlanBackfillTransfer[]
+  diagnostics: L4BackfillSelectionDiagnostics
+}
+
+export interface SelectL4InPlanBackfillsInput {
+  plan: L4PortfolioPlan
+  review: DailyPlanReview
+  tradeDate: string
+  nowMs: number
+  backfillCutoff: string | null
+  roundTripCost: number
+  donorSymbolsWithoutFirstSignal: ReadonlySet<string>
+  candidatesWithFirstSignal: ReadonlySet<string>
+  activePositionSymbols?: ReadonlySet<string>
+  blockedSymbols?: ReadonlySet<string>
+  maxPositions?: number
+  /** Optional live/plan risk_limits guard; when buys_halted is true, backfill is aborted. */
+  riskLimits?: { buys_halted?: boolean | null } | null
+}
+
+export function hasValidPlanForbiddenBuys(plan: Pick<L4PortfolioPlan, 'forbidden_buys'>): boolean {
+  return Object.hasOwn(plan, 'forbidden_buys')
+    && Array.isArray(plan.forbidden_buys)
+    && plan.forbidden_buys.every((s) => typeof s === 'string' && s.trim().length > 0)
+}
+
+export function checkL4BackfillPlanGuard(
+  plan: Pick<L4PortfolioPlan, 'forbidden_buys' | 'risk_limits'>,
+  riskLimits?: { buys_halted?: boolean | null } | null,
+): L4BackfillBlockedReason | null {
+  if (riskLimits?.buys_halted === true || plan.risk_limits?.buys_halted === true) {
+    return 'risk_limits_buys_halted'
+  }
+  if (!hasValidPlanForbiddenBuys(plan)) {
+    return 'plan_forbidden_buys_missing'
+  }
+  return null
+}
+
 export interface DailyPlanReview {
   schema: 'paper-daily-review-v1'; tradeDate: string; planId: string; contextHash: string;
   finalizedAtMs: number; weights: Record<string, number>; reasons: Record<string, string[]>;
@@ -65,6 +120,9 @@ export function validateDailyReview(plan: L4PortfolioPlan, review: DailyPlanRevi
   const backfilledCapBySymbol = new Map<string, number>()
   if (review.backfills !== undefined) {
     if (!Array.isArray(review.backfills) || review.backfills.length === 0) throw new Error('daily_plan_backfill_invalid')
+    if (!hasValidPlanForbiddenBuys(plan)) throw new Error('daily_plan_backfill_invalid')
+    if (plan.risk_limits?.buys_halted === true) throw new Error('daily_plan_backfill_constraint_violation')
+    const planForbidden = new Set(plan.forbidden_buys!)
     const seenFrom = new Set<string>()
     const seenTo = new Set<string>()
     for (const b of review.backfills) {
@@ -74,6 +132,7 @@ export function validateDailyReview(plan: L4PortfolioPlan, review: DailyPlanRevi
         || !finite(b.atMs) || !finite(b.expectedReturnGross) || !finite(b.roundTripCost) || b.roundTripCost < 0
         || b.expectedReturnGross <= b.roundTripCost)
         throw new Error('daily_plan_backfill_invalid')
+      if (planForbidden.has(b.toSymbol)) throw new Error('daily_plan_backfill_constraint_violation')
       const fromTarget = plan.targets[b.fromSymbol]
       const toTarget = plan.targets[b.toSymbol]
       const cutoffMs = Date.parse(`${review.tradeDate}T${b.cutoff}:00+08:00`)
@@ -164,37 +223,45 @@ export async function sealDailyReview(input:{plan:L4PortfolioPlan;tradeDate:stri
 }
 
 /**
- * board#249 Arm ①: pure L4 plan in-plan backfill selector (owned exclusively by L4 plan / DailyPlanReview;
+ * board#249 Arm ① + board#998: pure L4 plan in-plan backfill evaluator (owned exclusively by L4 plan / DailyPlanReview;
  * never calls fiveSlotCapitalAllocator.replaceSymbol). When backfillCutoff is null or nowMs < cutoffMs,
- * returns [] (no behavior change). Otherwise transfers unused weight from targets without a first signal
- * to ranked backup candidates in the same plan that already have a first signal, E-hat > roundTripCost,
- * and pass all L4 constraints (name_cap / min_weight / exposure_cap / exposure_groups / membership_groups /
- * excluded_pairs / max_positions).
+ * returns empty transfers/diagnostics (no behavior change). Otherwise enforces risk_limits.buys_halted,
+ * fail-closed plan.forbidden_buys presence, excludes plan.forbidden_buys and blockedSymbols while recording
+ * excluded counts and reason codes, and transfers unused weight from targets without a first signal to ranked
+ * eligible backup candidates in the same plan that already have a first signal, E-hat > roundTripCost,
+ * and pass all L4 constraints.
  */
-export function selectL4InPlanBackfills(input: {
-  plan: L4PortfolioPlan
-  review: DailyPlanReview
-  tradeDate: string
-  nowMs: number
-  backfillCutoff: string | null
-  roundTripCost: number
-  donorSymbolsWithoutFirstSignal: ReadonlySet<string>
-  candidatesWithFirstSignal: ReadonlySet<string>
-  activePositionSymbols?: ReadonlySet<string>
-  blockedSymbols?: ReadonlySet<string>
-  maxPositions?: number
-}): PlanBackfillTransfer[] {
-  if (!input.backfillCutoff) return []
+export function evaluateL4InPlanBackfills(input: SelectL4InPlanBackfillsInput): L4BackfillSelectionResult {
+  const emptyDiagnostics = (blockedReason: L4BackfillBlockedReason | null = null): L4BackfillSelectionDiagnostics => ({
+    blockedReason,
+    excludedBackupsCount: 0,
+    excludedReasonCounts: {},
+    excludedReasonCodes: blockedReason ? [blockedReason] : [],
+  })
+
+  if (!input.backfillCutoff) return { transfers: [], diagnostics: emptyDiagnostics(null) }
   const cutoffMs = Date.parse(`${input.tradeDate}T${input.backfillCutoff}:00+08:00`)
-  if (!Number.isFinite(cutoffMs) || !Number.isFinite(input.nowMs) || input.nowMs < cutoffMs) return []
-  if (!finite(input.roundTripCost) || input.roundTripCost < 0) return []
+  if (!Number.isFinite(cutoffMs) || !Number.isFinite(input.nowMs) || input.nowMs < cutoffMs) {
+    return { transfers: [], diagnostics: emptyDiagnostics(null) }
+  }
+  if (!finite(input.roundTripCost) || input.roundTripCost < 0) {
+    return { transfers: [], diagnostics: emptyDiagnostics(null) }
+  }
 
   const plan = validateL4PortfolioPlan(input.plan)
   const review = validateDailyReview(plan, input.review)
+
+  const guardBlockedReason = checkL4BackfillPlanGuard(plan, input.riskLimits)
+  if (guardBlockedReason !== null) {
+    return { transfers: [], diagnostics: emptyDiagnostics(guardBlockedReason) }
+  }
+
   const alreadyFrom = new Set((review.backfills ?? []).map((b) => b.fromSymbol))
   const alreadyTo = new Set((review.backfills ?? []).map((b) => b.toSymbol))
   const held = input.activePositionSymbols ?? new Set<string>()
   const blocked = input.blockedSymbols ?? new Set<string>()
+  const planForbidden = new Set(plan.forbidden_buys!)
+  const planForbiddenReasons = plan.forbidden_buy_reasons ?? {}
   const workingWeights: Record<string, number> = { ...review.weights }
 
   const donors = [...input.donorSymbolsWithoutFirstSignal]
@@ -204,23 +271,51 @@ export function selectL4InPlanBackfills(input: {
       return Boolean(target && !target.locked && target.current_weight === 0 && w > WEIGHT_SUPPORT && !held.has(sym) && !alreadyFrom.has(sym))
     })
     .sort((a, b) => (workingWeights[b] - workingWeights[a]) || a.localeCompare(b))
-  if (donors.length === 0) return []
+  if (donors.length === 0) return { transfers: [], diagnostics: emptyDiagnostics(null) }
 
-  const backups = Object.entries(plan.targets)
-    .filter(([sym, t]) =>
-      !t.locked
-      && t.current_weight === 0
-      && t.weight <= WEIGHT_SUPPORT
-      && (workingWeights[sym] ?? 0) <= WEIGHT_SUPPORT
-      && !held.has(sym)
-      && !blocked.has(sym)
-      && !alreadyTo.has(sym)
-      && input.candidatesWithFirstSignal.has(sym)
-      && finite(t.expected_return_gross)
-      && (t.expected_return_gross as number) > input.roundTripCost,
-    )
-    .sort((a, b) => ((b[1].expected_return_gross as number) - (a[1].expected_return_gross as number)) || a[0].localeCompare(b[0]))
-  if (backups.length === 0) return []
+  let excludedBackupsCount = 0
+  const rawExcludedReasonCounts: Record<string, number> = {}
+  const backups: [string, L4PortfolioPlan['targets'][string]][] = []
+  for (const [sym, t] of Object.entries(plan.targets)) {
+    if (
+      t.locked
+      || t.current_weight !== 0
+      || t.weight > WEIGHT_SUPPORT
+      || (workingWeights[sym] ?? 0) > WEIGHT_SUPPORT
+      || held.has(sym)
+      || alreadyTo.has(sym)
+      || !finite(t.expected_return_gross)
+      || (t.expected_return_gross as number) <= input.roundTripCost
+    ) {
+      continue
+    }
+    const isPlanForbidden = planForbidden.has(sym)
+    const isRuntimeBlocked = blocked.has(sym)
+    if (isPlanForbidden || isRuntimeBlocked) {
+      const rawReason = isPlanForbidden ? planForbiddenReasons[sym] : undefined
+      const reasonCode = typeof rawReason === 'string' && rawReason.trim().length > 0
+        ? rawReason.trim()
+        : (isPlanForbidden ? 'plan_forbidden_buy' : 'execution_blocked')
+      excludedBackupsCount += 1
+      rawExcludedReasonCounts[reasonCode] = (rawExcludedReasonCounts[reasonCode] ?? 0) + 1
+      continue
+    }
+    if (!input.candidatesWithFirstSignal.has(sym)) continue
+    backups.push([sym, t])
+  }
+  const excludedReasonCodes = Object.keys(rawExcludedReasonCounts).sort()
+  const excludedReasonCounts: Record<string, number> = Object.fromEntries(
+    excludedReasonCodes.map((code) => [code, rawExcludedReasonCounts[code]]),
+  )
+  const diagnostics: L4BackfillSelectionDiagnostics = {
+    blockedReason: null,
+    excludedBackupsCount,
+    excludedReasonCounts,
+    excludedReasonCodes,
+  }
+
+  backups.sort((a, b) => ((b[1].expected_return_gross as number) - (a[1].expected_return_gross as number)) || a[0].localeCompare(b[0]))
+  if (backups.length === 0) return { transfers: [], diagnostics }
 
   const c = plan.constraints
   const excludedPairNeighbors = new Map<string, Set<string>>()
@@ -293,7 +388,15 @@ export function selectL4InPlanBackfills(input: {
       break
     }
   }
-  return transfers
+  return { transfers, diagnostics }
+}
+
+/**
+ * board#249 Arm ① + board#998: pure L4 plan in-plan backfill selector returning transfers only.
+ * Shared single-owner entrypoint used by both live execution and OPB replay.
+ */
+export function selectL4InPlanBackfills(input: SelectL4InPlanBackfillsInput): PlanBackfillTransfer[] {
+  return evaluateL4InPlanBackfills(input).transfers
 }
 
 /** Seal a new DailyPlanReview revision applying validated L4 in-plan backfill transfers. */

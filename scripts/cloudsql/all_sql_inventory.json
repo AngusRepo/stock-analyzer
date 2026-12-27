@@ -69591,7 +69591,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "SELECT first_signal_ms FROM paper.paper_second_breakout_state_v2 WHERE account_id = $1 AND trade_date = $2 AND symbol = $3 AND policy = $4 FOR SHARE",
-      "lock_rationale": "Signal insert checks WHERE EXISTS on paper_second_breakout_state_v2; acquires standalone FOR SHARE on the parent state row with 5s lock_timeout so the guard row cannot be mutated concurrently."
+      "lock_rationale": "Same transaction and order as the D1 batch: 5s lock_timeout, state UPSERT (creates and row-locks the parent row, also on the first signal of the day), standalone FOR SHARE on that row (0 rows = roll back), then signal inserts. FOR SHARE before the UPSERT would block every first latch and can deadlock two latchers."
     },
     {
       "statement_key": "paper:read:771d706c0a0cec12",

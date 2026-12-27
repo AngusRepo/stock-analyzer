@@ -2037,7 +2037,7 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
         finally:
             c.close()
 
-    def test_race_4_sell_vs_t2_settlement_both_orderings_and_lock_drop_red(self) -> None:
+    def test_race_4_sell_vs_t2_settlement_blocks_in_both_orderings(self) -> None:
         """Concurrent sell (`paperExitTasks` + `paperSellTransaction`) vs T+2 settlement
         (`paperSettlementTasks`) serialize cleanly via shared `l4_portfolio_head_v1 FOR UPDATE`.
         """
@@ -2095,7 +2095,7 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
 
     def test_race_5_second_breakout_for_share_blocks_conflicting_update(self) -> None:
         """`PAPER_SECOND_BREAKOUT_STATE_FOR_SHARE_PG_SQL` blocks concurrent UPDATE on the guarded
-        `paper_second_breakout_state_v2` row until the signal insert commits (both orderings + lock-drop proof).
+        `paper_second_breakout_state_v2` row until the signal insert commits.
         """
         self._reset_race_account()
         c_seed = _connect_pg()
@@ -2139,6 +2139,289 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
         finally:
             c1.close()
             c2.close()
+
+    def _race(self, first, second, *, expect_block: bool = True) -> tuple[Any, Any]:
+        """Run `first` (hold its transaction), start `second` on another connection, then commit both."""
+        c1, c2 = _connect_pg(), _connect_pg()
+        out: dict[str, Any] = {}
+        try:
+            with c1.cursor() as cur1:
+                out["first"] = first(cur1)
+
+                def _run() -> None:
+                    try:
+                        with c2.cursor() as cur2:
+                            out["second"] = second(cur2)
+                        c2.commit()
+                    except Exception as exc:  # noqa: BLE001 - surfaced to the assertion below
+                        out["second"] = exc
+                        c2.rollback()
+
+                t = threading.Thread(target=_run)
+                t.start()
+                t.join(timeout=0.5)
+                self.assertEqual(t.is_alive(), expect_block, f"second statement blocking mismatch: {out}")
+                c1.commit()
+                t.join(timeout=8.0)
+                self.assertFalse(t.is_alive())
+        finally:
+            c1.close()
+            c2.close()
+        return out["first"], out["second"]
+
+    def _one(self, sql: str) -> tuple[Any, ...]:
+        conn = _connect_pg()
+        try:
+            return conn.execute(sql).fetchone()
+        finally:
+            conn.close()
+
+    def _settle(self, *, lock: bool = True):
+        def _do(cur):
+            cur.execute(LOCK_SQLS["settlement_lock_timeout"])
+            if lock:
+                self._exec_pg_param(cur, LOCK_SQLS["settlement_head_for_update"], (1,))
+                self.assertIsNotNone(cur.fetchone())
+            self._exec_pg_param(cur, CATALOG["paper:write:b0f8a7299ca2a146"].pg_sql, ("2026-12-20", 1, 1, "2026-12-20"))
+            self._exec_pg_param(cur, CATALOG["paper:write:c17a5ca51dc1c870"].pg_sql, ("2026-12-20", 1, 1))
+            return cur.rowcount
+        return _do
+
+    def _sell(self, *, lock: bool = True):
+        def _do(cur):
+            cur.execute(LOCK_SQLS["sell_tx_lock_timeout"])
+            if lock:
+                self._exec_pg_param(cur, LOCK_SQLS["sell_tx_head_for_update"], (1,))
+                self.assertIsNotNone(cur.fetchone())
+            self._exec_pg_param(cur, CATALOG["paper:write:de577e129b739b7e"].pg_sql, (1, "2330", "TSMC", 10, 100.0, 2.0, 3.0, 995.0, 0.8, "exit"))
+            self._exec_pg_param(cur, CATALOG["paper:write:f62f48997c81c8c3"].pg_sql, (1, 1, "2330", 995.0, "2330", 995.0, "2026-12-18", "2026-12-20"))
+            return cur.rowcount
+        return _do
+
+    def test_race_6_cash_is_credited_exactly_once(self) -> None:
+        """Final money, not only blocking: settle x settle and sell x settle, both orderings, plus lock-drop RED."""
+        money = "SELECT (SELECT cash FROM paper.paper_accounts WHERE id=1), COUNT(*), COALESCE(SUM(settled),0) FROM paper.paper_settlements"
+        self._reset_race_account(cash=10000.0)
+        self._race(self._sell(), self._settle())
+        self.assertEqual(tuple(map(float, self._one(money))), (10995.0, 1.0, 1.0))
+        self._race(self._settle(), self._settle())
+        self.assertEqual(tuple(map(float, self._one(money))), (10995.0, 1.0, 1.0))
+
+        self._reset_race_account(cash=10000.0)
+        self._race(self._settle(), self._sell())
+        self.assertEqual(tuple(map(float, self._one(money))), (10000.0, 1.0, 0.0))
+        self._race(self._settle(), self._settle())
+        self.assertEqual(tuple(map(float, self._one(money))), (10995.0, 1.0, 1.0), "double settlement credited twice")
+
+        # Lock-drop RED: a sell that commits between the two settlement statements is marked settled but never paid.
+        self._reset_race_account(cash=10000.0)
+        c_seed = _connect_pg()
+        try:
+            with c_seed.cursor() as cur:
+                self._sell()(cur)
+            c_seed.commit()
+        finally:
+            c_seed.close()
+        c1, c2 = _connect_pg(), _connect_pg()
+        try:
+            with c1.cursor() as cur1, c2.cursor() as cur2:
+                self._exec_pg_param(cur1, CATALOG["paper:write:b0f8a7299ca2a146"].pg_sql, ("2026-12-20", 1, 1, "2026-12-20"))
+                self._sell(lock=False)(cur2)
+                c2.commit()
+                self._exec_pg_param(cur1, CATALOG["paper:write:c17a5ca51dc1c870"].pg_sql, ("2026-12-20", 1, 1))
+            c1.commit()
+        finally:
+            c1.close()
+            c2.close()
+        self.assertEqual(tuple(map(float, self._one(money))), (10995.0, 2.0, 2.0), "lock-drop RED proof: 995 is lost")
+
+    def test_race_7_sell_lock_timeout_writes_nothing_and_retry_sells_once(self) -> None:
+        """A sell that waits over the lock timeout raises 55P03, leaves no partial write, and succeeds on retry."""
+        self._reset_race_account(cash=10000.0)
+        holder, seller = _connect_pg(), _connect_pg()
+        try:
+            with holder.cursor() as h:
+                self._exec_pg_param(h, LOCK_SQLS["entry_head_for_update"], (1,))
+                with seller.cursor() as cur:
+                    with self.assertRaises(Exception) as raised:
+                        self._sell()(cur)
+                self.assertEqual(getattr(raised.exception, "sqlstate", None), "55P03")
+                seller.rollback()
+            self.assertEqual(self._one("SELECT COUNT(*) FROM paper.paper_orders")[0], 0)
+            holder.commit()
+            with seller.cursor() as cur:
+                self.assertEqual(self._sell()(cur), 1)
+            seller.commit()
+        finally:
+            holder.close()
+            seller.close()
+        self.assertEqual(self._one("SELECT COUNT(*), COUNT(DISTINCT order_id) FROM paper.paper_settlements"), (1, 1))
+
+    def test_race_8_authorizations_are_write_once(self) -> None:
+        """Two concurrent authorizers: the first authorization stays, the second updates 0 rows."""
+        scope = (1, "2026-12-20", "2330", "sb_v2")
+        for key, status, seed, extra, path in (
+            ("paper:write:277b34ac2704ad95", "passed", '{"triggerMs":1500}', (1000, 1500, 999, 1000), "authorization"),
+            ("paper:write:9f6e9bd91cdd8187", "weak_waiting", "{}", (), "deadlineAuthorization"),
+        ):
+            self._reset_race_account()
+            conn = _connect_pg()
+            try:
+                conn.execute(
+                    "INSERT INTO paper.paper_second_breakout_state_v2 (account_id, trade_date, symbol, policy, "
+                    "first_signal_ms, evaluated_ms, status, evidence_json) VALUES (1, '2026-12-20', '2330', 'sb_v2', 1000, 1500, %s, %s)",
+                    (status, seed),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            def _auth(tag: str):
+                def _do(cur):
+                    self._exec_pg_param(cur, CATALOG[key].pg_sql, (json.dumps({"triggerMs": 1500, path: tag}), *scope, *extra))
+                    return cur.rowcount
+                return _do
+
+            with self.subTest(key=key):
+                self.assertEqual(self._race(_auth("first"), _auth("second")), (1, 0))
+                row = self._one("SELECT evidence_json FROM paper.paper_second_breakout_state_v2")
+                self.assertEqual(json.loads(row[0])[path], "first")
+
+    def test_authorize_deadline_is_compared_as_numbers_when_params_are_untyped(self) -> None:
+        """The Worker driver sends untyped parameters: PostgreSQL must infer numbers, not text ('999' < '1000')."""
+        conn = _connect_pg()
+        try:
+            conn.execute("PREPARE ng_auth AS " + CATALOG["paper:write:277b34ac2704ad95"].pg_sql)
+            types = conn.execute("SELECT parameter_types::text[] FROM pg_prepared_statements WHERE name = 'ng_auth'").fetchone()[0]
+        finally:
+            conn.rollback()
+            conn.close()
+        self.assertEqual(types[7:], ["double precision", "double precision"])
+
+    def test_race_9_filled_exit_event_is_not_overwritten_as_superseded(self) -> None:
+        """resolve (filled) x supersede on the same pending exit event: whichever commits first stays."""
+        resolve = CATALOG["paper:write:6b9e9f53b003d204"].pg_sql
+        for sup_key in ("paper:write:cce50cca18b3c793", "paper:write:540e663dfa491c29"):
+            supersede = CATALOG[sup_key].pg_sql
+
+            def _resolve(cur):
+                self._exec_pg_param(cur, resolve, ("filled", "exit_intent_filled", 77, "t1", "filled", 77, "2026-12-20", "2330", "K1"))
+                return cur.rowcount
+
+            def _supersede(cur):
+                self._exec_pg_param(cur, supersede, ("t2", "K2", "2026-12-20", "2330", "K2"))
+                return cur.rowcount
+
+            for first, second, status in ((_resolve, _supersede, "filled"), (_supersede, _resolve, "superseded")):
+                conn = _connect_pg()
+                try:
+                    conn.execute("TRUNCATE paper.paper_execution_events RESTART IDENTITY CASCADE")
+                    conn.execute(
+                        "INSERT INTO paper.paper_execution_events (account_id, trade_date, symbol, side, event_type, status, source, reason, detail_json) "
+                        "VALUES (1, '2026-12-20', '2330', 'sell', 'paper_order', 'pending', 'intraday_exit', 'r', '{\"exit_intent_key\":\"K1\"}')"
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                with self.subTest(sup_key=sup_key, status=status):
+                    self.assertEqual(self._race(first, second), (1, 0))
+                    row = self._one("SELECT status, detail_json FROM paper.paper_execution_events")
+                    self.assertEqual((row[0], json.loads(row[1])["resolution_status"]), (status, status))
+
+    def test_race_10_first_latch_and_two_latchers_follow_the_d1_batch_order(self) -> None:
+        """State UPSERT -> FOR SHARE -> signals: works with no state row yet, and two latchers never deadlock."""
+        scope = (1, "2026-12-20", "2330", "sb_v2")
+
+        def _latch(evaluated: int, signal: int):
+            def _do(cur):
+                cur.execute(LOCK_SQLS["second_breakout_lock_timeout"])
+                self._exec_pg_param(cur, CATALOG["paper:write:52d3fd1d8a726274"].pg_sql, (*scope, 1000, evaluated, "weak_waiting", "{}"))
+                self._exec_pg_param(cur, LOCK_SQLS["second_breakout_for_share"], scope)
+                self.assertIsNotNone(cur.fetchone())
+                self._exec_pg_param(cur, CATALOG["paper:write:853f33fe29780203"].pg_sql, (*scope, signal, "{}", *scope, 1000))
+                return cur.rowcount
+            return _do
+
+        self._reset_race_account()
+        self.assertEqual(self._race(_latch(1500, 1500), _latch(1600, 1600)), (1, 1))
+        self.assertEqual(self._race(_latch(1700, 1700), _latch(1800, 1800)), (1, 1))
+        self.assertEqual(self._one("SELECT COUNT(*) FROM paper.paper_second_breakout_signals_v2")[0], 4)
+
+    def test_money_guards_reject_the_wrong_state(self) -> None:
+        """Each guard must block on its own: parity rows alone stay equal when one of these conditions is dropped."""
+
+        def _rows(seed: tuple[str, ...], key: str, params: tuple[Any, ...]) -> int:
+            conn = _connect_pg()
+            try:
+                with conn.cursor() as cur:
+                    for stmt in seed:
+                        cur.execute(stmt)
+                    self._exec_pg_param(cur, CATALOG[key].pg_sql, params)
+                    return cur.rowcount
+            finally:
+                conn.rollback()
+                conn.close()
+
+        # Plan swap: refused while a buy intent is running.
+        plan_old, plan_new = self._reset_race_account()
+        swap = ("paper:write:f13906f10a386956",
+                (plan_new, plan_old, plan_new, '{"p":"new"}', "snap-new", 0, 10000.0, "[]", "[]", 0.0, 0.0))
+
+        def _intent(minutes: int) -> str:
+            return (
+                "INSERT INTO paper.paper_order_intents (intent_key, account_id, trade_date, symbol, side, source, status, created_at, updated_at) "
+                "VALUES ('ik', 1, '2026-12-20', '2330', 'buy', 'auto_ml', 'running', '2026-12-20 00:00:00', "
+                f"to_char((statement_timestamp() AT TIME ZONE 'UTC') - INTERVAL '{minutes} minutes', 'YYYY-MM-DD HH24:MI:SS'))"
+            )
+
+        self.assertEqual((_rows((), *swap), _rows((_intent(1),), *swap)), (1, 0))
+
+        # Buy intent recovery: a running intent is taken over only after 15 minutes.
+        recover = (f"{ORDER_INTENT_RECOVER_KEY}:none", ("ik",))
+        self.assertEqual((_rows((_intent(16),), *recover), _rows((_intent(14),), *recover)), (1, 0))
+
+        # Corporate entitlement: settled once.
+        for key in ("paper:write:03bea5729b46be37", "paper:write:ad99586113d8f8cc"):
+            got = [
+                _rows(
+                    (
+                        "TRUNCATE paper.paper_corporate_entitlements_v1",
+                        "INSERT INTO paper.paper_corporate_entitlements_v1 (account_id, action_id, symbol, kind, ex_date, eligible_shares, "
+                        f"terms_json, source_checksum, recognized_at, settled) VALUES (1, 'a1', '2330', 'cash', '2026-12-01', 10, '{{}}', '{'c' * 64}', 't', {settled})",
+                    ),
+                    key, ("now", 1, "a1"),
+                )
+                for settled in (0, 1)
+            ]
+            self.assertEqual(got, [1, 0], key)
+
+        # Daily plan head: advances only from the checksum the caller read.
+        heads = (
+            "TRUNCATE paper.paper_daily_plan_heads_v1, paper.paper_daily_plan_reviews_v1 CASCADE",
+            *(
+                "INSERT INTO paper.paper_daily_plan_reviews_v1 (account_id, trade_date, checksum, plan_id, revision, payload_json) "
+                f"VALUES (1, '2026-12-20', '{checksum}', '{plan_old}', {revision}, '{payload}')"
+                for revision, (checksum, payload) in enumerate((("1" * 64, '"p1"'), ("2" * 64, '"p2"')))
+            ),
+            "INSERT INTO paper.paper_daily_plan_heads_v1 (account_id, trade_date, checksum, plan_id) "
+            f"VALUES (1, '2026-12-20', '{'1' * 64}', '{plan_old}')",
+        )
+        got = [
+            _rows(heads, "paper:write:dabf0b440c9c5bc7", ("2" * 64, 1, "2026-12-20", old, 1, "2026-12-20", "2" * 64, '"p2"', 1))
+            for old in ("1" * 64, "3" * 64)
+        ]
+        self.assertEqual(got, [1, 0])
+
+        # Sell settlement: the amount must match the sell order written in the same transaction.
+        order = (
+            "INSERT INTO paper.paper_orders (account_id, symbol, name, side, shares, price, total_cost) "
+            "VALUES (1, '2330', 'TSMC', 'sell', 10, 100.0, 995.0)",
+        )
+        settle = "paper:write:f62f48997c81c8c3"
+        self.assertEqual(_rows(order, settle, (1, 1, "2330", 995.0, "2330", 995.0, "2026-12-18", "2026-12-20")), 1)
+        with self.assertRaises(Exception) as raised:
+            _rows(order, settle, (1, 1, "2330", 996.0, "2330", 996.0, "2026-12-18", "2026-12-20"))
+        self.assertEqual(getattr(raised.exception, "sqlstate", None), "23502")
 
 
 if __name__ == "__main__":

@@ -401,7 +401,7 @@
         "PAPER_SECOND_BREAKOUT_STATE_FOR_SHARE_PG_SQL",
         "PAPER_SECOND_BREAKOUT_INSERT_SIGNAL_PG_SQL"
       ],
-      "rationale": "Signal insert checks WHERE EXISTS on paper_second_breakout_state_v2; acquires standalone FOR SHARE on the parent state row with 5s lock_timeout so the guard row cannot be mutated concurrently."
+      "rationale": "Same transaction and order as the D1 batch: 5s lock_timeout, state UPSERT (creates and row-locks the parent row, also on the first signal of the day), standalone FOR SHARE on that row (0 rows = roll back), then signal inserts. FOR SHARE before the UPSERT would block every first latch and can deadlock two latchers."
     }
   ]
 }

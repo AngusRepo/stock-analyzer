@@ -557,14 +557,14 @@ export const PAPER_KELLY_INSERT_RUN_PG_SQL = `INSERT INTO paper.paper_kelly_cali
    sample_count, date_count, train_dates_json, purge_dates_json, oos_dates_json,
    source_checksum, artifact_checksum, gates_json, metrics_json)
   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-  ON CONFLICT (run_id) DO NOTHING`
+  ON CONFLICT DO NOTHING`
 
 export const PAPER_KELLY_INSERT_ARTIFACT_PG_SQL = `INSERT INTO paper.paper_kelly_calibration_artifacts_v1
   (artifact_id, run_id, method, knowledge_cutoff_date, trained_through_date,
    confidence_semantic, bins_json, average_win_return, average_loss_return,
    fractional_kelly, max_kelly_pct, source_checksum, payload_checksum)
   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-  ON CONFLICT (artifact_id) DO NOTHING`
+  ON CONFLICT DO NOTHING`
 
 export const PAPER_KELLY_UPSERT_HEAD_PG_SQL = `INSERT INTO paper.paper_kelly_calibration_head_v1
   (singleton_id, run_id, artifact_id, artifact_checksum, knowledge_cutoff_date)

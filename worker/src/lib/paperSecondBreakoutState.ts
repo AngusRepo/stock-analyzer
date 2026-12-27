@@ -101,11 +101,18 @@ export async function latchDeadlineAuthorization(
 // (additive only; D1 runtime untouched).
 // Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
 // `paper_second_breakout_state_v2` and `paper_second_breakout_signals_v2` are written exclusively by
-// `paperSecondBreakoutState.ts`. Before inserting into `paper_second_breakout_signals_v2` with a
-// `WHERE EXISTS (SELECT 1 FROM paper.paper_second_breakout_state_v2 ...)`, the PG transaction MUST
-// acquire `PAPER_SECOND_BREAKOUT_LOCK_TIMEOUT_PG_SQL` and `PAPER_SECOND_BREAKOUT_STATE_FOR_SHARE_PG_SQL`
-// as standalone first statements so the parent state row cannot be mutated mid-check; fail closed if
-// `FOR SHARE` returns 0 rows.
+// `paperSecondBreakoutState.ts`. `latchSecondBreakout` is ONE D1 batch, so it MUST stay ONE PG transaction,
+// in the D1 order:
+//   1. `PAPER_SECOND_BREAKOUT_LOCK_TIMEOUT_PG_SQL`.
+//   2. `PAPER_SECOND_BREAKOUT_LATCH_STATE_PG_SQL`. The UPSERT creates the row on the first signal of the day
+//      and takes its row lock (ON CONFLICT DO UPDATE locks the row even when its WHERE is false).
+//   3. `PAPER_SECOND_BREAKOUT_STATE_FOR_SHARE_PG_SQL`; roll back if it returns 0 rows.
+//   4. `PAPER_SECOND_BREAKOUT_INSERT_SIGNAL_PG_SQL` for each signal.
+// Never run step 3 before step 2: the first latch has no row yet (it could never be written), and two
+// latchers that both hold FOR SHARE deadlock when they upgrade in step 2.
+// The two authorization UPDATEs are write-once: every condition is on the UPDATE target row itself, so a
+// concurrent winner makes the waiting UPDATE match 0 rows (READ COMMITTED re-checks target-row conditions
+// only, never conditions inside a CTE).
 export const PAPER_SECOND_BREAKOUT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
 export const PAPER_SECOND_BREAKOUT_STATE_FOR_SHARE_PG_SQL =
@@ -148,24 +155,13 @@ export const PAPER_SECOND_BREAKOUT_INSERT_SIGNAL_PG_SQL = `INSERT INTO paper.pap
   )
   ON CONFLICT (account_id, trade_date, symbol, policy, signal_ms) DO NOTHING`
 
-export const PAPER_SECOND_BREAKOUT_AUTHORIZE_PG_SQL = `WITH matched AS MATERIALIZED (
-    SELECT
-      account_id, trade_date, symbol, policy,
-      CASE WHEN sv_compat.json_valid(evidence_json) THEN evidence_json::jsonb END AS ev_j
-    FROM paper.paper_second_breakout_state_v2
-    WHERE account_id = $2 AND trade_date = $3 AND symbol = $4 AND policy = $5
-      AND status = 'passed' AND first_signal_ms = $6
-  )
-  UPDATE paper.paper_second_breakout_state_v2 AS t
+export const PAPER_SECOND_BREAKOUT_AUTHORIZE_PG_SQL = `UPDATE paper.paper_second_breakout_state_v2
   SET evidence_json = $1
-  FROM matched AS m
-  WHERE t.account_id = m.account_id
-    AND t.trade_date = m.trade_date
-    AND t.symbol = m.symbol
-    AND t.policy = m.policy
-    AND (m.ev_j IS NULL OR m.ev_j -> 'authorization' IS NULL OR m.ev_j -> 'authorization' = 'null'::jsonb)
-    AND CAST(m.ev_j ->> 'triggerMs' AS BIGINT) = $7
-    AND $8 < $9`
+  WHERE account_id = $2 AND trade_date = $3 AND symbol = $4 AND policy = $5
+    AND status = 'passed' AND first_signal_ms = $6
+    AND sv_compat.json_extract(evidence_json, '$.authorization') IS NULL
+    AND CAST(sv_compat.json_extract(evidence_json, '$.triggerMs') AS DOUBLE PRECISION) = $7::double precision
+    AND $8::double precision < $9::double precision`
 
 export const PAPER_SECOND_BREAKOUT_LATCH_DEADLINE_AUTH_PG_SQL = `UPDATE paper.paper_second_breakout_state_v2
   SET evidence_json = $1

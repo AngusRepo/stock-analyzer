@@ -2399,6 +2399,14 @@ export async function evaluateL4ExitDecision(
 //   2. Fail closed and abort if `PAPER_EXIT_HEAD_FOR_UPDATE_PG_SQL` returns 0 rows.
 //   3. Re-read holdings (`PAPER_EXIT_POSITIONS_WITH_ENTRY_NOTE_PG_SQL`) INSIDE the locked transaction
 //      AFTER acquiring `FOR UPDATE` (buy-halt / sell-continues invariant preserved).
+//   4. A lock wait must never drop a sell. On SQLSTATE 55P03 (5s lock timeout) or 40P01 (deadlock): ROLLBACK,
+//      then retry the whole transaction for the same symbol from step 1 (re-reading holdings), at least twice
+//      while the sell window is open. If it still fails: record the error event, alert, CONTINUE with the next
+//      symbol, and raise only after the loop. `forceDayTradeClose` and `runEODExit` have no per-symbol
+//      try/catch today, so the PG wiring must add it; `pollIntradayStopLoss` already isolates each holding
+//      and evaluates it again on the next poll.
+// The three pending exit-event UPDATEs keep `status = 'pending'` on the UPDATE target row (no CTE), so an
+// event that was filled/superseded while the statement waited is not overwritten.
 export const PAPER_EXIT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
 export const PAPER_EXIT_HEAD_FOR_UPDATE_PG_SQL =
@@ -2412,25 +2420,18 @@ export const PAPER_EXIT_UPDATE_POSITION_TRAIL_PG_SQL = `UPDATE paper.paper_posit
       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
   WHERE account_id = $5 AND symbol = $6`
 
-export const PAPER_EXIT_SUPERSEDE_PENDING_BY_NEW_STOP_PG_SQL = `WITH matched AS MATERIALIZED (
-    SELECT id,
-      CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb ELSE '{}'::jsonb END AS dj
-    FROM paper.paper_execution_events
-    WHERE trade_date = $3 AND symbol = $4 AND side = 'sell'
-      AND event_type = 'paper_order' AND status = 'pending'
-      AND source IN ('intraday_exit', 'intraday_tp1', 'intraday_l4_rebalance')
-  )
-  UPDATE paper.paper_execution_events AS e
+export const PAPER_EXIT_SUPERSEDE_PENDING_BY_NEW_STOP_PG_SQL = `UPDATE paper.paper_execution_events
   SET status = 'superseded',
       reason = 'exit_intent_superseded_by_new_stop_version',
-      detail_json = (m.dj || jsonb_build_object(
+      detail_json = (detail_json::jsonb || jsonb_build_object(
         'resolved_at', $1::text,
         'resolution_status', 'superseded',
         'superseded_by_exit_intent_key', $2::text
       ))::text
-  FROM matched AS m
-  WHERE e.id = m.id
-    AND (m.dj ->> 'exit_intent_key') <> $5`
+  WHERE trade_date = $3 AND symbol = $4 AND side = 'sell'
+    AND event_type = 'paper_order' AND status = 'pending'
+    AND source IN ('intraday_exit', 'intraday_tp1', 'intraday_l4_rebalance')
+    AND CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb ->> 'exit_intent_key' END <> $5`
 
 export const PAPER_EXIT_FIND_PENDING_INTENT_PG_SQL =
   'SELECT id, detail_json FROM paper.paper_execution_events ' +
@@ -2441,45 +2442,31 @@ export const PAPER_EXIT_FIND_PENDING_INTENT_PG_SQL =
 export const PAPER_EXIT_UPDATE_PENDING_INTENT_PG_SQL =
   "UPDATE paper.paper_execution_events SET reason = $1, detail_json = $2, source = $3 WHERE id = $4 AND status = 'pending'"
 
-export const PAPER_EXIT_RESOLVE_PENDING_INTENT_PG_SQL = `WITH matched AS MATERIALIZED (
-    SELECT id,
-      CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb ELSE '{}'::jsonb END AS dj
-    FROM paper.paper_execution_events
-    WHERE trade_date = $7 AND symbol = $8 AND side = 'sell'
-      AND event_type = 'paper_order' AND status = 'pending'
-  )
-  UPDATE paper.paper_execution_events AS e
+export const PAPER_EXIT_RESOLVE_PENDING_INTENT_PG_SQL = `UPDATE paper.paper_execution_events
   SET status = $1,
       reason = $2,
       order_id = $3,
-      detail_json = (m.dj || jsonb_build_object(
+      detail_json = (detail_json::jsonb || jsonb_build_object(
         'resolved_at', $4::text,
         'resolution_status', $5::text,
         'resolution_order_id', $6::bigint
       ))::text
-  FROM matched AS m
-  WHERE e.id = m.id
-    AND (m.dj ->> 'exit_intent_key') = $9`
+  WHERE trade_date = $7 AND symbol = $8 AND side = 'sell'
+    AND event_type = 'paper_order' AND status = 'pending'
+    AND CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb ->> 'exit_intent_key' END = $9`
 
-export const PAPER_EXIT_SUPERSEDE_PENDING_BY_RESOLUTION_PG_SQL = `WITH matched AS MATERIALIZED (
-    SELECT id,
-      CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb ELSE '{}'::jsonb END AS dj
-    FROM paper.paper_execution_events
-    WHERE trade_date = $3 AND symbol = $4 AND side = 'sell'
-      AND event_type = 'paper_order' AND status = 'pending'
-      AND source IN ('intraday_exit', 'intraday_tp1', 'intraday_l4_rebalance')
-  )
-  UPDATE paper.paper_execution_events AS e
+export const PAPER_EXIT_SUPERSEDE_PENDING_BY_RESOLUTION_PG_SQL = `UPDATE paper.paper_execution_events
   SET status = 'superseded',
       reason = 'exit_intent_superseded_by_position_resolution',
-      detail_json = (m.dj || jsonb_build_object(
+      detail_json = (detail_json::jsonb || jsonb_build_object(
         'resolved_at', $1::text,
         'resolution_status', 'superseded',
         'superseded_by_exit_intent_key', $2::text
       ))::text
-  FROM matched AS m
-  WHERE e.id = m.id
-    AND (m.dj ->> 'exit_intent_key') <> $5`
+  WHERE trade_date = $3 AND symbol = $4 AND side = 'sell'
+    AND event_type = 'paper_order' AND status = 'pending'
+    AND source IN ('intraday_exit', 'intraday_tp1', 'intraday_l4_rebalance')
+    AND CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb ->> 'exit_intent_key' END <> $5`
 
 export const PAPER_EXIT_DAYTRADE_POSITIONS_PG_SQL =
   'SELECT * FROM paper.paper_positions WHERE account_id = $1 AND shares > 0 AND entry_date = $2'

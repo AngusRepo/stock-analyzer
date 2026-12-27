@@ -1032,6 +1032,12 @@ export class PgD1Adapter implements D1Database {
 
 // ─── AsyncLocalStorage Routing Scope (`runWithDbRouting`) ────────────────────
 
+export interface FrozenNodeProxyRoutingScope {
+  readonly strict: boolean
+  readonly domains: Readonly<Record<DataDomain, DomainRoutingDecision>>
+  readonly pgExecutorResolver?: (domain: DataDomain) => PgQueryExecutor | null
+}
+
 export interface DbRoutingScopeOptions {
   /** Override Hyperdrive binding (e.g. `env.HYPERDRIVE_MONITORING` for monitoring Worker). */
   readonly hyperdriveBinding?: HyperdriveBinding
@@ -1041,6 +1047,8 @@ export interface DbRoutingScopeOptions {
   readonly registry?: PgSqlRegistryLookup
   /** Read-only session mode (used by monitoring Worker). */
   readonly readOnly?: boolean
+  /** Pre-frozen 7-domain routing from outer Python (`NODE_DB_ROUTING_JSON`) for Node jobs (0 KV re-reads). */
+  readonly frozenNodeProxyRouting?: FrozenNodeProxyRoutingScope
 }
 
 interface DomainRoutingSlot {
@@ -1058,6 +1066,8 @@ interface DbRoutingScopeState {
   readonly clientFactory: PgClientFactory
   readonly registry?: PgSqlRegistryLookup
   readonly readOnly: boolean
+  readonly transportMode: 'hyperdrive' | 'node_proxy'
+  readonly nodeProxyExecutorResolver?: (domain: DataDomain) => PgQueryExecutor | null
   connection: InvocationPgConnection | null
   readonly adapters: Partial<Record<DataDomain, PgD1Adapter>>
 }
@@ -1213,6 +1223,33 @@ async function readRoutingStateOnce(
       clientFactory: options.clientFactory ?? createDefaultPgClient,
       registry: options.registry,
       readOnly: options.readOnly === true,
+      transportMode: 'hyperdrive',
+      connection: null,
+      adapters: {},
+    }
+  }
+
+  // SPEC §2.5 #2: Node Cloud Run jobs receive the frozen 7-domain routing snapshot from outer
+  // Python and MUST NOT re-read KV. PG domains talk to outer Python's 127.0.0.1 loopback proxy.
+  if (options.frozenNodeProxyRouting) {
+    const frozen = options.frozenNodeProxyRouting
+    const proxySlots = {} as Record<DataDomain, DomainRoutingSlot>
+    for (const domain of PG_ADAPTER_DOMAINS) {
+      const dec = frozen.domains[domain]
+      proxySlots[domain] = dec
+        ? { decision: Object.freeze({ ...dec }), error: null, fromKv: true }
+        : { decision: null, error: new DomainRoutingConfigError('routing_config_missing', domain) }
+    }
+    return {
+      entryName,
+      strict: frozen.strict,
+      domains: Object.freeze(proxySlots),
+      hyperdrive: undefined,
+      clientFactory: options.clientFactory ?? createDefaultPgClient,
+      registry: options.registry,
+      readOnly: options.readOnly === true,
+      transportMode: 'node_proxy',
+      nodeProxyExecutorResolver: frozen.pgExecutorResolver,
       connection: null,
       adapters: {},
     }
@@ -1316,6 +1353,7 @@ async function readRoutingStateOnce(
     clientFactory: options.clientFactory ?? createDefaultPgClient,
     registry: options.registry,
     readOnly: options.readOnly === true,
+    transportMode: 'hyperdrive',
     connection: null,
     adapters: {},
   }
@@ -1364,7 +1402,9 @@ export function runWithDurableObjectDbRouting<T>(
 export function currentDbRoutingScope(): {
   readonly entryName: string
   readonly strict: boolean
+  readonly isNodeProxy: boolean
   readonly getEngine: (domain: DataDomain) => DbEngine
+  readonly getRawMode: (domain: DataDomain) => string
   readonly connectionsOpened: () => number
 } | null {
   const store = routingStorage.getStore()
@@ -1372,11 +1412,18 @@ export function currentDbRoutingScope(): {
   return {
     entryName: store.entryName,
     strict: store.strict,
+    isNodeProxy: store.transportMode === 'node_proxy',
     getEngine(domain: DataDomain): DbEngine {
       const slot = store.domains[domain]
       if (slot.error) throw slot.error
       if (!slot.decision) throw new DomainRoutingConfigError('routing_config_missing', domain)
       return slot.decision.engine
+    },
+    getRawMode(domain: DataDomain): string {
+      const slot = store.domains[domain]
+      if (slot.error) throw slot.error
+      if (!slot.decision) throw new DomainRoutingConfigError('routing_config_missing', domain)
+      return slot.decision.rawMode
     },
     connectionsOpened: () => store.connection?.connectionsOpened ?? 0,
   }
@@ -1467,6 +1514,9 @@ setScopedRoutingBridge({
   executor(domain) {
     const store = routingStorage.getStore()
     if (!store || scopedPaperAccountId() !== null) return null
+    if (store.transportMode === 'node_proxy') {
+      return store.nodeProxyExecutorResolver?.(domain) ?? null
+    }
     const connection = scopeConnection(store)
     return connection ? createScopedPgExecutor(domain, connection) : null
   },
@@ -1511,6 +1561,11 @@ export function resolvePgD1AdapterForDomain(
     return createUnavailableDatabase(slot.error ?? new DomainRoutingConfigError('routing_config_missing', domain))
   }
   if (slot.decision.engine === 'd1') {
+    return null
+  }
+  // SPEC §2.5 #2: In Node Cloud Run jobs, PG domains are already bound to the loopback
+  // proxy D1 client pointing at outer Python (no Hyperdrive binding exists in Node).
+  if (store.transportMode === 'node_proxy') {
     return null
   }
 

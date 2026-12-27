@@ -7,7 +7,13 @@ import { readFileSync } from 'node:fs'
 import { webcrypto } from 'node:crypto'
 import { replayCanonicalAtomicPopulation } from '../lib/atomicStrategySource'
 import { createAtomicReadOnlyDetectionD1 } from '../lib/learningMirrorRecorder'
-import { RestAtomicArtifactReader, RestD1Database } from './cloudflareRestBindings'
+import { runWithDbRouting } from '../lib/pgD1Adapter'
+import {
+  RestAtomicArtifactReader,
+  RestD1Database,
+  createNodeProxyPgExecutor,
+  readFrozenNodeProxyRouting,
+} from './cloudflareRestBindings'
 import type { Bindings } from '../types'
 
 if (!globalThis.crypto) Object.defineProperty(globalThis, 'crypto', { value: webcrypto })
@@ -16,7 +22,8 @@ async function main() {
   const input = JSON.parse(readFileSync(0, 'utf8'))
   if (!input || !['decisionDeadline,producerRunId,signalDate', 'continuations,decisionDeadline,producerRunId,signalDate']
     .includes(Object.keys(input).sort().join(','))) throw new Error('atomic_source_request_identity_invalid')
-  const ops = RestD1Database.fromEnv('CF_D1_OPS_DB_ID')
+  const frozenRouting = readFrozenNodeProxyRouting()
+  const ops = RestD1Database.fromEnvForDomain('CF_D1_OPS_DB_ID', 'ops', frozenRouting)
   const detection = createAtomicReadOnlyDetectionD1(ops, {
     source: 'node:atomic',
     logger: {
@@ -47,7 +54,24 @@ async function main() {
       return body == null ? null : { text: async () => body } } } } as unknown as Bindings
   let result: Awaited<ReturnType<typeof replayCanonicalAtomicPopulation>>
   try {
-    result = await replayCanonicalAtomicPopulation(env, input)
+    result = frozenRouting
+      ? await runWithDbRouting(
+          env,
+          'job:node-atomic-population',
+          () => replayCanonicalAtomicPopulation(env, input),
+          {
+            frozenNodeProxyRouting: {
+              strict: frozenRouting.strict,
+              domains: frozenRouting.domains,
+              pgExecutorResolver: (domain) => (
+                frozenRouting.domains[domain].engine === 'pg'
+                  ? createNodeProxyPgExecutor(domain, frozenRouting)
+                  : null
+              ),
+            },
+          },
+        )
+      : await replayCanonicalAtomicPopulation(env, input)
   } finally {
     await detection.flushPendingMarkers()
   }

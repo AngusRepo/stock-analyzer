@@ -150,13 +150,11 @@ def _extract_result(stdout: str) -> dict:
 
 
 def _run_node_screener(run_date: str, run_id: str) -> dict:
+    from services.node_pg_proxy import node_pg_proxy_session
+
     entrypoint = Path(_node_entrypoint())
     if not entrypoint.exists():
         raise RuntimeError(f"screener node entrypoint not found: {entrypoint}")
-
-    spool_dir, spool_path = pg_mirror_apply.create_spool_file()
-    env = pg_mirror_apply.prepare_node_child_env(os.environ, spool_path=spool_path)
-    env.setdefault("ML_CONTROLLER_URL", env.get("ML_CONTROLLER_PUBLIC_URL", ""))
 
     timeout_s = int(os.environ.get("SCREENER_JOB_TIMEOUT_SECONDS", "5400") or "5400")
     cmd = [
@@ -168,30 +166,40 @@ def _run_node_screener(run_date: str, run_id: str) -> dict:
         run_id,
         "--json",
     ]
-    logger.info("[ScreenerJob] Starting node runner: %s", " ".join(cmd))
-    node_started_at = time.monotonic()
-    try:
-        completed = subprocess.run(
-            cmd,
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
-    finally:
-        _last_node_metrics["children_peak_bytes"] = _children_peak_bytes()
-        _last_node_metrics["node_wall_seconds"] = round(max(0.0, time.monotonic() - node_started_at), 3)
-        pg_mirror_apply.apply_spool_file(
-            spool_path,
-            source="node:screener",
-            job_tables=pg_mirror_apply.load_process_tables(
-                "node:screener",
-                fallback=pg_mirror_apply.SCREENER_NODE_TABLES,
-            ),
-            spool_dir=spool_dir,
-            cleanup=True,
-        )
+    with node_pg_proxy_session(os.environ) as proxy_session:
+        spool_dir: Path | None = None
+        spool_path: Path | None = None
+        if not proxy_session.learning_is_pg:
+            spool_dir, spool_path = pg_mirror_apply.create_spool_file()
+        env = pg_mirror_apply.prepare_node_child_env(os.environ, spool_path=spool_path)
+        env.setdefault("ML_CONTROLLER_URL", env.get("ML_CONTROLLER_PUBLIC_URL", ""))
+        env = proxy_session.prepare_child_env(env)
+
+        logger.info("[ScreenerJob] Starting node runner: %s", " ".join(cmd))
+        node_started_at = time.monotonic()
+        try:
+            completed = subprocess.run(
+                cmd,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        finally:
+            _last_node_metrics["children_peak_bytes"] = _children_peak_bytes()
+            _last_node_metrics["node_wall_seconds"] = round(max(0.0, time.monotonic() - node_started_at), 3)
+            if spool_path is not None:
+                pg_mirror_apply.apply_spool_file(
+                    spool_path,
+                    source="node:screener",
+                    job_tables=pg_mirror_apply.load_process_tables(
+                        "node:screener",
+                        fallback=pg_mirror_apply.SCREENER_NODE_TABLES,
+                    ),
+                    spool_dir=spool_dir,
+                    cleanup=True,
+                )
     if completed.stdout:
         logger.info("[ScreenerJob] node stdout tail:\n%s", _tail(completed.stdout, 2000))
     if completed.stderr:

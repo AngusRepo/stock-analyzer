@@ -206,12 +206,15 @@ class PgSqlRegistry:
         dynamic_templates: Sequence[PgDynamicSqlTemplate] = (),
     ) -> None:
         self._exact: dict[tuple[str, str], PgSqlRegistryEntry] = {}
+        self._exact_pg: dict[tuple[str, str], PgSqlRegistryEntry] = {}
         self._dynamic: dict[tuple[str, str], list[PgDynamicSqlTemplate]] = {}
         for entry in entries:
             pg_sql = (entry.pg_sql or "").strip()
             if not pg_sql or pg_sql.lower() == "missing":
                 continue
-            self._exact[(entry.domain.strip().lower(), entry.d1_sql)] = entry
+            norm_domain = entry.domain.strip().lower()
+            self._exact[(norm_domain, entry.d1_sql)] = entry
+            self._exact_pg[(norm_domain, pg_sql)] = entry
         for tpl in dynamic_templates:
             key = (tpl.domain.strip().lower(), normalize_dynamic_sql_pattern(tpl.pattern))
             self._dynamic.setdefault(key, []).append(tpl)
@@ -277,6 +280,30 @@ class PgSqlRegistry:
             # Locked flows go through the transaction wrapper (card #989); never run them unlocked from here.
             raise PgExecutionError("pg_lock_required", str(domain or "").strip().lower(), resolved.sha8)
         return resolved
+
+    def resolve_registered_pg(
+        self,
+        domain: str,
+        pg_sql: str,
+        params: Sequence[Any] = (),
+    ) -> PgResolvedSql:
+        """Resolve an already-checked-in PG SQL string strictly from the registry (for PR #895 routed* callers)."""
+        norm = str(domain or "").strip().lower()
+        trimmed = (pg_sql or "").strip()
+        sha8 = sql_sha8(trimmed)
+        entry = self._exact_pg.get((norm, trimmed))
+        if entry is None:
+            raise PgSqlMissingError(norm, sha8)
+        if any("advisory" in lock.lower() for lock in entry.locks):
+            raise PgExecutionError("pg_lock_required", norm, sha8)
+        return PgResolvedSql(
+            pg_sql=trimmed,
+            params=tuple(params),
+            direction=entry.direction,
+            locks=entry.locks,
+            returns_id=entry.returns_id,
+            sha8=sha8,
+        )
 
     def _resolve(
         self,
@@ -473,12 +500,19 @@ class PgConnectionPool:
             }
 
     @contextlib.contextmanager
-    def connection(self, *, domain: str, sha8: str = "") -> Iterator[Any]:
+    def connection(
+        self,
+        *,
+        domain: str,
+        sha8: str = "",
+        acquire_timeout: float | None = None,
+    ) -> Iterator[Any]:
         if os.getpid() != self._pid:
             raise PgExecutionError("pool_fork_invalidated", domain, sha8)
         if self._closed:
             raise PgExecutionError("pool_closed", domain, sha8)
-        acquired = self._sem.acquire(timeout=self._acquire_timeout)
+        effective_timeout = self._acquire_timeout if acquire_timeout is None else float(acquire_timeout)
+        acquired = self._sem.acquire(timeout=effective_timeout)
         if not acquired:
             raise PgExecutionError("pool_timeout", domain, sha8)
 

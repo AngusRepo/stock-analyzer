@@ -1493,7 +1493,7 @@ function auditJsonPgColumnExpr(table: AuditJsonArchiveTable, alias: string, colu
 }
 
 function auditJsonBlobLengthExprPg(target: AuditJsonTargetConfig): string {
-  return target.blobColumns.map((column) => `char_length(COALESCE(${column}, ''))`).join(' + ')
+  return target.blobColumns.map((column) => `length(COALESCE(${column}, ''))`).join(' + ')
 }
 
 function auditJsonArchiveableWherePg(
@@ -1514,7 +1514,7 @@ function auditJsonArchiveableWherePg(
   const clauses = target.blobColumns.map((column, i) => {
     const rhs = literalThreshold != null ? String(literalThreshold) : `$${startParamIndex + i}`
     return `(
-      char_length(COALESCE(${column}, '')) > ${rhs}
+      length(COALESCE(${column}, '')) > ${rhs}
       AND COALESCE(${column}, '') NOT ILIKE '%"archived_to_r2":true%'
     )`
   })

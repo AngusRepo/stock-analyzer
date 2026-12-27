@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -4239,6 +4240,366 @@ class TestP2MarketCoreBatch3ParityLive(unittest.TestCase):
         finally:
             c1.close()
             c2.close()
+
+    # =========================================================================
+    # Card #798 G3: Live PG16 EXPLAIN Proof on Formal Generated Partial Indexes
+    # + Mandatory `char_length(` Mutation RED Proof (PR #936 urgent fix)
+    # =========================================================================
+    def test_13_audit_json_g3_partial_index_explain_and_char_length_mutation_red(self) -> None:
+        """Prove ALL 13 audit-JSON-archive candidate & pending-probe queries across ALL 6
+        formally indexed tables (`ops`, `learning`, `paper`, `core`) match their formal
+        generated PG DDL partial indexes (`length(COALESCE(...)) > 1024 AND ... NOT ILIKE`)
+        with ZERO `Seq Scan` on the target table, and that mutating `length(` back to
+        `char_length(` fails to match every partial index and regresses to `Seq Scan`
+        (or full non-partial index + `char_length` heap filter).
+
+        Note (SPEC §3 G4): `idx_strategy_decision_log_ref_v2_pending` is currently excluded
+        by `scripts/cloudsql/s1_exclusions.json` and will be restored in Card #798 PR-C;
+        this test explicitly asserts that exclusion state so G4 tracking stays accurate.
+        """
+        import psycopg  # type: ignore[import-not-found]
+
+        expected_formal_indexes: dict[tuple[str, str], str] = {
+            ("ops", "screener_funnel_items"): "idx_screener_funnel_items_audit_json_pending",
+            ("learning", "strategy_decision_log"): "idx_strategy_decision_log_audit_json_pending",
+            ("paper", "paper_execution_events"): "idx_paper_execution_events_audit_json_pending",
+            ("paper", "pending_buy_items"): "idx_pending_buy_items_json_pending",
+            ("paper", "pending_buy_filter_audit"): "idx_pending_buy_filter_audit_json_pending",
+            ("core", "daily_recommendations"): "idx_daily_recommendations_json_pending",
+        }
+
+        def _collect_table_scans(
+            node: dict[str, Any], target_table: str, out: list[dict[str, Any]]
+        ) -> None:
+            if node.get("Relation Name") == target_table:
+                out.append(
+                    {
+                        "node_type": node.get("Node Type"),
+                        "index_name": node.get("Index Name"),
+                        "filter": node.get("Filter") or "",
+                    }
+                )
+            for child in node.get("Plans") or ():
+                _collect_table_scans(child, target_table, out)
+
+        def _explain_table_scans(
+            cur: Any, sql: str, params: tuple[Any, ...], target_table: str
+        ) -> list[dict[str, Any]]:
+            cur.execute("EXPLAIN (FORMAT JSON) " + sql, params)
+            doc = cur.fetchone()[0]
+            scans: list[dict[str, Any]] = []
+            _collect_table_scans(doc[0]["Plan"], target_table, scans)
+            return scans
+
+        big_blob = json.dumps({"payload": "x" * 1600})
+        small_archived = json.dumps({"archived_to_r2": True, "r2_key": "audit-json/2025-06-01/" + "a" * 350})
+        allowed_index_scan_types = frozenset({"Index Scan", "Index Only Scan", "Bitmap Index Scan"})
+
+        # Use an autocommit connection so `VACUUM ANALYZE` refreshes partial-index
+        # tuple counts & visibility maps (matching steady-state production Cloud SQL).
+        conn = psycopg.connect(self.dsn, autocommit=True)
+        try:
+            with psycopg.RawCursor(conn) as cur:
+                # 1. Confirm all 6 formal generated partial indexes exist in `pg_indexes`
+                #    (bootstrapped by `bootstrap_domain_schemas_for_parity` via `build_pg_ddl`).
+                cur.execute(
+                    "SELECT schemaname, tablename, indexname, indexdef "
+                    "FROM pg_indexes "
+                    "WHERE schemaname IN ('ops', 'learning', 'paper', 'core')"
+                )
+                live_indexes: dict[tuple[str, str, str], str] = {
+                    (r[0], r[1], r[2]): r[3] for r in cur.fetchall()
+                }
+                for (schema, tbl), idx_name in expected_formal_indexes.items():
+                    self.assertIn(
+                        (schema, tbl, idx_name),
+                        live_indexes,
+                        f"Formal generated partial index {schema}.{idx_name} missing from PG DDL",
+                    )
+                    self.assertIn("length(COALESCE(", live_indexes[(schema, tbl, idx_name)])
+
+                # SPEC §3 G4 documentation check: ref_v2 pending index is currently excluded in s1_exclusions.json
+                self.assertNotIn(
+                    ("learning", "strategy_decision_log", "idx_strategy_decision_log_ref_v2_pending"),
+                    live_indexes,
+                    "Unexpectedly found G4 excluded index idx_strategy_decision_log_ref_v2_pending",
+                )
+
+                # 2. Seed 15,000 rows per table (14,980 already-archived small pointers + 20 pending blobs)
+                #    and VACUUM ANALYZE so planner statistics reflect production steady state.
+                cur.execute(
+                    "TRUNCATE ops.screener_funnel_items, ops.screener_funnel_runs, "
+                    "ops.canonical_run_heads RESTART IDENTITY CASCADE"
+                )
+                cur.execute(
+                    "INSERT INTO ops.screener_funnel_runs (run_id, date, status, created_at) "
+                    "VALUES ('run-latest', '2025-06-01', 'success', '2025-06-01 08:00:00'), "
+                    "       ('run-old', '2025-06-01', 'success', '2025-06-01 07:00:00')"
+                )
+                cur.execute(
+                    """
+                    INSERT INTO ops.screener_funnel_items
+                      (id, run_id, date, symbol, name, stage, decision, reason_code, evidence, created_at)
+                    SELECT g,
+                           CASE WHEN g % 2 = 0 THEN 'run-old' ELSE 'run-latest' END,
+                           '2025-06-01', '2330', 'TSMC', 'filter', 'pass', 'ok',
+                           CASE WHEN g <= 20 THEN $1 ELSE $2 END,
+                           '2025-06-01 08:00:00'
+                      FROM generate_series(1, 15000) AS g
+                    """,
+                    (big_blob, small_archived),
+                )
+
+                cur.execute("TRUNCATE learning.strategy_decision_log RESTART IDENTITY CASCADE")
+                cur.execute(
+                    """
+                    INSERT INTO learning.strategy_decision_log
+                      (decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status,
+                       alpha_bucket, matched, match_score, reason_code, context_json, evidence_json,
+                       created_at, context_id, evidence_artifact_id)
+                    SELECT 'dec-' || g, '2025-06-01', lpad(g::text, 5, '0'), 'SYM', 's1', 'v1', 'active',
+                           'core', 1, 0.9, 'hit',
+                           CASE WHEN g <= 20 THEN $1 ELSE $2 END,
+                           $2, '2025-06-01 08:00:00', 'ctx-' || g, 'art-' || g
+                      FROM generate_series(1, 15000) AS g
+                    """,
+                    (big_blob, small_archived),
+                )
+
+                cur.execute(
+                    "TRUNCATE paper.paper_execution_events, paper.pending_buy_items, "
+                    "paper.pending_buy_filter_audit, paper.pending_buy_runs, "
+                    "paper.paper_accounts RESTART IDENTITY CASCADE"
+                )
+                cur.execute(
+                    "INSERT INTO paper.paper_accounts (id, name, initial_cash, cash) "
+                    "VALUES (1, 'main', 1000000, 1000000)"
+                )
+                cur.execute(
+                    "INSERT INTO paper.pending_buy_runs (id, trade_date, source_reco_date, status) "
+                    "VALUES (1, '2025-06-01', '2025-06-01', 'completed')"
+                )
+                # Realistic hot+cold distribution for paper_execution_events (2,000 cold / 13,000 hot; 20 pending)
+                cur.execute(
+                    """
+                    INSERT INTO paper.paper_execution_events
+                      (id, account_id, trade_date, symbol, side, event_type, status, reason,
+                       detail_json, source, created_at)
+                    SELECT g, 1,
+                           CASE WHEN g <= 2000 THEN '2025-06-01' ELSE '2026-06-01' END,
+                           '2330', 'buy', 'pending_buy', 'ok', 'ok',
+                           CASE WHEN g <= 20 THEN $1 ELSE $2 END,
+                           'worker', '2025-06-01 08:00:00'
+                      FROM generate_series(1, 15000) AS g
+                    """,
+                    (big_blob, small_archived),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO paper.pending_buy_items
+                      (id, run_id, symbol, name, signal, confidence, ml_entry_price, debate_verdict,
+                       debate_status, execution_status, risk_pct, watch_points_json, debate_turns_json,
+                       created_at, updated_at)
+                    SELECT g, 1, 'S' || g, 'SYM', 'BUY', 0.8, 100.0, 'approve',
+                           'done', 'done', 0.02,
+                           CASE WHEN g <= 20 THEN $1 ELSE $2 END,
+                           $2, '2025-06-01 08:00:00', '2025-06-01 08:00:00'
+                      FROM generate_series(1, 15000) AS g
+                    """,
+                    (big_blob, small_archived),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO paper.pending_buy_filter_audit
+                      (id, run_id, trade_date, source_reco_date, symbol, name, stage, action,
+                       reason_code, details_json, created_at)
+                    SELECT g, 1, '2025-06-01', '2025-06-01', '2330', 'TSMC', 'risk', 'pass',
+                           'ok', CASE WHEN g <= 20 THEN $1 ELSE $2 END, '2025-06-01 08:00:00'
+                      FROM generate_series(1, 15000) AS g
+                    """,
+                    (big_blob, small_archived),
+                )
+
+                cur.execute("TRUNCATE core.daily_recommendations, core.stocks RESTART IDENTITY CASCADE")
+                cur.execute(
+                    """
+                    INSERT INTO core.stocks (id, symbol, name, market, sector, in_current_watchlist, source)
+                    SELECT g, 'S' || g, 'SYM', 'TWSE', 'Tech', 1, 'screener'
+                      FROM generate_series(1, 15000) AS g
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO core.daily_recommendations
+                      (id, date, stock_id, symbol, name, rank, score, reason, alpha_context, created_at)
+                    SELECT g, '2025-06-01', g, 'S' || g, 'SYM', 1, 90.0, 'ok',
+                           CASE WHEN g <= 20 THEN $1 ELSE $2 END, '2025-06-01 08:00:00'
+                      FROM generate_series(1, 15000) AS g
+                    """,
+                    (big_blob, small_archived),
+                )
+
+                for fq_tbl in (
+                    "ops.screener_funnel_items",
+                    "ops.screener_funnel_runs",
+                    "ops.canonical_run_heads",
+                    "learning.strategy_decision_log",
+                    "paper.paper_execution_events",
+                    "paper.pending_buy_items",
+                    "paper.pending_buy_filter_audit",
+                    "core.daily_recommendations",
+                ):
+                    cur.execute(f"VACUUM ANALYZE {fq_tbl}")
+
+                # 3. Verify EVERY indexed audit-JSON candidate & pending-probe query (13 queries across 6 tables):
+                #    - Production `length(...)` SQL: ZERO `Seq Scan` on target table AND uses formal partial index.
+                #    - Mutated `char_length(...)` SQL: NEVER matches formal partial index, AND produces `Seq Scan`
+                #      on all 9 queries without a competing full-table date index (and falls back to non-partial
+                #      full index + `char_length` heap filter on the 4 candidate queries that have one).
+                explain_cases: list[tuple[str, str, str, tuple[Any, ...], bool]] = [
+                    # (statement_id, table, expected_partial_index, params, expect_seq_scan_on_mutation)
+                    (
+                        "ops.audit_json.candidate.screener_funnel_items",
+                        "screener_funnel_items",
+                        "idx_screener_funnel_items_audit_json_pending",
+                        ("2026-01-01", 1024, 50),
+                        False,
+                    ),
+                    (
+                        "ops.audit_json.candidate.canonical_screener_funnel_items",
+                        "screener_funnel_items",
+                        "idx_screener_funnel_items_audit_json_pending",
+                        ("2026-01-01", 1024, 50),
+                        False,
+                    ),
+                    (
+                        "ops.audit_json.pending_probe.screener_funnel_items",
+                        "screener_funnel_items",
+                        "idx_screener_funnel_items_audit_json_pending",
+                        ("2026-01-01", 1024),
+                        True,
+                    ),
+                    (
+                        "ops.audit_json.pending_probe.canonical_screener_funnel_items",
+                        "screener_funnel_items",
+                        "idx_screener_funnel_items_audit_json_pending",
+                        ("2026-01-01", 1024),
+                        True,
+                    ),
+                    (
+                        "learning.audit_json.candidate.strategy_decision_log",
+                        "strategy_decision_log",
+                        "idx_strategy_decision_log_audit_json_pending",
+                        ("2026-01-01", 1024, 1024, 50),
+                        True,
+                    ),
+                    (
+                        "learning.audit_json.candidate_cursor.strategy_decision_log",
+                        "strategy_decision_log",
+                        "idx_strategy_decision_log_audit_json_pending",
+                        ("2026-01-01", 1024, 1024, "2025-06-01", "2025-06-01", "2025-06-01", "dec-1", 50),
+                        True,
+                    ),
+                    (
+                        "learning.audit_json.pending_probe.strategy_decision_log",
+                        "strategy_decision_log",
+                        "idx_strategy_decision_log_audit_json_pending",
+                        ("2026-01-01", 1024, 1024),
+                        True,
+                    ),
+                    (
+                        "learning.audit_json.pending_probe_cursor.strategy_decision_log",
+                        "strategy_decision_log",
+                        "idx_strategy_decision_log_audit_json_pending",
+                        ("2026-01-01", 1024, 1024, "2025-06-01", "2025-06-01", "2025-06-01", "dec-1"),
+                        True,
+                    ),
+                    (
+                        "paper.audit_json.candidate.paper_execution_events",
+                        "paper_execution_events",
+                        "idx_paper_execution_events_audit_json_pending",
+                        ("2026-01-01", 1024, 50),
+                        False,
+                    ),
+                    (
+                        "paper.audit_json.pending_probe.paper_execution_events",
+                        "paper_execution_events",
+                        "idx_paper_execution_events_audit_json_pending",
+                        ("2026-01-01", 1024),
+                        True,
+                    ),
+                    (
+                        "paper.audit_json.candidate.pending_buy_items",
+                        "pending_buy_items",
+                        "idx_pending_buy_items_json_pending",
+                        ("2026-01-01 00:00:00", 1024, 1024, 50),
+                        False,
+                    ),
+                    (
+                        "paper.audit_json.candidate.pending_buy_filter_audit",
+                        "pending_buy_filter_audit",
+                        "idx_pending_buy_filter_audit_json_pending",
+                        ("2026-01-01 00:00:00", 1024, 50),
+                        True,
+                    ),
+                    (
+                        "core.audit_json.candidate.daily_recommendations",
+                        "daily_recommendations",
+                        "idx_daily_recommendations_json_pending",
+                        ("2026-01-01", 1024, 1024, 1024, 1024, 1024, 1024, 50),
+                        True,
+                    ),
+                ]
+
+                for sid, tbl, expected_idx, params, expect_seq_scan in explain_cases:
+                    pg_sql = CATALOG[sid].pg_sql
+                    self.assertNotIn("char_length(", pg_sql, f"{sid} MUST NOT use char_length()")
+                    self.assertIn("length(COALESCE(", pg_sql, f"{sid} MUST use length(COALESCE(...))")
+
+                    # GREEN check: production `length(...)` SQL
+                    scans = _explain_table_scans(cur, pg_sql, params, tbl)
+                    self.assertTrue(scans, f"{sid}: expected scan nodes on {tbl}")
+                    node_types = [s["node_type"] for s in scans]
+                    self.assertNotIn(
+                        "Seq Scan",
+                        node_types,
+                        f"{sid}: production length() SQL regressed to Seq Scan on {tbl}: {scans}",
+                    )
+                    matching_partial = [
+                        s
+                        for s in scans
+                        if s["index_name"] == expected_idx and s["node_type"] in allowed_index_scan_types
+                    ]
+                    self.assertTrue(
+                        matching_partial,
+                        f"{sid}: production length() SQL failed to use formal partial index {expected_idx}: {scans}",
+                    )
+
+                    # Mandatory Mutation RED proof: revert `length(` -> `char_length(`
+                    mut_sql = re.sub(r"\blength\(", "char_length(", pg_sql)
+                    self.assertNotEqual(mut_sql, pg_sql, f"{sid}: mutation did not change SQL")
+                    mut_scans = _explain_table_scans(cur, mut_sql, params, tbl)
+                    mut_indexes = [s["index_name"] for s in mut_scans]
+                    mut_types = [s["node_type"] for s in mut_scans]
+                    self.assertNotIn(
+                        expected_idx,
+                        mut_indexes,
+                        f"{sid}: char_length() mutation unexpectedly matched partial index {expected_idx}: {mut_scans}",
+                    )
+                    if expect_seq_scan:
+                        self.assertIn(
+                            "Seq Scan",
+                            mut_types,
+                            f"{sid}: char_length() mutation MUST regress to Seq Scan RED: {mut_scans}",
+                        )
+                    else:
+                        # Competing non-partial full index scanned with heap `char_length` filter
+                        self.assertTrue(
+                            any("char_length(" in s["filter"] for s in mut_scans),
+                            f"{sid}: char_length() mutation MUST fall back to non-partial scan with char_length filter: {mut_scans}",
+                        )
+        finally:
+            conn.close()
 
     # =========================================================================
     # Final Coverage Assertion

@@ -695,9 +695,26 @@ def _render_audit_json_d1_and_pg(
             return ""
         return f"AND {date_col} >= ? AND ({date_col} > ? OR ({date_col} = ? AND {key_col} > ?))"
 
-    # --- PG helpers (mirroring auditJsonArchive.ts PG builders verbatim) ---
+    # --- PG helpers (extracted directly from auditJsonArchive.ts PG builders — zero drift) ---
+    src_text = (repo_root / "worker/src/lib/auditJsonArchive.ts").read_text(encoding="utf-8-sig")
+    m_blob_fn = re.search(
+        r"function\s+auditJsonBlobLengthExprPg\b[\s\S]*?return\s+target\.blobColumns\.map\(\(column\)\s*=>\s*(`[^`]+`)\)\.join\(' \+ '\)",
+        src_text,
+    )
+    if not m_blob_fn:
+        raise ValueError("Unable to extract auditJsonBlobLengthExprPg template from auditJsonArchive.ts")
+    pg_blob_tpl = _decode_ts_literal(m_blob_fn.group(1))
+
+    m_arch_fn = re.search(
+        r"function\s+auditJsonArchiveableWherePg\b[\s\S]*?const\s+clauses\s*=\s*target\.blobColumns\.map\(\(column,\s*i\)\s*=>\s*\{[\s\S]*?return\s+(`[\s\S]*?`)\s*\}\)",
+        src_text,
+    )
+    if not m_arch_fn:
+        raise ValueError("Unable to extract auditJsonArchiveableWherePg clause template from auditJsonArchive.ts")
+    pg_arch_clause_tpl = _decode_ts_literal(m_arch_fn.group(1))
+
     def pg_blob_len() -> str:
-        return " + ".join(f"char_length(COALESCE({c}, ''))" for c in blob_cols)
+        return " + ".join(_substitute_ts_template(pg_blob_tpl, {"column": c}) for c in blob_cols)
 
     def pg_arch_where(start_idx: int, lit_thresh: int | None = None) -> tuple[str, int]:
         if mode == "ref_v2_move":
@@ -709,9 +726,7 @@ def _render_audit_json_d1_and_pg(
         clauses = []
         for idx, c in enumerate(blob_cols):
             rhs = str(lit_thresh) if lit_thresh is not None else f"${start_idx + idx}"
-            clauses.append(
-                f"( char_length(COALESCE({c}, '')) > {rhs} AND COALESCE({c}, '') NOT ILIKE '%\"archived_to_r2\":true%' )"
-            )
+            clauses.append(_substitute_ts_template(pg_arch_clause_tpl, {"column": c, "rhs": rhs}))
         return " OR ".join(clauses), (0 if lit_thresh is not None else len(blob_cols))
 
     def pg_pend_where() -> str:

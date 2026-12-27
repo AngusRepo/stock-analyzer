@@ -714,3 +714,189 @@ def test_rule6_incumbent_failing_completeness_surfaces_in_health_lifecycle_and_c
     assert "incumbent_completeness_failed=TabM_MKT9:missing_dates,ExtraTrees_MKT18:low_pool_coverage" in cb["summary"]
     cb_cf = cb["metadata"]["incumbent_health"]["completeness_failures"]
     assert [c["model_name"] for c in cb_cf] == ["TabM_MKT9", "ExtraTrees_MKT18"]
+
+
+# ------------------------------------------------------------------------------------------------ Card #981 Part B: Constant-score day
+
+
+def test_constant_score_day_fails_completeness_distinct_from_missing_rows():
+    """Card #981 Part B (and kills M5): a day where a candidate outputs identical finite scores
+    for all stocks (only 1 distinct finite value) counts as unscored/missing, fails completeness
+    with reason 'constant_score_days' (distinct from 'missing_dates'), stays out of rw_family
+    and roster S, and leaves healthy models bit-for-bit identical."""
+    models = ("LightGBM", "ExtraTrees", "TabM", "GNN")
+    oof, att, pool, exp_dates, dates = _make_cohort(
+        models=models, folds=4, days_per_fold=15, symbols=[f"{2000 + i}" for i in range(40)]
+    )
+
+    # ExtraTrees: 1 constant-score day (all stocks = 0.5 on dates[17] in w1).
+    const_day = dates[17]
+    # TabM: 1 missing-row day (no rows on dates[18] in w1).
+    miss_day = dates[18]
+    oof_mod = oof.filter(~((pl.col("model_name") == "TabM") & (pl.col("prediction_date") == miss_day)))
+    oof_mod = oof_mod.with_columns(
+        pl.when((pl.col("model_name") == "ExtraTrees") & (pl.col("prediction_date") == const_day))
+        .then(pl.lit(0.5))
+        .otherwise(pl.col("raw_score"))
+        .alias("raw_score")
+    )
+
+    # Baseline without ExtraTrees and TabM to confirm complete models are unaffected.
+    base_clean = sel.select_roster(
+        oof=oof.filter(pl.col("model_name").is_in(["LightGBM", "GNN"])),
+        pool_by_date=pool,
+        attestations={k: att[k] for k in ("LightGBM", "GNN")},
+        candidates=list(models),
+        round_trip_cost=0.00585,
+        seed=981,
+        expected_fold_dates=exp_dates,
+    )
+
+    got = sel.select_roster(
+        oof=oof_mod,
+        pool_by_date=pool,
+        attestations=att,
+        candidates=list(models),
+        round_trip_cost=0.00585,
+        seed=981,
+        expected_fold_dates=exp_dates,
+    )
+    assert got["selected"] == ["LightGBM", "GNN"]
+    assert got["gate"]["rw_family"] == ["LightGBM", "GNN"]
+    assert got["gate"]["signal_days"] == 60
+    assert got["completeness"] == {
+        "ExtraTrees": "constant_score_days",
+        "TabM": "missing_dates",
+    }
+
+    et = got["gate"]["models"]["ExtraTrees"]
+    assert et["passed_all_gates"] is False
+    assert et["in_roster"] is False
+    assert et["first_failed_gate"] == "completeness"
+    assert et["failed_gates"] == ["completeness"]
+    assert et["completeness"]["passed"] is False
+    assert et["completeness"]["reason"] == "constant_score_days"
+    assert et["completeness"]["expected_dates"] == 60
+    assert et["completeness"]["observed_dates"] == 59
+    assert et["completeness"]["missing_dates_count"] == 0
+    assert et["completeness"]["missing_dates_by_fold"] == {}
+    assert et["completeness"]["constant_score_days_count"] == 1
+    assert et["completeness"]["constant_score_dates_by_fold"] == {"w1": [const_day]}
+    assert et["completeness"]["low_coverage_days_count"] == 0
+    assert et["signal"]["in_rw_family"] is False
+
+    tm = got["gate"]["models"]["TabM"]
+    assert tm["completeness"]["reason"] == "missing_dates"
+    assert tm["completeness"]["missing_dates_count"] == 1
+    assert tm["completeness"]["missing_dates_by_fold"] == {"w1": [miss_day]}
+    assert tm["completeness"]["constant_score_days_count"] == 0
+    assert tm["completeness"]["constant_score_dates_by_fold"] == {}
+
+    # Healthy models are bit-identical.
+    for m in ("LightGBM", "GNN"):
+        assert got["gate"]["models"][m] == base_clean["gate"]["models"][m]
+    assert got["rule"]["completeness"]["constant_score_day_as_missing"] is True
+    json.dumps(got, allow_nan=False)
+
+
+def test_constant_score_day_combined_cases_rule4_and_incumbent_health():
+    """Card #981 Part B edge cases:
+    - Combined missing_dates + constant_score_days + low_pool_coverage reports all three cleanly.
+    - Partial NaN + all remaining finite scores equal -> still caught as constant_score_days.
+    - Whole-fold constant scores -> missing_folds includes that fold, reason='constant_score_days'.
+    - All evaluated candidates constant-score on the same declared date -> Rule 4 raises CohortDatesIncompleteError.
+    - Incumbent member with constant-score day surfaces in incumbent_health completeness_failures.
+    """
+    models = ("LightGBM", "ExtraTrees", "TabM", "GNN")
+    oof, att, pool, exp_dates, dates = _make_cohort(
+        models=models, folds=3, days_per_fold=10, symbols=[f"{2000 + i}" for i in range(40)]
+    )
+
+    # ExtraTrees: missing day 2 (w0) + constant-score day 12 (w1) + low-coverage day 22 (w2).
+    oof_e = oof.filter(~((pl.col("model_name") == "ExtraTrees") & (pl.col("prediction_date") == dates[2])))
+    oof_e = oof_e.filter(
+        ~((pl.col("model_name") == "ExtraTrees") & (pl.col("prediction_date") == dates[22]) & pl.col("symbol").is_in(["2000", "2001", "2002", "2003"]))
+    )
+    oof_e = oof_e.with_columns(
+        pl.when((pl.col("model_name") == "ExtraTrees") & (pl.col("prediction_date") == dates[12]))
+        .then(pl.lit(0.25))
+        .otherwise(pl.col("raw_score"))
+        .alias("raw_score")
+    )
+    # TabM: partial NaN (2 stocks) + remaining 38 finite stocks all identical (0.0) on dates[5].
+    oof_e = oof_e.with_columns(
+        pl.when((pl.col("model_name") == "TabM") & (pl.col("prediction_date") == dates[5]))
+        .then(
+            pl.when(pl.col("symbol").is_in(["2000", "2001"])).then(pl.lit(float("nan"))).otherwise(pl.lit(0.0))
+        )
+        .otherwise(pl.col("raw_score"))
+        .alias("raw_score")
+    )
+    # GNN: whole fold w2 has constant score 0.77.
+    oof_e = oof_e.with_columns(
+        pl.when((pl.col("model_name") == "GNN") & (pl.col("fold_id") == "w2"))
+        .then(pl.lit(0.77))
+        .otherwise(pl.col("raw_score"))
+        .alias("raw_score")
+    )
+
+    comp, _ = sel.evaluate_completeness(
+        oof=oof_e,
+        pool_by_date=pool,
+        candidates=models,
+        folds=["w0", "w1", "w2"],
+        expected_fold_dates=exp_dates,
+    )
+    assert comp["LightGBM"]["passed"] is True
+    assert comp["ExtraTrees"]["passed"] is False
+    assert comp["ExtraTrees"]["reason"] == "missing_dates+constant_score_days+low_pool_coverage"
+    assert comp["ExtraTrees"]["observed_dates"] == 28
+    assert comp["ExtraTrees"]["missing_dates_count"] == 1
+    assert comp["ExtraTrees"]["missing_dates_by_fold"] == {"w0": [dates[2]]}
+    assert comp["ExtraTrees"]["constant_score_days_count"] == 1
+    assert comp["ExtraTrees"]["constant_score_dates_by_fold"] == {"w1": [dates[12]]}
+    assert comp["ExtraTrees"]["low_coverage_days_count"] == 1
+
+    assert comp["TabM"]["passed"] is False
+    assert comp["TabM"]["reason"] == "constant_score_days"
+    assert comp["TabM"]["constant_score_days_count"] == 1
+    assert comp["TabM"]["non_finite_rows"] == 2
+
+    assert comp["GNN"]["passed"] is False
+    assert comp["GNN"]["reason"] == "constant_score_days"
+    assert comp["GNN"]["missing_folds"] == ["w2"]
+    assert comp["GNN"]["missing_dates_count"] == 0
+    assert comp["GNN"]["constant_score_days_count"] == 10
+
+    # Rule 4: ALL candidates constant-score on dates[7] -> raises CohortDatesIncompleteError.
+    oof_all_const = oof.with_columns(
+        pl.when(pl.col("prediction_date") == dates[7]).then(pl.lit(0.5)).otherwise(pl.col("raw_score")).alias("raw_score")
+    )
+    with pytest.raises(sel.CohortDatesIncompleteError) as exc_info:
+        sel.evaluate_completeness(
+            oof=oof_all_const,
+            pool_by_date=pool,
+            candidates=models,
+            folds=["w0", "w1", "w2"],
+            expected_fold_dates=exp_dates,
+        )
+    assert exc_info.value.missing_by_fold == {"w0": [dates[7]]}
+
+    # Incumbent health surfaces constant_score_days_count & reason.
+    serving = {"ensemble_artifact_id": "ens-981", "model_order": ["LightGBM", "ExtraTrees"]}
+    receipt = sel.select_roster(
+        oof=oof_e,
+        pool_by_date=pool,
+        attestations=att,
+        candidates=models,
+        round_trip_cost=0.00585,
+        seed=981,
+        serving=serving,
+        expected_fold_dates=exp_dates,
+    )
+    cf = sel.incumbent_completeness_failures_from_selection(receipt)
+    assert len(cf) == 1
+    assert cf[0]["model_name"] == "ExtraTrees"
+    assert cf[0]["reason"] == "missing_dates+constant_score_days+low_pool_coverage"
+    assert cf[0]["constant_score_days_count"] == 1
+    assert cf[0]["missing_dates_count"] == 1

@@ -171,3 +171,116 @@ export async function* projectS12ReplayChunk(db: D1Database, rows: ReplayRow[], 
   }
   if (batch.length) yield await execute()
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL constants & builders (additive; D1 unchanged) ──
+
+export function buildArchivedS12ReplayManifestsPgSql(hasExpectedRelease = false): string {
+  const expectedClause = hasExpectedRelease ? 'AND a.artifact_id = $5' : ''
+  const startParam = hasExpectedRelease ? '$6' : '$5'
+  const endParam = hasExpectedRelease ? '$7' : '$6'
+  return `
+SELECT a.artifact_id, a.domain, a.r2_key, a.checksum, a.row_count, a.byte_size,
+       a.schema_version, a.metadata_json
+  FROM ops.run_artifacts a
+  LEFT JOIN LATERAL (
+    SELECT CASE
+             WHEN sv_compat.json_valid(a.metadata_json) THEN a.metadata_json::jsonb
+           END AS doc
+  ) AS m ON TRUE
+ WHERE a.domain = $1
+   AND a.schema_version = $2
+   AND a.retention_class = 'ten_year_cold_archive'
+   AND a.status = 'ready'
+   AND a.payload_deleted_at IS NULL
+   AND a.artifact_id > $3
+   AND sv_compat.sqlite_datetime(a.created_at) <= sv_compat.sqlite_datetime($4)
+   ${expectedClause}
+   AND COALESCE(m.doc ->> 'coverage_end', '9999-12-31') >= ${startParam}
+   AND COALESCE(m.doc ->> 'coverage_start', '0000-01-01') <= ${endParam}
+ ORDER BY a.artifact_id ASC
+ LIMIT 100
+`.trim()
+}
+
+export const ARCHIVED_S12_REPLAY_COMPACT_BATCH_PG_SQL = `
+SELECT b.artifact_id, b.source_checksum, b.row_count, b.rows_checksum,
+       b.projection_artifact_id, b.projection_key, b.projection_checksum,
+       b.projection_bytes, b.cost_bps,
+       r.checksum AS release_checksum, r.dataset_id, r.row_count AS released_rows
+  FROM learning.s12_replay_cold_batches_v1 b
+  LEFT JOIN learning.learning_retention_releases_v1 r ON r.artifact_id = b.artifact_id
+ WHERE b.artifact_id = $1
+`.trim()
+
+export const ARCHIVED_S12_REPLAY_COLD_IDENTITIES_PG_SQL = `
+SELECT id, symbol, signal_date, trade_date, setup_id, row_checksum
+  FROM learning.s12_replay_cold_identities_v1
+ WHERE artifact_id = $1
+`.trim()
+
+export const ARCHIVED_S12_REPLAY_HOT_CONFLICT_PG_SQL = `
+SELECT (j.value ->> 'id')::BIGINT AS archived_id
+  FROM jsonb_array_elements($1::text::jsonb) AS j(value)
+ WHERE EXISTS (
+   SELECT 1
+     FROM learning.s12_replay_trade_outcomes t
+    WHERE t.id = (j.value ->> 'id')::BIGINT
+       OR (
+         t.symbol = (j.value ->> 'symbol')
+         AND t.setup_id = (j.value ->> 'setup_id')
+         AND (
+           t.trade_date = (j.value ->> 'trade_date')
+           OR t.signal_date = (j.value ->> 'signal_date')
+         )
+       )
+ )
+`.trim()
+
+export const ARCHIVED_S12_REPLAY_RELEASE_PROOF_PG_SQL = `
+SELECT checksum, dataset_id, row_count
+  FROM learning.learning_retention_releases_v1
+ WHERE artifact_id = $1
+`.trim()
+
+export const ARCHIVED_S12_REPLAY_LEGACY_AUDIT_PG_SQL = `
+SELECT MAX(i.completed_at) AS release_verified_at
+  FROM ops.data_retention_run_items i
+  LEFT JOIN LATERAL (
+    SELECT CASE
+             WHEN sv_compat.json_valid(i.evidence_json) THEN i.evidence_json::jsonb
+           END AS doc
+  ) AS e ON TRUE
+ WHERE i.status = 'success'
+   AND i.deleted_rows = $1
+   AND (e.doc ->> 'artifact_id') = $2
+   AND (e.doc ->> 'checksum') = $3
+`.trim()
+
+const REPLAY_PROJECTED_PG_COLUMN_CASTS: Readonly<Record<string, string>> = {
+  id: "::BIGINT",
+  entry_ms: "::BIGINT",
+  entry_price: "::DOUBLE PRECISION",
+  stop_price: "::DOUBLE PRECISION",
+  pnl_pct: "::DOUBLE PRECISION",
+  max_favorable_pct: "::DOUBLE PRECISION",
+  max_adverse_pct: "::DOUBLE PRECISION",
+  sample_eligible: "::INTEGER",
+}
+
+export const PROJECT_S12_REPLAY_CHUNK_CTE_PG_SQL =
+  `WITH retained_replay AS (SELECT ${COLUMNS.map((c) => {
+    const cast = REPLAY_PROJECTED_PG_COLUMN_CASTS[c] ?? ''
+    return `(j.value ->> '${c}')${cast} AS ${c}`
+  }).join(', ')} FROM jsonb_array_elements($1::text::jsonb) AS j(value))`
+
+export function buildProjectS12ReplayChunkPgSql(consumerPgSql: string): string {
+  if (!consumerPgSql.includes('s12_replay_trade_outcomes')) {
+    throw new Error('retention_replay_projection_invalid')
+  }
+  // Shift $N -> $(N+1) so $1 binds the JSON batch array for `retained_replay`.
+  const shifted = consumerPgSql
+    .replace(/\$(\d+)/g, (_m, n) => `$${Number(n) + 1}`)
+    .replaceAll('learning.s12_replay_trade_outcomes', 'retained_replay')
+    .replaceAll('s12_replay_trade_outcomes', 'retained_replay')
+  return `${PROJECT_S12_REPLAY_CHUNK_CTE_PG_SQL} ${shifted}`
+}

@@ -799,3 +799,277 @@ export async function inspectExpectedReturnLifecycleHealth(
     latest_candidates: latestCandidates,
   }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL & cross-batch locks (additive; D1 unchanged) ──
+//
+// Cross-batch shared 64-bit advisory locks (aligned byte-for-byte with PR #905, PR #930, PR #937):
+// 1. `learning:model_champion_pointer:<model_name>`:
+//    Shared across ALL `model_artifact_registry` / `model_champion_pointers` / `model_champion_history` writers:
+//      - worker/src/lib/expectedReturnServingRegistry.ts (954-b6 — this file: 7 commit writes)
+//      - ml-controller/services/model_artifact_registry.py (954 Batch 1 / PR #905)
+//      - worker/src/lib/opbNavPublication.ts (954 Batch 1 / PR #905)
+//      - worker/src/lib/opbNavRetirement.ts (954 Batch 1 / PR #905)
+//      - ml-controller/services/expected_return_candidate_forward_evaluator.py (954-b2 / PR #930)
+// 2. `learning:paired_nav_daily_journal:<pair_id>`:
+//    Shared with `pairedNavJournalFrontier.ts` (954-b3 / PR #937), `paired_nav_journal_frontier.py` (954-b6),
+//    `paired_nav_journal.py` (954-ng / PR #935), and `learning_write_outbox.py` (954-b4) when running the
+//    journal frontier CAS guard inside `commitExpectedReturnChampion`.
+//
+// Callers execute inside the PG transaction BEFORE mutating champion pointers/registry/history:
+//   1. EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL (bound to `input.owner`)
+//   3. EXPECTED_RETURN_SERVING_LOCK_JOURNAL_PG_SQL (per guarded `pair_id` in ascending order)
+//   4. EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL & EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL
+//   5. Guard statements + 7 commit writes
+
+const EXPECTED_RETURN_PG_NOW_UTC_EXPR =
+  "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+
+export const EXPECTED_RETURN_SERVING_LOCK_JOURNAL_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+
+export const EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL = `
+SELECT artifact_id
+  FROM learning.model_artifact_registry
+ WHERE model_name = $1
+   AND (state = 'production' OR artifact_id = $2)
+ ORDER BY artifact_id ASC
+ FOR UPDATE
+`.trim()
+
+export const EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL = `
+SELECT event_id
+  FROM learning.model_champion_history
+ WHERE model_name = $1
+   AND retired_at IS NULL
+ ORDER BY event_id ASC
+ FOR UPDATE
+`.trim()
+
+export const EXPECTED_RETURN_OWNER_STATES_PG_SQL = `
+SELECT owner, owner_state, champion_artifact_id, reason_code, updated_at
+  FROM learning.expected_return_owner_state_v2
+ WHERE owner IN ('l4_alpha_ev', 'allocator_ev_fusion')
+`.trim()
+
+export const EXPECTED_RETURN_POINTER_PROJECTIONS_PG_SQL = `
+SELECT p.model_name,
+       p.champion_version,
+       p.champion_artifact_id,
+       p.updated_at AS pointer_updated_at,
+       r.state AS registry_state,
+       r.model_name AS registry_model_name,
+       r.version AS registry_version,
+       x.model_name AS payload_model_name,
+       x.model_version AS payload_model_version,
+       x.artifact_json,
+       x.payload_checksum,
+       x.serving_mode
+  FROM learning.model_champion_pointers p
+  LEFT JOIN learning.model_artifact_registry r
+    ON r.artifact_id = p.champion_artifact_id
+  LEFT JOIN learning.expected_return_artifact_payloads x
+    ON x.artifact_id = p.champion_artifact_id
+ WHERE p.model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')
+`.trim()
+
+export const EXPECTED_RETURN_POINTER_ARTIFACT_ID_PG_SQL = `
+SELECT champion_artifact_id
+  FROM learning.model_champion_pointers
+ WHERE model_name = $1
+`.trim()
+
+export const EXPECTED_RETURN_COMMIT_RECEIPT_PG_SQL = `
+SELECT p.champion_artifact_id, p.champion_version, p.rollback_version, p.promotion_evidence_json,
+       r.state, r.model_name AS registry_owner, r.version AS registry_version,
+       r.checksum AS registry_checksum, r.artifact_path AS registry_path,
+       x.model_name AS payload_owner, x.model_version AS payload_version,
+       x.serving_mode, x.artifact_json, x.payload_checksum, x.source_artifact_checksum, x.source_artifact_path,
+       s.owner_state, s.champion_artifact_id AS state_artifact_id,
+       h.evidence_json AS history_evidence, h.version AS history_version,
+       (SELECT COUNT(*)
+          FROM learning.model_champion_history active
+         WHERE active.model_name = p.model_name AND active.retired_at IS NULL) AS active_history_count
+  FROM learning.model_champion_pointers p
+  JOIN learning.model_artifact_registry r ON r.artifact_id = p.champion_artifact_id
+  JOIN learning.expected_return_artifact_payloads x ON x.artifact_id = p.champion_artifact_id
+  JOIN learning.expected_return_owner_state_v2 s ON s.owner = p.model_name
+  JOIN learning.model_champion_history h
+    ON h.model_name = p.model_name
+   AND h.artifact_id = p.champion_artifact_id
+   AND h.retired_at IS NULL
+ WHERE p.model_name = $1
+`.trim()
+
+export const EXPECTED_RETURN_VERIFY_CANDIDATE_PG_SQL = `
+SELECT artifact_id, model_name, version, state, artifact_path, checksum,
+       offline_gate_decision, offline_gate_failed_gates, live_evidence_json
+  FROM learning.model_artifact_registry
+ WHERE artifact_id = $1 AND model_name = $2 AND version = $3
+ LIMIT 1
+`.trim()
+
+export const EXPECTED_RETURN_PREVIOUS_POINTER_PG_SQL = `
+SELECT champion_version, champion_artifact_id, rollback_version
+  FROM learning.model_champion_pointers
+ WHERE model_name = $1
+`.trim()
+
+export const EXPECTED_RETURN_UPSERT_PAYLOAD_PG_SQL = `
+INSERT INTO learning.expected_return_artifact_payloads (
+  artifact_id, model_name, model_version, serving_mode,
+  artifact_json, payload_checksum, source_artifact_path,
+  source_artifact_checksum, source_cohort_id, updated_at
+) VALUES ($1, $2, $3, 'alpha', $4, $5, $6, $7, $8, ${EXPECTED_RETURN_PG_NOW_UTC_EXPR})
+ON CONFLICT (artifact_id) DO UPDATE SET
+  artifact_json = EXCLUDED.artifact_json,
+  payload_checksum = EXCLUDED.payload_checksum,
+  source_artifact_path = EXCLUDED.source_artifact_path,
+  source_artifact_checksum = EXCLUDED.source_artifact_checksum,
+  source_cohort_id = EXCLUDED.source_cohort_id,
+  serving_mode = 'alpha',
+  updated_at = ${EXPECTED_RETURN_PG_NOW_UTC_EXPR}
+`.trim()
+
+export const EXPECTED_RETURN_ARCHIVE_PRIOR_REGISTRY_PG_SQL = `
+UPDATE learning.model_artifact_registry
+   SET state = 'archived',
+       promotion_decision = 'replaced_by_expected_return_champion',
+       updated_at = ${EXPECTED_RETURN_PG_NOW_UTC_EXPR}
+ WHERE model_name = $1
+   AND state = 'production'
+   AND artifact_id <> $2
+`.trim()
+
+export const EXPECTED_RETURN_PROMOTE_REGISTRY_PG_SQL = `
+UPDATE learning.model_artifact_registry
+   SET state = 'production',
+       promotion_decision = 'expected_return_owner_promoted',
+       approval_state = 'not_required',
+       live_gate_status = 'promoted',
+       updated_at = ${EXPECTED_RETURN_PG_NOW_UTC_EXPR}
+ WHERE artifact_id = $1
+`.trim()
+
+export const EXPECTED_RETURN_UPSERT_CHAMPION_POINTER_PG_SQL = `
+INSERT INTO learning.model_champion_pointers (
+  model_name, champion_version, champion_artifact_id,
+  rollback_version, rollback_artifact_id, promoted_at,
+  promotion_reason, promotion_evidence_json, updated_at
+) VALUES ($1, $2, $3, $4, $5, ${EXPECTED_RETURN_PG_NOW_UTC_EXPR}, $6, $7, ${EXPECTED_RETURN_PG_NOW_UTC_EXPR})
+ON CONFLICT (model_name) DO UPDATE SET
+  champion_version = EXCLUDED.champion_version,
+  champion_artifact_id = EXCLUDED.champion_artifact_id,
+  rollback_version = EXCLUDED.rollback_version,
+  rollback_artifact_id = EXCLUDED.rollback_artifact_id,
+  promoted_at = ${EXPECTED_RETURN_PG_NOW_UTC_EXPR},
+  promotion_reason = EXCLUDED.promotion_reason,
+  promotion_evidence_json = EXCLUDED.promotion_evidence_json,
+  updated_at = ${EXPECTED_RETURN_PG_NOW_UTC_EXPR}
+`.trim()
+
+export const EXPECTED_RETURN_UPSERT_OWNER_STATE_PG_SQL = `
+INSERT INTO learning.expected_return_owner_state_v2 (
+  owner, owner_state, champion_artifact_id, reason_code,
+  contract_manifest_version, updated_at
+) VALUES (
+  $1, 'learned_champion', $2, 'learned_champion_pointer_active',
+  'expected-return-contract-manifest-v1', ${EXPECTED_RETURN_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (owner) DO UPDATE SET
+  owner_state = 'learned_champion',
+  champion_artifact_id = EXCLUDED.champion_artifact_id,
+  reason_code = EXCLUDED.reason_code,
+  contract_manifest_version = EXCLUDED.contract_manifest_version,
+  updated_at = ${EXPECTED_RETURN_PG_NOW_UTC_EXPR}
+`.trim()
+
+export const EXPECTED_RETURN_RETIRE_OPEN_HISTORY_PG_SQL = `
+UPDATE learning.model_champion_history
+   SET retired_at = ${EXPECTED_RETURN_PG_NOW_UTC_EXPR}
+ WHERE model_name = $1
+   AND retired_at IS NULL
+`.trim()
+
+export const EXPECTED_RETURN_INSERT_HISTORY_PG_SQL = `
+INSERT INTO learning.model_champion_history (
+  event_id, model_name, version, artifact_id, effective_at,
+  retired_at, source, evidence_grade, evidence_json
+) VALUES (
+  $1, $2, $3, $4, ${EXPECTED_RETURN_PG_NOW_UTC_EXPR}, NULL,
+  'model_champion_history', 'exact', $5
+)
+ON CONFLICT DO NOTHING
+`.trim()
+
+export const EXPECTED_RETURN_LIFECYCLE_CANDIDATES_PG_SQL = `
+SELECT artifact_id, model_name, version, state, offline_gate_decision,
+       offline_gate_failed_gates, source_run_date, updated_at
+  FROM learning.model_artifact_registry
+ WHERE model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')
+   AND candidate_type IN ('l4_alpha_ev_refresh', 'allocator_ev_fusion_refresh')
+ ORDER BY source_run_date DESC NULLS LAST, updated_at DESC, version DESC, artifact_id DESC
+`.trim()
+
+export const EXPECTED_RETURN_OOF_BASE_MAX_DATES_PG_SQL = `
+SELECT current.artifact_kind,
+       current.max_date
+  FROM learning.active8_oof_materialized_artifacts current
+  JOIN learning.active8_oof_cohorts cohort
+    ON cohort.cohort_id = current.cohort_id
+   AND cohort.status = 'ready'
+ WHERE current.cohort_id = (
+   SELECT candidate.cohort_id
+     FROM learning.active8_oof_materialized_artifacts candidate
+     JOIN learning.active8_oof_cohorts candidate_cohort
+       ON candidate_cohort.cohort_id = candidate.cohort_id
+      AND candidate_cohort.status = 'ready'
+    WHERE candidate.artifact_kind = current.artifact_kind
+    ORDER BY candidate.max_date DESC NULLS LAST, candidate.updated_at DESC, candidate.cohort_id DESC
+    LIMIT 1
+ )
+`.trim()
+
+export const EXPECTED_RETURN_OOF_SHADOW_COVERAGE_PG_SQL = `
+SELECT current.artifact_kind, current.max_date, current.date_eligibility_json
+  FROM learning.active8_oof_forward_extension_coverage current
+  JOIN learning.active8_oof_cohorts cohort
+    ON cohort.cohort_id = current.cohort_id
+   AND cohort.status = 'ready'
+ WHERE current.coverage_status = 'verified'
+   AND current.promotion_eligible = 0
+   AND current.training_dispatched = 0
+   AND current.policy_version = 'verified-frozen-forward-monitoring-v2'
+   AND current.knowledge_cutoff_date <= sv_compat.sqlite_date($1)
+   AND current.cohort_id = (
+     SELECT candidate.cohort_id
+       FROM learning.active8_oof_materialized_artifacts candidate
+       JOIN learning.active8_oof_cohorts candidate_cohort
+         ON candidate_cohort.cohort_id = candidate.cohort_id
+        AND candidate_cohort.status = 'ready'
+      WHERE candidate.artifact_kind = current.artifact_kind
+      ORDER BY candidate.max_date DESC NULLS LAST, candidate.updated_at DESC, candidate.cohort_id DESC
+      LIMIT 1
+   )
+ ORDER BY current.artifact_kind ASC, current.max_date DESC, current.updated_at DESC,
+          current.cohort_id ASC, current.extension_manifest_checksum ASC
+`.trim()
+
+export const EXPECTED_RETURN_RECENT_MARKET_SESSIONS_PG_SQL = `
+SELECT session_date
+  FROM (
+    SELECT DISTINCT sv_compat.sqlite_date(date) AS session_date
+      FROM market.canonical_market_daily
+     WHERE stock_id = '0050'
+       AND source = 'finlab.price'
+       AND sv_compat.sqlite_date(date) <= sv_compat.sqlite_date($1)
+     ORDER BY session_date DESC
+     LIMIT 7
+  ) AS sub
+ ORDER BY session_date ASC
+`.trim()

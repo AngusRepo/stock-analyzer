@@ -969,3 +969,285 @@ export async function runS12TwCalibrationFromEvidence(db: D1Database, options: {
     written,
   }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL, schema verifier & locks (additive; D1 unchanged) ──
+//
+// `commitS12TwCalibrationAtomically` deletes/supersedes/upserts `learning.s12_tw_calibration_artifacts`
+// and upserts `learning.s12_tw_calibration_runs` in one transaction. Under PG READ COMMITTED, callers
+// execute inside the transaction BEFORE mutating calibration artifacts/runs:
+//   1. S12_TW_CALIBRATION_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. S12_TW_CALIBRATION_LOCK_PG_SQL (`learning:s12_tw_calibration`)
+//   3. S12_TW_CALIBRATION_ROW_LOCK_RUN_PG_SQL (if replaceExistingRunArtifacts)
+//   4. S12_TW_CALIBRATION_ROW_LOCK_SUPERSEDE_PG_SQL (for each approved scope before supersede UPDATE)
+//   5. DELETE / UPDATE / INSERT statements
+//
+// Zero runtime DDL on PG: `ensureS12TwCalibrationTablesPg` verifies required tables and index exist
+// via `pg_catalog` instead of executing `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`.
+
+const S12_TW_CALIBRATION_PG_NOW_UTC_EXPR =
+  "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const S12_TW_CALIBRATION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const S12_TW_CALIBRATION_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))"
+
+export const S12_TW_CALIBRATION_ROW_LOCK_RUN_PG_SQL = `
+SELECT artifact_id
+  FROM learning.s12_tw_calibration_artifacts
+ WHERE run_id = $1
+ ORDER BY artifact_id ASC
+ FOR UPDATE
+`.trim()
+
+export const S12_TW_CALIBRATION_ROW_LOCK_SUPERSEDE_PG_SQL = `
+SELECT artifact_id
+  FROM learning.s12_tw_calibration_artifacts
+ WHERE status = 'approved'
+   AND superseded_at IS NULL
+   AND market_segment = $1
+   AND entry_cohort = $2
+   AND COALESCE(alpha_bucket, '') = COALESCE($3, '')
+   AND COALESCE(entry_time_bucket, '') = COALESCE($4, '')
+ ORDER BY artifact_id ASC
+ FOR UPDATE
+`.trim()
+
+export const S12_TW_CALIBRATION_REQUIRED_PG_TABLES = [
+  's12_tw_calibration_runs',
+  's12_tw_calibration_artifacts',
+] as const
+
+export const S12_TW_CALIBRATION_REQUIRED_PG_INDEXES = [
+  'idx_s12_tw_calibration_active',
+] as const
+
+export const S12_TW_CALIBRATION_VERIFY_PG_SCHEMA_SQL = `
+SELECT c.relname AS object_name, c.relkind::TEXT AS object_kind
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'learning'
+   AND (
+     (c.relkind = 'r' AND c.relname IN ('s12_tw_calibration_runs', 's12_tw_calibration_artifacts'))
+     OR (c.relkind = 'i' AND c.relname IN ('idx_s12_tw_calibration_active'))
+   )
+ ORDER BY c.relname ASC
+`.trim()
+
+export async function ensureS12TwCalibrationTablesPg(
+  queryPg: (sql: string, params?: unknown[]) => Promise<Array<{ object_name: string; object_kind: string }>>,
+): Promise<void> {
+  const rows = await queryPg(S12_TW_CALIBRATION_VERIFY_PG_SCHEMA_SQL, [])
+  const tables = new Set(rows.filter((r) => r.object_kind === 'r').map((r) => r.object_name))
+  const indexes = new Set(rows.filter((r) => r.object_kind === 'i').map((r) => r.object_name))
+  const missingTables = S12_TW_CALIBRATION_REQUIRED_PG_TABLES.filter((t) => !tables.has(t))
+  const missingIndexes = S12_TW_CALIBRATION_REQUIRED_PG_INDEXES.filter((ix) => !indexes.has(ix))
+  if (missingTables.length || missingIndexes.length) {
+    throw new Error(
+      `s12_tw_calibration_pg_schema_missing:tables=${missingTables.join(',')}:indexes=${missingIndexes.join(',')}`,
+    )
+  }
+}
+
+export function buildListApprovedS12TwCalibrationArtifactsPgSql(includeSuperseded = false): string {
+  const activeClause = includeSuperseded ? '' : 'AND superseded_at IS NULL'
+  return `
+SELECT artifact_id, run_id, status, cadence, market_segment, entry_cohort, alpha_bucket, entry_time_bucket,
+       policy_json, exit_json, validation_start, validation_end, sample_count, date_count,
+       metrics_json, created_at, approved_at
+  FROM learning.s12_tw_calibration_artifacts
+ WHERE status = 'approved'
+   ${activeClause}
+ ORDER BY approved_at DESC NULLS LAST, created_at DESC,
+          market_segment ASC, alpha_bucket ASC NULLS FIRST,
+          entry_time_bucket ASC NULLS FIRST, legacy_rowid ASC
+ LIMIT 500
+`.trim()
+}
+
+export const S12_TW_CALIBRATION_HISTORY_GUARD_PG_SQL = `
+SELECT COUNT(*) AS row_count,
+       COALESCE(SUM(id), 0)::BIGINT AS id_sum,
+       COALESCE(MAX(id), 0) AS max_id
+  FROM learning.s12_replay_trade_outcomes
+ WHERE trade_date >= $1
+   AND trade_date <= $2
+`.trim()
+
+export const S12_TW_CALIBRATION_HISTORY_ROWS_PG_SQL = `
+SELECT o.id, o.symbol, o.signal_date, o.setup_id, o.trade_date, o.assessment_state,
+       COALESCE(NULLIF(TRIM(o.market), ''), 'UNKNOWN') AS market,
+       o.entry_ms, o.entry_price, o.stop_price, o.pnl_pct,
+       o.max_favorable_pct, o.max_adverse_pct,
+       COALESCE(
+         d.dj ->> 'assessment_detail',
+         d.dj ->> 'assessmentDetail',
+         ''
+       ) AS assessment_detail,
+       d.dj ->> 'assessment_state' AS detail_assessment_state,
+       d.dj ->> 'market_segment' AS market_segment,
+       d.dj ->> 'alpha_bucket' AS alpha_bucket,
+       l.state AS lifecycle_state,
+       CASE WHEN sv_compat.sqlite_datetime(l.updated_at) >= sv_compat.sqlite_datetime($1) THEN 1 ELSE 0 END AS lifecycle_recent,
+       CASE WHEN sv_compat.sqlite_datetime(l.updated_at) < sv_compat.sqlite_datetime($2) THEN 1 ELSE 0 END AS lifecycle_stale,
+       CASE WHEN l.state IN ('replay_complete', 'replay_pending_maturity')
+             AND sv_compat.sqlite_datetime(l.updated_at) <= sv_compat.sqlite_datetime($3) THEN 1 ELSE 0 END AS terminal_at_snapshot
+  FROM learning.s12_replay_trade_outcomes o
+  LEFT JOIN learning.allocator_ev_daily_lifecycle l ON l.business_date = o.signal_date
+  LEFT JOIN LATERAL (
+    SELECT CASE WHEN sv_compat.json_valid(o.detail_json) THEN o.detail_json::jsonb END AS dj
+  ) AS d ON TRUE
+ WHERE o.trade_date >= $4
+   AND o.trade_date <= $5
+   AND o.sample_eligible = 1
+   AND o.pnl_pct IS NOT NULL
+   AND (d.dj #>> '{replay_diagnostics,replay_engine_signature}') = $6
+   AND (d.dj #>> '{replay_diagnostics,replay_cohort_signature}') IS NOT NULL
+`.trim()
+
+export const S12_TW_CALIBRATION_LIFECYCLE_CENSORING_PG_SQL = `
+SELECT o.signal_date,
+       SUM(CASE WHEN l.state = 'replay_complete' THEN 1 ELSE 0 END) AS complete_rows,
+       COUNT(DISTINCT CASE WHEN l.state = 'replay_complete' THEN o.signal_date END) AS complete_dates,
+       SUM(CASE WHEN l.state = 'replay_pending_maturity' THEN 1 ELSE 0 END) AS pending_rows,
+       COUNT(DISTINCT CASE WHEN l.state = 'replay_pending_maturity' THEN o.signal_date END) AS pending_dates,
+       SUM(CASE WHEN l.state = 'replay_enqueued'
+                 AND sv_compat.sqlite_datetime(l.updated_at) >= sv_compat.sqlite_datetime($1) THEN 1 ELSE 0 END) AS recent_enqueued_rows,
+       STRING_AGG(DISTINCT CASE WHEN l.state = 'replay_enqueued'
+                 AND sv_compat.sqlite_datetime(l.updated_at) >= sv_compat.sqlite_datetime($2) THEN o.signal_date END, ',') AS recent_enqueued_dates,
+       SUM(CASE WHEN l.state = 'replay_enqueued'
+                 AND sv_compat.sqlite_datetime(l.updated_at) < sv_compat.sqlite_datetime($3) THEN 1 ELSE 0 END) AS stale_enqueued_rows,
+       STRING_AGG(DISTINCT CASE WHEN l.state = 'replay_enqueued'
+                 AND sv_compat.sqlite_datetime(l.updated_at) < sv_compat.sqlite_datetime($4) THEN o.signal_date END, ',') AS stale_enqueued_dates,
+       SUM(CASE WHEN l.state IS NULL OR l.state NOT IN (
+                 'replay_complete', 'replay_pending_maturity', 'replay_enqueued'
+               ) THEN 1 ELSE 0 END) AS missing_or_other_rows,
+       COUNT(DISTINCT CASE WHEN l.state IS NULL OR l.state NOT IN (
+                 'replay_complete', 'replay_pending_maturity', 'replay_enqueued'
+               ) THEN o.signal_date END) AS missing_or_other_dates
+  FROM learning.s12_replay_trade_outcomes o
+  LEFT JOIN learning.allocator_ev_daily_lifecycle l ON l.business_date = o.signal_date
+  LEFT JOIN LATERAL (
+    SELECT CASE WHEN sv_compat.json_valid(o.detail_json) THEN o.detail_json::jsonb END AS dj
+  ) AS d ON TRUE
+ WHERE o.trade_date >= $5
+   AND o.trade_date <= $6
+   AND o.sample_eligible = 1
+   AND o.pnl_pct IS NOT NULL
+   AND (d.dj #>> '{replay_diagnostics,replay_engine_signature}') = $7
+   AND (d.dj #>> '{replay_diagnostics,replay_cohort_signature}') IS NOT NULL
+ GROUP BY o.signal_date
+`.trim()
+
+export const S12_TW_CALIBRATION_EVIDENCE_SNAPSHOT_MAX_ID_PG_SQL = `
+SELECT COALESCE(MAX(o.id), 0) AS max_id
+  FROM learning.s12_replay_trade_outcomes o
+  LEFT JOIN LATERAL (
+    SELECT CASE WHEN sv_compat.json_valid(o.detail_json) THEN o.detail_json::jsonb END AS dj
+  ) AS d ON TRUE
+ WHERE o.trade_date >= $1
+   AND o.trade_date <= $2
+   AND o.sample_eligible = 1
+   AND o.pnl_pct IS NOT NULL
+   AND (d.dj #>> '{replay_diagnostics,replay_engine_signature}') = $3
+   AND (d.dj #>> '{replay_diagnostics,replay_cohort_signature}') IS NOT NULL
+   AND EXISTS (
+     SELECT 1
+       FROM learning.allocator_ev_daily_lifecycle lifecycle
+      WHERE lifecycle.business_date = o.signal_date
+        AND lifecycle.state IN ('replay_complete', 'replay_pending_maturity')
+        AND sv_compat.sqlite_datetime(lifecycle.updated_at) <= sv_compat.sqlite_datetime($4)
+   )
+`.trim()
+
+export const S12_TW_CALIBRATION_EVIDENCE_PAGE_PG_SQL = `
+SELECT o.id, o.symbol, o.signal_date, o.setup_id, o.trade_date, o.assessment_state,
+       COALESCE(NULLIF(TRIM(o.market), ''), 'UNKNOWN') AS market,
+       o.entry_ms, o.entry_price, o.stop_price, o.pnl_pct,
+       o.max_favorable_pct, o.max_adverse_pct,
+       COALESCE(
+         d.dj ->> 'assessment_detail',
+         d.dj ->> 'assessmentDetail',
+         ''
+       ) AS assessment_detail,
+       d.dj ->> 'assessment_state' AS detail_assessment_state,
+       d.dj ->> 'market_segment' AS market_segment,
+       d.dj ->> 'alpha_bucket' AS alpha_bucket
+  FROM learning.s12_replay_trade_outcomes o
+  LEFT JOIN LATERAL (
+    SELECT CASE WHEN sv_compat.json_valid(o.detail_json) THEN o.detail_json::jsonb END AS dj
+  ) AS d ON TRUE
+ WHERE o.id > $1
+   AND o.id <= $2
+   AND o.trade_date >= $3
+   AND o.trade_date <= $4
+   AND o.sample_eligible = 1
+   AND o.pnl_pct IS NOT NULL
+   AND (d.dj #>> '{replay_diagnostics,replay_engine_signature}') = $5
+   AND (d.dj #>> '{replay_diagnostics,replay_cohort_signature}') IS NOT NULL
+   AND EXISTS (
+     SELECT 1
+       FROM learning.allocator_ev_daily_lifecycle lifecycle
+      WHERE lifecycle.business_date = o.signal_date
+        AND lifecycle.state IN ('replay_complete', 'replay_pending_maturity')
+        AND sv_compat.sqlite_datetime(lifecycle.updated_at) <= sv_compat.sqlite_datetime($6)
+   )
+ ORDER BY o.id ASC
+ LIMIT $7
+`.trim()
+
+export const S12_TW_CALIBRATION_DELETE_RUN_ARTIFACTS_PG_SQL = `
+DELETE FROM learning.s12_tw_calibration_artifacts
+ WHERE run_id = $1
+`.trim()
+
+export const S12_TW_CALIBRATION_SUPERSEDE_ARTIFACTS_PG_SQL = `
+UPDATE learning.s12_tw_calibration_artifacts
+   SET superseded_at = $1
+ WHERE status = 'approved'
+   AND superseded_at IS NULL
+   AND market_segment = $2
+   AND entry_cohort = $3
+   AND COALESCE(alpha_bucket, '') = COALESCE($4, '')
+   AND COALESCE(entry_time_bucket, '') = COALESCE($5, '')
+`.trim()
+
+export const S12_TW_CALIBRATION_UPSERT_ARTIFACT_PG_SQL = `
+INSERT INTO learning.s12_tw_calibration_artifacts (
+  artifact_id, run_id, status, cadence, market_segment, entry_cohort, alpha_bucket, entry_time_bucket,
+  policy_json, exit_json, validation_start, validation_end, sample_count, date_count,
+  metrics_json, created_at, approved_at, superseded_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NULL)
+ON CONFLICT (artifact_id) DO UPDATE SET
+  run_id = EXCLUDED.run_id,
+  status = EXCLUDED.status,
+  cadence = EXCLUDED.cadence,
+  market_segment = EXCLUDED.market_segment,
+  entry_cohort = EXCLUDED.entry_cohort,
+  alpha_bucket = EXCLUDED.alpha_bucket,
+  entry_time_bucket = EXCLUDED.entry_time_bucket,
+  policy_json = EXCLUDED.policy_json,
+  exit_json = EXCLUDED.exit_json,
+  validation_start = EXCLUDED.validation_start,
+  validation_end = EXCLUDED.validation_end,
+  sample_count = EXCLUDED.sample_count,
+  date_count = EXCLUDED.date_count,
+  metrics_json = EXCLUDED.metrics_json,
+  created_at = EXCLUDED.created_at,
+  approved_at = EXCLUDED.approved_at,
+  superseded_at = NULL
+`.trim()
+
+export const S12_TW_CALIBRATION_UPSERT_RUN_PG_SQL = `
+INSERT INTO learning.s12_tw_calibration_runs (
+  run_id, run_date, cadence, status, scopes_seen, artifacts_written, summary_json, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, ${S12_TW_CALIBRATION_PG_NOW_UTC_EXPR})
+ON CONFLICT (run_id) DO UPDATE SET
+  run_date = EXCLUDED.run_date,
+  cadence = EXCLUDED.cadence,
+  status = EXCLUDED.status,
+  scopes_seen = EXCLUDED.scopes_seen,
+  artifacts_written = EXCLUDED.artifacts_written,
+  summary_json = EXCLUDED.summary_json,
+  created_at = ${S12_TW_CALIBRATION_PG_NOW_UTC_EXPR}
+`.trim()

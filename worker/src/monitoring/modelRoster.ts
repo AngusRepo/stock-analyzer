@@ -229,3 +229,75 @@ export async function modelRosterReport(env: MonitoringEnv, nowMs: number) {
     } : null,
   }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL constants & builders (additive; D1 unchanged) ──
+
+export const MODEL_ROSTER_POINTER_PG_SQL = `
+SELECT p.artifact_id, p.cohort_id, p.promoted_at, p.promotion_reason, a.state,
+       a.knowledge_cutoff_date, a.training_run_id, a.validation_decision, a.created_at,
+       CASE
+         WHEN sv_compat.json_valid(a.payload_json)
+         THEN (a.payload_json::jsonb -> 'validation')::TEXT
+       END AS validation_json
+  FROM learning.active8_ensemble_pointer_v1 p
+  JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id
+ WHERE p.singleton_id = 1
+`.trim()
+
+export const MODEL_ROSTER_RUNS_PG_SQL = `
+SELECT training_run_id, source_run_date, updated_at
+  FROM learning.model_artifact_registry
+ WHERE candidate_type = 'oof_full_fit_release'
+   AND state IN (${REGISTRY_STATES.map((_, i) => `$${i + 1}`).join(', ')})
+   AND updated_at >= $${REGISTRY_STATES.length + 1}
+`.trim()
+
+export const MODEL_ROSTER_SELECTION_PG_SQL = `
+SELECT cohort_id, manifest_checksum, knowledge_cutoff_date, schema_version, status,
+       selected_json, evidence_json, receipt_path, receipt_checksum, created_at
+  FROM learning.${SELECTION_TABLE}
+ WHERE knowledge_cutoff_date <= $1
+ ORDER BY knowledge_cutoff_date DESC, created_at DESC, legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export function buildModelRosterChampionsPgSql(modelCount: number): string {
+  if (!Number.isInteger(modelCount) || modelCount < 1) {
+    throw new Error(`model_roster_invalid_model_count:${modelCount}`)
+  }
+  const placeholders = Array.from({ length: modelCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT model_name, champion_version, champion_artifact_id, promoted_at, promotion_reason
+  FROM learning.model_champion_pointers
+ WHERE model_name IN (${placeholders})
+`.trim()
+}
+
+export function buildModelRosterGatesPgSql(runCount: number): string {
+  if (!Number.isInteger(runCount) || runCount < 1) {
+    throw new Error(`model_roster_invalid_run_count:${runCount}`)
+  }
+  const placeholders = Array.from({ length: runCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT r.candidate_type, r.artifact_id, r.model_name, r.version, r.state,
+       r.source_run_date, r.training_run_id, r.offline_gate_decision,
+       r.offline_gate_failed_gates, r.live_gate_status, r.promotion_decision, r.updated_at,
+       CASE WHEN jsonb_typeof(e.doc #> '{gate,metrics,oos_ic}') = 'number'
+            THEN (e.doc #>> '{gate,metrics,oos_ic}')::DOUBLE PRECISION END AS oos_ic,
+       CASE WHEN jsonb_typeof(e.doc #> '{gate,metrics,min_oos_ic_mean}') = 'number'
+            THEN (e.doc #>> '{gate,metrics,min_oos_ic_mean}')::DOUBLE PRECISION END AS min_oos_ic_mean,
+       CASE WHEN jsonb_typeof(e.doc #> '{gate,metrics,weak_oos_ic_mean}') = 'number'
+            THEN (e.doc #>> '{gate,metrics,weak_oos_ic_mean}')::DOUBLE PRECISION END AS weak_oos_ic_mean,
+       CASE WHEN jsonb_typeof(e.doc #> '{gate,metrics,strong_oos_ic_mean}') = 'number'
+            THEN (e.doc #>> '{gate,metrics,strong_oos_ic_mean}')::DOUBLE PRECISION END AS strong_oos_ic_mean,
+       CASE WHEN jsonb_typeof(e.doc #> '{gate,policy,pbo,max_pbo}') = 'number'
+            THEN (e.doc #>> '{gate,policy,pbo,max_pbo}')::DOUBLE PRECISION END AS max_pbo
+  FROM learning.model_artifact_registry r
+  LEFT JOIN LATERAL (
+    SELECT CASE
+             WHEN sv_compat.json_valid(r.offline_evidence_json) THEN r.offline_evidence_json::jsonb
+           END AS doc
+  ) AS e ON TRUE
+ WHERE r.training_run_id IN (${placeholders})
+`.trim()
+}

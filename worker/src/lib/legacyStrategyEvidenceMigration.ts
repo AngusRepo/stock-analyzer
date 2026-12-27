@@ -304,3 +304,79 @@ export async function runLegacyStrategyEvidenceMigration(
     backlog_remaining: backlogRemaining,
   }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL & cross-batch locks (additive; D1 unchanged) ──
+//
+// Cross-batch shared per-date 64-bit advisory lock (aligned byte-for-byte with PR #930 & PR #937):
+//   `learning:strategy_decision_grid_repair:<date>`
+// Shared writers on `learning.strategy_decision_log`:
+//   - worker/src/lib/strategyLearning.ts (954-b2 / PR #930: decision upsert, grid repair, V5 rebuild)
+//   - worker/src/lib/strategyNeutralRelabel.ts (954-b3 / PR #937: 2 UPDATE stmts)
+//   - worker/src/lib/legacyStrategyEvidenceMigration.ts (954-b6 — this file: content-checked UPDATE)
+//
+// Callers execute inside the PG transaction BEFORE updating `learning.strategy_decision_log`:
+//   1. LEGACY_STRATEGY_EVIDENCE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. LEGACY_STRATEGY_EVIDENCE_LOCK_GRID_REPAIR_PG_SQL (bound to `date` in ascending order)
+//   3. LEGACY_STRATEGY_EVIDENCE_ROW_LOCK_DECISION_PG_SQL (`FOR UPDATE` row lock before content-checked UPDATE)
+//   4. LEGACY_STRATEGY_EVIDENCE_INSERT_CONTEXT_PG_SQL / LEGACY_STRATEGY_EVIDENCE_UPDATE_DECISION_PG_SQL
+
+export const LEGACY_STRATEGY_EVIDENCE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const LEGACY_STRATEGY_EVIDENCE_LOCK_GRID_REPAIR_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))"
+
+export const LEGACY_STRATEGY_EVIDENCE_ROW_LOCK_DECISION_PG_SQL = `
+SELECT decision_id
+  FROM learning.strategy_decision_log
+ WHERE decision_id = $1
+ FOR UPDATE
+`.trim()
+
+export const LEGACY_STRATEGY_EVIDENCE_CANDIDATES_PG_SQL = `
+WITH eligible AS MATERIALIZED (
+  SELECT d.decision_id, d.date, d.symbol, d.name, d.strategy_id, d.strategy_version,
+         d.strategy_status, d.alpha_bucket, d.matched, d.match_score, d.reason_code,
+         d.context_json, d.evidence_json, d.created_at
+    FROM learning.strategy_decision_log d
+   WHERE d.context_id IS NULL
+     AND CASE
+           WHEN sv_compat.json_valid(d.context_json)
+           THEN COALESCE(d.context_json::jsonb ->> 'schema_version', '')
+           ELSE ''
+         END NOT IN ('strategy-context-historical-matrix-projection-v1', 'strategy-context-pointer-v1')
+),
+candidate_contexts AS (
+  SELECT date, symbol
+    FROM eligible
+   WHERE date > $1 OR (date = $2 AND symbol > $3)
+   GROUP BY date, symbol
+   ORDER BY date ASC, symbol ASC
+   LIMIT $4
+)
+SELECT e.decision_id, e.date, e.symbol, e.name, e.strategy_id, e.strategy_version,
+       e.strategy_status, e.alpha_bucket, e.matched, e.match_score, e.reason_code,
+       e.context_json, e.evidence_json, e.created_at
+  FROM eligible e
+  JOIN candidate_contexts c ON c.date = e.date AND c.symbol = e.symbol
+ ORDER BY e.date ASC, e.symbol ASC, e.strategy_id ASC, e.decision_id ASC
+`.trim()
+
+export const LEGACY_STRATEGY_EVIDENCE_UPDATE_DECISION_PG_SQL = `
+UPDATE learning.strategy_decision_log
+   SET context_json = $1,
+       evidence_json = $2,
+       context_id = $3,
+       evidence_artifact_id = $4
+ WHERE decision_id = $5
+   AND context_id IS NULL
+   AND context_json = $6
+   AND evidence_json = $7
+`.trim()
+
+export const LEGACY_STRATEGY_EVIDENCE_INSERT_CONTEXT_PG_SQL = `
+INSERT INTO learning.strategy_candidate_contexts (
+  context_id, date, symbol, context_hash, raw_signals_json,
+  current_price, industry, artifact_id, r2_key, checksum, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT DO NOTHING
+`.trim()

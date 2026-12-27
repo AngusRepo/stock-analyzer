@@ -284,3 +284,132 @@ def resolve_nav_control(artifact, *, owner, contract, semantic, model_version=No
                 'expected_return_model_version', 'expected_return_trained_until')):
             return None, 'nav_control_runtime_ev_changed'
     return grant, None
+
+
+# ── Card #954 (P1 learning Batch 954-ng-2): PG-native SQL (additive; D1 unchanged) ──
+
+_OPB_NAV_CONTROL_ENSEMBLE_POINTER_COLS = (
+    "singleton_id, artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum, "
+    "promoted_at, promotion_reason, promotion_evidence_json"
+)
+
+_OPB_NAV_CONTROL_ENSEMBLE_ARTIFACT_COLS = (
+    "artifact_id, cohort_id, training_run_id, knowledge_cutoff_date, schema_version, "
+    "payload_json, payload_checksum, base_artifact_set_checksum, validation_decision, "
+    "validation_json, archive_uri, state, production_effect, created_at, updated_at"
+)
+
+# Byte-for-byte aligned with worker/src/lib/opbNavPublication.ts OPB_NAV_SERVING_EV_FENCE_PG_SQL.
+OPB_NAV_CONTROL_EV_FENCE_PG_SQL = """
+SELECT '['
+  || '[' || COALESCE((
+       SELECT string_agg(
+         '[' || COALESCE(to_json(p.model_name)::text, 'null')
+         || ',' || COALESCE(to_json(p.champion_version)::text, 'null')
+         || ',' || COALESCE(to_json(p.champion_artifact_id)::text, 'null')
+         || ',' || COALESCE(to_json(r.state)::text, 'null')
+         || ',' || COALESCE(to_json(r.checksum)::text, 'null')
+         || ',' || COALESCE(to_json(r.version)::text, 'null')
+         || ',' || COALESCE(to_json(x.artifact_json)::text, 'null')
+         || ',' || COALESCE(to_json(x.payload_checksum)::text, 'null')
+         || ',' || COALESCE(to_json(x.source_artifact_checksum)::text, 'null')
+         || ',' || COALESCE(to_json(s.owner_state)::text, 'null')
+         || ',' || COALESCE(to_json(s.champion_artifact_id)::text, 'null') || ']',
+         ',' ORDER BY p.model_name ASC
+       )
+         FROM learning.model_champion_pointers p
+         LEFT JOIN learning.model_artifact_registry r ON r.artifact_id = p.champion_artifact_id
+         LEFT JOIN learning.expected_return_artifact_payloads x ON x.artifact_id = p.champion_artifact_id
+         LEFT JOIN learning.expected_return_owner_state_v2 s ON s.owner = p.model_name
+        WHERE p.model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')
+     ), '') || ']'
+  || ','
+  || '[' || COALESCE((
+       SELECT string_agg(
+         '[' || COALESCE(to_json(model_name)::text, 'null')
+         || ',' || COALESCE(to_json(artifact_id)::text, 'null')
+         || ',' || COALESCE(to_json(model_fingerprint)::text, 'null')
+         || ',' || COALESCE(to_json(model_version)::text, 'null')
+         || ',' || COALESCE(to_json(state)::text, 'null') || ']',
+         ',' ORDER BY model_name ASC
+       )
+         FROM learning.expected_return_forward_guard_state
+        WHERE model_name = 'allocator_ev_fusion'
+     ), '') || ']'
+  || ']' AS token
+""".strip()
+
+# PG-native counterpart of CONTROL_SQL (loaded from opb_nav_serving_source.json).
+# Compact to_json() serialization matches SQLite json_object / json_group_array byte-for-byte.
+OPB_NAV_CONTROL_SNAPSHOT_PG_SQL = f"""
+SELECT p.champion_artifact_id,
+       p.champion_version,
+       p.promotion_reason,
+       p.promotion_evidence_json,
+       r.model_name,
+       r.version,
+       r.candidate_type,
+       r.state,
+       r.checksum,
+       r.offline_evidence_json,
+       r.training_run_id,
+       r.source_run_date,
+       '[' || COALESCE((
+         SELECT string_agg(
+           '{{"event_id":' || COALESCE(to_json(h.event_id)::text, 'null')
+           || ',"artifact_id":' || COALESCE(to_json(h.artifact_id)::text, 'null')
+           || ',"version":' || COALESCE(to_json(h.version)::text, 'null')
+           || ',"effective_at":' || COALESCE(to_json(h.effective_at)::text, 'null')
+           || ',"source":' || COALESCE(to_json(h.source)::text, 'null')
+           || ',"evidence_grade":' || COALESCE(to_json(h.evidence_grade)::text, 'null')
+           || ',"evidence_json":' || COALESCE(to_json(h.evidence_json)::text, 'null') || '}}',
+           ',' ORDER BY h.event_id ASC
+         )
+           FROM learning.model_champion_history h
+          WHERE h.model_name = p.model_name
+            AND h.retired_at IS NULL
+       ), '') || ']' AS history_json,
+       (
+         SELECT '{{"artifact_id":' || COALESCE(to_json(m.artifact_id)::text, 'null')
+           || ',"cohort_id":' || COALESCE(to_json(m.cohort_id)::text, 'null')
+           || ',"payload_checksum":' || COALESCE(to_json(m.payload_checksum)::text, 'null')
+           || ',"base_artifact_set_checksum":' || COALESCE(to_json(m.base_artifact_set_checksum)::text, 'null') || '}}'
+           FROM learning.active8_ensemble_pointer_v1 m
+           JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = m.artifact_id
+          WHERE m.singleton_id = 1
+            AND a.cohort_id = m.cohort_id
+            AND a.payload_checksum = m.payload_checksum
+            AND a.base_artifact_set_checksum = m.base_artifact_set_checksum
+            AND a.state = 'production'
+            AND a.production_effect = 1
+       ) AS formal_json,
+       ({OPB_NAV_CONTROL_EV_FENCE_PG_SQL}) AS current_ev_fence
+  FROM learning.model_champion_pointers p
+  LEFT JOIN learning.model_artifact_registry r ON r.artifact_id = p.champion_artifact_id
+ WHERE p.model_name = 'opb_arm_prior'
+""".strip()
+
+OPB_NAV_CONTROL_EV_MODES_PG_SQL = """
+SELECT p.model_name,
+       x.serving_mode,
+       s.owner_state
+  FROM learning.model_champion_pointers p
+  LEFT JOIN learning.expected_return_artifact_payloads x
+    ON x.artifact_id = p.champion_artifact_id
+  LEFT JOIN learning.expected_return_owner_state_v2 s
+    ON s.owner = p.model_name
+ WHERE p.model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')
+ ORDER BY p.model_name ASC
+""".strip()
+
+OPB_NAV_CONTROL_ENSEMBLE_POINTER_PG_SQL = f"""
+SELECT {_OPB_NAV_CONTROL_ENSEMBLE_POINTER_COLS}
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+""".strip()
+
+OPB_NAV_CONTROL_ENSEMBLE_ARTIFACT_PG_SQL = f"""
+SELECT {_OPB_NAV_CONTROL_ENSEMBLE_ARTIFACT_COLS}
+  FROM learning.active8_ensemble_artifacts_v1
+ WHERE artifact_id = $1
+""".strip()

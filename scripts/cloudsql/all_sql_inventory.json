@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 53
       },
       "market": {
         "total": 569,
@@ -11551,8 +11551,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Card #954 closure Item 2 (954-ng-2): unified ascending learning:* lock order for both single-model and active8 atomic bundle promotion in model_artifact_registry.py."
     },
     {
       "statement_key": "learning:write:5f467f0b80836f2c",
@@ -14971,7 +14971,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "954-ng-2: pure single-row PK (date, symbol) upsert into learning.persona_opinions; does not inspect other rows or tables and never mutates legacy_rowid."
     },
     {
       "statement_key": "learning:read:96adc3373fdaae1e",
@@ -18627,8 +18627,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Card #954 closure Item 2 (954-ng-2): unified champion promotion lock order (aligned with PR #951 r2 and pairedNavPromotionContext.ts SSOT) for expectedReturnServingRegistry.ts."
     },
     {
       "statement_key": "learning:write:75ff30f12d333408",
@@ -20443,8 +20443,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Card #954 closure Item 2 (954-ng-2): unified champion promotion lock order (active8_bundle_promotion -> model_champion_pointer:[allocator_ev_fusion,l4_alpha_ev,opb_arm_prior] -> paired_nav_daily_journal -> FOR SHARE -> FOR UPDATE) preventing deadlocks with expectedReturnServingRegistry.ts and active8_bundle_promotion via data_domain_control_revisions triggers."
     },
     {
       "statement_key": "learning:write:d4556e994e6deaea",
@@ -20932,8 +20932,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Card #954 closure Item 2 (954-ng-2): unified champion promotion lock order preventing reverse-trigger deadlocks (model_champion_history -> model_artifact_registry -> model_champion_pointers) against concurrent champion promotions."
     },
     {
       "statement_key": "learning:read:291fa5d8c0d13cc4",
@@ -25746,8 +25746,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Card #954 closure Item 2 (954-ng-2): unified ascending learning:* lock order (active8_bundle_promotion -> model_champion_pointer:[atomic_strategy,l4_alpha_ev] -> nav_adoption -> paired_nav_daily_journal -> FOR SHARE -> FOR UPDATE) for strategyAtomicNavAdoption.ts."
     },
     {
       "statement_key": "learning:write:a282395bfd5e9b35",
@@ -27425,8 +27425,8 @@
       "untranslatable_reason": "function_not_whitelisted",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Card #954 closure Item 1 (954-ng-2): loadDecisionGrid / rebuildHistoricalStrategyEvidenceV5 updates learning.strategy_label_matrix_v4 challenger affinities across all symbols of (signal_date, producer_run_id) in the same projection flow as MATRIX_RUN_SUMMARY_CLEAR_SQL and selection_reference_snapshots_v1; upgraded from single_row to shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + ascending PK FOR UPDATE row lock for full symmetry with selectionReferenceEvidence.ts and strategyLabelMatrixRunSummary.ts."
     },
     {
       "statement_key": "learning:write:a9df8884cc9f99c8",
@@ -27447,8 +27447,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Card #954 closure Item 1 (954-ng-2): loadDecisionGrid / rebuildHistoricalStrategyEvidenceV5 updates learning.selection_reference_snapshots_v1.strategy_challenger_affinity_version; serialized per producer_run_id via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE row locks (aligned byte-for-byte with PR #937 selectionReferenceEvidence.ts, PR #946 selectionReferenceRepair.ts, PR #947 strategyLabelMatrixRunSummary.ts, and PR #951 strategyLearningCutoverContinuity.ts)."
     },
     {
       "statement_key": "learning:read:5808cb66837338aa",
@@ -29740,8 +29740,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Card #954 closure Item 2 (954-ng-2): unified ascending learning:* lock order (active8_bundle_promotion -> model_champion_pointer:[l15_route,l4_alpha_ev] -> nav_adoption -> paired_nav_daily_journal -> FOR SHARE -> FOR UPDATE) for strategyRouteNavAdoption.ts."
     },
     {
       "statement_key": "learning:read:842cc4dcafbdabbb",

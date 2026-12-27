@@ -262,3 +262,64 @@ export async function reconcileOpbNavPublication(db: D1Database, kv: KVNamespace
   if (!same(recorded, record) || !same(await kv.get('trading:config', 'json'), rawTarget)) fail('readback_mismatch')
   return response(recorded!)
 }
+
+// ── Card #954 (P1 learning Batch 954-ng-2): Unified Champion Promotion Lock Order (additive; D1 unchanged) ──
+//
+// Card #954 closure Item 2: `reconcileOpbNavPublication` reads `active8_ensemble_pointer_v1` and
+// `model_champion_pointers` (`l4_alpha_ev`, `allocator_ev_fusion`, `opb_arm_prior`) in its context guard
+// and mutates `model_champion_history` -> `model_artifact_registry` -> `model_champion_pointers` (the
+// reverse `data_domain_control_revisions` trigger order of champion promotion!). Acquiring the unified
+// global ascending `learning:*` lock order prevents deadlocks with ALL concurrent champion promotions:
+//   1. OPB_NAV_RETIREMENT_UNIFIED_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL (`learning:active8_bundle_promotion`)
+//   3. OPB_NAV_RETIREMENT_UNIFIED_LOCK_OWNER_PG_SQL (`learning:model_champion_pointer:<model_name>`) for each key in
+//      `OPB_NAV_RETIREMENT_UNIFIED_OWNER_LOCK_KEYS` = `['allocator_ev_fusion', 'l4_alpha_ev', 'opb_arm_prior']`
+//   4. Standalone FOR SHARE row locks:
+//      - OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL
+//      - OPB_NAV_RETIREMENT_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL
+//   5. Target-table FOR UPDATE row locks (`model_artifact_registry`, `model_champion_history`) -> guards -> 4 writes
+
+export const OPB_NAV_RETIREMENT_UNIFIED_OWNER_LOCK_KEYS = [
+  'allocator_ev_fusion',
+  'l4_alpha_ev',
+  'opb_arm_prior',
+] as const
+
+export const OPB_NAV_RETIREMENT_UNIFIED_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
+
+export const OPB_NAV_RETIREMENT_UNIFIED_LOCK_OWNER_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+
+export const OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL = `
+SELECT singleton_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   FOR SHARE
+`.trim()
+
+export const OPB_NAV_RETIREMENT_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL = `
+SELECT model_name
+  FROM learning.model_champion_pointers
+ WHERE model_name IN ('allocator_ev_fusion', 'l4_alpha_ev', 'opb_arm_prior')
+ ORDER BY model_name ASC
+   FOR SHARE
+`.trim()
+
+export const OPB_NAV_RETIREMENT_UNIFIED_ROW_LOCK_REGISTRY_PG_SQL = `
+SELECT artifact_id
+  FROM learning.model_artifact_registry
+ WHERE artifact_id = $1
+   FOR UPDATE
+`.trim()
+
+export const OPB_NAV_RETIREMENT_UNIFIED_ROW_LOCK_HISTORY_PG_SQL = `
+SELECT event_id
+  FROM learning.model_champion_history
+ WHERE model_name = $1
+   AND retired_at IS NULL
+ ORDER BY event_id ASC
+   FOR UPDATE
+`.trim()

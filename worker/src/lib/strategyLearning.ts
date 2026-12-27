@@ -6146,3 +6146,93 @@ export async function runStrategyLearningClosure(
     `policy_eligible=${policy ? policy.policy_state.evidence.eligible_strategy_count : 'n/a'}`,
   ].join(' ')
 }
+
+// ── Card #954 (P1 learning Batch 954-ng-2): loadDecisionGrid / V5 challenger projection write locks (additive; D1 unchanged) ──
+//
+// Card #954 closure Item 1: `rebuildHistoricalStrategyEvidenceV5` (inventory `fn=loadDecisionGrid`)
+// updates BOTH `learning.strategy_label_matrix_v4` (`learning:write:432a6492c9c358fb`) and
+// `learning.selection_reference_snapshots_v1` (`learning:write:a9df8884cc9f99c8`) between
+// `MATRIX_RUN_SUMMARY_CLEAR_SQL` and `matrixRunSummaryRefreshSql()`.
+//
+// Cross-batch shared 64-bit advisory lock (aligned byte-for-byte with PR #937 `selectionReferenceEvidence.ts`,
+// PR #946 `selectionReferenceRepair.ts`, PR #947 `strategyLabelMatrixRunSummary.ts`, and PR #951
+// `strategyLearningCutoverContinuity.ts`):
+//   `learning:selection_evidence_run:<producer_run_id>`
+//
+// Shared writers on `learning.selection_reference_snapshots_v1` / `learning.strategy_label_matrix_v4` /
+// `learning.strategy_label_matrix_runs_v4`:
+//   - worker/src/lib/selectionReferenceEvidence.ts (954-b3 / PR #937)
+//   - worker/src/lib/selectionReferenceRepair.ts (954-b4 / PR #946)
+//   - worker/src/lib/strategyLabelMatrixRunSummary.ts (954-b5 / PR #947)
+//   - worker/src/lib/strategyLearningCutoverContinuity.ts (954-b6 / PR #951)
+//   - worker/src/lib/strategyLearning.ts (954-b2 PR #930 + 954-ng-2 — this block)
+//
+// Single-transaction PG lock & write order (READ COMMITTED):
+//   1. STRATEGY_LEARNING_V5_PROJECTION_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. STRATEGY_LEARNING_V5_PROJECTION_LOCK_RUN_PG_SQL (`learning:selection_evidence_run:<producer_run_id>`)
+//   3. STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_HEADER_PG_SQL (`FOR UPDATE` on `strategy_label_matrix_runs_v4`)
+//   4. STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_MATRIX_CELLS_PG_SQL (`FOR UPDATE` on `strategy_label_matrix_v4`, ascending PK)
+//   5. STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_REFERENCES_PG_SQL (`FOR UPDATE` on `selection_reference_snapshots_v1`, ascending PK)
+//   6. Re-check frozen projection completeness, then execute:
+//      MATRIX_RUN_SUMMARY_CLEAR_PG_SQL -> STRATEGY_LEARNING_V5_PROJECTION_UPDATE_MATRIX_CELLS_PG_SQL
+//      -> STRATEGY_LEARNING_V5_PROJECTION_UPDATE_REFERENCES_PG_SQL -> buildMatrixRunSummaryRefreshPgSql()
+//
+// Merge note with PR #930 (`954-b2`): PR #930 defines `STRATEGY_V5_REBUILD_PROJECT_MATRIX_CELLS_PG_SQL` and
+// `STRATEGY_V5_REBUILD_UPDATE_REFERENCE_CHALLENGER_PG_SQL`; the constants below use distinct `954-ng-2` names
+// for zero merge conflict and govern the exact same two `loadDecisionGrid` UPDATE statements.
+
+export const STRATEGY_LEARNING_V5_PROJECTION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const STRATEGY_LEARNING_V5_PROJECTION_LOCK_RUN_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))"
+
+export const STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_HEADER_PG_SQL = `
+SELECT producer_run_id
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE producer_run_id = $1
+   AND signal_date = $2
+ ORDER BY producer_run_id ASC
+   FOR UPDATE
+`.trim()
+
+export const STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_MATRIX_CELLS_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id, strategy_id, strategy_version
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND strategy_id = $3
+   AND strategy_version = $4
+ ORDER BY signal_date ASC, symbol ASC, producer_run_id ASC, strategy_id ASC, strategy_version ASC
+   FOR UPDATE
+`.trim()
+
+export const STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_REFERENCES_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+ ORDER BY signal_date ASC, symbol ASC, producer_run_id ASC
+   FOR UPDATE
+`.trim()
+
+export const STRATEGY_LEARNING_V5_PROJECTION_UPDATE_MATRIX_CELLS_PG_SQL = `
+UPDATE learning.strategy_label_matrix_v4
+   SET production_owner = $1,
+       challenger_affinity = CASE
+         WHEN evaluable = 1 AND strategy_hit = 1
+         THEN ROUND(LEAST(100.0::double precision, GREATEST(0.0::double precision, COALESCE(match_strength, 0.0::double precision) * $2::double precision))::numeric, 3)::double precision
+         ELSE 0.0::double precision
+       END,
+       challenger_affinity_version = $3
+ WHERE signal_date = $4
+   AND producer_run_id = $5
+   AND strategy_id = $6
+   AND strategy_version = $7
+`.trim()
+
+export const STRATEGY_LEARNING_V5_PROJECTION_UPDATE_REFERENCES_PG_SQL = `
+UPDATE learning.selection_reference_snapshots_v1
+   SET strategy_challenger_affinity_version = $1
+ WHERE signal_date = $2
+   AND producer_run_id = $3
+`.trim()

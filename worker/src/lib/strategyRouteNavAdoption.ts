@@ -214,3 +214,63 @@ export async function adoptNavStrategyRoute(db: D1Database, env: Bindings, paylo
     throw new Error('strategy_route_nav_publication_incomplete')
   return publication(db, env, payload, false)
 }
+
+// ── Card #954 (P1 learning Batch 954-ng-2): Unified Champion Promotion Lock Order (additive; D1 unchanged) ──
+//
+// Card #954 closure Item 2: supersedes PR #905's `learning:nav_adoption`-only lock + PR #930's `FOR SHARE`-only
+// guard header for `adoptNavStrategyRoute` (owner `l15_route`).
+//
+// Unified READ COMMITTED transaction lock order (SPEC §4 ascending `learning:*` keys; aligned byte-for-byte
+// with `pairedNavPromotionContext.ts` and PR #951 r2 `expectedReturnServingRegistry.ts`):
+//   1. STRATEGY_ROUTE_NAV_UNIFIED_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. STRATEGY_ROUTE_NAV_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL (`learning:active8_bundle_promotion`)
+//   3. STRATEGY_ROUTE_NAV_UNIFIED_LOCK_OWNER_PG_SQL (`learning:model_champion_pointer:<model_name>`) for each key in
+//      `STRATEGY_ROUTE_NAV_UNIFIED_OWNER_LOCK_KEYS` = `['l15_route', 'l4_alpha_ev']`
+//   4. STRATEGY_ROUTE_NAV_UNIFIED_LOCK_NAV_ADOPTION_PG_SQL (`learning:nav_adoption`)
+//   5. STRATEGY_ROUTE_NAV_UNIFIED_LOCK_JOURNAL_PG_SQL (`learning:paired_nav_daily_journal:<pair_id>` ascending)
+//   6. Standalone FOR SHARE row locks:
+//      - STRATEGY_ROUTE_NAV_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL
+//      - STRATEGY_ROUTE_NAV_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL (`l15_route`, `l4_alpha_ev`)
+//      - PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL
+//   7. Target-table FOR UPDATE row lock (`strategy_route_calibration_head_v1`) -> guards -> writes
+
+export const STRATEGY_ROUTE_NAV_UNIFIED_OWNER_LOCK_KEYS = [
+  'l15_route',
+  'l4_alpha_ev',
+] as const
+
+export const STRATEGY_ROUTE_NAV_UNIFIED_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const STRATEGY_ROUTE_NAV_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
+
+export const STRATEGY_ROUTE_NAV_UNIFIED_LOCK_OWNER_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+
+export const STRATEGY_ROUTE_NAV_UNIFIED_LOCK_NAV_ADOPTION_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))"
+
+export const STRATEGY_ROUTE_NAV_UNIFIED_LOCK_JOURNAL_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+
+export const STRATEGY_ROUTE_NAV_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL = `
+SELECT singleton_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   FOR SHARE
+`.trim()
+
+export const STRATEGY_ROUTE_NAV_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL = `
+SELECT model_name
+  FROM learning.model_champion_pointers
+ WHERE model_name IN ('l15_route', 'l4_alpha_ev')
+ ORDER BY model_name ASC
+   FOR SHARE
+`.trim()
+
+export const STRATEGY_ROUTE_NAV_UNIFIED_ROW_LOCK_HEAD_PG_SQL = `
+SELECT singleton_id
+  FROM learning.strategy_route_calibration_head_v1
+ WHERE singleton_id = 1
+   FOR UPDATE
+`.trim()

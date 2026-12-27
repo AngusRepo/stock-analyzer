@@ -244,3 +244,15 @@ def daily_setup_status(state):
             'unavailable_replacement_count': count - len(packet['candidate_stocks'])}
     except Exception as exc:
         return shadow_failure('atomic_daily_setup', exc)
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL builder (Card #955 Batch `955-b4`, Phase 1 — additive only;
+# NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+def build_atomic_stock_identities_pg_sql(symbol_count: int) -> str:
+    if symbol_count <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, symbol_count + 1))
+    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders}) ORDER BY symbol ASC"

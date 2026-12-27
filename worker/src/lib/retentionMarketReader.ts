@@ -92,3 +92,17 @@ export async function mergeArchivedMarketHistory(
   }
   return [...merged.values()].sort((a, b) => String(a[dateColumn]).localeCompare(String(b[dateColumn])))
 }
+
+// ---------------------------------------------------------------------------
+// PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+// NOT wired into live execution).
+// ---------------------------------------------------------------------------
+
+export const RETENTION_MARKET_READER_MANIFESTS_PG_SQL =
+  `SELECT a.artifact_id, a.domain, a.r2_key, a.checksum, a.row_count, a.byte_size, a.schema_version, a.metadata_json, (SELECT MAX(i.completed_at) FROM ops.data_retention_run_items AS i LEFT JOIN LATERAL (SELECT CASE WHEN sv_compat.json_valid(i.evidence_json) THEN i.evidence_json::jsonb ELSE NULL::jsonb END AS doc) AS ie ON TRUE WHERE i.status = 'success' AND i.deleted_rows = a.row_count AND (ie.doc->>'artifact_id') = a.artifact_id AND (ie.doc->>'checksum') = a.checksum) AS release_verified_at FROM ops.run_artifacts AS a LEFT JOIN LATERAL (SELECT CASE WHEN sv_compat.json_valid(a.metadata_json) THEN a.metadata_json::jsonb ELSE NULL::jsonb END AS doc) AS am ON TRUE WHERE a.domain = $1 AND a.schema_version = $2 AND a.retention_class = 'ten_year_cold_archive' AND a.status = 'ready' AND a.payload_deleted_at IS NULL AND a.artifact_id > $3 AND COALESCE(am.doc->>'coverage_end', '9999-12-31') >= $4 AND COALESCE(am.doc->>'coverage_start', '0000-01-01') <= $5 ORDER BY a.artifact_id ASC LIMIT 100`
+
+export const RETENTION_FUNDAMENTAL_PRESENT_KEYS_PG_SQL =
+  `SELECT f.period, f.source FROM market.canonical_fundamental_features AS f JOIN jsonb_array_elements($1::text::jsonb) AS j(value) ON f.period IS NOT DISTINCT FROM (j.value->>'period') AND f.source IS NOT DISTINCT FROM (j.value->>'source') WHERE f.stock_id = $2 ORDER BY f.period ASC, f.source ASC`
+
+export const RETENTION_MARKET_RELEASE_PROOF_PG_SQL =
+  `SELECT checksum, dataset_id, row_count FROM market.market_retention_releases_v1 WHERE artifact_id = $1`

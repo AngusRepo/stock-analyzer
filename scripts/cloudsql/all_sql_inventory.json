@@ -54,7 +54,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 569,
         "writes_requiring_lock": 15,
-        "writes_missing_lock": 15
+        "writes_missing_lock": 12
       },
       "ops": {
         "total": 736,
@@ -69,7 +69,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 736,
         "writes_requiring_lock": 48,
-        "writes_missing_lock": 48
+        "writes_missing_lock": 47
       },
       "core": {
         "total": 240,
@@ -1376,7 +1376,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (zero remote D1/PG writes)."
     },
     {
       "statement_key": "core:write:2c082f876e6efddc",
@@ -1398,7 +1398,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory SQLite validation prefix in sqlite3.connect(':memory:') sandbox (zero remote D1/PG writes)."
     },
     {
       "statement_key": "core:write:df92868df30af596",
@@ -1420,7 +1420,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (zero remote D1/PG writes)."
     },
     {
       "statement_key": "core:read:26c846fc872b9e31",
@@ -5459,8 +5459,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_rationale": "Select-then-update admin watchlist activation on core.stocks; shares 'core:stocks:screener_watchlist' advisory xact lock with PR #936 worker/src/lib/marketScreener.ts (CR r1 S4) + standalone ORDER BY id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "core:write:64095042f0e5267b",
@@ -5481,8 +5481,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_rationale": "Admin watchlist deactivation on core.stocks; shares 'core:stocks:screener_watchlist' advisory xact lock with PR #936 worker/src/lib/marketScreener.ts + standalone ORDER BY id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "core:write:804deb89186020f2",
@@ -5503,8 +5503,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_rationale": "Select-then-insert admin stock creation on core.stocks; shares 'core:stocks:screener_watchlist' advisory xact lock with PR #936 worker/src/lib/marketScreener.ts so concurrent screener rotation and admin add do not race."
     },
     {
       "statement_key": "execution:read:1a165d07215d8964",
@@ -32145,8 +32145,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Transitions prune_pending receipt to prune_applied/prune_skipped from retained_rows/baseline_rows in metrics_json; serialized under shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + standalone ORDER BY id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "market:write:a9f6d77db6e3c9d5",
@@ -32167,8 +32167,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Computes retained_rows and group_rows_after_upsert from market.finlab_taxonomy_tags into market.source_quality_metrics; serialized under shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + standalone ORDER BY id ASC FOR UPDATE row lock on the pending receipt."
     },
     {
       "statement_key": "market:write:bb6c8b0400615a3e",
@@ -32190,8 +32190,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Cross-table EXISTS prune delete on market.finlab_taxonomy_tags guarded by market.source_quality_metrics.freshness_status='prune_applied'; acquires shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + FOR SHARE on the guard receipt + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock on target tags."
     },
     {
       "statement_key": "market:write:d041031d517c0e18",
@@ -32212,8 +32212,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Owner-enforcement cleanup deleting non-canonical sources from market.finlab_taxonomy_tags; acquires shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "market:write:737f1d2dd4cf27b8",
@@ -32235,8 +32235,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Taxonomy prune-guard baseline reads COUNT(*) from market.finlab_taxonomy_tags + latest receipt from market.source_quality_metrics before upserting prune_pending receipt; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py and sector_flow_service.py under 5s lock_timeout."
     },
     {
       "statement_key": "market:write:46a3ca1af1555f2c",
@@ -32258,7 +32258,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exact 4-column PRIMARY KEY (symbol, tag, tag_type, source) delete on market.finlab_taxonomy_tags; inspects no other rows."
     },
     {
       "statement_key": "market:read:4080e2acc99bbe9c",
@@ -32302,7 +32302,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row UPDATE scoped to exact PRIMARY KEY (stock_id, date, source) on market.canonical_market_daily."
     },
     {
       "statement_key": "market:read:e498e8de6811ebd2",
@@ -33933,8 +33933,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Completes or fails a taxonomy snapshot run inside the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "market:write:68aa14377708acde",
@@ -33955,8 +33955,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Select-then-upsert immutable taxonomy snapshot manifest/receipt on market.sector_taxonomy_snapshot_runs_v1; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "market:write:bd268c9ada00ab32",
@@ -33977,8 +33977,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Membership rows written inside _persist_taxonomy_snapshot under the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock (serialized against PR #902 tools/repair_finlab_taxonomy_owner.py)."
     },
     {
       "statement_key": "market:write:cd021e9ca12bed64",
@@ -33999,8 +33999,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Completes or fails a taxonomy snapshot run inside the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "market:read:35d9eebd4c0ab28c",
@@ -34087,8 +34087,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Select-then-upsert immutable taxonomy snapshot manifest/receipt on market.sector_taxonomy_snapshot_runs_v1; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "market:read:959d3c33befaef17",
@@ -34131,8 +34131,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Delete-then-insert slice replacement on market.sector_flow; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py + standalone ORDER BY id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "market:write:f1d151c4c95ad58c",
@@ -34153,8 +34153,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Paired insert phase of write_sector_flow slice replacement; runs inside the same 'market:finlab_taxonomy_owner:repair' advisory xact lock as DELETE FROM market.sector_flow."
     },
     {
       "statement_key": "market:write:6f4836c85873a509",
@@ -34175,8 +34175,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Paired insert phase of write_sector_flow_stock_details; runs inside the same 'market:finlab_taxonomy_owner:repair' advisory xact lock as DELETE FROM market.sector_flow_stocks."
     },
     {
       "statement_key": "market:write:784d0fef828a7a26",
@@ -34197,8 +34197,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Delete-then-insert slice replacement on market.sector_flow_stocks; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py + standalone ORDER BY id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "market:read:01b0045347285171",
@@ -39274,7 +39274,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row upsert keyed on PRIMARY KEY (date, market_segment) via ON CONFLICT (date, market_segment) DO UPDATE."
     },
     {
       "statement_key": "market:read:a2f8add68e2e99cc",
@@ -39761,7 +39761,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row upsert keyed on UNIQUE(date, concept, source) via ON CONFLICT (date, concept, source) DO UPDATE."
     },
     {
       "statement_key": "market:read:518d3485b504ca6e",
@@ -40708,7 +40708,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row upsert keyed on UNIQUE(symbol) via ON CONFLICT (symbol) DO UPDATE."
     },
     {
       "statement_key": "market:read:4cb4805fe3879a4c",
@@ -42080,7 +42080,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row upsert keyed on UNIQUE(date, symbol, concept) via ON CONFLICT (date, symbol, concept) DO UPDATE."
     },
     {
       "statement_key": "market:write:ba2f0c9f122fca58",
@@ -42102,7 +42102,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row upsert keyed on UNIQUE(date, concept, source) via ON CONFLICT (date, concept, source) DO UPDATE."
     },
     {
       "statement_key": "market:read:dfc93135ac409baa",
@@ -43752,7 +43752,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row insert keyed on UNIQUE(stock_id, date) via ON CONFLICT (stock_id, date) DO NOTHING."
     },
     {
       "statement_key": "multi_domain:read:16aa316d73bd3666",
@@ -43961,7 +43961,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Per-PK/UNIQUE idempotent upsert builder across 19 canonical tables via ON CONFLICT (...) DO UPDATE/DO NOTHING; finlab_taxonomy_tags bulk snapshot upserts execute inside the enclosing 'market:finlab_taxonomy_owner:repair' transaction."
     },
     {
       "statement_key": "multi_domain:write:823e3d5ac3cea14c",
@@ -47047,7 +47047,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row upsert keyed on PRIMARY KEY idempotency_key via ON CONFLICT (idempotency_key) DO UPDATE."
     },
     {
       "statement_key": "ops:write:7670f1244c61c972",
@@ -47511,7 +47511,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row insert keyed on PRIMARY KEY receipt_id via ON CONFLICT (receipt_id) DO NOTHING."
     },
     {
       "statement_key": "ops:write:c4e730f92550b9b3",
@@ -47533,7 +47533,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Append-only operational alert insert into ops.system_logs with surrogate PK id."
     },
     {
       "statement_key": "ops:read:2fb5e5145afc8510",
@@ -48220,8 +48220,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:sector_flow_closure:' || $1::text, 0))",
+      "lock_rationale": "Concurrent READ COMMITTED callers claiming daily sector_flow closure via INSERT ... SELECT WHERE NOT EXISTS could both insert running rows; serialized per signal_date via advisory xact lock + FOR SHARE guard under 5s lock_timeout."
     },
     {
       "statement_key": "ops:write:05790656a83e4a18",
@@ -48243,7 +48243,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Append-only rebuild audit row insert into ops.sector_flow_pit_rebuild_runs_v1 keyed on unique run_id."
     },
     {
       "statement_key": "ops:read:ed32126deeb4a0c9",
@@ -48287,7 +48287,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Single-row claim release scoped to exact PRIMARY KEY run_id AND status='running'."
     },
     {
       "statement_key": "ops:read:332d9c0e0840f85b",
@@ -75145,7 +75145,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sqlite_sequence seed (zero remote D1/PG writes)."
     },
     {
       "statement_key": "system_meta:write:fd477f529e4b24b2",
@@ -75165,7 +75165,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sqlite_sequence seed (zero remote D1/PG writes)."
     },
     {
       "statement_key": "system_meta:read:2371856d09e39233",

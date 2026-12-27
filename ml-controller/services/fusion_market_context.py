@@ -408,3 +408,32 @@ def market_regime_bucket(row: dict[str, Any]) -> str:
     signal_date = str(row.get("prediction_date") or row.get("snapshot_date") or row.get("date") or "")[:10]
     context = recorded_market_context(row, signal_date=signal_date)
     return str((context or {}).get("regime_bucket") or "unclassified")
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+# NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+PIT_MARKET_INDEX_DAILY_PG_SQL = (
+    "SELECT symbol, date, close, source, as_of_date "
+    "FROM market.canonical_market_index_daily "
+    "WHERE symbol IN ('TWII', 'TWOII') AND date BETWEEN $1 AND $2 AND close > 0 "
+    "ORDER BY symbol ASC, date ASC, "
+    "CASE WHEN source ILIKE 'finlab.%' THEN 0 ELSE 1 END ASC, "
+    "source ASC"
+)
+
+PIT_MARKET_RISK_PG_SQL = (
+    "SELECT date, risk_score, twii_bias, twii_vol20 "
+    "FROM core.market_risk "
+    "WHERE date BETWEEN $1 AND $2 "
+    "ORDER BY date ASC"
+)
+
+PIT_MARKET_BREADTH_PG_SQL = (
+    "SELECT date, advance_ratio, bull_alignment_pct "
+    "FROM market.market_breadth "
+    "WHERE date BETWEEN $1 AND $2 "
+    "ORDER BY date ASC"
+)

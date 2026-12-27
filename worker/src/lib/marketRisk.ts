@@ -506,3 +506,28 @@ export function buildMarketRiskQuality(data:Omit<MarketRiskResult,'riskScore'|'r
   return {schema_version:'market-risk-quality-v1',date:data.date,status:critical_missing.length?'blocked':missing.length?'bounded':'complete',
     known_score,upper_score:Math.min(100,known_score+upper-(missingMargin&&marginBoundValid?marginPenalty(margin.ratio_lower):0)),missing,critical_missing,sources,inputs:{...data}}
 }
+
+// ---------------------------------------------------------------------------
+// PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+// NOT wired into live execution).
+// ---------------------------------------------------------------------------
+
+// Deterministic tie-breakers `symbol ASC, legacy_rowid ASC` match SQLite's
+// `idx_canonical_market_index_symbol_date(symbol, date DESC)` + temp B-tree order.
+export const TWII_HISTORY_PG_SQL =
+  `SELECT date, close, source FROM market.canonical_market_index_daily WHERE symbol IN ('TWII', 'TAIEX') AND date <= $1 AND close > 1000 AND close < 100000 AND source <> 'finlab.benchmark_return' ORDER BY date DESC, symbol ASC, legacy_rowid ASC LIMIT 600`
+
+export const RECENT_TRADING_SESSIONS_21_PG_SQL =
+  `SELECT session_date FROM market.market_trading_sessions WHERE session_date <= $1 ORDER BY session_date DESC LIMIT 21`
+
+export const MARKET_FOREIGN_CHIP_5D_PG_SQL =
+  `SELECT date, SUM(COALESCE(net_amount, 0)) / 1e8 AS daily_net FROM market.canonical_institutional_amount_daily WHERE investor = 'foreign' AND source = 'finlab.institutional_investors_trading_all_market_summary' AND net_amount IS NOT NULL AND date BETWEEN left(sv_compat.sqlite_datetime($1, '-25 days'), 10) AND $2 AND date IN (SELECT session_date FROM market.market_trading_sessions WHERE session_date <= $3 ORDER BY session_date DESC LIMIT 5) GROUP BY date ORDER BY date ASC`
+
+export const PREVIOUS_TRADING_SESSION_PG_SQL =
+  `SELECT session_date FROM market.market_trading_sessions WHERE session_date < $1 ORDER BY session_date DESC LIMIT 1`
+
+export const MARKET_BREADTH_ADL_5D_PG_SQL =
+  `SELECT date, advance_count, decline_count, unchanged_count, sample_size, limit_down_count FROM market.market_breadth WHERE date IN (SELECT session_date FROM market.market_trading_sessions WHERE session_date <= $1 ORDER BY session_date DESC LIMIT 5) ORDER BY date DESC LIMIT 5`
+
+export const BULL_ALIGNMENT_COUNT_PG_SQL =
+  `WITH sessions AS (SELECT session_date FROM market.market_trading_sessions WHERE session_date <= $1 ORDER BY session_date DESC LIMIT 60), ranked AS (SELECT stock_id, date, close, ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn FROM market.canonical_market_daily WHERE date BETWEEN left(sv_compat.sqlite_datetime($2, '-120 days'), 10) AND $3 AND close > 0 AND source = 'finlab.price' AND stock_id ~ '^[1-9][0-9][0-9][0-9]$' AND date IN (SELECT session_date FROM sessions)), stats AS (SELECT stock_id, COUNT(*) AS n, MAX(date) AS last_date, AVG(CASE WHEN rn <= 5 THEN close END) AS ma5, AVG(CASE WHEN rn <= 20 THEN close END) AS ma20, AVG(close) AS ma60 FROM ranked GROUP BY stock_id) SELECT SUM(CASE WHEN n = 60 AND ma5 > ma20 AND ma20 > ma60 THEN 1 ELSE 0 END) AS bull_count, SUM(CASE WHEN n = 60 THEN 1 ELSE 0 END) AS eligible, COUNT(*) AS universe FROM stats WHERE last_date = $4`

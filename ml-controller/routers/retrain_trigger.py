@@ -2703,3 +2703,109 @@ async def _trigger_universal_retrain_impl(
         "lock_key": lock_key,
         "followup_webhook_url": followup_webhook_url,
     }
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants & builders (Card #955 Batch `955-b4`, Phase 1 —
+# additive only; NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+TRAINING_STOCK_ROWS_PG_SQL = (
+    "SELECT id, symbol, COALESCE(listing_market, market) AS market "
+    "FROM core.stocks "
+    "WHERE COALESCE(listing_market, market) IN ('TW', 'TWO', 'TWSE', 'OTC') "
+    "ORDER BY id ASC"
+)
+
+TRAINING_STOCK_ROWS_LIMIT_PG_SQL = (
+    "SELECT id, symbol, COALESCE(listing_market, market) AS market "
+    "FROM core.stocks "
+    "WHERE COALESCE(listing_market, market) IN ('TW', 'TWO', 'TWSE', 'OTC') "
+    "ORDER BY id ASC LIMIT $1"
+)
+
+
+def build_timesfm_l175_history_pg_sql(stock_count: int) -> str:
+    """PG-native TimesFM L1.75 history read.
+
+    Uses `ILIKE` to match SQLite's ASCII case-insensitive `LIKE` and adds
+    deterministic tie-breaker `id ASC` matching `idx_pred_stock` scan order.
+    """
+    if stock_count <= 0:
+        raise ValueError("stock_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, stock_count + 1))
+    start_p = stock_count + 1
+    end_p = stock_count + 2
+    return (
+        "SELECT stock_id, prediction_date, forecast_data "
+        "FROM learning.predictions "
+        f"WHERE model_name = 'ensemble' AND stock_id IN ({placeholders}) "
+        f"AND prediction_date BETWEEN ${start_p} AND ${end_p} "
+        "AND forecast_data ILIKE '%\"timesfm_sidecar\"%' "
+        "ORDER BY stock_id ASC, prediction_date ASC, id ASC"
+    )
+
+
+UPSERT_RETRAIN_STATUS_PG_SQL = (
+    "INSERT INTO ops.webhook_log "
+    "(idempotency_key, received_at, source, action, payload_summary, status, downstream_notes) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7) "
+    "ON CONFLICT (idempotency_key) DO UPDATE SET "
+    "received_at = EXCLUDED.received_at, "
+    "source = EXCLUDED.source, "
+    "action = EXCLUDED.action, "
+    "payload_summary = EXCLUDED.payload_summary, "
+    "status = EXCLUDED.status, "
+    "downstream_notes = EXCLUDED.downstream_notes"
+)
+
+SECTOR_ENCODING_TAGS_PG_SQL = (
+    "SELECT DISTINCT tag FROM market.finlab_taxonomy_tags "
+    "WHERE tag_type = 'industry' AND source = 'finlab.security_categories' "
+    "ORDER BY tag ASC"
+)
+
+MONTHLY_REVENUE_ALL_PG_SQL = (
+    "SELECT stock_id, date, revenue_yoy, revenue_mom, revenue "
+    "FROM market.monthly_revenue "
+    "ORDER BY stock_id ASC, date ASC"
+)
+
+
+def build_margin_data_by_stocks_pg_sql(stock_count: int) -> str:
+    if stock_count <= 0:
+        raise ValueError("stock_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, stock_count + 1))
+    return (
+        "SELECT stock_id, date, margin_balance, short_ratio "
+        f"FROM market.margin_data WHERE stock_id IN ({placeholders}) "
+        "ORDER BY stock_id ASC, date ASC"
+    )
+
+
+def build_shareholding_by_stocks_pg_sql(stock_count: int) -> str:
+    if stock_count <= 0:
+        raise ValueError("stock_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, stock_count + 1))
+    return (
+        "SELECT stock_id, date, retail_pct, created_at "
+        f"FROM market.shareholding WHERE stock_id IN ({placeholders}) "
+        "ORDER BY stock_id ASC, date ASC"
+    )
+
+
+INDUSTRY_TAXONOMY_ASOF_PG_SQL = (
+    "SELECT symbol, tag FROM ("
+    "SELECT symbol, tag, "
+    "ROW_NUMBER() OVER ("
+    "PARTITION BY symbol "
+    "ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC"
+    ") AS rn "
+    "FROM market.finlab_taxonomy_tags "
+    "WHERE tag_type = 'industry' "
+    "AND source = 'finlab.security_categories' "
+    "AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date($1)"
+    ") AS ranked "
+    "WHERE rn = 1 "
+    "ORDER BY symbol ASC, tag ASC"
+)

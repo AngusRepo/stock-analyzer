@@ -1,0 +1,482 @@
+"""Card #988 W2 offline + mutation RED + optional live PG16 tests for `build_pg_sql_registry.py`."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+
+TESTS_DIR = Path(__file__).resolve().parent
+CLOUDSQL_DIR = TESTS_DIR.parent
+REPO_ROOT = CLOUDSQL_DIR.parents[1]
+ML_CTRL_DIR = REPO_ROOT / "ml-controller"
+for _p in (str(CLOUDSQL_DIR), str(ML_CTRL_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import build_pg_sql_registry as reg  # noqa: E402
+from services import pg_sql_registry_loader as loader  # noqa: E402
+
+
+class TestPgSqlRegistryGenerator(unittest.TestCase):
+    def test_canonicalize_unifies_whitespace_and_preserves_string_literals(self) -> None:
+        raw = "\n   SELECT  a,   b\tFROM   stocks\n WHERE  note = 'keep   two  spaces'  AND  id = ?  \n"
+        canon = reg.canonicalize_d1_sql(raw)
+        self.assertEqual(canon, "SELECT a, b FROM stocks WHERE note = 'keep   two  spaces' AND id = ?")
+        # Python loader canonicalization and sha8 match generator 1:1
+        self.assertEqual(loader.canonicalize_d1_sql(raw), canon)
+        self.assertEqual(loader.d1_sql_sha8(raw), reg.sha8_of_canonical(canon))
+
+    def test_bidirectional_check_passes_on_live_repo_and_cutover_gates(self) -> None:
+        ok, summary = reg.run_bidirectional_check(
+            REPO_ROOT,
+            require_zero_missing=("execution", "research"),
+        )
+        self.assertTrue(ok, f"Expected live repo check pass, got errors: {summary['errors']}")
+        self.assertIn("p0_pilot_sql_catalog.py", summary["loaded_catalogs"])
+        self.assertGreaterEqual(summary["static_entries"], 79)
+        self.assertGreaterEqual(summary["template_entries"], 6)
+        self.assertEqual(summary["inventory"]["by_domain"]["execution"]["missing"], 0)
+        self.assertEqual(summary["inventory"]["by_domain"]["research"]["missing"], 0)
+        self.assertGreater(summary["inventory"]["by_domain"]["paper"]["missing"], 0)
+
+    def test_cutover_gate_fails_red_when_domain_has_missing_statements(self) -> None:
+        ok, summary = reg.run_bidirectional_check(
+            REPO_ROOT,
+            require_zero_missing=("paper",),
+        )
+        self.assertFalse(ok)
+        self.assertTrue(
+            any(e.startswith("cutover_gate_missing_nonzero:paper:") for e in summary["errors"]),
+            summary["errors"],
+        )
+
+    def test_lock_metadata_propagated_from_sql_write_locks(self) -> None:
+        res = reg.build_registry(REPO_ROOT)
+        self.assertEqual(res.errors, [])
+        backfill = [
+            e
+            for e in res.static_entries
+            if "exec.risk_audit.backfill_insert_idempotent" in e["statement_ids"]
+        ]
+        self.assertEqual(len(backfill), 1)
+        self.assertIn("pg_advisory_xact_lock", backfill[0]["lock"])
+        self.assertEqual(backfill[0]["lock_timeout"], "SET LOCAL lock_timeout = '5s'")
+
+    def test_dynamic_in_list_arity_1_2_250_500_and_out_of_range(self) -> None:
+        r = loader.PgSqlRegistry.from_file(
+            REPO_ROOT / "ml-controller" / "services" / "generated" / "pg_sql_registry.json"
+        )
+        for arity in (1, 2, 250, 500):
+            marks = ", ".join("?" for _ in range(arity))
+            d1_sql = (
+                f"UPDATE strategy_backtest_results SET decision = ? "
+                f"WHERE candidate_id IN ({marks}) AND run_id = ?"
+            )
+            params = ["superseded", *[f"c{i}" for i in range(arity)], "run-1"]
+            hit = r.lookup("research", d1_sql, params)
+            self.assertEqual(hit.kind, "template")
+            self.assertEqual(hit.arities, (arity,))
+            self.assertEqual(hit.expected_params, arity + 2)
+            self.assertEqual(len(hit.params or ()), arity + 2)
+            expected_in = ", ".join(f"${i}" for i in range(2, arity + 2))
+            self.assertIn(f"IN ({expected_in})", hit.pg_sql)
+            self.assertTrue(hit.pg_sql.endswith(f"AND run_id = ${arity + 2}"))
+
+        # Out-of-range arity (501 > max_arity=500) must fail closed without leaking SQL
+        marks_501 = ", ".join("?" for _ in range(501))
+        bad_sql = f"UPDATE strategy_backtest_results SET decision = ? WHERE candidate_id IN ({marks_501}) AND run_id = ?"
+        with self.assertRaises(loader.PgSqlRegistryError) as ctx:
+            r.lookup("research", bad_sql)
+        self.assertEqual(ctx.exception.code, "pg_sql_template_arity_out_of_range")
+        self.assertNotIn("strategy_backtest_results", str(ctx.exception))
+
+    def test_dynamic_multi_row_values_and_cast_and_reordered_params_arity_1_2_250_500(self) -> None:
+        # 1. Multi-row VALUES with ::bigint cast + trailing fixed param
+        val_pair = reg.RawCatalogPair(
+            catalog_module="synthetic_values_catalog.py",
+            statement_id="market.synth.values_cast",
+            inventory_key=None,
+            domain="market",
+            domains=("market",),
+            direction="read",
+            file="worker/src/lib/riskAudit.ts",
+            symbol="SYNTH_VALUES",
+            d1_sql="WITH s(id) AS (VALUES (?),(?)) SELECT ti.stock_id FROM s JOIN technical_indicators ti ON ti.stock_id = s.id WHERE ti.date < ?",
+            pg_sql="WITH s(id) AS (VALUES ($1::bigint), ($2::bigint)) SELECT ti.stock_id FROM s JOIN market.technical_indicators ti ON ti.stock_id = s.id WHERE ti.date < $3",
+            max_arity=500,
+        )
+        # 2. Multi-column INSERT VALUES (3 cols)
+        ins_pair = reg.RawCatalogPair(
+            catalog_module="synthetic_values_catalog.py",
+            statement_id="paper.synth.multi_insert",
+            inventory_key=None,
+            domain="paper",
+            domains=("paper",),
+            direction="write",
+            file="worker/src/lib/riskAudit.ts",
+            symbol="SYNTH_INS",
+            d1_sql="INSERT INTO paper_orders (account_id, symbol, shares) VALUES (?, ?, ?), (?, ?, ?)",
+            pg_sql="INSERT INTO paper.paper_orders (account_id, symbol, shares) VALUES ($1, $2, $3), ($4, $5, $6)",
+            max_arity=500,
+        )
+        # 3. Reordered CTE PG placeholders ($2, $3 IN list before $1!)
+        reordered_pair = reg.RawCatalogPair(
+            catalog_module="synthetic_reordered_catalog.py",
+            statement_id="market.synth.reordered_cte",
+            inventory_key=None,
+            domain="market",
+            domains=("market",),
+            direction="read",
+            file="worker/src/lib/riskAudit.ts",
+            symbol="SYNTH_REORDERED",
+            d1_sql="SELECT CASE WHEN dt > ? THEN 1 ELSE 0 END FROM news WHERE stock_id IN (?, ?) AND dt <= ?",
+            pg_sql="WITH r AS (SELECT dt FROM market.news WHERE stock_id IN ($2, $3) AND dt <= $4) SELECT CASE WHEN dt > $1 THEN 1 ELSE 0 END FROM r",
+            max_arity=500,
+        )
+        # 4. Optional WHERE clause template (with optional IN list too!)
+        opt_where = reg.OptionalWhereTemplateSpec(
+            template_id="paper:opt:window_rows",
+            domain="paper",
+            direction="read",
+            file="worker/src/lib/riskChecks/p5Losses.ts",
+            base_d1="SELECT id, pnl FROM paper_orders WHERE account_id = ?",
+            base_pg="SELECT id, pnl FROM paper.paper_orders WHERE account_id = $?",
+            optional_clauses=(
+                reg.OptionalWhereClauseSpec("end_date", "AND trade_date <= ?", "AND trade_date <= $?"),
+                reg.OptionalWhereClauseSpec("max_id", "AND id <= ?", "AND id <= $?"),
+                reg.OptionalWhereClauseSpec("symbols", "AND symbol IN (?*)", "AND symbol IN ($*)"),
+            ),
+            suffix_d1="ORDER BY id DESC LIMIT ?",
+            suffix_pg="ORDER BY id DESC LIMIT $?",
+            max_arity=250,
+        )
+
+        built = reg.build_registry(
+            REPO_ROOT,
+            extra_pairs=(val_pair, ins_pair, reordered_pair),
+            extra_optional_where=(opt_where,),
+        )
+        self.assertEqual(built.errors, [])
+        runtime = loader.PgSqlRegistry(reg.build_json_payload(built))
+
+        # Test multi-row VALUES with cast at arity = 1, 2, 250, 500
+        for arity in (1, 2, 250, 500):
+            tuples_d1 = ",".join("(?)" for _ in range(arity))
+            d1 = f"WITH s(id) AS (VALUES {tuples_d1}) SELECT ti.stock_id FROM s JOIN technical_indicators ti ON ti.stock_id = s.id WHERE ti.date < ?"
+            hit = runtime.lookup("market", d1, [*range(arity), "2026-12-27"])
+            self.assertEqual(hit.kind, "template")
+            self.assertEqual(hit.expected_params, arity + 1)
+            self.assertIn(f"($1::bigint)", hit.pg_sql)
+            self.assertIn(f"(${arity}::bigint)", hit.pg_sql)
+            self.assertTrue(hit.pg_sql.endswith(f"WHERE ti.date < ${arity + 1}"))
+
+        # Test 3-column INSERT VALUES at arity = 1, 2, 250, 500
+        for arity in (1, 2, 250, 500):
+            tuples_d1 = ", ".join("(?, ?, ?)" for _ in range(arity))
+            d1 = f"INSERT INTO paper_orders (account_id, symbol, shares) VALUES {tuples_d1}"
+            hit = runtime.lookup("paper", d1, list(range(arity * 3)))
+            self.assertEqual(hit.expected_params, arity * 3)
+            self.assertIn(f"(${arity * 3 - 2}, ${arity * 3 - 1}, ${arity * 3})", hit.pg_sql)
+
+        # Test reordered CTE at arity = 1, 2, 250
+        for arity in (1, 2, 250):
+            marks = ", ".join("?" for _ in range(arity))
+            d1 = f"SELECT CASE WHEN dt > ? THEN 1 ELSE 0 END FROM news WHERE stock_id IN ({marks}) AND dt <= ?"
+            hit = runtime.lookup("market", d1, ["13:30:00", *range(arity), "2026-12-27"])
+            self.assertEqual(hit.expected_params, arity + 2)
+            self.assertIn("CASE WHEN dt > $1", hit.pg_sql)
+            self.assertIn(f"AND dt <= ${arity + 2}", hit.pg_sql)
+
+        # Test optional_where across 0, 1, 2, and combined IN (?*) arity 1, 2, 250
+        base_hit = runtime.lookup(
+            "paper",
+            "SELECT id, pnl FROM paper_orders WHERE account_id = ? ORDER BY id DESC LIMIT ?",
+            ["acct-1", 50],
+        )
+        self.assertEqual(base_hit.kind, "optional_where")
+        self.assertEqual(
+            base_hit.pg_sql,
+            "SELECT id, pnl FROM paper.paper_orders WHERE account_id = $1 ORDER BY id DESC LIMIT $2",
+        )
+        for arity in (1, 2, 250):
+            marks = ", ".join("?" for _ in range(arity))
+            d1 = (
+                f"SELECT id, pnl FROM paper_orders WHERE account_id = ? "
+                f"AND trade_date <= ? AND symbol IN ({marks}) ORDER BY id DESC LIMIT ?"
+            )
+            hit = runtime.lookup("paper", d1, ["acct-1", "2026-12-27", *[f"S{i}" for i in range(arity)], 20])
+            self.assertEqual(hit.kind, "optional_where")
+            self.assertEqual(hit.expected_params, arity + 3)
+            self.assertIn(f"AND trade_date <= $2 AND symbol IN ($3", hit.pg_sql)
+            self.assertTrue(hit.pg_sql.endswith(f"ORDER BY id DESC LIMIT ${arity + 3}"))
+
+        # Unregistered optional clause fails closed with pg_sql_missing:<sha8>
+        with self.assertRaises(loader.PgSqlMissingError) as ctx:
+            runtime.lookup(
+                "paper",
+                "SELECT id, pnl FROM paper_orders WHERE account_id = ? AND evil_col = ? ORDER BY id DESC LIMIT ?",
+                ["acct-1", "SECRET_VAL", 10],
+            )
+        self.assertRegex(str(ctx.exception), r"^pg_sql_missing:[0-9a-f]{8}$")
+        self.assertNotIn("evil_col", str(ctx.exception))
+        self.assertNotIn("SECRET_VAL", str(ctx.exception))
+
+    def test_param_map_remapping_and_omission_of_identity(self) -> None:
+        reordered = reg.RawCatalogPair(
+            catalog_module="synth.py",
+            statement_id="exec.synth.param_map",
+            inventory_key=None,
+            domain="execution",
+            domains=("execution",),
+            direction="read",
+            file="worker/src/lib/riskAudit.ts",
+            symbol="SYNTH_PM",
+            d1_sql="SELECT id FROM risk_audit_log WHERE account_id = ? AND symbol = ?",
+            pg_sql="SELECT id FROM execution.risk_audit_log WHERE symbol = $1 AND account_id = $2",
+            param_map=(1, 0),
+        )
+        dedup = reg.RawCatalogPair(
+            catalog_module="synth.py",
+            statement_id="exec.synth.param_dedup",
+            inventory_key=None,
+            domain="execution",
+            domains=("execution",),
+            direction="read",
+            file="worker/src/lib/riskAudit.ts",
+            symbol="SYNTH_DEDUP",
+            d1_sql="SELECT id FROM risk_audit_log WHERE account_id = ? OR trigger_event = ?",
+            pg_sql="SELECT id FROM execution.risk_audit_log WHERE account_id = $1 OR trigger_event = $1",
+            param_map=(0,),
+        )
+        built = reg.build_registry(REPO_ROOT, extra_pairs=(reordered, dedup))
+        self.assertEqual(built.errors, [])
+        payload = reg.build_json_payload(built)
+        # Identity entries omit param_map (SPEC §3 #1)
+        normal = [e for e in payload["static"] if "exec.risk_audit.insert" in e["statement_ids"]][0]
+        self.assertNotIn("param_map", normal)
+        runtime = loader.PgSqlRegistry(payload)
+        hit = runtime.lookup("execution", reordered.d1_sql, ["ACCT-9", "2330"])
+        self.assertEqual(hit.params, ("2330", "ACCT-9"))
+        self.assertEqual(hit.param_map, (1, 0))
+        hit_d = runtime.lookup("execution", dedup.d1_sql, ["SAME", "SAME"])
+        self.assertEqual(hit_d.params, ("SAME",))
+
+    def test_universal_catalog_discovery_supports_all_conventions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sv_w2_cat_") as tmp_s:
+            tmp = Path(tmp_s)
+            cat_file = tmp / "custom_batch_sql_catalog.py"
+            cat_file.write_text(
+                """
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class CustomPair:
+    statement_id: str
+    inventory_key: str
+    domain: str
+    direction: str
+    file: str
+    d1_sql: str
+    pg_sql: str
+
+LOCAL_SQLITE_EXEMPT_KEYS = frozenset({"paper:read:1111111111111111"})
+
+CATALOG = [
+    {
+        "statement_id": "core.custom.dict_entry",
+        "domain": "core",
+        "direction": "read",
+        "file": "worker/src/lib/riskAudit.ts",
+        "d1_sql": "SELECT id FROM stocks WHERE symbol = ?",
+        "pg_sql": "SELECT id FROM core.stocks WHERE symbol = $1",
+    }
+]
+
+def load_custom_sql_pairs(repo_root):
+    return {
+        "k1": CustomPair(
+            statement_id="core.custom.pair_loader",
+            inventory_key="core:read:2222222222222222",
+            domain="core",
+            direction="read",
+            file="worker/src/lib/riskAudit.ts",
+            d1_sql="SELECT symbol FROM stocks WHERE id = ?",
+            pg_sql="SELECT symbol FROM core.stocks WHERE id = $1",
+        )
+    }
+
+def load_custom_secondary_variants(repo_root):
+    return [
+        CustomPair(
+            statement_id="core.custom.secondary",
+            inventory_key="core:read:3333333333333333",
+            domain="core",
+            direction="read",
+            file="worker/src/lib/riskAudit.ts",
+            d1_sql="SELECT name FROM stocks WHERE id = ?",
+            pg_sql="SELECT name FROM core.stocks WHERE id = $1",
+        )
+    ]
+""",
+                encoding="utf-8",
+            )
+            pairs, _ow, exempt, loaded = reg.load_all_catalogs(REPO_ROOT, catalog_dir=tmp)
+            self.assertEqual(loaded, ["custom_batch_sql_catalog.py"])
+            self.assertEqual(len(pairs), 3)
+            self.assertIn("paper:read:1111111111111111", exempt)
+
+    # -----------------------------------------------------------------------
+    # Mutation RED Tests (SPEC §3 #2 & Prompt)
+    # -----------------------------------------------------------------------
+
+    def test_mutation_red_conflicting_d1_to_pg_mapping_fails_generator(self) -> None:
+        base = reg.build_registry(REPO_ROOT)
+        sample = base.static_entries[0]
+        conflict_pair = reg.RawCatalogPair(
+            catalog_module="conflict_catalog.py",
+            statement_id="conflict.evil.override",
+            inventory_key=None,
+            domain=sample["domain"],
+            domains=(sample["domain"],),
+            direction=sample["direction"],
+            file=sample["source_files"][0],
+            symbol="CONFLICT_PG_SQL",
+            d1_sql="   " + sample["d1_sql"] + "   \n",  # whitespace-variant duplicate!
+            pg_sql=sample["pg_sql"] + " /* MUTATED_CONFLICT */",
+        )
+        res = reg.build_registry(REPO_ROOT, extra_pairs=(conflict_pair,))
+        self.assertTrue(
+            any(e.startswith("conflicting_pg_sql_mapping:") for e in res.errors),
+            f"Expected conflicting_pg_sql_mapping error, got: {res.errors}",
+        )
+
+    def test_mutation_red_stale_generated_file_fails_bidirectional_check(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sv_w2_stale_") as tmp_s:
+            tmp = Path(tmp_s)
+            ts_dir = tmp / "worker" / "src" / "generated"
+            json_path = tmp / "ml-controller" / "services" / "generated" / "pg_sql_registry.json"
+            res = reg.build_registry(REPO_ROOT)
+            reg.write_generated_files(REPO_ROOT, res, ts_dir=ts_dir, json_path=json_path)
+
+            # Mutate generated JSON -> check_generated_freshness MUST fail RED
+            json_path.write_text(json_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            errs = reg.check_generated_freshness(REPO_ROOT, res, ts_dir=ts_dir, json_path=json_path)
+            self.assertTrue(any("stale_generated_file:" in e for e in errs), errs)
+
+    def test_mutation_red_mutated_production_d1_constant_fails_fidelity_check(self) -> None:
+        """Mutate a real production D1 SQL constant in an isolated copy -> Direction 2 FAILS RED!"""
+        with tempfile.TemporaryDirectory(prefix="sv_w2_mut_") as tmp_s:
+            tmp = Path(tmp_s)
+            # Copy ONLY the files needed for riskAudit fidelity check
+            rel_file = "worker/src/lib/riskAudit.ts"
+            src_file = REPO_ROOT / rel_file
+            dst_file = tmp / rel_file
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+
+            # Build real registry from live repo first
+            res = reg.build_registry(REPO_ROOT)
+            risk_entries = [e for e in res.static_entries if rel_file in e["source_files"]]
+            self.assertGreaterEqual(len(risk_entries), 3)
+
+            # Mutate the production SQL constant on disk (simulating drift between prod file and registry)
+            mutated_src = src_file.read_text(encoding="utf-8").replace(
+                "DELETE FROM risk_audit_log WHERE timestamp < datetime('now', '-90 days')",
+                "DELETE FROM risk_audit_log WHERE timestamp < datetime('now', '-180 days')",
+            )
+            self.assertNotEqual(mutated_src, src_file.read_text(encoding="utf-8"))
+            dst_file.write_text(mutated_src, encoding="utf-8")
+
+            subset = reg.RegistryBuildResult(
+                static_entries=risk_entries,
+                template_entries=[],
+                optional_where_templates=[],
+                loaded_catalogs=res.loaded_catalogs,
+                exempt_keys={},
+                raw_pairs=[],
+            )
+            fidelity_errors = reg.verify_production_fidelity(tmp, subset)
+            self.assertTrue(
+                any(e.startswith("ghost_registry_entry_not_in_production:execution:") for e in fidelity_errors),
+                f"Expected ghost_registry_entry_not_in_production error, got: {fidelity_errors}",
+            )
+
+    def test_split_by_domain_codegen_and_auto_threshold(self) -> None:
+        res = reg.build_registry(REPO_ROOT)
+        with tempfile.TemporaryDirectory(prefix="sv_w2_split_") as tmp_s:
+            tmp = Path(tmp_s)
+            ts_dir = tmp / "worker" / "src" / "generated"
+            json_path = tmp / "ml-controller" / "services" / "generated" / "pg_sql_registry.json"
+            # Force auto-split via tiny threshold (100 bytes < ~13 KB)
+            written = reg.write_generated_files(
+                REPO_ROOT,
+                res,
+                ts_dir=ts_dir,
+                json_path=json_path,
+                split_threshold_bytes=100,
+            )
+            self.assertEqual(written["mode"], "split-by-domain")
+            self.assertIn("pgSqlRegistry.ts", written["ts_files"])
+            self.assertIn("pgSqlRegistry.execution.ts", written["ts_files"])
+            self.assertIn("pgSqlRegistry.research.ts", written["ts_files"])
+            # Freshness passes with matching threshold
+            errs = reg.check_generated_freshness(
+                REPO_ROOT, res, ts_dir=ts_dir, json_path=json_path, split_threshold_bytes=100
+            )
+            self.assertEqual(errs, [])
+            # Switching back to single-file mode cleans up stale split chunk files
+            written2 = reg.write_generated_files(
+                REPO_ROOT, res, ts_dir=ts_dir, json_path=json_path, split_by_domain=False
+            )
+            self.assertEqual(written2["mode"], "single-file")
+            self.assertFalse((ts_dir / "pgSqlRegistry.execution.ts").exists())
+
+    def test_live_pg16_dynamic_template_dispatch_if_dsn_configured(self) -> None:
+        dsn = os.environ.get("TEST_PG988W2_DSN", "").strip()
+        if not dsn:
+            self.skipTest("TEST_PG988W2_DSN not set (offline mode)")
+        import psycopg
+
+        r = loader.PgSqlRegistry.from_file(
+            REPO_ROOT / "ml-controller" / "services" / "generated" / "pg_sql_registry.json"
+        )
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE SCHEMA IF NOT EXISTS research;")
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS research.strategy_backtest_results (
+                        candidate_id TEXT NOT NULL,
+                        run_id TEXT NOT NULL,
+                        decision TEXT
+                    );
+                    TRUNCATE research.strategy_backtest_results;
+                    """
+                )
+                cur.executemany(
+                    "INSERT INTO research.strategy_backtest_results (candidate_id, run_id, decision) VALUES (%s, %s, %s)",
+                    [(f"cand_{i}", "run_live", "keep") for i in range(500)],
+                )
+
+            with psycopg.RawCursor(conn) as raw_cur:
+                for arity in (1, 2, 250, 500):
+                    marks = ", ".join("?" for _ in range(arity))
+                    d1_sel = f"SELECT candidate_id FROM strategy_backtest_results WHERE candidate_id IN ({marks}) AND run_id = ?"
+                    ids = [f"cand_{i}" for i in range(arity)]
+                    hit = r.lookup("research", d1_sel, [*ids, "run_live"])
+                    raw_cur.execute(hit.pg_sql, list(hit.params or ()))
+                    rows = raw_cur.fetchall()
+                    self.assertEqual(len(rows), arity)
+
+                    d1_upd = f"UPDATE strategy_backtest_results SET decision = ? WHERE candidate_id IN ({marks}) AND run_id = ?"
+                    hit_u = r.lookup("research", d1_upd, [f"upd_{arity}", *ids, "run_live"])
+                    raw_cur.execute(hit_u.pg_sql, list(hit_u.params or ()))
+                    self.assertEqual(raw_cur.rowcount, arity)
+
+
+if __name__ == "__main__":
+    unittest.main()

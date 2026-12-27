@@ -2,6 +2,7 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sourceReleaseTable } from './retentionSourceRelease'
 import type { RetentionArchiveSource } from './retentionArchiveOnly'
+import { pgExecutorForDatabase } from './pgD1Adapter'
 
 // An archive whose exact delete never committed (R2 + ops manifest written, source batch failed)
 // has no source release receipt, because the receipt is written in the same D1 batch as the
@@ -21,18 +22,28 @@ export async function retireUnreleasedArchive(
   artifactId: string,
 ): Promise<OrphanArchiveOutcome> {
   const ops = databaseForDataDomain(env, 'ops')
-  const artifact = await ops.prepare(`SELECT artifact_id,domain,schema_version,retention_class,status FROM run_artifacts
+  const opsPg = pgExecutorForDatabase(ops)
+  const sourcePg = pgExecutorForDatabase(sourceDb)
+  const artifact = opsPg
+    ? ((await opsPg.query<Record<string, string>>(RETENTION_ORPHAN_ARCHIVES_PG_SQL.selectArtifact.pgSql, [artifactId])).rows[0] ?? null)
+    : await ops.prepare(`SELECT artifact_id,domain,schema_version,retention_class,status FROM run_artifacts
     WHERE artifact_id=?`).bind(artifactId).first<Record<string, string>>()
   if (!artifact || artifact.domain !== `retention_${policyId}_${source.datasetId}`
       || artifact.schema_version !== 'd1-retention-hot-window-drain-v1'
       || artifact.retention_class !== 'ten_year_cold_archive' || artifact.status !== 'ready') return 'not_archive'
-  const receipt = await sourceDb.prepare(`SELECT 1 AS ok FROM ${sourceReleaseTable(source.sourceDomain)} WHERE artifact_id=?`)
-    .bind(artifactId).first()
+  const receipt = sourcePg
+    ? ((await sourcePg.query(buildCheckSourceReleaseReceiptPgSql(source.sourceDomain), [artifactId])).rows[0] ?? null)
+    : await sourceDb.prepare(`SELECT 1 AS ok FROM ${sourceReleaseTable(source.sourceDomain)} WHERE artifact_id=?`)
+      .bind(artifactId).first()
   // Released: the delete committed; reconcileRetentionReleases publishes its ops proof.
   if (receipt) return 'released'
-  await ops.prepare(`UPDATE run_artifacts SET retention_class='staging_orphan',
-      retain_until=datetime('now','+7 days'), updated_at=CURRENT_TIMESTAMP
-    WHERE artifact_id=? AND retention_class='ten_year_cold_archive' AND status='ready'`).bind(artifactId).run()
+  if (opsPg) {
+    await opsPg.execute(RETENTION_ORPHAN_ARCHIVES_PG_SQL.retireArtifact.pgSql, [artifactId])
+  } else {
+    await ops.prepare(`UPDATE run_artifacts SET retention_class='staging_orphan',
+        retain_until=datetime('now','+7 days'), updated_at=CURRENT_TIMESTAMP
+      WHERE artifact_id=? AND retention_class='ten_year_cold_archive' AND status='ready'`).bind(artifactId).run()
+  }
   return 'retired'
 }
 
@@ -44,7 +55,10 @@ export async function retireRecentUnreleasedArchives(
   policyId: string,
 ): Promise<{ checked: number; retired: number }> {
   const ops = databaseForDataDomain(env, 'ops')
-  const items = (await ops.prepare(`SELECT DISTINCT CASE WHEN json_valid(i.evidence_json)
+  const opsPg = pgExecutorForDatabase(ops)
+  const items = opsPg
+    ? (await opsPg.query<{ artifact_id: string }>(RETENTION_ORPHAN_ARCHIVES_PG_SQL.listRecentFailedArtifacts.pgSql, [`hot-drain:${source.datasetId}`])).rows
+    : (await ops.prepare(`SELECT DISTINCT CASE WHEN json_valid(i.evidence_json)
       THEN json_extract(i.evidence_json,'$.artifact_id') END AS artifact_id
     FROM data_retention_run_items i
     WHERE i.dataset_id=? AND i.completed_at>=datetime('now','-30 days') AND i.status='error'
@@ -56,3 +70,37 @@ export async function retireRecentUnreleasedArchives(
   }
   return { checked: items.length, retired }
 }
+
+export function buildCheckSourceReleaseReceiptPgSql(sourceDomain: string): string {
+  const releaseTable = sourceReleaseTable(sourceDomain)
+  return ({
+    pgSql: `SELECT 1 AS ok FROM ${sourceDomain}.${releaseTable} WHERE artifact_id = $1`,
+  }).pgSql
+}
+
+export const RETENTION_ORPHAN_ARCHIVES_PG_SQL = {
+  selectArtifact: {
+    pgSql: `SELECT artifact_id, domain, schema_version, retention_class, status
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1`,
+  },
+  retireArtifact: {
+    pgSql: `UPDATE ops.run_artifacts
+   SET retention_class = 'staging_orphan',
+       retain_until = to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '7 days', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1
+   AND retention_class = 'ten_year_cold_archive'
+   AND status = 'ready'`,
+  },
+  listRecentFailedArtifacts: {
+    pgSql: `SELECT DISTINCT CASE WHEN sv_compat.json_valid(i.evidence_json)
+      THEN sv_compat.json_extract(i.evidence_json, '$.artifact_id') END AS artifact_id
+  FROM ops.data_retention_run_items i
+ WHERE i.dataset_id = $1
+   AND i.completed_at >= to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '30 days', 'YYYY-MM-DD HH24:MI:SS')
+   AND i.status = 'error'
+   AND CASE WHEN sv_compat.json_valid(i.evidence_json) THEN sv_compat.json_extract(i.evidence_json, '$.artifact_id') END IS NOT NULL
+ LIMIT 50`,
+  },
+} as const

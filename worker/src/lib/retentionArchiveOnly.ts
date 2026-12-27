@@ -495,6 +495,28 @@ async function loadRows(
   limit: number,
   cursor: ArchiveCursor | null,
 ): Promise<Record<string, unknown>[]> {
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    const domain = resolvePgRetentionDomain(source)
+    const tableName = resolvePgRetentionTableName(source)
+    if (!tableName) throw new Error(`retention_archive_pg_table_invalid:${source.datasetId}`)
+    const colRes = await pg.query<{ name: string }>(
+      ({
+        pgSql: `SELECT column_name AS name
+  FROM information_schema.columns
+ WHERE table_schema = $1
+   AND table_name = $2
+   AND column_name <> 'legacy_rowid'
+ ORDER BY ordinal_position ASC`,
+      }).pgSql,
+      [domain, tableName],
+    )
+    const columns = colRes.rows.map((r) => r.name)
+    const pgSql = buildRetentionArchiveOnlyQueryPg(source, cursor, columns)
+    const binds = retentionArchiveOnlyBinds(source, cutoffDate, cursor, limit)
+    const res = await pg.query<Record<string, unknown>>(pgSql, binds)
+    return res.rows
+  }
   const maxAttempts = 4
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
@@ -553,7 +575,10 @@ type PolicyRow = {
 }
 
 async function loadPolicy(opsDb: D1Database, policyId: RetentionArchiveOnlyPolicyId): Promise<PolicyRow> {
-  const row = await opsDb.prepare(`
+  const pg = pgExecutorForDatabase(opsDb)
+  const row = pg
+    ? ((await pg.query<PolicyRow>(RETENTION_ARCHIVE_ONLY_PG_SQL.loadPolicy.pgSql, [policyId])).rows[0] ?? null)
+    : await opsDb.prepare(`
     SELECT policy_id, hot_retention_days, cold_retention_days, archive_store,
            hard_reference_protected, status
       FROM data_retention_policies
@@ -642,7 +667,11 @@ async function runR2Policy(
         if (finalArchive) sourceCutoff = LEGACY_FINAL_ARCHIVE_CUTOFF
       }
       const source = retentionSourceAtCutoff(configured, sourceCutoff)
-      const rows = await loadRows(sourceDatabase(env, source.sourceDomain), source, sourceCutoff, limit, cursor)
+      const srcDb = sourceDatabase(env, source.sourceDomain)
+      const ownerFields = source.sourceDomain === 'legacy'
+        ? { source_engine: 'd1' as const, routing_revision: 'legacy:d1' }
+        : retentionReceiptOwnerFields(await readRetentionOwnerAtRoundStart(env, source.sourceDomain, srcDb))
+      const rows = await loadRows(srcDb, source, sourceCutoff, limit, cursor)
       scannedRows += rows.length
       const watermark = frozen && !finalArchive && rows.length < limit
         ? frozenSourceWatermark(cursor, cutoffDate)
@@ -656,6 +685,7 @@ async function runR2Policy(
           cycleComplete: finalArchive,
           evidence: {
             archive_only: true, archive_store: 'r2', cutoff_date: sourceCutoff, reason: 'no_new_eligible_rows',
+            ...ownerFields,
             ...(watermark ? { frozen_source_watermark: true } : {}),
             ...(finalArchive ? { legacy_final_archive: true } : {}),
           },
@@ -713,6 +743,7 @@ async function runR2Policy(
         evidence: {
           archive_only: true,
           archive_store: 'r2',
+          ...ownerFields,
           ...(watermark ? { frozen_source_watermark: true } : {}),
           artifact_id: artifact.artifact_id,
           r2_key: artifact.r2_key,
@@ -771,11 +802,18 @@ async function runGcsPreflightPolicy(
   const runId = `retention-archive-only:${policyId}:${businessDate}:${Date.now().toString(36)}`
   const cutoffDate = dateOffset(businessDate, -Number(policy.hot_retention_days))
   const learningDb = databaseForDataDomain(env, 'learning')
+  const learningPg = pgExecutorForDatabase(learningDb)
+  const ownerFields = retentionReceiptOwnerFields(await readRetentionOwnerAtRoundStart(env, 'learning', learningDb))
   const errors: string[] = []
   let scannedRows = 0
   await beginRetentionRun(opsDb, { runId, policyId, businessDate })
   for (const source of config.sources) {
-    const countRow = await learningDb.prepare(`
+    const countRow = learningPg
+      ? ((await learningPg.query<{ cold_rows?: number }>(
+        buildGcsPreflightColdRowCountPgSql(source.datasetId, source.dateColumn),
+        [cutoffDate],
+      )).rows[0] ?? null)
+      : await learningDb.prepare(`
       SELECT COUNT(*) AS cold_rows
         FROM ${source.datasetId}
        WHERE ${source.dateColumn} < ?
@@ -788,7 +826,7 @@ async function runGcsPreflightPolicy(
       await checkpointRetentionItem(opsDb, {
         runId, policyId, datasetId: source.datasetId, status: 'error', scannedRows: coldRows,
         deletedRows: 0, backlogRemaining: true, error: message,
-        evidence: { archive_only: true, archive_store: 'gcs', deleted_rows: 0, cutoff_date: cutoffDate },
+        evidence: { archive_only: true, archive_store: 'gcs', deleted_rows: 0, cutoff_date: cutoffDate, ...ownerFields },
       })
     } else {
       await checkpointRetentionItem(opsDb, {
@@ -799,6 +837,7 @@ async function runGcsPreflightPolicy(
           archive_store: 'gcs',
           deleted_rows: 0,
           cutoff_date: cutoffDate,
+          ...ownerFields,
           reason: 'no_eligible_cold_rows_no_payload_transfer',
         },
       })
@@ -877,3 +916,137 @@ export function summarizeRetentionArchiveOnly(result: Awaited<ReturnType<typeof 
     `failed=${result.failed_policies.join(',') || 'none'}`,
   ].join(' ')
 }
+
+// Card #798 PR-B (SPEC v2 §3 G2): PG-native archive-only SQL builders reusing PR #927's
+// single canonical `PG_RETENTION_KEY_COLUMN_BY_TABLE` & `resolvePgCandidateScan` in
+// `retentionExactRows.ts` (PR #934's duplicate key map & market/fundamental builders removed).
+import { pgExecutorForDatabase } from './pgD1Adapter'
+import {
+  qualifySimplePgTableRef,
+  resolvePgCandidateScan,
+  resolvePgRetentionDomain,
+  resolvePgRetentionKeyColumn,
+  resolvePgRetentionTableName,
+} from './retentionExactRows'
+import {
+  readRetentionOwnerAtRoundStart,
+  retentionReceiptOwnerFields,
+} from './retentionOwnerGuard'
+const PG_ARCHIVE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+const PG_INDEXED_ARCHIVE_DATES: Readonly<Record<string, string>> = {
+  predictions: 'predictions.prediction_date',
+  stock_prices: 'stock_prices.date',
+  technical_indicators: 'technical_indicators.date',
+  chip_data: 'chip_data.date',
+  margin_data: 'margin_data.date',
+  canonical_fundamental_features: 'canonical_fundamental_features.available_date',
+  strategy_decision_log: 'strategy_decision_log.date',
+  strategy_label_matrix_v4: 'strategy_label_matrix_v4.signal_date',
+  price_horizon_labels_v1: 'price_horizon_labels_v1.price_date',
+  price_horizon_labels_v2: 'price_horizon_labels_v2.price_date',
+  price_horizon_label_rejections_v1: 'price_horizon_label_rejections_v1.price_date',
+  pit_factor_shadow_daily_v1: 'pit_factor_shadow_daily_v1.signal_date',
+  persona_opinions: 'persona_opinions.date',
+  strategy_candidate_contexts: 'strategy_candidate_contexts.date',
+  meta_shadow_decisions: 'meta_shadow_decisions.business_date',
+  s12_replay_trade_outcomes: 's12_replay_trade_outcomes.trade_date',
+  s12_structure_snapshots: 's12_structure_snapshots.trade_date',
+  selection_reference_snapshots_v1: 'selection_reference_snapshots_v1.signal_date',
+  canonical_selection_outcomes_v1: 'canonical_selection_outcomes_v1.signal_date',
+  pending_buy_filter_audit: 'pending_buy_filter_audit.trade_date',
+  pending_buy_runs: 'pending_buy_runs.trade_date',
+  paper_execution_events: 'paper_execution_events.trade_date',
+  paper_decision_attribution: 'paper_decision_attribution.trade_date',
+  exit_shadow_log: 'exit_shadow_log.date',
+  screener_funnel_items: 'screener_funnel_items.date',
+  canonical_broker_rank_daily: 'canonical_broker_rank_daily.date',
+  stock_theme_features: 'stock_theme_features.date',
+  theme_signals: 'theme_signals.date',
+  sector_flow: 'sector_flow.date',
+  sector_flow_stocks: 'sector_flow_stocks.date',
+  canonical_regime_context_daily: 'canonical_regime_context_daily.date',
+  canonical_regime_context_tw_business_indicators: 'canonical_regime_context_daily.date',
+  canonical_institutional_amount_daily: 'canonical_institutional_amount_daily.date',
+  canonical_futures_daily: 'canonical_futures_daily.date',
+}
+
+export function buildRetentionArchiveOnlyQueryPg(
+  source: RetentionArchiveSource,
+  cursor: ArchiveCursor | null,
+  columns: readonly string[],
+): string {
+  if (!columns.length || columns.some((c) => !PG_ARCHIVE_IDENT_RE.test(c))) {
+    throw new Error('retention_archive_pg_columns_invalid')
+  }
+  const domain = resolvePgRetentionDomain(source)
+  const tableName = resolvePgRetentionTableName(source)
+  if (!tableName || !PG_ARCHIVE_IDENT_RE.test(tableName)) {
+    throw new Error(`retention_archive_pg_table_invalid:${source.datasetId}`)
+  }
+  const keyCol = resolvePgRetentionKeyColumn(source)
+  const qualifiedTable = `${domain}."${tableName}"`
+  const pgDateExpr = qualifySimplePgTableRef(source.dateExpression, tableName, domain)
+  const pgKeyExpr = `${qualifiedTable}."${keyCol}"`
+  const scan = resolvePgCandidateScan(source, domain, undefined, '$1')
+  const archiveDate = PG_INDEXED_ARCHIVE_DATES[source.datasetId] === source.dateExpression
+    ? pgDateExpr
+    : `substr(${pgDateExpr}, 1, 10)`
+  const innerSelectCols = columns.map((c) => `${qualifiedTable}."${c}"`).join(', ')
+  const outerSelectCols = columns.map((c) => `archive_rows."${c}"`).join(', ')
+  const hasCur = hasCursor(cursor)
+  const hasLowerBound = boundsLegacyCursor(source, cursor)
+  let nextParam = 2
+  const lowerBoundClause = hasLowerBound ? `AND ${pgDateExpr} >= $${nextParam++}` : ''
+  const cursorPredicate = hasCur
+    ? `AND (archive_rows.__archive_date, archive_rows.__cursor_key) > ($${nextParam++}::text, $${nextParam++}::bigint)`
+    : ''
+  const limitParam = `$${nextParam}`
+  return ({
+    pgSql: `SELECT archive_rows.__cursor_key, archive_rows.__archive_date, ${outerSelectCols}
+  FROM (
+    SELECT ${pgKeyExpr} AS __cursor_key,
+           ${archiveDate} AS __archive_date,
+           ${innerSelectCols}
+      FROM ${qualifiedTable}
+     WHERE ${pgDateExpr} IS NOT NULL
+       AND ${pgDateExpr} < ${scan.upperBound}
+       ${lowerBoundClause}
+       AND (${scan.eligibilitySql})
+  ) AS archive_rows
+ WHERE archive_rows.__archive_date IS NOT NULL
+   ${cursorPredicate}
+ ORDER BY archive_rows.__archive_date ASC, archive_rows.__cursor_key ASC
+ LIMIT ${limitParam}`,
+  }).pgSql
+}
+
+const PG_GCS_PREFLIGHT_ALLOWLIST: Readonly<Record<string, string>> = {
+  active8_oof_predictions: 'prediction_date',
+  allocator_ev_oof_snapshots: 'snapshot_date',
+  l4_oof_predictions: 'prediction_date',
+}
+
+export function buildGcsPreflightColdRowCountPgSql(
+  datasetId: 'active8_oof_predictions' | 'allocator_ev_oof_snapshots' | 'l4_oof_predictions',
+  dateColumn: 'prediction_date' | 'snapshot_date',
+): string {
+  if (PG_GCS_PREFLIGHT_ALLOWLIST[datasetId] !== dateColumn) {
+    throw new Error(`retention_gcs_preflight_pg_source_invalid:${datasetId}:${dateColumn}`)
+  }
+  return ({
+    pgSql: `SELECT COUNT(*) AS cold_rows
+  FROM learning.${datasetId}
+ WHERE ${dateColumn} < $1`,
+  }).pgSql
+}
+
+export const RETENTION_ARCHIVE_ONLY_PG_SQL = {
+  loadPolicy: {
+    statementKey: 'ops:read:00f257c7eab916f4',
+    pgSql: `SELECT policy_id, hot_retention_days, cold_retention_days, archive_store,
+       hard_reference_protected, status
+  FROM ops.data_retention_policies
+ WHERE policy_id = $1`,
+  },
+} as const

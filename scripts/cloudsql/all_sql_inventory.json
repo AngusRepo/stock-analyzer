@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 53
       },
       "market": {
         "total": 569,
@@ -23264,8 +23264,8 @@
       "untranslatable_reason": "sum_non_bigint_unsupported",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row aggregate INSERT ... SELECT FROM meta_shadow_decisions ON CONFLICT (policy_id) DO UPDATE into learning.meta_shadow_cold_stats_v1 inside the retention release transaction; aligned byte-for-byte with PR #927 retentionExactRows.ts and PR #937 retentionPredictionColdStats.ts via retention_exact_delete:'learning':'meta_shadow_decisions' advisory lock (5s lock_timeout) + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:6bb5fca2c8ccd66e",
@@ -46731,8 +46731,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Atomic retention delete + release receipt in ONE statement (WITH del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...) SELECT ..., CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END); serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout, aligned byte-for-byte with PR #927 retentionExactRows.ts) + static fixed-allowlist ascending <key> FOR UPDATE row lock (43 PG retention-eligible tables; execution.broker_execution_*, research.strategy_mining_runs, core.* excluded fail-closed) + static FOR SHARE floor guard + column-by-column compare before delete."
     },
     {
       "statement_key": "multi_domain:read:fa31f8b5f5c5cb79",

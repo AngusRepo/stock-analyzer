@@ -26,6 +26,7 @@ Run against an isolated ephemeral PG16 instance (`LC_COLLATE='C'`, DB `^sv_test_
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
 import sqlite3
 import sys
@@ -428,8 +429,46 @@ class TestCard1008RegistryHolesLivePg16(unittest.TestCase):
         self.assertEqual(states[0]["state_sql"].count("INSERT INTO \"paper_settlements\""), 2144)
         self.assertEqual(states[0]["state_sql"].count("INSERT INTO \"paper_corporate_sessions_v1\""), 2501)
         self.assertIn("RAISE(ABORT, 'p5_rearm_audit_is_append_only')", states[1]["state_sql"])
+        self.assertEqual(states[0]["domain_schema_checksums"], {})
+        expected_schema_shas = {
+            dom: hashlib.sha256((REPO_ROOT / f"worker/domain-schemas/{dom}.sql").read_bytes()).hexdigest()
+            for dom in sorted(set(ownership.values()))
+        }
+        self.assertEqual(states[1]["domain_schema_checksums"], expected_schema_shas)
         self.assertEqual(states[1]["state_sql"], states[0]["state_sql"])
-        self.assertEqual(states[1], states[0])
+        self.assertEqual(
+            {k: v for k, v in states[1].items() if k != "domain_schema_checksums"},
+            {k: v for k, v in states[0].items() if k != "domain_schema_checksums"},
+        )
+
+    def test_live_06_capture_native_bootstrap_rejects_pg_extra_column_on_live_pg16(self) -> None:
+        """SA decision #1 live PG16 proof: extra PG column (even on empty or SELECT * table) fails closed."""
+        ownership: dict[str, str] = {}
+        with self.pg_conn.cursor() as cur:
+            cur.execute("SELECT nspname, relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE relkind = 'r' AND nspname = ANY(%s)", (list(self.scons),))
+            pg_tables = {(d, t) for d, t in cur.fetchall()}
+        for dom, scon in self.scons.items():
+            for (name,) in [tuple(r) for r in scon.execute("SELECT name FROM sqlite_master WHERE type='table'")]:
+                if (dom, name) in pg_tables:
+                    ownership.setdefault(name, dom)
+
+        for target_table in ("paper_exit_intents", "paper_accounts"):
+            try:
+                with self.pg_conn.cursor() as cur:
+                    cur.execute(f"ALTER TABLE paper.{target_table} ADD COLUMN pg_drift_extra_col TEXT")
+                self.pg_conn.commit()
+                with self.assertRaisesRegex(
+                    ValueError, f"native_bootstrap_domain_schema_columns_extra:{target_table}:pg_drift_extra_col"
+                ):
+                    capture_native_bootstrap(
+                        domain_queries={d: (lambda sql, params, d=d: self._pg_query(d, sql, params)) for d in self.scons},
+                        ownership=ownership, account_id=1, signal_date="2026-12-25", frozen_kv={},
+                    )
+            finally:
+                with self.pg_conn.cursor() as cur:
+                    cur.execute(f"ALTER TABLE paper.{target_table} DROP COLUMN IF EXISTS pg_drift_extra_col")
+                self.pg_conn.commit()
 
 
 if __name__ == "__main__":

@@ -23,14 +23,15 @@ NATIVE_BOOTSTRAP_PG_SCHEMA_SOURCE = 'pg:worker/domain-schemas'
 
 
 def _domain_file_query(domain: str):
-    """`query(sql, params)` over an empty SQLite database built from the domain's schema file."""
+    """Return `(query(sql, params), sha256)` over an empty SQLite database built from the domain's schema file."""
     roots = [parent for parent in Path(__file__).resolve().parents[1:3] if (parent / 'worker/domain-schemas').is_dir()]
     if not roots:
         raise ValueError('native_bootstrap_domain_schema_missing:' + domain)
+    raw_bytes = (roots[0] / 'worker/domain-schemas' / f'{domain}.sql').read_bytes()
     db = sqlite3.connect(':memory:')
     db.row_factory = sqlite3.Row
-    db.executescript((roots[0] / 'worker/domain-schemas' / f'{domain}.sql').read_text(encoding='utf-8'))
-    return lambda sql, params: [dict(row) for row in db.execute(sql, params)]
+    db.executescript(raw_bytes.decode('utf-8'))
+    return (lambda sql, params: [dict(row) for row in db.execute(sql, params)]), hashlib.sha256(raw_bytes).hexdigest()
 
 
 def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str], account_id: int,
@@ -46,12 +47,17 @@ def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str],
         raise ValueError('native_bootstrap_table_identifier_invalid')
     def collect():
         schema, rows, auxiliary = {}, {}, []
+        schema_checksums, file_queries = {}, {}
         copied_bytes = 0
         for domain in sorted(set(ownership.values())):
             query = domain_queries[domain]
             # No row data from unrelated user/chat/research tables is copied.
             on_pg = None
-            for source in (query, lambda sql, params: _domain_file_query(domain)(sql, params)):
+            def _load_file_query(sql, params, _dom=domain):
+                if _dom not in file_queries:
+                    file_queries[_dom], schema_checksums[_dom] = _domain_file_query(_dom)
+                return file_queries[_dom](sql, params)
+            for source in (query, _load_file_query):
                 tables = source("SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name", [])
                 objects = source("SELECT name,tbl_name,sql FROM sqlite_master WHERE type IN ('index','trigger') AND sql IS NOT NULL ORDER BY name", [])
                 if all(item['sql'] != NATIVE_BOOTSTRAP_PG_SCHEMA_SOURCE for item in tables):
@@ -62,6 +68,10 @@ def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str],
             missing = sorted((on_pg or set()) - {item['name'] for item in tables})
             if missing:
                 raise ValueError('native_bootstrap_domain_schema_table_missing:' + ','.join(missing))
+            if on_pg is not None:
+                extra = sorted({item['name'] for item in tables if ownership.get(item['name']) == domain} - on_pg)
+                if extra:
+                    raise ValueError('native_bootstrap_domain_schema_table_extra:' + ','.join(extra))
             for item in tables:
                 table = item['name']
                 if ownership.get(table) == domain and (on_pg is None or table in on_pg):
@@ -79,8 +89,19 @@ def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str],
             if domain != 'paper' and table not in {'stocks', 'daily_recommendations'}:
                 continue
             query = domain_queries[domain]
-            columns = query('SELECT cid, name, type, "notnull", dflt_value, pk FROM pragma_table_info(?)', [table])
+            columns, *file_cols_list = [
+                src('SELECT cid, name, type, "notnull", dflt_value, pk FROM pragma_table_info(?)', [table])
+                for src in ((query, file_queries[domain]) if domain in file_queries else (query,))
+            ]
             names = {column['name'] for column in columns}
+            if file_cols_list:
+                file_names = {column['name'] for column in file_cols_list[0]}
+                extra_cols = sorted(names - file_names)
+                if extra_cols:
+                    raise ValueError('native_bootstrap_domain_schema_columns_extra:' + table + ':' + ','.join(extra_cols))
+                missing_cols = sorted(file_names - names)
+                if missing_cols:
+                    raise ValueError('native_bootstrap_domain_schema_columns_missing:' + table + ':' + ','.join(missing_cols))
             primary = [column['name'] for column in sorted(columns, key=lambda c: c['pk']) if column['pk']]
             if any(not IDENTIFIER.fullmatch(name) for name in primary):
                 raise ValueError('native_bootstrap_column_identifier_invalid')
@@ -128,6 +149,9 @@ def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str],
                 if page and names - set(page[0]):
                     # On PG the column list is written in the registry; a column added later must not vanish.
                     raise ValueError('native_bootstrap_columns_missing:' + table)
+                if page and set(page[0]) - names:
+                    # Reject unexpected extra columns (e.g. drifted projection or synthetic legacy_rowid).
+                    raise ValueError('native_bootstrap_columns_extra:' + table)
                 copied_bytes += len(encode(page).encode('utf-8'))
                 if copied_bytes > max_copy_bytes:
                     raise ValueError('native_bootstrap_copy_bytes_exceeded:' + table)
@@ -137,10 +161,11 @@ def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str],
                 if len(page) < 1000:
                     break
             rows[table] = copied
-        return {'schema': schema, 'rows': rows, 'auxiliary': auxiliary}
+        return {'schema': schema, 'rows': rows, 'auxiliary': auxiliary}, schema_checksums
 
-    first = collect()
-    if digest(first) != digest(collect()):
+    first, first_schema_checksums = collect()
+    second, second_schema_checksums = collect()
+    if digest(first) != digest(second) or first_schema_checksums != second_schema_checksums:
         raise ValueError('native_bootstrap_source_changed_during_capture')
     if len(first['rows']['paper_accounts']) != 1:
         raise ValueError('native_bootstrap_account_missing_or_ambiguous')
@@ -173,6 +198,7 @@ def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str],
         db.close()
     return {'state_sql': raw, 'state_checksum': hashlib.sha256(raw.encode()).hexdigest(),
             'source_tables': source_tables, 'source_checksum': digest(first),
+            'domain_schema_checksums': first_schema_checksums,
             'seed_rows': first['rows']['daily_recommendations'], 'stock_rows': first['rows']['stocks'],
             'production_effect': False}
 

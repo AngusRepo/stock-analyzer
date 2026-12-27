@@ -2,6 +2,7 @@
 """Card #1008 (SPEC §3.1): offline gates. CI runs every `test_*.py` here except `*_live.py`."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import sys
@@ -18,7 +19,11 @@ for _p in (str(CLOUDSQL_DIR), str(REPO_ROOT / "ml-controller")):
 
 import build_pg_sql_registry as reg  # noqa: E402
 from services import pg_d1_adapter as adapter  # noqa: E402
-from services.native_paper_bootstrap import _NATIVE_BOOTSTRAP_PG_TABLE_SPECS  # noqa: E402
+from services.native_paper_bootstrap import (  # noqa: E402
+    NATIVE_BOOTSTRAP_PG_SCHEMA_SOURCE,
+    _NATIVE_BOOTSTRAP_PG_TABLE_SPECS,
+    capture_native_bootstrap,
+)
 from services.oof_storage_archive import (  # noqa: E402
     MAX_BYTES,
     TABLES as OOF_TABLES,
@@ -238,6 +243,120 @@ class TestCard1008RegistryHolesOffline(unittest.TestCase):
                     lines.count(entry["caller_anchor"]), entry["caller_anchor_count"],
                     f"#{entry['index']} {entry['caller_file']}",
                 )
+
+    def test_06_native_bootstrap_records_schema_sha256_and_rejects_pg_drift(self) -> None:
+        """SA decision #1: record used domain-schema sha256 in receipt and reject table/column drift in both directions."""
+        domains = ("core", "market", "paper")
+        dbs: dict[str, sqlite3.Connection] = {}
+        ownership: dict[str, str] = {}
+        try:
+            for dom in domains:
+                con = sqlite3.connect(":memory:")
+                con.row_factory = sqlite3.Row
+                con.executescript((REPO_ROOT / f"worker/domain-schemas/{dom}.sql").read_text(encoding="utf-8"))
+                dbs[dom] = con
+                for (name,) in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall():
+                    ownership.setdefault(name, dom)
+            dbs["paper"].execute("INSERT INTO paper_accounts(id,cash,initial_cash) VALUES(1,100000,100000)")
+            dbs["core"].execute("INSERT INTO stocks(id,symbol,name,market) VALUES(1,'2330','TSMC','TWSE')")
+            dbs["core"].execute(
+                "INSERT INTO daily_recommendations(date,stock_id,symbol,name,rank,score,reason) "
+                "VALUES('2026-12-25',1,'2330','TSMC',1,50,'seed')"
+            )
+
+            def make_query(dom: str, *, as_pg: bool, extra_row_col: str | None = None, drop_row_col: str | None = None):
+                def _q(sql: str, params: list[Any]) -> list[dict[str, Any]]:
+                    rows = [dict(r) for r in dbs[dom].execute(sql, params)]
+                    if as_pg and "FROM sqlite_master WHERE type='table'" in sql:
+                        return [{"name": r["name"], "sql": NATIVE_BOOTSTRAP_PG_SCHEMA_SOURCE} for r in rows]
+                    if as_pg and "FROM sqlite_master WHERE type IN ('index','trigger')" in sql:
+                        return []
+                    if extra_row_col and sql.startswith("SELECT * FROM paper_accounts"):
+                        return [{**r, extra_row_col: 1} for r in rows]
+                    if drop_row_col and sql.startswith("SELECT * FROM paper_accounts"):
+                        return [{k: v for k, v in r.items() if k != drop_row_col} for r in rows]
+                    return rows
+                return _q
+
+            d1_state = capture_native_bootstrap(
+                domain_queries={d: make_query(d, as_pg=False) for d in domains},
+                ownership=ownership, account_id=1, signal_date="2026-12-25", frozen_kv={},
+            )
+            pg_state = capture_native_bootstrap(
+                domain_queries={d: make_query(d, as_pg=True) for d in domains},
+                ownership=ownership, account_id=1, signal_date="2026-12-25", frozen_kv={},
+            )
+            expected_shas = {
+                d: hashlib.sha256((REPO_ROOT / f"worker/domain-schemas/{d}.sql").read_bytes()).hexdigest()
+                for d in domains
+            }
+            self.assertEqual(d1_state["domain_schema_checksums"], {})
+            self.assertEqual(pg_state["domain_schema_checksums"], expected_shas)
+            self.assertEqual(pg_state["state_sql"], d1_state["state_sql"])
+
+            # Paged row missing or extra column fails closed
+            with self.assertRaisesRegex(ValueError, "native_bootstrap_columns_missing:paper_accounts"):
+                capture_native_bootstrap(
+                    domain_queries={d: make_query(d, as_pg=True, drop_row_col="cash" if d == "paper" else None) for d in domains},
+                    ownership=ownership, account_id=1, signal_date="2026-12-25", frozen_kv={},
+                )
+            with self.assertRaisesRegex(ValueError, "native_bootstrap_columns_extra:paper_accounts"):
+                capture_native_bootstrap(
+                    domain_queries={d: make_query(d, as_pg=True, extra_row_col="legacy_rowid" if d == "paper" else None) for d in domains},
+                    ownership=ownership, account_id=1, signal_date="2026-12-25", frozen_kv={},
+                )
+
+            # PG extra column on an EMPTY table (paper_exit_intents) fails closed
+            dbs["paper"].execute("ALTER TABLE paper_exit_intents ADD COLUMN pg_only_extra TEXT")
+            with self.assertRaisesRegex(
+                ValueError, "native_bootstrap_domain_schema_columns_extra:paper_exit_intents:pg_only_extra"
+            ):
+                capture_native_bootstrap(
+                    domain_queries={d: make_query(d, as_pg=True) for d in domains},
+                    ownership=ownership, account_id=1, signal_date="2026-12-25", frozen_kv={},
+                )
+            # Re-open paper DB cleanly to test PG missing column + table mismatches
+            dbs["paper"].close()
+            dbs["paper"] = sqlite3.connect(":memory:")
+            dbs["paper"].row_factory = sqlite3.Row
+            dbs["paper"].executescript((REPO_ROOT / "worker/domain-schemas/paper.sql").read_text(encoding="utf-8"))
+            dbs["paper"].execute("INSERT INTO paper_accounts(id,cash,initial_cash) VALUES(1,100000,100000)")
+
+            # PG missing column (drop a column from PG table) fails closed
+            dbs["paper"].execute("ALTER TABLE paper_exit_intents DROP COLUMN last_error")
+            with self.assertRaisesRegex(
+                ValueError, "native_bootstrap_domain_schema_columns_missing:paper_exit_intents:last_error"
+            ):
+                capture_native_bootstrap(
+                    domain_queries={d: make_query(d, as_pg=True) for d in domains},
+                    ownership=ownership, account_id=1, signal_date="2026-12-25", frozen_kv={},
+                )
+
+            # Reset paper DB and test table mismatches (extra in PG vs extra in schema file)
+            dbs["paper"].close()
+            dbs["paper"] = sqlite3.connect(":memory:")
+            dbs["paper"].row_factory = sqlite3.Row
+            dbs["paper"].executescript((REPO_ROOT / "worker/domain-schemas/paper.sql").read_text(encoding="utf-8"))
+            dbs["paper"].execute("INSERT INTO paper_accounts(id,cash,initial_cash) VALUES(1,100000,100000)")
+            dbs["paper"].execute("CREATE TABLE pg_only_table(id INTEGER PRIMARY KEY)")
+            with self.assertRaisesRegex(ValueError, "native_bootstrap_domain_schema_table_missing:pg_only_table"):
+                capture_native_bootstrap(
+                    domain_queries={d: make_query(d, as_pg=True) for d in domains},
+                    ownership={**ownership, "pg_only_table": "paper"},
+                    account_id=1, signal_date="2026-12-25", frozen_kv={},
+                )
+            dbs["paper"].execute("DROP TABLE pg_only_table")
+            dbs["paper"].execute("DROP TABLE paper_exit_intents")
+            with self.assertRaisesRegex(ValueError, "native_bootstrap_domain_schema_table_extra:paper_exit_intents"):
+                capture_native_bootstrap(
+                    domain_queries={d: make_query(d, as_pg=True) for d in domains},
+                    ownership=ownership, account_id=1, signal_date="2026-12-25", frozen_kv={},
+                )
+        finally:
+            for con in dbs.values():
+                con.close()
 
 
 if __name__ == "__main__":

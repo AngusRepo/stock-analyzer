@@ -278,6 +278,8 @@ def register_allocation_pair(*, snapshot_id: str, query, writer, domain_queries:
         'capture_kv_reads': True, 'kv_read_policy': kv_read_policy,
         'initial_state_objects': {arm: objects.put(states[arm]) for arm in ARMS},
         'initial_state_checksums': {arm: states[arm]['state_checksum'] for arm in ARMS}})
+    if bootstrap.get('domain_schema_checksums'):
+        packet['domain_schema_checksums'] = bootstrap['domain_schema_checksums']
     if runtime.get('commission_contract') is not None:
         if runtime['commission_contract'] != 'tw-equity-per-leg-floor-v1':
             raise ValueError('paired_native_commission_contract_unknown')

@@ -65,6 +65,7 @@ class _SqliteLearningClient:
         statements: list[tuple[str, list[Any]]],
         timeout: float = 30.0,
         chunk_size: int = 250,
+        max_attempts: int | None = None,
     ) -> dict[str, Any]:
         self.calls.append(list(statements))
         changes_total = 0
@@ -316,6 +317,54 @@ def test_acceptance_4_d1_exception_keeps_http_200_and_existing_fields_identical(
         "artifact_registry_updates",
     ):
         assert failed[key] == baseline[key], f"field {key} diverged on D1 write failure"
+
+
+def test_persist_is_time_bounded_on_overloaded_d1_and_late_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real domain client on an overloaded D1: one POST, no retry sleep; past the route budget: no POST at all."""
+    import time
+
+    from services import d1_client
+    from services.d1_domain_client import D1DataDomain, DomainD1Client
+
+    posts: list[float] = []
+    slept: list[float] = []
+
+    class _Overloaded:
+        status_code = 429
+        text = "D1 DB is overloaded. Requests queued for too long."
+        headers: dict[str, str] = {}
+        content = b""
+
+    def fake_post(*_a, timeout: float, **_kw):
+        posts.append(timeout)
+        return _Overloaded()
+
+    monkeypatch.setattr(d1_client.httpx, "post", fake_post)
+    monkeypatch.setattr(d1_client, "_check_env", lambda *_a: None)
+    monkeypatch.setattr(d1_client.time, "sleep", slept.append)
+    monkeypatch.setattr(DomainD1Client, "database_id", property(lambda _self: "test-db"))
+    monkeypatch.setattr(model_pool, "LEARNING_D1_CLIENT", DomainD1Client(D1DataDomain.LEARNING))
+    per_model = {f"m{i}": {"daily_ic": {f"2026-12-{d:02d}": 0.01 for d in range(1, 24)}} for i in range(9)}
+
+    out = model_pool._persist_daily_ic_rows(per_model, time.monotonic())
+    assert out["status"] == "failed" and out["rows"] == 0
+    assert posts == [model_pool._DAILY_IC_PERSIST_TIMEOUT_S] and slept == []
+
+    late = model_pool._persist_daily_ic_rows(per_model, time.monotonic() - model_pool._DAILY_IC_PERSIST_START_BY_S)
+    assert late["status"] == "failed" and late["error"] == "route_time_budget"
+    assert len(posts) == 1
+
+
+def test_partial_batch_error_is_reported_failed_with_written_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    class _Partial:
+        def batch_execute(self, *_a, **_kw):
+            return {"changes_total": 1, "error_count": 1, "first_error": "boom", "partial_failure": True}
+
+    monkeypatch.setattr(model_pool, "LEARNING_D1_CLIENT", _Partial())
+    out = model_pool._persist_daily_ic_rows({"m": {"daily_ic": {"2026-12-01": 0.1, "2026-12-02": 0.2}}}, time.monotonic())
+    assert out == {"status": "failed", "rows": 1, "error": "boom", "ambiguous_version": 0}
 
 
 def test_acceptance_5_mutation_plain_insert_turns_acceptance_1_red(

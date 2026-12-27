@@ -134,11 +134,19 @@ test('#810 D + #219 OBS-IC: sv-model removes exact 5 Paper panels, preserves mon
     byTitle(model, kept)
   }
 
-  // Verify #219 rolling IC timeseries panel properties
+  // Verify #219 rolling IC timeseries panel properties (including NO_ROWS + DROP_NO_ROWS empty-state guard so
+  // Grafana renders 「標籤累積中」 instead of English "Data does not have a time field" when <10 days accumulated).
   const rollingIc = byTitle(model, '各模型 20 日滾動 IC')
   assert.equal(rollingIc.type, 'timeseries')
+  assert.equal(rollingIc.targets.length, 1, 'single Infinity target combines series and version_switches')
   assert.equal(rollingIc.targets[0].url, '/v1/models/rolling-ic?days=60')
-  assert.equal(rollingIc.targets[1].url, '/v1/models/rolling-ic?days=60')
+  assert.match(rollingIc.targets[0].root_selector, /'__no_rows__'/, 'empty/accumulating state must emit typed NO_ROWS sentinel row')
+  assert.match(rollingIc.targets[0].root_selector, /version_switches/, 'target must project version_switches as 換版日')
+  assert.equal(rollingIc.transformations[0]?.id, 'filterByValue', 'DROP_NO_ROWS must filter sentinel before partitionByValues')
+  assert.equal(rollingIc.transformations[0]?.options?.type, 'exclude')
+  assert.equal(rollingIc.transformations[0]?.options?.filters?.[0]?.fieldName, 'model')
+  assert.equal(rollingIc.transformations[0]?.options?.filters?.[0]?.config?.options?.value, '__no_rows__')
+  assert.equal(rollingIc.transformations[1]?.id, 'partitionByValues')
   assert.equal(rollingIc.fieldConfig.defaults.noValue, '標籤累積中')
   assert.equal(rollingIc.fieldConfig.defaults.custom.spanNulls, false)
   assert.equal(rollingIc.fieldConfig.defaults.custom.thresholdsStyle.mode, 'dashed')

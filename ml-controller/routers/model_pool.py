@@ -279,7 +279,15 @@ _MODEL_HEALTH_DAILY_UPSERT_SQL = mark_row_image_sql(
 )
 
 
-def _persist_daily_ic_rows(per_model_ic: dict) -> dict:
+# The Worker aborts the whole route after 160 s (postMarketChain runTask 180 s - 20 s reserve) and a failed
+# model-ic-rolling fails the post-verify chain, so this best-effort write is bounded: one attempt per batch with a short
+# timeout (the client's default budget waits ~155 s on an overloaded D1), and none started once the route has run
+# _DAILY_IC_PERSIST_START_BY_S. A missed night is refilled by the next one (35-day window).
+_DAILY_IC_PERSIST_TIMEOUT_S = 10.0
+_DAILY_IC_PERSIST_START_BY_S = 90.0
+
+
+def _persist_daily_ic_rows(per_model_ic: dict, started_at: float) -> dict:
     """Persist per-(prediction_date, model_name) daily IC values via LEARNING_D1_CLIENT.
 
     Never raises: a D1 error is logged as warning and returned as status='failed' so
@@ -302,11 +310,21 @@ def _persist_daily_ic_rows(per_model_ic: dict) -> dict:
                 "error": None,
                 "ambiguous_version": len(ambiguous),
             }
+        elapsed = time.monotonic() - started_at
+        if elapsed >= _DAILY_IC_PERSIST_START_BY_S:
+            logger.warning("weekly IC daily_ic persist not started: route elapsed_s=%.1f", elapsed)
+            return {
+                "status": "failed",
+                "rows": 0,
+                "error": "route_time_budget",
+                "ambiguous_version": len(ambiguous),
+            }
         statements = [
             (_MODEL_HEALTH_DAILY_UPSERT_SQL, [iso_date, model_name, ic_mean])
             for iso_date, model_name, ic_mean in rows
         ]
-        res = LEARNING_D1_CLIENT.batch_execute(statements)
+        res = LEARNING_D1_CLIENT.batch_execute(
+            statements, timeout=_DAILY_IC_PERSIST_TIMEOUT_S, max_attempts=1)
         changes = int(res.get("changes_total") or 0)
         error_count = int(res.get("error_count") or 0)
         if error_count > 0 or bool(res.get("partial_failure")):
@@ -571,7 +589,7 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
     daily_ic_persist: dict | None = None
     if req.persist_daily_ic:
         stage_started = time.time()
-        daily_ic_persist = await run_in_threadpool(lambda: _persist_daily_ic_rows(per_model_ic))
+        daily_ic_persist = await run_in_threadpool(lambda: _persist_daily_ic_rows(per_model_ic, budget_t0))
         stage_s["daily_ic_persist"] = round(time.time() - stage_started, 1)
     response = {
         "status": "ok",

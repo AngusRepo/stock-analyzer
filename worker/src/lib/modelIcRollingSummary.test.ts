@@ -1,4 +1,4 @@
-import { rollingIcAlert, rollingIcMaturity, summarizeRollingIc } from './controllerDailyWorkflows'
+import { rollingIcAlert, rollingIcMaturity, runModelIcRollingRefresh, summarizeRollingIc } from './controllerDailyWorkflows'
 import { schedulerSummaryZh } from './schedulerSummaryZh'
 import { classifySchedulerSummary, SCHEDULER_RUN_SUMMARY_MAX_CHARS } from './schedulerRunLogger'
 
@@ -381,6 +381,22 @@ void (async () => {
   const persistedFailedZh = schedulerSummaryZh('model-ic-rolling', persistedFailed)
   assert(persistedFailedZh !== undefined && persistedFailedZh.includes('每日 IC 未寫入'),
     `zh summary renders daily_ic=not_saved: ${persistedFailedZh}`)
+
+  // The nightly step is the only caller that asks the controller to store daily IC; without the flag nothing is written.
+  const originalFetch = globalThis.fetch
+  let sent: any = null
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    sent = JSON.parse(String(init?.body))
+    return new Response(JSON.stringify({ n_rows_total: 3, daily_ic_persist: { status: 'ok', rows: 3, error: null },
+      per_model_ic: { LightGBM: { status: 'computed', ic: 0.05, n_samples: 3 } } }), { status: 200 })
+  }) as typeof fetch
+  try {
+    const refreshed = await runModelIcRollingRefresh({ ML_CONTROLLER_URL: 'https://controller.test', KV: noHolidayKv } as any, '2026-12-23')
+    assert(sent?.persist_daily_ic === true && sent?.append_history === false, `nightly request stores daily IC: ${JSON.stringify(sent)}`)
+    assert(String(refreshed).includes('daily_ic=3'), `nightly summary carries the stored count: ${refreshed}`)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 
   console.log('modelIcRollingSummary serving-scope tests passed')
 })().catch((error) => {

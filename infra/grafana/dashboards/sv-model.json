@@ -5120,42 +5120,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([($count(rows[rolling_ic_20d != null]) > 0 ? rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'model': model_name, 'ic': rolling_ic_20d } : [])])",
-     "columns": [
-      {
-       "selector": "time",
-       "text": "time",
-       "type": "timestamp"
-      },
-      {
-       "selector": "model",
-       "text": "model",
-       "type": "string"
-      },
-      {
-       "selector": "ic",
-       "text": "ic",
-       "type": "number"
-      }
-     ],
-     "filters": [],
-     "datasource": {
-      "type": "yesoreyeram-infinity-datasource",
-      "uid": "sv-monitoring"
-     },
-     "source": "url",
-     "url": "/v1/models/rolling-ic?days=60",
-     "url_options": {
-      "method": "GET",
-      "data": ""
-     }
-    },
-    {
-     "refId": "B",
-     "type": "json",
-     "parser": "backend",
-     "format": "table",
-     "root_selector": "([($count(rows[rolling_ic_20d != null]) > 0 ? version_switches.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'model': '換版日', 'ic': 0 } : [])])",
+     "root_selector": "([($has := $count(rows[rolling_ic_20d != null]) > 0;\n      $series := $has ? rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'model': model_name, 'ic': rolling_ic_20d } : [];\n      $switches := ($has and $count(version_switches) > 0) ? version_switches.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'model': '換版日', 'ic': 0 } : [];\n      $out := $append($series, $switches);\n      $count($out) > 0 ? $out : { 'time': $fromMillis($toMillis(today & 'T00:00:00.000Z') - 28800000), 'model': '__no_rows__', 'ic': null })])",
      "columns": [
       {
        "selector": "time",
@@ -5188,8 +5153,22 @@
    ],
    "transformations": [
     {
-     "id": "merge",
-     "options": {}
+     "id": "filterByValue",
+     "options": {
+      "type": "exclude",
+      "match": "any",
+      "filters": [
+       {
+        "fieldName": "model",
+        "config": {
+         "id": "equal",
+         "options": {
+          "value": "__no_rows__"
+         }
+        }
+       }
+      ]
+     }
     },
     {
      "id": "partitionByValues",

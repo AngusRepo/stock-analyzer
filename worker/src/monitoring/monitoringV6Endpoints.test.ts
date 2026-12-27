@@ -4,7 +4,7 @@ import { createMonitoringHandler, OPB_TTL_S, SLOW_TTL_S, V6_ROUTES } from './ind
 import { day, domainDdl, insertRows, startFixture, tableScans, tempSorts, weekdays, type Fixture } from './monitoringFixture.testSupport'
 import { toSingleLineExecSql } from '../lib/sqliteTestHarness.testSupport'
 import type { ExecutedQuery } from './readOnlyD1'
-import { SERVING_STATE_KEY, SIGNAL_BUCKETS_SCHEME, signalBucketsReport, weightedNeweyWestHac90 } from './modelOps'
+import { modelRollingIcReport, SERVING_STATE_KEY, SIGNAL_BUCKETS_SCHEME, signalBucketsReport, weightedNeweyWestHac90 } from './modelOps'
 import { EXPECTED_RETURN_SERVING_STATE_KEY } from '../lib/expectedReturnServingState'
 import { SIGNAL_STRENGTH_BUCKET_SCHEME } from '../lib/signalStrengthBuckets'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from './monitoringAuth.testSupport'
@@ -112,13 +112,19 @@ async function seedSignalBuckets(db: D1Database) {
 }
 
 async function seedModelHealthDaily(db: D1Database) {
-  // 25 trading days of daily IC for active models + retired XGBoost (must be filtered out) + 50 older days outside 60d window.
-  const recentDays = weekdays(day(X, -1), 25).reverse()
+  // 26 trading days ending X-1, deliberately skipping GAP (2026-11-20) for LightGBM so it has 25 valid days
+  // with an interior missing trading day (flanked by valid rolling-IC days) to exercise explicit null emission
+  // and Grafana spanNulls:false. TabM has only 8 valid days (< 10 -> rolling_ic_20d must stay null).
+  // Retired XGBoost must be filtered out; 30 older days outside the 60d window must not be scanned.
+  const recentDays = weekdays(day(X, -1), 26).reverse()
   const oldDays = weekdays(day(X, -95), 30)
   const rows: Record<string, unknown>[] = []
+  let lgbValidIdx = 0
   recentDays.forEach((d, idx) => {
-    // LightGBM has all 25 days (ic = 0.01 * (idx + 1)); TabM has only 8 days (< 10 -> rolling_ic_20d must stay null).
-    rows.push({ date: d, model_name: 'LightGBM', ic_mean: Math.round((0.01 * (idx + 1)) * 1e6) / 1e6 })
+    if (d !== GAP) {
+      rows.push({ date: d, model_name: 'LightGBM', ic_mean: Math.round((0.01 * (lgbValidIdx + 1)) * 1e6) / 1e6 })
+      lgbValidIdx += 1
+    }
     if (idx < 8) rows.push({ date: d, model_name: 'TabM', ic_mean: 0.025 })
     rows.push({ date: d, model_name: 'XGBoost', ic_mean: 0.99 }) // retired, not in R33 roster
   })
@@ -467,7 +473,7 @@ test('CR r2 H4/H6/H7: BUY alert checks CI90 upper (not lower), truncates to 120 
   assert.equal(mono.all_buy_buckets_ge_hold_ge_sell, false)
 })
 
-test('/v1/models/rolling-ic: indexed read (<1000 rows), 20d rolling mean (<10d null), active roster filter, version switches, days cap 90', async () => {
+test('/v1/models/rolling-ic: indexed read (<1000 rows), explicit null rows on missing trading days, 20d rolling mean (<10d null), active roster filter, exact version switches, days cap 90', async () => {
   const body = await endpoint('/v1/models/rolling-ic', 150, OPB_TTL_S)
   assert.equal(body.days, 60)
   assert.equal(body.window_days, 20)
@@ -475,27 +481,64 @@ test('/v1/models/rolling-ic: indexed read (<1000 rows), 20d rolling mean (<10d n
   assert.deepEqual(body.models, R33)
   assert.ok(body.rows.every((r: any) => R33.includes(r.model_name)), 'retired XGBoost must be excluded')
 
+  // Every trading day in [since, today] x every active model must have an explicit row so Grafana spanNulls:false breaks on gaps.
+  const windowTradingDays = weekdays(X, 60).filter((d) => d >= body.since).reverse()
+  assert.equal(body.rows.length, windowTradingDays.length * R33.length, 'must emit one row per (trading_day, active_model)')
+
   const lgb = body.rows.filter((r: any) => r.model_name === 'LightGBM')
-  assert.equal(lgb.length, 25)
+  assert.equal(lgb.length, windowTradingDays.length)
+  assert.deepEqual(lgb.map((r: any) => r.date), windowTradingDays)
+
+  // Missing interior trading day GAP (2026-11-20) MUST emit an explicit null row flanked by non-null rolling IC days.
+  // Removing null emission for missing trading days immediately fails this check.
+  const lgbBeforeGap = lgb.find((r: any) => r.date === '2026-11-19')
+  const lgbGap = lgb.find((r: any) => r.date === GAP)
+  const lgbAfterGap = lgb.find((r: any) => r.date === '2026-11-23')
+  assert.ok(lgbBeforeGap && typeof lgbBeforeGap.rolling_ic_20d === 'number', 'day before GAP has computed rolling IC')
+  assert.ok(lgbGap, 'missing trading day GAP must still be present in rows')
+  assert.equal(lgbGap.daily_ic, null, 'missing trading day must emit daily_ic=null')
+  assert.equal(lgbGap.rolling_ic_20d, null, 'missing trading day must emit rolling_ic_20d=null so spanNulls:false breaks line')
+  assert.equal(lgbGap.valid_days, lgbBeforeGap.valid_days, 'missing day does not advance valid_days window')
+  assert.ok(lgbAfterGap && typeof lgbAfterGap.rolling_ic_20d === 'number', 'day after GAP resumes computed rolling IC')
+
+  // Trailing unmatured trading day X (2026-11-26) also emits an explicit null row; latest_date stays 2026-11-25.
+  const lgbToday = lgb.find((r: any) => r.date === X)
+  assert.ok(lgbToday && lgbToday.daily_ic === null && lgbToday.rolling_ic_20d === null)
+  assert.equal(body.summary.latest_date, '2026-11-25')
+  assert.equal(body.summary.models_with_rolling_ic, 1)
+
+  const lgbValid = lgb.filter((r: any) => r.daily_ic !== null)
+  assert.equal(lgbValid.length, 25)
   // Days 1..9 (< 10 valid days) must return rolling_ic_20d === null
   for (let i = 0; i < 9; i += 1) {
-    assert.equal(lgb[i].valid_days, i + 1)
-    assert.equal(lgb[i].rolling_ic_20d, null)
+    assert.equal(lgbValid[i].valid_days, i + 1)
+    assert.equal(lgbValid[i].rolling_ic_20d, null)
   }
   // Day 10 (indices 0..9): mean(0.01..0.10) = 0.055
-  assert.equal(lgb[9].valid_days, 10)
-  assert.ok(Math.abs(lgb[9].rolling_ic_20d - 0.055) < 1e-6)
+  assert.equal(lgbValid[9].valid_days, 10)
+  assert.ok(Math.abs(lgbValid[9].rolling_ic_20d - 0.055) < 1e-6)
   // Day 25 (indices 5..24, 20 values: 0.06..0.25): mean = (0.06 + 0.25) / 2 = 0.155
-  assert.equal(lgb[24].valid_days, 20)
-  assert.ok(Math.abs(lgb[24].rolling_ic_20d - 0.155) < 1e-6)
+  assert.equal(lgbValid[24].valid_days, 20)
+  assert.ok(Math.abs(lgbValid[24].rolling_ic_20d - 0.155) < 1e-6)
 
-  // TabM only has 8 days -> every row must have rolling_ic_20d === null
+  // TabM only has 8 valid days -> every row (including explicit null trading days) must have rolling_ic_20d === null
   const tabm = body.rows.filter((r: any) => r.model_name === 'TabM')
-  assert.equal(tabm.length, 8)
+  assert.equal(tabm.length, windowTradingDays.length)
+  assert.equal(tabm.filter((r: any) => r.daily_ic !== null).length, 8)
   assert.ok(tabm.every((r: any) => r.rolling_ic_20d === null))
 
-  // Version switch on 2026-11-19 (from seedServing model_champion_history) is surfaced
-  assert.ok(body.version_switches.some((s: any) => s.date === '2026-11-19' && s.models.includes('LightGBM')))
+  // Models with 0 DB rows (ExtraTrees, GNN) still emit explicit null rows across the trading-day window
+  for (const emptyModel of ['ExtraTrees', 'GNN']) {
+    const mRows = body.rows.filter((r: any) => r.model_name === emptyModel)
+    assert.equal(mRows.length, windowTradingDays.length)
+    assert.ok(mRows.every((r: any) => r.daily_ic === null && r.rolling_ic_20d === null && r.valid_days === 0))
+  }
+
+  // Exact version switches: ONLY 2026-10-01 and 2026-11-19 switched in the 60d window (kills mutant marking every day)
+  assert.deepEqual(body.version_switches.map((s: any) => s.date), ['2026-10-01', '2026-11-19'])
+  assert.deepEqual(body.version_switches[0].models, R33)
+  assert.deepEqual(body.version_switches[1].models, R33)
+  assert.equal(body.summary.switch_count, 2)
 
   // Explicit days=90 allowed; days=91 rejected with 400
   const maxAllowed = await call('/v1/models/rolling-ic?days=90')
@@ -503,6 +546,49 @@ test('/v1/models/rolling-ic: indexed read (<1000 rows), 20d rolling mean (<10d n
   assert.equal(maxAllowed.body.days, 90)
   const overCap = await call('/v1/models/rolling-ic?days=91')
   assert.equal(overCap.status, 400)
+})
+
+test('/v1/models/rolling-ic: empty model_health_daily emits all-null trading-day rows with models_with_rolling_ic=0 and latest_date=null', async () => {
+  const rosterRow = {
+    model_order_json: JSON.stringify(R33),
+    inner_payload_checksum_json: JSON.stringify(hex('c')),
+    state: 'production',
+    production_effect: 1,
+    payload_checksum: hex('c'),
+    pointer_checksum: hex('c'),
+  }
+  const emptyEnv: any = {
+    KV: { async get() { return null } },
+    LEARNING_DB: {
+      prepare(sql: string) {
+        return {
+          bind(..._args: unknown[]) {
+            return {
+              async all() {
+                return { results: [], success: true }
+              },
+              async first() {
+                return sql.includes('active8_ensemble') ? rosterRow : null
+              },
+            }
+          },
+          async first() {
+            return sql.includes('active8_ensemble') ? rosterRow : null
+          },
+        }
+      },
+      async batch(stmts: any[]) {
+        return stmts.map(() => ({ results: [], success: true }))
+      },
+    },
+  }
+  const rep = await modelRollingIcReport(emptyEnv, NOW, 60)
+  const windowTradingDays = weekdays(X, 60).filter((d) => d >= rep.since).reverse()
+  assert.equal(rep.summary.models_with_rolling_ic, 0)
+  assert.equal(rep.summary.latest_date, null)
+  assert.equal(rep.rows.length, windowTradingDays.length * R33.length)
+  assert.ok(rep.rows.every((r) => r.daily_ic === null && r.rolling_ic_20d === null && r.valid_days === 0))
+  assert.deepEqual(rep.version_switches, [])
 })
 
 test('every v6 query is read-only and EXPLAINs without a table SCAN or temp B-tree', async () => {

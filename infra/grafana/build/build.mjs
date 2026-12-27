@@ -2036,15 +2036,19 @@ function signalBuckets6(q, y) {
 /** Board #219 (OBS-IC): per-model 20-day rolling Spearman IC timeseries (0 reference line, version switch markers,
  * gaps kept disconnected via spanNulls:false, 「標籤累積中」 when fewer than 10 valid dates exist). */
 function rollingIc6(q, y) {
-  const seriesTarget = q(ROLLING_IC, {
-    root: `($count(rows[rolling_ic_20d != null]) > 0 ? rows.{ 'time': ${DAY_TIME('date')}, 'model': model_name, 'ic': rolling_ic_20d } : [])`,
+  // Single Infinity query combining per-model rolling IC series and champion version-switch markers.
+  // Empty / <10 valid days emits one typed NO_ROWS sentinel row (same pattern as health6 耗時倍數, build.mjs:1545):
+  // Infinity turns an empty [] result into a fieldless frame that Grafana timeseries reports as "Data does not have a
+  // time field" instead of noValue; DROP_NO_ROWS removes the sentinel leaving a typed 0-row frame, so
+  // partitionByValues yields 0 frames and Grafana displays noValue (「標籤累積中」) centred.
+  const target = q(ROLLING_IC, {
+    root: `($has := $count(rows[rolling_ic_20d != null]) > 0;
+      $series := $has ? rows.{ 'time': ${DAY_TIME('date')}, 'model': model_name, 'ic': rolling_ic_20d } : [];
+      $switches := ($has and $count(version_switches) > 0) ? version_switches.{ 'time': ${DAY_TIME('date')}, 'model': '換版日', 'ic': 0 } : [];
+      $out := $append($series, $switches);
+      $count($out) > 0 ? $out : { 'time': ${DAY_TIME('today')}, 'model': '${NO_ROWS}', 'ic': null })`,
     columns: [T('time', 'time'), S('model', 'model'), N('ic', 'ic')],
     refId: 'A',
-  })
-  const switchTarget = q(ROLLING_IC, {
-    root: `($count(rows[rolling_ic_20d != null]) > 0 ? version_switches.{ 'time': ${DAY_TIME('date')}, 'model': '換版日', 'ic': 0 } : [])`,
-    columns: [T('time', 'time'), S('model', 'model'), N('ic', 'ic')],
-    refId: 'B',
   })
   return {
     type: 'timeseries',
@@ -2052,10 +2056,10 @@ function rollingIc6(q, y) {
     description: '現役名冊各模型的 20 日滾動 Spearman IC（最近 20 個有值預測日的平均，不滿 10 個有值日不畫線）。'
       + '虛線為 0 參考線；空值不連線；灰白點為換版日。這裡只看趨勢有沒有變差，月訓選模與品質評估仍在 App 模型池頁。',
     gridPos: gp(0, y, 24, 9),
-    datasource: seriesTarget.datasource,
-    targets: [seriesTarget, switchTarget],
+    datasource: target.datasource,
+    targets: [target],
     transformations: [
-      { id: 'merge', options: {} },
+      DROP_NO_ROWS('model'),
       { id: 'partitionByValues', options: { fields: ['model'], keepFields: false, naming: { asLabels: true } } },
     ],
     options: {

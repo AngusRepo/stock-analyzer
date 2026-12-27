@@ -306,13 +306,20 @@ export async function modelRollingIcReport(env: MonitoringEnv, nowMs: number, da
   const { versionOn } = await loadChampionVersionLookup(db, models, since)
 
   const activeOrder = new Map(models.map((name, idx) => [name, idx]))
-  const byModel = new Map<string, ModelHealthDailyRow[]>()
+  const byModelDate = new Map<string, Map<string, number | null>>()
+  const dateSet = new Set<string>(tradingDays)
   for (const row of healthRes.results ?? []) {
     if (!activeOrder.has(row.model_name)) continue
-    const list = byModel.get(row.model_name) ?? []
-    list.push(row)
-    byModel.set(row.model_name, list)
+    dateSet.add(row.date)
+    let modelDates = byModelDate.get(row.model_name)
+    if (!modelDates) {
+      modelDates = new Map<string, number | null>()
+      byModelDate.set(row.model_name, modelDates)
+    }
+    const raw = row.ic_mean
+    modelDates.set(row.date, raw != null && Number.isFinite(Number(raw)) ? Number(raw) : null)
   }
+  const allDates = [...dateSet].sort()
 
   const rows: Array<{
     date: string
@@ -324,12 +331,12 @@ export async function modelRollingIcReport(env: MonitoringEnv, nowMs: number, da
   let modelsWithRollingIc = 0
 
   for (const model of models) {
-    const modelRows = (byModel.get(model) ?? []).sort((a, b) => a.date.localeCompare(b.date))
+    const modelDates = byModelDate.get(model)
     const windowValues: number[] = []
     let hasRolling = false
-    for (const row of modelRows) {
-      const raw = row.ic_mean
-      const dailyIc = raw != null && Number.isFinite(Number(raw)) ? Number(raw) : null
+    for (const date of allDates) {
+      // Emit an explicit null row on trading days where this model has no daily IC so Grafana spanNulls:false breaks the line.
+      const dailyIc = modelDates?.get(date) ?? null
       if (dailyIc !== null) {
         windowValues.push(dailyIc)
         if (windowValues.length > ROLLING_IC_WINDOW) windowValues.shift()
@@ -340,7 +347,7 @@ export async function modelRollingIcReport(env: MonitoringEnv, nowMs: number, da
         : null
       if (rollingIc !== null) hasRolling = true
       rows.push({
-        date: row.date,
+        date,
         model_name: model,
         daily_ic: dailyIc,
         rolling_ic_20d: rollingIc,
@@ -351,6 +358,13 @@ export async function modelRollingIcReport(env: MonitoringEnv, nowMs: number, da
   }
 
   rows.sort((a, b) => a.date.localeCompare(b.date) || (activeOrder.get(a.model_name) ?? 0) - (activeOrder.get(b.model_name) ?? 0))
+  let latestDataDate: string | null = null
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i].daily_ic !== null) {
+      latestDataDate = rows[i].date
+      break
+    }
+  }
 
   const versionSwitches: Array<{
     date: string
@@ -383,15 +397,15 @@ export async function modelRollingIcReport(env: MonitoringEnv, nowMs: number, da
     min_days: ROLLING_IC_MIN_DAYS,
     models,
     definitions: {
-      daily_ic: 'per-model cross-sectional Spearman rank IC on each prediction_date (model_health_daily.ic_mean)',
-      rolling_ic_20d: 'mean of the trailing 20 valid daily IC dates per model; null when fewer than 10 valid dates exist',
+      daily_ic: 'per-model cross-sectional Spearman rank IC on each prediction_date (model_health_daily.ic_mean); null on trading days without a value',
+      rolling_ic_20d: 'mean of the trailing 20 valid daily IC dates per model; null when fewer than 10 valid dates exist or on missing trading days',
       version_switches: 'trading days on which an active model champion version changed (model_champion_history)',
     },
     summary: {
       model_count: models.length,
       models_with_rolling_ic: modelsWithRollingIc,
       row_count: rows.length,
-      latest_date: rows.at(-1)?.date ?? null,
+      latest_date: latestDataDate,
       switch_count: versionSwitches.length,
     },
     version_switches: versionSwitches,

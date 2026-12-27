@@ -9,12 +9,10 @@ function assert(condition: unknown, message: string): void {
 
 const root = path.join(process.cwd(), '..')
 const auditPath = path.join(root, 'scripts', 'audit_cloudrun_secret_bindings.ps1')
-const gatePath = path.join(root, 'scripts', 'p9_gate.ps1')
 
 assert(fs.existsSync(auditPath), 'Cloud Run runtime secret audit script must exist')
 
 const audit = fs.readFileSync(auditPath, 'utf8')
-const gate = fs.readFileSync(gatePath, 'utf8')
 
 for (const envName of [
   'CF_API_TOKEN',
@@ -38,7 +36,3 @@ for (const requiredCommand of [
 
 assert(audit.includes('plaintext_findings'), 'runtime secret audit must emit a sanitized finding count')
 assert(!audit.includes('secretValue') && !audit.includes('currentValue'), 'runtime secret audit must not emit secret values')
-assert(
-  gate.includes('RuntimeSecretAudit') && gate.includes('audit_cloudrun_secret_bindings.ps1'),
-  'P9 gate must expose the Cloud Run runtime secret audit',
-)

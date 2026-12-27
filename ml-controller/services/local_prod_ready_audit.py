@@ -50,8 +50,6 @@ RETIRED_MODELS = (
 
 REQUIRED_SCHEDULER_JOBS = (
     "weekly-optuna",
-    "adaptive-meta-policy-replay",
-    "linucb-multiplier-replay",
     "monthly-optuna",
     "monthly-strategy-mining",
     "optuna-queue",
@@ -314,12 +312,9 @@ def _model_track_checks() -> list[dict[str, Any]]:
 
 def _ui_contract_checks(root: Path) -> list[dict[str, Any]]:
     page = _read_text(root, "frontend/src/pages/ModelPoolPage.tsx")
-    workbench = _read_text(root, "frontend/src/components/model-pool/ModelPoolNewFlowWorkbench.tsx")
     return [
         _check("ModelPoolNewFlowWorkbench" in page, "ui:new_flow_workbench", "Model Pool renders the new workbench"),
         _check("!isRetiredModelName(name)" in page, "ui:retired_hidden", "retired ML are filtered from the main surface"),
-        _check("adaptive-meta-policy-replay" in workbench, "ui:meta_replay_visible", "meta replay is visible in the evidence flow"),
-        _check("linucb-multiplier-replay" in workbench, "ui:multiplier_replay_visible", "LinUCB multiplier replay is visible in the evidence flow"),
     ]
 
 
@@ -388,18 +383,6 @@ def _semantic_boundary_checks(root: Path) -> list[dict[str, Any]]:
         ),
         _check_text_contains(
             root,
-            "worker/src/lib/metaLearningResearchTrack.ts",
-            (
-                "LinUCB remains the interpretable production baseline",
-                "NeuralUCB and NeuralTS are shadow challengers",
-                "NeuCB may emit research-only shadow evidence",
-                "portfolio bandit stays in L4 Strategy Lab",
-            ),
-            "roadmap:p0:meta_policy_boundary",
-            "LinUCB/NeuralUCB/NeuralTS/NeuCB are meta-policy research lanes with LinUCB as production baseline",
-        ),
-        _check_text_contains(
-            root,
             "worker/src/lib/tradingConfigChampionContract.test.ts",
             ("sparse_tangent_inverse_risk", "OnlinePortfolioBandit", "legacy top-k override must stay disabled"),
             "roadmap:p0:l4_allocator_boundary",
@@ -430,13 +413,6 @@ def _active8_data_chain_checks(root: Path) -> list[dict[str, Any]]:
             (*ACTIVE_8_DIRECT_ALPHA, *TIMESFM_L2_SIDECAR, *RETIRED_MODELS, "ACTIVE_ALPHA_MODELS", "MODEL_POOL_REQUIRED_MODELS", "TIMESFM_L2_SIDECAR_MODELS", "RETIRED_ALPHA_MODELS"),
             "roadmap:p1:active8_dataset_policy",
             "active-8 direct-alpha dataset policy keeps TimesFM as required L2 sidecar and retired model exclusions",
-        ),
-        _check_text_contains(
-            root,
-            "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
-            (*ACTIVE_8_DIRECT_ALPHA, "p.verified_at IS NOT NULL", "active_models: [...ACTIVE_MODELS]"),
-            "roadmap:p1:active8_verified_replay_source",
-            "adaptive meta replay uses verified active-8 direct-alpha prediction rows only",
         ),
         _check_text_contains(
             root,
@@ -494,9 +470,9 @@ def _optuna_scheduler_checks(root: Path) -> list[dict[str, Any]]:
         _check_text_contains(
             root,
             "worker/src/lib/schedulerPolicy.ts",
-            ("weekly-optuna", "monthly-optuna", "monthly-strategy-mining", "optuna-queue", "adaptive-meta-policy-replay", "linucb-multiplier-replay"),
+            ("weekly-optuna", "monthly-optuna", "monthly-strategy-mining", "optuna-queue"),
             "roadmap:p1:scheduler_policy_surface",
-            "scheduler policy exposes required Optuna/adaptive replay tasks",
+            "scheduler policy exposes required Optuna/strategy-mining tasks",
         ),
         _check_text_contains(
             root,
@@ -566,7 +542,7 @@ def _optuna_scheduler_checks(root: Path) -> list[dict[str, Any]]:
                 "runModelIcRollingRefresh",
                 "runLinUcbRewardLedgerRefresh",
                 "runAdaptiveUpdate",
-                "runMetaLearningShadowClosure",
+                "meta_learning_retired",
                 "strategy_learning_materialize",
                 "waiting for queued strategy-learning",
                 "root chain closed after post-verify",
@@ -610,13 +586,6 @@ def _replay_and_promotion_checks(root: Path) -> list[dict[str, Any]]:
     return [
         _check_text_contains(
             root,
-            "worker/src/lib/metaLearningResearchTrack.ts",
-            ("shadow_challenger", "research_only", "partial_fill_replay", "decision_queue_status"),
-            "roadmap:p1:neural_shadow_replay_read_only",
-            "NeuralUCB/NeuralTS/NeuCB shadow state is evidence/research, not production mutation",
-        ),
-        _check_text_contains(
-            root,
             "worker/src/lib/strategyLearning.ts",
             ("requires_wei_approval", "l3_requires_wei_approval", "status_must_enter_shadow_before_promotion"),
             "roadmap:p2:strategy_promotion_gate",
@@ -650,25 +619,6 @@ def _allocator_learning_candidate_checks(root: Path) -> list[dict[str, Any]]:
     return [
         _check_text_contains(
             root,
-            "ml-service/app/linucb_multiplier_replay.py",
-            (
-                "ADAPTIVE_CANDIDATE_SCHEMA_VERSION = \"adaptive-params-candidate-v1\"",
-                "ALLOCATOR_LEARNING_CANDIDATE_SCHEMA_VERSION = \"allocator-learning-policy-candidate-v1\"",
-                "\"candidate_type\": \"linucb_bandit_l2_constants\"",
-                "\"candidate_type\": \"linucb_model_learning_weight_multipliers\"",
-                "\"adaptive_params_candidate\": adaptive_params_candidate",
-                "\"allocator_policy_candidate\": allocator_policy_candidate",
-                "\"requires_wei_approval\": True",
-                "\"allowed_target\": \"ml:adaptive_params.bandit_l2_constants\"",
-                "\"allowed_target\": \"ml:adaptive_params.model_allocator.learning_weight_policy\"",
-                "\"proposed_production_effect\": \"capped_production_effect\"",
-                "\"proposed_production_effect\": \"learning_weight_only\"",
-            ),
-            "roadmap:p5:linucb_replay_adaptive_params_candidate",
-            "LinUCB replay emits approval-gated adaptive_params and allocator learning-weight candidates without direct production mutation",
-        ),
-        _check_text_contains(
-            root,
             "ml-controller/services/ensemble_v2.py",
             (
                 "model-allocator-learning-ledger-v1",
@@ -680,49 +630,6 @@ def _allocator_learning_candidate_checks(root: Path) -> list[dict[str, Any]]:
             ),
             "roadmap:p4:full_allocator_learning_ledger",
             "Ensemble V2 emits per-model production/learning/rejected allocator learning ledger",
-        ),
-        _check_text_contains(
-            root,
-            "ml-service/app/adaptive_meta_policy_replay.py",
-            (
-                "ALLOCATOR_CANDIDATE_SCHEMA_VERSION = \"allocator-policy-candidate-v1\"",
-                "ALLOCATOR_POLICY_CAP = 0.15",
-                "\"candidate_type\": \"family_allocator_model_weight_multipliers\"",
-                "\"model_weight_multipliers\": model_weight_multipliers",
-                "\"risk_off_cash_bias\":",
-                "\"allowed_target\": \"ml:adaptive_params.model_allocator\"",
-                "\"requires_wei_approval\": True",
-                "\"proposed_production_effect\": \"capped_production_effect\"",
-            ),
-            "roadmap:p5:adaptive_meta_allocator_policy_candidate",
-            "Adaptive Meta replay emits a capped allocator_policy candidate with Wei approval required",
-        ),
-        _check_text_contains(
-            root,
-            "worker/src/lib/linucbMultiplierReplayRunner.ts",
-            (
-                "adaptive_candidate=${report.adaptive_params_candidate?.status ?? 'none'}",
-                "allocator_candidate=${report.allocator_policy_candidate?.status ?? 'none'}",
-                "production_effect: false",
-                "mutation_allowed: false",
-                "real_trading_allowed: false",
-                "meta:linucb_multiplier_replay:latest",
-            ),
-            "roadmap:p5:linucb_runner_evidence_only_candidate_persistence",
-            "LinUCB replay runner preserves candidate evidence while only writing meta replay keys",
-        ),
-        _check_text_contains(
-            root,
-            "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
-            (
-                "allocator_candidate=${report.allocator_policy_candidate?.status ?? 'none'}",
-                "production_effect: false",
-                "mutation_allowed: false",
-                "real_trading_allowed: false",
-                "meta:adaptive_policy_replay:latest",
-            ),
-            "roadmap:p5:adaptive_meta_runner_evidence_only_candidate_persistence",
-            "Adaptive Meta replay runner preserves allocator candidate evidence while only writing meta replay keys",
         ),
         _check_text_contains(
             root,
@@ -1255,13 +1162,6 @@ def _observability_checks(root: Path) -> list[dict[str, Any]]:
             "strategy_portfolio_intelligence_health",
             "roadmap:p3:daily_health_observability",
             "daily recommendation API returns strategy portfolio intelligence health",
-        ),
-        _check_text_contains(
-            root,
-            "frontend/src/components/model-pool/ModelPoolNewFlowWorkbench.tsx",
-            ("Fleet status", "Meta boundary", "Active-8 confidence hook", "LinUCB, NeuralUCB, NeuralTS, and NeuCB"),
-            "roadmap:p3:model_pool_evidence_ui",
-            "Model Pool UI surfaces active-8 direct-alpha fleet health and meta-policy evidence boundaries",
         ),
     ]
 

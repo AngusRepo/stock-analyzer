@@ -330,8 +330,6 @@ def test_local_prod_ready_audit_marks_done_when_local_gates_are_closed(tmp_path)
         json.dumps({
             "jobs": [
                 {"id": "weekly-optuna"},
-                {"id": "adaptive-meta-policy-replay"},
-                {"id": "linucb-multiplier-replay"},
                 {"id": "monthly-optuna"},
                 {"id": "monthly-strategy-mining"},
                 {"id": "optuna-queue"},
@@ -394,14 +392,12 @@ def test_local_prod_ready_audit_marks_done_when_local_gates_are_closed(tmp_path)
     _write(
         tmp_path / "frontend/src/components/model-pool/ModelPoolNewFlowWorkbench.tsx",
         "\n".join([
-            "adaptive-meta-policy-replay linucb-multiplier-replay",
             "const TREE_MODELS = new Set(['LightGBM', 'XGBoost', 'ExtraTrees'])",
             "const SEQUENCE_MODELS = new Set(['DLinear', 'PatchTST', 'iTransformer'])",
             "const L2_SIDECAR_MODELS = new Set(['TimesFM'])",
             "const GRAPH_MODELS = new Set(['GNN'])",
             "const TABULAR_NEURAL_MODELS = new Set(['TabM'])",
             "function modelFamily(name: string): 'Tree' | 'TabM' | 'Sequence' | 'GNN' | 'Sidecar' | 'Other' { return 'Tree' }",
-            "Fleet status Meta boundary Active-8 confidence hook LinUCB, NeuralUCB, NeuralTS, and NeuCB",
         ]),
     )
     _write(
@@ -438,13 +434,6 @@ def test_local_prod_ready_audit_marks_done_when_local_gates_are_closed(tmp_path)
         ]),
     )
     _write(
-        tmp_path / "worker/src/lib/metaLearningResearchTrack.ts",
-        "\n".join([
-            "Rules: LinUCB remains the interpretable production baseline; NeuralUCB and NeuralTS are shadow challengers; NeuCB may emit research-only shadow evidence; portfolio bandit stays in L4 Strategy Lab until execution evidence exists.",
-            "shadow_challenger research_only partial_fill_replay decision_queue_status",
-        ]),
-    )
-    _write(
         tmp_path / "worker/src/lib/tradingConfigChampionContract.test.ts",
         "sparse_tangent_inverse_risk OnlinePortfolioBandit legacy top-k override must stay disabled",
     )
@@ -466,44 +455,6 @@ def test_local_prod_ready_audit_marks_done_when_local_gates_are_closed(tmp_path)
         ]),
     )
     _write(
-        tmp_path / "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
-        "\n".join([
-            "LightGBM XGBoost ExtraTrees TabM GNN DLinear PatchTST iTransformer p.verified_at IS NOT NULL active_models: [...ACTIVE_MODELS]",
-            "allocator_candidate=${report.allocator_policy_candidate?.status ?? 'none'}",
-            "production_effect: false",
-            "mutation_allowed: false",
-            "real_trading_allowed: false",
-            "meta:adaptive_policy_replay:latest",
-        ]),
-    )
-    _write(
-        tmp_path / "worker/src/lib/linucbMultiplierReplayRunner.ts",
-        "\n".join([
-            "adaptive_candidate=${report.adaptive_params_candidate?.status ?? 'none'}",
-            "allocator_candidate=${report.allocator_policy_candidate?.status ?? 'none'}",
-            "production_effect: false",
-            "mutation_allowed: false",
-            "real_trading_allowed: false",
-            "meta:linucb_multiplier_replay:latest",
-        ]),
-    )
-    _write(
-        tmp_path / "ml-service/app/linucb_multiplier_replay.py",
-        "\n".join([
-            'ADAPTIVE_CANDIDATE_SCHEMA_VERSION = "adaptive-params-candidate-v1"',
-            'ALLOCATOR_LEARNING_CANDIDATE_SCHEMA_VERSION = "allocator-learning-policy-candidate-v1"',
-            '"candidate_type": "linucb_bandit_l2_constants"',
-            '"candidate_type": "linucb_model_learning_weight_multipliers"',
-            '"adaptive_params_candidate": adaptive_params_candidate',
-            '"allocator_policy_candidate": allocator_policy_candidate',
-            '"requires_wei_approval": True',
-            '"allowed_target": "ml:adaptive_params.bandit_l2_constants"',
-            '"allowed_target": "ml:adaptive_params.model_allocator.learning_weight_policy"',
-            '"proposed_production_effect": "capped_production_effect"',
-            '"proposed_production_effect": "learning_weight_only"',
-        ]),
-    )
-    _write(
         tmp_path / "ml-controller/services/ensemble_v2.py",
         "\n".join([
             "model-allocator-learning-ledger-v1",
@@ -512,19 +463,6 @@ def test_local_prod_ready_audit_marks_done_when_local_gates_are_closed(tmp_path)
             '"reject_reason"',
             '"learning_policy_effect"',
             '"production_effect": False',
-        ]),
-    )
-    _write(
-        tmp_path / "ml-service/app/adaptive_meta_policy_replay.py",
-        "\n".join([
-            'ALLOCATOR_CANDIDATE_SCHEMA_VERSION = "allocator-policy-candidate-v1"',
-            "ALLOCATOR_POLICY_CAP = 0.15",
-            '"candidate_type": "family_allocator_model_weight_multipliers"',
-            '"model_weight_multipliers": model_weight_multipliers',
-            '"risk_off_cash_bias":',
-            '"allowed_target": "ml:adaptive_params.model_allocator"',
-            '"requires_wei_approval": True',
-            '"proposed_production_effect": "capped_production_effect"',
         ]),
     )
     _write(
@@ -594,7 +532,7 @@ def test_local_prod_ready_audit_marks_done_when_local_gates_are_closed(tmp_path)
     )
     _write(
         tmp_path / "worker/src/lib/schedulerPolicy.ts",
-        "weekly-optuna monthly-optuna monthly-strategy-mining optuna-queue adaptive-meta-policy-replay linucb-multiplier-replay",
+        "weekly-optuna monthly-optuna monthly-strategy-mining optuna-queue",
     )
     _write(
         tmp_path / "worker/src/lib/controllerResearchWorkflows.ts",
@@ -622,7 +560,7 @@ def test_local_prod_ready_audit_marks_done_when_local_gates_are_closed(tmp_path)
     )
     _write(
         tmp_path / "worker/src/lib/postMarketChainContract.test.ts",
-        "runModelIcRollingRefresh runLinUcbRewardLedgerRefresh runAdaptiveUpdate runMetaLearningShadowClosure strategy_learning_materialize waiting for queued strategy-learning root chain closed after post-verify",
+        "runModelIcRollingRefresh runLinUcbRewardLedgerRefresh runAdaptiveUpdate meta_learning_retired strategy_learning_materialize waiting for queued strategy-learning root chain closed after post-verify",
     )
     _write(
         tmp_path / "worker/src/lib/strategyLearning.ts",

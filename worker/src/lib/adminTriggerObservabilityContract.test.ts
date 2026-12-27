@@ -21,7 +21,7 @@ assert(route.includes("'post-screener-pipeline'"), 'post-screener repair continu
 assert(route.includes("'allocator-ev-readiness'"), 'allocator EV readiness recovery must require sync=1')
 assert(route.includes("'strategy-learning'"), 'strategy-learning queue materialization trigger must require sync=1 so enqueue failures are observable')
 assert(route.includes("'weekly-optuna'") && route.includes("'monthly-optuna'"), 'weekly/monthly optuna must not hide controller sweep failures in waitUntil')
-assert(route.includes("'adaptive-meta-policy-replay', 'linucb-multiplier-replay'"), 'weekly replay evidence jobs must not hide ML-service/data failures in waitUntil')
+assert(!route.includes("'adaptive-meta-policy-replay'") && !route.includes("'linucb-multiplier-replay'"), 'retired weekly replay jobs must be removed from trigger route')
 assert(route.includes('requires sync=1'), 'sync-required tasks must reject async trigger attempts')
 assert(route.includes('scheduler:manual:${task}:${runId}'), 'background tasks must write scheduler-scoped run-id logs')
 assert(route.includes('run_id: runId'), 'async trigger response must expose run_id')

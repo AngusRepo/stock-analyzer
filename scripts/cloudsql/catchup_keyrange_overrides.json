@@ -155,11 +155,9 @@
         "idx_meta_shadow_decisions_settled_date"
       ],
       "where_evidence": [
-        "worker/src/lib/metaLearningShadowDecisions.ts:133 (INSERT OR REPLACE daily shadow decision)",
-        "worker/src/lib/metaLearningShadowDecisions.ts:286,390 (UPDATE evidence_json / counterfactual_reward WHERE decision_id=? AND counterfactual_reward IS NULL)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:143-149 (120d retention DELETE of settled rows via idx_meta_shadow_decisions_settled_date)"
       ],
-      "unbounded_mutation_notes": "hydrateMatureMetaShadowDecisionRewards and markColdUnavailableDecisions (META_SHADOW_COLD_MARK_LIMIT=200, metaLearningShadowDecisions.ts:258,286,390) mutate 190-205d+ old pending rows every trading day, so window_days=365 covers daily cold-archive hydration/marking and daily_window_days=28 covers recent daily parity. Reconcile must query UNION of (counterfactual_reward IS NULL AND business_date >= ?) and (counterfactual_reward IS NOT NULL AND business_date >= ?) so D1 uses both partial indexes without table SCAN."
+      "unbounded_mutation_notes": "Runtime shadow writers were retired (board#830), while 120d retention drain DELETE of settled rows (retentionLearningDrainGates.ts:143-149) remains active; window_days=365 and daily_window_days=28 stay preserved for full historical parity. Reconcile must query UNION of (counterfactual_reward IS NULL AND business_date >= ?) and (counterfactual_reward IS NOT NULL AND business_date >= ?) so D1 uses both partial indexes without table SCAN."
     },
     "canonical_selection_labels_v4": {
       "catchup_class": "full",

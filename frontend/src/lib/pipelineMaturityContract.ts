@@ -5,8 +5,6 @@ export type ActiveMlEnsembleVersion = {
   knowledge_cutoff_date: string | null; promoted_at: string | null
 }
 
-import type { IpoShadowReadModel } from './ipoShadowContract'
-
 export type PipelineSourceErrorKind = 'd1_overloaded' | 'query_failed'
 
 export type CandidateVersionSummary = {
@@ -246,13 +244,14 @@ export type PipelineDecisionMaturityPacket = {
     proof: { evaluated_candidate_count: number; absolute_objective_gap: number };
     /** 不可新買的檔（風控 veto＋既有持股不加碼）；舊計畫可能沒有。 */
     forbidden_buys?: string[];
+    /** 每檔禁買主原因碼；舊計畫可能沒有。 */
+    forbidden_buy_reasons?: Record<string, string>;
     constraints: { max_positions: number | null; exposure_cap: number };
-    opb: { status: string; arm_id: string; samples?: number };
+    opb: { status: string; arm_id: string; samples?: number; effective_constraints?: { buy_cost?: number; sell_cost?: number } };
   } | null }
 
   paired_nav_shadow?: PairedNavShadowReadModel
   active_ml_ensemble?: ActiveMlEnsembleVersion
-  ipo_shadow?: IpoShadowReadModel
   schema_version: 'pipeline-decision-maturity-v2'
   requested_date: string
   generated_at: string

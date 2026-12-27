@@ -29,7 +29,36 @@ import {
 } from './pgDomainTransaction'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 
-const LIVE_PG_URL = process.env.PG16_TEST_URL || ''
+const SERVER_PG_URL = process.env.PG16_TEST_URL || ''
+const REQUIRE_LIVE_PG = process.env.CI === 'true' || process.env.REQUIRE_LIVE_PG_TESTS === '1'
+const SKIP_LIVE_PG = !SERVER_PG_URL && !REQUIRE_LIVE_PG
+const TEST_DB = `sv_test_w3_tx_${process.pid}`
+const LIVE_PG_URL = SERVER_PG_URL ? Object.assign(new URL(SERVER_PG_URL), { pathname: `/${TEST_DB}` }).toString() : ''
+
+async function runOnPgServer(sql: string): Promise<void> {
+  if (!SERVER_PG_URL) return
+  const pgMod = await import('pg')
+  const Client = (pgMod as any).Client ?? (pgMod as any).default?.Client
+  const client = new Client({ connectionString: SERVER_PG_URL })
+  await client.connect()
+  try {
+    await client.query(sql)
+  } finally {
+    await client.end()
+  }
+}
+
+before(async () => {
+  if (REQUIRE_LIVE_PG && !SERVER_PG_URL) {
+    throw new Error('PG16_TEST_URL is required when CI=true (SPEC §4.1 #6: PG tests must never skip in CI)')
+  }
+  await runOnPgServer(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`)
+  await runOnPgServer(`CREATE DATABASE ${TEST_DB}`)
+})
+
+after(async () => {
+  await runOnPgServer(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`)
+})
 
 function makeFakeD1(label: string, onQuery?: (sql: string) => void): D1Database {
   const db = {
@@ -359,7 +388,7 @@ async function makePgEnv(): Promise<Bindings> {
   })
 }
 
-test('W3 LIVE PG16: F11 pg_lock_required enforcement (unlocked fails, wrong lock fails, right lock succeeds) + row-lock 0-row fail-closed', { skip: !LIVE_PG_URL }, async () => {
+test('W3 LIVE PG16: F11 pg_lock_required enforcement (unlocked fails, wrong lock fails, right lock succeeds) + row-lock 0-row fail-closed', { skip: SKIP_LIVE_PG }, async () => {
   const admin = await openRawPgClient()
   try {
     await setupW3Schemas(admin)
@@ -438,7 +467,7 @@ test('W3 LIVE PG16: F11 pg_lock_required enforcement (unlocked fails, wrong lock
   }
 })
 
-test('W3 LIVE 2-CONN PG16: Cross-domain global lock ordering (ops -> paper -> learning) A->B and B->A zero deadlock', { skip: !LIVE_PG_URL }, async () => {
+test('W3 LIVE 2-CONN PG16: Cross-domain global lock ordering (ops -> paper -> learning) A->B and B->A zero deadlock', { skip: SKIP_LIVE_PG }, async () => {
   const admin = await openRawPgClient()
   try {
     await setupW3Schemas(admin)
@@ -477,7 +506,7 @@ test('W3 LIVE 2-CONN PG16: Cross-domain global lock ordering (ops -> paper -> le
   }
 })
 
-test('W3 LIVE 2-CONN PG16 + MUTATION RED: Paper sell/cash race (A->B & B->A) GREEN with lock, RED when lock dropped', { skip: !LIVE_PG_URL }, async () => {
+test('W3 LIVE 2-CONN PG16 + MUTATION RED: Paper sell/cash race (A->B & B->A) GREEN with lock, RED when lock dropped', { skip: SKIP_LIVE_PG }, async () => {
   const admin = await openRawPgClient()
   const registry = makeW3Registry()
   registerPgSqlRegistry(registry)
@@ -559,7 +588,7 @@ test('W3 LIVE 2-CONN PG16 + MUTATION RED: Paper sell/cash race (A->B & B->A) GRE
   }
 })
 
-test('W3 LIVE 2-CONN PG16 + MUTATION RED: Ops retain vs expiry claim race (A->B & B->A) GREEN with lock, RED when lock dropped', { skip: !LIVE_PG_URL }, async () => {
+test('W3 LIVE 2-CONN PG16 + MUTATION RED: Ops retain vs expiry claim race (A->B & B->A) GREEN with lock, RED when lock dropped', { skip: SKIP_LIVE_PG }, async () => {
   const admin = await openRawPgClient()
   const registry = makeW3Registry()
   registerPgSqlRegistry(registry)
@@ -657,7 +686,7 @@ test('W3 LIVE 2-CONN PG16 + MUTATION RED: Ops retain vs expiry claim race (A->B 
   }
 })
 
-test('W3 LIVE 2-CONN PG16 + MUTATION RED: Learning champion promotion race (A->B & B->A) GREEN with lock, RED when lock dropped', { skip: !LIVE_PG_URL }, async () => {
+test('W3 LIVE 2-CONN PG16 + MUTATION RED: Learning champion promotion race (A->B & B->A) GREEN with lock, RED when lock dropped', { skip: SKIP_LIVE_PG }, async () => {
   const admin = await openRawPgClient()
   const registry = makeW3Registry()
   registerPgSqlRegistry(registry)

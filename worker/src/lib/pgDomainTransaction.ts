@@ -51,6 +51,7 @@ import {
 } from './pgD1Adapter'
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000
+export const DEFAULT_SELL_PASS1_LOCK_TIMEOUT_MS = 2_000
 export const DEFAULT_SELL_LOCK_MAX_RETRIES = 2
 export const DEFAULT_SELL_LOCK_RETRY_DELAY_MS = 250
 
@@ -315,10 +316,32 @@ function formatLockTimeoutSql(lockTimeoutMs: number): string {
   if (!Number.isFinite(ms)) {
     return "SET LOCAL lock_timeout = '5s'"
   }
-  if (ms === 5_000) {
-    return "SET LOCAL lock_timeout = '5s'"
+  if (ms % 1_000 === 0) {
+    return `SET LOCAL lock_timeout = '${ms / 1_000}s'`
   }
   return `SET LOCAL lock_timeout = '${ms}ms'`
+}
+
+/** Run a transaction-control statement; raw driver errors never leave this module unclassified. */
+async function txControl(client: PgClientLike, domain: DataDomain, sql: string): Promise<string | undefined> {
+  try {
+    return (await client.query(sql))?.command
+  } catch (err) {
+    throw classifyPgDriverError(err, domain, '')
+  }
+}
+
+/** COMMIT must be proven: an aborted transaction answers `ROLLBACK`, a lost answer is `pg_commit_unknown`. */
+async function commitOrThrow(client: PgClientLike, domain: DataDomain): Promise<void> {
+  let command: string | undefined
+  try {
+    command = await txControl(client, domain, 'COMMIT')
+  } catch (err) {
+    const code = (err as PgD1AdapterError).code
+    if (/^pg_(?!08|57P)[0-9A-Z]{5}$/.test(code)) throw err // the server refused the commit: nothing was written
+    throw new PgD1AdapterError('pg_commit_unknown', domain, '')
+  }
+  if (command === 'ROLLBACK') throw new PgD1AdapterError('pg_tx_aborted', domain, '')
 }
 
 async function acquireSingleLock(
@@ -388,6 +411,15 @@ async function defaultSleep(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms))
 }
 
+/** True only inside a live `withDomainTransaction` on PG; always false in D1 mode and the Paper sandbox. */
+export function isPgDomainTransaction(
+  envOrDb: Partial<Bindings> | D1Database | null | undefined,
+  domain: DataDomain,
+): boolean {
+  const target = resolvePgTransactionTarget(envOrDb, domain)
+  return target !== null && getActivePgTransactionForConnection(target.connection) !== null
+}
+
 // ─── Public API: `withDomainTransaction` & `withIndependentDomainTransaction` ─
 
 /**
@@ -432,7 +464,13 @@ export async function withDomainTransaction<T>(
         if (existingTx.maxOrderTuple && compareOrderTuples(existingTx.maxOrderTuple, nextTuple) > 0) {
           throw new PgD1AdapterError('pg_lock_order_violation', lock.domain, '')
         }
-        const held = await acquireSingleLock(existingTx.client, lock)
+        let held: ActivePgHeldLock
+        try {
+          held = await acquireSingleLock(existingTx.client, lock)
+        } catch (err) {
+          existingTx.aborted = true
+          throw err
+        }
         existingTx.heldLocks.push(held)
         existingTx.maxOrderTuple = nextTuple
       }
@@ -454,10 +492,11 @@ export async function withDomainTransaction<T>(
     try {
       return await connection.withLock(domain, '', async (client) => {
         let inTx = false
+        let state: ActivePgTransactionState | null = null
         try {
-          await client.query(readOnly ? 'BEGIN READ ONLY' : 'BEGIN')
+          await txControl(client, domain, readOnly ? 'BEGIN READ ONLY' : 'BEGIN')
           inTx = true
-          await client.query(formatLockTimeoutSql(lockTimeoutMs))
+          await txControl(client, domain, formatLockTimeoutSql(lockTimeoutMs))
 
           const txState: ActivePgTransactionState = {
             connection,
@@ -468,6 +507,7 @@ export async function withDomainTransaction<T>(
             savepointSeq: 0,
             aborted: false,
           }
+          state = txState
 
           if (!options.__unsafeSkipLocksForMutationRedTest) {
             for (const lock of orderedLocks) {
@@ -478,10 +518,14 @@ export async function withDomainTransaction<T>(
           }
 
           const result = await runWithActivePgTransaction(txState, fn)
-          await client.query('COMMIT')
-          inTx = false
+          txState.finished = true
+          // A statement failed and `fn` swallowed it: PG would silently turn COMMIT into ROLLBACK.
+          if (txState.aborted) throw new PgD1AdapterError('pg_tx_aborted', domain, '')
+          inTx = false // whatever COMMIT answers, there is nothing left to roll back
+          await commitOrThrow(client, domain)
           return result
         } catch (err) {
+          if (state) state.finished = true
           if (inTx) {
             try {
               await client.query('ROLLBACK')

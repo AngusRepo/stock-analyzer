@@ -300,15 +300,51 @@ def test_registry_lookup_missing_fail_closed_param_map_and_dynamic() -> None:
         reg.resolve("core", "SELECT missing_entry", ())
 
 
-# ─── Live PG16 Integration Tests (ephemeral PG16 on port 55535) ──────────────
+# ─── Live PG16 Integration Tests (ephemeral PG16 / CI PG16 service) ──────────
 
-LIVE_PG_DSN = os.environ.get("PG988_TEST_DSN", "").strip()
+LIVE_PG_DSN = (os.environ.get("PG988_TEST_DSN") or os.environ.get("PG16_TEST_URL") or "").strip()
+_REQUIRE_LIVE_PG = os.environ.get("CI", "").lower() == "true" or os.environ.get("REQUIRE_LIVE_PG_TESTS") == "1"
+_LIVE_PG_SKIP = pytest.mark.skipif(not LIVE_PG_DSN and not _REQUIRE_LIVE_PG, reason="PG988_TEST_DSN / PG16_TEST_URL not set")
 
 
-@pytest.mark.skipif(not LIVE_PG_DSN, reason="PG988_TEST_DSN not set")
+def _isolated_w1_pg_dsn() -> Any:
+    import contextlib
+    import urllib.parse
+    import uuid
+
+    @contextlib.contextmanager
+    def _ctx() -> Any:
+        assert LIVE_PG_DSN, "PG988_TEST_DSN / PG16_TEST_URL is required when CI=true (SPEC §4.1 #6: PG tests must never skip in CI)"
+        import psycopg  # type: ignore[import-not-found]
+
+        db_name = f"sv_test_w1_ctl_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        parsed = urllib.parse.urlsplit(LIVE_PG_DSN)
+        test_dsn = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"/{db_name}", parsed.query, parsed.fragment))
+        with psycopg.connect(LIVE_PG_DSN, autocommit=True) as srv:
+            srv.execute(f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)")
+            srv.execute(f"CREATE DATABASE {db_name}")
+        try:
+            yield test_dsn
+        finally:
+            with psycopg.connect(LIVE_PG_DSN, autocommit=True) as srv:
+                srv.execute(f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)")
+
+    return _ctx()
+
+
+@_LIVE_PG_SKIP
 def test_live_pg16_all_5_d1_client_functions_and_11_fidelity_rules(monkeypatch: pytest.MonkeyPatch) -> None:
     import psycopg  # type: ignore[import-not-found]
 
+    with _isolated_w1_pg_dsn() as test_dsn:
+        _run_live_pg16_all_5_d1_client_functions_and_11_fidelity_rules(monkeypatch, test_dsn, psycopg)
+
+
+def _run_live_pg16_all_5_d1_client_functions_and_11_fidelity_rules(
+    monkeypatch: pytest.MonkeyPatch,
+    test_dsn: str,
+    psycopg: Any,
+) -> None:
     reset_db_routing_scope_missing_counts()
     ids = _set_domain_env(monkeypatch)
     monkeypatch.setattr(d1_client, "STRATEGY_MINING_D1_WORKER_ONLY", False)
@@ -320,7 +356,7 @@ def test_live_pg16_all_5_d1_client_functions_and_11_fidelity_rules(monkeypatch: 
     monkeypatch.setattr(d1_client, "_post", forbid_d1)
     monkeypatch.setattr(d1_client, "_post_raw", forbid_d1)
 
-    with psycopg.connect(LIVE_PG_DSN, autocommit=True) as setup_conn:
+    with psycopg.connect(test_dsn, autocommit=True) as setup_conn:
         with setup_conn.cursor() as cur:
             cur.execute("""
                 DROP TABLE IF EXISTS ctl_w1_items;
@@ -345,7 +381,7 @@ def test_live_pg16_all_5_d1_client_functions_and_11_fidelity_rules(monkeypatch: 
                 );
             """)
 
-    pool = PgConnectionPool(max_size=4, connect_fn=lambda: psycopg.connect(LIVE_PG_DSN, autocommit=False))
+    pool = PgConnectionPool(max_size=4, connect_fn=lambda: psycopg.connect(test_dsn, autocommit=False))
     set_process_pg_pool(pool)
 
     D1_INS_RET = "INSERT INTO ctl_w1_items (label, big_val, num_val, dbl_val, flag, json_col, jsonb_col, dt_col, ts_col, tstz_col) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -603,29 +639,27 @@ def test_routed_helpers_get_a_pooled_transport_when_the_process_registers_pg() -
         adapter.register_default_pg_connect_fn(None)
 
 
-@pytest.mark.skipif(not os.environ.get("PG988_TEST_DSN"), reason="PG988_TEST_DSN not set")
+@_LIVE_PG_SKIP
 def test_live_pg16_bool_into_integer_column_and_text_id_write_once() -> None:
     import psycopg
 
     from services import pg_d1_adapter as adapter
 
-    dsn = os.environ["PG988_TEST_DSN"]
-    with psycopg.connect(dsn, autocommit=True) as admin:
-        admin.execute("DROP TABLE IF EXISTS cr969_probe")
-        admin.execute("CREATE TABLE cr969_probe(id text primary key, flag integer)")
-    pool = PgConnectionPool(connect_fn=lambda: psycopg.connect(dsn))
-    registry = PgSqlRegistry([
-        PgSqlRegistryEntry(d1_sql="ins", pg_sql="INSERT INTO cr969_probe(id, flag) VALUES ($1, $2) RETURNING id", domain="ops", direction="write"),
-        PgSqlRegistryEntry(d1_sql="sel", pg_sql="SELECT id, flag FROM cr969_probe", domain="ops", direction="read"),
-    ])
-    try:
-        result = adapter.pg_execute("ops", "ins", ["uuid-1", True], pool=pool, registry=registry)
-        assert result["meta"]["changes"] == 1
-        assert adapter.pg_query("ops", "sel", pool=pool, registry=registry) == [{"id": "uuid-1", "flag": 1}]
-    finally:
-        pool.close_all()
+    with _isolated_w1_pg_dsn() as dsn:
         with psycopg.connect(dsn, autocommit=True) as admin:
-            admin.execute("DROP TABLE cr969_probe")
+            admin.execute("DROP TABLE IF EXISTS cr969_probe")
+            admin.execute("CREATE TABLE cr969_probe(id text primary key, flag integer)")
+        pool = PgConnectionPool(connect_fn=lambda: psycopg.connect(dsn))
+        registry = PgSqlRegistry([
+            PgSqlRegistryEntry(d1_sql="ins", pg_sql="INSERT INTO cr969_probe(id, flag) VALUES ($1, $2) RETURNING id", domain="ops", direction="write"),
+            PgSqlRegistryEntry(d1_sql="sel", pg_sql="SELECT id, flag FROM cr969_probe", domain="ops", direction="read"),
+        ])
+        try:
+            result = adapter.pg_execute("ops", "ins", ["uuid-1", True], pool=pool, registry=registry)
+            assert result["meta"]["changes"] == 1
+            assert adapter.pg_query("ops", "sel", pool=pool, registry=registry) == [{"id": "uuid-1", "flag": 1}]
+        finally:
+            pool.close_all()
 
 
 def test_pool_threads_keep_the_frozen_routing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -644,26 +678,26 @@ def test_pool_threads_keep_the_frozen_routing(monkeypatch: pytest.MonkeyPatch) -
         assert source.count("pool.map(") == source.count("pool.map(bind_flow_routing(")
 
 
-@pytest.mark.skipif(not os.environ.get("PG988_TEST_DSN"), reason="PG988_TEST_DSN not set")
+@_LIVE_PG_SKIP
 def test_s1_live_pg16_pooled_queries_stay_unnamed_after_10_runs() -> None:
     import psycopg
 
     from services import pg_d1_adapter as adapter
 
-    dsn = os.environ["PG988_TEST_DSN"]
-    pool = PgConnectionPool(max_size=1, connect_fn=lambda: psycopg.connect(dsn))
-    registry = PgSqlRegistry([
-        PgSqlRegistryEntry(d1_sql="echo ?", pg_sql="SELECT $1::integer AS n", domain="ops", direction="read"),
-        PgSqlRegistryEntry(
-            d1_sql="prep_count",
-            pg_sql="SELECT COUNT(*)::integer AS cnt FROM pg_prepared_statements",
-            domain="ops",
-            direction="read",
-        ),
-    ])
-    try:
-        for i in range(10):
-            assert adapter.pg_query("ops", "echo ?", [i], pool=pool, registry=registry) == [{"n": i}]
-        assert adapter.pg_query("ops", "prep_count", pool=pool, registry=registry) == [{"cnt": 0}]
-    finally:
-        pool.close_all()
+    with _isolated_w1_pg_dsn() as dsn:
+        pool = PgConnectionPool(max_size=1, connect_fn=lambda: psycopg.connect(dsn))
+        registry = PgSqlRegistry([
+            PgSqlRegistryEntry(d1_sql="echo ?", pg_sql="SELECT $1::integer AS n", domain="ops", direction="read"),
+            PgSqlRegistryEntry(
+                d1_sql="prep_count",
+                pg_sql="SELECT COUNT(*)::integer AS cnt FROM pg_prepared_statements",
+                domain="ops",
+                direction="read",
+            ),
+        ])
+        try:
+            for i in range(10):
+                assert adapter.pg_query("ops", "echo ?", [i], pool=pool, registry=registry) == [{"n": i}]
+            assert adapter.pg_query("ops", "prep_count", pool=pool, registry=registry) == [{"cnt": 0}]
+        finally:
+            pool.close_all()

@@ -12,7 +12,7 @@ export async function runPremarketEvidenceStage<T>(env: Bindings, date: string, 
   const key = `premarket_v2:${stage}`
   const existing = await read()
   if (existing) return existing
-  const claim = await withDomainTransaction(
+  const claimed = await withDomainTransaction(
     db,
     'ops',
     [advisoryLock('ops', `ops:premarket_evidence_stage:${date}:${key}`)],
@@ -42,11 +42,17 @@ export async function runPremarketEvidenceStage<T>(env: Bindings, date: string, 
       AND status='running' AND attempt_count>=3 AND lease_expires_at < CURRENT_TIMESTAMP`).bind(date, key).run()
         const state = await db.prepare(`SELECT status, attempt_count, lease_expires_at FROM pipeline_stage_runs
       WHERE business_date=? AND stage=?`).bind(date, key).first<any>()
-        throw new Error(`premarket_wait:${stage}:${state?.status ?? 'unknown'}:attempt=${state?.attempt_count ?? 0}:next=${state?.lease_expires_at ?? ''}`)
+        // Return, do not throw: a throw inside the PG transaction would roll the terminal status back.
+        return { acquired: null, state }
       }
-      return acquired
+      return { acquired, state: null }
     },
   )
+  if (!claimed.acquired) {
+    const { state } = claimed
+    throw new Error(`premarket_wait:${stage}:${state?.status ?? 'unknown'}:attempt=${state?.attempt_count ?? 0}:next=${state?.lease_expires_at ?? ''}`)
+  }
+  const claim = claimed.acquired
   const assertOwner = async () => {
     const active = await db.prepare(`SELECT 1 AS ok FROM pipeline_stage_runs WHERE business_date=? AND stage=?
       AND lease_owner=? AND status='running' AND lease_expires_at >= CURRENT_TIMESTAMP`)

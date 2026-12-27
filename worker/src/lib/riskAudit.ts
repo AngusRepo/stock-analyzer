@@ -23,7 +23,6 @@ import {
   type DualSqlSpec,
   type FlowRoutingContext,
 } from './pgNativeRouting'
-import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 
 export const RISK_AUDIT_BACKFILL_INDEX_KEY = 'risk:audit_pending_backfill:v1:index'
 export const RISK_AUDIT_BACKFILL_ITEM_PREFIX = 'risk:audit_pending_backfill:v1:'
@@ -365,40 +364,35 @@ export async function flushPendingRiskAuditBackfill(
       // Keep stored JSON string if unparseable
     }
     try {
-      await withDomainTransaction(
+      // routedLockedExecute already opens the PG transaction and takes the per-record advisory lock.
+      await routedLockedExecute({
+        domain: 'execution',
         db,
-        'execution',
-        [advisoryLock('execution', `execution:risk_audit_backfill:${record.backfillId}`)],
-        () =>
-          routedLockedExecute({
-            domain: 'execution',
-            db,
-            routing,
-            sql: RISK_AUDIT_BACKFILL_INSERT_SQL,
-            pgLockTimeoutSql: RISK_AUDIT_BACKFILL_PG_LOCK_TIMEOUT_SQL,
-            pgLockSql: RISK_AUDIT_BACKFILL_PG_LOCK_SQL,
-            pgLockParams: [record.backfillId],
-            params: [
-              record.recordedAt,
-              record.triggerEvent,
-              record.accountId,
-              record.symbol,
-              record.side,
-              record.decision,
-              record.halt,
-              record.triggeredCount,
-              record.severity,
-              record.maxPositionPct,
-              record.buyConfThreshold,
-              record.sellConfThreshold,
-              riskStateJsonForBackfill,
-              record.orderValidationJson,
-              record.originalConfigVersion,
-              record.recordedAt,
-              record.backfillId,
-            ],
-          }),
-      )
+        routing,
+        sql: RISK_AUDIT_BACKFILL_INSERT_SQL,
+        pgLockTimeoutSql: RISK_AUDIT_BACKFILL_PG_LOCK_TIMEOUT_SQL,
+        pgLockSql: RISK_AUDIT_BACKFILL_PG_LOCK_SQL,
+        pgLockParams: [record.backfillId],
+        params: [
+          record.recordedAt,
+          record.triggerEvent,
+          record.accountId,
+          record.symbol,
+          record.side,
+          record.decision,
+          record.halt,
+          record.triggeredCount,
+          record.severity,
+          record.maxPositionPct,
+          record.buyConfThreshold,
+          record.sellConfThreshold,
+          riskStateJsonForBackfill,
+          record.orderValidationJson,
+          record.originalConfigVersion,
+          record.recordedAt,
+          record.backfillId,
+        ],
+      })
       flushed += 1
       if (typeof kv.delete === 'function') {
         await kv.delete(itemKey).catch(() => {})

@@ -84,6 +84,7 @@ import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import { hydratePredictionRows } from '../lib/predictionsRunContract'
 import { paperDomainDatabase } from '../lib/paperDomainDatabase'
 import { executeContinuousPaperBatch, isPaperContinuousSession } from '../lib/paperContinuousExecution'
+import { assertPgPositionUnchanged } from '../lib/paperSellTransaction'
 import { getRiskConfig } from '../lib/riskConfig'
 import { validateOrder } from '../lib/validateOrder'
 import { loadAverageMarketVolumeBySymbols, loadPreviousMarketCloseBySymbols } from '../lib/stockIdentityMarketBridge'
@@ -1772,6 +1773,7 @@ paper.post('/buy', async (c) => {
     'paper',
     [paperAccountHeadLock(ACCOUNT_ID)],
     async () => {
+      await assertPgPositionUnchanged(c.env, symbol, oldShares)
       await executeContinuousPaperBatch(c.env,[
         // Upsert position immediately for T+0 paper state.
         paperDomainDatabase(c.env).prepare(`
@@ -1971,6 +1973,7 @@ paper.post('/sell', async (c) => {
     'paper',
     [paperAccountHeadLock(ACCOUNT_ID)],
     async () => {
+      await assertPgPositionUnchanged(c.env, symbol, pos.shares)
       await executeContinuousPaperBatch(c.env,[
         // Update or delete position row depending on remaining shares.
         newShares > 0

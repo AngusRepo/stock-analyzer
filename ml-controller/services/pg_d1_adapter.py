@@ -955,7 +955,11 @@ def with_domain_transaction(
                     nxt = _lock_order_tuple(lock)
                     if existing.max_order_tuple is not None and existing.max_order_tuple > nxt:
                         raise PgExecutionError("pg_lock_order_violation", lock.domain, "")
-                    _acquire_single_lock_on_cursor(cur, lock)
+                    try:
+                        _acquire_single_lock_on_cursor(cur, lock)
+                    except BaseException:
+                        existing.aborted = True
+                        raise
                     existing.held_locks.append(lock)
                     held_fps.add(_lock_fingerprint(lock))
                     existing.max_order_tuple = nxt
@@ -975,8 +979,16 @@ def with_domain_transaction(
                         tx.held_locks.append(lock)
                         tx.max_order_tuple = _lock_order_tuple(lock)
             yield tx
-            conn.commit()
-        except Exception:
+            if tx.aborted:
+                # A statement failed and the caller swallowed it: PG would silently turn COMMIT into ROLLBACK.
+                raise PgExecutionError("pg_tx_aborted", norm, "")
+            try:
+                conn.commit()
+            except Exception as exc:
+                code = _classify_pg_error_code(exc)
+                refused = code.startswith("pg_") and not code.startswith(("pg_08", "pg_57P"))
+                raise PgExecutionError(code if refused else "pg_commit_unknown", norm, "") from None
+        except BaseException:
             tx.aborted = True
             try:
                 conn.rollback()

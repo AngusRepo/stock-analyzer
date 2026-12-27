@@ -3,6 +3,7 @@ import { shioajiBookObservation, validatedBookL5 } from './paperExecutionBook'
 import { getPrevTradingDay } from './paperMarketData'
 import { SWING_POLICY_VERSION, SWING_LAST_ENTRY_MINUTE_FROM_OPEN, swingExitRules, type SwingEntryDecision } from './paperSwingPolicy'
 import { executeContinuousPaperBatch } from './paperContinuousExecution'
+import { assertPgPositionUnchanged } from './paperSellTransaction'
 import {
   isPgLockTimeoutError,
   paperAccountHeadLock,
@@ -3264,8 +3265,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       // Card #957 Condition 3 (W3): Buy order commits inside `withDomainTransaction` under
       // `paper.l4_portfolio_head_v1 FOR UPDATE` with `onLockTimeout: 'fail_fast'` (0 retries;
       // NEVER retries into timeout).
-      await withDomainTransaction(env, 'paper', [paperAccountHeadLock(paperAccountId())], () =>
-      executeContinuousPaperBatch(env,[
+      await withDomainTransaction(env, 'paper', [paperAccountHeadLock(paperAccountId())], async () => {
+      await assertPgPositionUnchanged(env, pending.symbol, oldShares)
+      return executeContinuousPaperBatch(env,[
         paperDomainDatabase(env).prepare(`
           INSERT INTO paper_positions (account_id, symbol, name, shares, avg_cost, updated_at,
             entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry,
@@ -3406,7 +3408,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         // Publish shares, the order, T+2 liability and completion atomically.
         ...(targetPlanId ? l4BuySettlementStatements(env, {symbol:pending.symbol,totalCost,tradeDate:today,
           settlementDate:settleDate,intentKey:intent.intentKey,status:isPartialFill ? 'partial' : 'filled'}) : []),
-      ],paperSwingOwner ? entryContinuation?.continuationUntilMs ?? swingAuthorization?.submitUntilMs : undefined), { onLockTimeout: 'fail_fast' })
+      ],paperSwingOwner ? entryContinuation?.continuationUntilMs ?? swingAuthorization?.submitUntilMs : undefined)
+      }, { onLockTimeout: 'fail_fast' })
     } catch (error) {
       await completePaperBuyIntent(
         env,

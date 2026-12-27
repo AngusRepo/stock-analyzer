@@ -106,6 +106,8 @@ export interface PgRawQueryResult {
   readonly rows: unknown[]
   readonly rowCount: number | null
   readonly fields?: readonly PgFieldDef[]
+  /** Server command tag; `COMMIT` answered with `ROLLBACK` means the transaction was aborted. */
+  readonly command?: string
 }
 
 /**
@@ -733,7 +735,7 @@ export class InvocationPgConnection {
     } catch (err) {
       // After a timeout or lost socket the session state is unknown: never reuse it, never retry the statement.
       const code = err instanceof PgD1AdapterError ? err.code : ''
-      if (client && (code === 'timeout' || code === 'connect_failed' || code.startsWith('pg_08') || code.startsWith('pg_57P'))) {
+      if (client && (code === 'timeout' || code === 'connect_failed' || code === 'pg_commit_unknown' || code.startsWith('pg_08') || code.startsWith('pg_57P'))) {
         this.broken.add(client)
       }
       throw err
@@ -798,6 +800,8 @@ export interface ActivePgTransactionState {
   maxOrderTuple: readonly [number, number, string] | null
   savepointSeq: number
   aborted: boolean
+  /** Set once COMMIT/ROLLBACK was sent: late (un-awaited) work must not reuse this client. */
+  finished?: boolean
 }
 
 const activePgTxStorage = new AsyncLocalStorage<ActivePgTransactionState | undefined>()
@@ -872,7 +876,7 @@ export function getActivePgTransactionForConnection(
   connection: InvocationPgConnection,
 ): ActivePgTransactionState | null {
   const tx = activePgTxStorage.getStore()
-  if (!tx || tx.connection !== connection) return null
+  if (!tx || tx.connection !== connection || tx.finished) return null
   return tx
 }
 
@@ -1128,7 +1132,12 @@ export class PgD1Adapter implements D1Database {
       }
       const spName = `sv_w3_batch_${++activeTx.savepointSeq}`
       let currentSha8 = batchSha8
-      await activeTx.client.query(`SAVEPOINT ${spName}`)
+      try {
+        await activeTx.client.query(`SAVEPOINT ${spName}`)
+      } catch (err) {
+        activeTx.aborted = true
+        throw classifyPgDriverError(err, this.domain, batchSha8)
+      }
       try {
         const results: D1Result<T>[] = []
         for (const resolved of resolvedBatch) {
@@ -1613,6 +1622,20 @@ function createScopedPgExecutor(domain: DataDomain, connection: InvocationPgConn
     }
   }
   const locked = async <T>(fn: (client: PgClientLike) => Promise<T>): Promise<T> => {
+    // Inside withDomainTransaction the mutex is already held by this call chain: join that transaction
+    // instead of waiting for ourselves forever.
+    const activeTx = getActivePgTransactionForConnection(connection)
+    if (activeTx) {
+      if (activeTx.aborted) throw new PgD1AdapterError('pg_tx_aborted', domain, '')
+      try {
+        return await fn(activeTx.client)
+      } catch (err) {
+        activeTx.aborted = true
+        const classified = classifyPgDriverError(err, domain, '')
+        if (classified.code === 'query_failed') throw err
+        throw driverSafeError(sqlstateCarrier(classified), domain)
+      }
+    }
     try {
       return await connection.withLock(domain, '', async (client) => {
         try {
@@ -1629,6 +1652,7 @@ function createScopedPgExecutor(domain: DataDomain, connection: InvocationPgConn
     }
   }
   const transaction = <T>(fn: (tx: PgQueryExecutor) => Promise<T>): Promise<T> => locked(async (client) => {
+    if (getActivePgTransactionForConnection(connection)) return await fn(onClient(client))
     await client.query('BEGIN')
     try {
       const out = await fn(onClient(client))

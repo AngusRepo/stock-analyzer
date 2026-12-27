@@ -881,6 +881,11 @@ def changed_manifest_field_names(
     return changed
 
 
+def _manifest_bytes(value: dict[str, Any]) -> bytes:
+    """The one serialization `release_admission.new_grant()` writes."""
+    return (json.dumps(value, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+
+
 def validate_manifests(
     pr_dir: Path,
     head_sha: str,
@@ -950,6 +955,10 @@ def validate_manifests(
     extra_b = set(new_behavior.keys()) - allowed_b_keys
     if extra_b:
         raise SnapshotError(f'manifest_field_not_allowed:behavior.{sorted(extra_b)[0]}')
+    # new_grant() updates this file in place, so a key B does not recompute must still hold HEAD's value.
+    for key in sorted(set(head_behavior.keys()) - set(BEHAVIOR_ALLOWED_KEYS)):
+        if new_behavior.get(key, _MISSING) != head_behavior[key]:
+            raise _manifest_mismatch('behavior', key, head_behavior[key], new_behavior.get(key))
 
     expected_key = admission.GRANT_PREFIX + release_id
     expected_owner = expected['execution_owner_version']
@@ -972,38 +981,27 @@ def validate_manifests(
     if not isinstance(manifest_auth, str) or manifest_auth.encode('utf-8') != auth_bytes:
         raise _manifest_mismatch('behavior', 'authorization', auth_bytes.decode('utf-8', errors='replace'), manifest_auth)
 
+    # new_grant() + with_policy_activations() always pop legacy singular `policy_runtime_admission`
+    # and emit ONLY `policy_runtime_admissions` when a chain is present, so A cannot pick between them.
+    if 'policy_runtime_admission' in new_behavior:
+        raise _manifest_mismatch('behavior', 'policy_runtime_admission', None, new_behavior['policy_runtime_admission'])
     if eff_policy_activations is None:
         if 'policy_runtime_admissions' in new_behavior:
             raise _manifest_mismatch('behavior', 'policy_runtime_admissions', None, new_behavior['policy_runtime_admissions'])
-        if 'policy_runtime_admission' in new_behavior:
-            raise _manifest_mismatch('behavior', 'policy_runtime_admission', None, new_behavior['policy_runtime_admission'])
     else:
-        if len(eff_policy_keys) == 1:
-            if new_behavior.get('policy_runtime_admissions') != eff_policy_keys and new_behavior.get('policy_runtime_admission') != eff_policy_keys[0]:
-                raise _manifest_mismatch('behavior', 'policy_runtime_admissions', eff_policy_keys, new_behavior.get('policy_runtime_admissions'))
-        if 'policy_runtime_admissions' in new_behavior:
-            pkeys = new_behavior['policy_runtime_admissions']
-            if (
-                not isinstance(pkeys, list)
-                or not all(isinstance(x, str) and re.fullmatch(rf'{re.escape(expected_key)}-p[1-9][0-9]*', x) for x in pkeys)
-                or pkeys != eff_policy_keys
-            ):
-                raise _manifest_mismatch('behavior', 'policy_runtime_admissions', eff_policy_keys, pkeys)
-        elif eff_policy_keys and 'policy_runtime_admission' not in new_behavior:
+        if 'policy_runtime_admissions' not in new_behavior:
             raise _manifest_mismatch('behavior', 'policy_runtime_admissions', eff_policy_keys, None)
-        if 'policy_runtime_admission' in new_behavior:
-            val = new_behavior['policy_runtime_admission']
-            expected_single = eff_policy_keys[0] if len(eff_policy_keys) == 1 else None
-            if (
-                not isinstance(val, str)
-                or expected_single is None
-                or val != expected_single
-            ):
-                raise _manifest_mismatch('behavior', 'policy_runtime_admission', expected_single, val)
+        pkeys = new_behavior['policy_runtime_admissions']
+        if (
+            not isinstance(pkeys, list)
+            or not all(isinstance(x, str) and re.fullmatch(rf'{re.escape(expected_key)}-p[1-9][0-9]*', x) for x in pkeys)
+            or pkeys != eff_policy_keys
+        ):
+            raise _manifest_mismatch('behavior', 'policy_runtime_admissions', eff_policy_keys, pkeys)
 
     # 2) strategy_nav_source_release.json
-    allowed_s_keys = set(head_source.keys()) | set(SOURCE_MANIFEST_ALLOWED_KEYS)
-    extra_s = set(new_source.keys()) - allowed_s_keys
+    # new_grant() writes this file from scratch: a HEAD-only key never survives.
+    extra_s = set(new_source.keys()) - set(SOURCE_MANIFEST_ALLOWED_KEYS)
     if extra_s:
         raise SnapshotError(f'manifest_field_not_allowed:source.{sorted(extra_s)[0]}')
 
@@ -1053,6 +1051,30 @@ def validate_manifests(
     else:
         if new_source.get('policy_activations') != eff_policy_activations:
             raise _manifest_mismatch('source', 'policy_activations', eff_policy_activations, new_source.get('policy_activations'))
+
+    # Sandbox A can read the live config and this commit goes to a public repo: the committed bytes must be exactly
+    # what B renders from its own values (no duplicate keys, spare whitespace, escapes, or chosen key order).
+    policy_fields = ('policy_runtime_admission', 'policy_runtime_admissions')
+    rendered_behavior = {k: v for k, v in head_behavior.items() if k not in policy_fields}
+    rendered_behavior.update(behavior_expected_values, authorization=auth_bytes.decode('utf-8'))
+    if eff_policy_activations is not None:
+        rendered_behavior['policy_runtime_admissions'] = eff_policy_keys
+    rendered_source: dict[str, Any] = {}
+    for key, value in source_expected_values.items():
+        if key == 'execution_owner_version':
+            rendered_source['approved_sources'] = expected_approved
+        rendered_source[key] = value
+    for retired_field in ('retired_execution_variables', 'retired_frozen_kv'):
+        if expected.get(retired_field):
+            rendered_source[retired_field] = expected[retired_field]
+    if eff_policy_activations is not None:
+        rendered_source['policy_activations'] = eff_policy_activations
+    for file_tag, raw, rendered in (
+        ('behavior', raw_behavior, rendered_behavior),
+        ('source', raw_source, rendered_source),
+    ):
+        if raw != _manifest_bytes(rendered):
+            raise SnapshotError(f'manifest_bytes_not_canonical:{file_tag}')
 
     changed_fields = changed_manifest_field_names(head_behavior, new_behavior, head_source, new_source)
     return new_behavior, new_source, changed_fields

@@ -64,6 +64,11 @@ RECEIPT_CHECKSUM = '7' * 64
 SECRET_CONFIG_SENTINEL = 'SUPER_SECRET_TRADING_CONFIG_VALUE_999'
 
 
+def _dump_manifest(value: Any) -> str:
+    """Same serialization as `release_admission.new_grant()`."""
+    return json.dumps(value, indent=2, ensure_ascii=False) + '\n'
+
+
 def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode('ascii')
 
@@ -579,8 +584,8 @@ def _make_min_git_repo(
         'execution_owner_version': 'native-paper-v1:' + '1' * 64,
         'review': REVIEW_REL,
     }
-    write(BEHAVIOR_REL, json.dumps(behavior, indent=2) + '\n')
-    write(SOURCE_REL, json.dumps(source_manifest, indent=2) + '\n')
+    write(BEHAVIOR_REL, _dump_manifest(behavior))
+    write(SOURCE_REL, _dump_manifest(source_manifest))
     write(REVIEW_REL, '# review\n')
     _git(repo, 'add', '-A')
     _git(repo, 'commit', '-qm', 'initial')
@@ -882,8 +887,16 @@ def _run_orchestrator_with_manifest_mutation(
     repo_kwargs: dict[str, Any] | None = None,
     world_kwargs: dict[str, Any] | None = None,
     policy_chain_packets: list[dict[str, Any]] | None = None,
+    head_mutator=None,
+    raw_mutator=None,
 ):
     repo = _make_min_git_repo(tmp_path / f'repo-{tag}', **(repo_kwargs or {}))
+    if head_mutator:
+        for rel in (BEHAVIOR_REL, SOURCE_REL):
+            head_obj = json.loads((repo / rel).read_text(encoding='utf-8'))
+            head_mutator(rel, head_obj)
+            (repo / rel).write_text(_dump_manifest(head_obj), encoding='utf-8')
+        _git(repo, 'commit', '-qam', 'PR adds an unlisted manifest key', '--amend')
     live_sha = _git(repo, 'rev-parse', 'HEAD')
     auth_dir = _make_auth_dir(tmp_path, name=f'auth-{tag}')
 
@@ -907,8 +920,9 @@ def _run_orchestrator_with_manifest_mutation(
     def fake_sb(cmd: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
         round_out = Path(cmd[cmd.index('--out') + 1])
         round_out.mkdir(parents=True)
-        (repo / BEHAVIOR_REL).write_text(json.dumps(behavior, indent=2) + '\n', encoding='utf-8')
-        (repo / SOURCE_REL).write_text(json.dumps(source_manifest, indent=2) + '\n', encoding='utf-8')
+        for rel, value in ((BEHAVIOR_REL, behavior), (SOURCE_REL, source_manifest)):
+            text = _dump_manifest(value)
+            (repo / rel).write_text(raw_mutator(rel, text) if raw_mutator else text, encoding='utf-8')
         summary = _make_prepare_summary(live_sha, policy_keys=wk.get('expected_policy_keys'))
         (round_out / 'repin-summary.json').write_text(json.dumps(summary), encoding='utf-8')
         return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
@@ -1101,8 +1115,8 @@ def test_g2_prior_grant_checksum_tampered_zero_match_and_ambiguous_match_all_sto
     def fake_sb(cmd: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
         round_out = Path(cmd[cmd.index('--out') + 1])
         round_out.mkdir(parents=True)
-        (repo_amb / BEHAVIOR_REL).write_text(json.dumps(world_amb['behavior'], indent=2) + '\n', encoding='utf-8')
-        (repo_amb / SOURCE_REL).write_text(json.dumps(world_amb['source_manifest'], indent=2) + '\n', encoding='utf-8')
+        (repo_amb / BEHAVIOR_REL).write_text(_dump_manifest(world_amb['behavior']), encoding='utf-8')
+        (repo_amb / SOURCE_REL).write_text(_dump_manifest(world_amb['source_manifest']), encoding='utf-8')
         (round_out / 'repin-summary.json').write_text(json.dumps(_make_prepare_summary(live_amb)), encoding='utf-8')
         return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
 
@@ -1260,8 +1274,8 @@ def test_manifest_validation_rejects_extra_key_and_non_hex_exfiltration(tmp_path
     expected = world['expected_fields']
 
     # Valid update passes
-    (repo / BEHAVIOR_REL).write_text(json.dumps(behavior, indent=2) + '\n', encoding='utf-8')
-    (repo / SOURCE_REL).write_text(json.dumps(source_manifest, indent=2) + '\n', encoding='utf-8')
+    (repo / BEHAVIOR_REL).write_text(_dump_manifest(behavior), encoding='utf-8')
+    (repo / SOURCE_REL).write_text(_dump_manifest(source_manifest), encoding='utf-8')
     snap_mod.validate_manifests(
         repo, head_sha, auth_bytes=AUTH_TEXT.encode('utf-8'),
         release_id=RELEASE_ID, review=REVIEW_REL, expected=expected,
@@ -1278,7 +1292,7 @@ def test_manifest_validation_rejects_extra_key_and_non_hex_exfiltration(tmp_path
     assert exc1.value.code == 'manifest_field_not_allowed:behavior.exfil_secret'
 
     # Non-hex string stuffed into source digest field -> manifest_field_mismatch:source.approved_sources
-    (repo / BEHAVIOR_REL).write_text(json.dumps(behavior, indent=2) + '\n', encoding='utf-8')
+    (repo / BEHAVIOR_REL).write_text(_dump_manifest(behavior), encoding='utf-8')
     bad_s = deepcopy(source_manifest)
     bad_s['approved_sources']['allocator_source_identity']['a.py'] = 'SECRET_TRADING_CONFIG_VALUE'
     (repo / SOURCE_REL).write_text(json.dumps(bad_s, indent=2) + '\n', encoding='utf-8')
@@ -1317,8 +1331,8 @@ def test_run_orchestrator_linux_isolation_prepares_and_restores_sandbox_permissi
         assert round_out.parent.is_dir()
         assert Path(env['REPIN_MISS_OUT']).parent.is_dir()
         round_out.mkdir(parents=True)
-        (repo / BEHAVIOR_REL).write_text(json.dumps(world['behavior'], indent=2) + '\n', encoding='utf-8')
-        (repo / SOURCE_REL).write_text(json.dumps(world['source_manifest'], indent=2) + '\n', encoding='utf-8')
+        (repo / BEHAVIOR_REL).write_text(_dump_manifest(world['behavior']), encoding='utf-8')
+        (repo / SOURCE_REL).write_text(_dump_manifest(world['source_manifest']), encoding='utf-8')
         for rel in admission.MANIFEST_PATHS:
             manifest_inodes_before_commit[rel] = (repo / rel).stat().st_ino
         (round_out / 'repin-summary.json').write_text(json.dumps(_make_prepare_summary(live_sha)), encoding='utf-8')
@@ -1388,8 +1402,8 @@ def test_f2_exfil_summary_trailer_injection_and_stderr_blocked(tmp_path: Path) -
         def fake_sb(cmd: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
             round_out = Path(cmd[cmd.index('--out') + 1])
             round_out.mkdir(parents=True)
-            (repo / BEHAVIOR_REL).write_text(json.dumps(world['behavior'], indent=2) + '\n', encoding='utf-8')
-            (repo / SOURCE_REL).write_text(json.dumps(world['source_manifest'], indent=2) + '\n', encoding='utf-8')
+            (repo / BEHAVIOR_REL).write_text(_dump_manifest(world['behavior']), encoding='utf-8')
+            (repo / SOURCE_REL).write_text(_dump_manifest(world['source_manifest']), encoding='utf-8')
             base_summary = _make_prepare_summary(live_sha)
             base_summary.update(summary_override)
             (round_out / 'repin-summary.json').write_text(json.dumps(base_summary), encoding='utf-8')
@@ -1607,8 +1621,8 @@ def test_n2_r2_exfil_vectors_blocked_grant_bytes_prior_key_and_live_step(tmp_pat
         def fake_sb(cmd: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
             round_out = Path(cmd[cmd.index('--out') + 1])
             round_out.mkdir(parents=True)
-            (repo / BEHAVIOR_REL).write_text(json.dumps(world['behavior'], indent=2) + '\n', encoding='utf-8')
-            (repo / SOURCE_REL).write_text(json.dumps(world['source_manifest'], indent=2) + '\n', encoding='utf-8')
+            (repo / BEHAVIOR_REL).write_text(_dump_manifest(world['behavior']), encoding='utf-8')
+            (repo / SOURCE_REL).write_text(_dump_manifest(world['source_manifest']), encoding='utf-8')
             base_summary = _make_prepare_summary(live_sha)
             base_summary.update(summary_override)
             (round_out / 'repin-summary.json').write_text(json.dumps(base_summary), encoding='utf-8')
@@ -1710,3 +1724,74 @@ def test_sandbox_env_strips_all_blacklisted_keys_and_summary_has_no_leaks(tmp_pa
     assert 'stockvision-models' not in summary_md
     assert '請貼上' not in summary_md
     assert '範本' not in summary_md
+
+
+@pytest.mark.parametrize('case', ['head_only_key_behavior', 'head_only_key_source', 'duplicate_key', 'whitespace', 'key_order'])
+def test_g2_sandbox_cannot_smuggle_data_through_unverified_keys_or_raw_bytes(tmp_path: Path, case: str) -> None:
+    """Sandbox A reads the live config and the re-pin commit goes to a public repo, so nothing A chooses may
+    survive in the committed bytes: keys B does not recompute, duplicate JSON keys, whitespace, key order."""
+    kwargs: dict[str, Any] = {}
+    if case.startswith('head_only_key'):
+        target = BEHAVIOR_REL if case.endswith('behavior') else SOURCE_REL
+        kwargs['head_mutator'] = lambda rel, obj: obj.__setitem__('note', 'x') if rel == target else None
+        mutate = lambda obj: obj.__setitem__('note', SECRET_CONFIG_SENTINEL)
+        kwargs['behavior_mutator' if case.endswith('behavior') else 'source_mutator'] = mutate
+        want = 'manifest_field_mismatch:behavior.note' if case.endswith('behavior') else 'manifest_field_not_allowed:source.note'
+    elif case == 'duplicate_key':
+        kwargs['raw_mutator'] = lambda rel, text: text.replace('{', '{\n  "review": "' + SECRET_CONFIG_SENTINEL + '",', 1)
+        want = 'manifest_bytes_not_canonical:behavior'
+    elif case == 'whitespace':
+        kwargs['raw_mutator'] = lambda rel, text: text + ' \t \n' if rel == SOURCE_REL else text
+        want = 'manifest_bytes_not_canonical:source'
+    else:
+        def reorder(obj: dict[str, Any]) -> None:
+            group = obj['approved_sources']['allocator_source_identity']
+            for name in reversed(list(group)):
+                group[name] = group.pop(name)
+        kwargs['source_mutator'] = reorder
+        want = 'manifest_bytes_not_canonical:source'
+    with pytest.raises(snap_mod.SnapshotError) as exc:
+        _run_orchestrator_with_manifest_mutation(tmp_path, tag=case, **kwargs)
+    assert exc.value.code == want
+    assert SECRET_CONFIG_SENTINEL not in str(exc.value)
+    assert _git(tmp_path / f'repo-{case}' / 'pr-repo', 'rev-list', '--count', 'HEAD') == '1'
+
+
+def test_g2_behavior_key_unknown_to_b_is_kept_at_its_head_value(tmp_path: Path) -> None:
+    repo, _live, res = _run_orchestrator_with_manifest_mutation(
+        tmp_path, tag='note-kept',
+        head_mutator=lambda rel, obj: obj.__setitem__('note', 'x') if rel == BEHAVIOR_REL else None,
+        behavior_mutator=lambda b: b.__setitem__('note', 'x'),
+    )
+    assert res['status'] == 'ok'
+    assert json.loads(_git(repo, 'show', f'HEAD:{BEHAVIOR_REL}'))['note'] == 'x'
+
+
+def test_release_manifests_on_head_use_the_canonical_serialization() -> None:
+    for rel in (BEHAVIOR_REL, SOURCE_REL):
+        raw = (ROOT / rel).read_bytes()
+        assert _dump_manifest(json.loads(raw)).encode('utf-8') == raw
+
+
+@pytest.mark.parametrize('mode', ['singular_only', 'both_keys'])
+def test_g2_single_step_policy_forbids_legacy_singular_policy_key_choice(tmp_path: Path, mode: str) -> None:
+    """new_grant() + with_policy_activations() always emit ONLY `policy_runtime_admissions`.
+    Even for a 1-step chain, sandbox A must not be able to choose singular `policy_runtime_admission`
+    or emit both keys (which would let A choose between distinct committed byte outputs)."""
+    chain = [{'activation': {'schema_version': 'l4-policy-activation-v1', 'step': 1}}]
+    p1_key = f'{admission.GRANT_PREFIX}{RELEASE_ID}-p1'
+
+    def mutate(b: dict[str, Any]) -> None:
+        if mode == 'singular_only':
+            b.pop('policy_runtime_admissions', None)
+        b['policy_runtime_admission'] = p1_key
+
+    with pytest.raises(snap_mod.SnapshotError) as exc:
+        _run_orchestrator_with_manifest_mutation(
+            tmp_path,
+            tag=f'policy-singular-{mode}',
+            policy_chain_packets=chain,
+            behavior_mutator=mutate,
+        )
+    assert exc.value.code == 'manifest_field_mismatch:behavior.policy_runtime_admission'
+    assert _git(tmp_path / f'repo-policy-singular-{mode}' / 'pr-repo', 'rev-list', '--count', 'HEAD') == '1'

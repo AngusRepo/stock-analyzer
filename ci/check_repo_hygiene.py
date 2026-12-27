@@ -184,7 +184,12 @@ ALLOWED_APPROVAL_GUARD_FILES = {
 GITHUB_APPROVAL_API_PATTERNS = (
     (re.compile(r"\bpending_deployments\b"), "pending_deployments"),
     (re.compile(r"\bgh\s+run\s+review\b"), "gh run review"),
-    (re.compile(r"\bgh\s+pr\s+review\b[^\n]*--approve\b"), "gh pr review --approve"),
+    (re.compile(r"\bgh\s+pr\s+review\b[^\n]*(?:--approve\b|\s-a\b)"), "gh pr review --approve"),
+    (re.compile(r"\bdeployment_protection_rule\b"), "deployment_protection_rule"),
+    (
+        re.compile(r"\b(?:approveDeployments|addPullRequestReview|submitPullRequestReview)\b"),
+        "GraphQL approval mutation",
+    ),
     (re.compile(r"/pulls/[^\s\"'`]+/reviews\b"), "/pulls/.../reviews"),
     (
         re.compile(

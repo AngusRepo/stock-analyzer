@@ -627,8 +627,13 @@ class RepoHygieneTests(unittest.TestCase):
             _write(root, "scripts/bad_pr.sh", "gh pr review 42 --approve\n")
             _write(root, ".github/workflows/bad.yml", "run: gh api /repos/o/r/pulls/5/reviews -f event=APPROVE\n")
 
+            _write(root, "tools/bad_graphql.py", "q = 'mutation { approveDeployments(input: $i) { clientMutationId } }'\n")
+            _write(root, "tools/bad_short_flag.sh", "gh pr review 42 -a\n")
+
             findings = hygiene.run_all_checks(root)
             joined = "\n".join(findings)
+            self.assertIn("tools/bad_graphql.py references GraphQL approval mutation", joined)
+            self.assertIn("tools/bad_short_flag.sh references gh pr review --approve", joined)
             self.assertIn("github-approval-api-forbidden: ci/bad_deploy.py references pending_deployments", joined)
             self.assertIn("github-approval-api-forbidden: tools/bad_cli.sh references gh run review", joined)
             self.assertIn("github-approval-api-forbidden: scripts/bad_pr.sh references gh pr review --approve", joined)

@@ -53,6 +53,8 @@ from scripts.r33_colab.shim.run_job import (
 )
 from . import boot_ledger as _boot_ledger_mod
 from .boot_ledger import (
+    BootClockRollbackError,
+    BootCooldownActiveError,
     BootDailyCapExceededError,
     BootAbuseBlockedError,
     BootLedgerCorruptError,
@@ -65,6 +67,7 @@ from .boot_ledger import (
     boot_ledger_lock_path,
     check_boot_allowed,
     clear_global_block,
+    read_boot_ledger_snapshot,
     detect_boot_abuse_signal as _boot_ledger_detect_abuse_signal,
     record_boot_abuse_block,
     record_boot_attempt_outcome,
@@ -6050,7 +6053,28 @@ class R33ColabRunner:
         max_attempts = self.config.effective_gpu_wait_max_attempts
         interval_s = self.config.effective_gpu_wait_poll_interval_s
         attempt = 0
+        cooldown_waits = 0
         grant_id: str | None = None
+
+        def wait(total_s: float, wait_detail: str) -> None:
+            slept = 0.0
+            while slept < total_s:
+                # Controller marks the runner stale after 30 min without a heartbeat.
+                try:
+                    self.heartbeat_writer.write(
+                        cohort_id=self.config.cohort_id,
+                        stage=STAGE_WAITING_GPU_CAPACITY,
+                        run_key=self.config.run_key,
+                        authorized_at=auth_grant.authorized_at,
+                        cu_used=float(state.get("cumulative_cu") or 0.0),
+                        detail=wait_detail,
+                    )
+                except Exception as hb_exc:
+                    self._log(f"gpu_wait_heartbeat_transient_error:{type(hb_exc).__name__}:{hb_exc}")
+                step_s = min(900.0, total_s - slept)
+                self.sleep_fn(step_s)
+                slept += step_s
+
         while True:
             attempt += 1
             detail = ""
@@ -6066,10 +6090,33 @@ class R33ColabRunner:
             except GpuUnavailableError as exc:
                 detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
             except BootDailyCapExceededError as exc:
-                if attempt == 1:
-                    raise
+                # Card #996 CR r2: Even when today's 8/8 boot quota was already exhausted before
+                # attempt 1, return `gpu_unavailable` (0 POSTs, grant unconsumed) so the batch
+                # falls back to Modal cleanly instead of marking `failed`.
+                attempt -= 1
                 quota_used_up = True
                 detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
+            except BootCooldownActiveError as exc:
+                # Another card booted < 30 min ago. No request was sent, so this is not one of our attempts.
+                # Every wait needs a new boot by someone else, so the daily cap bounds the loop.
+                if isinstance(exc, BootClockRollbackError) or cooldown_waits >= int(self.config.boot_daily_cap):
+                    raise
+                cooldown_waits += 1
+                attempt -= 1
+                snap = read_boot_ledger_snapshot(
+                    resolve_boot_attempts_ledger_path(self.config.boot_attempts_ledger),
+                    now_utc=self.now_fn().astimezone(timezone.utc),
+                )
+                elapsed_s = (
+                    (self.now_fn().astimezone(timezone.utc) - snap.last_attempt_utc).total_seconds()
+                    if snap.last_attempt_utc is not None
+                    else 0.0
+                )
+                wait(
+                    max(1.0, float(self.config.boot_cooldown_s) - elapsed_s + 1.0),
+                    f"boot_cooldown_wait_{cooldown_waits}:{self.config.gpu_type}",
+                )
+                continue
             grant_id = auth_grant.grant_id
             event = {
                 "backend": "public_api",
@@ -6092,23 +6139,7 @@ class R33ColabRunner:
             append_ledger_event(
                 self.config.run_dir, "gpu_unavailable_retry_wait", event, extra_secrets=self._extra_secrets
             )
-            slept = 0.0
-            while slept < interval_s:
-                # Controller marks the runner stale after 30 min without a heartbeat.
-                try:
-                    self.heartbeat_writer.write(
-                        cohort_id=self.config.cohort_id,
-                        stage=STAGE_WAITING_GPU_CAPACITY,
-                        run_key=self.config.run_key,
-                        authorized_at=auth_grant.authorized_at,
-                        cu_used=float(state.get("cumulative_cu") or 0.0),
-                        detail=f"gpu_unavailable_attempt_{attempt}:{self.config.gpu_type}",
-                    )
-                except Exception as hb_exc:
-                    self._log(f"gpu_wait_heartbeat_transient_error:{type(hb_exc).__name__}:{hb_exc}")
-                step_s = min(900.0, interval_s - slept)
-                self.sleep_fn(step_s)
-                slept += step_s
+            wait(interval_s, f"gpu_unavailable_attempt_{attempt}:{self.config.gpu_type}")
 
     def _acquire_session_via_public_api(
         self,

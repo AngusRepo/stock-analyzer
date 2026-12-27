@@ -4641,7 +4641,12 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         manifest_blob, dispatch_blob = await asyncio.to_thread(
             lambda: (bucket.blob(manifest_path), bucket.blob(dispatch_path))
         )
-        if await asyncio.to_thread(manifest_blob.exists):
+        def _dispatch_abandoned() -> bool:
+            doc = json.loads(dispatch_blob.download_as_text()) if dispatch_blob.exists() else None
+            return isinstance(doc, dict) and doc.get("status") == "external_abandoned"
+
+        # An abandoned cohort stays abandoned even if its manifest is (or later becomes) ready.
+        if await asyncio.to_thread(manifest_blob.exists) and not await asyncio.to_thread(_dispatch_abandoned):
             manifest = json.loads(await asyncio.to_thread(manifest_blob.download_as_text))
             if manifest.get("status") == "ready":
                 if await asyncio.to_thread(dispatch_blob.exists):

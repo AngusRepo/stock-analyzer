@@ -375,3 +375,132 @@ def test_poller_runner_shared_constants_and_a100_public_api_24h_150cu_integratio
     assert len(api.post_calls) == 1
     assert api.post_calls[0]["spec"]["accelerator"] == "A100"
     assert api.post_calls[0]["spec"]["shape"] == "SHAPE_STANDARD"
+
+
+def _other_card_boot(cfg, ts, tag):
+    """Another card's boot attempt that ended right away (e.g. it also got 429)."""
+    from datetime import timedelta
+    from scripts.r33_colab.runner.boot_ledger import record_machine_stopped, reserve_boot_attempt
+
+    kw = {"runtime_id": f"sv-{tag}", "card_id": "942", "accelerator": "A100", "transport": "public_api"}
+    b = reserve_boot_attempt(cfg.boot_attempts_ledger, now_utc=ts, **kw)
+    record_machine_stopped(cfg.boot_attempts_ledger, attempt_id=b.attempt_id, reason="stopped",
+                           now_utc=ts + timedelta(minutes=1), **kw)
+
+
+def test_other_card_boot_during_the_wait_only_delays_the_next_try(tmp_path):
+    from datetime import timedelta
+
+    clock, api, cfg, items, grant, t, r = _pub(tmp_path, state_kw={
+        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED"})
+    start, orig, seen, post_at = clock.now(), clock.sleep, [], []
+
+    def sleep(s):
+        orig(s)
+        if not seen and clock.now() >= start + timedelta(minutes=30):
+            seen.append(clock.now())
+            _other_card_boot(cfg, clock.now(), "other")
+
+    r.sleep_fn = sleep
+    real_post = api.handle_request
+
+    def handle(method, url, **kw):
+        if method == "POST" and url.endswith("/runtimes"):
+            post_at.append((clock.now() - start).total_seconds() / 60)
+        return real_post(method, url, **kw)
+
+    api.handle_request = handle
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-cooldown")
+    assert res.status == "gpu_unavailable"
+    # Waiting out the cooldown is not one of the 8 tries: the 2nd one only moves from +45 to just past +60.
+    # (The clock starts at 22:00 Taipei, so the shared daily count resets on the way.)
+    assert len(post_at) == 8
+    assert post_at[0] == 0 and 60 < post_at[1] < 61
+    assert min(round(b - a, 6) for a, b in zip(post_at[1:], post_at[2:])) >= 45
+
+
+def test_other_card_boot_just_before_the_first_try_is_waited_out(tmp_path):
+    from datetime import timedelta
+
+    clock, api, cfg, items, grant, t, r = _pub(tmp_path)
+    _other_card_boot(cfg, clock.now() - timedelta(minutes=10), "other")
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-cooldown-first")
+    assert res.status == "completed"
+    assert len(api.post_calls) == 1
+    assert sum(clock.sleeps[:2]) >= 20 * 60
+
+
+def test_clock_rollback_is_never_waited_out(tmp_path):
+    from datetime import timedelta
+    from scripts.r33_colab.runner.boot_ledger import BootClockRollbackError
+
+    clock, api, cfg, items, grant, t, r = _pub(tmp_path)
+    _other_card_boot(cfg, clock.now() + timedelta(hours=1), "future")
+    with pytest.raises(BootClockRollbackError):
+        r.run(auth_grant=grant, stage_items=items, session_name="sv-rollback")
+    assert api.post_calls == []
+
+
+@pytest.mark.parametrize(("gpu_type", "ok"), [("A100", True), ("L4", False)])
+def test_poller_preflight_uses_the_per_gpu_default_cu_cap(tmp_path, gpu_type, ok):
+    """24 h without `public_api_session_cu_cap`: A100 defaults to 150 CU, L4 to 15 CU (blocked before TOTP)."""
+    from scripts.r33_colab.poller.c3_adapter import C3AdapterConfig
+
+    cfg = C3AdapterConfig(runs_root=tmp_path, repo_root=tmp_path, boot_backend="public_api", gpu_type=gpu_type,
+                          public_api_max_runtime_s=86400, boot_attempts_ledger=tmp_path / "b.jsonl")
+    errors = cfg._public_api_preflight_errors()
+    assert (errors == []) is ok
+    assert ok or errors[0].startswith("public_api_session_cu_cap_below_runtime:cap=15.0")
+
+
+def test_gpu_wait_keeps_sending_heartbeats(tmp_path):
+    """The controller marks the runner stale after 30 min of silence; one wait is 45 min."""
+    clock, api, cfg, items, grant, t, r = _pub(tmp_path, state_kw={
+        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED"})
+    start, beats, real_write = clock.now(), [], r.heartbeat_writer.write
+
+    def write(**kw):
+        if kw.get("stage") == "waiting_gpu_capacity":
+            beats.append((clock.now() - start).total_seconds())
+        return real_write(**kw)
+
+    r.heartbeat_writer.write = write
+    assert r.run(auth_grant=grant, stage_items=items, session_name="sv-beats").status == "gpu_unavailable"
+    assert len(beats) == 7 * 3
+    assert max(b - a for a, b in zip(beats, beats[1:])) <= 900
+
+
+def test_daily_cap_already_exhausted_before_start_returns_gpu_unavailable(tmp_path):
+    """CR r2 small fix #2: If today's 8/8 boot quota is already used up before attempt 1,
+    return `gpu_unavailable` (0 POSTs, grant unconsumed) so the batch falls back to Modal cleanly."""
+    from datetime import timedelta
+
+    clock, api, cfg, items, grant, t, r = _pub(tmp_path)
+    # Seed 8 completed boots on the SAME Taipei calendar day (all >30m ago).
+    clock.advance(12 * 3600)
+    base_dt = clock.now() - timedelta(hours=6)
+    for idx in range(8):
+        _other_card_boot(cfg, base_dt + timedelta(minutes=35 * idx), f"exhaust-{idx}")
+
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-cap-pre-exhausted")
+    assert res.status == "gpu_unavailable"
+    assert api.post_calls == []
+    assert grant.consumed is False
+    assert any(a.code == "gpu_unavailable" for a in res.alerts)
+
+
+def test_scheduler_monthly_job_specifies_both_colab_producers_and_stays_paused():
+    """CR r2 small fix #1: `active8-oof-monthly` passes both `oof_producer=colab` and
+    `full_fit_producer=colab` while strictly remaining `PAUSED`."""
+    from pathlib import Path
+    from urllib.parse import parse_qs
+
+    repo_root = Path(__file__).resolve().parents[4]
+    doc = json.loads((repo_root / "infra" / "gcp-scheduler-jobs.json").read_text(encoding="utf-8"))
+    matches = [j for j in doc["jobs"] if j.get("id") == "active8-oof-monthly"]
+    assert len(matches) == 1
+    job = matches[0]
+    assert job.get("desiredState") == "PAUSED"
+    qs = parse_qs(str(job.get("query") or ""))
+    assert qs.get("oof_producer") == ["colab"]
+    assert qs.get("full_fit_producer") == ["colab"]

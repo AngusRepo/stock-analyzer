@@ -148,7 +148,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--public-api-session-cu-cap",
         type=float,
         default=None,
-        help="Single-session CU cap for public_api mode (default & hard cap: 15.0 CU).",
+        help="Single-session CU cap for public_api mode (default: A100 150 / L4 15; hard cap: 150 CU).",
     )
     parser.add_argument(
         "--public-api-sessions-store-path",

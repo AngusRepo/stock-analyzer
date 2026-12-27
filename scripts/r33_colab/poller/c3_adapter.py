@@ -889,7 +889,7 @@ class C3AdapterConfig:
         cap = (
             float(self.public_api_session_cu_cap)
             if self.public_api_session_cu_cap is not None
-            else float(runner_mod.DEFAULT_PUBLIC_API_SESSION_CU_CAP)
+            else float(runner_mod.DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU[normalize_gpu_type(self.gpu_type)])
         )
         if not 0.0 < cap <= hard_cap:
             errors.append(f"invalid_public_api_session_cu_cap:{cap}:hard_cap={hard_cap}")

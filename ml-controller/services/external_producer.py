@@ -668,9 +668,14 @@ def abandon_external_oof_dispatch(
     cohort_id: str,
     reason: str,
     apply: bool = False,
+    allow_ready_manifest: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Mark an external OOF dispatch.json as external_abandoned (D11 rollback, GCS CAS)."""
+    """Mark an external OOF dispatch.json as external_abandoned (D11 rollback, GCS CAS).
+
+    ``allow_ready_manifest`` covers a finished Colab OOF whose full-fit cannot run on the same GPU:
+    the whole batch goes back to Modal in a new cohort. Refused once the cohort's bundle is sealed.
+    """
     from google.api_core.exceptions import PreconditionFailed
 
     cid = validate_cohort_id(cohort_id)
@@ -685,7 +690,10 @@ def abandon_external_oof_dispatch(
         except Exception as exc:
             raise ValueError("external_abandon_manifest_unreadable") from exc
         if isinstance(manifest, dict) and manifest.get("status") == "ready":
-            raise ValueError("external_abandon_manifest_already_ready")
+            if not allow_ready_manifest:
+                raise ValueError("external_abandon_manifest_already_ready")
+            if bucket.blob(f"r33/monthly_candidates/{cid}/bundle.json").exists():
+                raise ValueError("external_abandon_bundle_already_sealed")
 
     dispatch_path = oof_dispatch_path(cid)
     dispatch_blob = bucket.blob(dispatch_path)
@@ -697,7 +705,9 @@ def abandon_external_oof_dispatch(
     if str(dispatch.get("producer") or "").strip().lower() != "colab" or dispatch.get("function_call_id"):
         raise ValueError("external_abandon_not_external_producer")
     current_status = str(dispatch.get("status") or "").strip()
-    if current_status != "external_requested":
+    if current_status != "external_requested" and not (
+        allow_ready_manifest and current_status == "terminal_completed"
+    ):
         raise ValueError(f"external_abandon_invalid_status:{current_status or 'missing'}")
 
     now_iso = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()

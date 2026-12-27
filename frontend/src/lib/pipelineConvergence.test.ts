@@ -327,6 +327,37 @@ test('Card #231 CR r1 F1: beta_reference_halt, beta_unavailable, halted_holding,
   assert.equal(l4.reasons?.some((r) => r.label === '禁買：風控否決'), false)
 })
 
+test('Card #973 + #231: trading_restriction renders Chinese label 禁買：處置／停牌 in L4 breakdown and convergence segments', () => {
+  assert.equal(dropReasonLabel('l4_forbidden_trading_restriction'), '禁買：處置／停牌')
+
+  const plan = {
+    targets: {
+      A: { weight: 0, current_weight: 0, expected_return_gross: 0.02 },
+      B: { weight: 0, current_weight: 0, expected_return_gross: 0.02 },
+    },
+    forbidden_buys: ['A', 'B'],
+    forbidden_buy_reasons: {
+      A: 'trading_restriction',
+      B: 'held_no_add',
+    },
+    opb: { effective_constraints: { buy_cost: 0.001425, sell_cost: 0.004425 } },
+  }
+  const breakdown = l4AllocationBreakdown(plan)
+  assert.deepEqual(breakdown.reasonCounts, {
+    l4_forbidden_trading_restriction: 1,
+    l4_forbidden_held_no_add: 1,
+  })
+  const { segments } = buildConvergenceSegments([
+    ...funnelSteps(layers1127()).steps,
+    ...downstreamSteps({ l4Pool: 2, l4Selected: 0, l4ReasonCounts: breakdown.reasonCounts, batchCount: null, batchReasonCounts: null }),
+  ])
+  const l4 = segments.find((s) => s.key === 'l4')!
+  assert.deepEqual(l4.reasons?.map((r) => [r.code, r.label, r.count]), [
+    ['l4_forbidden_held_no_add', '禁買：既有持股不加碼', 1],
+    ['l4_forbidden_trading_restriction', '禁買：處置／停牌', 1],
+  ])
+})
+
 test('Card #231: pipelineConvergence.ts never hardcodes fee thresholds', async () => {
   const fs = await import('node:fs')
   const path = await import('node:path')

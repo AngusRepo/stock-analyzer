@@ -1,0 +1,227 @@
+{
+  "cloud_run_jobs": [
+    {
+      "entrypoint": "ml-controller/pipeline_job_main.py",
+      "job_name": "pipeline-v2",
+      "peak_overlap_group": "evening_chain",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/verify_job_main.py",
+      "job_name": "verify-v2",
+      "peak_overlap_group": "postclose_verify",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/screener_job_main.py -> worker/src/node-runner/screenerJobMain.ts (localhost Python proxy)",
+      "job_name": "screener-v2",
+      "peak_overlap_group": "evening_chain",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/s12_structure_job_main.py -> worker/src/node-runner/s12StructureBatchJobMain.ts (localhost Python proxy)",
+      "job_name": "s12-structure-batch",
+      "peak_overlap_group": "evening_chain",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/optuna_job_main.py",
+      "job_name": "optuna-research-sweep",
+      "peak_overlap_group": "weekend_research",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/routers/backtest.py (Cloud Run Job mode)",
+      "job_name": "weekly-backtest-research",
+      "peak_overlap_group": "weekend_research",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/strategy_mining_job_main.py",
+      "job_name": "strategy-mining-research",
+      "peak_overlap_group": "monthly_saturday",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/oof_materialize_job_main.py",
+      "job_name": "active8-oof-materialize",
+      "peak_overlap_group": "monthly_sunday",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/scripts/l4_distribution_refresh_job.py",
+      "job_name": "l4-distribution-refresh",
+      "peak_overlap_group": "weekly_calibration",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/dataset_snapshot_job_main.py",
+      "job_name": "dataset-snapshot-export",
+      "peak_overlap_group": "postclose_verify",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    }
+  ],
+  "instance": {
+    "cloudsql_system_reserved_connections": 15,
+    "db_max_connections": 200,
+    "effective_usable_max_connections": 185,
+    "engine": "Cloud SQL for PostgreSQL 16 Enterprise",
+    "max_connections_formula": "Cloud SQL for PostgreSQL memory-tiered default: <1.8 GiB => 25, 1.8-3.7 GiB => 50, 3.75 GiB => 100, 7.5-8 GiB (db-custom-2-8192 = 8,192 MiB) => 200, 15-16 GiB => 400, 30-32 GiB => 500.",
+    "memory_mib": 8192,
+    "region": "asia-east1",
+    "tier": "db-custom-2-8192",
+    "vcpu": 2
+  },
+  "policy": {
+    "ceiling_pct": 70.0,
+    "ceiling_ratio": 0.7,
+    "max_allowed_connections_strict_lt": 140
+  },
+  "roles": [
+    {
+      "callers": [
+        "stockvision-worker (Hyperdrive Config #1: premarket/intraday trading, paper execution, risk audit, API/dashboard/auth routes)"
+      ],
+      "category": "runtime_app",
+      "connection_limit": 25,
+      "lock_timeout": "2s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 12.5,
+      "role": "sv_trade",
+      "sizing_rationale": "Premarket/intraday Worker Hyperdrive pool: 10-15 concurrent invocations + burst headroom; B1 trading isolation preserves >=25% headroom over background roles.",
+      "statement_timeout": "5s"
+    },
+    {
+      "callers": [
+        "stockvision-worker (Hyperdrive Config #2: evening chain, scheduled cron orchestrator, queue consumers, strategy-learning, admin config/write routes)"
+      ],
+      "category": "runtime_app",
+      "connection_limit": 15,
+      "lock_timeout": "5s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 7.5,
+      "role": "sv_worker_bg",
+      "sizing_rationale": "Evening chain + cron/queue fanout <= 10-12 parallel workers + buffer; bounded so background spikes cannot exhaust pool for sv_trade/sv_gateway.",
+      "statement_timeout": "60s"
+    },
+    {
+      "callers": [
+        "ml-controller Cloud Run service (controller IAM identity, psycopg_pool max_size=4/process)",
+        "10 Cloud Run Jobs (pipeline IAM identity: pipeline-v2, verify-v2, screener-v2, s12-structure-batch, optuna-research-sweep, weekly-backtest-research, strategy-mining-research, active8-oof-materialize, l4-distribution-refresh, dataset-snapshot-export; each max_size=4/process)"
+      ],
+      "category": "runtime_app",
+      "connection_limit": 20,
+      "lock_timeout": "10s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 10.0,
+      "role": "sv_controller",
+      "sizing_rationale": "1 warm ml-controller instance (4) + max 4 overlapping Cloud Run Jobs in evening/weekend windows (4x4=16) = 20; aligned with Stage 0/1 roles.sql & Card #972. Hard PG cap prevents controller burst from starving sv_trade or sv_gateway.",
+      "statement_timeout": "120s"
+    },
+    {
+      "callers": [
+        "stockvision-monitoring Worker (Hyperdrive Config #3: worker/src/monitoring/*, strictly read-only)",
+        "Grafana dashboards & ad-hoc read-only diagnostics"
+      ],
+      "category": "runtime_readonly",
+      "connection_limit": 5,
+      "lock_timeout": "2s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 2.5,
+      "role": "sv_readonly",
+      "sizing_rationale": "Low-concurrency monitoring health probes and dashboards; default_transaction_read_only=on + SELECT-only table grants enforce defense-in-depth B2 isolation.",
+      "statement_timeout": "10s"
+    },
+    {
+      "callers": [
+        "stockvision-execution-gateway Cloud Run service (execution_gateway IAM identity, max=1, concurrency=1, workers=1)"
+      ],
+      "category": "runtime_execution",
+      "connection_limit": 4,
+      "lock_timeout": "2s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 2.0,
+      "role": "sv_gateway",
+      "sizing_rationale": "Singleton persistent gateway (max_instances=1, concurrency=1, 1 uvicorn worker): 1 HTTP submit/shadow + 1 broker event loop + 1 reconcile loop + 1 burst headroom = 4.",
+      "statement_timeout": "5s"
+    },
+    {
+      "callers": [
+        "M1-c operational backfill, parity verification, and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)"
+      ],
+      "category": "ops_tools",
+      "connection_limit": 6,
+      "lock_timeout": "10s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 3.0,
+      "role": "sv_m1c_ops",
+      "sizing_rationale": "Up to 1-2 concurrent M1-c maintenance runs x 2-3 connections; keeps routine data tools off the postgres superuser/admin login.",
+      "statement_timeout": "300s"
+    },
+    {
+      "callers": [
+        "GitHub Actions pg-migrate.yml (IAM login, SET ROLE sv_owner; Card #74 \u00a74)"
+      ],
+      "category": "cd_migrations",
+      "connection_limit": 2,
+      "lock_timeout": null,
+      "managed_by": "card-74",
+      "pct_of_db_max": 1.0,
+      "role": "sv_cd_migrate",
+      "sizing_rationale": "Card #74 \u00a74 fixed cap = 2 (1 advisory-lock migration runner + 1 readback/retry slot). Not created by Card #990.",
+      "statement_timeout": null
+    },
+    {
+      "callers": [
+        "GitHub Actions pg-migrate.yml plan/check (IAM login, SELECT sv_mirror.applied_sql_v1 only; Card #74 \u00a74)"
+      ],
+      "category": "cd_migrations",
+      "connection_limit": 2,
+      "lock_timeout": null,
+      "managed_by": "card-74",
+      "pct_of_db_max": 1.0,
+      "role": "sv_cd_check",
+      "sizing_rationale": "Card #74 \u00a74 fixed cap = 2 for read-only migration ledger verification. Not created by Card #990.",
+      "statement_timeout": null
+    },
+    {
+      "callers": [
+        "M1-c admin login (DDL bootstrap, role creation, incident break-glass; never used by CD or apps)"
+      ],
+      "category": "admin_reserve",
+      "connection_limit": 6,
+      "lock_timeout": null,
+      "managed_by": "cloudsql-admin",
+      "pct_of_db_max": 3.0,
+      "role": "admin_emergency_reserve",
+      "sizing_rationale": "Explicit operator reserve for role/grant application, incident triage, and backup verification (in addition to PG superuser_reserved_connections).",
+      "statement_timeout": null
+    }
+  ],
+  "schema_version": "stockvision-cloudsql-w4-connection-budget-v1",
+  "spec_ref": "output/cloudsql-wiring-20261227/SPEC.md \u00a75 (Card #990)",
+  "totals": {
+    "admin_emergency_reserved_connections": 6,
+    "card_74_cd_reserved_connections": 4,
+    "headroom_below_70pct_ceiling": 55,
+    "headroom_below_db_max_connections": 115,
+    "passes_70pct_ceiling": true,
+    "pct_of_db_max_connections": 42.5,
+    "pct_of_effective_usable_connections": 45.95,
+    "ratio_of_db_max_connections": 0.425,
+    "ratio_of_effective_usable_connections": 0.459459,
+    "runtime_app_roles_connections": 69,
+    "total_budgeted_connections": 85,
+    "w4_managed_roles_connections": 75
+  }
+}

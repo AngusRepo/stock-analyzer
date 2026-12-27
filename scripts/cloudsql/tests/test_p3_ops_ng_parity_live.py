@@ -1234,6 +1234,18 @@ class TestP3OpsNgParityLive(unittest.TestCase):
                 return [dict(zip(cols, r)) for r in rows]
             with self.assertRaisesRegex(RuntimeError, "paired_nav_schema_kind_constraint_incompatible"):
                 validate_paired_nav_schema_pg(q_in_tx4)
+            # e) Same constraint name, but weaker (`OR ...`) or never validated -> MUST FAIL RED like the D1 verifier.
+            kinds = "snapshot_kind IN ('allocation_context','allocation_pair','execution_pair','execution_receipt')"
+            for weaker in (f"CHECK ({kinds} OR part_count >= 0)", f"CHECK ({kinds}) NOT VALID"):
+                cur.execute(
+                    "ALTER TABLE learning.paired_nav_frozen_manifests_v1 "
+                    f"ADD CONSTRAINT paired_nav_frozen_manifests_v1_chk3 {weaker}"
+                )
+                with self.assertRaisesRegex(RuntimeError, "paired_nav_schema_kind_constraint_incompatible"):
+                    validate_paired_nav_schema_pg(q_in_tx4)
+                cur.execute(
+                    "ALTER TABLE learning.paired_nav_frozen_manifests_v1 DROP CONSTRAINT paired_nav_frozen_manifests_v1_chk3"
+                )
         self.pg_conn.rollback()
 
         # 2. storageReadiness.ts — test BOTH `execution` and `paper` via REAL PG16 catalog + REAL TS verifier!
@@ -1948,6 +1960,75 @@ process.stdout.write(JSON.stringify({{ ok, bad }}));
         claims_red, hrc_red, wait_red = run_pr928_vs_expiry("pr928_first", with_lock=False)
         self.assertEqual((claims_red, hrc_red), (0, 0))
         self.assertLess(wait_red, 0.12, f"Lock-drop RED failed: expected unserialized expiry without lock, waited {wait_red:.3f}s")
+
+    def test_10_expiry_claim_vs_manifest_republish_and_row_writers(self) -> None:
+        """`insertDeletionClaim` vs `writeEvidenceArtifact` republish and vs a single-row `run_artifacts` writer.
+
+        A committed claim on a manifest that is no longer eligible means the R2 payload gets deleted.
+        """
+        _, exp_to, exp_lk = self.locks["artifact_expiry_hard_ref"]
+        _, lc_to, lc_lk = self.locks["artifact_lifecycle_hard_ref"]
+        _, artifact_row_lock = self.guards["artifact_expiry_artifact_for_update"]
+        claim_sql = self.catalog["ops:write:b096a3533adc55c8"].pg_sql
+        check_sql = self.catalog["ops:read:a0237677a87f0c0d"].pg_sql
+        upsert_sql = self.catalog["ops:write:f1db77a0171f388a"].pg_sql
+        blocked_sql = self.catalog["ops:write:d931917eb0802b4f"].pg_sql
+        now = "2026-12-27T04:00:05.123Z"
+
+        def claim(cur: Any, aid: str, locked: bool) -> str:
+            if locked:
+                cur.execute(exp_to)
+                _pg_exec_dollar(cur, exp_lk, [aid])
+                _pg_exec_dollar(cur, artifact_row_lock, [aid])
+            _pg_exec_dollar(cur, claim_sql, [now, now, now, now, aid, f"r2/race/{aid}", "sha256:race"])
+            return "claimed" if cur.rowcount == 1 else "skipped"
+
+        def republish(cur: Any, aid: str, locked: bool) -> str:
+            if locked:
+                cur.execute(lc_to)
+                _pg_exec_dollar(cur, lc_lk, [aid])
+            if _pg_exec_dollar(cur, check_sql, [aid, f"r2/race/{aid}"])[1]:
+                return "refused"
+            _pg_exec_dollar(cur, upsert_sql, [
+                aid, "request_debug", "ops", "2026-12-01", "p2", None, f"r2/race/{aid}", "sha256:race", "v1",
+                1, 1, now, "2027-01-26T00:00:00.000Z", now, "{}",
+            ])
+            return "ready"
+
+        def mark_blocked(cur: Any, aid: str, _locked: bool) -> str:
+            _pg_exec_dollar(cur, blocked_sql, [aid])
+            return "blocked"
+
+        def race(label: str, first: Any, second: Any, locked: bool) -> tuple[str, str]:
+            aid = f"art-race-{label}-{int(locked)}"
+            self._seed_race_artifact(aid, hard_ref_count=0)
+            out: list[str] = []
+            with psycopg.connect(self.dsn) as c1, psycopg.connect(self.dsn) as c2:
+                with c1.cursor() as cur1:
+                    first_result = first(cur1, aid, locked)
+
+                    def run_second() -> None:
+                        try:
+                            with c2.cursor() as cur2:
+                                out.append(second(cur2, aid, locked))
+                            c2.commit()
+                        except psycopg.Error as exc:  # pragma: no cover - reported through the assertion
+                            c2.rollback()
+                            out.append(f"error:{exc}")
+
+                    worker = threading.Thread(target=run_second)
+                    worker.start()
+                    worker.join(timeout=0.3)
+                    c1.commit()
+                    worker.join(timeout=10.0)
+            return first_result, out[0]
+
+        self.assertEqual(race("claim-republish", claim, republish, True), ("claimed", "refused"))
+        self.assertEqual(race("republish-claim", republish, claim, True), ("ready", "skipped"))
+        self.assertEqual(race("blocked-claim", mark_blocked, claim, True), ("blocked", "skipped"))
+        # Lock-drop RED: both commit, so the payload of a manifest the writer reported as `ready` is deleted.
+        self.assertEqual(race("republish-claim", republish, claim, False), ("ready", "claimed"))
+        self.assertEqual(race("blocked-claim", mark_blocked, claim, False), ("blocked", "claimed"))
 
     # =========================================================================
     # 5. Final check: 100% of 86 cases executed + SHA-256 lockfile write/verify

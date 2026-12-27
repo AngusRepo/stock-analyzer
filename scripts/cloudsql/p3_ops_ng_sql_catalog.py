@@ -5,7 +5,7 @@ for ALL 77 inventory SQL statements across ALL 12 `956-ng` files (11 files in `b
 
 Coverage accounting:
   - 76 D1 / Cloud SQL statements across 11 modified files -> extracted directly from live
-    production `.py` and `.ts` source files (expanded to 88 concrete parity cases across all
+    production `.py` and `.ts` source files (expanded to 86 concrete parity cases across all
     dynamic builder branches & schema-scoped system_meta variants).
   - 1 exempt non-D1 local SQLite statement (`system_meta:read:9fa8effba80c46bf` in
     `ml-controller/services/native_paper_sandbox.py`: `PRAGMA foreign_keys=ON` on private
@@ -383,14 +383,7 @@ const out = [];
   }}
 
   // 1c. runD1EvidenceScrub target UPDATE across all 6 allowlisted SCRUB_TARGETS
-  const targets = [
-    ['strategy_decision_log', 'decision_id', 'context_json'],
-    ['strategy_decision_log', 'decision_id', 'evidence_json'],
-    ['screener_funnel_runs', 'run_id', 'metadata'],
-    ['screener_funnel_runs', 'run_id', 'debug_log'],
-    ['screener_funnel_items', 'id', 'evidence'],
-    ['paper_execution_events', 'id', 'detail_json'],
-  ];
+  const targets = {json.dumps(load_live_scrub_targets(repo_root))};
   for (const [tbl, pkCol, targetCol] of targets) {{
     const built = buildScrubTargetUpdatePgSql(tbl, pkCol, targetCol);
     out.push([
@@ -419,7 +412,7 @@ const out = [];
   const sb = {{ module: {{ exports: {{}} }}, Math, Number, Array, Error }};
   vm.runInNewContext(snippet, sb);
   const {{ buildVerifyDataDomainControlPlanePgSql }} = sb.module.exports;
-  const pgSql = buildVerifyDataDomainControlPlanePgSql(7);
+  const pgSql = buildVerifyDataDomainControlPlanePgSql({len(load_live_cutover_domains(repo_root))});
   out.push([
     'worker/src/lib/legacyDatabase.ts',
     'buildVerifyDataDomainControlPlanePgSql',
@@ -445,6 +438,35 @@ process.stdout.write(JSON.stringify(out));
     return [tuple(r) for r in rows]
 
 
+def _extract_ts_ternary_strs(text: str, name: str) -> tuple[str, str]:
+    """Return the `(true, false)` string branches of `const <name> = <cond> ? '...' : '...'` in live D1 source."""
+    text = text.split("\n// Card #956", 1)[0]  # the PG builders below this marker reuse the same names
+    found = re.findall(
+        rf"\bconst\s+{re.escape(name)}\s*=[^?;]*?\?\s*(['\"])(.*?)\1\s*:\s*(['\"])(.*?)\3", text, re.DOTALL
+    )
+    if len(found) != 1:
+        raise ValueError(f"Expected exactly one ternary string constant `{name}`, got {len(found)}")
+    return found[0][1], found[0][3]
+
+
+def _extract_ts_str_list(text: str, name: str) -> list[str]:
+    """Return the string members of `const <name> = [...]` / `new Set([...])` in live source."""
+    m = re.search(rf"\bconst\s+{re.escape(name)}\s*=\s*(?:new\s+Set\()?\[([^\]]*)\]", text)
+    if not m:
+        raise ValueError(f"Could not extract TS string list `{name}`")
+    return re.findall(r"'([^']+)'", m.group(1))
+
+
+def load_live_scrub_targets(repo_root: Path = REPO_ROOT) -> list[tuple[str, str, str]]:
+    text = (repo_root / "worker/src/lib/artifactLifecycle.ts").read_text(encoding="utf-8-sig")
+    return [tuple(key.split(":")) for key in _extract_ts_str_list(text, "SCRUB_TARGETS")]  # type: ignore[misc]
+
+
+def load_live_cutover_domains(repo_root: Path = REPO_ROOT) -> list[str]:
+    text = (repo_root / "worker/src/lib/legacyDatabase.ts").read_text(encoding="utf-8-sig")
+    return _extract_ts_str_list(text, "CUTOVER_DOMAINS")
+
+
 def _resolve_d1_template(rel_path: str, stmt_key: str, variant: str | None, raw_d1: str, text: str) -> str:
     """Resolve in-file D1 SQL template interpolations using ONLY the live production file."""
     d1 = raw_d1
@@ -453,29 +475,18 @@ def _resolve_d1_template(rel_path: str, stmt_key: str, variant: str | None, raw_
         d1 = d1.replace("${ELIGIBLE}", eligible)
     elif rel_path == "worker/src/lib/artifactLifecycle.ts":
         if stmt_key == "ops:read:6b5e42a954790264":
-            statuses = (
-                "('ready','validating','integrity_blocked')"
-                if variant == "include_blocked_true"
-                else "('ready','validating')"
-            )
-            d1 = d1.replace("${statuses}", statuses)
+            blocked, default = _extract_ts_ternary_strs(text, "statuses")
+            d1 = d1.replace("${statuses}", blocked if variant == "include_blocked_true" else default)
         elif stmt_key == "ops:read:675e8158b651a9a1":
-            if variant == "failed":
-                d1 = d1.replace("${dueClause}", "q.status='failed' AND q.next_attempt_at <= ?")
-                d1 = d1.replace("${orderBy}", "q.next_attempt_at, q.created_at")
-            elif variant == "pending":
-                d1 = d1.replace("${dueClause}", "q.status='pending' AND q.next_attempt_at IS NULL")
-                d1 = d1.replace("${orderBy}", "q.created_at")
-            else:
+            if variant not in ("failed", "pending"):
                 raise ValueError(f"Unknown scrub select variant: {variant!r}")
+            branch = 0 if variant == "failed" else 1
+            d1 = d1.replace("${dueClause}", _extract_ts_ternary_strs(text, "dueClause")[branch])
+            d1 = d1.replace("${orderBy}", _extract_ts_ternary_strs(text, "orderBy")[branch])
         elif stmt_key == "ops:write:90e9734ae9cef058":
             target_map = {
-                "strategy_decision_log_context_json": ("strategy_decision_log", "decision_id", "context_json"),
-                "strategy_decision_log_evidence_json": ("strategy_decision_log", "decision_id", "evidence_json"),
-                "screener_funnel_runs_metadata": ("screener_funnel_runs", "run_id", "metadata"),
-                "screener_funnel_runs_debug_log": ("screener_funnel_runs", "run_id", "debug_log"),
-                "screener_funnel_items_evidence": ("screener_funnel_items", "id", "evidence"),
-                "paper_execution_events_detail_json": ("paper_execution_events", "id", "detail_json"),
+                f"{tbl}_{col}": (tbl, pk_col, col)
+                for tbl, pk_col, col in (key.split(":") for key in _extract_ts_str_list(text, "SCRUB_TARGETS"))
             }
             if variant not in target_map:
                 raise ValueError(f"Unknown scrub target variant: {variant!r}")
@@ -486,7 +497,7 @@ def _resolve_d1_template(rel_path: str, stmt_key: str, variant: str | None, raw_
                 .replace("${row.target_pk_column}", pk_col)
             )
     elif rel_path == "worker/src/lib/legacyDatabase.ts" and stmt_key == "ops:read:d62172d04a33d5d3":
-        d1 = d1.replace("${placeholders}", ",".join(["?"] * 7))
+        d1 = d1.replace("${placeholders}", ",".join(["?"] * len(_extract_ts_str_list(text, "CUTOVER_DOMAINS"))))
     elif rel_path == "ml-controller/services/paired_nav_schema.py" and stmt_key == "system_meta:read:cdbaa894759588e6":
         if not variant:
             raise ValueError("Missing table variant for PRAGMA table_info({table})")

@@ -98,13 +98,18 @@ export async function sweepExpiredArtifacts(db: D1Database, r2: {delete(key:stri
 // writers/guards coordinating `ops.artifact_hard_references`, `ops.run_artifacts.hard_ref_count`,
 // and `ops.artifact_deletion_claims_v1`:
 //   - `worker/src/lib/allocatorEvFeatureArchive.ts` (956-b2, PR #928): `releaseArtifactHardReference` + `recomputeArtifactHardRefCount`
-//   - `worker/src/lib/artifactLifecycle.ts` (956-ng): `retainArtifactHardReference`, `releaseArtifactHardReferencesByOwner`, `promoteCanonicalRun`
+//   - `worker/src/lib/artifactLifecycle.ts` (956-ng): `retainArtifactHardReference`, `releaseArtifactHardReferencesByOwner`, `promoteCanonicalRun`,
+//     `writeEvidenceArtifact` (`upsertRunArtifactManifest`)
 //   - `worker/src/lib/artifactExpiry.ts` (956-ng): `insertDeletionClaim` (`ops:write:b096a3533adc55c8`),
 //     `markPayloadDeleted` (`ops:write:0867016c73cc3934`), `markDeletionClaimDone` (`ops:write:1e1cd8705ef7aacd`)
 // Deadlock-free lock order per artifact transaction:
 //   1. `ARTIFACT_EXPIRY_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)
 //   2. `ARTIFACT_EXPIRY_LOCK_PG_SQL` (`pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))`)
 //   3. Standalone `FOR UPDATE` row locks (`ops.run_artifacts` then `ops.artifact_deletion_claims_v1`) before settlement updates.
+// `insertDeletionClaim` also needs step 3 (`ARTIFACT_EXPIRY_ARTIFACT_ROW_LOCK_PG_SQL`) as its own statement before the
+// INSERT ... SELECT: single-row `run_artifacts` writers that do not take the advisory lock (`verifyArtifactObject`,
+// `retentionColdRestamp.ts`, `retentionOrphanArchives.ts`) may be changing `status` / `retain_until` right now.
+// The R2 delete runs between the claim transaction and the settlement transaction, never inside either.
 export const ARTIFACT_EXPIRY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const ARTIFACT_EXPIRY_LOCK_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))"

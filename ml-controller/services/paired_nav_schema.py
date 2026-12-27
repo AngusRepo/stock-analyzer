@@ -134,17 +134,14 @@ def _extract_pg_snapshot_kind_check_values(check_defs: str) -> set[str] | None:
     """Parse PostgreSQL `pg_get_constraintdef` output for `snapshot_kind` CHECK constraint."""
     # PG normalizes `CHECK(snapshot_kind IN ('a','b'))` to:
     #   CHECK ((snapshot_kind = ANY (ARRAY['a'::text, 'b'::text])))
-    m_any = re.search(
-        r'snapshot_kind\s*=\s*ANY\s*\(\s*ARRAY\s*\[([^\]]+)\]\s*\)',
+    # The whole constraint must match: `... OR <anything>` and `NOT VALID` are not the required constraint.
+    matches = re.findall(
+        r"(?:^|; )CHECK \(\(snapshot_kind = ANY \(ARRAY\[((?:'[^']+'::text(?:, )?)+)\]\)\)\)(?=; |$)",
         check_defs,
-        re.I,
     )
-    if m_any is not None:
-        return set(re.findall(r"'([^']+)'", m_any.group(1)))
-    m_in = re.search(r'snapshot_kind\s+IN\s*\(([^)]+)\)', check_defs, re.I)
-    if m_in is not None:
-        return set(re.findall(r"'([^']+)'", m_in.group(1)))
-    return None
+    if len(matches) != 1:
+        return None
+    return set(re.findall(r"'([^']+)'", matches[0]))
 
 
 def validate_paired_nav_schema_pg(query) -> dict:

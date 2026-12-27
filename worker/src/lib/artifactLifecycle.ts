@@ -1019,7 +1019,8 @@ export async function runCleanupDlqReplay(
 // Shared writers across batches:
 //   - `ops.artifact_hard_references` & `ops.run_artifacts.hard_ref_count`:
 //       * `worker/src/lib/allocatorEvFeatureArchive.ts` (956-b2, PR #928): `releaseArtifactHardReference` + `recomputeArtifactHardRefCount`
-//       * `worker/src/lib/artifactLifecycle.ts` (956-ng): `retainArtifactHardReference`, `releaseArtifactHardReferencesByOwner`, `promoteCanonicalRun`
+//       * `worker/src/lib/artifactLifecycle.ts` (956-ng): `retainArtifactHardReference`, `releaseArtifactHardReferencesByOwner`, `promoteCanonicalRun`,
+//         `writeEvidenceArtifact` (`checkDeletionClaimBeforeWrite` + `upsertRunArtifactManifest`)
 //       * `worker/src/lib/artifactExpiry.ts` (956-ng): `insertDeletionClaim`, `markPayloadDeleted`, `markDeletionClaimDone`
 //       * `worker/src/lib/retentionColdRestamp.ts` (956-b3, PR #934) & `worker/src/lib/retentionOrphanArchives.ts` (956-b4, PR #944): `run_artifacts` writers
 //     ALL writers/guards touching `artifact_hard_references` / `hard_ref_count` / `artifact_deletion_claims_v1`
@@ -1036,6 +1037,12 @@ export async function runCleanupDlqReplay(
 //   2. `CANONICAL_RUN_HEAD_LOCK_PG_SQL` (`ops:canonical_run_head:<logical_run_key>`) — when promoting canonical run
 //   3. `ARTIFACT_HARD_REF_LOCK_PG_SQL` (`ops:artifact_hard_ref:<artifact_id>`) — ALWAYS in sorted ascending `artifact_id` order
 //   4. Standalone `FOR SHARE` guard selects / `FOR UPDATE` row locks before mutation statements.
+//
+// `writeEvidenceArtifact` transaction (after the R2 put + readback): 1 -> 3 -> `checkDeletionClaimBeforeWrite` again
+// -> `upsertRunArtifactManifest`. The check before the R2 put stays, but it does not replace this one: the
+// `artifact_delete_no_republish_v1` trigger cannot see a claim that another connection has not committed yet.
+// `promoteCanonicalRun` transaction: 1 -> 2 -> `readCanonicalRunHeadForPromote` -> 3 for {new, previous} artifact
+// -> 4 -> writes. The head must be read after lock 2.
 export const ARTIFACT_LIFECYCLE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const ARTIFACT_HARD_REF_LOCK_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))"

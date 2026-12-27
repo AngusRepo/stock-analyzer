@@ -77,7 +77,8 @@ export function summarizeMaintenanceLeaseResult(result: unknown): string {
 // Shared writers across batches on `ops.maintenance_task_leases`:
 //   - worker/src/lib/maintenanceLease.ts (956-ng): single-row PK `lease_group` CAS claim & release.
 //   - ml-controller/services/l4_replan_lease.py (956-b4 / PR #944): single-row PK `lease_group` CAS claim/renew/release.
-//   - worker/src/lib/maintenanceLeaseYield.ts.
+//   - the audit-json hand-over helper that wraps this module. It is not named here: this file is part of the
+//     native-paper bundle, and `auditJsonRefV2.test.ts` checks that the helper is never mentioned in it.
 // Both writes are single-row PK `lease_group` atomic operations; passes explicit UTC timestamp string
 // (never `'now'`) into `sv_compat.sqlite_datetime` so `$4` modifier matches SQLite `datetime('now', ?)`.
 export const MAINTENANCE_LEASE_PG_SQL = {

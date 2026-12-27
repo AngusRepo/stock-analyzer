@@ -38,6 +38,8 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ML_CONTROLLER_DIR = REPO_ROOT / "ml-controller"
@@ -315,6 +317,50 @@ class TestP3OpsNgCoverageAndGuardsOffline(unittest.TestCase):
         for rel in check_files:
             txt = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
             self.assertNotIn(forbidden, txt, f"Hardcoded local path found in {rel}")
+
+    def test_08b_dynamic_d1_fragments_come_from_live_production_source(self) -> None:
+        """Changing a dynamic D1 fragment in the production file must change the catalog (so the SHA lock goes red)."""
+        lifecycle = "worker/src/lib/artifactLifecycle.ts"
+        legacy_db = "worker/src/lib/legacyDatabase.ts"
+        mutations = (
+            (lifecycle, "q.status='pending' AND q.next_attempt_at IS NULL", "q.status='pending'", "ops:read:675e8158b651a9a1::pending"),
+            (lifecycle, "q.status='failed' AND q.next_attempt_at <= ?", "q.status='failed' AND q.next_attempt_at < ?", "ops:read:675e8158b651a9a1::failed"),
+            (lifecycle, "'q.next_attempt_at, q.created_at'", "'q.created_at, q.next_attempt_at'", "ops:read:675e8158b651a9a1::failed"),
+            (lifecycle, "\"('ready','validating','integrity_blocked')\"", "\"('ready','integrity_blocked')\"", "ops:read:6b5e42a954790264::include_blocked_true"),
+            (legacy_db, "'execution', 'paper', 'research'] as const", "'execution', 'paper'] as const", "ops:read:d62172d04a33d5d3::domains_7"),
+        )
+        real_read = Path.read_text
+        for rel, old, new, case_key in mutations:
+            target = (REPO_ROOT / rel).resolve()
+
+            def fake_read(path: Path, *args: Any, **kwargs: Any) -> str:
+                text = real_read(path, *args, **kwargs)
+                if path.resolve() != target:
+                    return text
+                self.assertIn(old, text)
+                return text.replace(old, new, 1)
+
+            with self.subTest(case=case_key, old=old), mock.patch.object(Path, "read_text", fake_read):
+                mutated = load_all_ops_ng_dual_sql(REPO_ROOT)
+                self.assertNotEqual(mutated[case_key].d1_sql, self.catalog[case_key].d1_sql)
+
+    def test_08c_all_shared_row_writes_register_their_real_lock(self) -> None:
+        """Writes on hard references, canonical heads and the manifest upsert must not be listed as `single_row`."""
+        inv = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8"))
+        locks = {s["statement_key"]: s["lock"] or "" for s in inv["statements"]}
+        ref_lock, head_lock = "ops:artifact_hard_ref:", "ops:canonical_run_head:"
+        expected = {
+            "ops:write:0b0c0509d3b78d2c": ref_lock,
+            "ops:write:b3029d4383a247f3": ref_lock,
+            "ops:write:ec4ee3825363e906": ref_lock,
+            "ops:write:7e4be7ce876a7c27": ref_lock,
+            "ops:write:f1db77a0171f388a": ref_lock,
+            "ops:write:b11419d55b66b962": head_lock,
+            "ops:write:b4f0af9053fa8972": head_lock,
+            "ops:write:76943b2947c1eca6": head_lock,
+        }
+        wrong = {key: locks.get(key) for key, lock in expected.items() if lock not in locks.get(key, "")}
+        self.assertEqual(wrong, {})
 
     def test_09_sha256_lockfile_matches_live_verified_catalog(self) -> None:
         pairs = build_lockfile_pairs(REPO_ROOT)

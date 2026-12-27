@@ -50603,8 +50603,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:canonical_run_head:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (CR r1 F1): supersedes_run_id comes from the head read under this lock; without it two runs stay canonical."
     },
     {
       "statement_key": "ops:write:7e4be7ce876a7c27",
@@ -50625,8 +50625,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (CR r1 F1): hard-reference release and the hard_ref_count recompute are one transaction; same lock as releaseArtifactHardReference in allocatorEvFeatureArchive.ts (PR #928)."
     },
     {
       "statement_key": "ops:write:b11419d55b66b962",
@@ -50647,8 +50647,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:canonical_run_head:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (CR r1 F1): promoteCanonicalRun reads the current head, then rewrites it; all promotions of one logical_run_key are serialized."
     },
     {
       "statement_key": "ops:write:b3029d4383a247f3",
@@ -50669,8 +50669,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (CR r1 F1): hard-reference retain (retainArtifactHardReference, promoteCanonicalRun) must be serialized with insertDeletionClaim; the BEFORE INSERT/UPDATE deletion-claim triggers cannot see an uncommitted claim under READ COMMITTED."
     },
     {
       "statement_key": "ops:write:b4f0af9053fa8972",
@@ -50691,8 +50691,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:canonical_run_head:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (CR r1 F1): the superseded run is chosen from the head read under this lock."
     },
     {
       "statement_key": "ops:read:4dc057b0b51fb452",
@@ -50802,8 +50802,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (CR r1 F1): hard-reference release and the hard_ref_count recompute are one transaction; same lock as releaseArtifactHardReference in allocatorEvFeatureArchive.ts (PR #928)."
     },
     {
       "statement_key": "ops:write:0b0c0509d3b78d2c",
@@ -50824,8 +50824,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (CR r1 F1): hard-reference retain (retainArtifactHardReference, promoteCanonicalRun) must be serialized with insertDeletionClaim; the BEFORE INSERT/UPDATE deletion-claim triggers cannot see an uncommitted claim under READ COMMITTED."
     },
     {
       "statement_key": "ops:write:87bdfa63118bde0b",
@@ -51315,8 +51315,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_rationale": "Card #956 956-ng (CR r1 F1): writeEvidenceArtifact republishes an existing artifact_id (extends retain_until, clears payload_deleted_at). Without the lock an expiry claim and the republish both commit and the R2 payload is deleted under a ready manifest."
     },
     {
       "statement_key": "ops:read:dd028148f393e54b",

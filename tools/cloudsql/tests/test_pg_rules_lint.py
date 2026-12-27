@@ -84,6 +84,10 @@ CREATE TABLE paired_nav_frozen_manifests_v1 (
     snapshot_id TEXT PRIMARY KEY,
     signal_date TEXT NOT NULL
 );
+CREATE TABLE risk_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT
+);
 """
 
 
@@ -630,12 +634,33 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
             self.assertIn("market:read:0000000000000603", hit_keys)
 
     def test_05_pg009_lock_name_mismatch_and_per_statement_exemption(self) -> None:
-        """PG009 catches mismatched advisory lock names on same table AND honors per-statement (file, sql_contains) exemption."""
+        """PG009 catches mismatched advisory lock names on same table AND honors exact-1 SQL per-statement (file, sql_contains) exemption."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            py_a = (
+                "def fn_a(conn):\n"
+                "    conn.execute(\"INSERT INTO paired_nav_frozen_manifests_v1 (manifest_id, status) VALUES (?, 'a')\")\n"
+            )
+            py_b = (
+                "def fn_b(conn):\n"
+                "    conn.execute(\"INSERT INTO paired_nav_frozen_manifests_v1 (manifest_id, status) VALUES (?, 'b')\")\n"
+            )
+            # Compute exact inventory statement_keys so PG009 resolves real SQL from a.py and b.py!
+            _init_mini_repo(
+                root,
+                py_files={
+                    "ml-controller/services/a.py": py_a,
+                    "ml-controller/services/b.py": py_b,
+                },
+            )
+            tbd, dbt = lint.inv.load_all_domain_tables(root)
+            map_a = lint._resolve_file_inventory_sql_map(root, "ml-controller/services/a.py", tbd, dbt)
+            map_b = lint._resolve_file_inventory_sql_map(root, "ml-controller/services/b.py", tbd, dbt)
+            sk_a = next(iter(map_a.keys()))
+            sk_b = next(iter(map_b.keys()))
             stmts = [
                 {
-                    "statement_key": "learning:write:0000000000000911",
+                    "statement_key": sk_a,
                     "file": "ml-controller/services/a.py",
                     "function": "fn_a",
                     "direction": "write",
@@ -645,7 +670,7 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
                     "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
                 },
                 {
-                    "statement_key": "learning:write:0000000000000912",
+                    "statement_key": sk_b,
                     "file": "ml-controller/services/b.py",
                     "function": "fn_b",
                     "direction": "write",
@@ -655,7 +680,9 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
                     "lock": "pg_advisory_xact_lock(hashtextextended('learning:old_wrong_lock:' || $1::text, 0))",
                 },
             ]
-            _init_mini_repo(root, inventory_statements=stmts)
+            (root / "scripts/cloudsql/all_sql_inventory.json").write_text(
+                json.dumps({"statements": stmts}), encoding="utf-8"
+            )
             rc, data, _ = _run_main_json(
                 ["--repo-root", str(root), "--dialect", "pg", "--check-locks", "--rule", "PG009", "--fail-on-pg-errors", "--json"]
             )
@@ -663,21 +690,21 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
             self.assertEqual(len(data["findings"]), 2)
             self.assertTrue(all("Mismatched advisory lock names" in f["message"] for f in data["findings"]))
 
-            # Now exempt BOTH per-statement using (file + sql_contains) -> 0 findings & 0 unused exemptions!
+            # Now exempt BOTH per-statement using real exact-1 SQL `sql_contains` + reason >= 20 chars -> 0 findings & 0 unused!
             ex_doc = {
                 "schema_version": lint.EXEMPT_SCHEMA_VERSION,
                 "exemptions": [
                     {
                         "rule": "PG009",
                         "file": "ml-controller/services/a.py",
-                        "sql_contains": "learning:write:0000000000000911",
-                        "reason": "Disjoint partition A",
+                        "sql_contains": "VALUES (?, 'a')",
+                        "reason": "Disjoint partition A writer verified never to collide with partition B.",
                     },
                     {
                         "rule": "PG009",
                         "file": "ml-controller/services/b.py",
-                        "sql_contains": "learning:write:0000000000000912",
-                        "reason": "Disjoint partition B",
+                        "sql_contains": "VALUES (?, 'b')",
+                        "reason": "Disjoint partition B writer verified never to collide with partition A.",
                     },
                 ],
             }
@@ -716,20 +743,23 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
             self.assertEqual(len(data["findings"]), 1)
             self.assertIn("Untracked runtime DDL/PRAGMA", data["findings"][0]["message"])
 
-    def test_07_exemptions_reject_wildcards_whole_file_and_flag_unused(self) -> None:
-        """Claude Suggestion #3 + F2: reject `learning:read:*`, `*`, whole-file exemptions, and flag unused exemptions."""
+    def test_07_exemptions_reject_wildcards_whole_file_broad_short_reason_and_unused(self) -> None:
+        """F4 + Claude Suggestion #3: reject wildcards, whole-file, broad SQL (SELECT/ORDER BY), function names, missing file, short reason, and unused exemptions (including in CI mode)."""
+        long_reason = "Concrete justification exceeding twenty characters for strict exemption policy."
         bad_cases = [
-            ("star", [{"rule": "PG006", "statement_key": "*", "reason": "bad"}]),
-            ("prefix_wildcard", [{"rule": "PG006", "statement_key": "learning:read:*", "reason": "bad"}]),
-            ("file_wildcard", [{"rule": "PG001", "file": "worker/src/*", "sql_contains": "SELECT forecast_data", "reason": "bad"}]),
-            ("whole_file_no_sql", [{"rule": "PG009", "file": "worker/src/lib/x.ts", "reason": "bad"}]),
-            ("sql_contains_wildcard", [{"rule": "PG009", "file": "worker/src/lib/x.ts", "sql_contains": "SELECT *", "reason": "bad"}]),
+            ("star", [{"rule": "PG006", "statement_key": "*", "reason": long_reason}]),
+            ("prefix_wildcard", [{"rule": "PG006", "statement_key": "learning:read:*", "reason": long_reason}]),
+            ("file_wildcard", [{"rule": "PG001", "file": "worker/src/*", "sql_contains": "SELECT forecast_data", "reason": long_reason}]),
+            ("whole_file_no_sql", [{"rule": "PG009", "file": "worker/src/lib/x.ts", "reason": long_reason}]),
+            ("sql_contains_wildcard", [{"rule": "PG009", "file": "worker/src/lib/x.ts", "sql_contains": "SELECT *", "reason": long_reason}]),
             ("missing_reason", [{"rule": "PG006", "statement_key": "learning:read:1234567890abcdef", "reason": ""}]),
+            ("short_reason_dot", [{"rule": "PG006", "statement_key": "learning:read:1234567890abcdef", "reason": "."}]),
+            ("short_reason_19", [{"rule": "PG006", "statement_key": "learning:read:1234567890abcdef", "reason": "too short reason 19"}]),
             (
                 "duplicate",
                 [
-                    {"rule": "PG006", "statement_key": "learning:read:1234567890abcdef", "reason": "r1"},
-                    {"rule": "PG006", "statement_key": "learning:read:1234567890abcdef", "reason": "r2"},
+                    {"rule": "PG006", "statement_key": "learning:read:1234567890abcdef", "reason": long_reason},
+                    {"rule": "PG006", "statement_key": "learning:read:1234567890abcdef", "reason": long_reason + " dup"},
                 ],
             ),
         ]
@@ -741,20 +771,94 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         lint.load_exemptions(p)
 
-        # Unused/stale exemption MUST be flagged as EXEMPT_UNUSED error (exit 1)!
+        # F4 repo-aware validation: missing file, 0-match (including function name!), and >=2-match (`SELECT`, `ORDER BY`) MUST fail RED!
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _init_mini_repo(
                 root,
-                exemptions=[
-                    {
-                        "rule": "PG006",
-                        "statement_key": "learning:read:deadbeefdeadbeef",
-                        "reason": "stale exemption that never matches anything",
-                    }
-                ],
+                ts_files={
+                    "worker/src/lib/multi.ts": (
+                        "export async function myHelperFunc(db: any) {\n"
+                        "  await db.prepare(`SELECT id FROM learning.predictions ORDER BY date DESC`).all();\n"
+                        "  await db.prepare(`SELECT symbol FROM learning.predictions ORDER BY symbol ASC`).all();\n"
+                        "}\n"
+                    )
+                },
             )
-            rc, data, _ = _run_main_json(
+            repo_bad_cases = [
+                (
+                    "nonexistent_file",
+                    [{"rule": "PG006", "file": "worker/src/lib/does_not_exist.ts", "sql_contains": "SELECT id FROM", "reason": long_reason}],
+                ),
+                (
+                    "function_name_forbidden_0_sql_match",
+                    [{"rule": "PG006", "file": "worker/src/lib/multi.ts", "sql_contains": "myHelperFunc", "reason": long_reason}],
+                ),
+                (
+                    "broad_select_matches_2",
+                    [{"rule": "PG006", "file": "worker/src/lib/multi.ts", "sql_contains": "SELECT", "reason": long_reason}],
+                ),
+                (
+                    "broad_order_by_matches_2",
+                    [{"rule": "PG006", "file": "worker/src/lib/multi.ts", "sql_contains": "ORDER BY", "reason": long_reason}],
+                ),
+            ]
+            for label, ex_list in repo_bad_cases:
+                with self.subTest(repo_bad_case=label):
+                    p = root / "tools/cloudsql/pg_rules_exempt.json"
+                    p.write_text(json.dumps({"schema_version": lint.EXEMPT_SCHEMA_VERSION, "exemptions": ex_list}), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        lint.load_exemptions(p, repo_root=root)
+
+            # Exact 1-statement SQL match MUST succeed!
+            p_ok = root / "tools/cloudsql/pg_rules_exempt.json"
+            p_ok.write_text(
+                json.dumps(
+                    {
+                        "schema_version": lint.EXEMPT_SCHEMA_VERSION,
+                        "exemptions": [
+                            {
+                                "rule": "PG006",
+                                "file": "worker/src/lib/multi.ts",
+                                "sql_contains": "SELECT id FROM learning.predictions ORDER BY date DESC",
+                                "reason": long_reason,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            reg_ok = lint.load_exemptions(p_ok, repo_root=root)
+            self.assertEqual(len(reg_ok), 1)
+
+        # Unused/stale exemption MUST fail in BOTH full-scan mode AND CI `--ci-base-ref` mode!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_mini_repo(
+                root,
+                ts_files={"worker/src/lib/clean.ts": "export const OK = `SELECT id FROM core.stocks WHERE id = $1`;\n"},
+                with_git=True,
+            )
+            base_sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+            (root / "tools/cloudsql/pg_rules_exempt.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": lint.EXEMPT_SCHEMA_VERSION,
+                        "exemptions": [
+                            {
+                                "rule": "PG006",
+                                "statement_key": "learning:read:deadbeefdeadbeef",
+                                "reason": "Stale exemption that never matches any active SQL finding.",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "add stale exemption"], check=True)
+
+            rc_full, data_full, _ = _run_main_json(
                 [
                     "--repo-root",
                     str(root),
@@ -767,60 +871,163 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
                     "--json",
                 ]
             )
-            self.assertEqual(rc, 1, f"Expected unused exemption to fail; got {data}")
-            self.assertIn("EXEMPT_UNUSED", {f["rule"] for f in data["findings"]})
+            self.assertEqual(rc_full, 1, f"Expected unused exemption to fail full scan; got {data_full}")
+            self.assertIn("EXEMPT_UNUSED", {f["rule"] for f in data_full["findings"]})
 
-    def test_08_ci_diff_mode_blocks_only_new_violations_and_lists_existing(self) -> None:
-        """Proof 4: `--ci-base-ref` ignores pre-existing violations (lists as watchlist) and blocks ONLY new violations."""
+            rc_ci, data_ci, _ = _run_main_json(
+                ["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"]
+            )
+            self.assertEqual(rc_ci, 1, f"Expected unused exemption to fail CI diff mode; got {data_ci}")
+            self.assertIn("EXEMPT_UNUSED", {f["rule"] for f in data_ci["new_blocking"]})
+
+    def test_08_ci_diff_mode_two_tree_multiset_diff(self) -> None:
+        """F1 + Proof 4: two-tree full-scan multiset diff covers comments on old files, 2nd bad SQL in same fn, untouched file lock breakage, comment+1-bug, and non-SQL skip."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Base commit has a pre-existing D1 PG001 warning AND an untouched file
+            # Base commit has:
+            # 1) legacy.ts with pre-existing D1 PG001 warning + a PG002 bad SQL in fn `dup_fn`
+            # 2) catalog with a pre-existing PG006 violation on legacy.ts
+            # 3) two files file_a.py & file_b.py sharing symmetric advisory lock on `paired_nav_frozen_manifests_v1`
+            # 4) pre-existing PG009 asymmetry on `risk_audit_log` (in legacy.ts)
+            legacy_ts = (
+                "export const OLD_D1 = `SELECT json_extract(forecast_data, '$.a'), "
+                "json_extract(forecast_data, '$.b') FROM predictions WHERE id = ?`;\n"
+                "export async function dup_fn(db: any) {\n"
+                "  await db.prepare(`SELECT json_extract(forecast_data, '$.x') FROM learning.predictions WHERE id = $1`).all();\n"
+                "}\n"
+            )
+            cat_entries = [
+                {
+                    "statement_key": "learning:read:0000000000000801",
+                    "file": "worker/src/lib/legacy.ts",
+                    "function": "dup_fn",
+                    "domain": "learning",
+                    "direction": "read",
+                    "d1_sql": "SELECT id FROM predictions ORDER BY prediction_date DESC LIMIT 1",
+                    "pg_sql": "SELECT id FROM learning.predictions ORDER BY prediction_date DESC LIMIT 1",
+                }
+            ]
+            inv_stmts = [
+                {
+                    "statement_key": "learning:write:0000000000000811",
+                    "file": "ml-controller/services/file_a.py",
+                    "function": "write_a",
+                    "direction": "write",
+                    "verb": "INSERT",
+                    "tables": ["paired_nav_frozen_manifests_v1"],
+                    "dynamic": False,
+                    "lock": "pg_advisory_xact_lock(hashtextextended('learning:shared_lock:' || $1::text, 0))",
+                },
+                {
+                    "statement_key": "learning:write:0000000000000812",
+                    "file": "ml-controller/services/file_b.py",
+                    "function": "write_b",
+                    "direction": "write",
+                    "verb": "INSERT",
+                    "tables": ["paired_nav_frozen_manifests_v1"],
+                    "dynamic": False,
+                    "lock": "pg_advisory_xact_lock(hashtextextended('learning:shared_lock:' || $1::text, 0))",
+                },
+                {
+                    "statement_key": "execution:write:0000000000000821",
+                    "file": "worker/src/lib/legacy.ts",
+                    "function": "audit_backfill",
+                    "direction": "write",
+                    "verb": "INSERT",
+                    "tables": ["risk_audit_log"],
+                    "dynamic": False,
+                    "lock": "pg_advisory_xact_lock(hashtextextended('execution:audit_lock:' || $1::text, 0))",
+                },
+                {
+                    "statement_key": "execution:write:0000000000000822",
+                    "file": "worker/src/lib/legacy.ts",
+                    "function": "audit_live",
+                    "direction": "write",
+                    "verb": "INSERT",
+                    "tables": ["risk_audit_log"],
+                    "dynamic": False,
+                    "lock": "single_row",
+                },
+            ]
             _init_mini_repo(
                 root,
-                ts_files={
-                    "worker/src/lib/legacy.ts": (
-                        "export const OLD = `SELECT json_extract(forecast_data, '$.a'), "
-                        "json_extract(forecast_data, '$.b') FROM predictions WHERE id = ?`;\n"
-                    ),
+                ts_files={"worker/src/lib/legacy.ts": legacy_ts},
+                py_files={
+                    "ml-controller/services/file_a.py": "def write_a(c): c.execute('INSERT INTO paired_nav_frozen_manifests_v1 (snapshot_id, signal_date) VALUES (?, ?)')\n",
+                    "ml-controller/services/file_b.py": "def write_b(c): c.execute('INSERT INTO paired_nav_frozen_manifests_v1 (snapshot_id, signal_date) VALUES (?, ?)')\n",
                 },
+                catalog_entries=cat_entries,
+                inventory_statements=inv_stmts,
                 with_git=True,
             )
             base_sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
 
-            # Commit 1: touch legacy.ts without adding any new PG violation -> MUST PASS (rc 0) and list pre-existing watchlist!
-            (root / "worker/src/lib/legacy.ts").write_text(
-                "// harmless comment\n"
-                "export const OLD = `SELECT json_extract(forecast_data, '$.a'), "
-                "json_extract(forecast_data, '$.b') FROM predictions WHERE id = ?`;\n",
-                encoding="utf-8",
-            )
+            # (e) Non-SQL-only PR (`docs/note.md`) -> skips two-tree scan cleanly (rc 0, skipped_non_sql=True)!
+            (root / "docs").mkdir(exist_ok=True)
+            (root / "docs/note.md").write_text("# Doc only\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
-            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "comment only"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "docs only"], check=True)
+            rc_doc, data_doc, _ = _run_main_json(["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"])
+            self.assertEqual(rc_doc, 0, data_doc)
+            self.assertTrue(data_doc["skipped_non_sql"])
+            self.assertEqual(data_doc["new_blocking_count"], 0)
+            subprocess.run(["git", "-C", str(root), "reset", "--hard", base_sha], check=True, capture_output=True)
 
-            rc_clean, data_clean, _ = _run_main_json(
-                ["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"]
-            )
-            self.assertEqual(rc_clean, 0, data_clean)
-            self.assertEqual(data_clean["new_blocking_count"], 0)
-            self.assertEqual(data_clean["pre_existing_watchlist_count"], 1)
+            # (a) Add ONLY a comment to `legacy.ts` (which has pre-existing PG001 + PG002 + PG006 + PG009!) -> MUST PASS (0 new blocking)!
+            (root / "worker/src/lib/legacy.ts").write_text("// harmless comment only\n" + legacy_ts, encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "comment on legacy"], check=True)
+            rc_a, data_a, _ = _run_main_json(["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"])
+            self.assertEqual(rc_a, 0, f"Comment on old file must produce 0 new blocking; got {data_a}")
+            self.assertEqual(data_a["new_blocking_count"], 0)
+            self.assertGreaterEqual(data_a["pre_existing_watchlist_count"], 4)
 
-            # Commit 2: introduce a NEW PG002 violation -> MUST BLOCK (rc 1) with stable failure ID!
+            # (d) Comment on `legacy.ts` + 1 real new violation -> reports ONLY that 1 new violation!
             (root / "worker/src/lib/new_bad.ts").write_text(
                 "export const BAD_PG = `SELECT json_extract(forecast_data, '$.a') FROM learning.predictions WHERE id = $1`;\n",
                 encoding="utf-8",
             )
             subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
-            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "add bad pg sql"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "comment + 1 real bug"], check=True)
+            rc_d, data_d, _ = _run_main_json(["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"])
+            self.assertEqual(rc_d, 1, data_d)
+            self.assertEqual(data_d["new_blocking_count"], 1, data_d["new_blocking"])
+            self.assertEqual(data_d["new_blocking"][0]["file"], "worker/src/lib/new_bad.ts")
+            self.assertEqual(data_d["new_blocking"][0]["rule"], "PG002")
+            subprocess.run(["git", "-C", str(root), "reset", "--hard", base_sha], check=True, capture_output=True)
 
-            rc_bad, data_bad, _ = _run_main_json(
-                ["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"]
+            # (b) Add a SECOND bad SQL inside `dup_fn` (which ALREADY had one!) -> MUST BE CAUGHT (multiset diff)!
+            (root / "worker/src/lib/legacy.ts").write_text(
+                "export const OLD_D1 = `SELECT json_extract(forecast_data, '$.a'), "
+                "json_extract(forecast_data, '$.b') FROM predictions WHERE id = ?`;\n"
+                "export async function dup_fn(db: any) {\n"
+                "  await db.prepare(`SELECT json_extract(forecast_data, '$.x') FROM learning.predictions WHERE id = $1`).all();\n"
+                "  await db.prepare(`SELECT json_extract(forecast_data, '$.x') FROM learning.predictions WHERE id = $1`).all();\n"
+                "}\n",
+                encoding="utf-8",
             )
-            self.assertEqual(rc_bad, 1, data_bad)
-            self.assertEqual(data_bad["new_blocking_count"], 1)
-            self.assertTrue(any("PG002" in fid for fid in data_bad["new_blocking_ids"]))
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "second bad sql in same fn"], check=True)
+            rc_b, data_b, _ = _run_main_json(["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"])
+            self.assertEqual(rc_b, 1, f"Second identical bad SQL in same function MUST be caught; got {data_b}")
+            self.assertEqual(data_b["new_blocking_count"], 1, data_b["new_blocking"])
+            self.assertEqual(data_b["new_blocking"][0]["rule"], "PG002")
+            subprocess.run(["git", "-C", str(root), "reset", "--hard", base_sha], check=True, capture_output=True)
+
+            # (c) Modify ONLY file A's lock so untouched file B loses lock symmetry -> MUST CATCH BOTH A and untouched B!
+            mutated_stmts = json.loads((root / "scripts/cloudsql/all_sql_inventory.json").read_text(encoding="utf-8"))
+            mutated_stmts["statements"][0]["lock"] = "pg_advisory_xact_lock(hashtextextended('learning:renamed_lock:' || $1::text, 0))"
+            (root / "scripts/cloudsql/all_sql_inventory.json").write_text(json.dumps(mutated_stmts), encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "break file A lock symmetry"], check=True)
+            rc_c, data_c, _ = _run_main_json(["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"])
+            self.assertEqual(rc_c, 1, f"Breaking file A lock must catch untouched file B; got {data_c}")
+            flagged_files = {f["file"] for f in data_c["new_blocking"] if f["rule"] == "PG009"}
+            self.assertIn("ml-controller/services/file_a.py", flagged_files)
+            self.assertIn("ml-controller/services/file_b.py", flagged_files)
 
     def test_09_live_repo_catalog_p0_and_exemptions_do_not_crash(self) -> None:
-        """Live repo smoke test: `--catalog p0` does not crash, exemption registry valid, 0 unused exemptions."""
+        """F3: Live repo smoke test — `--catalog p0` does not crash and exemption registry is valid (no whole-repo PG009==0 assertion!)."""
         rc, data, err = _run_main_json(
             [
                 "--repo-root",
@@ -830,15 +1037,125 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
                 "--catalog",
                 "p0",
                 "--check-locks",
-                "--check-main-drift",
                 "--check-unused-exemptions",
                 "--json",
             ]
         )
         self.assertEqual(rc, 0, f"Unexpected rc={rc}; err={err}")
         by_rule = data.get("by_rule", {})
-        for zero_rule in ("PG002", "PG003", "PG004", "PG005", "PG007", "PG008", "PG009", "PG010", "PG011", "EXEMPT_UNUSED"):
-            self.assertEqual(by_rule.get(zero_rule, 0), 0, f"Unexpected live {zero_rule} findings: {data['findings']}")
+        # Only assert non-crash, valid/used/non-broad exemptions, and 0 PG002 on p0; new-violation enforcement is in F1 two-tree diff!
+        self.assertEqual(by_rule.get("PG002", 0), 0, f"Unexpected live PG002 findings: {data['findings']}")
+        self.assertEqual(by_rule.get("EXEMPT_UNUSED", 0), 0, f"Unused exemptions in repo: {data['findings']}")
+        self.assertEqual(by_rule.get("EXEMPT_BROAD", 0), 0, f"Broad exemptions in repo: {data['findings']}")
+
+    def test_10_utf8_bom_python_and_ts_files_lint_cleanly(self) -> None:
+        """Extra 1: Python & TS files with UTF-8 BOM (\\xef\\xbb\\xbf) never crash with python_parse_failed in full scan or CI two-tree diff."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bom_py = "def read_ok(conn):\n    return conn.execute('SELECT id FROM core.stocks WHERE id = $1')\n"
+            bom_ts = "export const OK_SQL = `SELECT id FROM core.stocks WHERE id = $1`;\n"
+            _init_mini_repo(root, with_git=True)
+            (root / "ml-controller/services").mkdir(parents=True, exist_ok=True)
+            (root / "worker/src/lib").mkdir(parents=True, exist_ok=True)
+            (root / "ml-controller/services/bom_mod.py").write_bytes(b"\xef\xbb\xbf" + bom_py.encode("utf-8"))
+            (root / "worker/src/lib/bom_mod.ts").write_bytes(b"\xef\xbb\xbf" + bom_ts.encode("utf-8"))
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "add bom files"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+            # Modify BOM Python file with a harmless comment -> CI two-tree diff & _git_show_file must handle BOM cleanly!
+            (root / "ml-controller/services/bom_mod.py").write_bytes(
+                b"\xef\xbb\xbf" + ("# comment\n" + bom_py).encode("utf-8")
+            )
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "touch bom py"], check=True)
+
+            shown = lint._git_show_file(root, base_sha, "ml-controller/services/bom_mod.py")
+            self.assertIsNotNone(shown)
+            self.assertFalse(shown.startswith("\ufeff"), "BOM must be stripped by _git_show_file")
+            canon_set, _ = lint._extract_d1_canonical_set("\ufeff" + bom_py, "ml-controller/services/bom_mod.py")
+            self.assertIsInstance(canon_set, set)
+
+            rc, data, err = _run_main_json(["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"])
+            self.assertEqual(rc, 0, f"BOM file caused CI diff failure: err={err} data={data}")
+            self.assertEqual(data["new_blocking_count"], 0)
+
+    def test_11_pg006_extra3_fixes_and_ordered_aggregates(self) -> None:
+        """Extra 3 + priority suggestion: multi-col GROUP BY functional dep, LIMIT-1 CTE constant propagation, RANK/DENSE_RANK ties, and array_agg/string_agg ORDER BY."""
+        uk = {
+            "active8_oof_cohorts": [("cohort_id",)],
+            "active8_oof_date_eligibility": [("cohort_id", "date")],
+            "active8_oof_retention_ledger": [("cohort_id",)],
+            "screener_funnel_runs": [("run_id",)],
+            "screener_funnel_items": [("run_id", "stage", "symbol")],
+            "predictions": [("id",)],
+        }
+
+        # 1. oof_retention_policy.py multi-col GROUP BY where c.cohort_id is PK and rl is many-to-one on cohort_id -> 0 PG006!
+        oof_ok = """
+            SELECT c.cohort_id, c.status, COUNT(e.date) AS eligible_date_count,
+                   rl.archive_verified_at, rl.archive_checksum
+            FROM research.active8_oof_cohorts c
+            LEFT JOIN research.active8_oof_date_eligibility e ON e.cohort_id = c.cohort_id
+            LEFT JOIN research.active8_oof_retention_ledger rl ON rl.cohort_id = c.cohort_id
+            GROUP BY c.cohort_id, c.status, rl.archive_verified_at, rl.archive_checksum
+            ORDER BY c.cohort_id ASC
+        """
+        self.assertEqual(lint.check_pg006_order_by(oof_ok, uk), [])
+        # Negative: if 1-to-many column `e.date` IS in GROUP BY, `ORDER BY c.cohort_id` lacks `date` -> MUST STILL CATCH!
+        oof_bad = """
+            SELECT c.cohort_id, e.date
+            FROM research.active8_oof_cohorts c
+            LEFT JOIN research.active8_oof_date_eligibility e ON e.cohort_id = c.cohort_id
+            GROUP BY c.cohort_id, e.date
+            ORDER BY c.cohort_id ASC
+        """
+        self.assertTrue(lint.check_pg006_order_by(oof_bad, uk))
+
+        # 2. PREVIOUS_CANONICAL_L15_SLATE_PG_SQL (LIMIT 1 CTE `previous_run` makes p.date & p.run_id constant) -> 0 PG006!
+        prev_ok = """
+            WITH previous_run AS (
+              SELECT date, run_id
+              FROM ops.screener_funnel_runs
+              WHERE date < $1 AND status = 'completed'
+              ORDER BY date DESC, run_id DESC
+              LIMIT 1
+            )
+            SELECT p.date, p.run_id, i.symbol, COUNT(*) AS cnt
+            FROM previous_run p
+            JOIN ops.screener_funnel_items i ON i.run_id = p.run_id
+            WHERE i.stage = 'L15'
+            GROUP BY p.date, p.run_id, i.symbol
+            ORDER BY i.symbol ASC
+        """
+        self.assertEqual(lint.check_pg006_order_by(prev_ok, uk), [])
+        # Negative: dropping `i.symbol` from ORDER BY -> MUST STILL CATCH!
+        prev_bad = prev_ok.replace("ORDER BY i.symbol ASC", "ORDER BY cnt DESC")
+        self.assertTrue(lint.check_pg006_order_by(prev_bad, uk))
+
+        # 3. RANK() / DENSE_RANK() ties receive identical ranks (deterministic!) -> 0 PG006!
+        rank_ok = """
+            SELECT id, RANK() OVER (PARTITION BY symbol ORDER BY score DESC) AS rk,
+                   DENSE_RANK() OVER (PARTITION BY symbol ORDER BY score DESC) AS drk
+            FROM learning.predictions
+        """
+        self.assertEqual(lint.check_pg006_order_by(rank_ok, uk), [])
+        # ROW_NUMBER() without unique tie-breaker MUST STILL CATCH!
+        rn_bad = "SELECT id, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY score DESC) AS rn FROM learning.predictions"
+        self.assertTrue(lint.check_pg006_order_by(rn_bad, uk))
+
+        # 4. Priority suggestion: array_agg(... ORDER BY ...) / string_agg(... ORDER BY ...) without unique tie-breaker -> CAUGHT!
+        agg_bad_1 = "SELECT (array_agg(score ORDER BY date DESC))[1] FROM learning.predictions"
+        self.assertTrue(lint.check_pg006_order_by(agg_bad_1, uk))
+        agg_ok_1 = "SELECT (array_agg(score ORDER BY date DESC, id DESC))[1] FROM learning.predictions"
+        self.assertEqual(lint.check_pg006_order_by(agg_ok_1, uk), [])
+
+        agg_bad_2 = "SELECT string_agg(symbol, ',' ORDER BY date DESC) FROM learning.predictions"
+        self.assertTrue(lint.check_pg006_order_by(agg_bad_2, uk))
+        agg_ok_2 = "SELECT string_agg(symbol, ',' ORDER BY date DESC, id ASC) FROM learning.predictions"
+        self.assertEqual(lint.check_pg006_order_by(agg_ok_2, uk), [])
+        agg_ok_distinct = "SELECT string_agg(DISTINCT symbol, ',' ORDER BY symbol ASC) FROM learning.predictions"
+        self.assertEqual(lint.check_pg006_order_by(agg_ok_distinct, uk), [])
 
 
 if __name__ == "__main__":

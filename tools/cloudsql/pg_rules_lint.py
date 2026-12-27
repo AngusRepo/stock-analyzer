@@ -57,12 +57,17 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import Counter
+import hashlib
 import importlib.util
 import json
+import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -90,6 +95,7 @@ ALL_RULE_IDS: tuple[str, ...] = (
 
 DEFAULT_EXEMPT_PATH = Path(__file__).resolve().parent / "pg_rules_exempt.json"
 EXEMPT_SCHEMA_VERSION = "stockvision-pg-rules-exempt-v1"
+EXEMPT_MIN_REASON_LEN = 20
 
 # ---- SQL comment / literal masking helpers ----
 
@@ -337,11 +343,12 @@ class ExemptionEntry:
 
 
 class ExemptionRegistry:
-    """Strict fail-closed per-statement exemption registry with unused-entry tracking."""
+    """Strict fail-closed per-statement exemption registry with unused & broad-match tracking."""
 
     def __init__(self, entries: list[ExemptionEntry]) -> None:
         self.entries = list(entries)
         self.used_indices: set[int] = set()
+        self.matched_stmts_by_index: dict[int, set[str]] = {}
         self._by_stmt_key: dict[tuple[str, str], ExemptionEntry] = {}
         self._by_file_rule: dict[tuple[str, str], list[ExemptionEntry]] = {}
         for e in self.entries:
@@ -359,15 +366,18 @@ class ExemptionRegistry:
         sql_text: str | None = None,
         extra_match_texts: Iterable[str] = (),
     ) -> ExemptionEntry | None:
+        stmt_id = f"{file or ''}|{statement_key or inv._normalize_sql_whitespace(sql_text or '')}"
         if statement_key:
             hit = self._by_stmt_key.get((rule, statement_key))
             if hit is not None:
                 self.used_indices.add(hit.index)
+                self.matched_stmts_by_index.setdefault(hit.index, set()).add(stmt_id)
                 return hit
         if file:
             candidates = self._by_file_rule.get((rule, file), ())
             if candidates:
-                haystacks = []
+                # Match ONLY against actual SQL text (NEVER function names or statement_key strings!)
+                haystacks: list[str] = []
                 if sql_text:
                     haystacks.append(sql_text)
                     haystacks.append(inv._normalize_sql_whitespace(sql_text))
@@ -380,6 +390,7 @@ class ExemptionRegistry:
                     norm_needle = inv._normalize_sql_whitespace(needle)
                     if any((needle in h) or (norm_needle and norm_needle in h) for h in haystacks):
                         self.used_indices.add(entry.index)
+                        self.matched_stmts_by_index.setdefault(entry.index, set()).add(stmt_id)
                         return entry
         return None
 
@@ -400,12 +411,127 @@ class ExemptionRegistry:
             out.append(e)
         return out
 
+    def broad_entries(self) -> list[tuple[ExemptionEntry, int]]:
+        """Return any `(file, sql_contains)` entry that matched >= 2 distinct statements at runtime."""
+        out: list[tuple[ExemptionEntry, int]] = []
+        for e in self.entries:
+            if e.statement_key is not None:
+                continue
+            matched = self.matched_stmts_by_index.get(e.index, set())
+            if len(matched) >= 2:
+                out.append((e, len(matched)))
+        return out
+
     def __len__(self) -> int:
         return len(self.entries)
 
 
-def load_exemptions(path: Path | None = None) -> ExemptionRegistry:
-    """Load per-statement exemptions; reject wildcards, whole-file exemptions, and duplicates fail-closed."""
+def _extract_file_sql_statements(repo_root: Path, rel_file: str) -> list[str]:
+    """Extract all SQL statements (expanded, BOM-stripped) from `repo_root / rel_file` for exact-1 exemption validation."""
+    fpath = repo_root / rel_file
+    txt = fpath.read_text(encoding="utf-8-sig").lstrip("\ufeff")
+    if fpath.suffix == ".sql":
+        return [s.strip() for s in txt.split(";") if len(inv._normalize_sql_whitespace(s)) >= 12]
+    extracted = (
+        inv._extract_python_sql_literals(txt, rel_file)
+        if fpath.suffix == ".py"
+        else inv._extract_ts_sql_literals(txt, rel_file)
+    )
+    stmts: list[str] = []
+    seen_norms: set[str] = set()
+    for _fn_name, raw_sql in extracted:
+        expanded = _expand_ts_const_fragments(txt, raw_sql) if fpath.suffix != ".py" else raw_sql
+        norm = inv._normalize_sql_whitespace(expanded)
+        if len(norm) < 12:
+            continue
+        stmts.append(expanded)
+        seen_norms.add(norm)
+
+    # Also collect standalone PG advisory lock / runtime DDL/PRAGMA string literals skipped by inv._looks_like_sql
+    raw_lits: list[str] = []
+    if fpath.suffix == ".py":
+        try:
+            tree = ast.parse(txt)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) >= 12:
+                    raw_lits.append(node.value)
+        except SyntaxError:
+            pass
+    else:
+        for _s, _e, content in _extract_ts_string_spans(txt):
+            if len(content) >= 12:
+                raw_lits.append(content)
+    for lit in raw_lits:
+        norm_lit = inv._normalize_sql_whitespace(lit)
+        if norm_lit in seen_norms:
+            continue
+        if re.search(r"\bSELECT\s+pg_advisory_xact_lock\s*\(", lit, re.IGNORECASE) or re.match(
+            r"^(?:CREATE\s+(?:TEMP\s+|TEMPORARY\s+|UNIQUE\s+)?(?:TABLE|INDEX|TRIGGER|VIEW)\b"
+            r"|ALTER\s+(?:TABLE|INDEX|TRIGGER|VIEW)\b"
+            r"|PRAGMA\s+[a-zA-Z_][a-zA-Z0-9_]*"
+            r"|SELECT\b[\s\S]*\bpragma_[a-zA-Z_][a-zA-Z0-9_]*)",
+            norm_lit,
+            re.IGNORECASE,
+        ):
+            stmts.append(lit)
+            seen_norms.add(norm_lit)
+    return stmts
+
+
+def _resolve_file_inventory_sql_map(
+    repo_root: Path,
+    rel_file: str,
+    tables_by_domain: dict[str, set[str]],
+    domains_by_table: dict[str, list[str]],
+) -> dict[str, str]:
+    """Map exact `inventory_all_sql.py` `statement_key` -> real SQL text for `repo_root / rel_file`."""
+    fpath = repo_root / rel_file
+    if not fpath.is_file():
+        return {}
+    txt = fpath.read_text(encoding="utf-8-sig").lstrip("\ufeff")
+    extracted = (
+        inv._extract_python_sql_literals(txt, rel_file)
+        if fpath.suffix == ".py"
+        else inv._extract_ts_sql_literals(txt, rel_file)
+    )
+    occ_counter: Counter[tuple[str, str, str, str]] = Counter()
+    sk_to_sql: dict[str, str] = {}
+    for fn_name, raw_sql in extracted:
+        if inv._is_pg_native_sql(raw_sql):
+            continue
+        norm_sql = inv._normalize_sql_whitespace(raw_sql)
+        if len(norm_sql) < 12:
+            continue
+        direction, verb = inv._determine_direction_and_verb(norm_sql)
+        domain, _doms, _tables, _dyn = inv._extract_tables_and_domains(
+            rel_file, norm_sql, tables_by_domain, domains_by_table
+        )
+        if domain == "non_domain_allowlisted":
+            continue
+        sig_base = (rel_file, fn_name, direction, norm_sql)
+        occ_idx = occ_counter[sig_base]
+        occ_counter[sig_base] += 1
+        digest = hashlib.sha256(
+            f"{rel_file}|{fn_name}|{direction}|{verb}|{norm_sql}|{occ_idx}".encode("utf-8")
+        ).hexdigest()[:16]
+        stmt_key = f"{domain}:{direction}:{digest}"
+        if stmt_key not in sk_to_sql:
+            expanded = _expand_ts_const_fragments(txt, raw_sql) if fpath.suffix != ".py" else raw_sql
+            sk_to_sql[stmt_key] = expanded
+    return sk_to_sql
+
+
+def load_exemptions(path: Path | None = None, *, repo_root: Path | None = None) -> ExemptionRegistry:
+    """Load per-statement exemptions fail-closed.
+
+    Rejects:
+      - Wildcards (`*`, `?`, `[`, `]`) and whole-file exemptions
+      - Short/empty `reason` (< 20 chars)
+      - Duplicate keys
+      - Non-existent `file` (when `repo_root` is provided)
+      - `(file, sql_contains)` that matches 0 or >= 2 SQL statements in `file`
+        (prevents broad substrings like `"SELECT"` / `"ORDER BY"` and function-name matches!)
+    """
     target = path or DEFAULT_EXEMPT_PATH
     if not target.exists():
         return ExemptionRegistry([])
@@ -414,6 +540,7 @@ def load_exemptions(path: Path | None = None) -> ExemptionRegistry:
         raise ValueError(f"Unexpected exemption schema_version: {doc.get('schema_version')!r}")
     entries: list[ExemptionEntry] = []
     seen_keys: set[tuple[str, str, str]] = set()
+    file_stmts_cache: dict[str, list[str]] = {}
     for idx, raw in enumerate(doc.get("exemptions") or []):
         if not isinstance(raw, dict):
             raise ValueError(f"Exemption #{idx} must be an object: {raw!r}")
@@ -425,8 +552,11 @@ def load_exemptions(path: Path | None = None) -> ExemptionRegistry:
 
         if rule not in ALL_RULE_IDS:
             raise ValueError(f"Exemption #{idx} invalid rule {rule!r} (allowed: {ALL_RULE_IDS})")
-        if not reason:
-            raise ValueError(f"Exemption #{idx} missing non-empty `reason`: {raw!r}")
+        if len(reason) < EXEMPT_MIN_REASON_LEN:
+            raise ValueError(
+                f"Exemption #{idx} `reason` must be >= {EXEMPT_MIN_REASON_LEN} characters "
+                f"(got {len(reason)}): {reason!r}"
+            )
 
         if sk is not None:
             if _WILDCARD_CHARS_RE.search(sk) or not _VALID_STMT_KEY_RE.match(sk):
@@ -445,6 +575,26 @@ def load_exemptions(path: Path | None = None) -> ExemptionRegistry:
                     f"Exemption #{idx} whole-file exemption forbidden: must provide concrete "
                     f"`sql_contains` (>= 6 chars, no wildcards) alongside `file`: {raw!r}"
                 )
+            if repo_root is not None:
+                abs_file = repo_root / file_path
+                if not abs_file.is_file():
+                    raise ValueError(
+                        f"Exemption #{idx} references non-existent file `{file_path}` under {repo_root}"
+                    )
+                if file_path not in file_stmts_cache:
+                    file_stmts_cache[file_path] = _extract_file_sql_statements(repo_root, file_path)
+                norm_needle = inv._normalize_sql_whitespace(sql_contains)
+                match_count = sum(
+                    1
+                    for s in file_stmts_cache[file_path]
+                    if (sql_contains in s) or (norm_needle and norm_needle in inv._normalize_sql_whitespace(s))
+                )
+                if match_count != 1:
+                    raise ValueError(
+                        f"Exemption #{idx} `(file={file_path!r}, sql_contains={sql_contains!r})` matched "
+                        f"{match_count} SQL statement(s); MUST match EXACTLY 1 SQL statement "
+                        "(function names and broad substrings like SELECT/ORDER BY are forbidden)."
+                    )
             dedup_key = (rule, file_path, sql_contains)
         else:
             raise ValueError(
@@ -899,7 +1049,7 @@ def detect_caller_uses_last_row_id(
     fpath = repo_root / rel_path
     if not fpath.is_file():
         return False
-    txt = fpath.read_text(encoding="utf-8-sig")
+    txt = fpath.read_text(encoding="utf-8-sig").lstrip("\ufeff")
     if not _LAST_ROW_ID_RE.search(txt):
         return False
 
@@ -1002,7 +1152,7 @@ _SQL_TOP_CLAUSE_KEYWORDS = frozenset(
     {"SELECT", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"}
 )
 _WINDOW_ORDER_SENSITIVE_FNS = frozenset(
-    {"ROW_NUMBER", "RANK", "DENSE_RANK", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LAG", "LEAD"}
+    {"ROW_NUMBER", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LAG", "LEAD"}
 )
 _AGG_FN_RE = re.compile(r"\b(?:COUNT|SUM|AVG|MIN|MAX|BOOL_AND|BOOL_OR|STRING_AGG|ARRAY_AGG|JSONB?_AGG)\s*\(", re.IGNORECASE)
 
@@ -1799,6 +1949,24 @@ def _analyze_select_block_pg006(
                                         uk.append(pcols)
                         augmented_tables.append((da, da, uk))
 
+    # Any FROM/JOIN table/CTE guaranteed <= 1 row (`() in uk`, e.g. a `LIMIT 1` CTE or scalar aggregate)
+    # fixes all of its projected/referenced columns (`alias.col`) to constants across the entire result set!
+    all_query_text = " ".join(p for p in (select_part, from_part, where_part, group_by_part, order_by_part) if p)
+    for tname, alias, uk in augmented_tables:
+        if () not in uk:
+            continue
+        eff_alias = alias or tname
+        for cm in re.finditer(
+            rf'\b{re.escape(eff_alias)}\.(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_]*))',
+            all_query_text,
+            re.IGNORECASE,
+        ):
+            col = (cm.group(1) or cm.group(2) or "").lower()
+            if col and col not in _EXPR_SKIP_KEYWORDS:
+                where_eq_cols.add(col)
+                where_eq_cols.add(f"{eff_alias}.{col}")
+                where_eq_by_alias.setdefault(eff_alias, set()).add(col)
+
     input_ukeys = _combine_relation_unique_keys(
         augmented_tables, join_eqs, where_eq_cols, where_eq_by_alias, anti_joins=anti_joins
     )
@@ -1825,9 +1993,10 @@ def _analyze_select_block_pg006(
     is_single_row_agg = has_plain_agg and not group_by_part
 
     # ---- Check A: Window functions `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)` ----
+    # Note: RANK() / DENSE_RANK() assign identical ranks to ties and are deterministic!
     rn_partitions_out: dict[str, tuple[str, ...]] = {}
     win_pat = re.compile(
-        r"\b(ROW_NUMBER|RANK|DENSE_RANK|FIRST_VALUE|LAST_VALUE|NTH_VALUE|LAG|LEAD)\s*\(",
+        r"\b(ROW_NUMBER|FIRST_VALUE|LAST_VALUE|NTH_VALUE|LAG|LEAD)\s*\(",
         re.IGNORECASE,
     )
     for fn_name, m_start, o_idx, c_idx, _args in _iter_function_calls(select_part, win_pat):
@@ -1919,6 +2088,51 @@ def _analyze_select_block_pg006(
                         f"lacks unique tie-breaker (table unique keys: {input_ukeys})"
                     )
 
+    # ---- Check A2: Ordered-argument aggregates (`array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)`) ----
+    if has_known_source:
+        group_by_cols_for_agg: set[str] = set()
+        if group_by_part:
+            for gi in _split_top_level_csv(group_by_part):
+                group_by_cols_for_agg.update(_extract_col_refs_from_expr(gi))
+        ord_agg_pat = re.compile(r"\b(ARRAY_AGG|STRING_AGG|JSON_AGG|JSONB_AGG)\s*\(", re.IGNORECASE)
+        for fn_name, _ms, o_idx, c_idx, _args in _iter_function_calls(select_part, ord_agg_pat):
+            inner_raw = select_part[o_idx + 1 : c_idx]
+            inner_masked = sel_masked[o_idx + 1 : c_idx]
+            akws = _iter_top_level_keywords(inner_masked)
+            ao_span: tuple[int, int] | None = None
+            ai = 0
+            while ai < len(akws):
+                k, s, e = akws[ai]
+                if k == "ORDER" and ai + 1 < len(akws) and akws[ai + 1][0] == "BY":
+                    ao_span = (s, akws[ai + 1][2])
+                    break
+                ai += 1
+            if ao_span is None:
+                continue
+            val_raw = inner_raw[: ao_span[0]].strip()
+            ao_raw = inner_raw[ao_span[1] :].strip()
+            ao_disp, ao_cols = _parse_order_by_expr_list(ao_raw)
+            m_dist = re.match(r"^DISTINCT\s+([\s\S]+)$", val_raw, re.IGNORECASE)
+            if m_dist:
+                dist_args = _split_top_level_csv(m_dist.group(1))
+                if dist_args:
+                    dist_cols = {c for c in _extract_col_refs_from_expr(dist_args[0]) if "." not in c}
+                    if dist_cols and dist_cols.issubset(ao_cols):
+                        continue
+            eff_fixed = _expand_equiv(where_eq_cols | group_by_cols_for_agg)
+            eff_order = _expand_equiv(ao_cols)
+            covered = False
+            for k in input_ukeys:
+                remaining = [c for c in k if c not in eff_fixed]
+                if all(c in eff_order for c in remaining):
+                    covered = True
+                    break
+            if not covered:
+                violations.append(
+                    f"{context_label} {fn_name.upper()}(... ORDER BY {ao_disp}) "
+                    f"lacks unique tie-breaker (table unique keys: {input_ukeys})"
+                )
+
     # ---- Compute output unique keys for this SELECT block ----
     output_ukeys: list[tuple[str, ...]] = []
     src_to_alias = {src: al for al, src in alias_to_src.items()}
@@ -1940,6 +2154,29 @@ def _analyze_select_block_pg006(
                 if k and all(c in g_set or c in where_eq_cols for c in k):
                     if k not in output_ukeys:
                         output_ukeys.append(k)
+            # Multi-table JOIN + GROUP BY functional dependency:
+            # When EVERY GROUP BY expression is a qualified column belonging to a subset of joined tables
+            # (excluding 1-to-many aggregated tables whose columns are NOT in GROUP BY), any unique key of
+            # those GROUP BY tables covered by `g_set | where_eq_cols` functionally determines ALL GROUP BY cols!
+            gb_aliases: set[str] = set()
+            all_gb_qualified = bool(g_items)
+            for gi in g_items:
+                qrefs = [r for r in _extract_col_refs_from_expr(gi) if "." in r]
+                if len(qrefs) == 1:
+                    gb_aliases.add(qrefs[0].split(".", 1)[0])
+                else:
+                    all_gb_qualified = False
+                    break
+            if all_gb_qualified and gb_aliases and len(augmented_tables) >= 2:
+                gb_tables = [t for t in augmented_tables if (t[1] or t[0]) in gb_aliases]
+                if gb_tables and len(gb_tables) < len(augmented_tables):
+                    gb_ukeys = _combine_relation_unique_keys(
+                        gb_tables, join_eqs, where_eq_cols, where_eq_by_alias, anti_joins=anti_joins
+                    )
+                    for k in gb_ukeys:
+                        if k and all(c in g_set or c in where_eq_cols for c in k):
+                            if k not in output_ukeys:
+                                output_ukeys.append(k)
             aliased_g = tuple(src_to_alias.get(c, c) for c in g_tuple)
             if aliased_g not in output_ukeys:
                 output_ukeys.append(aliased_g)
@@ -2270,6 +2507,7 @@ def lint_write_locks_symmetry(
     # 1. Load all write statements from `all_sql_inventory.json`
     inv_path = repo_root / "scripts" / "cloudsql" / "all_sql_inventory.json"
     inv_seen_file_table_lock: set[tuple[str, str, str]] = set()
+    file_sql_maps_cache: dict[str, dict[str, str]] = {}
     if inv_path.is_file():
         inv_doc = json.loads(inv_path.read_text(encoding="utf-8-sig"))
         for st in inv_doc.get("statements") or []:
@@ -2291,6 +2529,11 @@ def lint_write_locks_symmetry(
             if fam is not None and bool(st.get("dynamic")) and len(st_tables) >= 4:
                 continue
             snippets = lock_rule_snippets_by_file_lock.get((rel_file, lock_raw), [])
+            # Resolve actual SQL text for this inventory statement from source file (so `(file, sql_contains)`
+            # exemptions match ONLY real SQL text, never function names!)
+            if rel_file and rel_file not in file_sql_maps_cache:
+                file_sql_maps_cache[rel_file] = _resolve_file_inventory_sql_map(repo_root, rel_file, _tbd, dbt)
+            real_sql = file_sql_maps_cache.get(rel_file, {}).get(sk, "")
             # Narrow to directly WRITTEN target table(s) when a matching sql_write_locks snippet
             # explicitly names `INSERT INTO <t>` / `UPDATE <t>` / `DELETE FROM <t>` (so a read-only
             # `SELECT ... FROM predictions` inside `INSERT INTO prediction_cold_stats_v1` does not
@@ -2312,6 +2555,8 @@ def lint_write_locks_symmetry(
                     target_tbls = written_from_snip
             for tbl in target_tbls:
                 inv_seen_file_table_lock.add((rel_file, tbl, lock_raw))
+                sql_for_match = real_sql or (snippets[0] if snippets else "")
+                extra_sql_snips = [s for s in snippets if s and not real_sql]
                 by_table.setdefault(tbl, []).append(
                     {
                         "table": tbl,
@@ -2320,8 +2565,8 @@ def lint_write_locks_symmetry(
                         "statement_key": sk,
                         "lock_raw": lock_raw,
                         "lock_family": fam,
-                        "sql_contains": snippets[0] if snippets else "",
-                        "extra_snippets": list(snippets) + [fn, sk],
+                        "sql_contains": sql_for_match,
+                        "extra_snippets": extra_sql_snips,
                         "source": "inventory",
                     }
                 )
@@ -2488,17 +2733,17 @@ def _git_show_file(repo_root: Path, ref: str, rel_path: str) -> str | None:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "show", f"{ref}:{rel_path}"],
             capture_output=True,
-            text=True,
             check=False,
         )
         if proc.returncode != 0:
             return None
-        return proc.stdout
+        return proc.stdout.decode("utf-8-sig", errors="replace").lstrip("\ufeff")
     except OSError:
         return None
 
 
 def _extract_d1_canonical_set(txt: str, rel_path: str) -> tuple[set[str], str]:
+    txt = txt.lstrip("\ufeff")
     extracted = (
         inv._extract_python_sql_literals(txt, rel_path)
         if rel_path.endswith(".py")
@@ -2709,7 +2954,7 @@ def lint_d1_main_drift(
             statement_key=spec.statement_key,
             file=spec.file,
             sql_text=spec.d1_sql,
-            extra_match_texts=[spec.pg_sql, spec.case_key],
+            extra_match_texts=[spec.pg_sql],
         ):
             continue
         norm_d1 = inv._normalize_sql_whitespace(spec.d1_sql)
@@ -2772,7 +3017,7 @@ def lint_sql_statement(
                 statement_key=statement_key,
                 file=rel_path,
                 sql_text=sql,
-                extra_match_texts=[norm, function],
+                extra_match_texts=[norm],
             )
             is not None
         )
@@ -2989,7 +3234,7 @@ def lint_dual_sql_pair(
             statement_key=statement_key,
             file=rel_path,
             sql_text=pg_sql,
-            extra_match_texts=[norm_pg, d1_sql, function],
+            extra_match_texts=[norm_pg, d1_sql],
         ):
             return
         raw.append(
@@ -3235,7 +3480,7 @@ def lint_file(
 ) -> list[LintFinding]:
     ex = exemptions or ExemptionRegistry([])
     rel = path.relative_to(repo_root).as_posix()
-    txt = path.read_text(encoding="utf-8-sig")
+    txt = path.read_text(encoding="utf-8-sig").lstrip("\ufeff")
     extracted = (
         inv._extract_python_sql_literals(txt, rel)
         if path.suffix == ".py"
@@ -3247,6 +3492,8 @@ def lint_file(
     has_lock_timeout = bool(_PG_LOCK_TIMEOUT_RE.search(txt))
     # Also check if file calls a shared locked-transaction helper that enforces `SET LOCAL lock_timeout`
     uses_shared_lock_helper = bool(re.search(r"\broutedLockedExecute\b|\bwith_pg_advisory_lock\b", txt))
+    # Track already-seen normalized SQL solely so the raw-literal fallback loop below does not double-report DDL.
+    # Distinct SQL occurrences in `extracted` are intentionally preserved so multiset CI diff catches a 2nd bad SQL!
     seen_stmt_fingerprints: set[tuple[str, str, str]] = set()
 
     for fn_name, raw_sql in extracted:
@@ -3260,8 +3507,6 @@ def lint_file(
             continue
         norm = inv._normalize_sql_whitespace(expanded)
         fp = (fn_name, "pg" if is_pg else "d1", norm)
-        if fp in seen_stmt_fingerprints:
-            continue
         seen_stmt_fingerprints.add(fp)
         findings.extend(
             lint_sql_statement(
@@ -3345,7 +3590,7 @@ def lint_file(
         # Emit per-statement (and allow per-statement exemption via file + sql_contains!)
         emitted_pg003 = False
         for fn_name, lock_sql in pg_lock_stmts:
-            if ex.match(rule="PG003", file=rel, sql_text=lock_sql, extra_match_texts=[fn_name]):
+            if ex.match(rule="PG003", file=rel, sql_text=lock_sql):
                 continue
             if not emitted_pg003:
                 norm_lk = inv._normalize_sql_whitespace(lock_sql)
@@ -3369,6 +3614,9 @@ def lint_file(
     return findings
 
 
+_LINT_EXCLUDED_PATH_RE = re.compile(r"^tools/cloudsql/")
+
+
 def iter_target_files(repo_root: Path, explicit_paths: Iterable[str] | None = None) -> list[Path]:
     if explicit_paths:
         out: list[Path] = []
@@ -3379,13 +3627,13 @@ def iter_target_files(repo_root: Path, explicit_paths: Iterable[str] | None = No
             if p.is_file():
                 if p.suffix in (".ts", ".tsx", ".js", ".mjs", ".py"):
                     rel = p.relative_to(repo_root).as_posix()
-                    if not inv.EXCLUDED_PATH_RE.search(rel):
+                    if not inv.EXCLUDED_PATH_RE.search(rel) and not _LINT_EXCLUDED_PATH_RE.search(rel):
                         out.append(p)
             elif p.is_dir():
                 for child in sorted(p.rglob("*")):
                     if child.is_file() and child.suffix in (".ts", ".tsx", ".js", ".mjs", ".py"):
                         rel = child.relative_to(repo_root).as_posix()
-                        if not inv.EXCLUDED_PATH_RE.search(rel):
+                        if not inv.EXCLUDED_PATH_RE.search(rel) and not _LINT_EXCLUDED_PATH_RE.search(rel):
                             out.append(child)
         return out
 
@@ -3398,7 +3646,7 @@ def iter_target_files(repo_root: Path, explicit_paths: Iterable[str] | None = No
             if not fpath.is_file() or fpath.suffix not in (".ts", ".tsx", ".js", ".mjs", ".py"):
                 continue
             rel = fpath.relative_to(repo_root).as_posix()
-            if inv.EXCLUDED_PATH_RE.search(rel):
+            if inv.EXCLUDED_PATH_RE.search(rel) or _LINT_EXCLUDED_PATH_RE.search(rel):
                 continue
             files.append(fpath)
     return files
@@ -3452,159 +3700,254 @@ def scan_repo(
     }
 
 
-# ---- CI Diff-Only Gate Mode (block NEW violations only, list existing) ----
+# ---- CI Diff-Only Gate Mode (Two-Tree Full-Scan Multiset Diff) ----
 
-def _git_changed_files(repo_root: Path, base_ref: str) -> list[str]:
+def _is_sql_relevant_path(rel_path: str) -> bool:
+    """Return True if `rel_path` can affect SQL lint rules, catalogs, schemas, locks, or exemptions."""
+    p = rel_path.replace("\\", "/").lstrip("./")
+    if not p:
+        return False
+    if p.endswith(".sql"):
+        return True
+    if p.startswith(("tools/cloudsql/", "scripts/cloudsql/", "worker/domain-schemas/", "worker/migrations/")):
+        return True
+    if (
+        any(p.startswith(sr.rstrip("/") + "/") for sr in inv.SCAN_ROOTS)
+        and Path(p).suffix in (".ts", ".tsx", ".js", ".mjs", ".py")
+        and not inv.EXCLUDED_PATH_RE.search(p)
+    ):
+        return True
+    return False
+
+
+def _git_changed_files(repo_root: Path, base_ref: str, *, include_deleted: bool = False) -> list[str]:
+    filt = "ACDMR" if include_deleted else "ACMR"
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-only", "--diff-filter=ACMR", base_ref, "HEAD"],
+        ["git", "-C", str(repo_root), "diff", "--name-only", f"--diff-filter={filt}", base_ref],
         capture_output=True,
         text=True,
         check=True,
     )
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    changed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    # Also include untracked working-tree files (for local dev / uncommitted tests)
+    untracked = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if untracked.returncode == 0:
+        for line in untracked.stdout.splitlines():
+            if line.strip():
+                changed.add(line.strip())
+    return sorted(changed)
+
+
+def _finding_multiset_key(f: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """Multiset key per Claude CR F1: (rule, file, statement_key, message, sql_prefix)."""
+    return (
+        str(f.get("rule") or ""),
+        str(f.get("file") or ""),
+        str(f.get("statement_key") or ""),
+        str(f.get("message") or ""),
+        str(f.get("sql_preview") or "")[:80],
+    )
+
+
+def _finding_dict_stable_id(f: dict[str, Any]) -> str:
+    key_part = f.get("statement_key") or f"{f.get('function')}:{f.get('column') or '-'}"
+    return f"pg-rules-lint:{f.get('rule')}:{f.get('file')}:{key_part}"
 
 
 def run_ci_diff_gate(
     repo_root: Path,
     *,
     base_ref: str,
-    exemptions: ExemptionRegistry,
+    exempt_path: Path,
     main_ref: str | None = None,
 ) -> dict[str, Any]:
-    """Block ONLY new PG/SQL violations introduced vs `base_ref`; list pre-existing watchlist items."""
-    changed = _git_changed_files(repo_root, base_ref)
-    changed_set = set(changed)
-    tbd, dbt = inv.load_all_domain_tables(repo_root)
-    uk_map = load_schema_unique_keys(repo_root)
-    tracked_ddl_triples, _ = _load_inventory_tracked_ddl(repo_root)
+    """Two-tree full-scan multiset diff vs `base_ref`: block ONLY strictly added blocking findings.
 
-    # 1. Scan changed production files on HEAD vs base_ref
+    - Skips the two-tree scan if 0 SQL-relevant files changed vs `base_ref` (SA addendum).
+    - Checks out `base_ref` into a temporary detached `git worktree` (always cleaned up in `finally`),
+      symlinks `worker/node_modules` into the base worktree when present, and runs THIS script in
+      two parallel subprocesses doing the exact same full scan (`--dialect all --catalog all --check-locks`
+      + optional `--check-main-drift`) on base and head.
+    - Fails closed if either subprocess exits non-zero or emits invalid JSON.
+    - Enforces `--check-unused-exemptions` and `EXEMPT_BROAD` on head.
+    """
+    changed = _git_changed_files(repo_root, base_ref, include_deleted=True)
+    sql_changed = [rel for rel in changed if _is_sql_relevant_path(rel)]
     prod_changed = [
         rel
         for rel in changed
         if any(rel.startswith(sr.rstrip("/") + "/") for sr in inv.SCAN_ROOTS)
         and Path(rel).suffix in (".ts", ".tsx", ".js", ".mjs", ".py")
         and not inv.EXCLUDED_PATH_RE.search(rel)
-        and (repo_root / rel).is_file()
     ]
 
-    head_findings: list[LintFinding] = []
-    base_finding_sigs: set[tuple[str, str, str, str | None]] = set()
+    if not sql_changed:
+        return {
+            "schema_version": "stockvision-pg-rules-ci-diff-v2",
+            "base_ref": base_ref,
+            "changed_files": len(changed),
+            "sql_changed_files": 0,
+            "prod_changed_files": len(prod_changed),
+            "skipped_non_sql": True,
+            "base_findings_count": 0,
+            "head_findings_count": 0,
+            "new_blocking_count": 0,
+            "pre_existing_watchlist_count": 0,
+            "new_blocking": [],
+            "new_blocking_ids": [],
+            "pre_existing_watchlist": [],
+        }
 
-    for rel in prod_changed:
-        head_findings.extend(
-            lint_file(
-                repo_root / rel,
-                repo_root,
-                tables_by_domain=tbd,
-                domains_by_table=dbt,
-                dialect_filter="all",
-                exemptions=exemptions,
-                schema_unique_keys=uk_map,
-                tracked_ddl_triples=tracked_ddl_triples,
-                check_pg_standalone_rules=False,
-            )
+    script_path = str(Path(__file__).resolve())
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pg_lint_base_wt_"))
+    base_wt = tmp_dir / "wt"
+    worker_nm_link = base_wt / "worker" / "node_modules"
+    wt_created = False
+    try:
+        wt_add = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(base_wt), base_ref],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        base_txt = _git_show_file(repo_root, base_ref, rel)
-        if base_txt is not None:
-            # Lint the base version in-memory via a temp extraction
-            base_extracted = (
-                inv._extract_python_sql_literals(base_txt, rel)
-                if rel.endswith(".py")
-                else inv._extract_ts_sql_literals(base_txt, rel)
+        if wt_add.returncode != 0:
+            raise RuntimeError(
+                f"Failed to create temporary git worktree at {base_ref!r}: {wt_add.stderr.strip()}"
             )
-            for fn_name, raw_sql in base_extracted:
-                exp = _expand_ts_const_fragments(base_txt, raw_sql) if not rel.endswith(".py") else raw_sql
-                for bf in lint_sql_statement(
-                    sql=exp,
-                    rel_path=rel,
-                    function=fn_name,
-                    tables_by_domain=tbd,
-                    domains_by_table=dbt,
-                    exemptions=ExemptionRegistry([]),
-                    tracked_ddl_triples=tracked_ddl_triples,
-                ):
-                    base_finding_sigs.add((bf.rule, bf.file, bf.function, bf.column))
+        wt_created = True
 
-    # 2. Run catalog rules for any catalog changed OR referencing a changed production file
-    all_cats = discover_catalog_modules(repo_root)
-    cat_specs_to_check: list[CatalogDualSql] = []
-    for _stem, cat_path in all_cats.items():
-        cat_rel = cat_path.relative_to(repo_root).as_posix()
-        cat_changed = cat_rel in changed_set
-        specs = load_catalog_specs(repo_root, cat_path)
-        for sp in specs:
-            if cat_changed or sp.file in changed_set:
-                cat_specs_to_check.append(sp)
+        # Symlink worker/node_modules into base worktree so tsx-backed catalogs work identically on base
+        head_worker_nm = repo_root / "worker" / "node_modules"
+        if head_worker_nm.exists() and (base_wt / "worker").is_dir() and not worker_nm_link.exists():
+            os.symlink(str(head_worker_nm.resolve()), str(worker_nm_link))
 
-    for sp in cat_specs_to_check:
-        head_findings.extend(
-            lint_dual_sql_pair(
-                statement_key=sp.statement_key,
-                d1_sql=sp.d1_sql,
-                pg_sql=sp.pg_sql,
-                rel_path=sp.file,
-                function=sp.function,
-                tables_by_domain=tbd,
-                domains_by_table=dbt,
-                repo_root=repo_root,
-                schema_unique_keys=uk_map,
-                exemptions=exemptions,
-                is_fragment=sp.is_fragment,
-            )
-        )
-
-    # 3. Check PG009 if sql_write_locks.json, all_sql_inventory.json, or any prod file changed
-    locks_changed = (
-        "scripts/cloudsql/sql_write_locks.json" in changed_set
-        or "scripts/cloudsql/all_sql_inventory.json" in changed_set
-        or bool(prod_changed)
-    )
-    if locks_changed:
-        scope_files = set(prod_changed) if prod_changed else None
-        head_findings.extend(
-            lint_write_locks_symmetry(
-                repo_root,
-                exemptions=exemptions,
-                target_files=scope_files,
-            )
-        )
-
-    # 4. Check PG011 main drift on checked catalogs if main_ref is resolvable
-    if cat_specs_to_check and main_ref:
-        head_findings.extend(
-            lint_d1_main_drift(
-                repo_root,
-                cat_specs_to_check,
-                main_ref=main_ref,
-                exemptions=exemptions,
-            )
-        )
-
-    # Split into blocking NEW violations vs non-blocking pre-existing / D1 watchlist
-    new_blocking: list[LintFinding] = []
-    pre_existing: list[LintFinding] = []
-    for f in head_findings:
-        sig = (f.rule, f.file, f.function, f.column)
-        if f.dialect == "d1" and f.severity == "warning":
-            pre_existing.append(f)
-        elif sig in base_finding_sigs:
-            pre_existing.append(f)
+        base_exempt_candidate = base_wt / "tools" / "cloudsql" / "pg_rules_exempt.json"
+        if base_exempt_candidate.is_file():
+            base_exempt_path = base_exempt_candidate
         else:
-            new_blocking.append(f)
+            base_exempt_path = tmp_dir / "empty_exempt.json"
+            base_exempt_path.write_text(
+                json.dumps({"schema_version": EXEMPT_SCHEMA_VERSION, "exemptions": []}),
+                encoding="utf-8",
+            )
 
-    return {
-        "schema_version": "stockvision-pg-rules-ci-diff-v1",
-        "base_ref": base_ref,
-        "changed_files": len(changed),
-        "prod_changed_files": len(prod_changed),
-        "catalog_pairs_checked": len(cat_specs_to_check),
-        "new_blocking_count": len(new_blocking),
-        "pre_existing_watchlist_count": len(pre_existing),
-        "new_blocking": [f.to_dict() for f in new_blocking],
-        "new_blocking_ids": sorted({f.stable_id() for f in new_blocking}),
-        "pre_existing_watchlist": [f.to_dict() for f in pre_existing],
-    }
+        base_cmd = [
+            sys.executable,
+            script_path,
+            "--repo-root",
+            str(base_wt),
+            "--dialect",
+            "all",
+            "--catalog",
+            "all",
+            "--check-locks",
+            "--allow-unused-exemptions",
+            "--exempt-file",
+            str(base_exempt_path),
+            "--json",
+        ]
+        head_cmd = [
+            sys.executable,
+            script_path,
+            "--repo-root",
+            str(repo_root),
+            "--dialect",
+            "all",
+            "--catalog",
+            "all",
+            "--check-locks",
+            "--check-unused-exemptions",
+            "--exempt-file",
+            str(exempt_path),
+            "--json",
+        ]
+        if main_ref:
+            base_cmd.extend(["--check-main-drift", "--main-ref", main_ref])
+            head_cmd.extend(["--check-main-drift", "--main-ref", main_ref])
+
+        # Run base and head full scans in parallel subprocesses
+        base_proc = subprocess.Popen(base_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        head_proc = subprocess.Popen(head_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        base_out, base_err = base_proc.communicate()
+        head_out, head_err = head_proc.communicate()
+
+        if base_proc.returncode != 0:
+            raise RuntimeError(
+                f"Base full-scan subprocess failed (rc={base_proc.returncode}) on {base_ref}: {base_err.strip() or base_out[:400]}"
+            )
+        if head_proc.returncode != 0:
+            raise RuntimeError(
+                f"Head full-scan subprocess failed (rc={head_proc.returncode}): {head_err.strip() or head_out[:400]}"
+            )
+
+        try:
+            base_report = json.loads(base_out)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Base full-scan emitted invalid JSON: {exc}; stderr={base_err[:300]}") from exc
+        try:
+            head_report = json.loads(head_out)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Head full-scan emitted invalid JSON: {exc}; stderr={head_err[:300]}") from exc
+
+        base_findings = list(base_report.get("findings") or [])
+        head_findings = list(head_report.get("findings") or [])
+
+        # Multiset diff: subtract exact base multiplicities from head findings!
+        remaining_base = Counter(_finding_multiset_key(f) for f in base_findings)
+        new_blocking: list[dict[str, Any]] = []
+        pre_existing: list[dict[str, Any]] = []
+        for f in head_findings:
+            k = _finding_multiset_key(f)
+            if remaining_base[k] > 0:
+                remaining_base[k] -= 1
+                pre_existing.append(f)
+                continue
+            is_blocking = (f.get("severity") == "error") or (
+                f.get("rule") in ("PG010", "EXEMPT_UNUSED", "EXEMPT_BROAD")
+            )
+            if is_blocking:
+                new_blocking.append(f)
+            else:
+                pre_existing.append(f)
+
+        return {
+            "schema_version": "stockvision-pg-rules-ci-diff-v2",
+            "base_ref": base_ref,
+            "changed_files": len(changed),
+            "sql_changed_files": len(sql_changed),
+            "prod_changed_files": len(prod_changed),
+            "skipped_non_sql": False,
+            "base_findings_count": len(base_findings),
+            "head_findings_count": len(head_findings),
+            "new_blocking_count": len(new_blocking),
+            "pre_existing_watchlist_count": len(pre_existing),
+            "new_blocking": new_blocking,
+            "new_blocking_ids": sorted({_finding_dict_stable_id(f) for f in new_blocking}),
+            "pre_existing_watchlist": pre_existing,
+        }
+    finally:
+        if worker_nm_link.is_symlink():
+            try:
+                worker_nm_link.unlink()
+            except OSError:
+                pass
+        if wt_created:
+            subprocess.run(
+                ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(base_wt)],
+                capture_output=True,
+                check=False,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_root), "worktree", "prune"],
+                capture_output=True,
+                check=False,
+            )
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _render_markdown(report: dict[str, Any]) -> str:
@@ -3656,6 +3999,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-main-drift", action="store_true", help="Run PG011 D1 SQL drift check vs --main-ref.")
     parser.add_argument("--main-ref", default="origin/main", help="Git ref for PG011 D1 drift comparison.")
     parser.add_argument("--ci-base-ref", default=None, help="CI diff-only mode: block only NEW violations vs this git ref; list existing.")
+    parser.add_argument("--has-sql-changes", action="store_true", help="With --ci-base-ref: exit 0 iff diff touches >= 1 SQL-relevant file, else exit 1.")
+    parser.add_argument("--validate-exemptions-only", action="store_true", help="Validate exemption registry fail-closed and exit.")
     parser.add_argument("--check-unused-exemptions", action="store_true", help="Fail if any exemption in active scope is unused/stale.")
     parser.add_argument("--allow-unused-exemptions", action="store_true", help="Do not fail on unused exemptions.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
@@ -3664,27 +4009,45 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
+
+    if args.has_sql_changes:
+        if not args.ci_base_ref:
+            print("ERROR: --has-sql-changes requires --ci-base-ref", file=sys.stderr)
+            return 2
+        changed = _git_changed_files(repo_root, args.ci_base_ref, include_deleted=True)
+        sql_changed = [rel for rel in changed if _is_sql_relevant_path(rel)]
+        return 0 if sql_changed else 1
+
     exempt_path = args.exempt_file if args.exempt_file is not None else (repo_root / "tools" / "cloudsql" / "pg_rules_exempt.json")
     try:
-        exemptions = load_exemptions(exempt_path)
+        exemptions = load_exemptions(exempt_path, repo_root=repo_root)
     except ValueError as exc:
         print(f"ERROR: invalid exemption registry ({exempt_path}): {exc}", file=sys.stderr)
         return 2
 
+    if args.validate_exemptions_only:
+        return 0
+
     # CI diff-only gate mode (stdout = stable failure IDs only, summary on stderr!)
     if args.ci_base_ref:
-        ci_report = run_ci_diff_gate(
-            repo_root,
-            base_ref=args.ci_base_ref,
-            exemptions=exemptions,
-            main_ref=args.main_ref if args.check_main_drift else None,
-        )
+        try:
+            ci_report = run_ci_diff_gate(
+                repo_root,
+                base_ref=args.ci_base_ref,
+                exempt_path=exempt_path,
+                main_ref=args.main_ref if args.check_main_drift else None,
+            )
+        except Exception as exc:
+            print(f"ERROR: pg_rules_lint CI diff gate failed: {exc}", file=sys.stderr)
+            print("pg-rules-lint:INFRA:ci-diff-gate-failed")
+            return 1
         if args.as_json:
             print(json.dumps(ci_report, indent=2, ensure_ascii=False))
         else:
             print(
                 f"pg_rules_lint CI diff: base={args.ci_base_ref} changed={ci_report['changed_files']} "
-                f"prod_changed={ci_report['prod_changed_files']} catalog_pairs={ci_report['catalog_pairs_checked']} "
+                f"sql_changed={ci_report['sql_changed_files']} skipped_non_sql={ci_report['skipped_non_sql']} "
+                f"base_findings={ci_report['base_findings_count']} head_findings={ci_report['head_findings_count']} "
                 f"new_blocking={ci_report['new_blocking_count']} pre_existing_watchlist={ci_report['pre_existing_watchlist_count']}",
                 file=sys.stderr,
             )
@@ -3801,22 +4164,44 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
 
+    # Check broad `(file, sql_contains)` exemptions that matched >= 2 distinct statements at runtime
+    for be, cnt in exemptions.broad_entries():
+        extra.append(
+            LintFinding(
+                rule="EXEMPT_BROAD",
+                severity="error",
+                file=be.file or str(exempt_path.name),
+                function="<pg_rules_exempt.json>",
+                dialect="pg",
+                domain="unknown",
+                tables=(),
+                column=None,
+                parse_count=cnt,
+                message=(
+                    f"Broad exemption `{be.key_repr()}` matched {cnt} distinct statements "
+                    "(must match EXACTLY 1 statement)."
+                ),
+                sql_preview=be.sql_contains or "",
+                statement_key=be.statement_key,
+            )
+        )
+
     if extra:
-        # Deduplicate findings already reported by scan_repo (preferring the richer catalog entry with statement_key)
-        existing_idx_by_sig: dict[tuple[str, str, str, str | None, str], int] = {}
+        # Deduplicate catalog/extra findings ONLY against `scan_repo` findings (preferring the richer
+        # catalog entry with `statement_key`), while preserving multiplicity within `scan_repo` and within `extra`.
+        scan_repo_idx_by_sig: dict[tuple[str, str, str, str | None, str], int] = {}
         for idx, item in enumerate(report["findings"]):
             sig = (item["rule"], item["file"], item["dialect"], item.get("column"), item["sql_preview"])
-            existing_idx_by_sig[sig] = idx
+            scan_repo_idx_by_sig.setdefault(sig, idx)
         for f in extra:
             fd = f.to_dict()
             sig = (fd["rule"], fd["file"], fd["dialect"], fd.get("column"), fd["sql_preview"])
-            if sig in existing_idx_by_sig:
-                # Upgrade existing finding if new one carries statement_key
-                prev = report["findings"][existing_idx_by_sig[sig]]
+            if sig in scan_repo_idx_by_sig:
+                # Upgrade existing scan_repo finding if catalog finding carries statement_key
+                prev = report["findings"][scan_repo_idx_by_sig[sig]]
                 if fd.get("statement_key") and not prev.get("statement_key"):
-                    report["findings"][existing_idx_by_sig[sig]] = fd
+                    report["findings"][scan_repo_idx_by_sig[sig]] = fd
                 continue
-            existing_idx_by_sig[sig] = len(report["findings"])
             report["findings"].append(fd)
         by_rule_recalc: dict[str, int] = {}
         for item in report["findings"]:

@@ -265,24 +265,41 @@ PY
         cat "$RUNNER_TEMP/repo-hygiene.txt"
         sed 's/^/hygiene: /' "$RUNNER_TEMP/repo-hygiene.txt" >> "$out"
       }
-      # Card #984: PG rules lint diff gate — block ONLY NEW violations vs merge_base; list pre-existing watchlist on stderr.
+      # Card #984: PG rules lint two-tree multiset diff gate (only runs full two-tree scan when SQL-relevant files change;
+      # always validates exemption registry fail-closed; installs worker/node_modules for tsx-backed catalogs fail-closed).
       if [ -f tools/cloudsql/pg_rules_lint.py ]; then
-        "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --ci-base-ref "$merge_base" > "$RUNNER_TEMP/pg-rules-lint.txt" || {
-          cat "$RUNNER_TEMP/pg-rules-lint.txt"
-          if [ -s "$RUNNER_TEMP/pg-rules-lint.txt" ]; then
-            sed 's/^/hygiene: /' "$RUNNER_TEMP/pg-rules-lint.txt" >> "$out"
-          else
-            fail "hygiene: pg rules lint failed"
+        if "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --ci-base-ref "$merge_base" --has-sql-changes; then
+          if [ -f worker/package-lock.json ] && [ ! -x worker/node_modules/.bin/tsx ]; then
+            (cd worker && npm ci --no-audit --no-fund) || { fail "hygiene: worker npm ci for pg rules lint"; exit 0; }
           fi
-        }
+          if [ -f worker/package-lock.json ] && [ ! -x worker/node_modules/.bin/tsx ]; then
+            fail "hygiene: worker tsx missing for pg rules lint"
+            exit 0
+          fi
+          git rev-parse --verify --quiet origin/main >/dev/null \
+            || git fetch --no-tags --filter=blob:none origin main:refs/remotes/origin/main \
+            || true
+          "$hygiene_py" tools/cloudsql/pg_rules_lint.py \
+            --repo-root "$PWD" \
+            --ci-base-ref "$merge_base" \
+            --check-main-drift --main-ref origin/main \
+            > "$RUNNER_TEMP/pg-rules-lint.txt" || {
+            cat "$RUNNER_TEMP/pg-rules-lint.txt"
+            if [ -s "$RUNNER_TEMP/pg-rules-lint.txt" ]; then
+              sed 's/^/hygiene: /' "$RUNNER_TEMP/pg-rules-lint.txt" >> "$out"
+            else
+              fail "hygiene: pg rules lint failed"
+            fi
+          }
+        else
+          "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --validate-exemptions-only \
+            || fail "hygiene: pg rules lint invalid exemption registry"
+        fi
       fi
     elif [ -f tools/cloudsql/pg_rules_lint.py ]; then
-      # Non-PR / base side: validate exemption registry fail-closed and list existing watchlist without blocking.
-      pg_rc=0
-      "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --dialect pg --catalog all --check-locks --allow-unused-exemptions > /dev/null || pg_rc=$?
-      if [ "$pg_rc" -eq 2 ]; then
-        fail "hygiene: pg rules lint invalid exemption registry"
-      fi
+      # Non-PR / base side: validate exemption registry fail-closed (no npm ci needed).
+      "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --validate-exemptions-only \
+        || fail "hygiene: pg rules lint invalid exemption registry"
     fi
     # Grafana dashboard generator tests + JSON drift check (board#834).
     if ! command -v node >/dev/null 2>&1; then

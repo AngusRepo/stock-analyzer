@@ -32,6 +32,7 @@ Responsibilities:
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import datetime as dt
 import hashlib
 import json
@@ -326,6 +327,10 @@ def convert_domain_jsonl_to_sqlite(
             con.execute("PRAGMA journal_mode = MEMORY")
             con.execute("PRAGMA synchronous = OFF")
             con.executescript(schema_file.read_text(encoding="utf-8"))
+            # Load rows first, triggers last: an exported row must land exactly as it was exported.
+            triggers = con.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+            for trig_name, _sql in triggers:
+                con.execute(f"DROP TRIGGER {_q(str(trig_name))}")
             con.commit()
 
             schema_tables = [
@@ -454,6 +459,11 @@ def convert_domain_jsonl_to_sqlite(
                             raise JsonlConversionError(
                                 "invalid_jsonl_row_type", f"domain={norm_domain}:table={tbl}:line={lineno}"
                             )
+                        unknown = sorted(k for k in set(obj) - set(col_names) if not str(k).startswith("__d1_"))
+                        if unknown:  # schema in the repo is older than production: never drop a column silently
+                            raise JsonlConversionError(
+                                "jsonl_unknown_column", f"domain={norm_domain}:table={tbl}:columns={','.join(unknown)[:120]}"
+                            )
                         row_cols = tuple(c for c in col_names if c in obj)
                         if not row_cols:
                             row_cols = tuple(col_names)
@@ -534,6 +544,10 @@ def convert_domain_jsonl_to_sqlite(
                             )
                     con.commit()
 
+            for _name, trig_sql in triggers:
+                con.execute(str(trig_sql))
+            con.commit()
+
             # Check foreign keys cleanly (without leaking raw values)
             con.execute("PRAGMA foreign_keys = ON")
             fk_rows = con.execute("PRAGMA foreign_key_check").fetchall()
@@ -579,6 +593,9 @@ def convert_domain_jsonl_to_sqlite(
         "tables_converted": len(table_receipts),
         "total_rows": total_rows,
         "excluded_tables": excluded_seen,
+        "exported_tables_not_in_schema": sorted(
+            {str(n) for n in manifest_tables} - set(table_receipts) - set(excluded_seen) - set(sys_tables)
+        ),
         "fk_violations": fk_violations,
         "tables": table_receipts,
         "status": "OK",
@@ -768,6 +785,10 @@ def filter_baseline_before_date(
             ).fetchall()
             if str(r[0]) not in sys_tables and (domain, str(r[0])) not in excluded
         ]
+        # Append-only tables refuse DELETE through triggers; the cutoff filter is not a production delete.
+        triggers = con.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+        for trig_name, _sql in triggers:
+            con.execute(f"DROP TRIGGER {_q(str(trig_name))}")
         for tbl in tables:
             cls = classify_table_date_precision(con, tbl)
             rows_before = int(con.execute(f"SELECT COUNT(*) FROM {_q(tbl)}").fetchone()[0])
@@ -797,6 +818,8 @@ def filter_baseline_before_date(
                         "rows_after": rows_after,
                     }
                 )
+        for _name, trig_sql in triggers:
+            con.execute(str(trig_sql))
         con.commit()
     finally:
         con.close()
@@ -932,7 +955,12 @@ def reconstruct_quotes_from_minute_bars(
     finally:
         con.close()
 
-    # Build deterministic frozen HTTP responses matching Yahoo chart URLs used by Worker paper helpers
+    # Build deterministic frozen HTTP responses matching Yahoo, Shioaji, TWSE/TPEx, and Controller endpoints
+    shioaji_quotes_map: dict[str, dict[str, Any]] = {}
+    bars_by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for b in bars_out:
+        bars_by_symbol[str(b["symbol"])].append(b)
+
     for sym_s in sorted(eod_prices.keys()):
         bar = latest_by_symbol.get(sym_s)
         close_px = eod_prices[sym_s]
@@ -940,6 +968,28 @@ def reconstruct_quotes_from_minute_bars(
         high_px = bar["high"] if bar else close_px
         low_px = bar["low"] if bar else close_px
         vol = bar["volume"] if bar else 1000
+        quote_obj = {
+            "symbol": sym_s,
+            "close": close_px,
+            "price": close_px,
+            "open": open_px,
+            "high": high_px,
+            "low": low_px,
+            "volume": vol,
+            "total_volume": vol,
+            "bid_price": close_px,
+            "ask_price": close_px,
+            "bid_prices": [close_px] * 5,
+            "ask_prices": [close_px] * 5,
+            "bid_volume": max(10, vol),
+            "ask_volume": max(10, vol),
+            "bid_volumes": [max(10, vol)] * 5,
+            "ask_volumes": [max(10, vol)] * 5,
+            "source": "reconstructed_from_intraday_minute_bars",
+            "source_time": f"{trade_date}T13:25:00+08:00",
+        }
+        shioaji_quotes_map[sym_s] = quote_obj
+
         yahoo_body = {
             "chart": {
                 "result": [
@@ -979,6 +1029,164 @@ def reconstruct_quotes_from_minute_bars(
                     "body": yahoo_body,
                 }
             )
+            http_fixtures.append(
+                {
+                    "method": "GET",
+                    "url": f"https://query1.finance.yahoo.com/v8/finance/chart/{sym_s}{suffix}",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": yahoo_body,
+                }
+            )
+
+        sym_kbars = [
+            {
+                "ts": b["minute_start"],
+                "open": b["open"],
+                "high": b["high"],
+                "low": b["low"],
+                "close": b["close"],
+                "volume": b["volume"],
+            }
+            for b in bars_by_symbol.get(sym_s, [])
+        ] or [
+            {
+                "ts": f"{trade_date}T13:25:00+08:00",
+                "open": open_px,
+                "high": high_px,
+                "low": low_px,
+                "close": close_px,
+                "volume": vol,
+            }
+        ]
+        for path, body_payload in (
+            (f"/orderbook/{sym_s}", {"data": quote_obj}),
+            (f"/snapshot/{sym_s}", {"data": quote_obj}),
+            (
+                f"/kbars/{sym_s}",
+                {
+                    "status": "ok",
+                    "source": "reconstructed_from_intraday_minute_bars",
+                    "completed_only": True,
+                    "data": sym_kbars,
+                },
+            ),
+        ):
+            http_fixtures.append(
+                {
+                    "method": "GET",
+                    "url": f"https://w5-frozen-shioaji.local{path}",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": body_payload,
+                }
+            )
+
+    if shioaji_quotes_map:
+        for method in ("GET", "POST"):
+            for endpoint in ("/quotes", "/snapshots", "/orderbooks"):
+                http_fixtures.append(
+                    {
+                        "method": method,
+                        "url": f"https://w5-frozen-shioaji.local{endpoint}",
+                        "status_code": 200,
+                        "headers": {"Content-Type": "application/json"},
+                        "body": {"data": shioaji_quotes_map},
+                    }
+                )
+        http_fixtures.extend(
+            [
+                {
+                    "method": "GET",
+                    "url": "https://w5-frozen-shioaji.local/health",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"ok": True, "status": "ok"},
+                },
+                {
+                    "method": "GET",
+                    "url": "https://w5-frozen-controller.local/health",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {
+                        "ok": True,
+                        "pipelineJobConfigured": True,
+                        "verifyJobConfigured": True,
+                        "callbackConfigured": True,
+                    },
+                },
+                {
+                    "method": "POST",
+                    "url": "https://w5-frozen-controller.local/warmup",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"ok": True, "status": "ok"},
+                },
+                {
+                    "method": "GET",
+                    "url": "https://w5-frozen-controller.local/warmup",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"ok": True, "status": "ok"},
+                },
+                {
+                    "method": "GET",
+                    "url": "https://w5-frozen-controller.local/l5-market-data",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"status": "ok", "quotes": shioaji_quotes_map},
+                },
+                {
+                    "method": "POST",
+                    "url": "https://w5-frozen-controller.local/l5-market-data",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"status": "ok", "quotes": shioaji_quotes_map},
+                },
+                {
+                    "method": "GET",
+                    "url": f"https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST?date={trade_date.replace('-', '')}&response=json",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"stat": "OK", "data": []},
+                },
+                {
+                    "method": "GET",
+                    "url": "https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"stat": "OK", "data": []},
+                },
+                {
+                    "method": "GET",
+                    "url": "https://www.twse.com.tw/rwd/zh/announcement/punish",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"stat": "OK", "data": []},
+                },
+                {
+                    "method": "GET",
+                    "url": "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": [],
+                },
+                {
+                    "method": "GET",
+                    "url": "https://www.tpex.org.tw/openapi/v1/tpex_disposal_information",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": [],
+                },
+                {
+                    "method": "GET",
+                    "url": "https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": [],
+                },
+            ]
+        )
 
     return {
         "trade_date": trade_date,
@@ -990,6 +1198,38 @@ def reconstruct_quotes_from_minute_bars(
         "eod_closes": {"prices": eod_prices, "quote_source": "reconstructed_from_intraday_minute_bars"},
         "http_fixtures": http_fixtures,
     }
+
+
+def build_day_cassette(
+    market_sqlite_path: str | Path,
+    core_sqlite_path: str | Path,
+    kv_json_path: str | Path,
+    trade_date: str,
+    out_path: str | Path,
+) -> dict[str, Any]:
+    """Write `<trade_date>.json` for `w5_e2e_flow_parity.py` from the UNFILTERED market DB and a `{key: value}` KV dump."""
+    import w5_external_cassette as w5c
+
+    quotes = reconstruct_quotes_from_minute_bars(market_sqlite_path, trade_date, core_sqlite_path=core_sqlite_path)
+    if not quotes["http_fixtures"]:
+        raise JsonlConversionError("no_quotes_for_day", trade_date)  # e.g. the DB already lost its cutoff rows
+    kv = json.loads(Path(kv_json_path).read_text(encoding="utf-8"))
+    if not isinstance(kv, Mapping) or not kv.get("trading:config"):
+        raise JsonlConversionError("kv_dump_missing_trading_config")
+    cassette = w5c.ExternalCassette.from_dict(
+        {
+            "trade_date": trade_date,
+            "kv_snapshot": kv,
+            "http_fixtures": {
+                f"{f['method']} {f['url']}": {k: f[k] for k in ("status_code", "headers", "body")}
+                for f in quotes["http_fixtures"]
+            },
+            "metadata": {k: quotes[k] for k in ("quote_source", "quote_source_disclosure")},
+        }
+    )
+    ensure_private_dir(Path(out_path).parent)
+    _chmod_private_file(cassette.save(out_path))
+    return {"trade_date": trade_date, "http_fixtures": len(cassette.http_fixtures), "kv_keys": len(cassette.kv_snapshot)}
 
 
 # ---------------------------------------------------------------------------
@@ -1024,9 +1264,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Record FK violations from multi-DB export window without aborting conversion",
     )
+    parser.add_argument("--cassette-date", default="", help="Build one day's cassette (YYYY-MM-DD) instead of converting")
+    parser.add_argument("--market-sqlite", default="", help="Cassette mode: market DB BEFORE the cutoff filter")
+    parser.add_argument("--core-sqlite", default="", help="Cassette mode: core DB (stock id -> symbol)")
+    parser.add_argument("--kv-json", default="", help="Cassette mode: KV dump as one JSON object {key: value}")
+    parser.add_argument("--out-cassette", default="", help="Cassette mode: output file")
     args = parser.parse_args(argv)
 
     try:
+        if args.cassette_date:
+            rec = build_day_cassette(
+                args.market_sqlite, args.core_sqlite, args.kv_json, args.cassette_date, args.out_cassette
+            )
+            print(json.dumps({"status": "OK", **rec}, sort_keys=True))
+            return 0
         if args.domain and args.jsonl_dir and args.out_sqlite:
             rec = convert_domain_jsonl_to_sqlite(
                 args.domain,

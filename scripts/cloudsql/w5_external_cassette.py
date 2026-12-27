@@ -377,8 +377,15 @@ class InMemoryKvStore:
         self._data: dict[str, str] = {
             str(k): str(v) for k, v in (initial or {}).items() if v is not None
         }
+        self._seed: dict[str, str] = dict(self._data)
         self._reads: list[str] = []
         self._writes: list[str] = []
+
+    def next_day(self, day_snapshot: Mapping[str, str]) -> "InMemoryKvStore":
+        """Carry this store into the next day; only keys whose recorded value changed since the last day win."""
+        store = InMemoryKvStore({**self._data, **{k: v for k, v in day_snapshot.items() if self._seed.get(k) != v}})
+        store._seed = dict(day_snapshot)
+        return store
 
     def get(self, key: str, timeout: float = 30.0, *, strict: bool = False) -> str | None:
         del timeout, strict
@@ -638,11 +645,16 @@ class CassetteReplayer:
         return copy.deepcopy(self.cassette.modal_inference[ckey])
 
     def request_http(self, method: str, url: str) -> HttpFixtureResponse:
-        fkey = f"{method.strip().upper()} {url.strip()}"
+        norm_method = method.strip().upper()
+        norm_url = url.strip()
+        fkey = f"{norm_method} {norm_url}"
         raw = self.cassette.http_fixtures.get(fkey)
+        if raw is None and "?" in norm_url:
+            base_url = norm_url.split("?", 1)[0]
+            raw = self.cassette.http_fixtures.get(f"{norm_method} {base_url}")
         if raw is None:
             raise OutboundNetworkBlockedError(
-                f"unrecorded_http_request:{method.strip().upper()}",
+                f"unrecorded_http_request:{norm_method}",
                 host=_sanitize_url_host(url),
             )
         self.http_hits += 1
@@ -656,6 +668,9 @@ class CassetteReplayer:
 
     def kv_put(self, key: str, value: Any) -> None:
         self.kv_store.put(key, value)
+
+    def kv_delete(self, key: str) -> None:
+        self.kv_store.delete(key)
 
     def record_unreplayable_encounter(self, step_id: str, *, phase: str = "", note: str = "") -> None:
         self.unreplayable_encounters.append(

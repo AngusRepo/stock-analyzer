@@ -18,10 +18,11 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import pg_native_parity as pnp  # noqa: E402
+import w5_build_daily_writes_manifest as w5m  # noqa: E402
 import w5_e2e_flow_parity as w5  # noqa: E402
 import w5_external_cassette as w5c  # noqa: E402
 import w5_jsonl_to_sqlite as w5j  # noqa: E402
-import w5_loopback_bridge as w5b  # noqa: E402
+import w5_local_harness as w5b  # noqa: E402
 
 
 def test_cassette_roundtrip_and_secret_header_scrubbing(tmp_path: Path) -> None:
@@ -305,6 +306,8 @@ def test_pr963_v1_static_registry_shape_loads_cleanly(tmp_path: Path) -> None:
                         "domain": "paper",
                         "direction": "read",
                         "d1_sql": "SELECT id FROM paper_accounts WHERE id = ?",
+                        "d1_sha8": w5b.sql_sha8("SELECT id FROM paper_accounts WHERE id = ?"),
+                        "expected_params": 1,
                         "pg_sql": "SELECT id FROM paper.paper_accounts WHERE id = $1",
                         "returns_id": False,
                     }
@@ -317,7 +320,7 @@ def test_pr963_v1_static_registry_shape_loads_cleanly(tmp_path: Path) -> None:
     )
     reg = w5.build_w5_pg_sql_registry(generated_registry_path=path, allow_handwritten_fallback=False)
     assert reg.production_loaded is True
-    resolved = reg.resolve("paper", "SELECT  id  FROM paper_accounts  WHERE id = ?")
+    resolved = reg.resolve("paper", "SELECT  id  FROM paper_accounts  WHERE id = ?", (1,))
     assert resolved.pg_sql == "SELECT id FROM paper.paper_accounts WHERE id = $1"
     assert len(reg.production_hits) == 1 and len(reg.handwritten_hits) == 0
 
@@ -509,3 +512,303 @@ def test_node_subprocess_outbound_network_guard_blocks_tcp_udp_and_fetch(tmp_pat
         assert res["blocked"] is True, f"Node guard failed to block {target}: {res}"
         assert res["returncode"] == 2
         assert "w5_outbound_network_blocked" in res["error"]
+
+
+# ---------------------------------------------------------------------------
+# CR r2: runs that look equal without having tested anything
+# ---------------------------------------------------------------------------
+
+def _rec(fn: str, direction: str, sha: str, **kw):
+    base = dict(phase="post_market", function=fn, domain="ops", direction=direction, sha8=sha,
+                canonical_sql="SELECT a FROM t ORDER BY a", registry_source="production")
+    return w5b.ExecutedSqlRecord(**{**base, **kw})
+
+
+def _step(fn: str, **kw):
+    return {"phase": "post_market", "function": fn, "status": "ok", "rows_changed": 1, "kv_writes": 0, **kw}
+
+
+def _evidence(d1_steps, pg_steps=None, d1_sql=(), pg_sql=(), manifest=None, **meta):
+    if manifest is None:
+        manifest = {}
+    # One manifest line that is already explained, so each test sees only its own blocker.
+    manifest = {"writes": [{"domain": "ops", "sha8": "0", "no_effect_reason": "test"}], **manifest}
+    pg = {"executed_functions": d1_steps if pg_steps is None else pg_steps, "sql_errors": meta.pop("pg_errors", [])}
+    return w5._run_evidence({"executed_functions": d1_steps, **meta}, pg, list(d1_sql), list(pg_sql), manifest)
+
+
+def test_flow_that_stopped_or_did_nothing_blocks_go() -> None:
+    assert _evidence([_step("a::ok")])["blockers"] == []
+    assert _evidence([_step("a::f", status="partial", error_code="boom")])["blockers"] == [
+        "flow_not_completed:d1:f:boom", "flow_not_completed:pg:f:boom"]
+    assert _evidence([_step("a::idle", rows_changed=0)])["blockers"] == ["flow_without_effect:idle"]
+    assert _evidence([_step("a::kv", rows_changed=0, kv_writes=2)])["blockers"] == []
+
+
+def test_missing_inputs_and_missing_manifest_block_go_until_reviewed() -> None:
+    http = [{"function": "a::f", "method": "GET", "target": "h/p", "count": 3}]
+    stub = [{"function": "a::f", "op": "l4_allocate", "count": 1}]
+    got = _evidence([_step("a::f")], unrecorded_http=http, stubbed_calls=stub)["blockers"]
+    assert got == ["stubbed_step:l4_allocate", "unrecorded_http:GET h/p"]
+    # SPEC §6.2 #6: unrecorded_http requires signed_by="claude" AND calling function must still have mutated rows.
+    accepted = {"accepted_gaps": [{"gap": g, "reason": "reviewed", "signed_by": "claude"} for g in got]}
+    res = _evidence([_step("a::f")], unrecorded_http=http, stubbed_calls=stub, manifest=accepted)
+    assert res["blockers"] == [] and len(res["accepted_gaps"]) == 2
+    # Unsigned unrecorded_http (AGY self-approval) MUST be rejected
+    with pytest.raises(ValueError, match="requires_claude_signature"):
+        _evidence([_step("a::f")], unrecorded_http=http, manifest={"accepted_gaps": [{"gap": "unrecorded_http:GET h/p", "reason": "agy"}]})
+    # Even Claude-signed unrecorded_http is rejected if the function did not complete & mutate rows
+    with pytest.raises(ValueError, match="writes_not_executed_after_missing_http"):
+        _evidence(
+            [_step("a::f", rows_changed=0)],
+            unrecorded_http=http,
+            manifest={"accepted_gaps": [{"gap": "unrecorded_http:GET h/p", "reason": "reviewed", "signed_by": "claude"}]},
+        )
+    for empty in (None, {}, {"writes": []}):
+        assert "daily_sql_manifest_missing" in w5._run_evidence({}, {}, [], [], empty)["blockers"]
+    idle = {"writes": [{"domain": "ops", "sha8": "9"}]}
+    assert _evidence([_step("a::f")], manifest=idle)["blockers"] == ["daily_write_without_effect:1"]
+    for bad in ({"gap": "statement_result_mismatch:1", "reason": "x"}, {"gap": "unrecorded_http:GET h/p", "reason": "", "signed_by": "claude"}):
+        with pytest.raises(ValueError, match="w5_accepted_gap_invalid"):
+            _evidence([_step("a::f")], manifest={"accepted_gaps": [bad]})
+
+
+def test_swallowed_sql_errors_and_different_results_block_go() -> None:
+    err = [{"function": "a::f", "domain": "ops", "sha8": "1"}]
+    assert _evidence([_step("a::f")], pg_errors=err)["blockers"] == ["sql_failed_only_on_pg:1"]
+    assert _evidence([_step("a::f")], pg_errors=err, sql_errors=err)["blockers"] == []
+    cases = [
+        (_rec("a::f", "read", "1", rows_digest="x"), _rec("a::f", "read", "1", rows_digest="y"), "read_rows"),
+        (_rec("a::f", "read", "1", rows_digest="x", rows_order_digest="p"),
+         _rec("a::f", "read", "1", rows_digest="x", rows_order_digest="q"), "read_order"),
+        (_rec("a::f", "write", "2", changes=1), _rec("a::f", "write", "2", changes=0), "rows_changed"),
+    ]
+    for left, right, kind in cases:
+        res = _evidence([_step("a::f")], d1_sql=[left], pg_sql=[right])
+        assert res["blockers"] == ["statement_result_mismatch:1"] and res["statement_result_mismatches"][0][kind] == 1
+    assert _evidence([_step("a::f")], d1_sql=[cases[0][0]], pg_sql=[cases[0][0]])["blockers"] == []
+
+
+def test_kv_delete_and_carry_forward() -> None:
+    replayer = w5c.CassetteReplayer(w5c.ExternalCassette(trade_date="2026-12-28", kv_snapshot={"a": "1", "b": "1"}))
+    replayer.kv_put("a", "2")
+    replayer.kv_delete("b")
+    # Same KV dump on day 2: day 1's changes stay. A key the new dump really changed wins.
+    assert replayer.kv_store.next_day({"a": "1", "b": "1"}).snapshot() == {"a": "2"}
+    assert replayer.kv_store.next_day({"a": "9", "b": "1"}).snapshot() == {"a": "9"}
+
+
+def test_cte_write_is_a_write() -> None:
+    assert w5b.is_write_sql("WITH x AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM x")
+    assert not w5b.is_write_sql("WITH x AS (SELECT 1 AS a) SELECT a FROM x")
+
+
+def _export(root: Path, domain: str, rows: dict) -> Path:
+    import hashlib
+
+    out = root / domain
+    out.mkdir(parents=True)
+    tables = {}
+    for table, items in rows.items():
+        raw = "".join(json.dumps(r) + "\n" for r in items).encode("utf-8")
+        (out / f"{table}.jsonl").write_bytes(raw)
+        tables[table] = {"done": True, "rows": len(items), "jsonl_sha256": hashlib.sha256(raw).hexdigest()}
+    (out / "export_state.json").write_text(json.dumps({"tables": tables}), encoding="utf-8")
+    return out
+
+
+def test_converter_loads_rows_before_triggers(tmp_path: Path) -> None:
+    import sqlite3
+
+    artifact = {"artifact_id": "a", "retention_class": "paper_shadow", "status": "payload_deleted", "domain": "ops",
+                "business_date": "2026-12-01", "producer_run_id": "r", "r2_key": "k", "checksum": "c",
+                "schema_version": "1", "created_at": "2026-12-01"}
+    claim = {"artifact_id": "a", "r2_key": "k", "checksum": "c", "status": "done", "lease_until": "x",
+             "next_attempt_at": "x", "claimed_at": "x"}
+    src = _export(tmp_path / "e", "ops", {"run_artifacts": [artifact], "artifact_deletion_claims_v1": [claim]})
+    assert w5j.convert_domain_jsonl_to_sqlite("ops", src, tmp_path / "s" / "ops.sqlite")["total_rows"] == 2
+    con = sqlite3.connect(tmp_path / "s" / "ops.sqlite")
+    assert con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0] > 0
+    con.close()
+
+    bad = _export(tmp_path / "e2", "ops", {"run_artifacts": [{**artifact, "new_prod_column": 1}]})
+    with pytest.raises(w5j.JsonlConversionError, match="jsonl_unknown_column"):
+        w5j.convert_domain_jsonl_to_sqlite("ops", bad, tmp_path / "s" / "bad.sqlite")
+
+
+def test_cutoff_filter_works_on_append_only_tables(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "learning.sqlite"
+    con = sqlite3.connect(db)
+    con.executescript((w5j.DOMAIN_SCHEMAS_DIR / "learning.sql").read_text(encoding="utf-8"))
+    con.executemany(
+        "INSERT INTO paired_nav_frozen_manifests_v1 (snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+        "part_count, prospective, snapshot_kind) VALUES (?, ?, 'r', 'x', 'c', 1, 0, 'allocation_pair')",
+        [("old", "2026-12-24"), ("new", "2026-12-29")],
+    )
+    con.commit()
+    triggers = con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0]
+    con.close()
+    res = w5j.filter_baseline_before_date(db, "learning")
+    assert res["tables"]["paired_nav_frozen_manifests_v1"]["rows_removed"] == 1
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0] == triggers
+    con.close()
+
+
+def test_day_cassette_builder_feeds_the_real_flows(tmp_path: Path) -> None:
+    import sqlite3
+
+    market, core, kv = tmp_path / "market.sqlite", tmp_path / "core.sqlite", tmp_path / "kv.json"
+    for path, domain in ((market, "market"), (core, "core")):
+        con = sqlite3.connect(path)
+        con.executescript((w5j.DOMAIN_SCHEMAS_DIR / f"{domain}.sql").read_text(encoding="utf-8"))
+        if domain == "market":
+            con.execute(
+                "INSERT INTO intraday_minute_bars (trade_date, symbol, minute_start, open, high, low, close, volume, source) "
+                "VALUES ('2026-12-28', 'TEST', '2026-12-28T13:25:00+08:00', 1, 2, 1, 2, 5, 'x')"
+            )
+        con.commit()
+        con.close()
+    kv.write_text(json.dumps({"trading:config": "{}"}), encoding="utf-8")
+    out = tmp_path / "cas" / "2026-12-28.json"
+    base = ["--market-sqlite", str(market), "--core-sqlite", str(core), "--kv-json", str(kv), "--out-cassette", str(out)]
+    assert w5j.main(["--cassette-date", "2026-12-28", *base]) == 0
+    cassette = w5c.ExternalCassette.load(out)
+    w5._assert_cassette_has_payloads(cassette)
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/TEST.TW?interval=1m&range=1d"
+    assert w5c.CassetteReplayer(cassette).request_http("GET", url).status_code == 200
+    assert cassette.metadata["quote_source"] == "reconstructed_from_intraday_minute_bars"
+    # Without a fixture the day cannot start: broker_quotes alone is read by nobody in production mode.
+    with pytest.raises(ValueError, match="w5_cassette_payload_missing"):
+        w5._assert_cassette_has_payloads(
+            w5c.ExternalCassette("2026-12-28", broker_quotes={"intraday_bars::2026-12-28": {"bars": [1]}},
+                                 kv_snapshot={"trading:config": "{}"}))
+    assert w5j.main(["--cassette-date", "2026-12-29", *base]) == 2
+
+
+# ---------------------------------------------------------------------------
+# SPEC §6.2 #1-#7 & §8.2 #7 Offline Invariants
+# ---------------------------------------------------------------------------
+
+def test_s62_1_committed_daily_writes_manifest_and_prefix_pattern_matching() -> None:
+    manifest_path = w5.DEFAULT_EXPECTED_DAILY_WRITES_PATH
+    assert manifest_path.is_file(), "Committed w5_expected_daily_writes.json must exist"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    summary = manifest["summary"]
+    assert summary["raw_prod_insights_cutover_6domain"] == 241
+    assert summary["raw_prod_insights_learning"] == 84
+    assert summary["cutover_6domain_inventory_supplements"] >= 9
+    assert summary["truncated_prefix_matched_count"] == 2
+
+    # Prefix matching for >4096-char truncated SQL
+    trunc_items = [w for w in manifest["writes"] if w.get("truncated")]
+    assert len(trunc_items) == 2
+    t0 = trunc_items[0]
+    full_sql = t0["sql_prefix"] + ", extra_tail_col) VALUES (?, ?)"
+    rec_trunc = _rec("fn", "write", "ffffffff", domain=t0["domain"], canonical_sql=full_sql, changes=1)
+    assert w5._manifest_write_matches_record(t0, rec_trunc) is True
+
+    # Dynamic IN (?+) pattern matching across different batch arities
+    pat_item = {
+        "domain": "core",
+        "sha8": "11111111",
+        "d1_sql": "UPDATE stocks SET in_current_watchlist=1 WHERE symbol IN (?,?,?,?)",
+        "match_mode": "pattern",
+        "normalized_pattern": w5b.normalize_dynamic_sql_pattern(
+            "UPDATE stocks SET in_current_watchlist=1 WHERE symbol IN (?,?,?,?)"
+        ),
+    }
+    rec_arity = _rec(
+        "fn",
+        "write",
+        "22222222",
+        domain="core",
+        canonical_sql="UPDATE stocks SET in_current_watchlist=1 WHERE symbol IN (?,?)",
+        changes=2,
+    )
+    assert w5._manifest_write_matches_record(pat_item, rec_arity) is True
+
+
+def test_s62_2_single_statement_fallback_forbidden_for_paper_core_execution() -> None:
+    for forbidden_dom in ("paper", "core", "execution"):
+        with pytest.raises(ValueError, match=f"w5_single_stmt_fallback_forbidden_for_domain:{forbidden_dom}"):
+            w5._compute_production_coverage(
+                flow_mode="production",
+                registry=w5.build_w5_pg_sql_registry(generated_registry_path=None, allow_handwritten_fallback=False),
+                d1_executed_sql=[],
+                pg_executed_sql=[],
+                executed_functions=[],
+                missing_registry_sql=[],
+                single_statement_parity=[{"domain": forbidden_dom, "sha8": "abcd1234", "matched": True}],
+            )
+
+
+def test_s62_3_learning_non_blocking_and_cross_domain_function_attribution() -> None:
+    # 1) Failure in learning-only write does NOT appear in cutover blockers (only learning_blockers)
+    learning_only_manifest = {"writes": [{"domain": "learning", "sha8": "deadbeef"}]}
+    ev = w5._run_evidence({"executed_functions": []}, {"executed_functions": []}, [], [], learning_only_manifest)
+    assert ev["blockers"] == []
+    assert ev["learning_blockers"] == ["daily_write_without_effect:1"]
+
+    # 2) Cross-domain function failure (runDailySnapshot -> paper, core, market, ops) marks ALL touched domains
+    step_fail = _step("worker/src/lib/paperWorkerTasks.ts::runDailySnapshot", status="partial", error_code="boom")
+    ev_cross = _evidence([step_fail])
+    for dom in ("paper", "core", "market", "ops"):
+        assert any("runDailySnapshot" in b for b in ev_cross["domain_blockers"].get(dom, [])), f"missing blocker for {dom}"
+    assert "research" not in ev_cross["domain_blockers"]
+
+
+def test_s62_5_custom_bridge_removed_and_pg_mode_refuses_bridge_sql() -> None:
+    assert not (w5.SCRIPT_DIR / "w5_loopback_bridge.py").exists()
+    cas = w5c.CassetteReplayer(w5c.ExternalCassette(trade_date="2026-12-28", kv_snapshot={"trading:config": "{}"}))
+    srv = w5b.W5LocalSupportServer(
+        engine="pg",
+        cassette=cas,
+        sql_executor=lambda *_a: ([], 0, None, "pg"),
+        trade_date="2026-12-28",
+    )
+    with pytest.raises(RuntimeError, match="w5_custom_pg_bridge_removed"):
+        srv._handle_bridge_op("sql", {"domain": "paper", "sql": "SELECT 1", "args": []})
+    with pytest.raises(RuntimeError, match="w5_custom_pg_bridge_removed"):
+        srv._handle_bridge_op("batch", {"statements": [{"domain": "paper", "sql": "SELECT 1", "args": []}]})
+
+
+def test_s62_7_clock_rewriting_pins_both_sqlite_and_pg() -> None:
+    ts = "2026-12-28 05:30:00"
+    sq = w5b.rewrite_sqlite_clock_sql(
+        "UPDATE t SET updated_at = datetime('now'), ts = CURRENT_TIMESTAMP WHERE d = date('now')",
+        ts,
+    )
+    assert "'now'" not in sq and "CURRENT_TIMESTAMP" not in sq
+    assert sq.count(f"'{ts}'") == 3
+
+    pg = w5b.rewrite_pg_clock_sql(
+        "UPDATE t SET updated_at = timezone('UTC', now()), ts = CURRENT_TIMESTAMP, c = statement_timestamp() AT TIME ZONE 'UTC'",
+        ts,
+    )
+    assert "now()" not in pg.lower() and "current_timestamp" not in pg.lower() and "statement_timestamp()" not in pg.lower()
+    assert f"TIMESTAMP '{ts}'" in pg and f"TIMESTAMPTZ '{ts}+00'" in pg
+
+
+def test_s82_7_receipt_metadata_fields_complete() -> None:
+    base = {"schema_version": w5.REPORT_SCHEMA_VERSION, "cutover_verdict": "GO", "per_day": [{"trade_date": "2026-12-28", "pre_market_deadline_check": {"passed": True, "pg_ms": 12.3}}]}
+    stamped = w5._attach_receipt_metadata(
+        dict(base),
+        receipt_kind="three_day_parity",
+        git_sha="a" * 40,
+        started_at="2026-12-28T01:00:00Z",
+        finished_at="2026-12-28T01:05:00Z",
+        target="sv_trial_20270102",
+    )
+    for field in ("git_sha", "started_at", "finished_at", "target", "raw_output_sha256", "receipt_kind"):
+        assert stamped[field]
+        assert stamped["receipt"][field] == stamped[field]
+    assert len(stamped["raw_output_sha256"]) == 64
+
+    lat = w5.build_premarket_latency_receipt(stamped)
+    assert lat["receipt_kind"] == "premarket_0845_latency"
+    assert lat["passed"] is True
+    for field in ("git_sha", "started_at", "finished_at", "target", "raw_output_sha256"):
+        assert lat["receipt"][field]

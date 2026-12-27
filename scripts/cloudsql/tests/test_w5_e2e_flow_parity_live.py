@@ -29,7 +29,7 @@ import pg_native_parity as pnp  # noqa: E402
 import w5_e2e_flow_parity as w5  # noqa: E402
 import w5_external_cassette as w5c  # noqa: E402
 import w5_jsonl_to_sqlite as w5j  # noqa: E402
-import w5_loopback_bridge as w5b  # noqa: E402
+import w5_local_harness as w5b  # noqa: E402
 
 
 def _get_live_pg_dsn() -> str:
@@ -192,6 +192,19 @@ def _translate_captured_sql_for_test_registry(
         r"($\1::bigint IS NULL OR account_id = $\2::bigint)",
         pg,
     )
+    pg = re.sub(
+        r"\bjson_each\s*\(\s*\$(\d+)\s*\)",
+        r"jsonb_each_text($\1::jsonb)",
+        pg,
+        flags=re.IGNORECASE,
+    )
+    pg = re.sub(r"\bmr\.summary_usable\s*=\s*1\b", "mr.summary_usable IS TRUE", pg)
+    pg = re.sub(r"\bmr\.summary_usable\s+IS\s+DISTINCT\s+FROM\s+1\b", "mr.summary_usable IS NOT TRUE", pg, flags=re.IGNORECASE)
+    pg = pg.replace("COALESCE(mr.expected_cell_count, 0)", "COALESCE(MAX(mr.expected_cell_count), 0)")
+    pg = pg.replace(
+        "GROUP BY h.signal_date, h.producer_run_id ORDER BY h.signal_date",
+        "GROUP BY h.signal_date, h.producer_run_id, mr.reference_contract_version ORDER BY h.signal_date",
+    )
     pg = pg.replace("`", '"')
     returns_id = bool(
         re.match(
@@ -281,7 +294,18 @@ def _seed_production_ready_day(
         )
     ccon.commit()
     ccon.close()
+    (snap_dir / "baseline_precision.json").write_text(json.dumps({"imprecise_tables": []}), encoding="utf-8")
+    for fixture in w5j.reconstruct_quotes_from_minute_bars(snap_dir / "market.sqlite", trade_date)["http_fixtures"]:
+        cas.http_fixtures[f"{fixture['method']} {fixture['url']}"] = {
+            k: fixture[k] for k in ("status_code", "headers", "body")
+        }
     return cas
+
+
+def _loader_fields(d1_sql: str) -> dict:
+    """Fields the real registry loader (PR #963) requires on every static entry."""
+    marks = re.findall(r"\?(\d*)", re.sub(r"'[^']*'", "", d1_sql))
+    return {"d1_sha8": w5b.sql_sha8(d1_sql), "expected_params": max((int(m) for m in marks if m), default=len(marks))}
 
 
 def _build_test_v1_registry_for_production_day(
@@ -307,8 +331,8 @@ def _build_test_v1_registry_for_production_day(
         c.close()
 
     captured: list[tuple[str, str, str]] = []
-    orig_exec_one = w5b.W5LoopbackBridgeServer._exec_one_sql
-    orig_exec_batch = w5b.W5LoopbackBridgeServer._exec_batch_sql
+    orig_exec_one = w5b.W5LocalSupportServer._exec_one_sql
+    orig_exec_batch = w5b.W5LocalSupportServer._exec_batch_sql
 
     def _cap_one(self: Any, dom: str, sql: str, args: Any) -> Any:
         if self.engine == "d1":
@@ -323,8 +347,8 @@ def _build_test_v1_registry_for_production_day(
                 captured.append((dom, w5b.canonicalize_sql(s), "write" if w5b.is_write_sql(s) else "read"))
         return orig_exec_batch(self, stmts)
 
-    w5b.W5LoopbackBridgeServer._exec_one_sql = _cap_one  # type: ignore[method-assign]
-    w5b.W5LoopbackBridgeServer._exec_batch_sql = _cap_batch  # type: ignore[method-assign]
+    w5b.W5LocalSupportServer._exec_one_sql = _cap_one  # type: ignore[method-assign]
+    w5b.W5LocalSupportServer._exec_batch_sql = _cap_batch  # type: ignore[method-assign]
     loader = w5.DualEngineSnapshotLoader(snap_dir, pg_dsn)
     try:
         conns, _ = loader.load()
@@ -337,17 +361,19 @@ def _build_test_v1_registry_for_production_day(
                     f"eod_closes::{day}": cas.broker_quotes[f"eod_closes::{trade_date}"],
                 },
                 kv_snapshot=dict(cas.kv_snapshot),
-                http_fixtures=list(cas.http_fixtures),
+                http_fixtures=dict(cas.http_fixtures),
             )
             rep_d1 = w5c.CassetteReplayer(day_cas, engine_label="d1")
             rt_d1 = w5.DualEngineRuntime("d1", sqlite_transport=w5.LocalSqliteD1Transport(conns))
             with rep_d1.active(allow_loopback=True), rt_d1.active():
-                w5.run_production_four_phase_e2e_flow(day, rt_d1, rep_d1, bundle_cache_dir=bundle_cache)
+                w5.run_production_four_phase_e2e_flow(
+                    day, rt_d1, rep_d1, bundle_cache_dir=bundle_cache, allow_missing_http_fallback=True
+                )
             for r in rt_d1.executed_sql:
                 captured.append((r.domain, r.canonical_sql, r.direction))
     finally:
-        w5b.W5LoopbackBridgeServer._exec_one_sql = orig_exec_one  # type: ignore[method-assign]
-        w5b.W5LoopbackBridgeServer._exec_batch_sql = orig_exec_batch  # type: ignore[method-assign]
+        w5b.W5LocalSupportServer._exec_one_sql = orig_exec_one  # type: ignore[method-assign]
+        w5b.W5LocalSupportServer._exec_batch_sql = orig_exec_batch  # type: ignore[method-assign]
         loader.close()
 
     entries: list[dict[str, Any]] = []
@@ -363,6 +389,7 @@ def _build_test_v1_registry_for_production_day(
                 "domain": dom,
                 "direction": direction,
                 "d1_sql": csql,
+                **_loader_fields(csql),
                 "pg_sql": pg_sql,
                 "returns_id": rid,
             }
@@ -386,8 +413,27 @@ def _build_test_v1_registry_for_production_day(
 # NEW F1 / SA #1-#8 / F11 / F12 Live PG16 Production Parity Tests
 # ---------------------------------------------------------------------------
 
+# The synthetic day records almost no external answers, so most flows stop half way: that must read as NO_GO.
+_SYNTHETIC_DAY_GAPS = (
+    "daily_sql_manifest_missing",
+    "flow_not_completed:",
+    "flow_without_effect:",
+    "production_flows_not_run:",
+    "stubbed_step:",
+    "unrecorded_http:",
+)
+
+
+def _assert_only_synthetic_gaps(blockers: list[str]) -> None:
+    assert [b for b in blockers if not b.startswith(_SYNTHETIC_DAY_GAPS)] == []
+    assert "daily_sql_manifest_missing" in blockers
+    assert any(b.startswith("flow_not_completed:pg:runBottomUpScreener:") for b in blockers)
+    assert any("daily_pipeline_v2" in b or "run_pipeline_v2" in b for b in blockers)
+
+
 def test_w5_production_real_4phase_worker_and_controller_parity_live(tmp_path: Path) -> None:
-    """F1 + SA #3/#4: Execute ALL 12 real Worker TS functions + 3 real Controller services on SQLite vs PG16."""
+    """SPEC §6.2 #5: Execute ALL 12 real Worker TS functions directly through real `pgD1Adapter.ts`
+    against local PG16 + Controller real Python services on SQLite vs PG16."""
     pg_dsn = _get_live_pg_dsn()
     snap_dir = tmp_path / "prod_snap"
     cache_dir = tmp_path / "bundle_cache"
@@ -427,39 +473,56 @@ def test_w5_production_real_4phase_worker_and_controller_parity_live(tmp_path: P
         explained_allowlist=allowlist,
         flow_mode="production",
         require_all_domains_written=False,
+        allow_missing_http_fallback=True,
+        target="sv_test_982r3",
     )
 
     assert report["flow_mode"] == "production"
+    assert report["pg_adapter_mode"] == "ts_pgD1Adapter_direct"
     assert report["comparison_verdict"] == "GO", json.dumps(
         {"diffs": report["unexplained_diffs"], "kv_diffs": report["kv_diffs"]}, indent=2
     )
-    assert report["cutover_verdict"] == "GO", json.dumps(report["cutover_blockers"], indent=2)
-    assert report["cutover_blockers"] == []
+    assert report["cutover_verdict"] == "NO_GO"
+    _assert_only_synthetic_gaps(report["cutover_blockers"])
     assert report["unexplained_diff_count"] == 0
     assert report["kv_diffs"] == []
     assert report["phases_executed"] == ["pre_market", "intraday", "post_market", "strategy_learning"]
+
+    # §8.2 #7 receipt fields present
+    for field in ("git_sha", "started_at", "finished_at", "target", "raw_output_sha256", "receipt_kind"):
+        assert report["receipt"][field]
+    assert report["receipt"]["target"] == "sv_test_982r3"
 
     cov = report["coverage"]
     assert cov["production_registry_loaded"] is True
     assert cov["handwritten_statements_run"] == 0
     assert cov["missing_from_production_registry"] == 0
-    assert cov["production_flows_not_run"] == []
     assert cov["daily_write_coverage_pct"] == 100.0
     assert cov["unexplained_uncovered_read_count"] == 0
     assert cov["production_registry_statements_run"] >= 90
-    assert len(cov["executed_functions"]) >= 15
+    assert len(cov["executed_functions"]) >= 16
 
-    # Verify Markdown report surfaces executed production functions and local latency note
+    # SA #7: strategyLearningClosure received candidateDb=OPS_DB (no canonical_run_heads missing table error)
+    sl_errors = [
+        e
+        for e in (report["run_evidence"].get("sql_errors") or {}).get("d1", [])
+        if "strategyLearning" in str(e.get("function") or "")
+    ]
+    assert sl_errors == []
+
+    # Verify Markdown report surfaces executed production functions, receipt metadata, and local latency note
     md = w5.render_markdown_report(report)
     assert "Production Functions Executed" in md
+    assert "ts_pgD1Adapter_direct" in md
+    assert "Receipt (§8.2 #7)" in md
     assert "paperSettlementTasks.ts::settlePaperT2" in md
     assert "paperEntryTasks.ts::runIntradayCheck" in md
     assert "strategyLearning.ts::runStrategyLearningClosure" in md
     assert w5.LOCAL_LATENCY_NOTE in md
 
 
-def test_w5_production_3day_carry_forward_cutover_go_and_2day_no_go_live(tmp_path: Path) -> None:
-    """SA #2 + SA #4: Single baseline carried forward across 12/28 -> 12/29 -> 12/30 earns GO; 2 days stays NO_GO."""
+def test_w5_production_3day_carry_forward_rows_match_but_synthetic_day_stays_no_go_live(tmp_path: Path) -> None:
+    """SA #2 + SA #4: Single baseline carried forward across 12/28 -> 12/29 -> 12/30: rows match; 2 days add their own blocker."""
     pg_dsn = _get_live_pg_dsn()
     snap_dir = tmp_path / "single_baseline"
     cas_root = tmp_path / "cassettes"
@@ -492,7 +555,7 @@ def test_w5_production_3day_carry_forward_cutover_go_and_2day_no_go_live(tmp_pat
             },
             modal_inference={},
             kv_snapshot=dict(base_cas.kv_snapshot),
-            http_fixtures=list(base_cas.http_fixtures),
+            http_fixtures=dict(base_cas.http_fixtures),
             metadata={"quote_source": "reconstructed_from_intraday_minute_bars", "quote_source_disclosure": w5j.QUOTE_RECONSTRUCTION_DISCLOSURE},
         )
         day_cas.save(cas_root / f"{day}.json")
@@ -535,13 +598,14 @@ def test_w5_production_3day_carry_forward_cutover_go_and_2day_no_go_live(tmp_pat
         flow_mode="production",
         carry_forward=True,
         require_all_domains_written=False,
+        allow_missing_http_fallback=True,
     )
     assert rep_2d["carry_forward"] is True
     assert rep_2d["comparison_verdict"] == "GO"
     assert rep_2d["cutover_verdict"] == "NO_GO"
     assert "fewer_than_3_days:2" in rep_2d["cutover_blockers"]
 
-    # 2) 3 distinct continuous carry-forward days -> GO!
+    # 2) 3 distinct continuous carry-forward days -> rows match, synthetic gaps stay NO_GO
     rep_3d = w5.run_multi_day_e2e_parity(
         days=days,
         snapshot_root=snap_dir,
@@ -552,12 +616,15 @@ def test_w5_production_3day_carry_forward_cutover_go_and_2day_no_go_live(tmp_pat
         flow_mode="production",
         carry_forward=True,
         require_all_domains_written=False,
+        allow_missing_http_fallback=True,
     )
     assert rep_3d["carry_forward"] is True
+    assert rep_3d["pg_adapter_mode"] == "ts_pgD1Adapter_direct"
     assert rep_3d["comparison_verdict"] == "GO"
-    assert rep_3d["cutover_verdict"] == "GO", json.dumps(rep_3d["cutover_blockers"], indent=2)
-    assert rep_3d["cutover_blockers"] == []
+    assert rep_3d["cutover_verdict"] == "NO_GO"
+    _assert_only_synthetic_gaps(rep_3d["cutover_blockers"])
     assert rep_3d["unexplained_diff_count"] == 0
+    assert rep_3d["receipt"]["receipt_kind"] == "three_day_parity"
     assert rep_3d["quote_source"] == "reconstructed_from_intraday_minute_bars"
     assert w5j.QUOTE_RECONSTRUCTION_DISCLOSURE in rep_3d["quote_source_disclosure"]
     md = w5.render_markdown_report(rep_3d)
@@ -590,6 +657,7 @@ def test_w5_production_mutation_red_real_sql_and_coverage_gates_live(tmp_path: P
         pg_sql_mutator=_mutate_settle_t2,
         flow_mode="production",
         require_all_domains_written=False,
+        allow_missing_http_fallback=True,
     )
     assert rep["comparison_verdict"] == "NO_GO"
     assert rep["cutover_verdict"] == "NO_GO"
@@ -615,6 +683,7 @@ def test_w5_production_mutation_red_real_sql_and_coverage_gates_live(tmp_path: P
         generated_registry_path=reg_path,
         flow_mode="production",
         require_all_domains_written=False,
+        allow_missing_http_fallback=True,
         expected_daily_sql={
             "writes": expected_writes,
             "reads": [{"domain": "core", "sha8": "deadbeef", "function": "optional_branch", "uncovered_reason": ""}],
@@ -623,11 +692,11 @@ def test_w5_production_mutation_red_real_sql_and_coverage_gates_live(tmp_path: P
     assert rep_unexp["cutover_verdict"] == "NO_GO"
     assert "unexplained_uncovered_reads:1" in rep_unexp["cutover_blockers"]
 
-    # 3) Missing SQL in production registry fails closed (never falls back to handwritten SQL in production mode)
+    # 3) Missing SQL in production registry fails closed in real TS pgD1Adapter.ts
     reg_data["static"] = reg_data["static"][:5]
     broken_reg = tmp_path / "broken_reg.json"
     broken_reg.write_text(json.dumps(reg_data), encoding="utf-8")
-    with pytest.raises(RuntimeError, match="pg_sql_missing"):
+    with pytest.raises((RuntimeError, w5.prod_pg_adapter.PgSqlMissingError), match="pg_sql_missing"):
         w5.run_single_day_e2e_parity(
             trade_date="2026-12-28",
             snapshot_dir=snap_dir,
@@ -636,11 +705,13 @@ def test_w5_production_mutation_red_real_sql_and_coverage_gates_live(tmp_path: P
             generated_registry_path=broken_reg,
             flow_mode="production",
             require_all_domains_written=False,
+            allow_missing_http_fallback=True,
         )
 
 
-def test_w5_sa2_baseline_imprecise_table_never_counts_as_pass_live(tmp_path: Path) -> None:
-    """SA #2: Any table flagged `baseline_imprecise` in baseline_precision.json MUST block GO."""
+def test_w5_sa2_baseline_imprecise_table_labeled_and_compared_live(tmp_path: Path) -> None:
+    """SPEC §6.2 #3: baseline_imprecise tables are still compared for engine parity, labeled
+    '不能證明數值正確', and do NOT globally poison clean domains."""
     pg_dsn = _get_live_pg_dsn()
     snap_dir = tmp_path / "snap_imprecise"
     cas = w5.seed_synthetic_trading_day_snapshot(snap_dir, "2026-12-28")
@@ -654,12 +725,168 @@ def test_w5_sa2_baseline_imprecise_table_never_counts_as_pass_live(tmp_path: Pat
         pg_dsn=pg_dsn,
         flow_mode="legacy_sample",
     )
+    # legacy_sample is never GO due to production_flows_not_run, but engine parity still ran on market
     assert rep["cutover_verdict"] == "NO_GO"
-    assert rep["domains"]["market"]["comparison_verdict"] == "NO_GO"
+    assert rep["domains"]["market"]["comparison_verdict"] == "GO"
+    assert rep["domains"]["market"]["baseline_imprecise_count"] >= 1
+    assert rep["domains"]["market"]["baseline_imprecise_note"] == "不能證明數值正確"
     assert len(rep["baseline_imprecise_tables"]) >= 1
-    assert any(b.startswith("baseline_imprecise_table:market.") for b in rep["cutover_blockers"])
+    assert all(t["value_correctness_note"] == "不能證明數值正確" for t in rep["baseline_imprecise_tables"])
+    assert rep["domains"]["paper"]["baseline_imprecise_count"] == 0
     md = w5.render_markdown_report(rep)
-    assert "Baseline-Imprecise Tables" in md
+    assert "不能證明數值正確" in md
+
+
+def test_w5_s62_official_market_injection_and_single_stmt_parity_live(tmp_path: Path) -> None:
+    """SPEC §6.2 #2 & #4: Official market data injected into BOTH engines before day start +
+    single-statement parity fallback on ops/market/research kept strictly separate from flow coverage."""
+    import psycopg
+
+    pg_dsn = _get_live_pg_dsn()
+    snap_dir = tmp_path / "base_before_1228"
+    cas = w5.seed_synthetic_trading_day_snapshot(snap_dir, "2026-12-28")
+    (snap_dir / "baseline_precision.json").write_text(json.dumps({"imprecise_tables": []}), encoding="utf-8")
+
+    # Build unfiltered 1/1 official market.sqlite containing 2026-12-28 rows absent from base_before_1228
+    official_market = tmp_path / "official_market.sqlite"
+    shutil.copy2(snap_dir / "market.sqlite", official_market)
+    ocon = sqlite3.connect(official_market)
+    ocon.execute(
+        "INSERT INTO stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price) "
+        "VALUES (1, '2026-12-28', 1052.0, 1066.0, 1049.0, 1063.0, 1063.0, 41000, 1058.5)"
+    )
+    ocon.execute(
+        "INSERT INTO market_trading_sessions (session_date, source, sample_size) VALUES ('2026-12-28', 'twse_official', 3)"
+    )
+    ocon.commit()
+    ocon.close()
+
+    # Build single-statement parity probe for `ops` (allowed) and verify it passes cleanly
+    probe_sql = "INSERT INTO scheduler_locks (lock_key, owner, expires_at) VALUES (?, ?, ?) ON CONFLICT(lock_key) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at"
+    probe_pg = "INSERT INTO ops.scheduler_locks (lock_key, owner, expires_at) VALUES ($1, $2, $3) ON CONFLICT (lock_key) DO UPDATE SET owner = EXCLUDED.owner, expires_at = EXCLUDED.expires_at"
+    reg_path = tmp_path / "probe_reg.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "stockvision-cloudsql-pg-sql-registry-v1",
+                "static": [
+                    {
+                        "domain": "ops",
+                        "direction": "write",
+                        "d1_sql": probe_sql,
+                        **_loader_fields(probe_sql),
+                        "pg_sql": probe_pg,
+                        "returns_id": False,
+                    }
+                ],
+                "templates": [],
+                "optional_where_templates": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loader = w5.DualEngineSnapshotLoader(snap_dir, pg_dsn)
+    try:
+        sqlite_conns, _ = loader.load()
+        with psycopg.connect(pg_dsn) as pg_conn:
+            inj = w5.inject_official_market_data_for_day(
+                trade_date="2026-12-28",
+                official_market_sqlite=official_market,
+                sqlite_conns=sqlite_conns,
+                pg_conn=pg_conn,
+            )
+            assert inj["total_rows_injected"] == 2
+            assert {t["table"] for t in inj["tables"]} == {"stock_prices", "market_trading_sessions"}
+            d1_cnt = sqlite_conns["market"].execute(
+                "SELECT COUNT(*) FROM stock_prices WHERE date = '2026-12-28'"
+            ).fetchone()[0]
+            with pg_conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM market.stock_prices WHERE date = '2026-12-28'")
+                pg_cnt = cur.fetchone()[0]
+            assert d1_cnt == 1 and pg_cnt == 1
+
+        reg = w5.build_w5_pg_sql_registry(generated_registry_path=reg_path, allow_handwritten_fallback=False)
+        ss_res = w5.run_single_statement_parity_probes(
+            probes=[{"domain": "ops", "d1_sql": probe_sql, "params": ["w5:probe", "owner1", "2026-12-28T06:00:00Z"]}],
+            sqlite_conns=sqlite_conns,
+            pg_dsn=pg_dsn,
+            pg_registry=reg,
+            now_utc_str="2026-12-28 05:30:00",
+        )
+        assert len(ss_res) == 1
+        assert ss_res[0]["coverage_kind"] == "single_statement_parity"
+        assert ss_res[0]["matched"] is True
+        assert ss_res[0]["d1_changes"] == 1 and ss_res[0]["pg_changes"] == 1
+
+        # Forbidden for paper/core/execution
+        with pytest.raises(ValueError, match="w5_single_stmt_fallback_forbidden_for_domain:paper"):
+            w5.run_single_statement_parity_probes(
+                probes=[{"domain": "paper", "d1_sql": "UPDATE paper_accounts SET cash = cash", "params": []}],
+                sqlite_conns=sqlite_conns,
+                pg_dsn=pg_dsn,
+                pg_registry=reg,
+                now_utc_str="2026-12-28 05:30:00",
+            )
+    finally:
+        loader.close()
+
+
+def test_w5_s62_execution_create_fill_cancel_reject_and_fail_closed_http_live(tmp_path: Path) -> None:
+    """SPEC §6.2 #2 & #6: Execution runs complete create/fill/cancel/reject lifecycle identically on
+    D1 & PG16; missing external HTTP fixture fails closed by default."""
+    import psycopg
+
+    pg_dsn = _get_live_pg_dsn()
+    snap_dir = tmp_path / "exec_snap"
+    cache_dir = tmp_path / "bundle_cache"
+    cas = _seed_production_ready_day(snap_dir, "2026-12-28", bundle_cache=cache_dir)
+
+    # 1) Default allow_missing_http_fallback=False MUST fail closed on unrecorded external HTTP
+    reg_path = _build_test_v1_registry_for_production_day(
+        snap_dir, cas, "2026-12-28", pg_dsn, tmp_path / "exec_reg.json", cache_dir
+    )
+    # Strip controller /warmup fixture so runPreMarketWarmup hits an unrecorded URL and fails closed!
+    stripped_cas = w5c.ExternalCassette(
+        trade_date=cas.trade_date,
+        kv_snapshot=dict(cas.kv_snapshot),
+        http_fixtures={"GET https://example.invalid/only-dummy": {"status_code": 200, "headers": {}, "body": "{}"}},
+    )
+    with pytest.raises(w5c.OutboundNetworkBlockedError):
+        w5.run_single_day_e2e_parity(
+            trade_date="2026-12-28",
+            snapshot_dir=snap_dir,
+            cassette=stripped_cas,
+            pg_dsn=pg_dsn,
+            generated_registry_path=reg_path,
+            flow_mode="production",
+            require_all_domains_written=False,
+        )
+
+    # 2) Verify execution domain recorded FILLED, CANCELLED, and REJECTED intents identically on D1 & PG16
+    loader = w5.DualEngineSnapshotLoader(snap_dir, pg_dsn)
+    try:
+        sqlite_conns, _ = loader.load()
+        d1_rt = w5.DualEngineRuntime("d1", sqlite_transport=w5.LocalSqliteD1Transport(sqlite_conns, now_utc_str="2026-12-28 05:30:00"))
+        pg_rt = w5.DualEngineRuntime("pg", pg_dsn=pg_dsn, pg_registry=w5.build_w5_pg_sql_registry(generated_registry_path=reg_path))
+        rep_d1 = w5c.CassetteReplayer(cas, engine_label="d1")
+        rep_pg = w5c.CassetteReplayer(cas, engine_label="pg")
+        with rep_d1.active(allow_loopback=True), d1_rt.active():
+            w5._run_controller_production_flows("2026-12-28", d1_rt, rep_d1, phases=("intraday",))
+        with rep_pg.active(allow_loopback=True), pg_rt.active():
+            w5._run_controller_production_flows("2026-12-28", pg_rt, rep_pg, phases=("intraday",))
+
+        d1_statuses = {
+            r[0] for r in sqlite_conns["execution"].execute("SELECT status FROM broker_execution_intents").fetchall()
+        }
+        with psycopg.connect(pg_dsn) as pg_conn:
+            with pg_conn.cursor() as cur:
+                cur.execute("SELECT status FROM execution.broker_execution_intents")
+                pg_statuses = {r[0] for r in cur.fetchall()}
+        assert d1_statuses == {"FILLED", "CANCELLED", "REJECTED"}
+        assert pg_statuses == {"FILLED", "CANCELLED", "REJECTED"}
+    finally:
+        loader.close()
 
 
 def test_w5_f12_chunked_diff_hash_fastpath_and_allowlist_cap_live(tmp_path: Path) -> None:
@@ -865,6 +1092,7 @@ def test_w5_mutation_red_1_pg_sql_value_and_row_mutation_detected(tmp_path: Path
                 "domain": dom,
                 "direction": direction,
                 "d1_sql": d1_sql,
+                **_loader_fields(d1_sql),
                 "pg_sql": _mutate_core_score(dom, pg_sql),
                 "returns_id": returns_id,
             }

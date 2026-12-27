@@ -43,18 +43,22 @@ Architecture:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import copy
 import datetime as dt
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -70,7 +74,7 @@ for _p in (str(SCRIPT_DIR), str(ML_CONTROLLER_DIR)):
 
 import pg_native_parity as pnp  # noqa: E402
 import w5_external_cassette as w5c  # noqa: E402
-import w5_loopback_bridge as w5b  # noqa: E402
+import w5_local_harness as w5b  # noqa: E402
 from services import d1_client as prod_d1_client  # noqa: E402
 from services import pg_d1_adapter as prod_pg_adapter  # noqa: E402
 from services import pg_native_routing as prod_routing  # noqa: E402
@@ -78,6 +82,15 @@ from services import research_trial_ledger as prod_research_ledger  # noqa: E402
 from services import verify_service as prod_verify_service  # noqa: E402
 from services.broker_execution_repository import D1BrokerExecutionRepository  # noqa: E402
 
+CUTOVER_DOMAINS: tuple[str, ...] = (
+    "core",
+    "market",
+    "ops",
+    "execution",
+    "paper",
+    "research",
+)
+NON_BLOCKING_DOMAINS: tuple[str, ...] = ("learning",)
 ALL_DOMAINS: tuple[str, ...] = (
     "core",
     "market",
@@ -86,6 +99,36 @@ ALL_DOMAINS: tuple[str, ...] = (
     "execution",
     "paper",
     "research",
+)
+FLOW_REQUIRED_DOMAINS: frozenset[str] = frozenset({"paper", "core", "execution"})
+SINGLE_STMT_FALLBACK_ALLOWED_DOMAINS: frozenset[str] = frozenset({"ops", "market", "research"})
+BASELINE_IMPRECISE_CAVEAT = "不能證明數值正確"
+DEFAULT_EXPECTED_DAILY_WRITES_PATH = SCRIPT_DIR / "w5_expected_daily_writes.json"
+DEFAULT_NODE_TIMEOUT_SECONDS = 600.0
+
+# SPEC §6.2 #4: Official daily market tables injected from 1/1 export into BOTH engines before each day.
+OFFICIAL_MARKET_DAILY_TABLES: tuple[tuple[str, str], ...] = (
+    ("stock_prices", "date"),
+    ("chip_data", "date"),
+    ("margin_data", "date"),
+    ("market_trading_sessions", "session_date"),
+    ("intraday_minute_bars", "trade_date"),
+    ("market_breadth", "date"),
+    ("sector_flow", "date"),
+    ("sector_heat", "date"),
+    ("us_market_signals", "date"),
+    ("canonical_market_daily", "date"),
+    ("canonical_chip_daily", "date"),
+    ("canonical_broker_flow_daily", "date"),
+    ("canonical_institutional_amount_daily", "date"),
+    ("canonical_broker_rank_daily", "date"),
+    ("canonical_market_index_daily", "date"),
+    ("canonical_futures_daily", "date"),
+    ("canonical_regime_context_daily", "date"),
+    ("canonical_market_summary_daily", "date"),
+    ("canonical_trading_restrictions", "date"),
+    ("stock_trading_restrictions", "date"),
+    ("finlab_source_sessions_v1", "session_date"),
 )
 
 PHASES: tuple[str, ...] = (
@@ -184,6 +227,239 @@ def _q(ident: str) -> str:
     if not _IDENT_RE.fullmatch(str(ident or "")):
         raise ValueError(f"unsafe_sql_identifier:{ident!r}")
     return f'"{ident}"'
+
+
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _resolve_git_sha(explicit_sha: str | None = None) -> str:
+    if explicit_sha and explicit_sha.strip():
+        return explicit_sha.strip()
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _infer_target_label(pg_dsn: str, explicit_target: str | None = None) -> str:
+    if explicit_target and explicit_target.strip():
+        return explicit_target.strip()
+    parsed = urllib.parse.urlsplit(pg_dsn)
+    db_name = (parsed.path or "").lstrip("/")
+    return db_name or "local_pg16"
+
+
+def _attach_receipt_metadata(
+    report: dict[str, Any],
+    *,
+    receipt_kind: str,
+    git_sha: str,
+    started_at: str,
+    finished_at: str,
+    target: str,
+) -> dict[str, Any]:
+    """SPEC §8.2 #7: Stamp git_sha, started_at, finished_at, target, and raw_output_sha256."""
+    body_for_hash = {
+        k: v
+        for k, v in report.items()
+        if k not in ("receipt", "raw_output_sha256", "git_sha", "started_at", "finished_at", "target", "receipt_kind")
+    }
+    raw_sha = hashlib.sha256(
+        json.dumps(body_for_hash, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    receipt = {
+        "receipt_kind": receipt_kind,
+        "git_sha": git_sha,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "target": target,
+        "raw_output_sha256": raw_sha,
+    }
+    report["receipt_kind"] = receipt_kind
+    report["git_sha"] = git_sha
+    report["started_at"] = started_at
+    report["finished_at"] = finished_at
+    report["target"] = target
+    report["raw_output_sha256"] = raw_sha
+    report["receipt"] = receipt
+    return report
+
+
+def build_premarket_latency_receipt(
+    report: Mapping[str, Any],
+    *,
+    git_sha: str | None = None,
+    started_at: str | None = None,
+    finished_at: str | None = None,
+    target: str | None = None,
+) -> dict[str, Any]:
+    """SPEC §8.2 #7: Emit standalone 08:45 pre-market latency receipt with mandatory fields."""
+    per_day = list(report.get("per_day") or [report])
+    day_entries = [
+        {
+            "trade_date": d.get("trade_date"),
+            "pre_market_deadline_check": dict(d.get("pre_market_deadline_check") or {}),
+        }
+        for d in per_day
+    ]
+    passed = all(bool((e["pre_market_deadline_check"] or {}).get("passed")) for e in day_entries)
+    payload: dict[str, Any] = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "verdict": "GO" if passed else "NO_GO",
+        "passed": passed,
+        "days": day_entries,
+        "note": LOCAL_LATENCY_NOTE,
+    }
+    return _attach_receipt_metadata(
+        payload,
+        receipt_kind="premarket_0845_latency",
+        git_sha=git_sha or str(report.get("git_sha") or _resolve_git_sha()),
+        started_at=started_at or str(report.get("started_at") or _utc_now_iso()),
+        finished_at=finished_at or str(report.get("finished_at") or _utc_now_iso()),
+        target=target or str(report.get("target") or "local_pg16"),
+    )
+
+
+def inject_official_market_data_for_day(
+    *,
+    trade_date: str,
+    official_market_sqlite: str | Path,
+    sqlite_conns: Mapping[str, sqlite3.Connection],
+    pg_conn: Any,
+) -> dict[str, Any]:
+    """SPEC §6.2 #4: Inject official market data for `trade_date` from unfiltered 1/1 export
+    into BOTH SQLite (D1) and PG16 before running that trading day's flows.
+    """
+    src_path = Path(official_market_sqlite)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"w5_missing_official_market_sqlite:{src_path.name}")
+    if "market" not in sqlite_conns:
+        raise RuntimeError("w5_market_domain_not_loaded_for_official_injection")
+
+    d1_con = sqlite_conns["market"]
+    src_con = sqlite3.connect(str(src_path))
+    injected_tables: list[dict[str, Any]] = []
+    total_rows = 0
+
+    try:
+        src_tables = {
+            str(r[0])
+            for r in src_con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        dst_tables = {
+            str(r[0])
+            for r in d1_con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+
+        d1_triggers = d1_con.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+        for trig_name, _sql in d1_triggers:
+            d1_con.execute(f"DROP TRIGGER {_q(str(trig_name))}")
+
+        try:
+            with pg_conn.cursor() as pg_cur:
+                for table, date_col in OFFICIAL_MARKET_DAILY_TABLES:
+                    if table not in src_tables or table not in dst_tables:
+                        continue
+                    src_cols = [str(r[1]) for r in src_con.execute(f"PRAGMA table_info({_q(table)})").fetchall()]
+                    dst_cols = [str(r[1]) for r in d1_con.execute(f"PRAGMA table_info({_q(table)})").fetchall()]
+                    if date_col not in src_cols or date_col not in dst_cols:
+                        continue
+                    cols = [c for c in dst_cols if c in src_cols]
+                    if not cols:
+                        continue
+                    col_list_sql = ", ".join(_q(c) for c in cols)
+                    rows = src_con.execute(
+                        f"SELECT {col_list_sql} FROM {_q(table)} WHERE {_q(date_col)} = ? "
+                        f"ORDER BY {col_list_sql}",
+                        (trade_date,),
+                    ).fetchall()
+                    if not rows:
+                        continue
+
+                    # Inject into SQLite (D1)
+                    d1_ph = ", ".join(["?"] * len(cols))
+                    d1_con.executemany(
+                        f"INSERT OR REPLACE INTO {_q(table)} ({col_list_sql}) VALUES ({d1_ph})",
+                        rows,
+                    )
+                    d1_injected = len(rows)
+
+                    # Inject identical rows into PG16 (triggers disabled during official load, re-enabled after)
+                    pg_cur.execute(f"ALTER TABLE {_q('market')}.{_q(table)} DISABLE TRIGGER USER")
+                    try:
+                        # Remove any pre-existing duplicate rows for this date before inserting identical snapshot rows
+                        pg_cur.execute(
+                            f"DELETE FROM {_q('market')}.{_q(table)} WHERE {_q(date_col)} = %s",
+                            (trade_date,),
+                        )
+                        pg_ph = ", ".join(["%s"] * len(cols))
+                        pg_cur.executemany(
+                            f"INSERT INTO {_q('market')}.{_q(table)} ({col_list_sql}) VALUES ({pg_ph})",
+                            rows,
+                        )
+                        # Sync serial sequence only when table has an integer `id` column
+                        if "id" in cols:
+                            pg_cur.execute(
+                                "SELECT pg_get_serial_sequence(%s, 'id')",
+                                (f"market.{table}",),
+                            )
+                            seq_row = pg_cur.fetchone()
+                            if seq_row and seq_row[0]:
+                                pg_cur.execute(f'SELECT COALESCE(MAX("id"), 0) FROM "market".{_q(table)}')
+                                max_id = int(pg_cur.fetchone()[0] or 0)
+                                if max_id > 0:
+                                    pg_cur.execute("SELECT setval(%s, %s, true)", (str(seq_row[0]), max_id))
+                    finally:
+                        pg_cur.execute(f"ALTER TABLE {_q('market')}.{_q(table)} ENABLE TRIGGER USER")
+
+                    pg_injected = len(rows)
+                    if d1_injected != pg_injected:
+                        raise RuntimeError(f"w5_official_market_injection_count_mismatch:{table}:{d1_injected}:{pg_injected}")
+
+                    rows_sha = hashlib.sha256(
+                        json.dumps(rows, sort_keys=True, separators=(",", ":"), default=repr).encode("utf-8")
+                    ).hexdigest()[:16]
+                    injected_tables.append(
+                        {
+                            "table": table,
+                            "date_column": date_col,
+                            "rows_injected_d1": d1_injected,
+                            "rows_injected_pg": pg_injected,
+                            "rows_sha256_prefix16": rows_sha,
+                        }
+                    )
+                    total_rows += d1_injected
+            d1_con.commit()
+            pg_conn.commit()
+        finally:
+            for _tname, trig_sql in d1_triggers:
+                d1_con.execute(str(trig_sql))
+            d1_con.commit()
+    finally:
+        src_con.close()
+
+    return {
+        "source": "official_market_sqlite",
+        "source_filename": src_path.name,
+        "trade_date": trade_date,
+        "tables": injected_tables,
+        "table_count": len(injected_tables),
+        "total_rows_injected": total_rows,
+    }
 
 
 def is_financial_table(domain: str, table: str) -> bool:
@@ -736,11 +1012,14 @@ class W5LayeredRegistry(prod_pg_adapter.PgSqlRegistry):
         pg_sql_mutator: Callable[[str, str], str] | None = None,
         *,
         allow_handwritten_fallback: bool = True,
+        source_path: Path | None = None,
     ) -> None:
         super().__init__(handwritten if allow_handwritten_fallback else ())
         self._production = production
         self._mutator = pg_sql_mutator
         self.allow_handwritten_fallback = allow_handwritten_fallback
+        self.source_path = source_path
+        self.fixed_now_utc: str = ""
         self.production_loaded = production is not None
         self.production_hits: set[tuple[str, str]] = set()
         self.handwritten_hits: set[tuple[str, str]] = set()
@@ -765,7 +1044,12 @@ class W5LayeredRegistry(prod_pg_adapter.PgSqlRegistry):
             hit = super()._resolve(domain, d1_sql, params)
             self.handwritten_hits.add((domain, hit.sha8))
             self.last_hit_source = "handwritten"
-        return replace(hit, pg_sql=self._mutator(domain, hit.pg_sql)) if self._mutator else hit
+        pg_sql = hit.pg_sql
+        if self._mutator:
+            pg_sql = self._mutator(domain, pg_sql)
+        if self.fixed_now_utc:
+            pg_sql = w5b.rewrite_pg_clock_sql(pg_sql, self.fixed_now_utc)
+        return replace(hit, pg_sql=pg_sql) if pg_sql != hit.pg_sql else hit
 
 
 def _registry_from_v1_static_payload(payload: Mapping[str, Any]) -> prod_pg_adapter.PgSqlRegistry:
@@ -850,6 +1134,7 @@ def build_w5_pg_sql_registry(
         handwritten,
         pg_sql_mutator,
         allow_handwritten_fallback=allow_handwritten_fallback,
+        source_path=generated_registry_path,
     )
 
 
@@ -922,6 +1207,9 @@ def _copy_sqlite_domain_into_pg(
                 sqlite_seq_highs[str(tname)] = int(seq_val)
 
     with pg_conn.cursor() as cur:
+        # The official import creates triggers after the rows; firing them here would change or refuse old rows.
+        for table in tables:
+            cur.execute(f"ALTER TABLE {_q(domain)}.{_q(table)} DISABLE TRIGGER USER")
         for table in tables:
             info = scon.execute(f"PRAGMA table_info({_q(table)})").fetchall()
             cols = [str(r[1]) for r in info]
@@ -962,8 +1250,13 @@ def _copy_sqlite_domain_into_pg(
                 seq_target = max(pg_max, sqlite_seq_highs.get(table, 0))
                 if seq_target > 0:
                     cur.execute("SELECT setval(%s, %s, true)", (seq_name, seq_target))
+        for table in tables:
+            cur.execute(f"ALTER TABLE {_q(domain)}.{_q(table)} ENABLE TRIGGER USER")
     pg_conn.commit()
     return loaded_counts
+
+
+_PRECISION_MANIFEST_MISSING = ("*", "baseline_precision.json")
 
 
 class DualEngineSnapshotLoader:
@@ -993,11 +1286,10 @@ class DualEngineSnapshotLoader:
     def _load_baseline_precision_metadata(self) -> None:
         manifest = self.snapshot_dir / "baseline_precision.json"
         if not manifest.is_file():
+            # Without it nobody knows which tables were rolled back imprecisely; the verdict must say so.
+            self.baseline_imprecise_tables[_PRECISION_MANIFEST_MISSING] = "baseline_precision.json_missing"
             return
-        try:
-            payload = json.loads(manifest.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            return
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
         for item in payload.get("imprecise_tables") or []:
             if isinstance(item, Mapping):
                 dom = str(item.get("domain") or "").strip().lower()
@@ -1076,14 +1368,18 @@ class DualEngineSnapshotLoader:
 class LocalSqliteD1Transport:
     """D1-compatible execution facade over local isolated SQLite domain snapshots."""
 
-    def __init__(self, sqlite_conns: Mapping[str, sqlite3.Connection]) -> None:
+    def __init__(self, sqlite_conns: Mapping[str, sqlite3.Connection], *, now_utc_str: str = "") -> None:
         self._conns = sqlite_conns
+        self.now_utc_str = now_utc_str
 
     def _conn(self, domain: str) -> sqlite3.Connection:
         norm = str(domain or "").strip().lower()
         if norm not in self._conns:
             raise RuntimeError(f"sqlite_domain_not_loaded:{norm}")
         return self._conns[norm]
+
+    def _pin_clock(self, sql: str) -> str:
+        return w5b.rewrite_sqlite_clock_sql(sql, self.now_utc_str) if self.now_utc_str else sql
 
     def query(
         self,
@@ -1095,7 +1391,7 @@ class LocalSqliteD1Transport:
     ) -> list[dict[str, Any]]:
         del timeout
         conn = self._conn(domain)
-        cur = conn.execute(sql, list(params or ()))
+        cur = conn.execute(self._pin_clock(sql), list(params or ()))
         if not cur.description:
             conn.commit()
             return []
@@ -1113,7 +1409,7 @@ class LocalSqliteD1Transport:
     ) -> dict[str, Any]:
         del timeout
         conn = self._conn(domain)
-        cur = conn.execute(sql, list(params or ()))
+        cur = conn.execute(self._pin_clock(sql), list(params or ()))
         results: list[dict[str, Any]] = []
         if cur.description:
             cols = [d[0] for d in cur.description]
@@ -1143,7 +1439,7 @@ class LocalSqliteD1Transport:
         changes_total = 0
         try:
             for sql, params in statements:
-                cur = conn.execute(sql, list(params or ()))
+                cur = conn.execute(self._pin_clock(sql), list(params or ()))
                 if cur.rowcount and cur.rowcount > 0:
                     changes_total += int(cur.rowcount)
             conn.commit()
@@ -1186,11 +1482,13 @@ class _W5MutatablePgTransport(prod_routing.PsycopgPgTransport):
         pool: prod_pg_adapter.PgConnectionPool,
         pg_sql_mutator: Callable[[str, str], str] | None = None,
         on_sql_executed: Callable[[str, str, int, int], None] | None = None,
+        clock_source: Any = None,
     ) -> None:
         super().__init__(connect_fn=lambda: None, domain=domain)
         self._pool = pool
         self._mutator = pg_sql_mutator
         self._on_sql_executed = on_sql_executed
+        self._clock_source = clock_source
 
     @contextlib.contextmanager
     def _acquire_conn(self) -> Iterator[Any]:
@@ -1198,7 +1496,9 @@ class _W5MutatablePgTransport(prod_routing.PsycopgPgTransport):
             yield conn
 
     def _maybe_mutate(self, sql: str) -> str:
-        return self._mutator(self._domain, sql) if self._mutator else sql
+        out = self._mutator(self._domain, sql) if self._mutator else sql
+        clock = getattr(self._clock_source, "fixed_now_utc", "") if self._clock_source is not None else ""
+        return w5b.rewrite_pg_clock_sql(out, clock) if clock else out
 
     def query(
         self,
@@ -1296,10 +1596,12 @@ class DualEngineRuntime:
         source: str,
         changes: int = 0,
         rows_returned: int = 0,
+        rows: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         canon = w5b.canonicalize_sql(sql)
         direction = "write" if w5b.is_write_sql(canon) else "read"
         tables = w5b.extract_written_tables(canon) if direction == "write" else ()
+        digest, order_digest = w5b.result_digests(rows) if direction == "read" and rows is not None else ("", "")
         self.executed_sql.append(
             w5b.ExecutedSqlRecord(
                 phase=self._trace_phase,
@@ -1311,7 +1613,9 @@ class DualEngineRuntime:
                 registry_source=source,
                 tables_written=tables,
                 changes=changes,
-                rows_returned=rows_returned,
+                rows_returned=rows_returned if rows is None else len(rows),
+                rows_digest=digest,
+                rows_order_digest=order_digest,
             )
         )
         for tbl in tables:
@@ -1332,19 +1636,26 @@ class DualEngineRuntime:
             if self._sqlite is None:
                 raise RuntimeError("w5_d1_runtime_missing_sqlite_transport")
             conn = self._sqlite._conn(norm_domain)
-            cur = conn.execute(sql, list(params or ()))
+            effective_clock = now_utc_str or self._sqlite.now_utc_str
+            exec_sql = w5b.rewrite_sqlite_clock_sql(sql, effective_clock) if effective_clock else sql
+            cur = conn.execute(exec_sql, list(params or ()))
             if cur.description is not None:
                 cols = [d[0] for d in cur.description]
                 rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-                return rows, 0, None, "sqlite_d1"
+                if not w5b.is_write_sql(sql):
+                    return rows, 0, None, "sqlite_d1"
+                conn.commit()  # INSERT/UPDATE ... RETURNING: D1 commits it and reports the changed rows
+                return rows, len(rows), int(cur.lastrowid) if cur.lastrowid is not None else None, "sqlite_d1"
             conn.commit()
             changes = max(0, int(cur.rowcount or 0))
             last_row_id = int(cur.lastrowid) if cur.lastrowid is not None else None
             return [], changes, last_row_id, "sqlite_d1"
 
-        # PG mode: execute through production pg_d1_adapter (PgSqlRegistry + PgConnectionPool)
+        # PG mode (PR #980 D1-REST proxy for Node jobs): execute through production pg_d1_adapter
         if self._pool is None or self._pg_registry is None:
             raise RuntimeError("w5_pg_runtime_not_active")
+        if now_utc_str and hasattr(self._pg_registry, "fixed_now_utc"):
+            self._pg_registry.fixed_now_utc = now_utc_str
         pg_exec_fn = getattr(self, "_raw_pg_execute", prod_pg_adapter.pg_execute)
         pg_query_fn = getattr(self, "_raw_pg_query", prod_pg_adapter.pg_query)
         is_write = w5b.is_write_sql(sql)
@@ -1385,6 +1696,7 @@ class DualEngineRuntime:
         if self.engine == "d1":
             if self._sqlite is None:
                 raise RuntimeError("w5_d1_runtime_missing_sqlite_transport")
+            effective_clock = now_utc_str or self._sqlite.now_utc_str
             # Group under savepoint on touched connections; typically all statements in a batch share one domain
             conns_touched: list[sqlite3.Connection] = []
             out: list[tuple[list[dict[str, Any]], int, int | None, str]] = []
@@ -1393,11 +1705,12 @@ class DualEngineRuntime:
                     conn = self._sqlite._conn(dom)
                     if conn not in conns_touched:
                         conns_touched.append(conn)
-                    cur = conn.execute(sql, list(params or ()))
+                    exec_sql = w5b.rewrite_sqlite_clock_sql(sql, effective_clock) if effective_clock else sql
+                    cur = conn.execute(exec_sql, list(params or ()))
                     if cur.description is not None:
                         cols = [d[0] for d in cur.description]
                         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-                        out.append((rows, 0, None, "sqlite_d1"))
+                        out.append((rows, len(rows) if w5b.is_write_sql(sql) else 0, None, "sqlite_d1"))
                     else:
                         changes = max(0, int(cur.rowcount or 0))
                         last_id = int(cur.lastrowid) if cur.lastrowid is not None else None
@@ -1412,26 +1725,42 @@ class DualEngineRuntime:
 
         if self._pool is None or self._pg_registry is None:
             raise RuntimeError("w5_pg_runtime_not_active")
-        # Single atomic PG transaction across all statements in the batch
-        pg_batch_fn = getattr(self, "_raw_pg_batch", prod_pg_adapter.pg_batch_execute)
-        domains_in_batch = {dom for dom, _s, _p in statements}
-        if len(domains_in_batch) == 1:
-            dom = next(iter(domains_in_batch))
-            res = pg_batch_fn(
-                dom,
-                [(sql, list(params or ())) for _d, sql, params in statements],
-                atomic=True,
-                pool=self._pool,
-                registry=self._pg_registry,
-            )
-            src = getattr(self._pg_registry, "last_hit_source", "production")
-            per_stmt = max(0, int(res.get("changes_total", 0)))
-            return [([], per_stmt if idx == 0 else 0, None, src) for idx in range(len(statements))]
-        # Multi-domain batch fallback
-        return [
-            self.execute_bridge_sql(dom, sql, params, now_utc_str=now_utc_str)
-            for dom, sql, params in statements
-        ]
+        if now_utc_str and hasattr(self._pg_registry, "fixed_now_utc"):
+            self._pg_registry.fixed_now_utc = now_utc_str
+        # One PG transaction, one result per statement (same contract as PgD1Adapter.batch and PR #980).
+        domains_in_batch = {str(dom or "core").strip().lower() for dom, _s, _p in statements}
+        if len(domains_in_batch) != 1:
+            raise RuntimeError("w5_batch_spans_domains")  # D1 cannot do this either
+        dom = next(iter(domains_in_batch))
+        resolved = []
+        for _d, sql, params in statements:
+            bound = prod_pg_adapter._validate_bind_params(params, dom, w5b.sql_sha8(sql))
+            hit = self._pg_registry.resolve(dom, sql, bound)
+            resolved.append((hit, getattr(self._pg_registry, "last_hit_source", "production")))
+        pg_out: list[tuple[list[dict[str, Any]], int, int | None, str]] = []
+        with self._pool.connection(domain=dom, sha8=resolved[0][0].sha8) as conn:
+            current = resolved[0][0].sha8
+            try:
+                with prod_pg_adapter._open_fidelity_raw_cursor(conn) as cur:
+                    for hit, src in resolved:
+                        current = hit.sha8
+                        cur.execute(hit.pg_sql, hit.params or None)
+                        changes = max(0, int(cur.rowcount or 0)) if hit.direction == "write" else 0
+                        rows = prod_pg_adapter._fetch_normalized_rows(cur, dom, hit.sha8)
+                        meta = prod_pg_adapter._build_execute_meta(
+                            changes=changes, rows=rows, pg_sql=hit.pg_sql, returns_id=hit.returns_id, domain=dom, sha8=hit.sha8
+                        )
+                        last_id = int(dict.__getitem__(meta, "last_row_id")) if "last_row_id" in meta else None
+                        pg_out.append((rows, changes, last_id, src))
+                conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                if isinstance(exc, prod_routing.PgExecutionError):
+                    raise
+                raise prod_routing.PgExecutionError(
+                    prod_pg_adapter._classify_pg_error_code(exc), dom, current
+                ) from None
+        return pg_out
 
     def mark_written(self, domain: str, *tables: str) -> None:
         for t in tables:
@@ -1542,7 +1871,7 @@ class DualEngineRuntime:
                             res_list.append({"results": out.get("results") or [], "meta": out.get("meta") or {}})
                         else:
                             rows = sqlite_tr.query(dom, sql, params, timeout=timeout)
-                            self._record_sql(dom, sql, source="sqlite_d1", rows_returned=len(rows))
+                            self._record_sql(dom, sql, source="sqlite_d1", rows=rows)
                             res_list.append({"results": rows, "meta": {"rows_read": len(rows)}})
                     return {"success": True, "result": res_list}
                 sql = str(body.get("sql") or "")
@@ -1553,14 +1882,14 @@ class DualEngineRuntime:
                     self._record_sql(dom, sql, source="sqlite_d1", changes=int((out.get("meta") or {}).get("changes", 0)))
                     return {"success": True, "result": [{"results": out.get("results") or [], "meta": out.get("meta") or {}}]}
                 rows = sqlite_tr.query(dom, sql, params, timeout=timeout)
-                self._record_sql(dom, sql, source="sqlite_d1", rows_returned=len(rows))
+                self._record_sql(dom, sql, source="sqlite_d1", rows=rows)
                 return {"success": True, "result": [{"results": rows, "meta": {"rows_read": len(rows)}}]}
 
             def _d1_query(sql: str, params: list[Any] | None = None, timeout: float = 60.0, *, database_id: str | None = None, domain: str | None = None) -> list[dict]:
                 dom = domain or prod_pg_adapter.resolve_domain_for_database_id(database_id) or "core"
                 self.statement_count += 1
                 rows = sqlite_tr.query(dom, sql, params, timeout=timeout)
-                self._record_sql(dom, sql, source="sqlite_d1", rows_returned=len(rows))
+                self._record_sql(dom, sql, source="sqlite_d1", rows=rows)
                 return rows
 
             def _d1_execute(sql: str, params: list[Any] | None = None, timeout: float = 60.0, *, database_id: str | None = None, domain: str | None = None) -> dict:
@@ -1648,6 +1977,7 @@ class DualEngineRuntime:
                 pool=pool,
                 pg_sql_mutator=self._pg_sql_mutator,
                 on_sql_executed=_on_native_pg_sql,
+                clock_source=registry,
             )
             for dom in ALL_DOMAINS
         }
@@ -1675,7 +2005,7 @@ class DualEngineRuntime:
         def _pg_adapter_query(domain: str, d1_sql: str, params: Any = None, **kwargs: Any) -> list[dict]:
             self.statement_count += 1
             rows = orig_pg_query(domain, d1_sql, params, **kwargs)
-            self._record_sql(domain, d1_sql, source=getattr(registry, "last_hit_source", "production"), rows_returned=len(rows))
+            self._record_sql(domain, d1_sql, source=getattr(registry, "last_hit_source", "production"), rows=rows)
             return rows
 
         def _pg_adapter_execute(domain: str, d1_sql: str, params: Any = None, **kwargs: Any) -> dict:
@@ -2635,6 +2965,7 @@ def _run_controller_production_flows(
             )
 
     # Phase 2 (intraday): Real D1BrokerExecutionRepository (PR #895 native PG routing)
+    # SPEC §6.2 #2: Exercise complete test order create -> fill, create -> cancel, and create -> reject lifecycles.
     if "intraday" in wanted:
         def _exec_repo() -> None:
             broker_repo = D1BrokerExecutionRepository(
@@ -2642,9 +2973,10 @@ def _run_controller_production_flows(
                 execute_fn=runtime.domain_execute_fn("execution"),
                 routing=runtime.routing_ctx,
             )
-            idem_key = f"w5:prod:{trade_date}:buy:2330:1"
-            packet = {
-                "idempotency_key": idem_key,
+            date_compact = trade_date.replace("-", "")
+            # Order 1: Create -> Ack -> Fill
+            packet_fill = {
+                "idempotency_key": f"w5:prod:{trade_date}:buy:2330:fill",
                 "trade_date": trade_date,
                 "approval": {"scope": "w5_production_parity"},
                 "intent": {
@@ -2659,13 +2991,13 @@ def _run_controller_production_flows(
                     ],
                 },
             }
-            res = broker_repo.reserve_intent(packet)
-            intent_id = str(res["intent_id"])
-            legs = broker_repo.list_legs(intent_id)
-            if legs:
-                claimed = broker_repo.claim_leg(intent_id, str(legs[0]["leg_key"]))
+            res_fill = broker_repo.reserve_intent(packet_fill)
+            fill_intent_id = str(res_fill["intent_id"])
+            fill_legs = broker_repo.list_legs(fill_intent_id)
+            if fill_legs:
+                claimed = broker_repo.claim_leg(fill_intent_id, str(fill_legs[0]["leg_key"]))
                 if claimed:
-                    broker_oid = f"W5PROD-{trade_date.replace('-', '')}-001"
+                    broker_oid = f"W5PROD-{date_compact}-FILL01"
                     broker_repo.mark_submit_ack(
                         str(claimed["leg_id"]),
                         broker_oid,
@@ -2690,10 +3022,92 @@ def _run_controller_production_flows(
                         },
                         source="w5_production_parity",
                     )
+
+            # Order 2: Create -> Ack -> Cancel (SPEC §6.2 #2)
+            packet_cancel = {
+                "idempotency_key": f"w5:prod:{trade_date}:buy:2454:cancel",
+                "trade_date": trade_date,
+                "approval": {"scope": "w5_production_parity"},
+                "intent": {
+                    "accountId": 1,
+                    "tradeDate": trade_date,
+                    "symbol": "2454",
+                    "side": "buy",
+                    "requestedShares": 1000,
+                    "limitPrice": 1410.0,
+                    "orderLegs": [
+                        {"lotType": "board_lot", "shares": 1000, "finlabQuantity": 1}
+                    ],
+                },
+            }
+            res_cancel = broker_repo.reserve_intent(packet_cancel)
+            cancel_intent_id = str(res_cancel["intent_id"])
+            cancel_legs = broker_repo.list_legs(cancel_intent_id)
+            if cancel_legs:
+                claimed_c = broker_repo.claim_leg(cancel_intent_id, str(cancel_legs[0]["leg_key"]))
+                if claimed_c:
+                    broker_oid_c = f"W5PROD-{date_compact}-CXL02"
+                    broker_repo.mark_submit_ack(
+                        str(claimed_c["leg_id"]),
+                        broker_oid_c,
+                        {
+                            "event_id": f"ack-{broker_oid_c}",
+                            "event_time": f"{trade_date}T01:12:00Z",
+                            "broker_order_id": broker_oid_c,
+                            "status": "ACKNOWLEDGED",
+                        },
+                    )
+                    broker_repo.record_broker_event(
+                        "ORDER_CALLBACK",
+                        {
+                            "event_id": f"cancel-{broker_oid_c}",
+                            "event_time": f"{trade_date}T01:12:05Z",
+                            "exchange_sequence": "SEQ-0002",
+                            "broker_order_id": broker_oid_c,
+                            "client_tag": str(claimed_c["client_tag"]),
+                            "status": "CANCELLED",
+                            "filled_shares": 0,
+                        },
+                        source="w5_production_parity",
+                    )
+
+            # Order 3: Create -> Reject (exercises mark_submit_rejected)
+            packet_rej = {
+                "idempotency_key": f"w5:prod:{trade_date}:sell:2317:reject",
+                "trade_date": trade_date,
+                "approval": {"scope": "w5_production_parity"},
+                "intent": {
+                    "accountId": 1,
+                    "tradeDate": trade_date,
+                    "symbol": "2317",
+                    "side": "sell",
+                    "requestedShares": 1000,
+                    "limitPrice": 201.5,
+                    "orderLegs": [
+                        {"lotType": "board_lot", "shares": 1000, "finlabQuantity": 1}
+                    ],
+                },
+            }
+            res_rej = broker_repo.reserve_intent(packet_rej)
+            rej_intent_id = str(res_rej["intent_id"])
+            rej_legs = broker_repo.list_legs(rej_intent_id)
+            if rej_legs:
+                claimed_r = broker_repo.claim_leg(rej_intent_id, str(rej_legs[0]["leg_key"]))
+                if claimed_r:
+                    broker_repo.mark_submit_rejected(
+                        str(claimed_r["leg_id"]),
+                        "w5_test_order_rejected",
+                        {
+                            "event_id": f"rej-W5PROD-{date_compact}-REJ03",
+                            "event_time": f"{trade_date}T01:14:00Z",
+                            "status": "REJECTED",
+                        },
+                    )
+
             runtime.mark_written(
                 "execution",
                 "broker_execution_intents",
-                "broker_execution_order_legs",
+                "broker_execution_legs",
                 "broker_execution_events",
             )
 
@@ -2703,7 +3117,7 @@ def _run_controller_production_flows(
             _exec_repo,
         )
 
-    # Phase 3 (post_market): Real verify_service.run_verify_pipeline (+ optional recommendation_service)
+    # Phase 3 (post_market): Real verify_service, recommendation_service, and daily_pipeline_v2
     if "post_market" in wanted:
         _run_ctrl(
             "post_market",
@@ -2712,13 +3126,59 @@ def _run_controller_production_flows(
         )
         try:
             from services import recommendation_service as _prod_rec_service  # noqa: PLC0415
-        except ImportError:
-            _prod_rec_service = None
-        if _prod_rec_service is not None:
+        except ImportError as exc:
+            steps.append(
+                {
+                    "phase": "post_market",
+                    "runtime": "controller",
+                    "function": "ml-controller/services/recommendation_service.py::re_rank_recommendations",
+                    "invoked": True,
+                    "status": "partial",
+                    "statements": 0,
+                    "elapsed_ms": 0.0,
+                    "error_type": "ImportError",
+                    "error_code": f"missing_dependency:{getattr(exc, 'name', '') or 'unknown'}",
+                }
+            )
+        else:
             _run_ctrl(
                 "post_market",
                 "ml-controller/services/recommendation_service.py::re_rank_recommendations",
                 lambda: _prod_rec_service.re_rank_recommendations(trade_date),
+            )
+
+        try:
+            from graphs import daily_pipeline_v2 as _prod_pipeline_v2  # noqa: PLC0415
+        except ImportError as exc:
+            steps.append(
+                {
+                    "phase": "post_market",
+                    "runtime": "controller",
+                    "function": "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2",
+                    "invoked": True,
+                    "status": "partial",
+                    "statements": 0,
+                    "elapsed_ms": 0.0,
+                    "error_type": "ImportError",
+                    "error_code": f"missing_dependency:{getattr(exc, 'name', '') or 'unknown'}",
+                }
+            )
+        else:
+            def _run_v2() -> Any:
+                out = asyncio.run(
+                    _prod_pipeline_v2.run_pipeline_v2(
+                        run_date=trade_date,
+                        producer_run_id=f"w5-pipeline-v2:{trade_date}",
+                    )
+                )
+                if isinstance(out, Mapping) and str(out.get("status") or "").lower() in ("error", "failed"):
+                    raise RuntimeError(f"daily_pipeline_v2_failed:{str(out.get('error') or out.get('status'))[:120]}")
+                return out
+
+            _run_ctrl(
+                "post_market",
+                "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2",
+                _run_v2,
             )
 
     # Phase 4 (strategy_learning): Real research_trial_ledger (PR #895 native PG routing)
@@ -2763,12 +3223,35 @@ def _run_controller_production_flows(
 
         _run_ctrl(
             "strategy_learning",
-            "ml-controller/services/research_trial_ledger.py::upsert_research_trial",
+            "ml-controller/services/research_trial_ledger.py::append",
             _research_ledger,
         )
 
     runtime.set_trace_context("unscoped", "unscoped")
     return steps, phase_stmts
+
+
+def _materialize_ts_pg_registry_path(
+    runtime: DualEngineRuntime,
+    cache_dir: Path,
+) -> Path:
+    """Provide the exact JSON registry file for real TS `PgD1Adapter` (applying any mutation hook)."""
+    reg = runtime._pg_registry
+    src_path = getattr(reg, "source_path", None) if reg is not None else None
+    if not src_path or not Path(src_path).is_file():
+        raise FileNotFoundError("w5_pg_registry_file_missing_for_ts_adapter")
+    if runtime._pg_sql_mutator is None:
+        return Path(src_path)
+    payload = json.loads(Path(src_path).read_text(encoding="utf-8"))
+    for entry in payload.get("static") or []:
+        if isinstance(entry, dict) and entry.get("pg_sql") and entry.get("domain"):
+            entry["pg_sql"] = runtime._pg_sql_mutator(str(entry["domain"]).lower(), str(entry["pg_sql"]))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cache_dir, 0o700)
+    out_path = cache_dir / f"w5_ts_pg_registry_{os.getpid()}_{id(runtime)}.json"
+    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.chmod(out_path, 0o600)
+    return out_path
 
 
 def run_production_four_phase_e2e_flow(
@@ -2779,50 +3262,115 @@ def run_production_four_phase_e2e_flow(
     bundle_cache_dir: Path,
     account_id: int = 1,
     phase_hooks: Mapping[str, Callable[[str, DualEngineRuntime, w5c.CassetteReplayer], Any]] | None = None,
-    allow_missing_http_fallback: bool = True,
+    allow_missing_http_fallback: bool = False,
+    allowed_missing_http_targets: set[str] | None = None,
     node_variables: Mapping[str, str] | None = None,
+    node_timeout_seconds: float = DEFAULT_NODE_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """F1 + SA #3/#4: Run REAL production Worker TS (12 functions) + Controller Python (4 services)
+    """SPEC §6.2 #5/#6/#7: Run REAL production Worker TS (12 functions) + Controller Python (5 services)
     across all 4 phases (`pre_market`, `intraday`, `post_market`, `strategy_learning`).
+
+    In PG mode, Worker TS executes SQL directly through `worker/src/lib/pgD1Adapter.ts` against local
+    PG16 (ZERO custom Python Worker-SQL bridge). Node jobs (`runBottomUpScreener`) execute through the
+    PR #980 D1-REST proxy endpoint. Missing HTTP fixtures fail closed by default.
     """
     hooks = phase_hooks or {}
+    # SPEC §6.2 #7: Pin Python RNG & SQL clock to the trading day identically on D1 and PG.
+    random.seed(f"w5:{trade_date}")
+    day_clock_utc = f"{trade_date} 05:30:00"
+    if runtime._sqlite is not None:
+        runtime._sqlite.now_utc_str = day_clock_utc
+    if runtime._pg_registry is not None and hasattr(runtime._pg_registry, "fixed_now_utc"):
+        runtime._pg_registry.fixed_now_utc = day_clock_utc
+
     bundle_path = w5b.ensure_node_flow_bundle(bundle_cache_dir, repo_root=REPO_ROOT)
 
     def _bridge_sql(dom: str, sql: str, args: Sequence[Any]) -> tuple[list[dict[str, Any]], int, int | None, str]:
-        return runtime.execute_bridge_sql(dom, sql, args, now_utc_str=bridge_srv.now_utc_str)
+        return runtime.execute_bridge_sql(dom, sql, args, now_utc_str=support_srv.now_utc_str)
 
     def _bridge_batch(stmts: Sequence[tuple[str, str, Sequence[Any]]]) -> list[tuple[list[dict[str, Any]], int, int | None, str]]:
-        return runtime.execute_bridge_batch(stmts, now_utc_str=bridge_srv.now_utc_str)
+        return runtime.execute_bridge_batch(stmts, now_utc_str=support_srv.now_utc_str)
 
-    bridge_srv = w5b.W5LoopbackBridgeServer(
+    support_srv = w5b.W5LocalSupportServer(
         engine=runtime.engine,
         cassette=cassette,
         sql_executor=_bridge_sql,
         batch_executor=_bridge_batch,
         trade_date=trade_date,
         allow_missing_http_fallback=allow_missing_http_fallback,
+        allowed_missing_http_targets=allowed_missing_http_targets,
     )
-    bridge_srv.start()
+    support_srv.start()
+    ts_reg_path: Path | None = None
     try:
+        if runtime.engine == "pg":
+            ts_reg_path = _materialize_ts_pg_registry_path(runtime, bundle_cache_dir)
         worker_vars = {
             "OFFICIAL_SUPPLEMENTAL_FETCH_MODE": "disabled",
             **(dict(node_variables or {})),
         }
         node_receipt = w5b.run_node_production_flows(
-            bridge=bridge_srv,
+            bridge=support_srv,
             bundle_path=bundle_path,
             trade_date=trade_date,
             account_id=account_id,
             variables=worker_vars,
+            timeout_seconds=node_timeout_seconds,
+            engine=runtime.engine,
+            pg_dsn=runtime._pg_dsn if runtime.engine == "pg" else None,
+            pg_registry_path=ts_reg_path,
         )
     finally:
-        bridge_srv.stop()
+        support_srv.stop()
 
-    # Merge Worker bridge telemetry into runtime
-    runtime.executed_sql.extend(bridge_srv.executed_sql)
-    runtime.written_tables.update(bridge_srv.written_tables)
+    # SPEC §6.2 #6: Even if a Worker function catches fetch() errors internally, fail closed
+    # whenever allow_missing_http_fallback=False and any unallowlisted unrecorded HTTP occurred.
+    if not allow_missing_http_fallback and support_srv.unrecorded_http:
+        allowed_set = set(allowed_missing_http_targets or ())
+        for (_fn, method, target), _cnt in sorted(support_srv.unrecorded_http.items()):
+            if f"unrecorded_http:{method} {target}" not in allowed_set:
+                raise w5c.OutboundNetworkBlockedError(
+                    f"unrecorded_http_request:{method}:{target}",
+                    host=target.split("/", 1)[0],
+                )
 
-    # Run real Controller Python production services
+    # Merge D1-REST proxy / D1-SQLite telemetry from local support server
+    runtime.executed_sql.extend(support_srv.executed_sql)
+    runtime.written_tables.update(support_srv.written_tables)
+
+    # Merge direct TS `pgD1Adapter.ts` telemetry from PG mode
+    pg_missing_reg = list(support_srv.missing_registry_sql)
+    pg_sql_errors = list(support_srv.sql_errors)
+    for item in node_receipt.get("pg_executed_sql") or []:
+        rec = w5b.ExecutedSqlRecord(
+            phase=str(item.get("phase") or "unscoped"),
+            function=str(item.get("function") or "unscoped"),
+            domain=str(item.get("domain") or "core"),
+            direction=str(item.get("direction") or "read"),
+            sha8=str(item.get("sha8") or ""),
+            canonical_sql=str(item.get("canonical_sql") or ""),
+            registry_source=str(item.get("registry_source") or "ts_pg_d1_adapter"),
+            tables_written=tuple(item.get("tables_written") or ()),
+            changes=int(item.get("changes") or 0),
+            rows_returned=int(item.get("rows_returned") or 0),
+            rows_digest=str(item.get("rows_digest") or ""),
+            rows_order_digest=str(item.get("rows_order_digest") or ""),
+        )
+        runtime.executed_sql.append(rec)
+        runtime.statement_count += 1
+        if runtime._pg_registry is not None and hasattr(runtime._pg_registry, "production_hits"):
+            runtime._pg_registry.production_hits.add((rec.domain, rec.sha8))
+    for pair in node_receipt.get("pg_written_tables") or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            runtime.written_tables.add((str(pair[0]), str(pair[1])))
+    pg_missing_reg.extend(node_receipt.get("pg_missing_registry_sql") or [])
+    pg_sql_errors.extend(node_receipt.get("pg_sql_errors") or [])
+
+    # Run real Controller Python production services (with pinned trading-day clock)
+    if runtime._sqlite is not None:
+        runtime._sqlite.now_utc_str = day_clock_utc
+    if runtime._pg_registry is not None and hasattr(runtime._pg_registry, "fixed_now_utc"):
+        runtime._pg_registry.fixed_now_utc = day_clock_utc
     ctrl_steps, _ = _run_controller_production_flows(trade_date, runtime, cassette)
 
     # Execute optional test hooks (e.g. outbound-network kill-switch mutation RED test)
@@ -2849,6 +3397,11 @@ def run_production_four_phase_e2e_flow(
         step["statements"] = len(fn_recs)
         step["writes"] = sum(1 for r in fn_recs if r.direction == "write")
         step["reads"] = sum(1 for r in fn_recs if r.direction == "read")
+        step["rows_changed"] = sum(r.changes for r in fn_recs if r.direction == "write")
+        step["kv_writes"] = support_srv.kv_writes.get(step["function"], 0)
+        step["domains_touched"] = sorted(
+            set(w5b.PRODUCTION_FLOW_DOMAINS.get(step["function"], ())) | {r.domain for r in fn_recs}
+        )
 
     timings: dict[str, dict[str, Any]] = {}
     for phase in PHASES:
@@ -2866,8 +3419,123 @@ def run_production_four_phase_e2e_flow(
     return {
         "timings": timings,
         "executed_functions": all_steps,
-        "missing_registry_sql": list(bridge_srv.missing_registry_sql),
+        "pg_adapter_mode": str(node_receipt.get("pg_adapter_mode") or ("ts_pgD1Adapter_direct" if runtime.engine == "pg" else "sqlite_d1_local")),
+        "missing_registry_sql": pg_missing_reg,
+        "sql_errors": pg_sql_errors,
+        "unrecorded_http": [
+            {"function": fn, "method": method, "target": target, "count": count}
+            for (fn, method, target), count in sorted(support_srv.unrecorded_http.items())
+        ],
+        "stubbed_calls": [
+            {"function": fn, "op": op, "count": count}
+            for (fn, op), count in sorted(support_srv.stubbed_calls.items())
+        ],
     }
+
+
+def run_single_statement_parity_probes(
+    *,
+    probes: Sequence[Mapping[str, Any]],
+    sqlite_conns: Mapping[str, sqlite3.Connection],
+    pg_dsn: str,
+    pg_registry: W5LayeredRegistry,
+    now_utc_str: str,
+) -> list[dict[str, Any]]:
+    """SPEC §6.2 #2: Explicit single-statement D1-vs-PG parity fallback for `ops`, `market`,
+    `research` (and non-blocking `learning`).
+
+    STRICTLY FORBIDDEN for `paper`, `core`, and `execution` (raises ValueError).
+    Never mixed with production flow coverage; each statement is executed inside a rolled-back
+    savepoint on BOTH engines using the same snapshot data and listed explicitly in the report.
+    """
+    import psycopg  # type: ignore[import-not-found]
+
+    if not probes:
+        return []
+    pnp.assert_safe_local_test_dsn(pg_dsn)
+    results: list[dict[str, Any]] = []
+
+    with psycopg.connect(pg_dsn) as pg_conn:
+        for idx, probe in enumerate(probes):
+            dom = str(probe.get("domain") or "").strip().lower()
+            if dom in FLOW_REQUIRED_DOMAINS:
+                raise ValueError(f"w5_single_stmt_fallback_forbidden_for_domain:{dom}")
+            if dom not in SINGLE_STMT_FALLBACK_ALLOWED_DOMAINS and dom not in NON_BLOCKING_DOMAINS:
+                raise ValueError(f"w5_single_stmt_fallback_unknown_domain:{dom}")
+            d1_sql = str(probe.get("d1_sql") or "").strip()
+            params = list(probe.get("params") or [])
+            canon = w5b.canonicalize_sql(d1_sql)
+            sha8 = str(probe.get("sha8") or w5b.sql_sha8(canon))
+            sp_name = f"w5_single_probe_{idx}"
+
+            # D1 execution under rolled-back savepoint
+            d1_con = sqlite_conns[dom]
+            d1_changes = 0
+            d1_rows: list[dict[str, Any]] = []
+            d1_error = ""
+            d1_con.execute(f"SAVEPOINT {sp_name}")
+            try:
+                exec_d1_sql = w5b.rewrite_sqlite_clock_sql(d1_sql, now_utc_str) if now_utc_str else d1_sql
+                cur = d1_con.execute(exec_d1_sql, params)
+                if cur.description is not None:
+                    cols = [d[0] for d in cur.description]
+                    d1_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+                    d1_changes = len(d1_rows) if w5b.is_write_sql(canon) else 0
+                else:
+                    d1_changes = max(0, int(cur.rowcount or 0))
+            except Exception as exc:
+                d1_error = f"{type(exc).__name__}"
+            finally:
+                d1_con.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                d1_con.execute(f"RELEASE SAVEPOINT {sp_name}")
+
+            # PG execution under rolled-back savepoint via real pg_d1_adapter resolution
+            pg_changes = 0
+            pg_rows: list[dict[str, Any]] = []
+            pg_error = ""
+            pg_registry.fixed_now_utc = now_utc_str
+            try:
+                bound = prod_pg_adapter._validate_bind_params(params, dom, sha8)
+                hit = pg_registry.resolve(dom, d1_sql, bound)
+                with pg_conn.cursor() as pcur:
+                    pcur.execute(f"SAVEPOINT {sp_name}")
+                    try:
+                        with prod_pg_adapter._open_fidelity_raw_cursor(pg_conn) as fcur:
+                            fcur.execute(hit.pg_sql, hit.params or None)
+                            pg_changes = max(0, int(fcur.rowcount or 0)) if hit.direction == "write" else 0
+                            pg_rows = prod_pg_adapter._fetch_normalized_rows(fcur, dom, hit.sha8)
+                    except Exception as exc:
+                        pg_error = prod_pg_adapter._classify_pg_error_code(exc)
+                    finally:
+                        pcur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        pcur.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except prod_pg_adapter.PgSqlMissingError:
+                pg_error = "pg_sql_missing"
+            except Exception as exc:
+                pg_error = str(getattr(exc, "code", "") or type(exc).__name__)
+
+            d1_dig = w5b.result_digests(d1_rows) if d1_rows else ("", "")
+            pg_dig = w5b.result_digests(pg_rows) if pg_rows else ("", "")
+            matched = (
+                not d1_error
+                and not pg_error
+                and d1_changes == pg_changes
+                and d1_dig[0] == pg_dig[0]
+            )
+            results.append(
+                {
+                    "coverage_kind": "single_statement_parity",
+                    "domain": dom,
+                    "sha8": sha8,
+                    "tables": list(w5b.extract_written_tables(canon)),
+                    "d1_changes": d1_changes,
+                    "pg_changes": pg_changes,
+                    "d1_error": d1_error,
+                    "pg_error": pg_error,
+                    "matched": matched,
+                }
+            )
+    return results
 
 
 def run_four_phase_e2e_flow(
@@ -3553,6 +4221,60 @@ LOCAL_LATENCY_NOTE = (
 )
 
 
+def _manifest_write_matches_record(
+    item: Mapping[str, Any],
+    rec: w5b.ExecutedSqlRecord,
+) -> bool:
+    """SPEC §6.2 #1: Match a daily-write manifest item against an executed SQL record.
+
+    Supports:
+      - exact `(domain, sha8)` match
+      - prefix match (`match_mode == "prefix"` or `truncated == True` for >=4096-char truncated SQL)
+      - dynamic placeholder pattern match (`match_mode == "pattern"` for variable-arity `IN (?, ?, ...)`)
+    """
+    dom = str(item.get("domain") or "").strip().lower()
+    if dom != rec.domain:
+        return False
+    item_sha = str(item.get("sha8") or "").strip()
+    if not item_sha and item.get("d1_sql"):
+        item_sha = w5b.sql_sha8(str(item.get("d1_sql")))
+    if item_sha and item_sha == rec.sha8:
+        return True
+    match_mode = str(item.get("match_mode") or "exact").strip().lower()
+    if match_mode == "prefix" or bool(item.get("truncated")):
+        prefix = str(item.get("sql_prefix") or "").strip()
+        if not prefix and item.get("d1_sql"):
+            prefix = w5b.canonicalize_sql(str(item["d1_sql"]))[:2048]
+        if prefix and rec.canonical_sql.startswith(prefix):
+            return True
+    if match_mode == "pattern" or item.get("normalized_pattern"):
+        norm_pat = str(item.get("normalized_pattern") or "").strip()
+        if not norm_pat and item.get("d1_sql"):
+            norm_pat = w5b.normalize_dynamic_sql_pattern(str(item["d1_sql"]))
+        if norm_pat and w5b.normalize_dynamic_sql_pattern(rec.canonical_sql) == norm_pat:
+            return True
+    return False
+
+
+def _domains_for_function(
+    fn_name: str,
+    observed_domains_by_fn: Mapping[str, set[str]],
+) -> set[str]:
+    """SPEC §6.2 #3: Return ALL domains touched by a function (static map union runtime-observed)."""
+    static_doms = set(w5b.PRODUCTION_FLOW_DOMAINS.get(fn_name, ()))
+    obs_doms = set(observed_domains_by_fn.get(fn_name) or ())
+    if not static_doms and not obs_doms:
+        # Match by short function suffix if caller passed short name
+        short = fn_name.split("::")[-1]
+        for full_fn, doms in w5b.PRODUCTION_FLOW_DOMAINS.items():
+            if full_fn.endswith(f"::{short}"):
+                static_doms.update(doms)
+        for full_fn, doms in observed_domains_by_fn.items():
+            if full_fn.endswith(f"::{short}"):
+                obs_doms.update(doms)
+    return static_doms | obs_doms
+
+
 def _compute_production_coverage(
     *,
     flow_mode: str,
@@ -3562,8 +4284,9 @@ def _compute_production_coverage(
     executed_functions: Sequence[Mapping[str, Any]],
     missing_registry_sql: Sequence[Mapping[str, Any]],
     expected_daily_sql: Mapping[str, Any] | None = None,
+    single_statement_parity: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build exact SA #3/#4 SQL & function coverage summary."""
+    """Build exact SPEC §6.2 #1/#2 SQL & function coverage summary (strictly separating flow vs single-stmt parity)."""
     if flow_mode != "production":
         return {
             "flow_mode": flow_mode,
@@ -3575,10 +4298,15 @@ def _compute_production_coverage(
             "production_flows_not_run": [f"{phase}:{flow}" for phase, flow in PRODUCTION_FLOWS_NOT_RUN],
             "expected_daily_write_count": 0,
             "executed_daily_write_count": 0,
+            "flow_covered_write_count": 0,
+            "single_statement_parity_write_count": 0,
             "daily_write_coverage_pct": 0.0,
+            "flow_write_coverage_pct": 0.0,
+            "single_statement_parity_statements": [],
             "uncovered_write_statements": [],
             "uncovered_read_statements": [],
             "unexplained_uncovered_read_count": 0,
+            "by_domain": {},
         }
 
     invoked_set = {
@@ -3594,12 +4322,13 @@ def _compute_production_coverage(
         if (phase, flow) not in invoked_set and flow not in invoked_fns
     ]
 
-    d1_writes = {(r.domain, r.sha8): r for r in d1_executed_sql if r.direction == "write"}
-    pg_prod_writes = {
-        (r.domain, r.sha8): r
+    d1_write_recs = [r for r in d1_executed_sql if r.direction == "write"]
+    pg_prod_write_recs = [
+        r
         for r in pg_executed_sql
-        if r.direction == "write" and r.registry_source in ("production", "production_native_routing")
-    }
+        if r.direction == "write"
+        and r.registry_source in ("production", "ts_pg_d1_adapter", "production_native_routing")
+    ]
     pg_native_write_sigs = {
         (r.domain, r.function, r.tables_written)
         for r in pg_executed_sql
@@ -3612,7 +4341,20 @@ def _compute_production_coverage(
         if r.direction == "read" and r.registry_source == "production_native_routing"
     }
 
-    # Expected daily writes/reads: either caller-supplied manifest OR the live D1 production execution set
+    # Index explicitly verified single-statement parity results (ONLY valid for ops/market/research/learning)
+    ss_passed_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+    ss_all_list: list[dict[str, Any]] = []
+    for item in single_statement_parity or []:
+        dom = str(item.get("domain") or "").strip().lower()
+        if dom in FLOW_REQUIRED_DOMAINS:
+            raise ValueError(f"w5_single_stmt_fallback_forbidden_for_domain:{dom}")
+        sha = str(item.get("sha8") or "").strip()
+        rec_out = {**dict(item), "coverage_kind": "single_statement_parity"}
+        ss_all_list.append(rec_out)
+        if dom and sha and bool(item.get("matched")):
+            ss_passed_by_key[(dom, sha)] = rec_out
+
+    # Expected daily writes/reads: the reviewed manifest (every statement of a real trading day) plus this run
     expected_writes: dict[tuple[str, str], dict[str, Any]] = {}
     expected_reads: dict[tuple[str, str], dict[str, Any]] = {}
     if expected_daily_sql:
@@ -3626,6 +4368,13 @@ def _compute_production_coverage(
                         "sha8": sha,
                         "function": str(item.get("function") or ""),
                         "tables": list(item.get("tables") or []),
+                        "d1_sql": str(item.get("d1_sql") or ""),
+                        "match_mode": str(item.get("match_mode") or "exact"),
+                        "truncated": bool(item.get("truncated", False)),
+                        "sql_prefix": str(item.get("sql_prefix") or ""),
+                        "normalized_pattern": str(item.get("normalized_pattern") or ""),
+                        "source": str(item.get("source") or "manifest"),
+                        "no_effect_reason": str(item.get("no_effect_reason") or "").strip(),
                     }
         for item in expected_daily_sql.get("reads") or []:
             if isinstance(item, Mapping):
@@ -3638,34 +4387,108 @@ def _compute_production_coverage(
                         "function": str(item.get("function") or ""),
                         "uncovered_reason": str(item.get("uncovered_reason") or "").strip(),
                     }
-    else:
-        for key, rec in d1_writes.items():
-            expected_writes[key] = {
-                "domain": rec.domain,
-                "sha8": rec.sha8,
-                "function": rec.function,
-                "tables": list(rec.tables_written),
-            }
-        for rec in d1_executed_sql:
-            if rec.direction == "read":
-                expected_reads[(rec.domain, rec.sha8)] = {
+
+    # What D1 ran today is always expected on PG too, on top of the manifest.
+    for rec in d1_write_recs:
+        if not any(_manifest_write_matches_record(info, rec) for info in expected_writes.values()):
+            expected_writes.setdefault(
+                (rec.domain, rec.sha8),
+                {
                     "domain": rec.domain,
                     "sha8": rec.sha8,
                     "function": rec.function,
-                    "uncovered_reason": "",
-                }
+                    "tables": list(rec.tables_written),
+                    "d1_sql": rec.canonical_sql,
+                    "match_mode": "exact",
+                    "truncated": False,
+                    "sql_prefix": "",
+                    "normalized_pattern": "",
+                    "source": "d1_live_run",
+                    "no_effect_reason": "",
+                },
+            )
+    for rec in d1_executed_sql:
+        if rec.direction == "read":
+            expected_reads.setdefault(
+                (rec.domain, rec.sha8),
+                {"domain": rec.domain, "sha8": rec.sha8, "function": rec.function, "uncovered_reason": ""},
+            )
 
-    uncovered_writes = [
-        info
-        for key, info in sorted(expected_writes.items())
-        if key not in pg_prod_writes
-        and (info["domain"], info["function"], tuple(info["tables"])) not in pg_native_write_sigs
-    ]
-    executed_write_count = len(expected_writes) - len(uncovered_writes)
-    write_cov_pct = (
-        round((executed_write_count / len(expected_writes)) * 100.0, 2)
-        if expected_writes
-        else 0.0
+    flow_covered: list[dict[str, Any]] = []
+    single_stmt_covered: list[dict[str, Any]] = []
+    uncovered_writes: list[dict[str, Any]] = []
+    by_domain: dict[str, dict[str, Any]] = {
+        dom: {
+            "domain": dom,
+            "in_cutover_scope": dom in CUTOVER_DOMAINS,
+            "coverage_policy": (
+                "flow_required" if dom in FLOW_REQUIRED_DOMAINS else "flow_preferred_single_stmt_fallback_allowed"
+            ),
+            "expected_writes": 0,
+            "flow_covered_writes": 0,
+            "single_statement_parity_writes": 0,
+            "uncovered_writes": 0,
+            "flow_write_coverage_pct": 0.0,
+        }
+        for dom in ALL_DOMAINS
+    }
+
+    for key, info in sorted(expected_writes.items()):
+        dom = info["domain"]
+        dom_slot = by_domain.setdefault(
+            dom,
+            {
+                "domain": dom,
+                "in_cutover_scope": dom in CUTOVER_DOMAINS,
+                "coverage_policy": (
+                    "flow_required" if dom in FLOW_REQUIRED_DOMAINS else "flow_preferred_single_stmt_fallback_allowed"
+                ),
+                "expected_writes": 0,
+                "flow_covered_writes": 0,
+                "single_statement_parity_writes": 0,
+                "uncovered_writes": 0,
+                "flow_write_coverage_pct": 0.0,
+            },
+        )
+        dom_slot["expected_writes"] += 1
+
+        in_flow = any(_manifest_write_matches_record(info, r) for r in pg_prod_write_recs) or (
+            (dom, info["function"], tuple(info["tables"])) in pg_native_write_sigs
+        )
+        summary_item = {
+            "domain": dom,
+            "sha8": info["sha8"],
+            "function": info["function"],
+            "tables": list(info["tables"]),
+            "match_mode": info["match_mode"],
+            "source": info["source"],
+        }
+        if in_flow:
+            dom_slot["flow_covered_writes"] += 1
+            flow_covered.append({**summary_item, "coverage_kind": "flow"})
+        elif dom not in FLOW_REQUIRED_DOMAINS and key in ss_passed_by_key:
+            dom_slot["single_statement_parity_writes"] += 1
+            single_stmt_covered.append({**summary_item, "coverage_kind": "single_statement_parity"})
+        else:
+            dom_slot["uncovered_writes"] += 1
+            uncovered_writes.append(summary_item)
+
+    for dom_slot in by_domain.values():
+        exp_n = dom_slot["expected_writes"]
+        dom_slot["flow_write_coverage_pct"] = (
+            round((dom_slot["flow_covered_writes"] / exp_n) * 100.0, 2) if exp_n else 100.0
+        )
+
+    cutover_expected = sum(by_domain[d]["expected_writes"] for d in CUTOVER_DOMAINS)
+    cutover_flow = sum(by_domain[d]["flow_covered_writes"] for d in CUTOVER_DOMAINS)
+    cutover_ss = sum(by_domain[d]["single_statement_parity_writes"] for d in CUTOVER_DOMAINS)
+    total_expected = len(expected_writes)
+    total_covered = len(flow_covered) + len(single_stmt_covered)
+    # Keep flow coverage strictly separate from single-statement parity fallback!
+    flow_cov_pct = round((len(flow_covered) / total_expected) * 100.0, 2) if total_expected else 0.0
+    write_cov_pct = round((total_covered / total_expected) * 100.0, 2) if total_expected else 0.0
+    cutover_cov_pct = (
+        round(((cutover_flow + cutover_ss) / cutover_expected) * 100.0, 2) if cutover_expected else 0.0
     )
 
     uncovered_reads: list[dict[str, Any]] = []
@@ -3694,14 +4517,208 @@ def _compute_production_coverage(
         "missing_registry_details": list(missing_registry_sql),
         "executed_functions": list(executed_functions),
         "production_flows_not_run": not_run,
-        "expected_daily_write_count": len(expected_writes),
-        "executed_daily_write_count": executed_write_count,
+        "expected_daily_write_count": total_expected,
+        "executed_daily_write_count": total_covered,
+        "flow_covered_write_count": len(flow_covered),
+        "single_statement_parity_write_count": len(single_stmt_covered),
+        "flow_write_coverage_pct": flow_cov_pct,
         "daily_write_coverage_pct": write_cov_pct,
+        "cutover_6domain_expected_writes": cutover_expected,
+        "cutover_6domain_flow_covered_writes": cutover_flow,
+        "cutover_6domain_single_stmt_writes": cutover_ss,
+        "cutover_6domain_coverage_pct": cutover_cov_pct,
+        "single_statement_parity_statements": ss_all_list,
         "uncovered_write_statements": uncovered_writes,
         "uncovered_read_statements": uncovered_reads,
         "unexplained_uncovered_read_count": unexplained_uncovered_reads,
+        "by_domain": by_domain,
         "total_d1_sql_executed": len(d1_executed_sql),
         "total_pg_sql_executed": len(pg_executed_sql),
+    }
+
+
+# Gaps a reviewed manifest may accept with a written reason. Differences between the engines are never on it.
+_ACCEPTABLE_GAP_PREFIXES = ("unrecorded_http:", "stubbed_step:", "flow_without_effect:")
+
+
+def _run_evidence(
+    d1_meta: Mapping[str, Any],
+    pg_meta: Mapping[str, Any],
+    d1_sql: Sequence[w5b.ExecutedSqlRecord],
+    pg_sql: Sequence[w5b.ExecutedSqlRecord],
+    expected_daily_sql: Mapping[str, Any] | None,
+    single_statement_parity: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """SPEC §6.2 #2/#3/#6: What row comparison cannot see — with per-domain & cross-domain attribution."""
+    global_blockers: list[str] = []
+    domain_blockers: dict[str, list[str]] = defaultdict(list)
+
+    observed_domains_by_fn: dict[str, set[str]] = defaultdict(set)
+    for rec in list(d1_sql) + list(pg_sql):
+        observed_domains_by_fn[rec.function].add(rec.domain)
+    for meta in (d1_meta, pg_meta):
+        for step in meta.get("executed_functions") or []:
+            fn = str(step.get("function") or "")
+            for dom in step.get("domains_touched") or ():
+                observed_domains_by_fn[fn].add(str(dom))
+
+    def _add_fn_blocker(fn_name: str, blocker: str) -> None:
+        touched = _domains_for_function(fn_name, observed_domains_by_fn)
+        if not touched:
+            global_blockers.append(blocker)
+            return
+        for dom in sorted(touched):
+            domain_blockers[dom].append(blocker)
+
+    d1_step_by_fn: dict[str, Mapping[str, Any]] = {
+        str(s.get("function") or ""): s for s in (d1_meta.get("executed_functions") or [])
+    }
+
+    for engine, meta in (("d1", d1_meta), ("pg", pg_meta)):
+        for step in meta.get("executed_functions") or []:
+            fn_full = str(step["function"])
+            short = fn_full.split("::")[-1]
+            if step.get("status") != "ok":
+                why = step.get("error_code") or step.get("error_type") or step.get("status")
+                _add_fn_blocker(fn_full, f"flow_not_completed:{engine}:{short}:{why}")
+            elif engine == "d1" and not step.get("rows_changed") and not step.get("kv_writes"):
+                _add_fn_blocker(fn_full, f"flow_without_effect:{short}")
+
+    def _errors(meta: Mapping[str, Any]) -> set[tuple[str, str, str]]:
+        return {(str(e["function"]), str(e["domain"]), str(e["sha8"])) for e in meta.get("sql_errors") or []}
+
+    d1_err, pg_err = _errors(d1_meta), _errors(pg_meta)
+    for _fn, dom, _sha in sorted(pg_err - d1_err):
+        domain_blockers[dom].append(f"sql_failed_only_on_pg:{len(pg_err - d1_err)}")
+    for _fn, dom, _sha in sorted(d1_err - pg_err):
+        domain_blockers[dom].append(f"sql_failed_only_on_d1:{len(d1_err - pg_err)}")
+
+    unrecorded_http_by_gap: dict[str, set[str]] = defaultdict(set)
+    for item in d1_meta.get("unrecorded_http") or []:
+        gap_str = f"unrecorded_http:{item['method']} {item['target']}"
+        fn_full = str(item.get("function") or "")
+        unrecorded_http_by_gap[gap_str].add(fn_full)
+        _add_fn_blocker(fn_full, gap_str)
+    for item in d1_meta.get("stubbed_calls") or []:
+        gap_str = f"stubbed_step:{item['op']}"
+        _add_fn_blocker(str(item.get("function") or ""), gap_str)
+
+    # Same statement, same order of execution: both engines must return the same rows / change the same count.
+    def _by_key(records: Sequence[w5b.ExecutedSqlRecord]) -> dict[tuple[str, str, str], list[w5b.ExecutedSqlRecord]]:
+        out: dict[tuple[str, str, str], list[w5b.ExecutedSqlRecord]] = defaultdict(list)
+        for rec in records:
+            if rec.registry_source != "production_native_routing":
+                out[(rec.function, rec.domain, rec.sha8)].append(rec)
+        return out
+
+    mismatches: list[dict[str, Any]] = []
+    d1_by, pg_by = _by_key(d1_sql), _by_key(pg_sql)
+    for key in sorted(set(d1_by) & set(pg_by)):
+        left, right = d1_by[key], pg_by[key]
+        kinds: dict[str, int] = defaultdict(int)
+        if len(left) != len(right):
+            kinds["execution_count"] += abs(len(left) - len(right))
+        ordered = " ORDER BY " in left[0].canonical_sql.upper()
+        for a, b in zip(left, right):
+            if a.direction == "write":
+                kinds["rows_changed"] += int(a.changes != b.changes)
+            elif a.rows_digest and b.rows_digest:
+                if a.rows_digest != b.rows_digest:
+                    kinds["read_rows"] += 1
+                elif ordered and a.rows_order_digest != b.rows_order_digest:
+                    kinds["read_order"] += 1
+        found = {k: v for k, v in kinds.items() if v}
+        if found:
+            mismatches.append({"function": key[0], "domain": key[1], "sha8": key[2], **found})
+            domain_blockers[key[1]].append(f"statement_result_mismatch:{len(mismatches)}")
+    if mismatches:
+        # Normalize mismatch count token per affected domain
+        affected_doms = {m["domain"] for m in mismatches}
+        for dom in affected_doms:
+            domain_blockers[dom] = [b for b in domain_blockers[dom] if not b.startswith("statement_result_mismatch:")]
+            dom_cnt = sum(1 for m in mismatches if m["domain"] == dom)
+            domain_blockers[dom].append(f"statement_result_mismatch:{dom_cnt}")
+
+    # Failed single-statement parity probes fail their domain explicitly
+    for ss in single_statement_parity or []:
+        dom = str(ss.get("domain") or "").strip().lower()
+        if not bool(ss.get("matched")):
+            domain_blockers[dom].append(f"single_statement_parity_failed:{dom}:{ss.get('sha8', '')}")
+
+    if not (expected_daily_sql or {}).get("writes"):
+        global_blockers.append("daily_sql_manifest_missing")
+
+    # SPEC §6.2 #6: Validate accepted_gaps; unrecorded_http MUST be signed by Claude AND the function
+    # must still have mutated rows (every write still ran).
+    accepted_reasons: dict[str, str] = {}
+    for item in (expected_daily_sql or {}).get("accepted_gaps") or []:
+        gap = str(item.get("gap") or "")
+        reason = str(item.get("reason") or "").strip()
+        signed_by = str(item.get("signed_by") or item.get("reviewer") or "").strip().lower()
+        if not gap.startswith(_ACCEPTABLE_GAP_PREFIXES) or not reason:
+            raise ValueError(f"w5_accepted_gap_invalid:{gap[:80]}")
+        if gap.startswith("unrecorded_http:"):
+            if signed_by != "claude":
+                raise ValueError(f"w5_accepted_gap_invalid:requires_claude_signature:{gap[:80]}")
+            # Verify every calling function that hit this missing HTTP still mutated rows!
+            for fn_full in unrecorded_http_by_gap.get(gap, ()):
+                step = d1_step_by_fn.get(fn_full)
+                if step is not None and (step.get("status") != "ok" or not step.get("rows_changed")):
+                    raise ValueError(f"w5_accepted_gap_invalid:writes_not_executed_after_missing_http:{gap[:80]}")
+        accepted_reasons[gap] = reason
+
+    changed_d1_recs = [r for r in d1_sql if r.direction == "write" and r.changes > 0]
+    ss_passed_keys = {
+        (str(ss.get("domain") or "").lower(), str(ss.get("sha8") or ""))
+        for ss in (single_statement_parity or [])
+        if bool(ss.get("matched")) and str(ss.get("domain") or "").lower() not in FLOW_REQUIRED_DOMAINS
+    }
+
+    no_effect_by_domain: dict[str, int] = defaultdict(int)
+    for item in (expected_daily_sql or {}).get("writes") or []:
+        if str(item.get("no_effect_reason") or "").strip():
+            continue
+        dom = str(item.get("domain") or "").strip().lower()
+        sha = str(item.get("sha8") or w5b.sql_sha8(str(item.get("d1_sql") or "")))
+        if any(_manifest_write_matches_record(item, r) for r in changed_d1_recs):
+            continue
+        if dom not in FLOW_REQUIRED_DOMAINS and (dom, sha) in ss_passed_keys:
+            continue
+        no_effect_by_domain[dom] += 1
+    for dom, cnt in sorted(no_effect_by_domain.items()):
+        domain_blockers[dom].append(f"daily_write_without_effect:{cnt}")
+
+    # Filter accepted gaps out of global and per-domain blockers
+    filtered_global = sorted({b for b in global_blockers if b not in accepted_reasons})
+    filtered_by_domain: dict[str, list[str]] = {}
+    all_seen: set[str] = set(global_blockers)
+    for dom, blist in domain_blockers.items():
+        all_seen.update(blist)
+        kept = sorted({b for b in blist if b not in accepted_reasons})
+        if kept:
+            filtered_by_domain[dom] = kept
+
+    # Cutover blockers = global + 6 cutover domains (learning is reported separately in learning_blockers)
+    cutover_blockers = sorted(
+        set(filtered_global)
+        | {b for dom, blist in filtered_by_domain.items() if dom in CUTOVER_DOMAINS for b in blist}
+    )
+    learning_blockers = sorted(filtered_by_domain.get("learning", ()))
+
+    changed_pairs = {(r.domain, r.sha8) for r in changed_d1_recs}
+    return {
+        "blockers": cutover_blockers,
+        "global_blockers": filtered_global,
+        "domain_blockers": filtered_by_domain,
+        "learning_blockers": learning_blockers,
+        "accepted_gaps": [{"gap": b, "reason": accepted_reasons[b]} for b in sorted(all_seen) if b in accepted_reasons],
+        "sql_errors": {"d1": list(d1_meta.get("sql_errors") or []), "pg": list(pg_meta.get("sql_errors") or [])},
+        "unrecorded_http": list(d1_meta.get("unrecorded_http") or []),
+        "stubbed_calls": list(d1_meta.get("stubbed_calls") or []),
+        "statement_result_mismatches": mismatches,
+        "writes_without_effect": sorted(
+            {f"{r.domain}:{r.sha8}" for r in d1_sql if r.direction == "write" and (r.domain, r.sha8) not in changed_pairs}
+        ),
     }
 
 
@@ -3721,6 +4738,111 @@ _EPHEMERAL_LOCK_TABLES: frozenset[tuple[str, str]] = frozenset(
 )
 
 
+def _cutover_blockers_attributed(
+    *,
+    d1_timings: Mapping[str, Mapping[str, Any]],
+    pg_timings: Mapping[str, Mapping[str, Any]],
+    registry: W5LayeredRegistry,
+    domain_tables: Mapping[str, Sequence[TableComparisonResult]],
+    coverage: Mapping[str, Any] | None = None,
+    require_all_domains_written: bool = True,
+    delete_only_tables: set[tuple[str, str]] | None = None,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """SPEC §6.2 #3: Attribute every cutover blocker to either global or specific domain(s).
+
+    - `learning` is tracked in `domain_blockers['learning']` and NEVER blocks the 6 cutover domains.
+    - `baseline_imprecise` tables are compared for engine parity and labeled `"不能證明數值正確"`
+      (never emit a global blocker poisoning clean domains).
+    """
+    global_out: list[str] = []
+    by_dom: dict[str, list[str]] = defaultdict(list)
+    cov = coverage or _coverage_summary(registry)
+    del_only = delete_only_tables or set()
+
+    for phase in PHASES:
+        for engine, timings in (("d1", d1_timings), ("pg", pg_timings)):
+            if timings[phase]["status"] != "ok":
+                global_out.append(f"phase_no_work:{engine}:{phase}")
+
+    for domain, results in domain_tables.items():
+        written = [t for t in results if t.was_written]
+        if require_all_domains_written and not written:
+            by_dom[domain].append(f"domain_not_exercised:{domain}")
+        for t in written:
+            if (
+                t.sqlite_row_count == 0
+                and t.pg_row_count == 0
+                and (domain, t.table) not in _EPHEMERAL_LOCK_TABLES
+                and (domain, t.table) not in del_only
+            ):
+                by_dom[domain].append(f"written_table_empty:{domain}.{t.table}")
+
+    if not registry.production_loaded:
+        global_out.append("production_registry_missing")
+    if registry.handwritten_hits:
+        global_out.append(f"handwritten_sql_not_production:{len(registry.handwritten_hits)}")
+
+    missing_details = list(cov.get("missing_registry_details") or [])
+    missing_reg = int(cov.get("missing_from_production_registry") or 0)
+    if missing_reg > 0:
+        if missing_details:
+            for dom in sorted({str(m.get("domain") or "").lower() for m in missing_details if m.get("domain")}):
+                dom_cnt = sum(1 for m in missing_details if str(m.get("domain") or "").lower() == dom)
+                by_dom[dom].append(f"missing_from_production_registry:{dom_cnt}")
+        else:
+            global_out.append(f"missing_from_production_registry:{missing_reg}")
+
+    not_run = cov.get("production_flows_not_run") or []
+    if not_run:
+        # Cross-domain function not run -> attribute to EVERY domain touched by those flows
+        attributed_any = False
+        for entry in not_run:
+            fn_part = str(entry).split(":", 1)[1] if ":" in str(entry) else str(entry)
+            touched = set(w5b.PRODUCTION_FLOW_DOMAINS.get(fn_part, ()))
+            if touched:
+                attributed_any = True
+                for dom in sorted(touched):
+                    by_dom[dom].append(f"production_flows_not_run:{len(not_run)}")
+        if not attributed_any:
+            global_out.append(f"production_flows_not_run:{len(not_run)}")
+
+    if cov.get("flow_mode") == "production":
+        cov_by_dom = cov.get("by_domain") or {}
+        if cov_by_dom:
+            for dom, slot in sorted(cov_by_dom.items()):
+                unc = int(slot.get("uncovered_writes") or 0)
+                exp_w = int(slot.get("expected_writes") or 0)
+                if unc > 0:
+                    by_dom[dom].append(f"uncovered_daily_writes:{dom}:{unc}")
+                elif exp_w == 0 and require_all_domains_written:
+                    by_dom[dom].append(f"daily_write_coverage_incomplete:{dom}:0%")
+        else:
+            expected_w = int(cov.get("expected_daily_write_count") or 0)
+            write_pct = float(cov.get("daily_write_coverage_pct") or 0.0)
+            if expected_w == 0 or write_pct < 100.0:
+                global_out.append(f"daily_write_coverage_incomplete:{write_pct}%")
+
+        unexplained_reads = int(cov.get("unexplained_uncovered_read_count") or 0)
+        if unexplained_reads > 0:
+            read_doms = {
+                str(r.get("domain") or "").lower()
+                for r in (cov.get("uncovered_read_statements") or [])
+                if not r.get("explained") and r.get("domain")
+            }
+            if read_doms:
+                for dom in sorted(read_doms):
+                    cnt = sum(
+                        1
+                        for r in (cov.get("uncovered_read_statements") or [])
+                        if not r.get("explained") and str(r.get("domain") or "").lower() == dom
+                    )
+                    by_dom[dom].append(f"unexplained_uncovered_reads:{cnt}")
+            else:
+                global_out.append(f"unexplained_uncovered_reads:{unexplained_reads}")
+
+    return sorted(set(global_out)), {d: sorted(set(v)) for d, v in by_dom.items() if v}
+
+
 def _cutover_blockers(
     *,
     d1_timings: Mapping[str, Mapping[str, Any]],
@@ -3731,50 +4853,20 @@ def _cutover_blockers(
     require_all_domains_written: bool = True,
     delete_only_tables: set[tuple[str, str]] | None = None,
 ) -> list[str]:
-    """Reasons why matching rows are not enough evidence to cut over (empty list required for GO)."""
-    out: list[str] = []
-    cov = coverage or _coverage_summary(registry)
-    del_only = delete_only_tables or set()
-    for phase in PHASES:
-        for engine, timings in (("d1", d1_timings), ("pg", pg_timings)):
-            if timings[phase]["status"] != "ok":
-                out.append(f"phase_no_work:{engine}:{phase}")
-    for domain, results in domain_tables.items():
-        written = [t for t in results if t.was_written]
-        if require_all_domains_written and not written:
-            out.append(f"domain_not_exercised:{domain}")
-        out.extend(
-            f"written_table_empty:{domain}.{t.table}"
-            for t in written
-            if t.sqlite_row_count == 0
-            and t.pg_row_count == 0
-            and (domain, t.table) not in _EPHEMERAL_LOCK_TABLES
-            and (domain, t.table) not in del_only
-        )
-        out.extend(
-            f"baseline_imprecise_table:{domain}.{t.table}"
-            for t in results
-            if t.baseline_imprecise
-        )
-    if not registry.production_loaded:
-        out.append("production_registry_missing")
-    if registry.handwritten_hits:
-        out.append(f"handwritten_sql_not_production:{len(registry.handwritten_hits)}")
-    missing_reg = int(cov.get("missing_from_production_registry") or 0)
-    if missing_reg > 0:
-        out.append(f"missing_from_production_registry:{missing_reg}")
-    not_run = cov.get("production_flows_not_run") or []
-    if not_run:
-        out.append(f"production_flows_not_run:{len(not_run)}")
-    if cov.get("flow_mode") == "production":
-        expected_w = int(cov.get("expected_daily_write_count") or 0)
-        write_pct = float(cov.get("daily_write_coverage_pct") or 0.0)
-        if expected_w == 0 or write_pct < 100.0:
-            out.append(f"daily_write_coverage_incomplete:{write_pct}%")
-        unexplained_reads = int(cov.get("unexplained_uncovered_read_count") or 0)
-        if unexplained_reads > 0:
-            out.append(f"unexplained_uncovered_reads:{unexplained_reads}")
-    return out
+    """Flatten global + 6 cutover-domain blockers (learning is reported without blocking cutover)."""
+    g_blockers, d_blockers = _cutover_blockers_attributed(
+        d1_timings=d1_timings,
+        pg_timings=pg_timings,
+        registry=registry,
+        domain_tables=domain_tables,
+        coverage=coverage,
+        require_all_domains_written=require_all_domains_written,
+        delete_only_tables=delete_only_tables,
+    )
+    return sorted(
+        set(g_blockers)
+        | {b for dom, blist in d_blockers.items() if dom in CUTOVER_DOMAINS for b in blist}
+    )
 
 
 def _assert_cassette_has_payloads(cassette: w5c.ExternalCassette, *, flow_mode: str = "production") -> None:
@@ -3796,13 +4888,9 @@ def _assert_cassette_has_payloads(cassette: w5c.ExternalCassette, *, flow_mode: 
     missing: list[str] = []
     if not cassette.kv_snapshot.get("trading:config"):
         missing.append("trading:config")
-    has_quotes = bool(
-        (cassette.broker_quotes.get(f"intraday_bars::{day}") or {}).get("bars")
-        or (cassette.broker_quotes.get(f"eod_closes::{day}") or {}).get("prices")
-        or cassette.http_fixtures
-    )
-    if not has_quotes:
-        missing.append(f"broker_quotes::{day}")
+    # The production functions only see `http_fixtures`; `broker_quotes` is read by the legacy sample alone.
+    if not cassette.http_fixtures:
+        missing.append(f"http_fixtures::{day}")
     if missing:
         raise ValueError("w5_cassette_payload_missing:" + ",".join(missing))
 
@@ -3832,35 +4920,53 @@ def _execute_one_day_on_loaded_engines(
     d1_kv_carry: w5c.InMemoryKvStore | None = None,
     pg_kv_carry: w5c.InMemoryKvStore | None = None,
     require_all_domains_written: bool = True,
+    official_market_sqlite: str | Path | None = None,
+    single_statement_probes: Sequence[Mapping[str, Any]] | None = None,
+    allow_missing_http_fallback: bool = False,
+    node_timeout_seconds: float = DEFAULT_NODE_TIMEOUT_SECONDS,
 ) -> tuple[dict[str, Any], w5c.InMemoryKvStore, w5c.InMemoryKvStore]:
     """Run one trading day against already-loaded D1 (SQLite) & PG16 state (supports SA #2 carry-forward)."""
     import psycopg  # type: ignore[import-not-found]
 
+    official_market_injected: dict[str, Any] | None = None
+    if official_market_sqlite:
+        with psycopg.connect(pg_dsn) as inj_pg_conn:
+            official_market_injected = inject_official_market_data_for_day(
+                trade_date=trade_date,
+                official_market_sqlite=official_market_sqlite,
+                sqlite_conns=sqlite_conns,
+                pg_conn=inj_pg_conn,
+            )
+
     d1_cassette = w5c.CassetteReplayer(cassette, engine_label="d1")
     pg_cassette = w5c.CassetteReplayer(cassette, engine_label="pg")
-    if d1_kv_carry is not None:
-        # Merge carried KV state under today's day-specific keys
-        merged_d1 = d1_kv_carry.snapshot()
-        merged_d1.update(cassette.kv_snapshot)
-        d1_cassette._kv = w5c.InMemoryKvStore(merged_d1)
-    if pg_kv_carry is not None:
-        merged_pg = pg_kv_carry.snapshot()
-        merged_pg.update(cassette.kv_snapshot)
-        pg_cassette._kv = w5c.InMemoryKvStore(merged_pg)
+    for replayer, carry in ((d1_cassette, d1_kv_carry), (pg_cassette, pg_kv_carry)):
+        if carry is not None:
+            replayer.kv_store = carry.next_day(cassette.kv_snapshot)
 
-    d1_runtime = DualEngineRuntime("d1", sqlite_transport=LocalSqliteD1Transport(sqlite_conns))
+    day_clock_utc = f"{trade_date} 05:30:00"
+    d1_runtime = DualEngineRuntime("d1", sqlite_transport=LocalSqliteD1Transport(sqlite_conns, now_utc_str=day_clock_utc))
     allow_fallback = flow_mode != "production"
     pg_registry = build_w5_pg_sql_registry(
         generated_registry_path=generated_registry_path,
         pg_sql_mutator=pg_sql_mutator,
         allow_handwritten_fallback=allow_fallback,
     )
+    pg_registry.fixed_now_utc = day_clock_utc
     pg_runtime = DualEngineRuntime(
         "pg",
         pg_dsn=pg_dsn,
         pg_registry=pg_registry,
         pg_sql_mutator=pg_sql_mutator,
     )
+
+    # SPEC §6.2 #6: Extract Claude-signed missing-HTTP targets (never self-approved by AGY)
+    signed_http_targets: set[str] = set()
+    for item in (expected_daily_sql or {}).get("accepted_gaps") or []:
+        gap = str(item.get("gap") or "")
+        signed_by = str(item.get("signed_by") or item.get("reviewer") or "").strip().lower()
+        if gap.startswith("unrecorded_http:") and signed_by == "claude" and str(item.get("reason") or "").strip():
+            signed_http_targets.add(gap)
 
     d1_prod_meta: dict[str, Any] = {}
     pg_prod_meta: dict[str, Any] = {}
@@ -3874,6 +4980,9 @@ def _execute_one_day_on_loaded_engines(
                 bundle_cache_dir=bundle_cache_dir,
                 account_id=account_id,
                 phase_hooks=phase_hooks,
+                allow_missing_http_fallback=allow_missing_http_fallback,
+                allowed_missing_http_targets=signed_http_targets,
+                node_timeout_seconds=node_timeout_seconds,
             )
             d1_timings = d1_prod_meta["timings"]
 
@@ -3885,6 +4994,9 @@ def _execute_one_day_on_loaded_engines(
                 bundle_cache_dir=bundle_cache_dir,
                 account_id=account_id,
                 phase_hooks=phase_hooks,
+                allow_missing_http_fallback=allow_missing_http_fallback,
+                allowed_missing_http_targets=signed_http_targets,
+                node_timeout_seconds=node_timeout_seconds,
             )
             pg_timings = pg_prod_meta["timings"]
     else:
@@ -3893,6 +5005,17 @@ def _execute_one_day_on_loaded_engines(
 
         with pg_cassette.active(allow_loopback=True), pg_runtime.active():
             pg_timings = run_four_phase_e2e_flow(trade_date, pg_runtime, pg_cassette, phase_hooks=phase_hooks)
+
+    # SPEC §6.2 #2: Optional explicit single-statement parity fallback (ONLY for ops/market/research/learning)
+    ss_parity_results: list[dict[str, Any]] = []
+    if single_statement_probes:
+        ss_parity_results = run_single_statement_parity_probes(
+            probes=single_statement_probes,
+            sqlite_conns=sqlite_conns,
+            pg_dsn=pg_dsn,
+            pg_registry=pg_registry,
+            now_utc_str=day_clock_utc,
+        )
 
     total_replay_s = (
         sum(float(v["elapsed_ms"]) for v in d1_timings.values())
@@ -3943,9 +5066,9 @@ def _execute_one_day_on_loaded_engines(
         executed_functions=pg_prod_meta.get("executed_functions") or d1_prod_meta.get("executed_functions") or [],
         missing_registry_sql=pg_prod_meta.get("missing_registry_sql") or [],
         expected_daily_sql=expected_daily_sql,
+        single_statement_parity=ss_parity_results,
     )
 
-    # Tables that ONLY received DELETE statements (e.g. retention pruning of 0 old rows) may legitimately stay empty.
     inserted_or_updated: set[tuple[str, str]] = set()
     deleted_tables: set[tuple[str, str]] = set()
     for rec in list(d1_runtime.executed_sql) + list(pg_runtime.executed_sql):
@@ -3959,7 +5082,7 @@ def _execute_one_day_on_loaded_engines(
                 inserted_or_updated.add((rec.domain, tbl))
     delete_only_tables = deleted_tables - inserted_or_updated
 
-    blockers = _cutover_blockers(
+    global_blockers, domain_blockers_map = _cutover_blockers_attributed(
         d1_timings=d1_timings,
         pg_timings=pg_timings,
         registry=pg_registry,
@@ -3968,41 +5091,98 @@ def _execute_one_day_on_loaded_engines(
         require_all_domains_written=require_all_domains_written,
         delete_only_tables=delete_only_tables,
     )
+    if not pre_deadline_ok:
+        global_blockers.append("pre_market_deadline_exceeded")
+    if kv_diffs:
+        global_blockers.append(f"kv_diffs:{len(kv_diffs)}")
 
+    run_evidence: dict[str, Any] = {}
+    if flow_mode == "production":
+        run_evidence = _run_evidence(
+            d1_prod_meta,
+            pg_prod_meta,
+            d1_runtime.executed_sql,
+            pg_runtime.executed_sql,
+            expected_daily_sql,
+            single_statement_parity=ss_parity_results,
+        )
+        global_blockers.extend(run_evidence.get("global_blockers") or [])
+        for dom, blist in (run_evidence.get("domain_blockers") or {}).items():
+            domain_blockers_map.setdefault(dom, []).extend(blist)
+        if _PRECISION_MANIFEST_MISSING in baseline_imprecise_tables:
+            global_blockers.append("baseline_precision_manifest_missing")
+        if only_written_tables:
+            global_blockers.append("untouched_tables_not_compared")
+
+    global_blockers = sorted(set(global_blockers))
+    domain_blockers_map = {dom: sorted(set(blist)) for dom, blist in domain_blockers_map.items() if blist}
+
+    # SPEC §6.2 #3: Per-domain GO/NO_GO verdicts; learning reported without blocking the 6 cutover domains.
     domain_reports: dict[str, Any] = {}
     all_diffs: list[dict[str, Any]] = []
     unexplained_diffs: list[dict[str, Any]] = []
     imprecise_tables_out: list[dict[str, Any]] = []
-    overall_go = len(kv_diffs) == 0
+    cutover_comparison_go = len(kv_diffs) == 0
+    cutover_overall_go = len(global_blockers) == 0 and len(kv_diffs) == 0 and pre_deadline_ok
 
     for domain in domains:
+        in_cutover = domain in CUTOVER_DOMAINS
         tbl_results = domain_tables[domain]
         dom_diffs = [d.to_dict() for t in tbl_results for d in t.diffs]
         dom_unexplained = [d for d in dom_diffs if not d["explained"]]
         dom_written_count = sum(1 for t in tbl_results if t.was_written)
         dom_imprecise = [
-            {"domain": domain, "table": t.table, "reason": t.baseline_imprecise_reason}
+            {
+                "domain": domain,
+                "table": t.table,
+                "reason": t.baseline_imprecise_reason,
+                "value_correctness_proven": False,
+                "value_correctness_note": BASELINE_IMPRECISE_CAVEAT,
+            }
             for t in tbl_results
             if t.baseline_imprecise
         ]
         imprecise_tables_out.extend(dom_imprecise)
-        dom_verdict = "GO" if (len(dom_unexplained) == 0 and not dom_imprecise) else "NO_GO"
-        if dom_verdict != "GO":
-            overall_go = False
+        # SPEC §6.2 #3: baseline_imprecise tables are still compared for engine parity;
+        # matching rows pass engine parity with explicit "不能證明數值正確" caveat.
+        dom_compare_verdict = "GO" if len(dom_unexplained) == 0 else "NO_GO"
+        dom_specific_blockers = list(domain_blockers_map.get(domain, ()))
+        if dom_unexplained:
+            dom_specific_blockers.append(f"unexplained_diffs:{domain}:{len(dom_unexplained)}")
+        dom_all_blockers = sorted(set(global_blockers) | set(dom_specific_blockers))
+        dom_cutover_verdict = "GO" if (dom_compare_verdict == "GO" and pre_deadline_ok and not dom_all_blockers) else "NO_GO"
+
+        if in_cutover:
+            if dom_compare_verdict != "GO":
+                cutover_comparison_go = False
+            if dom_cutover_verdict != "GO":
+                cutover_overall_go = False
+
         all_diffs.extend(dom_diffs)
         unexplained_diffs.extend(dom_unexplained)
         domain_reports[domain] = {
             "domain": domain,
-            "comparison_verdict": dom_verdict,
-            "cutover_verdict": "GO" if (dom_verdict == "GO" and pre_deadline_ok and not blockers) else "NO_GO",
+            "in_cutover_scope": in_cutover,
+            "comparison_verdict": dom_compare_verdict,
+            "cutover_verdict": dom_cutover_verdict,
+            "blockers": dom_all_blockers,
+            "domain_blockers": sorted(set(dom_specific_blockers)),
             "tables_compared": len(tbl_results),
             "written_tables_compared": dom_written_count,
             "baseline_imprecise_count": len(dom_imprecise),
+            "baseline_imprecise_note": BASELINE_IMPRECISE_CAVEAT if dom_imprecise else "",
             "total_diff_entries": len(dom_diffs),
             "unexplained_diff_entries": len(dom_unexplained),
             "unexplained_diff_count": sum(int(d["diff_count"]) for d in dom_unexplained),
             "tables": [t.to_dict() for t in tbl_results if (t.was_written or not t.ok or t.baseline_imprecise)],
         }
+
+    # Cutover blockers = global + 6 cutover domains (learning blockers kept separate in `learning_blockers`)
+    cutover_blockers = sorted(
+        set(global_blockers)
+        | {b for dom in CUTOVER_DOMAINS for b in domain_blockers_map.get(dom, ())}
+    )
+    learning_blockers = sorted(domain_blockers_map.get("learning", ()))
 
     quote_source = str((cassette.metadata or {}).get("quote_source") or "recorded_cassette")
     quote_disclosure = str((cassette.metadata or {}).get("quote_source_disclosure") or "")
@@ -4011,10 +5191,16 @@ def _execute_one_day_on_loaded_engines(
         "schema_version": REPORT_SCHEMA_VERSION,
         "trade_date": trade_date,
         "flow_mode": flow_mode,
-        "comparison_verdict": "GO" if overall_go else "NO_GO",
-        "cutover_verdict": "GO" if (overall_go and pre_deadline_ok and not blockers) else "NO_GO",
-        "cutover_blockers": blockers,
+        "pg_adapter_mode": pg_prod_meta.get("pg_adapter_mode") or ("ts_pgD1Adapter_direct" if flow_mode == "production" else "python_pg_d1_adapter"),
+        "comparison_verdict": "GO" if cutover_comparison_go else "NO_GO",
+        "cutover_verdict": "GO" if cutover_overall_go else "NO_GO",
+        "cutover_blockers": cutover_blockers,
+        "global_blockers": global_blockers,
+        "learning_blockers": learning_blockers,
+        "domain_verdicts": {dom: domain_reports[dom]["cutover_verdict"] for dom in domains},
         "coverage": coverage,
+        "run_evidence": run_evidence,
+        "official_market_data_injected": official_market_injected,
         "quote_source": quote_source,
         "quote_source_disclosure": quote_disclosure,
         "baseline_imprecise_tables": imprecise_tables_out,
@@ -4073,9 +5259,16 @@ def run_single_day_e2e_parity(
     expected_daily_sql: Mapping[str, Any] | None = None,
     diff_chunk_size: int = DEFAULT_DIFF_CHUNK_SIZE,
     require_all_domains_written: bool = True,
+    official_market_sqlite: str | Path | None = None,
+    single_statement_probes: Sequence[Mapping[str, Any]] | None = None,
+    allow_missing_http_fallback: bool = False,
+    node_timeout_seconds: float = DEFAULT_NODE_TIMEOUT_SECONDS,
+    target: str | None = None,
+    git_sha: str | None = None,
+    receipt_kind: str = "prev_trading_day_parity",
 ) -> dict[str, Any]:
     """Run one trading day's full 4-phase E2E D1 vs PG16 parity replay and return structured report."""
-    # Fail-closed guard before doing any work
+    started_at = _utc_now_iso()
     pnp.assert_safe_local_test_dsn(pg_dsn)
     if cassette.trade_date != trade_date:
         raise ValueError("w5_cassette_trade_date_mismatch")
@@ -4107,8 +5300,19 @@ def run_single_day_e2e_parity(
             expected_daily_sql=expected_daily_sql,
             diff_chunk_size=diff_chunk_size,
             require_all_domains_written=require_all_domains_written,
+            official_market_sqlite=official_market_sqlite,
+            single_statement_probes=single_statement_probes,
+            allow_missing_http_fallback=allow_missing_http_fallback,
+            node_timeout_seconds=node_timeout_seconds,
         )
-        return report
+        return _attach_receipt_metadata(
+            report,
+            receipt_kind=receipt_kind,
+            git_sha=_resolve_git_sha(git_sha),
+            started_at=started_at,
+            finished_at=_utc_now_iso(),
+            target=_infer_target_label(pg_dsn, target),
+        )
     finally:
         loader.close()
 
@@ -4132,6 +5336,13 @@ def run_multi_day_e2e_parity(
     expected_daily_sql: Mapping[str, Any] | None = None,
     diff_chunk_size: int = DEFAULT_DIFF_CHUNK_SIZE,
     require_all_domains_written: bool = True,
+    official_market_sqlite: str | Path | None = None,
+    single_statement_probes: Sequence[Mapping[str, Any]] | None = None,
+    allow_missing_http_fallback: bool = False,
+    node_timeout_seconds: float = DEFAULT_NODE_TIMEOUT_SECONDS,
+    target: str | None = None,
+    git_sha: str | None = None,
+    receipt_kind: str = "three_day_parity",
 ) -> dict[str, Any]:
     """Run W5 4-phase E2E parity across multiple trading days (e.g. 12/28 -> 12/29 -> 12/30).
 
@@ -4139,6 +5350,7 @@ def run_multi_day_e2e_parity(
     `<domain>.sqlite` files), loads the baseline ONCE before Day 1 and carries forward live
     SQLite, PG16, and KV state continuously across all days without reloading between days!
     """
+    started_at = _utc_now_iso()
     if not days:
         raise ValueError("days_must_not_be_empty")
     if len({str(d).strip() for d in days}) != len(days):
@@ -4148,7 +5360,6 @@ def run_multi_day_e2e_parity(
     snap_root = Path(snapshot_root)
     cas_root = Path(cassette_root)
 
-    # Auto-detect single baseline dir (SA #2 carry-forward) vs per-day subdirs
     has_direct_baseline = any((snap_root / f"{dom}.sqlite").is_file() for dom in domains)
     effective_carry = has_direct_baseline if carry_forward is None else bool(carry_forward)
 
@@ -4161,7 +5372,6 @@ def run_multi_day_e2e_parity(
         return w5c.ExternalCassette.load(day_cas_path)
 
     if effective_carry:
-        # SA #2: Load ONE baseline before Day 1 and carry forward across all days!
         baseline_dir = snap_root if has_direct_baseline else (snap_root / str(days[0]).strip())
         loader = DualEngineSnapshotLoader(baseline_dir, pg_dsn, domains=domains)
         try:
@@ -4199,6 +5409,10 @@ def run_multi_day_e2e_parity(
                     d1_kv_carry=d1_kv_carry,
                     pg_kv_carry=pg_kv_carry,
                     require_all_domains_written=require_all_domains_written,
+                    official_market_sqlite=official_market_sqlite,
+                    single_statement_probes=single_statement_probes,
+                    allow_missing_http_fallback=allow_missing_http_fallback,
+                    node_timeout_seconds=node_timeout_seconds,
                 )
                 per_day.append(res)
         finally:
@@ -4225,30 +5439,65 @@ def run_multi_day_e2e_parity(
                 expected_daily_sql=expected_daily_sql,
                 diff_chunk_size=diff_chunk_size,
                 require_all_domains_written=require_all_domains_written,
+                official_market_sqlite=official_market_sqlite,
+                single_statement_probes=single_statement_probes,
+                allow_missing_http_fallback=allow_missing_http_fallback,
+                node_timeout_seconds=node_timeout_seconds,
             )
             per_day.append(res)
 
-    # Per-domain rollup: GO only if EVERY day is GO for that domain AND >= MIN_CUTOVER_DAYS
+    multi_global_blockers: list[str] = sorted({b for r in per_day for b in (r.get("global_blockers") or [])})
+    if len(per_day) < MIN_CUTOVER_DAYS:
+        multi_global_blockers.append(f"fewer_than_{MIN_CUTOVER_DAYS}_days:{len(per_day)}")
+    if not effective_carry:
+        multi_global_blockers.append("days_not_carried_forward")  # SA #2: three separate reloads are not three continuous days
+    multi_global_blockers = sorted(set(multi_global_blockers))
+
+    # SPEC §6.2 #3: Per-domain rollup; learning reported independently without blocking the 6 cutover domains.
     domain_rollup: dict[str, Any] = {}
     for domain in domains:
+        in_cutover = domain in CUTOVER_DOMAINS
         day_verdicts = {r["trade_date"]: r["domains"][domain]["cutover_verdict"] for r in per_day}
         day_compare = {r["trade_date"]: r["domains"][domain]["comparison_verdict"] for r in per_day}
         unexplained_total = sum(int(r["domains"][domain]["unexplained_diff_count"]) for r in per_day)
-        dom_go = len(per_day) >= MIN_CUTOVER_DAYS and all(v == "GO" for v in day_verdicts.values())
+        dom_blockers = sorted(
+            set(multi_global_blockers)
+            | {b for r in per_day for b in (r["domains"][domain].get("blockers") or [])}
+        )
+        dom_go = (
+            len(per_day) >= MIN_CUTOVER_DAYS
+            and effective_carry
+            and all(v == "GO" for v in day_verdicts.values())
+            and not dom_blockers
+        )
+        imprecise_cnt = max((int(r["domains"][domain].get("baseline_imprecise_count") or 0) for r in per_day), default=0)
         domain_rollup[domain] = {
             "domain": domain,
+            "in_cutover_scope": in_cutover,
             "comparison_verdict": "GO" if all(v == "GO" for v in day_compare.values()) else "NO_GO",
             "cutover_verdict": "GO" if dom_go else "NO_GO",
+            "blockers": dom_blockers,
+            "baseline_imprecise_count": imprecise_cnt,
+            "baseline_imprecise_note": BASELINE_IMPRECISE_CAVEAT if imprecise_cnt else "",
             "days_passed": sum(1 for v in day_verdicts.values() if v == "GO"),
             "days_total": len(per_day),
             "unexplained_diff_count": unexplained_total,
             "by_day": day_verdicts,
         }
 
-    blockers = sorted({b for r in per_day for b in r["cutover_blockers"]})
-    if len(per_day) < MIN_CUTOVER_DAYS:
-        blockers.append(f"fewer_than_{MIN_CUTOVER_DAYS}_days:{len(per_day)}")
-    overall_go = not blockers and all(r["cutover_verdict"] == "GO" for r in per_day)
+    blockers = sorted(
+        set(multi_global_blockers)
+        | {b for r in per_day for b in r["cutover_blockers"]}
+    )
+    learning_blockers = sorted({b for r in per_day for b in (r.get("learning_blockers") or [])})
+    overall_go = (
+        not blockers
+        and all(
+            domain_rollup[dom]["cutover_verdict"] == "GO"
+            for dom in domains
+            if dom in CUTOVER_DOMAINS
+        )
+    )
     all_unexplained = [
         {"trade_date": r["trade_date"], **d}
         for r in per_day
@@ -4256,17 +5505,27 @@ def run_multi_day_e2e_parity(
     ]
     quote_disclosures = sorted({r.get("quote_source_disclosure", "") for r in per_day if r.get("quote_source_disclosure")})
     imprecise_all = per_day[0].get("baseline_imprecise_tables") or [] if per_day else []
+    official_market_by_day = [
+        r["official_market_data_injected"]
+        for r in per_day
+        if r.get("official_market_data_injected")
+    ]
 
-    return {
+    multi_report = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "mode": "multi_day",
         "flow_mode": flow_mode,
+        "pg_adapter_mode": per_day[-1].get("pg_adapter_mode", "ts_pgD1Adapter_direct") if per_day else "ts_pgD1Adapter_direct",
         "carry_forward": effective_carry,
         "days": [str(d).strip() for d in days],
         "comparison_verdict": "GO" if all(r["comparison_verdict"] == "GO" for r in per_day) else "NO_GO",
         "cutover_verdict": "GO" if overall_go else "NO_GO",
         "cutover_blockers": blockers,
+        "global_blockers": multi_global_blockers,
+        "learning_blockers": learning_blockers,
+        "domain_verdicts": {dom: domain_rollup[dom]["cutover_verdict"] for dom in domains},
         "coverage": per_day[-1]["coverage"] if per_day else {},
+        "official_market_data_injected": official_market_by_day,
         "quote_source": per_day[0].get("quote_source", "recorded_cassette") if per_day else "recorded_cassette",
         "quote_source_disclosure": " | ".join(quote_disclosures),
         "baseline_imprecise_tables": imprecise_all,
@@ -4276,6 +5535,14 @@ def run_multi_day_e2e_parity(
         "per_day": per_day,
         "unreplayable_steps": per_day[0]["unreplayable_steps"] if per_day else [s.to_dict() for s in w5c.UNREPLAYABLE_STEPS],
     }
+    return _attach_receipt_metadata(
+        multi_report,
+        receipt_kind=receipt_kind,
+        git_sha=_resolve_git_sha(git_sha),
+        started_at=started_at,
+        finished_at=_utc_now_iso(),
+        target=_infer_target_label(pg_dsn, target),
+    )
 
 
 def render_markdown_report(report: Mapping[str, Any]) -> str:
@@ -4287,16 +5554,26 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         days_label = ", ".join(report.get("days") or [])
         lines.append(f"# W5 E2E D1 vs PG16 Flow Parity Report ({days_label})")
         lines.append("")
-        lines.append(f"- **Overall Cutover Verdict**: `{verdict}`")
+        lines.append(f"- **Overall 6-Domain Cutover Verdict**: `{verdict}`")
+        lines.append(f"- **PG Adapter Mode**: `{report.get('pg_adapter_mode', 'ts_pgD1Adapter_direct')}`")
         lines.append(f"- **Unexplained Diffs**: `{report.get('unexplained_diff_count', 0)}`")
-        lines.append("")
-        lines.append("## Per-Domain Cutover Rollup")
-        lines.append("| Domain | Verdict | Days Passed | Unexplained Diffs |")
-        lines.append("|---|---|---:|---:|")
-        for dom, info in (report.get("domain_rollup") or {}).items():
+        if report.get("receipt"):
+            rc = report["receipt"]
             lines.append(
-                f"| `{dom}` | `{info['cutover_verdict']}` | "
-                f"{info['days_passed']}/{info['days_total']} | {info['unexplained_diff_count']} |"
+                f"- **Receipt (§8.2 #7)**: kind=`{rc.get('receipt_kind')}`, target=`{rc.get('target')}`, "
+                f"git_sha=`{str(rc.get('git_sha', ''))[:12]}`, started=`{rc.get('started_at')}`, "
+                f"finished=`{rc.get('finished_at')}`, raw_output_sha256=`{str(rc.get('raw_output_sha256', ''))[:16]}`"
+            )
+        lines.append("")
+        lines.append("## Per-Domain Cutover Rollup (§6.2 #3)")
+        lines.append("| Domain | Cutover Scope | Verdict | Days Passed | Unexplained Diffs | Imprecise Caveat |")
+        lines.append("|---|---|---|---:|---:|---|")
+        for dom, info in (report.get("domain_rollup") or {}).items():
+            scope_lbl = "yes" if info.get("in_cutover_scope", dom in CUTOVER_DOMAINS) else "no (non-blocking)"
+            caveat = info.get("baseline_imprecise_note") or "-"
+            lines.append(
+                f"| `{dom}` | {scope_lbl} | `{info['cutover_verdict']}` | "
+                f"{info['days_passed']}/{info['days_total']} | {info['unexplained_diff_count']} | {caveat} |"
             )
         lines.append("")
         lines.append("## Per-Day Summary")
@@ -4312,8 +5589,16 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     else:
         lines.append(f"# W5 E2E D1 vs PG16 Flow Parity Report ({report.get('trade_date')})")
         lines.append("")
-        lines.append(f"- **Overall Cutover Verdict**: `{verdict}`")
+        lines.append(f"- **Overall 6-Domain Cutover Verdict**: `{verdict}`")
+        lines.append(f"- **PG Adapter Mode**: `{report.get('pg_adapter_mode', 'ts_pgD1Adapter_direct')}`")
         lines.append(f"- **Unexplained Diffs**: `{report.get('unexplained_diff_count', 0)}`")
+        if report.get("receipt"):
+            rc = report["receipt"]
+            lines.append(
+                f"- **Receipt (§8.2 #7)**: kind=`{rc.get('receipt_kind')}`, target=`{rc.get('target')}`, "
+                f"git_sha=`{str(rc.get('git_sha', ''))[:12]}`, started=`{rc.get('started_at')}`, "
+                f"finished=`{rc.get('finished_at')}`, raw_output_sha256=`{str(rc.get('raw_output_sha256', ''))[:16]}`"
+            )
         pm = report.get("pre_market_deadline_check") or {}
         lines.append(
             f"- **Pre-Market 08:45 Budget Check**: `{'PASS' if pm.get('passed') else 'FAIL'}` "
@@ -4327,13 +5612,15 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             pl = (report.get("phase_latency") or {}).get(phase) or {}
             lines.append(f"| `{phase}` | {pl.get('d1_ms', 0)} | {pl.get('pg_ms', 0)} | {pl.get('delta_ms', 0)} |")
         lines.append("")
-        lines.append("## Per-Domain Cutover Gate")
-        lines.append("| Domain | Verdict | Written Tables | Total Tables | Unexplained Diffs |")
-        lines.append("|---|---|---:|---:|---:|")
+        lines.append("## Per-Domain Cutover Gate (§6.2 #3)")
+        lines.append("| Domain | Cutover Scope | Verdict | Written Tables | Total Tables | Unexplained Diffs | Imprecise Caveat |")
+        lines.append("|---|---|---|---:|---:|---:|---|")
         for dom, info in (report.get("domains") or {}).items():
+            scope_lbl = "yes" if info.get("in_cutover_scope", dom in CUTOVER_DOMAINS) else "no (non-blocking)"
+            caveat = info.get("baseline_imprecise_note") or "-"
             lines.append(
-                f"| `{dom}` | `{info['cutover_verdict']}` | {info['written_tables_compared']} | "
-                f"{info['tables_compared']} | {info['unexplained_diff_count']} |"
+                f"| `{dom}` | {scope_lbl} | `{info['cutover_verdict']}` | {info['written_tables_compared']} | "
+                f"{info['tables_compared']} | {info['unexplained_diff_count']} | {caveat} |"
             )
 
     lines.append("")
@@ -4341,18 +5628,50 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     if report.get("quote_source_disclosure"):
         lines.append(f"> Quote Reconstruction (SA #5): {report['quote_source_disclosure']}")
     lines.append("")
-    lines.append("## Cutover Blockers (matching rows alone are not enough)")
+    lines.append("## Cutover Blockers (6 Cutover Domains — matching rows alone are not enough)")
     blockers = report.get("cutover_blockers") or []
     lines.extend([f"- `{b}`" for b in blockers] or ["_None._"])
+    learning_blockers = report.get("learning_blockers") or []
+    if learning_blockers:
+        lines.append("")
+        lines.append("## Learning Domain Blockers (Non-Blocking for 1/9 Cutover — §6.2 #3)")
+        lines.extend(f"- `{b}`" for b in learning_blockers)
+    accepted = {
+        (g["gap"], g["reason"])
+        for rep in (report.get("per_day") or [report])
+        for g in (rep.get("run_evidence") or {}).get("accepted_gaps") or []
+    }
+    if accepted:
+        lines.append("")
+        lines.append("## Accepted Gaps (Claude-Signed Manifest)")
+        lines.extend(f"- `{gap}` — {reason}" for gap, reason in sorted(accepted))
+
+    # SPEC §6.2 #4: Official market data injected before each day
+    raw_inj = report.get("official_market_data_injected")
+    inj_entries = raw_inj if isinstance(raw_inj, list) else ([raw_inj] if isinstance(raw_inj, Mapping) else [])
+    if inj_entries:
+        lines.append("")
+        lines.append("## Official Market Data Injected (§6.2 #4)")
+        lines.append("| Trade Date | Table | Date Column | D1 Rows | PG Rows | Rows SHA256 (16) |")
+        lines.append("|---|---|---|---:|---:|---|")
+        for inj in inj_entries:
+            for t in inj.get("tables") or []:
+                lines.append(
+                    f"| `{inj.get('trade_date', '')}` | `{t.get('table', '')}` | `{t.get('date_column', '')}` | "
+                    f"{t.get('rows_injected_d1', 0)} | {t.get('rows_injected_pg', 0)} | `{t.get('rows_sha256_prefix16', '')}` |"
+                )
 
     cov = report.get("coverage") or {}
     exec_fns = cov.get("executed_functions") or []
     if exec_fns:
         lines.append("")
-        lines.append("## Production Functions Executed (SA #3 / #4)")
+        lines.append("## Production Functions Executed (§6.2 #2)")
         lines.append(
-            f"- Daily write coverage: `{cov.get('executed_daily_write_count', 0)}/{cov.get('expected_daily_write_count', 0)}` "
-            f"(`{cov.get('daily_write_coverage_pct', 0.0)}%`); production registry hits: `{cov.get('production_registry_statements_run', 0)}`; "
+            f"- Flow write coverage: `{cov.get('flow_covered_write_count', 0)}/{cov.get('expected_daily_write_count', 0)}` "
+            f"(`{cov.get('flow_write_coverage_pct', 0.0)}%`); "
+            f"explicit single-statement parity fallback (ops/market/research/learning only): "
+            f"`{cov.get('single_statement_parity_write_count', 0)}`; "
+            f"production registry hits: `{cov.get('production_registry_statements_run', 0)}`; "
             f"handwritten fallback: `{cov.get('handwritten_statements_run', 0)}`"
         )
         lines.append("| Phase | Runtime | Function | Status | Stmts | Writes | Reads |")
@@ -4361,6 +5680,19 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"| `{fn.get('phase', '')}` | `{fn.get('runtime', '')}` | `{fn.get('function', '')}` | "
                 f"`{fn.get('status', '')}` | {fn.get('statements', 0)} | {fn.get('writes', 0)} | {fn.get('reads', 0)} |"
+            )
+
+    ss_list = cov.get("single_statement_parity_statements") or []
+    if ss_list:
+        lines.append("")
+        lines.append("## Single-Statement D1-vs-PG Parity Fallback (§6.2 #2 — Separated From Flow Coverage)")
+        lines.append("| Domain | SHA8 | Tables | D1 Changes | PG Changes | Matched | Error |")
+        lines.append("|---|---|---|---:|---:|---|---|")
+        for ss in ss_list:
+            err = ss.get("d1_error") or ss.get("pg_error") or "-"
+            lines.append(
+                f"| `{ss.get('domain', '')}` | `{ss.get('sha8', '')}` | `{','.join(ss.get('tables') or [])}` | "
+                f"{ss.get('d1_changes', 0)} | {ss.get('pg_changes', 0)} | `{ss.get('matched', False)}` | `{err}` |"
             )
 
     uncovered_reads = cov.get("uncovered_read_statements") or []
@@ -4375,11 +5707,14 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     imprecise = report.get("baseline_imprecise_tables") or []
     if imprecise:
         lines.append("")
-        lines.append("## Baseline-Imprecise Tables (SA #2 — Never Counted As PASS)")
-        lines.append("| Domain | Table | Reason |")
-        lines.append("|---|---|---|")
+        lines.append(f"## Baseline-Imprecise Tables (§6.2 #3 — Engine Parity Compared; {BASELINE_IMPRECISE_CAVEAT})")
+        lines.append("| Domain | Table | Reason | Caveat |")
+        lines.append("|---|---|---|---|")
         for item in imprecise:
-            lines.append(f"| `{item.get('domain', '')}` | `{item.get('table', '')}` | `{item.get('reason', '')}` |")
+            lines.append(
+                f"| `{item.get('domain', '')}` | `{item.get('table', '')}` | "
+                f"`{item.get('reason', '')}` | {item.get('value_correctness_note', BASELINE_IMPRECISE_CAVEAT)} |"
+            )
 
     not_run = cov.get("production_flows_not_run") or []
     if not_run:
@@ -4585,7 +5920,26 @@ def _main(argv: Sequence[str] | None = None) -> int:
         action="store_false",
         help="Reload per-day snapshots under <snapshot-root>/<YYYY-MM-DD>/.",
     )
-    parser.add_argument("--expected-daily-sql", help="Optional JSON manifest of expected daily writes/reads (SA #4).")
+    parser.add_argument("--expected-daily-sql", help="JSON manifest of expected daily writes/reads (SPEC §6.2 #1).")
+    parser.add_argument(
+        "--official-market-sqlite",
+        help="SPEC §6.2 #4: Unfiltered 1/1 market.sqlite used to inject official daily market rows before each day.",
+    )
+    parser.add_argument(
+        "--single-statement-probes",
+        help="SPEC §6.2 #2: Optional JSON list of single-statement D1-vs-PG parity probes (ops/market/research/learning only).",
+    )
+    parser.add_argument(
+        "--allow-missing-http-diagnostic",
+        action="store_true",
+        help="Return 503 on unrecorded HTTP instead of aborting immediately (gaps remain NO_GO unless Claude-signed).",
+    )
+    parser.add_argument(
+        "--node-timeout-seconds",
+        type=float,
+        default=DEFAULT_NODE_TIMEOUT_SECONDS,
+        help="Timeout in seconds for Node production flow execution per trading day (default 600s).",
+    )
     parser.add_argument(
         "--diff-chunk-size",
         type=int,
@@ -4599,7 +5953,15 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="Pre-market PG wall-clock deadline budget in milliseconds.",
     )
     parser.add_argument("--only-written-tables", action="store_true", help="Compare only tables written during replay.")
+    parser.add_argument("--target", help="SPEC §8.2 #7: Receipt target label (e.g. sv_trial_20270102 or production).")
+    parser.add_argument("--git-sha", help="SPEC §8.2 #7: Override git SHA recorded in receipt.")
+    parser.add_argument(
+        "--receipt-kind",
+        choices=("three_day_parity", "prev_trading_day_parity", "premarket_0845_latency"),
+        help="SPEC §8.2 #7: Receipt kind (defaults to three_day_parity for --days, prev_trading_day_parity for single day).",
+    )
     parser.add_argument("--out-json", help="Write structured JSON receipt to this path.")
+    parser.add_argument("--out-latency-receipt", help="SPEC §8.2 #7: Write standalone 08:45 latency JSON receipt.")
     parser.add_argument("--out-md", help="Write concise Markdown summary to this path.")
     args = parser.parse_args(argv)
 
@@ -4615,6 +5977,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
     expected_sql_manifest = (
         json.loads(Path(args.expected_daily_sql).read_text(encoding="utf-8"))
         if args.expected_daily_sql
+        else None
+    )
+    single_stmt_probes = (
+        json.loads(Path(args.single_statement_probes).read_text(encoding="utf-8"))
+        if args.single_statement_probes
         else None
     )
 
@@ -4637,6 +6004,13 @@ def _main(argv: Sequence[str] | None = None) -> int:
             carry_forward=args.carry_forward,
             expected_daily_sql=expected_sql_manifest,
             diff_chunk_size=args.diff_chunk_size,
+            official_market_sqlite=args.official_market_sqlite,
+            single_statement_probes=single_stmt_probes,
+            allow_missing_http_fallback=args.allow_missing_http_diagnostic,
+            node_timeout_seconds=args.node_timeout_seconds,
+            target=args.target,
+            git_sha=args.git_sha,
+            receipt_kind=args.receipt_kind or "three_day_parity",
         )
     else:
         if not args.trade_date or not args.snapshot_dir or not args.cassette:
@@ -4654,6 +6028,13 @@ def _main(argv: Sequence[str] | None = None) -> int:
             flow_mode=args.flow_mode,
             expected_daily_sql=expected_sql_manifest,
             diff_chunk_size=args.diff_chunk_size,
+            official_market_sqlite=args.official_market_sqlite,
+            single_statement_probes=single_stmt_probes,
+            allow_missing_http_fallback=args.allow_missing_http_diagnostic,
+            node_timeout_seconds=args.node_timeout_seconds,
+            target=args.target,
+            git_sha=args.git_sha,
+            receipt_kind=args.receipt_kind or "prev_trading_day_parity",
         )
 
     md_text = render_markdown_report(report)
@@ -4661,10 +6042,18 @@ def _main(argv: Sequence[str] | None = None) -> int:
         out_j = Path(args.out_json)
         out_j.parent.mkdir(parents=True, exist_ok=True)
         out_j.write_text(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.chmod(out_j, 0o600)
+    if args.out_latency_receipt:
+        lat_receipt = build_premarket_latency_receipt(report)
+        out_l = Path(args.out_latency_receipt)
+        out_l.parent.mkdir(parents=True, exist_ok=True)
+        out_l.write_text(json.dumps(lat_receipt, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.chmod(out_l, 0o600)
     if args.out_md:
         out_m = Path(args.out_md)
         out_m.parent.mkdir(parents=True, exist_ok=True)
         out_m.write_text(md_text, encoding="utf-8")
+        os.chmod(out_m, 0o600)
 
     # Emit sanitized JSON summary to stdout (never contains DSN or financial amounts)
     print(
@@ -4672,9 +6061,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
             {
                 "cutover_verdict": report["cutover_verdict"],
                 "comparison_verdict": report["comparison_verdict"],
+                "domain_verdicts": report.get("domain_verdicts") or {},
                 "cutover_blockers": report["cutover_blockers"],
                 "unexplained_diff_count": report["unexplained_diff_count"],
                 "unreplayable_step_count": len(report.get("unreplayable_steps") or []),
+                "receipt": report.get("receipt") or {},
             },
             sort_keys=True,
         )

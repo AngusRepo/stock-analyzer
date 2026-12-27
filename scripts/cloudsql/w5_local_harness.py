@@ -1,24 +1,19 @@
 #!/usr/bin/env python3
-"""Card #991 (W5, F1 + SA #3/#4): Local Loopback Bridge (D1 SQLite / PG16 + KV + Frozen Fetch)
-for executing real Worker TypeScript flows (`w5_node_flow_runner.ts`) under PR #980's loopback
-security model.
+"""Card #991 (W5, SPEC §6.2 #5 & #7): Local Harness for Executing Real Worker TS Flows.
 
-Security & Isolation Invariants (aligned with PR #980 `node_pg_proxy.py`):
-  - Strictly `127.0.0.1:0` loopback only; refuses any non-loopback bind host.
-  - One-time cryptographic bearer token (`secrets.token_urlsafe(32)`) checked via
-    `hmac.compare_digest` (NEVER logged or written to disk).
-  - Strips all `PG_*` credentials from Node child environment.
-  - Serves BOTH:
-      1. `POST /bridge`: RPC bridge for `sealedPaperBindings` (`sql`, `batch`, `kv_*`,
-         `artifact_*`, `frozen_fetch`, `frozen_ai`, `l4_allocate`, `frame_*`, `set_trace_context`).
-      2. `POST /client/v4/accounts/<acct>/d1/database/w5-<domain>/(query|raw)`: Cloudflare D1
-         REST protocol for `RestD1Database` (`screenerJobMain.ts` / `runBottomUpScreener`!).
-  - Tracks EVERY executed SQL statement with `(phase, function, domain, direction, sha8,
-    registry_source, tables_written)` for SA #4 exact coverage reporting.
-  - In D1 mode, executes against isolated local SQLite domain snapshots (with deterministic
-    clock rewriting matching `native_paper_sandbox.py`).
-  - In PG mode, routes every SQL statement through `pg_d1_adapter` (`W5LayeredRegistry` +
-    `PgConnectionPool`) against local `sv_test_*` PG16!
+Replaces the legacy custom `w5_loopback_bridge.py` SQL bridge:
+  - In **PG mode**, Worker TS executes SQL DIRECTLY through the real production TypeScript
+    `worker/src/lib/pgD1Adapter.ts` (`PgD1Adapter` + `InvocationPgConnection` -> `node-postgres`
+    -> local `sv_test_*` PG16). This server **REFUSES** `/bridge` `sql`/`batch` RPCs in PG mode.
+  - Node Cloud Run jobs (`runBottomUpScreener` via `RestD1Database`) route through the
+    PR #980 D1-REST PG proxy (`/client/v4/accounts/<acct>/d1/database/w5-<domain>/(query|raw)`),
+    using `services.node_pg_proxy` when present in the repo or its protocol-identical handler
+    backed by `pg_d1_adapter` (`PgConnectionPool`, atomic `BEGIN...COMMIT` batches).
+  - In **D1 mode**, serves isolated local SQLite domain snapshots (with deterministic trading-day
+    clock rewriting `rewrite_sqlite_clock_sql`).
+  - In BOTH modes, serves strictly `127.0.0.1:0` authenticated (`hmac.compare_digest`) local
+    KV, artifact store, and fail-closed cassette HTTP responses (`frozen_fetch`, `l4_allocate`,
+    `frozen_ai`), with zero secrets leaked to child environment variables.
 """
 from __future__ import annotations
 
@@ -30,11 +25,10 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
-import time
+import urllib.parse
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,6 +45,11 @@ for _p in (str(SCRIPT_DIR), str(ML_CONTROLLER_DIR)):
 import w5_external_cassette as w5c  # noqa: E402
 from services import pg_d1_adapter as prod_pg_adapter  # noqa: E402
 
+try:
+    from services import node_pg_proxy as prod_node_pg_proxy  # type: ignore[attr-defined]  # noqa: E402
+except ImportError:
+    prod_node_pg_proxy = None
+
 _D1_REST_PATH_RE = re.compile(
     r"^/client/v4/accounts/([^/]+)/d1/database/w5-([a-z_]+)/(query|raw)$"
 )
@@ -61,9 +60,11 @@ _WRITE_TABLE_RE = re.compile(
     r"(?:[\"`\[]?[A-Za-z_][A-Za-z0-9_]*[\"`\]]?\.)?[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?",
     re.IGNORECASE,
 )
+_CTE_WRITE_RE = re.compile(r"^\s*WITH\b[\s\S]*?\)\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE)
 _TOKENS_RE = re.compile(
     r"--[^\n]*|/\*[\s\S]*?\*/|'[^']*(?:''[^']*)*'|\"[^\"]*(?:\"\"[^\"]*)*\"|`[^`]*(?:``[^`]*)*`|\[[^\]]*\]|[A-Za-z_][A-Za-z_0-9]*|\s+|."
 )
+_URL_ID_RE = re.compile(r"/[^/]*\d[^/]*(?=/|$)")
 
 # Canonical 12 Worker production entrypoints required across the 4 daily phases
 REQUIRED_WORKER_PRODUCTION_FLOWS: tuple[tuple[str, str], ...] = (
@@ -84,8 +85,32 @@ REQUIRED_WORKER_PRODUCTION_FLOWS: tuple[tuple[str, str], ...] = (
 REQUIRED_CONTROLLER_PRODUCTION_FLOWS: tuple[tuple[str, str], ...] = (
     ("intraday", "ml-controller/services/broker_execution_repository.py::D1BrokerExecutionRepository"),
     ("post_market", "ml-controller/services/verify_service.py::run_verify_pipeline"),
-    ("strategy_learning", "ml-controller/services/research_trial_ledger.py::upsert_research_trial"),
+    ("post_market", "ml-controller/services/recommendation_service.py::re_rank_recommendations"),
+    ("post_market", "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2"),
+    ("strategy_learning", "ml-controller/services/research_trial_ledger.py::append"),
 )
+
+# SPEC §6.2 #3: Static cross-domain attribution map (unioned with runtime-observed domains per function).
+# When a cross-domain function fails, EVERY domain it touches becomes NO_GO.
+PRODUCTION_FLOW_DOMAINS: Mapping[str, tuple[str, ...]] = {
+    "worker/src/lib/cronOrchestrator.ts::runPreMarketWarmup": ("ops",),
+    "worker/src/lib/paperSettlementTasks.ts::settlePaperT2": ("paper",),
+    "worker/src/lib/pendingBuyOrchestrator.ts::setupMorningPendingBuys": ("paper", "core", "market", "execution", "ops"),
+    "worker/src/lib/paperEntryTasks.ts::runIntradayCheck": ("paper", "core", "market", "execution", "ops"),
+    "worker/src/lib/paperRescoreTasks.ts::runIntradayRescore": ("paper", "core", "market"),
+    "worker/src/lib/paperExitTasks.ts::runEODExit": ("paper", "core", "market", "execution", "ops"),
+    "worker/src/lib/paperIntradayPriceCache.ts::refreshOpenPositionPostClosePriceCache": ("paper", "market"),
+    "worker/src/lib/paperWorkerTasks.ts::runDailySnapshot": ("paper", "core", "market", "ops"),
+    "worker/src/lib/updateOrchestrator.ts::runMarketCloseRefresh": ("core", "market", "ops"),
+    "worker/src/lib/updateOrchestrator.ts::runDailyUpdate": ("core", "market", "ops"),
+    "worker/src/lib/marketScreener.ts::runBottomUpScreener": ("core", "market", "ops", "learning"),
+    "worker/src/lib/strategyLearning.ts::runStrategyLearningClosure": ("learning", "core", "ops"),
+    "ml-controller/services/broker_execution_repository.py::D1BrokerExecutionRepository": ("execution",),
+    "ml-controller/services/verify_service.py::run_verify_pipeline": ("learning", "core", "market"),
+    "ml-controller/services/recommendation_service.py::re_rank_recommendations": ("core",),
+    "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2": ("core", "market", "paper", "ops", "learning"),
+    "ml-controller/services/research_trial_ledger.py::append": ("research",),
+}
 
 
 def canonicalize_sql(sql: str) -> str:
@@ -108,7 +133,6 @@ def canonicalize_sql(sql: str) -> str:
             i += 1
             continue
         if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            # Skip `-- ...` line comment up to newline so collapsing whitespace never comments out SQL
             j = sql.find("\n", i + 2)
             i = n if j == -1 else j
             continue
@@ -136,6 +160,13 @@ def sql_sha8(sql: str) -> str:
     return hashlib.sha256(canonicalize_sql(sql).encode("utf-8")).hexdigest()[:8]
 
 
+def normalize_dynamic_sql_pattern(sql: str) -> str:
+    """Collapse repeated placeholder tuples (`(?, ?, ...)` -> `(?+)`) matching `pgD1Adapter.ts`."""
+    canon = canonicalize_sql(sql)
+    collapsed_lists = re.sub(r"\(\s*\?(?:\s*,\s*\?)+\s*\)", "(?+)", canon)
+    return re.sub(r"\(\?\+\)(?:\s*,\s*\(\?\+\))+", "(?+)+", collapsed_lists)
+
+
 def extract_written_tables(sql: str) -> tuple[str, ...]:
     tables: list[str] = []
     for m in _WRITE_TABLE_RE.finditer(sql):
@@ -146,11 +177,44 @@ def extract_written_tables(sql: str) -> tuple[str, ...]:
 
 
 def is_write_sql(sql: str) -> bool:
-    return bool(_WRITE_VERB_RE.match(sql or ""))
+    text = canonicalize_sql(sql or "")
+    return bool(_WRITE_VERB_RE.match(text) or _CTE_WRITE_RE.match(text))
+
+
+# Written by the database clock, so the two runs legitimately differ by a few seconds.
+_READ_CLOCK_COLUMNS = frozenset(
+    {"created_at", "updated_at", "recorded_at", "received_at", "started_at", "completed_at", "claimed_at", "generated_at"}
+)
+
+
+def _digest_row(row: Mapping[str, Any]) -> str:
+    if "cid" in row and "dflt_value" in row:  # PRAGMA table_info: SQLite and PG type names always differ
+        return json.dumps(row.get("name"), ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        {
+            # 0 and 0.0 are the same number to the TypeScript caller (SUM over nothing differs only in this)
+            k: int(v) if isinstance(v, float) and v.is_integer() else v
+            for k, v in row.items()
+            if k not in _READ_CLOCK_COLUMNS
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=repr,
+    )
+
+
+def result_digests(rows: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+    """(order-independent, order-sensitive) digests of one result set; the values are never stored."""
+    lines = [_digest_row(r) for r in rows if r.get("name") != "legacy_rowid"]
+    ordered = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()[:16], ordered
 
 
 def rewrite_sqlite_clock_sql(sql: str, now_utc_str: str) -> str:
-    """Replace SQLite dynamic clock expressions with deterministic frame timestamp literal."""
+    """SPEC §6.2 #7: Replace SQLite dynamic clock expressions with deterministic trading-day UTC timestamp."""
+    if not now_utc_str:
+        return sql
     quoted_now = "'" + now_utc_str.replace("'", "''") + "'"
     prior: list[str] = []
     output: list[str] = []
@@ -176,6 +240,41 @@ def rewrite_sqlite_clock_sql(sql: str, now_utc_str: str) -> str:
     return "".join(output)
 
 
+def rewrite_pg_clock_sql(pg_sql: str, now_utc_str: str) -> str:
+    """SPEC §6.2 #7: Pin PG dynamic clock calls (`NOW()`, `CURRENT_TIMESTAMP`, `statement_timestamp()`)
+    to the exact same trading-day UTC timestamp used by SQLite (`rewrite_sqlite_clock_sql`).
+    """
+    if not now_utc_str:
+        return pg_sql
+    quoted_ts = f"TIMESTAMP '{now_utc_str.replace(chr(39), chr(39)*2)}'"
+    quoted_tstz = f"TIMESTAMPTZ '{now_utc_str.replace(chr(39), chr(39)*2)}+00'"
+    out = re.sub(
+        r"\btimezone\s*\(\s*'UTC'\s*,\s*(?:now|statement_timestamp|clock_timestamp)\s*\(\s*\)\s*\)",
+        quoted_ts,
+        pg_sql,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"\b(?:now|statement_timestamp|clock_timestamp)\s*\(\s*\)\s+AT\s+TIME\s+ZONE\s+'UTC'",
+        quoted_ts,
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"\b(?:now|statement_timestamp|clock_timestamp)\s*\(\s*\)",
+        quoted_tstz,
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"\bCURRENT_TIMESTAMP\b",
+        quoted_tstz,
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
 @dataclass(frozen=True)
 class ExecutedSqlRecord:
     phase: str
@@ -184,21 +283,25 @@ class ExecutedSqlRecord:
     direction: str
     sha8: str
     canonical_sql: str
-    registry_source: str  # "sqlite_d1" | "production" | "handwritten" | "missing"
+    registry_source: str  # "sqlite_d1" | "ts_pg_d1_adapter" | "production" | "production_native_routing" | "handwritten" | "missing"
     tables_written: tuple[str, ...] = ()
     changes: int = 0
     rows_returned: int = 0
+    rows_digest: str = ""
+    rows_order_digest: str = ""
 
 
-def find_worker_node_modules(repo_root: Path = REPO_ROOT) -> Path:
+def find_worker_node_modules(repo_root: Path = REPO_ROOT, *, require_pg: bool = False) -> Path:
     """Locate `worker/node_modules` (current worktree first, then sibling main repo on FireCuda)."""
     candidates = [
         repo_root / "worker" / "node_modules",
         Path("/Volumes/FireCuda/CloudCode/stockvision-cloudflare-v12/worker/node_modules"),
     ]
     for cand in candidates:
-        if (cand / "esbuild").is_dir():
+        if (cand / "esbuild").is_dir() and (not require_pg or (cand / "pg").is_dir()):
             return cand
+    if require_pg:
+        raise RuntimeError("w5_pg_node_modules_missing:install worker dependencies including pg (npm ci --prefix worker)")
     raise RuntimeError("w5_esbuild_node_modules_missing:install worker dependencies first")
 
 
@@ -215,7 +318,8 @@ def ensure_node_flow_bundle(
     """Compile `scripts/cloudsql/w5_node_flow_runner.ts` once via esbuild into a CJS bundle."""
     global _CACHED_BUNDLE_PATH, _CACHED_BUNDLE_SIG
     runner_ts = repo_root / "scripts" / "cloudsql" / "w5_node_flow_runner.ts"
-    sig = f"{repo_root.resolve()}:{runner_ts.stat().st_mtime_ns}"
+    adapter_ts = repo_root / "worker" / "src" / "lib" / "pgD1Adapter.ts"
+    sig = f"{repo_root.resolve()}:{runner_ts.stat().st_mtime_ns}:{adapter_ts.stat().st_mtime_ns}"
     with _BUNDLE_LOCK:
         if _CACHED_BUNDLE_PATH and _CACHED_BUNDLE_PATH.is_file() and _CACHED_BUNDLE_SIG == sig:
             return _CACHED_BUNDLE_PATH
@@ -223,7 +327,7 @@ def ensure_node_flow_bundle(
         node_bin = shutil.which("node")
         if not node_bin:
             raise RuntimeError("w5_node_binary_missing")
-        node_modules = find_worker_node_modules(repo_root)
+        node_modules = find_worker_node_modules(repo_root, require_pg=False)
         cache_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(cache_dir, 0o700)
         outfile = cache_dir / "w5_node_flow_runner.bundle.cjs"
@@ -264,8 +368,16 @@ class _LoopbackServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-class W5LoopbackBridgeServer:
-    """Authenticated `127.0.0.1:0` bridge routing Worker TS SQL/KV/fetch to SQLite (D1) or PG16."""
+class W5LocalSupportServer:
+    """Authenticated `127.0.0.1:0` local support server for W5 Worker TS execution.
+
+    SPEC §6.2 #5:
+      - In PG mode: Worker TS uses REAL `worker/src/lib/pgD1Adapter.ts` directly against PG16.
+        This server REFUSES `/bridge` `sql`/`batch` RPCs in PG mode and serves ONLY KV,
+        artifacts, fail-closed frozen HTTP fixtures, and the PR #980 D1-REST proxy endpoint
+        (`/client/v4/...`) for Node jobs (`runBottomUpScreener`).
+      - In D1 mode: serves local SQLite D1 execution + KV + artifacts + frozen HTTP fixtures.
+    """
 
     def __init__(
         self,
@@ -277,6 +389,7 @@ class W5LoopbackBridgeServer:
         trade_date: str,
         bind_host: str = "127.0.0.1",
         allow_missing_http_fallback: bool = False,
+        allowed_missing_http_targets: set[str] | None = None,
     ) -> None:
         if bind_host != "127.0.0.1":
             raise ValueError("w5_bridge_bind_host_must_be_127_0_0_1")
@@ -286,6 +399,7 @@ class W5LoopbackBridgeServer:
         self._batch_executor = batch_executor
         self.trade_date = trade_date
         self.allow_missing_http_fallback = allow_missing_http_fallback
+        self._allowed_missing_http_targets = set(allowed_missing_http_targets or ())
 
         self._token = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
@@ -298,6 +412,10 @@ class W5LoopbackBridgeServer:
         self.executed_sql: list[ExecutedSqlRecord] = []
         self.written_tables: set[tuple[str, str]] = set()
         self.missing_registry_sql: list[dict[str, str]] = []
+        self.sql_errors: list[dict[str, str]] = []
+        self.unrecorded_http: dict[tuple[str, str, str], int] = {}
+        self.stubbed_calls: dict[tuple[str, str], int] = {}
+        self.kv_writes: dict[str, int] = {}
 
         self._server: _LoopbackServer | None = None
         self._thread: threading.Thread | None = None
@@ -346,7 +464,7 @@ class W5LoopbackBridgeServer:
         self._thread = threading.Thread(
             target=server.serve_forever,
             kwargs={"poll_interval": 0.02},
-            name=f"w5-bridge-{self.engine}-{self._port}",
+            name=f"w5-support-{self.engine}-{self._port}",
             daemon=True,
         )
         self._thread.start()
@@ -388,11 +506,12 @@ class W5LoopbackBridgeServer:
         sql: str,
         source: str,
         changes: int,
-        rows_returned: int,
+        rows: Sequence[Mapping[str, Any]],
     ) -> None:
         canon = canonicalize_sql(sql)
         direction = "write" if is_write_sql(canon) else "read"
         tables = extract_written_tables(canon) if direction == "write" else ()
+        digest, order_digest = result_digests(rows) if direction == "read" else ("", "")
         rec = ExecutedSqlRecord(
             phase=self._current_phase,
             function=self._current_function,
@@ -403,7 +522,9 @@ class W5LoopbackBridgeServer:
             registry_source=source,
             tables_written=tables,
             changes=changes,
-            rows_returned=rows_returned,
+            rows_returned=len(rows),
+            rows_digest=digest,
+            rows_order_digest=order_digest,
         )
         self.executed_sql.append(rec)
         for t in tables:
@@ -417,7 +538,7 @@ class W5LoopbackBridgeServer:
             sql=sql,
             source=source,
             changes=changes,
-            rows_returned=len(rows),
+            rows=rows,
         )
         meta: dict[str, Any] = {
             "changes": changes,
@@ -444,7 +565,7 @@ class W5LoopbackBridgeServer:
                     sql=sql,
                     source=source,
                     changes=changes,
-                    rows_returned=len(rows),
+                    rows=rows,
                 )
                 meta: dict[str, Any] = {
                     "changes": changes,
@@ -459,10 +580,26 @@ class W5LoopbackBridgeServer:
             return out
         return [self._exec_one_sql(dom, sql, args) for dom, sql, args in parsed]
 
+    def _record_sql_error(self, payload: Mapping[str, Any], exc: Exception) -> None:
+        """Production code often swallows these; the run must still remember that a statement failed."""
+        stmts = payload.get("statements") or [payload]
+        shas = sorted({sql_sha8(str(s.get("sql") or "")) for s in stmts if isinstance(s, Mapping)})
+        self.sql_errors.append(
+            {
+                "phase": self._current_phase,
+                "function": self._current_function,
+                "domain": str(payload.get("domain") or (stmts[0].get("domain") if isinstance(stmts[0], Mapping) else "") or "core"),
+                "sha8": ",".join(shas[:20]),
+                "error_code": str(getattr(exc, "code", "") or type(exc).__name__)[:60],
+            }
+        )
+
     def _handle_bridge_op(self, op: str, payload: Mapping[str, Any]) -> Any:
         if op == "set_trace_context":
             self._current_phase = str(payload.get("phase") or "unscoped")
             self._current_function = str(payload.get("function_name") or "unscoped")
+            if payload.get("clock_ms") is not None:
+                self._now_ms = int(payload["clock_ms"])
             return {"ok": True}
         if op == "frame_input":
             if payload.get("now_ms") is not None:
@@ -470,13 +607,15 @@ class W5LoopbackBridgeServer:
             return None
         if op in ("frame_begin", "frame_commit", "frame_rollback"):
             return None
-        if op == "sql":
-            return self._exec_one_sql(
-                str(payload.get("domain") or "core"),
-                str(payload.get("sql") or ""),
-                list(payload.get("args") or []),
-            )
-        if op == "batch":
+        if op in ("sql", "batch"):
+            if self.engine == "pg":
+                raise RuntimeError("w5_custom_pg_bridge_removed:use_ts_pgD1Adapter")
+            if op == "sql":
+                return self._exec_one_sql(
+                    str(payload.get("domain") or "core"),
+                    str(payload.get("sql") or ""),
+                    list(payload.get("args") or []),
+                )
             return self._exec_batch_sql(list(payload.get("statements") or []))
         if op == "kv_get":
             key = str(payload.get("key") or "")
@@ -485,6 +624,8 @@ class W5LoopbackBridgeServer:
             key = str(payload.get("key") or "")
             val = str(payload.get("value") or "")
             self.cassette.kv_put(key, val)
+            if not key.startswith(w5c._TELEMETRY_KV_PREFIXES):
+                self.kv_writes[self._current_function] = self.kv_writes.get(self._current_function, 0) + 1
             return None
         if op == "kv_delete":
             key = str(payload.get("key") or "")
@@ -517,13 +658,28 @@ class W5LoopbackBridgeServer:
                     "body": resp.body if isinstance(resp.body, str) else json.dumps(resp.body),
                 }
             except w5c.OutboundNetworkBlockedError:
-                if self.allow_missing_http_fallback:
+                parts = urllib.parse.urlsplit(url)
+                target = f"{parts.hostname or ''}{_URL_ID_RE.sub('/<id>', parts.path)}"
+                miss = (self._current_function, method, target)
+                self.unrecorded_http[miss] = self.unrecorded_http.get(miss, 0) + 1
+                gap_key = f"unrecorded_http:{method} {target}"
+                if self.allow_missing_http_fallback or gap_key in self._allowed_missing_http_targets:
                     return {"status": 503, "headers": {"Content-Type": "application/json"}, "body": '{"error":"unrecorded_fixture"}'}
                 raise
-        if op == "frozen_ai":
-            return {"response": '{"ok":true,"source":"w5_frozen_ai"}'}
         if op == "l4_allocate":
+            recorded = self.cassette.cassette.modal_inference.get(f"l4_allocate::{self.trade_date}")
+            if isinstance(recorded, Mapping):
+                return dict(recorded)
+            stub = (self._current_function, op)
+            self.stubbed_calls[stub] = self.stubbed_calls.get(stub, 0) + 1
             return {"allocations": [], "status": "w5_sealed_empty"}
+        if op == "frozen_ai":
+            recorded = self.cassette.cassette.modal_inference.get(f"frozen_ai::{self.trade_date}")
+            if isinstance(recorded, Mapping):
+                return dict(recorded)
+            stub = (self._current_function, op)
+            self.stubbed_calls[stub] = self.stubbed_calls.get(stub, 0) + 1
+            return {"response": '{"ok":true,"source":"w5_frozen_ai"}'}
         raise ValueError(f"w5_unknown_bridge_op:{op}")
 
     def _handle_post(self, handler: BaseHTTPRequestHandler) -> None:
@@ -541,7 +697,7 @@ class W5LoopbackBridgeServer:
 
         path = handler.path.split("?", 1)[0]
         with self._lock:
-            # Route 1: /bridge RPC
+            # Route 1: /bridge RPC (KV / artifacts / frozen_fetch; D1-only SQLite sql/batch)
             if path == "/bridge":
                 op = str(body.get("op") or "")
                 payload = body.get("payload") or {}
@@ -554,7 +710,7 @@ class W5LoopbackBridgeServer:
                         403,
                         {"ok": False, "error_code": exc.code, "error": str(exc)},
                     )
-                except prod_pg_adapter.PgSqlMissingError as exc:
+                except prod_pg_adapter.PgSqlMissingError:
                     dom = str(payload.get("domain") or "core")
                     sql = str(payload.get("sql") or "")
                     self.missing_registry_sql.append(
@@ -572,6 +728,8 @@ class W5LoopbackBridgeServer:
                         {"ok": False, "error_code": "pg_sql_missing", "error": f"pg_sql_missing:{dom}:{sql_sha8(sql)}"},
                     )
                 except Exception as exc:
+                    if op in ("sql", "batch"):
+                        self._record_sql_error(payload, exc)
                     self._send_json(
                         handler,
                         500,
@@ -579,7 +737,7 @@ class W5LoopbackBridgeServer:
                     )
                 return
 
-            # Route 2: Cloudflare D1 REST protocol (PR #980 compatible)
+            # Route 2: Cloudflare D1 REST protocol (PR #980 compatible proxy for Node jobs like runBottomUpScreener)
             m = _D1_REST_PATH_RE.match(path)
             if m:
                 domain = m.group(2)
@@ -628,6 +786,7 @@ class W5LoopbackBridgeServer:
                         },
                     )
                 except Exception as exc:
+                    self._record_sql_error({"domain": domain, "sql": body.get("sql"), "statements": body.get("batch")}, exc)
                     self._send_json(
                         handler,
                         500,
@@ -642,17 +801,33 @@ class W5LoopbackBridgeServer:
         self._send_json(handler, 404, {"ok": False, "error_code": "not_found"})
 
 
+def _extract_local_pg_port(pg_dsn: str) -> int:
+    parsed = urllib.parse.urlsplit(pg_dsn)
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("w5_pg_dsn_must_be_loopback")
+    return int(parsed.port or 5432)
+
+
 def run_node_production_flows(
     *,
-    bridge: W5LoopbackBridgeServer,
+    bridge: W5LocalSupportServer,
     bundle_path: Path,
     trade_date: str,
     account_id: int = 1,
     phases: Sequence[str] | None = None,
     variables: Mapping[str, str] | None = None,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float = 600.0,
+    engine: str = "d1",
+    pg_dsn: str | None = None,
+    pg_registry_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute bundled `w5_node_flow_runner.ts` in a network-guarded Node child process."""
+    """Execute bundled `w5_node_flow_runner.ts` in a network-guarded Node child process.
+
+    In PG mode, Worker TS executes SQL directly through `worker/src/lib/pgD1Adapter.ts`
+    against local `sv_test_*` PG16 (port allowlisted on 127.0.0.1 only; DSN passed solely
+    via stdin pipe, never env var or disk).
+    """
     node_bin = shutil.which("node")
     if not node_bin:
         raise RuntimeError("w5_node_binary_missing")
@@ -660,24 +835,33 @@ def run_node_production_flows(
     if not guard_cjs.is_file():
         raise FileNotFoundError(f"missing_node_network_guard:{guard_cjs.name}")
 
-    # Strip ALL PG_* credentials from Node child environment (matches PR #980 invariant #3)
-    child_env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.upper().startswith("PG")
-        and k not in {"CLOUDSQL_TEST_PG_DSN", "DATABASE_URL", "CLOUDFLARE_API_TOKEN", "CF_API_TOKEN"}
-    }
+    # Minimal allowlisted environment (no parent tokens/DSNs ever leak into Node child)
+    child_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR", "W5_NODE_VERBOSE") if k in os.environ}
     child_env["W5_BRIDGE_URL"] = bridge.url
     child_env["W5_BRIDGE_TOKEN"] = bridge.token
     child_env["W5_ALLOWED_LOOPBACK_PORT"] = str(bridge.port)
 
-    payload = {
+    payload: dict[str, Any] = {
         "action": "run_day",
+        "engine": engine,
         "trade_date": trade_date,
         "account_id": int(account_id),
         "phases": list(phases) if phases else ["pre_market", "intraday", "post_market", "strategy_learning"],
         "variables": dict(variables or {}),
     }
+
+    if engine == "pg":
+        if not pg_dsn:
+            raise ValueError("w5_pg_mode_requires_local_pg_dsn")
+        if not pg_registry_path or not Path(pg_registry_path).is_file():
+            raise ValueError("w5_pg_mode_requires_pg_registry_path")
+        pg_port = _extract_local_pg_port(pg_dsn)
+        node_modules = find_worker_node_modules(REPO_ROOT, require_pg=True)
+        child_env["NODE_PATH"] = str(node_modules)
+        child_env["W5_ALLOWED_PG_PORT"] = str(pg_port)
+        payload["pg_dsn"] = pg_dsn
+        payload["pg_registry_path"] = str(Path(pg_registry_path).resolve())
+
     proc = subprocess.run(
         [node_bin, "--require", str(guard_cjs), str(bundle_path)],
         input=json.dumps(payload),
@@ -697,6 +881,8 @@ def run_node_production_flows(
         err_msg = str(receipt.get("error") or "node_runner_failed")
         if "w5_outbound_network_blocked" in err_msg or code == "w5_outbound_network_blocked":
             raise w5c.OutboundNetworkBlockedError(err_msg)
+        if "pg_sql_missing" in err_msg or code == "pg_sql_missing":
+            raise prod_pg_adapter.PgSqlMissingError("worker", code or "unknown")
         raise RuntimeError(f"w5_node_runner_failed:{code}:{err_msg}")
     return receipt
 

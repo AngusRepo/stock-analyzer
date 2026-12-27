@@ -445,7 +445,7 @@ class TestDualCuMeterAndRunJsonFreeze:
             lock_sha256="3" * 64,
             code_tar_sha256="4" * 64,
             shim_sha256="5" * 64,
-            image_id="im-TzzLE4tqxokGP5VGtiiDC8",
+            image_id="im-Nc0Ddhj9NuFkAkm3yiDpMa",
             stage_cu_cap=100.0,
             max_vm_wall_s=MAX_VM_WALL_S,
         )

@@ -1,6 +1,8 @@
 {
-  "c0_drift_alignment_policy": "Wei 2026-12-18 AQ: C1 aligns strictly to Modal image actual versions (aiohttp==3.13.5, Mako==1.3.11); requirements.txt pin drift tracked in #774.",
-  "card": "#695 (#663-C1)",
+  "base_image_id": "im-TzzLE4tqxokGP5VGtiiDC8",
+  "base_lock_sha256": "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628",
+  "c0_drift_alignment_policy": "Wei 2026-12-22 AQ (#774): layered aiohttp==3.14.4 and Mako==1.4.2 (--no-deps) onto im-TzzLE4tqxokGP5VGtiiDC8 and pinned pyarrow==25.0.1 in ml-service/requirements.txt; all three sides (requirements.txt, Modal image, modal_lock.txt) aligned with zero exceptions.",
+  "card": "#774 (layered on #695 / #663-C1)",
   "colab_probe_verification": {
     "cross_session_parity": {
       "cudnn_int": 92400,
@@ -40,6 +42,10 @@
       "total_cu_spent": 1.14,
       "usage_rate_after_per_hr": 0.0
     },
+    "evidence_image_id": "im-TzzLE4tqxokGP5VGtiiDC8",
+    "evidence_lock_sha256": "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628",
+    "evidence_note": "Historical C1 Colab L4 2-session probe evidence captured on previous image im-TzzLE4tqxokGP5VGtiiDC8 (retained unmodified per board#774 SPEC §3; im-Nc0Ddhj9NuFkAkm3yiDpMa layers only aiohttp==3.14.4 and Mako==1.4.2 via --no-deps; post-deploy 1-fold w3 Colab check tracked in board#774 / #703).",
+    "evidence_status": "historical_base_image_before_774_layer",
     "session_1": {
       "build_s": 81.05,
       "created_at_utc": "2026-12-18T13:30:48Z",
@@ -78,10 +84,20 @@
   },
   "cudnn_int": 92400,
   "cudnn_version": "9.24.0",
-  "image_from_id_string": "modal.Image.from_id(\"im-TzzLE4tqxokGP5VGtiiDC8\")",
-  "image_id": "im-TzzLE4tqxokGP5VGtiiDC8",
+  "image_from_id_string": "modal.Image.from_id(\"im-Nc0Ddhj9NuFkAkm3yiDpMa\")",
+  "image_id": "im-Nc0Ddhj9NuFkAkm3yiDpMa",
+  "layered_packages_from_base": {
+    "aiohttp": {
+      "from": "3.13.5",
+      "to": "3.14.4"
+    },
+    "mako": {
+      "from": "1.3.11",
+      "to": "1.4.2"
+    }
+  },
   "lock_file": "modal_lock.txt",
-  "lock_sha256": "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628",
+  "lock_sha256": "6bdc051a7d09180b7a1c93c5d446e202d6ca403e1bdf6c9f1c58fb785f32a42f",
   "lock_sha256_file": "lock.sha256",
   "modal_app_source_path": "ml-service/modal_app.py",
   "non_runtime_package_whitelist": [
@@ -119,6 +135,8 @@
   "schema_version": "r33-colab-c1-lock-receipt-v1",
   "source_c0_card": "#694 (#663-C0)",
   "source_c0_receipt_sha256": "36b189982c0357a294c9bf0db4b19c9493b36cc11137dcd031a0e567597657e3",
+  "source_m1c_freeze_path": "output/modal-image-rebuild-774-20261222/m1c/new_freeze.txt",
+  "source_m1c_freeze_sha256": "7e291599c783d9c8110a2b3e9d9b40cba746ebb7174d5f55ceda6ec757f39ec5",
   "torch_cuda": "13.0",
   "torch_freeze_version": "2.14.0",
   "torch_version": "2.14.0+cu130"

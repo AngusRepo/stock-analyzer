@@ -5,6 +5,8 @@ numpy==1.26.4
 polars==1.44.2
 # training data processing remains Polars + NumPy.
 pandas[pyarrow]>=2.2.0
+# Pin pyarrow==25.0.1 for numpy==1.26.4 compatibility (Arrow >=26 requires NumPy 2; board#760, board#774).
+pyarrow==25.0.1
 finlab==2.0.13
 # Tree models, hmmlearn, and SHAP share the scikit-learn runtime.
 scikit-learn==1.9.1

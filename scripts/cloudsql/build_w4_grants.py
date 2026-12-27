@@ -706,7 +706,10 @@ def load_domain_schema_catalog(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
 # ON CONFLICT DO UPDATE, row locks, LOCK TABLE, data-modifying CTEs, and dynamic table names.
 # ---------------------------------------------------------------------------
 _SQL_NOISE_RE = re.compile(r"'(?:''|[^'])*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
-_UPSERT_RE = re.compile(r"\bON\s+CONFLICT\b.*?\bDO\s+UPDATE\b", re.IGNORECASE | re.DOTALL)
+# `ON CONFLICT(...) {action}`: the action is composed at runtime, so assume it can be DO UPDATE
+_UPSERT_RE = re.compile(
+    r"\bON\s+CONFLICT\b(?:.*?\bDO\s+UPDATE\b|\s*(?:\([^()]*\))?\s*\$?\{)", re.IGNORECASE | re.DOTALL
+)
 _WRITE_TARGET_RE = re.compile(
     r"\b(INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|DELETE\s+FROM|(?<!DO\s)(?<!FOR\s)(?<!KEY\s)UPDATE(?:\s+OR\s+\w+)?)"
     r"\s+(?:ONLY\s+)?((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)",
@@ -1158,7 +1161,12 @@ def build_role_grants_matrix(
     domain_tables: dict[str, set[str]] = catalog["domain_tables"]
     for rel_file, sqls in sorted(pg_sql_by_file.items()):
         rt = inv_sql._classify_runtime(rel_file)
-        for role in _roles_for_file(rel_file, rt):
+        file_roles = _roles_for_file(rel_file, rt)
+        if not file_roles and rel_file not in SEALED_OFFLINE_FILES:
+            raise RuntimeError(
+                f"PG-native SQL in {rel_file} maps to no W4 role; add its entrypoint to WORKER_*_ENTRYPOINTS"
+            )
+        for role in file_roles:
             for sql in sqls:
                 for (schema, tbl), need in sorted(pg_native_privs(sql).items()):
                     if schema == "sv_mirror" or tbl not in domain_tables[schema] | domain_views[schema]:
@@ -1759,18 +1767,20 @@ def render_login_roles_w4_template_sql(matrix: dict[str, Any]) -> str:
                 f"-- Profile: {prof['profile']} (group={grp}, auth_mode={prof['auth_mode']}, cap={conn_limit})",
                 f"-- {prof['notes']}",
                 f"-- Skip GRANT if the login role IS the group role itself (e.g. direct Hyperdrive login as {grp}):",
+                # psql never substitutes :'var' inside $$...$$, so hand the name over through a transaction-local setting
+                f"SELECT set_config('sv_w4.login', :'{var}', true) AS w4_login_set \\gset",
                 "DO $$",
                 "DECLARE",
-                f"  v_login text := :'{var}';",
+                "  v_login text := current_setting('sv_w4.login');",
                 f"  v_group text := '{grp}';",
                 "  v_can_login boolean;",
                 "BEGIN",
                 "  SELECT rolcanlogin INTO v_can_login FROM pg_roles WHERE rolname = v_login;",
                 "  IF v_can_login IS NULL THEN",
-                "    RAISE EXCEPTION 'W4 login profile %: role % does not exist', v_group, v_login;",
+                "    RAISE EXCEPTION 'W4 login profile %: login role does not exist', v_group;",
                 "  END IF;",
                 "  IF NOT v_can_login THEN",
-                "    RAISE EXCEPTION 'W4 login profile %: role % has rolcanlogin=false', v_group, v_login;",
+                "    RAISE EXCEPTION 'W4 login profile %: login role has rolcanlogin=false', v_group;",
                 "  END IF;",
                 "  IF v_login <> v_group THEN",
                 "    EXECUTE format('GRANT %I TO %I', v_group, v_login);",
@@ -1790,6 +1800,9 @@ def render_login_roles_w4_template_sql(matrix: dict[str, Any]) -> str:
     lines.extend(
         [
             "-- Fail-closed cap check: controller + pipeline IAM logins MUST NOT exceed sv_controller cap (40)",
+            "SELECT set_config('sv_w4.controller', :'controller_login', true) AS w4_login_set \\gset",
+            "SELECT set_config('sv_w4.pipeline', :'pipeline_login', true) AS w4_login_set \\gset",
+            "SELECT set_config('sv_w4.readonly', :'readonly_login', true) AS w4_login_set \\gset",
             "DO $$",
             "DECLARE",
             "  v_ctrl_sum integer;",
@@ -1797,11 +1810,11 @@ def render_login_roles_w4_template_sql(matrix: dict[str, Any]) -> str:
             "BEGIN",
             "  SELECT COALESCE(SUM(rolconnlimit), 0) INTO v_ctrl_sum",
             "    FROM pg_roles",
-            "   WHERE rolname IN (:'controller_login', :'pipeline_login');",
+            "   WHERE rolname IN (current_setting('sv_w4.controller'), current_setting('sv_w4.pipeline'));",
             "  IF v_ctrl_sum > 40 THEN",
             "    RAISE EXCEPTION 'W4 LOGIN BUDGET VIOLATION: controller + pipeline connection limits (%) > 40', v_ctrl_sum;",
             "  END IF;",
-            "  SELECT rolconfig INTO v_ro_cfg FROM pg_roles WHERE rolname = :'readonly_login';",
+            "  SELECT rolconfig INTO v_ro_cfg FROM pg_roles WHERE rolname = current_setting('sv_w4.readonly');",
             "  IF NOT ('default_transaction_read_only=on' = ANY(COALESCE(v_ro_cfg, ARRAY[]::text[]))) THEN",
             "    RAISE EXCEPTION 'W4 LOGIN SECURITY VIOLATION: readonly_login missing default_transaction_read_only=on';",
             "  END IF;",
@@ -2126,6 +2139,9 @@ def validate_sql_policy(
         errors.append("POLICY_VIOLATION: roles_w4.sql missing default_transaction_read_only = on for sv_readonly")
 
     if login_template_sql is not None:
+        for block in re.findall(r"\$\$(.*?)\$\$", login_template_sql, re.DOTALL):
+            if re.search(r":['\"]\w+['\"]", block):
+                errors.append("POLICY_VIOLATION: login_roles_w4_template.sql uses a psql variable inside $$...$$ (psql never substitutes it)")
         if "default_transaction_read_only = on" not in login_template_sql:
             errors.append("POLICY_VIOLATION: login_roles_w4_template.sql missing default_transaction_read_only = on")
         for prof in LOGIN_ROLE_PROFILES:

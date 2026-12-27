@@ -2101,7 +2101,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2112,7 +2113,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2135,7 +2137,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2146,7 +2149,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2157,7 +2161,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2168,7 +2173,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2192,7 +2198,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2203,7 +2210,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2214,7 +2222,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2225,7 +2234,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2236,7 +2246,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2292,7 +2303,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"
@@ -2304,6 +2316,7 @@
             "privileges": [
               "SELECT",
               "INSERT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [
@@ -2783,7 +2796,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "id"
@@ -2802,7 +2816,8 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
-              "INSERT"
+              "INSERT",
+              "UPDATE"
             ],
             "sequence_columns": [
               "legacy_rowid"

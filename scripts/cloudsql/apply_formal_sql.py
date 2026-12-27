@@ -107,6 +107,8 @@ EXPECTED_ROLES_W4: dict[str, dict[str, Any]] = {
     "sv_m1c_ops": {"rolconnlimit": 6, "rolcanlogin": False, "dormant": False},
 }
 
+W4_MATRIX_PATH = Path(__file__).resolve().parent / "w4_role_grants_matrix.json"
+
 ALL_DATA_SCHEMAS_W4: tuple[str, ...] = (
     "core",
     "market",
@@ -1029,13 +1031,14 @@ def _execute_batch(
             existing = _fetch_existing_ledger(cur)
             w4_already_active = _is_w4_active(cur, existing)
             to_record: list[tuple[str, str]] = []
+            cd74_ran_after_w4 = False
 
             for item in files:
                 fname = item["filename"]
                 sha = item["sha256"]
                 repeatable = bool(item["repeatable"])
                 prev = existing.get(fname)
-                forced_reapply = fname in reapply_files
+                forced_reapply = fname in reapply_files or (fname == "grants_w4.sql" and cd74_ran_after_w4)
 
                 # Card #990 (W4, SPEC §5.1 #4): Once W4 grants are active, REFUSE re-applying
                 # Stage 1 grants_stage1.sql or Stage 1 roles.sql (would revoke W4 per-table grants
@@ -1096,6 +1099,30 @@ def _execute_batch(
                     action_label = "reapplied" if commit else "would_reapply"
                 else:
                     action_label = "applied" if commit else "would_apply"
+
+                # roles_cd_74.sql sets sv_owner default privileges that W4 must clear again. Once W4 is
+                # active it may only run together with grants_w4.sql, which is then always re-executed.
+                if fname == "roles_cd_74.sql" and w4_already_active:
+                    if "grants_w4.sql" not in file_names:
+                        err_msg = (
+                            "REFUSED: after W4 grants are active, 'roles_cd_74.sql' must run in the same batch as "
+                            "'grants_w4.sql' (it restores sv_owner default privileges that W4 clears)"
+                        )
+                        per_file.append(
+                            {
+                                "filename": fname,
+                                "sha256": sha,
+                                "status": "rejected",
+                                "action": "rejected_cd74_without_grants_w4",
+                                "reason": "w4_active_requires_grants_w4",
+                            }
+                        )
+                        raise ApplySqlError(
+                            err_msg,
+                            exit_code=EXIT_REFUSED,
+                            receipt=_build_receipt(ok=False, error_msg=err_msg),
+                        )
+                    cd74_ran_after_w4 = True
 
                 # Card #978 (R7 / F10): Refuse applying/reapplying roles.sql if any Worker role
                 # already has rolcanlogin=true, because roles.sql resets all 4 roles to NOLOGIN
@@ -1652,12 +1679,35 @@ def cmd_configure_w4_logins(
                     f"REFUSED: login connection_limit sum ({gsum}) exceeds group {grp!r} cap ({cap})"
                 )
 
+        if len(set(resolved_logins.values())) != len(resolved_logins):
+            raise ApplySqlError("REFUSED: one login role cannot serve two W4 profiles")
+
         all_secrets = pg_spec.secrets + tuple(extra_secrets)
         configured_out: dict[str, dict[str, Any]] = {}
         with conn.cursor() as cur:
             for key, login_name in sorted(resolved_logins.items()):
                 prof = W4_LOGIN_ROLE_PROFILES[key]
                 grp = prof["group_role"]
+                # The login may be its own group role or a dedicated login; never another managed role,
+                # an admin, or a login that already belongs to a different W4 group.
+                if login_name != grp and (login_name.startswith("sv_") or login_name in EXPECTED_ROLES_W4):
+                    raise ApplySqlError(f"REFUSED: profile {key!r} cannot use another managed role as its login")
+                cur.execute(
+                    """
+                    SELECT r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls OR r.rolname = current_user,
+                           EXISTS (
+                             SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+                              WHERE m.member = r.oid AND g.rolname = ANY(%s) AND g.rolname <> %s
+                           )
+                      FROM pg_roles r WHERE r.rolname = %s
+                    """,
+                    (sorted(EXPECTED_ROLES_W4), grp, login_name),
+                )
+                guard = cur.fetchone()
+                if guard and bool(guard[0]):
+                    raise ApplySqlError(f"REFUSED: login role for profile {key!r} is an admin/privileged role")
+                if guard and bool(guard[1]):
+                    raise ApplySqlError(f"REFUSED: login role for profile {key!r} already belongs to another W4 group role")
                 cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (grp,))
                 if cur.fetchone() is None:
                     raise ApplySqlError(f"REFUSED: group role {grp!r} does not exist (apply roles_w4.sql first)")
@@ -1677,17 +1727,6 @@ def cmd_configure_w4_logins(
                     "search_path": prof["search_path"],
                     "status": "exists",
                 }
-
-            if dry_run:
-                conn.rollback()
-                return (
-                    {
-                        "command": "configure-w4-logins",
-                        "status": "DRY_RUN",
-                        "profiles": configured_out,
-                    },
-                    tuple(extra_secrets),
-                )
 
             for key, login_name in sorted(resolved_logins.items()):
                 prof = W4_LOGIN_ROLE_PROFILES[key]
@@ -1753,14 +1792,19 @@ def cmd_configure_w4_logins(
                             f"CONFIGURE_W4_LOGINS_READBACK_FAIL ({key}): not a member of {grp}",
                             exit_code=EXIT_ERROR,
                         )
-                configured_out[key]["status"] = "ok"
+                configured_out[key]["status"] = "would_ok" if dry_run else "ok"
 
-        conn.commit()
+        # --dry-run runs the same statements and rolls back, so a missing ADMIN OPTION shows up before --execute
+        if dry_run:
+            conn.rollback()
+        else:
+            conn.commit()
         return (
             {
                 "command": "configure-w4-logins",
-                "status": "CONFIGURE_W4_LOGINS_OK",
+                "status": "DRY_RUN" if dry_run else "CONFIGURE_W4_LOGINS_OK",
                 "profiles": configured_out,
+                "profiles_not_configured": sorted(set(W4_LOGIN_ROLE_PROFILES) - set(resolved_logins)),
             },
             tuple(extra_secrets),
         )
@@ -1775,6 +1819,91 @@ def cmd_configure_w4_logins(
             conn.close()
         except Exception:
             pass
+
+
+def _w4_grant_parity_failures(cur: Any) -> list[str]:
+    """Compare live table/view/sequence ACLs of every W4 role (and PUBLIC) with w4_role_grants_matrix.json."""
+    matrix = json.loads(W4_MATRIX_PATH.read_text(encoding="utf-8"))
+    expected: set[tuple[str, str, str, str]] = set()
+    expected_seqs: list[tuple[str, str, str, str]] = []
+    for role, spec in matrix["roles"].items():
+        for schema, tables in spec["schemas"].items():
+            for table, meta in tables.items():
+                expected.update((role, schema, table, priv) for priv in meta["privileges"])
+        expected_seqs.extend((role, s["schema"], s["table"], s["column"]) for s in spec["sequences"])
+
+    cur.execute(
+        """
+        SELECT CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END,
+               n.nspname, c.relname, acl.privilege_type
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          CROSS JOIN LATERAL aclexplode(c.relacl) AS acl
+         WHERE n.nspname = ANY(%s)
+           AND c.relkind IN ('r', 'p', 'v', 'm')
+           AND (acl.grantee = 0 OR pg_get_userbyid(acl.grantee) = ANY(%s))
+        """,
+        (list(ALL_DATA_SCHEMAS_W4), sorted(EXPECTED_ROLES_W4)),
+    )
+    actual = {(str(a), str(b), str(c), str(d)) for a, b, c, d in cur.fetchall()}
+    failures: list[str] = []
+    for label, diff in (
+        ("w4_grant_missing", sorted(expected - actual)),
+        ("w4_grant_unexpected", sorted(actual - expected)),
+    ):
+        failures.extend(f"{label}:{r}:{s}.{t}:{p}" for r, s, t, p in diff[:20])
+        if len(diff) > 20:
+            failures.append(f"{label}_total:{len(diff)}")
+
+    missing_seqs: list[str] = []
+    for role, schema, table, column in expected_seqs:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{schema}.{table}",))
+        if not bool(cur.fetchone()[0]):
+            continue  # already reported as a missing table grant
+        cur.execute(
+            "SELECT COALESCE(has_sequence_privilege(%s, pg_get_serial_sequence(%s, %s), 'USAGE'), true)",
+            (role, f"{schema}.{table}", column),
+        )
+        if not bool(cur.fetchone()[0]):
+            missing_seqs.append(f"w4_sequence_usage_missing:{role}:{schema}.{table}.{column}")
+    failures.extend(missing_seqs[:20])
+    if len(missing_seqs) > 20:
+        failures.append(f"w4_sequence_usage_missing_total:{len(missing_seqs)}")
+    return failures
+
+
+def _w4_login_setting_failures(cur: Any) -> list[str]:
+    """Every LOGIN that can act as a W4 role must carry its own limits (SPEC §5.1 #3). Never prints login names."""
+    cur.execute(
+        """
+        SELECT g.rolname, l.rolconnlimit, l.rolconfig
+          FROM pg_roles g
+          JOIN pg_roles l ON l.rolcanlogin AND (
+                 l.oid = g.oid
+                 OR EXISTS (SELECT 1 FROM pg_auth_members m
+                             WHERE m.roleid = g.oid AND m.member = l.oid AND (m.set_option OR m.inherit_option)))
+         WHERE g.rolname = ANY(%s)
+         ORDER BY g.rolname, l.rolname
+        """,
+        (sorted(EXPECTED_ROLES_W4),),
+    )
+    failures: list[str] = []
+    sums: dict[str, int] = {}
+    for grp, limit, cfg_raw in cur.fetchall():
+        cfg = dict(str(x).split("=", 1) for x in (cfg_raw or []))
+        if int(limit) <= 0:
+            failures.append(f"w4_login_connection_limit_missing:{grp}")
+        sums[grp] = sums.get(grp, 0) + max(int(limit), 0)
+        for guc in ("statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"):
+            if cfg.get(guc, "0") in ("0", ""):
+                failures.append(f"w4_login_{guc}_missing:{grp}")
+        if grp == "sv_readonly" and cfg.get("default_transaction_read_only") != "on":
+            failures.append(f"w4_login_read_only_missing:{grp}")
+    for grp, total in sorted(sums.items()):
+        cap = int(EXPECTED_ROLES_W4[grp]["rolconnlimit"])
+        if total > cap:
+            failures.append(f"w4_login_connection_limit_sum_exceeds_role:{grp}:{total}>{cap}")
+    return failures
 
 
 def _cmd_readback_w4(
@@ -2109,6 +2238,10 @@ def _cmd_readback_w4(
                     failures.append(f"service_account_admin_membership:{label}")
                     break
             sa_status[label] = "ok" if label_ok else "fail"
+
+        # 10b. Exact grants vs the generated matrix, and per-LOGIN settings
+        failures.extend(_w4_grant_parity_failures(cur))
+        failures.extend(_w4_login_setting_failures(cur))
 
         # 11. Residual E2E schema, admin temp set_role, sv_compat & invalid indexes
         cur.execute(

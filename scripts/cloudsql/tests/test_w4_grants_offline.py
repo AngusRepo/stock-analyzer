@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 CLOUDSQL_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = CLOUDSQL_DIR.parents[1]
@@ -301,6 +302,12 @@ class TestW4GrantsOfflineRatchet(unittest.TestCase):
         self.assertEqual(ro_prof["default_transaction_read_only"], "on")
         self.assertIn("default_transaction_read_only = on", self.login_template_sql)
 
+        # psql never substitutes :'var' inside $$...$$; the template must not rely on it
+        broken = self.login_template_sql.replace("current_setting('sv_w4.login')", ":'trade_login'", 1)
+        self.assertNotEqual(broken, self.login_template_sql)
+        errs = bwg.validate_sql_policy(self.grants_sql, self.roles_sql, login_template_sql=broken)
+        self.assertTrue(any("inside $$" in e for e in errs), errs)
+
         # Mutation RED: overflow controller + pipeline login caps > sv_controller cap (40)
         mutated = copy.deepcopy(self.budget)
         for p in mutated["login_role_profiles"]:
@@ -336,6 +343,48 @@ class TestW4GrantsOfflineRatchet(unittest.TestCase):
         self.assertIn("REFUSED (W4 guard)", self.stage1_grants_sql)
         self.assertIn("grants_w4.sql", self.stage1_grants_sql)
         self.assertIn("sv_gateway", self.stage1_grants_sql)
+
+    def test_25_runtime_composed_conflict_action_needs_update(self) -> None:
+        # finlab_canonical_materializer.py builds `ON CONFLICT(...) {conflict_action}` (DO UPDATE SET ... at runtime)
+        for sql in (
+            "INSERT INTO market.t ({c}) SELECT 1 ON CONFLICT({k}) {conflict_action}",
+            "INSERT INTO market.t (a) VALUES ($1) ON CONFLICT (a) ${action}",
+        ):
+            self.assertEqual(bwg.pg_native_privs(sql)[("market", "t")], {"SELECT", "INSERT", "UPDATE"}, sql)
+        nothing = "INSERT INTO market.t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING"
+        self.assertEqual(bwg.pg_native_privs(nothing)[("market", "t")], {"SELECT", "INSERT"})
+        ctrl = self.matrix["roles"]["sv_controller"]["schemas"]
+        for schema, table in (
+            ("ops", "data_source_inventory"),
+            ("market", "canonical_fundamental_features"),
+            ("market", "canonical_broker_flow_daily"),
+        ):
+            self.assertIn("UPDATE", ctrl[schema][table]["privileges"], f"{schema}.{table}")
+
+    def test_27_pg_sql_in_an_unmapped_file_fails_closed(self) -> None:
+        d1, pg, words = bwg.scan_source_sql()
+        pg = {**pg, "worker/src/lib/__noEntrypoint.ts": ["DELETE FROM core.stocks WHERE id = $1"]}
+        with mock.patch.object(bwg, "scan_source_sql", return_value=(d1, pg, words)):
+            with self.assertRaisesRegex(RuntimeError, "maps to no W4 role"):
+                bwg.build_role_grants_matrix()
+
+    def test_26_formal_tool_profiles_match_generator(self) -> None:
+        # apply_formal_sql.py keeps its own copy so it can run without the scanner modules; it must never drift
+        keys = (
+            "group_role", "connection_limit", "statement_timeout", "lock_timeout",
+            "idle_in_transaction_session_timeout", "default_transaction_read_only", "search_path", "sa_prefix",
+        )
+        tool = {("monitoring_readonly" if k == "readonly" else k): v for k, v in afs.W4_LOGIN_ROLE_PROFILES.items()}
+        self.assertEqual(
+            {k: {f: v[f] for f in keys} for k, v in tool.items()},
+            {p["profile"]: {f: p[f] for f in keys} for p in bwg.LOGIN_ROLE_PROFILES},
+        )
+        self.assertEqual(
+            {r: (v["rolconnlimit"], v["dormant"]) for r, v in afs.EXPECTED_ROLES_W4.items()},
+            {s["role"]: (s["connection_limit"], s["status"] == "dormant") for s in bwg.MANAGED_ROLE_SPECS},
+        )
+        self.assertEqual(afs.W4_APPLY_ORDER, ("roles_w4.sql", "grants_w4.sql"))
+        self.assertEqual(afs.W4_APPLY_ORDER_WITH_CD74, ("roles_w4.sql", "roles_cd_74.sql", "grants_w4.sql"))
 
     def test_24_mutation_red_policy_catches_all_cr_r1_holes(self) -> None:
         # 1. WITH GRANT OPTION rejected

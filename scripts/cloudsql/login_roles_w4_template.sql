@@ -37,18 +37,19 @@ BEGIN;
 -- Profile: trade (group=sv_trade, auth_mode=hyperdrive_direct_or_member, cap=40)
 -- stockvision-worker single Hyperdrive login (sv_trade directly via worker_path.py, or dedicated member login).
 -- Skip GRANT if the login role IS the group role itself (e.g. direct Hyperdrive login as sv_trade):
+SELECT set_config('sv_w4.login', :'trade_login', true) AS w4_login_set \gset
 DO $$
 DECLARE
-  v_login text := :'trade_login';
+  v_login text := current_setting('sv_w4.login');
   v_group text := 'sv_trade';
   v_can_login boolean;
 BEGIN
   SELECT rolcanlogin INTO v_can_login FROM pg_roles WHERE rolname = v_login;
   IF v_can_login IS NULL THEN
-    RAISE EXCEPTION 'W4 login profile %: role % does not exist', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role does not exist', v_group;
   END IF;
   IF NOT v_can_login THEN
-    RAISE EXCEPTION 'W4 login profile %: role % has rolcanlogin=false', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role has rolcanlogin=false', v_group;
   END IF;
   IF v_login <> v_group THEN
     EXECUTE format('GRANT %I TO %I', v_group, v_login);
@@ -65,18 +66,19 @@ ALTER ROLE :"trade_login" SET search_path = sv_compat, pg_catalog;
 -- Profile: monitoring_readonly (group=sv_readonly, auth_mode=hyperdrive_direct_or_member, cap=5)
 -- stockvision-monitoring Worker read-only Hyperdrive login (default_transaction_read_only=on).
 -- Skip GRANT if the login role IS the group role itself (e.g. direct Hyperdrive login as sv_readonly):
+SELECT set_config('sv_w4.login', :'readonly_login', true) AS w4_login_set \gset
 DO $$
 DECLARE
-  v_login text := :'readonly_login';
+  v_login text := current_setting('sv_w4.login');
   v_group text := 'sv_readonly';
   v_can_login boolean;
 BEGIN
   SELECT rolcanlogin INTO v_can_login FROM pg_roles WHERE rolname = v_login;
   IF v_can_login IS NULL THEN
-    RAISE EXCEPTION 'W4 login profile %: role % does not exist', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role does not exist', v_group;
   END IF;
   IF NOT v_can_login THEN
-    RAISE EXCEPTION 'W4 login profile %: role % has rolcanlogin=false', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role has rolcanlogin=false', v_group;
   END IF;
   IF v_login <> v_group THEN
     EXECUTE format('GRANT %I TO %I', v_group, v_login);
@@ -93,18 +95,19 @@ ALTER ROLE :"readonly_login" SET search_path = sv_compat, pg_catalog;
 -- Profile: controller (group=sv_controller, auth_mode=cloud_sql_iam, cap=22)
 -- ml-controller Cloud Run service IAM login (max 5 instances x 4 = 20 + 2 headroom; controller 22 + pipeline 18 = 40).
 -- Skip GRANT if the login role IS the group role itself (e.g. direct Hyperdrive login as sv_controller):
+SELECT set_config('sv_w4.login', :'controller_login', true) AS w4_login_set \gset
 DO $$
 DECLARE
-  v_login text := :'controller_login';
+  v_login text := current_setting('sv_w4.login');
   v_group text := 'sv_controller';
   v_can_login boolean;
 BEGIN
   SELECT rolcanlogin INTO v_can_login FROM pg_roles WHERE rolname = v_login;
   IF v_can_login IS NULL THEN
-    RAISE EXCEPTION 'W4 login profile %: role % does not exist', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role does not exist', v_group;
   END IF;
   IF NOT v_can_login THEN
-    RAISE EXCEPTION 'W4 login profile %: role % has rolcanlogin=false', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role has rolcanlogin=false', v_group;
   END IF;
   IF v_login <> v_group THEN
     EXECUTE format('GRANT %I TO %I', v_group, v_login);
@@ -121,18 +124,19 @@ ALTER ROLE :"controller_login" SET search_path = sv_compat, pg_catalog;
 -- Profile: pipeline (group=sv_controller, auth_mode=cloud_sql_iam, cap=18)
 -- 10 Cloud Run Jobs IAM login (max 4 overlapping Jobs x 4 = 16 + 2 headroom; controller 22 + pipeline 18 = 40).
 -- Skip GRANT if the login role IS the group role itself (e.g. direct Hyperdrive login as sv_controller):
+SELECT set_config('sv_w4.login', :'pipeline_login', true) AS w4_login_set \gset
 DO $$
 DECLARE
-  v_login text := :'pipeline_login';
+  v_login text := current_setting('sv_w4.login');
   v_group text := 'sv_controller';
   v_can_login boolean;
 BEGIN
   SELECT rolcanlogin INTO v_can_login FROM pg_roles WHERE rolname = v_login;
   IF v_can_login IS NULL THEN
-    RAISE EXCEPTION 'W4 login profile %: role % does not exist', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role does not exist', v_group;
   END IF;
   IF NOT v_can_login THEN
-    RAISE EXCEPTION 'W4 login profile %: role % has rolcanlogin=false', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role has rolcanlogin=false', v_group;
   END IF;
   IF v_login <> v_group THEN
     EXECUTE format('GRANT %I TO %I', v_group, v_login);
@@ -149,18 +153,19 @@ ALTER ROLE :"pipeline_login" SET search_path = sv_compat, pg_catalog;
 -- Profile: gateway (group=sv_gateway, auth_mode=cloud_sql_iam, cap=4)
 -- stockvision-execution-gateway Cloud Run singleton IAM login (strictly 3 execution.broker_execution_* tables).
 -- Skip GRANT if the login role IS the group role itself (e.g. direct Hyperdrive login as sv_gateway):
+SELECT set_config('sv_w4.login', :'gateway_login', true) AS w4_login_set \gset
 DO $$
 DECLARE
-  v_login text := :'gateway_login';
+  v_login text := current_setting('sv_w4.login');
   v_group text := 'sv_gateway';
   v_can_login boolean;
 BEGIN
   SELECT rolcanlogin INTO v_can_login FROM pg_roles WHERE rolname = v_login;
   IF v_can_login IS NULL THEN
-    RAISE EXCEPTION 'W4 login profile %: role % does not exist', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role does not exist', v_group;
   END IF;
   IF NOT v_can_login THEN
-    RAISE EXCEPTION 'W4 login profile %: role % has rolcanlogin=false', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role has rolcanlogin=false', v_group;
   END IF;
   IF v_login <> v_group THEN
     EXECUTE format('GRANT %I TO %I', v_group, v_login);
@@ -177,18 +182,19 @@ ALTER ROLE :"gateway_login" SET search_path = execution, sv_compat, pg_catalog;
 -- Profile: m1c_ops (group=sv_m1c_ops, auth_mode=operator_login, cap=6)
 -- M1-c operational backfill/parity/repair login (keeps routine scripts off postgres admin login).
 -- Skip GRANT if the login role IS the group role itself (e.g. direct Hyperdrive login as sv_m1c_ops):
+SELECT set_config('sv_w4.login', :'m1c_ops_login', true) AS w4_login_set \gset
 DO $$
 DECLARE
-  v_login text := :'m1c_ops_login';
+  v_login text := current_setting('sv_w4.login');
   v_group text := 'sv_m1c_ops';
   v_can_login boolean;
 BEGIN
   SELECT rolcanlogin INTO v_can_login FROM pg_roles WHERE rolname = v_login;
   IF v_can_login IS NULL THEN
-    RAISE EXCEPTION 'W4 login profile %: role % does not exist', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role does not exist', v_group;
   END IF;
   IF NOT v_can_login THEN
-    RAISE EXCEPTION 'W4 login profile %: role % has rolcanlogin=false', v_group, v_login;
+    RAISE EXCEPTION 'W4 login profile %: login role has rolcanlogin=false', v_group;
   END IF;
   IF v_login <> v_group THEN
     EXECUTE format('GRANT %I TO %I', v_group, v_login);
@@ -203,6 +209,9 @@ ALTER ROLE :"m1c_ops_login" SET default_transaction_read_only = off;
 ALTER ROLE :"m1c_ops_login" SET search_path = sv_compat, pg_catalog;
 
 -- Fail-closed cap check: controller + pipeline IAM logins MUST NOT exceed sv_controller cap (40)
+SELECT set_config('sv_w4.controller', :'controller_login', true) AS w4_login_set \gset
+SELECT set_config('sv_w4.pipeline', :'pipeline_login', true) AS w4_login_set \gset
+SELECT set_config('sv_w4.readonly', :'readonly_login', true) AS w4_login_set \gset
 DO $$
 DECLARE
   v_ctrl_sum integer;
@@ -210,11 +219,11 @@ DECLARE
 BEGIN
   SELECT COALESCE(SUM(rolconnlimit), 0) INTO v_ctrl_sum
     FROM pg_roles
-   WHERE rolname IN (:'controller_login', :'pipeline_login');
+   WHERE rolname IN (current_setting('sv_w4.controller'), current_setting('sv_w4.pipeline'));
   IF v_ctrl_sum > 40 THEN
     RAISE EXCEPTION 'W4 LOGIN BUDGET VIOLATION: controller + pipeline connection limits (%) > 40', v_ctrl_sum;
   END IF;
-  SELECT rolconfig INTO v_ro_cfg FROM pg_roles WHERE rolname = :'readonly_login';
+  SELECT rolconfig INTO v_ro_cfg FROM pg_roles WHERE rolname = current_setting('sv_w4.readonly');
   IF NOT ('default_transaction_read_only=on' = ANY(COALESCE(v_ro_cfg, ARRAY[]::text[]))) THEN
     RAISE EXCEPTION 'W4 LOGIN SECURITY VIOLATION: readonly_login missing default_transaction_read_only=on';
   END IF;

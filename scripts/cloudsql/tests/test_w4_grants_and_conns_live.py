@@ -885,6 +885,17 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                 self.assertIn("lacks USAGE/INHERIT membership in sv_owner", str(ctx.exception))
                 nm_conn.rollback()
 
+            # Default privileges of an owner that grants_w4.sql does not know about cannot be cleared -> it must abort
+            with psycopg.connect(self.dsn) as conn:
+                conn.execute("CREATE ROLE w4_unknown_owner NOLOGIN")
+                conn.execute(
+                    "ALTER DEFAULT PRIVILEGES FOR ROLE w4_unknown_owner IN SCHEMA learning GRANT SELECT ON TABLES TO sv_readonly"
+                )
+                with self.assertRaises(pg_errors.RaiseException) as ctx:
+                    conn.execute(self.grants_sql)
+                self.assertIn("residual default table/sequence privilege", str(ctx.exception))
+                conn.rollback()
+
             # Now run grants_w4.sql as admin (member of sv_owner) -> MUST succeed and clear ALL sv_owner default privs!
             with psycopg.connect(self.dsn) as conn:
                 conn.execute(self.grants_sql)
@@ -1008,6 +1019,15 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
             self.assertEqual(cfg_res["profiles"]["controller"]["connection_limit"], 22)
             self.assertEqual(cfg_res["profiles"]["pipeline"]["connection_limit"], 18)
 
+            self.assertEqual(cfg_res["profiles_not_configured"], ["trade"])
+            # A login of another W4 group, or an admin, is never accepted for a profile
+            for key, bad in (("trade", "sv_controller"), ("trade", ro_login), ("readonly", "sv_owner")):
+                with self.assertRaises(afs.ApplySqlError, msg=f"{key} accepted a foreign login") as ctx:
+                    afs.cmd_configure_w4_logins(
+                        pg_spec, execute=True, login_overrides={"controller": ctrl_login, key: bad}
+                    )
+                self.assertEqual(ctx.exception.exit_code, afs.EXIT_REFUSED)
+
             # 5. Live session verification: IAM/member LOGIN + SET ROLE ACTUALLY enforces timeouts & read-only!
             ro_dsn = _replace_dsn_user_password(self.dsn, ro_login, TEST_LOGIN_PW)
             with psycopg.connect(ro_dsn) as rconn:
@@ -1046,12 +1066,45 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
                         pass
 
             # 6. apply_formal_sql.py readback (auto-detects W4!) passes with 0 failures!
-            rb, _ = afs.cmd_readback(
-                pg_spec,
-                controller_login_override=ctrl_login,
-                pipeline_login_override=pipe_login,
-                stage="auto",
-            )
+            # The class-wide `w4_login_*` helpers carry no per-login limits on purpose; keep them out of this readback.
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                for helper in self.test_logins.values():
+                    conn.execute(f"ALTER ROLE {helper} NOLOGIN")
+
+            def _readback() -> dict[str, Any]:
+                return afs.cmd_readback(
+                    pg_spec,
+                    controller_login_override=ctrl_login,
+                    pipeline_login_override=pipe_login,
+                    stage="auto",
+                )[0]
+
+            # 6a. Lost grants, extra grants and an unconfigured login must each turn the readback red
+            for broken, fixed, expected in (
+                ("REVOKE SELECT ON paper.paper_orders FROM sv_trade", "GRANT SELECT ON paper.paper_orders TO sv_trade",
+                 "w4_grant_missing:sv_trade:paper.paper_orders:SELECT"),
+                ("GRANT SELECT ON paper.paper_orders TO PUBLIC", "REVOKE SELECT ON paper.paper_orders FROM PUBLIC",
+                 "w4_grant_unexpected:PUBLIC:paper.paper_orders:SELECT"),
+                (f'ALTER ROLE "{pipe_login}" CONNECTION LIMIT -1', f'ALTER ROLE "{pipe_login}" CONNECTION LIMIT 18',
+                 "w4_login_connection_limit_missing:sv_controller"),
+                (f'ALTER ROLE "{ro_login}" RESET default_transaction_read_only',
+                 f'ALTER ROLE "{ro_login}" SET default_transaction_read_only = on',
+                 "w4_login_read_only_missing:sv_readonly"),
+            ):
+                with psycopg.connect(self.dsn, autocommit=True) as conn:
+                    conn.execute(broken)
+                failures = _readback()["failures"]
+                with psycopg.connect(self.dsn, autocommit=True) as conn:
+                    conn.execute(fixed)
+                self.assertIn(expected, failures)
+
+            # 6b. roles_cd_74.sql alone after W4 would restore sv_owner default privileges -> REFUSED
+            cd74_only = [{"filename": "roles_cd_74.sql", "sha256": "0" * 64, "repeatable": True, "abs_path": Path("/nonexistent")}]
+            with self.assertRaises(afs.ApplySqlError) as ctx:
+                afs._execute_batch(pg_spec, repo_root=REPO_ROOT, files=cd74_only, commit=False, git_info={"git_head": "0" * 40})
+            self.assertIn("same batch as 'grants_w4.sql'", str(ctx.exception))
+
+            rb = _readback()
             self.assertEqual(rb["stage"], "w4")
             self.assertEqual(rb["status"], "READBACK_OK", f"W4 readback failures: {rb['failures']}")
             self.assertEqual(rb["failures"], [])

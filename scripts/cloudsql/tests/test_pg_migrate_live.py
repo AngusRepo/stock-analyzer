@@ -27,6 +27,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -66,6 +67,27 @@ def _write_mig(mroot: Path, domain: str, name: str, sql: str) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(sql, encoding="utf-8")
     return p
+
+
+def _git_commit_all(root: Path) -> str:
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "t"], check=True)
+    return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _zero_diff_reports(root: Path) -> list[Path]:
+    out = []
+    for dom in pm.D1_PAIRED_DOMAINS:
+        p = root / f"diff_{dom}.json"
+        p.write_text(json.dumps({"domain": dom, "diff_count": 0}), encoding="utf-8")
+        out.append(p)
+    return out
+
+
+HDR_ON = "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n"
+HDR_OFF = "-- pg-migrate: kind=additive\n-- pg-migrate: tx=off\n"
 
 
 @pytest.mark.live_pg
@@ -180,12 +202,17 @@ class TestPgMigrateLivePG16(unittest.TestCase):
             with self.assertRaises(pm.PgMigrateError) as ctx_same:
                 pm.cmd_apply(self.pg_spec, repo_root=root, migrations_dir=mroot, now_utc=WEEKEND_UTC)
             self.assertEqual(ctx_same.exception.error_code, "prior_failed_same_sha")
-            # Fix f2 (new SHA!) -> apply SUCCEEDS and updates status to 'applied'!
+            # Fix f2 (new SHA!) -> SA Decision #1: plan reports failed_retry (PLAN_OK) and apply SUCCEEDS!
             f2.write_text(
                 "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n"
                 "ALTER TABLE learning.pg74_t1 ADD COLUMN extra TEXT DEFAULT '';\n",
                 encoding="utf-8",
             )
+            p_retry = pm.cmd_plan(self.pg_spec, repo_root=root, migrations_dir=mroot)
+            self.assertEqual(p_retry["status"], "PLAN_OK", p_retry["blockers"])
+            self.assertEqual(p_retry["failed_retry"], ["pg_migrations/learning/0002_fixable.sql"])
+            self.assertEqual(p_retry["pending_additive"], ["pg_migrations/learning/0002_fixable.sql"])
+            self.assertEqual(p_retry["blockers"], [])
             r_fix = pm.cmd_apply(self.pg_spec, repo_root=root, migrations_dir=mroot, now_utc=WEEKEND_UTC)
             self.assertEqual(r_fix["applied_count"], 1)
 
@@ -248,26 +275,26 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                 "0001_base_file.sql",
                 "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\nCREATE TABLE core.base_only (id INT);\n",
             )
+            base_sha = _git_commit_all(root)
             bad_diff = root / "bad_diff.json"
             bad_diff.write_text(json.dumps({"domain": "core", "diff_count": 2}), encoding="utf-8")
             with self.assertRaises(pm.PgMigrateError) as ctx_bd:
                 pm.cmd_baseline(
                     self.pg_spec,
                     repo_root=root,
-                    commit_sha="abcdef1234567",
+                    commit_sha=base_sha,
                     migrations_dir=mroot,
                     catalog_diff_reports=[bad_diff],
                 )
             self.assertEqual(ctx_bd.exception.error_code, "baseline_refused_catalog_diff_nonzero")
 
-            good_diff = root / "good_diff.json"
-            good_diff.write_text(json.dumps({"domain": "core", "diff_count": 0}), encoding="utf-8")
+            good_diffs = _zero_diff_reports(root)
             b_ok = pm.cmd_baseline(
                 self.pg_spec,
                 repo_root=root,
-                commit_sha="abcdef1234567",
+                commit_sha=base_sha,
                 migrations_dir=mroot,
-                catalog_diff_reports=[good_diff],
+                catalog_diff_reports=good_diffs,
             )
             self.assertEqual(b_ok["status"], "BASELINE_OK")
             self.assertIn("pg_migrations/core/0001_base_file.sql", b_ok["recorded"])
@@ -735,6 +762,384 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                         conn.execute(f'DROP OWNED BY "{r}"')
                         conn.execute(f'DROP ROLE "{r}"')
 
+    # ---------------------------------------------------------------- CR r1
+    @contextlib.contextmanager
+    def _tmp_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            yield root, root / "scripts" / "cloudsql" / "pg_migrations"
+
+    def _apply(self, root: Path, **kw):
+        kw.setdefault("now_utc", WEEKEND_UTC)
+        return pm.cmd_apply(self.pg_spec, repo_root=root, **kw)
+
+    def _seed_ledger(self, key: str, sha: str, status: str) -> None:
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn, conn.cursor() as cur:
+            afs.ensure_ledger_table(cur)
+            afs.upsert_ledger_row(cur, filename=key, sha256=sha, applied_at="2026-12-26T09:15:00Z", status=status)
+
+    def test_cr_r1_files_applied_before_the_header_change_stay_up_to_date(self) -> None:
+        self._reset_schemas()
+        for key, (old, _new) in afs.HEADER_ONLY_SHA_ALIASES.items():
+            self._seed_ledger(key, old, "applied")
+        plan = pm.cmd_plan(self.pg_spec, repo_root=REPO_ROOT)
+        self.assertEqual((plan["status"], plan["pending_additive"]), ("PLAN_OK", []), plan["blockers"])
+        with tempfile.TemporaryDirectory() as td:
+            head = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+            res = pm.cmd_baseline(
+                self.pg_spec, repo_root=REPO_ROOT, commit_sha=head, catalog_diff_reports=_zero_diff_reports(Path(td))
+            )
+        self.assertEqual(res["recorded"], [])
+
+    def test_cr_r1_baseline_only_marks_files_of_that_commit_with_all_domains_checked(self) -> None:
+        self._reset_schemas()
+        with self._tmp_repo() as (root, mroot):
+            _write_mig(mroot, "core", "0001_in.sql", HDR_ON + "CREATE TABLE core.a (i int);\n")
+            sha = _git_commit_all(root)
+            _write_mig(mroot, "learning", "0002_later.sql", HDR_ON + "CREATE TABLE learning.b (i int);\n")
+            reports = _zero_diff_reports(root)
+            for bad_sha, reps, code in (
+                ("deadbeef", reports, "baseline_commit_not_found"),
+                (sha, reports[:1], "baseline_catalog_diff_incomplete"),
+            ):
+                with self.subTest(code=code), self.assertRaises(pm.PgMigrateError) as ctx:
+                    pm.cmd_baseline(self.pg_spec, repo_root=root, commit_sha=bad_sha, catalog_diff_reports=reps)
+                self.assertEqual(ctx.exception.error_code, code)
+            res = pm.cmd_baseline(self.pg_spec, repo_root=root, commit_sha=sha, catalog_diff_reports=reports)
+            self.assertEqual(res["recorded"], ["pg_migrations/core/0001_in.sql"])
+            self.assertEqual(res["not_in_commit"], ["pg_migrations/learning/0002_later.sql"])
+            self.assertEqual(self._apply(root)["applied_count"], 1)
+
+    def test_cr_r1_pg_only_files_are_run_after_the_baseline_not_skipped(self) -> None:
+        self._reset_schemas()
+        with self._tmp_repo() as (root, mroot), self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE learning.t (a int)")
+            _write_mig(mroot, "learning", "0001_in_import.sql", HDR_ON + "CREATE TABLE learning.t (a int);\n")
+            _write_mig(mroot, "learning", "0002_pg_only.sql", HDR_ON + "-- pg-migrate: baseline=run\nCREATE TABLE learning.u (a int);\n")
+            _write_mig(mroot, "sv_compat", "0003_i.sql", HDR_OFF + 'CREATE INDEX CONCURRENTLY "idx_c" ON "learning"."t" ("a");\n')
+            _write_mig(mroot, "sv_compat", "0004_v.sql", HDR_ON + 'ALTER TABLE "learning"."t" SET (autovacuum_vacuum_scale_factor = 0.02);\n')
+            res = pm.cmd_baseline(
+                self.pg_spec, repo_root=root, commit_sha=_git_commit_all(root), catalog_diff_reports=_zero_diff_reports(root)
+            )
+            left = ["pg_migrations/learning/0002_pg_only.sql", "pg_migrations/sv_compat/0003_i.sql", "pg_migrations/sv_compat/0004_v.sql"]
+            self.assertEqual(res["recorded"], ["pg_migrations/learning/0001_in_import.sql"])
+            self.assertEqual(sorted(res["must_run"]), left)
+            self.assertIn("sv_compat/0004_v.sql", pm.render_safe_summary(res))
+            p_before = pm.cmd_plan(self.pg_spec, repo_root=root)
+            self.assertEqual(sorted(p_before["pending_additive"]), left)
+            self.assertEqual(sorted(p_before["must_run"]), left)
+            r_app = self._apply(root)
+            self.assertEqual(r_app["applied_count"], 3)
+            self.assertEqual(r_app["must_run"], [])
+            # SA Decision #2: after baseline -> apply, verify must_run is empty on both plan and idempotent baseline!
+            p_after = pm.cmd_plan(self.pg_spec, repo_root=root)
+            self.assertEqual((p_after["status"], p_after["pending_additive"], p_after["must_run"]), ("PLAN_OK", [], []))
+            b_after = pm.cmd_baseline(
+                self.pg_spec, repo_root=root, commit_sha=res["commit"], catalog_diff_reports=_zero_diff_reports(root)
+            )
+            self.assertEqual((b_after["recorded"], b_after["must_run"]), ([], []))
+            opts = conn.execute("SELECT reloptions FROM pg_class WHERE oid = 'learning.t'::regclass").fetchone()[0]
+            self.assertEqual(opts, ["autovacuum_vacuum_scale_factor=0.02"])
+            self.assertIsNotNone(conn.execute("SELECT to_regclass('learning.idx_c')").fetchone()[0])
+
+    def test_cr_r1_running_index_file_recovery(self) -> None:
+        self._reset_schemas()
+        with self._tmp_repo() as (root, mroot), self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE learning.t (a int, b int); CREATE INDEX idx_r ON learning.t (a)")
+            key = "pg_migrations/learning/0001_i.sql"
+            self._seed_ledger(key, "0" * 64, "running")  # file was edited after the runner died
+            f = _write_mig(mroot, "learning", "0001_i.sql", HDR_OFF + "CREATE INDEX CONCURRENTLY idx_r ON learning.t (a, b);\n")
+            with self.assertRaises(pm.PgMigrateError) as ctx:
+                self._apply(root)
+            self.assertEqual(ctx.exception.error_code, "valid_index_already_exists_refused_drop")
+            # DROP finished but the runner died before writing `applied`
+            f.write_text(HDR_OFF + "DROP INDEX CONCURRENTLY learning.idx_gone;\n", encoding="utf-8")
+            self._seed_ledger(key, afs.sha256_file(f), "running")
+            self.assertEqual(self._apply(root)["applied_count"], 1)
+
+    def test_cr_r1_foreign_invalid_index_is_not_dropped_on_first_run(self) -> None:
+        self._reset_schemas()
+        with self._tmp_repo() as (root, mroot), self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE learning.t (a int); INSERT INTO learning.t VALUES (1), (1)")
+            with self.assertRaises(self.psycopg.errors.UniqueViolation):
+                conn.execute("CREATE UNIQUE INDEX CONCURRENTLY idx_f ON learning.t (a)")
+            _write_mig(mroot, "learning", "0001_i.sql", HDR_OFF + "CREATE INDEX CONCURRENTLY idx_f ON learning.t (a);\n")
+            with self.assertRaises(pm.PgMigrateError) as ctx:
+                self._apply(root)
+            self.assertEqual(ctx.exception.error_code, "foreign_invalid_index_exists")
+
+    def test_cr_r1_window_is_rechecked_after_the_lock_wait(self) -> None:
+        self._reset_schemas()
+        with self._tmp_repo() as (root, mroot):
+            _write_mig(mroot, "learning", "0001_x.sql", HDR_ON + "CREATE TABLE learning.late (i int);\n")
+            seen = iter([(True, {"taipei_time": "21:29"}), (False, {"taipei_time": "21:38"})])
+            with mock.patch.object(pm, "check_migrate_window", side_effect=lambda _n=None: next(seen)):
+                with self.assertRaises(pm.PgMigrateError) as ctx:
+                    self._apply(root, now_utc=None)
+            self.assertEqual(ctx.exception.error_code, "outside_pg_migrate_window")
+            with self.psycopg.connect(self.dsn) as conn:
+                self.assertEqual(conn.execute("SELECT to_regclass('learning.late')").fetchone(), (None,))
+
+    def test_cr_r1_unreadable_ledger_is_not_an_empty_ledger(self) -> None:
+        self._reset_schemas()
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn, conn.cursor() as cur:
+            afs.ensure_ledger_table(cur)
+            cur.execute("DROP ROLE IF EXISTS pg74_blind")
+            cur.execute("CREATE ROLE pg74_blind; GRANT USAGE ON SCHEMA sv_mirror TO pg74_blind; SET ROLE pg74_blind")
+            with self.assertRaises(afs.ApplySqlError):
+                afs.fetch_ledger(cur)
+            cur.execute("RESET ROLE; DROP OWNED BY pg74_blind; DROP ROLE pg74_blind")
+
+    def test_cr_r1_destructive_cannot_reach_a_live_domain_or_skip_dependencies(self) -> None:
+        self._reset_schemas()
+        hdr = "-- pg-migrate: kind=destructive\n-- pg-migrate: tx=on\n"
+        with self._tmp_repo() as (root, mroot):
+            ret = root / "retired.json"
+            ret.write_text('["learning"]', encoding="utf-8")
+            _write_mig(mroot, "learning", "0001_a.sql", HDR_ON + "CREATE TABLE learning.a (i int);\n")
+            _write_mig(mroot, "learning", "0002_x.sql", hdr + 'DROP TABLE "market"."quotes";\n')
+            _write_mig(mroot, "learning", "0003_x.sql", hdr + "-- pg-migrate: after=learning/0001_a.sql\nDROP TABLE learning.a;\n")
+            _write_mig(mroot, "sv_compat", "0001_x.sql", hdr + "DROP FUNCTION sv_compat.f();\n")
+            for name, code in (
+                ("learning/0002_x.sql", "destructive_blocked_during_coexistence"),
+                ("sv_compat/0001_x.sql", "destructive_blocked_during_coexistence"),
+                ("learning/0003_x.sql", "destructive_dependency_not_applied"),
+            ):
+                with self.subTest(name=name), self.assertRaises(pm.PgMigrateError) as ctx:
+                    pm.cmd_apply_destructive(
+                        self.pg_spec, repo_root=root, target_file=name, execute=True, confirm_destructive=True,
+                        backup_verified_at=WEEKEND_UTC.isoformat(), pitr_enabled=True, retired_path=ret, now_utc=WEEKEND_UTC,
+                    )
+                self.assertEqual(ctx.exception.error_code, code)
+
+    def test_cr_r1_roles_cd_74_runs_as_non_superuser_cloudsql_admin_and_hands_over_ownership(self) -> None:
+        """Cloud SQL's admin has CREATEROLE + CREATEDB only; the file must work without SUPERUSER / BYPASSRLS."""
+        self._reset_schemas()
+        roles = ("sv_cd_migrate", "sv_cd_check", "sv_owner", *pm.RUNTIME_ROLES)
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            db, su = conn.execute("SELECT current_database(), current_user").fetchone()
+
+            def drop_roles(names) -> None:
+                for r in names:
+                    if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (r,)).fetchone():
+                        conn.execute(f'REVOKE ALL ON DATABASE "{db}" FROM "{r}"; DROP OWNED BY "{r}" CASCADE; DROP ROLE "{r}"')
+
+            drop_roles(roles)
+            drop_roles(("pg74_admin",))
+            conn.execute("DROP SCHEMA learning; DROP SCHEMA core; DROP SCHEMA sv_mirror")
+            conn.execute("CREATE ROLE pg74_admin NOLOGIN CREATEROLE CREATEDB")
+            conn.execute(f'ALTER DATABASE "{db}" OWNER TO pg74_admin')
+            try:
+                conn.execute("SET SESSION AUTHORIZATION pg74_admin")
+                conn.execute("CREATE SCHEMA learning; CREATE TABLE learning.t (id int GENERATED ALWAYS AS IDENTITY, v int)")
+                conn.execute(ROLES_SQL.read_text(encoding="utf-8"))
+                conn.execute(PG_MIRROR_SCHEMA_SQL.read_text(encoding="utf-8"))
+                with conn.cursor() as cur:
+                    afs.ensure_ledger_table(cur)
+                for f in (ROLES_CD_74_SQL, ROLES_CD_74_SQL, GRANTS_STAGE1_SQL):
+                    conn.execute(f.read_text(encoding="utf-8"))
+                left = conn.execute(
+                    "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname IN ('learning', 'sv_mirror') AND c.relkind IN ('r', 'S') "
+                    "AND c.relowner <> 'sv_owner'::regrole"
+                ).fetchall()
+                self.assertEqual(left, [])
+                conn.execute("SET ROLE sv_owner")
+                with conn.cursor() as cur:
+                    afs.ensure_ledger_table(cur)  # what CD does first
+                conn.execute("ALTER TABLE learning.t ADD COLUMN w int")
+            finally:
+                conn.execute("RESET SESSION AUTHORIZATION")
+                conn.execute("RESET ROLE")
+                conn.execute(f'ALTER DATABASE "{db}" OWNER TO "{su}"')
+                conn.execute("DROP SCHEMA IF EXISTS learning CASCADE; DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+                drop_roles(roles)
+                drop_roles(("pg74_admin",))
+
+    def test_cr_r1_manual_tool_does_not_treat_failed_rows_as_applied(self) -> None:
+        self._reset_schemas()
+        self._seed_ledger("grants_stage1.sql", afs.sha256_file(GRANTS_STAGE1_SQL), "failed")
+        with self.assertRaises(afs.ApplySqlError) as ctx:
+            afs._execute_batch(
+                self.pg_spec, repo_root=REPO_ROOT, commit=False, git_info={},
+                files=afs.resolve_target_files(repo_root=REPO_ROOT, explicit_files=["grants_stage1.sql"]),
+            )
+        self.assertIn("failed", str(ctx.exception))
+
+    def test_cr_r1_ddl_and_ledger_row_commit_together_and_tx_off_starts_as_running(self) -> None:
+        self._reset_schemas()
+        real = afs.upsert_ledger_row
+        seen: list[str] = []
+
+        def spy(cur, **kw):
+            seen.append(kw["status"])
+            if boom and kw["status"] == "applied":
+                raise RuntimeError("runner died before the ledger row")
+            return real(cur, **kw)
+
+        with self._tmp_repo() as (root, mroot), mock.patch.object(afs, "upsert_ledger_row", side_effect=spy):
+            boom = True
+            _write_mig(mroot, "learning", "0001_t.sql", HDR_ON + "CREATE TABLE learning.t (a int);\n")
+            with self.assertRaises(pm.PgMigrateError):
+                self._apply(root)
+            with self.psycopg.connect(self.dsn) as conn:
+                self.assertEqual(conn.execute("SELECT to_regclass('learning.t')").fetchone(), (None,))
+            boom = False
+            self._apply(root, recover_failed=True)
+            seen.clear()
+            _write_mig(mroot, "learning", "0002_i.sql", HDR_OFF + "CREATE INDEX CONCURRENTLY idx_t ON learning.t (a);\n")
+            self._apply(root)
+            self.assertEqual(seen, ["running", "applied"])
+
+    def test_cr_r1_owner_mismatch_is_red_and_runtime_roles_cannot_write_the_ledger(self) -> None:
+        self._reset_schemas()
+        role = afs.LEDGER_SELECT_ONLY_ROLES[0]
+        with self._tmp_repo() as (root, mroot), self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            created = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone() is None
+            if created:
+                conn.execute(f'CREATE ROLE "{role}"')
+            try:
+                with conn.cursor() as cur:
+                    afs.ensure_ledger_table(cur)
+                    cur.execute(f'GRANT ALL ON sv_mirror.applied_sql_v1 TO "{role}"')
+                    afs.ensure_ledger_table(cur)
+                can = "SELECT has_table_privilege(%s, 'sv_mirror.applied_sql_v1', %s)"
+                self.assertEqual(
+                    [conn.execute(can, (role, p)).fetchone()[0] for p in ("SELECT", "INSERT", "UPDATE", "DELETE")],
+                    [True, False, False, False],
+                )
+                _write_mig(mroot, "learning", "0001_t.sql", HDR_ON + "CREATE TABLE learning.t (a int);\n")
+                with self.assertRaises(pm.PgMigrateError) as ctx:
+                    self._apply(root, verify_owner="sv_owner")
+                self.assertIn("table_owner_mismatch:learning.t", str(ctx.exception))
+            finally:
+                if created:
+                    conn.execute(f'DROP OWNED BY "{role}"; DROP ROLE "{role}"')
+
+    def test_cr_r1_gates_that_had_no_failing_test(self) -> None:
+        self._reset_schemas()
+        hdr = "-- pg-migrate: kind=destructive\n-- pg-migrate: tx=on\n"
+
+        def red(code, fn, **kw) -> None:
+            with self.subTest(code=code), self.assertRaises(pm.PgMigrateError) as ctx:
+                fn(**kw)
+            self.assertEqual(ctx.exception.error_code, code)
+
+        with self._tmp_repo() as (root, mroot), self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE learning.t (a int); INSERT INTO learning.t VALUES (1), (1)")
+            # backup age + PITR
+            ret = root / "retired.json"
+            ret.write_text('["learning"]', encoding="utf-8")
+            f1 = _write_mig(mroot, "learning", "0001_d.sql", hdr + "DROP TABLE learning.t;\n")
+            old = (WEEKEND_UTC - dt.timedelta(hours=25)).isoformat()
+            for ts, pitr, code in (
+                (old, True, "destructive_backup_too_old"),
+                (WEEKEND_UTC.isoformat(), False, "destructive_missing_backup_precondition"),
+            ):
+                red(code, pm.cmd_apply_destructive, pg_spec=self.pg_spec, repo_root=root, target_file="learning/0001_d.sql",
+                    execute=True, confirm_destructive=True, backup_verified_at=ts, pitr_enabled=pitr,
+                    retired_path=ret, now_utc=WEEKEND_UTC)
+            # an additive file may not jump over a destructive file it depends on
+            f2 = _write_mig(mroot, "learning", "0002_a.sql",
+                            HDR_ON + "-- pg-migrate: after=learning/0001_d.sql\nCREATE TABLE learning.u (a int);\n")
+            red("additive_depends_on_unapplied_destructive", self._apply, root=root)
+            f1.unlink()
+            f2.unlink()
+            # a build that leaves no valid index is not `applied`
+            f3 = _write_mig(mroot, "learning", "0003_i.sql", HDR_OFF + "CREATE INDEX CONCURRENTLY idx_a ON learning.t (a);\n")
+            gone = {"exists": False, "indisvalid": False, "indisready": False}
+            with mock.patch.object(pm, "_query_index_status", return_value=gone):
+                red("index_invalid_after_concurrent_op", self._apply, root=root)
+            f3.unlink()
+            # a ledger row whose file left the repo blocks the run
+            red("plan_blocked", self._apply, root=root)
+            conn.execute("DELETE FROM sv_mirror.applied_sql_v1")
+            # any invalid index left in the database makes the run red
+            with self.assertRaises(self.psycopg.errors.UniqueViolation):
+                conn.execute("CREATE UNIQUE INDEX CONCURRENTLY idx_bad ON learning.t (a)")
+            red("invalid_indexes_nonzero", self._apply, root=root)
+
+    def test_sa_decisions_1_3_4_live_pg16(self) -> None:
+        """Live PG16 verification for Claude SA Decisions #1 (failed_retry), #3 (REINDEX disabled), #4 (INSERT/CTAS)."""
+        self._reset_schemas()
+        with self._tmp_repo() as (root, mroot), self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE learning.t (id INT PRIMARY KEY, v TEXT)")
+            conn.execute("INSERT INTO learning.t VALUES (1, 'Alpha'), (2, 'Beta')")
+            conn.execute(
+                "CREATE OR REPLACE FUNCTION learning.wipe() RETURNS INT LANGUAGE plpgsql AS $$ "
+                "BEGIN DELETE FROM learning.t; RETURN 99; END; $$"
+            )
+
+            # SA #1: failed+same SHA -> PLAN_BLOCKED; running+changed SHA -> PLAN_BLOCKED; failed+changed SHA -> failed_retry & apply OK
+            f1 = _write_mig(mroot, "learning", "0001_sa1.sql", HDR_ON + "ALTER TABLE learning.t ADD COLUMN c1 INT;\n")
+            key1 = "pg_migrations/learning/0001_sa1.sql"
+            self._seed_ledger(key1, afs.sha256_file(f1), "failed")
+            p_same = pm.cmd_plan(self.pg_spec, repo_root=root)
+            self.assertEqual(p_same["status"], "PLAN_BLOCKED")
+            self.assertEqual(p_same["failed_retry"], [])
+            with self.assertRaises(pm.PgMigrateError) as ctx_same:
+                self._apply(root)
+            self.assertEqual(ctx_same.exception.error_code, "prior_failed_same_sha")
+
+            self._seed_ledger(key1, "0" * 64, "running")
+            p_run = pm.cmd_plan(self.pg_spec, repo_root=root)
+            self.assertEqual(p_run["status"], "PLAN_BLOCKED")
+            with self.assertRaises(pm.PgMigrateError) as ctx_run:
+                self._apply(root)
+            self.assertEqual(ctx_run.exception.error_code, "prior_running_tx_on")
+
+            self._seed_ledger(key1, "0" * 64, "failed")
+            p_retry = pm.cmd_plan(self.pg_spec, repo_root=root)
+            self.assertEqual(p_retry["status"], "PLAN_OK", p_retry["blockers"])
+            self.assertEqual(p_retry["failed_retry"], [key1])
+            self.assertIn("0001_sa1.sql", pm.render_safe_summary(p_retry))
+            r_retry = self._apply(root)
+            self.assertEqual((r_retry["status"], r_retry["applied_count"]), ("APPLY_OK", 1))
+
+            # SA #3: REINDEX ... CONCURRENTLY is rejected cleanly before touching PG
+            f_re = _write_mig(mroot, "learning", "0002_reindex.sql", HDR_OFF + "REINDEX INDEX CONCURRENTLY learning.t_pkey;\n")
+            with self.assertRaises(pm.PgMigrateError) as ctx_re:
+                self._apply(root)
+            self.assertEqual(ctx_re.exception.error_code, "static_check_failed")
+            self.assertIn("reindex_concurrently_disabled", str(ctx_re.exception))
+            f_re.unlink()
+
+            # SA #4: ON CONFLICT DO UPDATE, INSERT custom_fn(), and CTAS custom_fn() declared additive are ALL blocked;
+            # learning.t retains all 2 rows intact!
+            for idx_n, bad_sql in enumerate(
+                (
+                    "INSERT INTO learning.t (id, v) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET v = NULL;\n",
+                    "INSERT INTO learning.t (id, v) SELECT learning.wipe(), 'x';\n",
+                    "CREATE TABLE learning.z_bad AS SELECT learning.wipe() AS n;\n",
+                ),
+                start=3,
+            ):
+                f_bad = _write_mig(mroot, "learning", f"000{idx_n}_sa4_bad.sql", HDR_ON + bad_sql)
+                with self.subTest(sql=bad_sql.strip()), self.assertRaises(pm.PgMigrateError) as ctx_bad:
+                    self._apply(root)
+                self.assertEqual(ctx_bad.exception.error_code, "static_check_failed")
+                self.assertIn("header_kind_mismatch", str(ctx_bad.exception))
+                f_bad.unlink()
+            self.assertEqual(conn.execute("SELECT id, v FROM learning.t ORDER BY id").fetchall(), [(1, "Alpha"), (2, "Beta")])
+
+            # SA #4 positive: built-in functions in INSERT / CTAS and ON CONFLICT DO NOTHING apply cleanly!
+            _write_mig(
+                mroot,
+                "learning",
+                "0006_sa4_builtin_ok.sql",
+                HDR_ON
+                + "INSERT INTO learning.t (id, v) VALUES (3, lower('GAMMA')) ON CONFLICT (id) DO NOTHING;\n"
+                + "CREATE TABLE learning.z_ok AS SELECT id, coalesce(lower(v), '') AS lv FROM learning.t;\n",
+            )
+            r_ok = self._apply(root)
+            self.assertEqual((r_ok["status"], r_ok["applied_count"]), ("APPLY_OK", 1))
+            self.assertEqual(
+                conn.execute("SELECT id, lv FROM learning.z_ok ORDER BY id").fetchall(),
+                [(1, "alpha"), (2, "beta"), (3, "gamma")],
+            )
+
     def test_8_live_cli_log_receipt_and_summary_zero_credential_or_sql_leak(self) -> None:
         self._reset_schemas()
         canary_user = "canary_user_pg74_secret"
@@ -750,6 +1155,8 @@ class TestPgMigrateLivePG16(unittest.TestCase):
             conn.execute(f"CREATE ROLE {canary_user} LOGIN SUPERUSER PASSWORD '{canary_pw}'")
 
         canary_dsn = f"post" + f"gresql://{canary_user}:{canary_pw}@{host}:{port}/{dbname}"
+        if host.startswith("/"):  # a unix-socket directory does not fit in a URI host
+            canary_dsn = f"host={host} port={port} user={canary_user} password={canary_pw} dbname={dbname}"
         try:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)

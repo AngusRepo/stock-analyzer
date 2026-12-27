@@ -59,6 +59,23 @@ ALLOWLIST_EXACT_FILES: frozenset[str] = frozenset(
 ALLOWLIST_MIGRATIONS_PREFIX = "pg_migrations/"
 REPEATABLE_FILES: frozenset[str] = frozenset({"roles.sql", "roles_cd_74.sql", "grants_stage1.sql"})
 
+# Card #74 added two `-- pg-migrate:` header lines to three files that production had already applied on
+# 2026-12-26. Pin the exact (recorded, current) SHA pair so the ledger keeps matching; any other edit still drifts.
+HEADER_ONLY_SHA_ALIASES: dict[str, tuple[str, str]] = {
+    "pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql": (
+        "4d3448088f3a826aadb27d56dcfba12d040f4075c2a2fedf5e8b1e48dddea8eb",
+        "73544d73e1f3390c90e6c7cdd12f5a4bf582a32793faceed64e6f31db5d01e10",
+    ),
+    "pg_migrations/learning/0086_l4_opb_arm_replay_v2_signal_date_index.sql": (
+        "962ef8288f56115c62cee33286896165ee6166524fe727b9f81902e09044c6fa",
+        "146f8f0ebb2a6dc8fbc0c0ccd374cafa6bd54a2d57b925796fc7f4303fa48b90",
+    ),
+    "pg_migrations/learning/0088_l4_opb_arm_replay_runs_context_identity.sql": (
+        "d5c4577b1f305e8936547073b6e2028241335d5eaa6a36bd01cd069de409e9e5",
+        "dea7de2de718b36a94ec1f6ca325bfcaa33fc5b09e27d86110fce499f5c1e68c",
+    ),
+}
+
 LEDGER_VALID_STATUSES: tuple[str, ...] = ("running", "applied", "failed", "baseline")
 LEDGER_SELECT_ONLY_ROLES: tuple[str, ...] = (
     "sv_trade",
@@ -181,6 +198,11 @@ def _sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def ledger_sha_matches(filename: str, recorded_sha: str, current_sha: str) -> bool:
+    """True iff the ledger SHA is the current file SHA, or the pinned pre-header SHA of that same file."""
+    return recorded_sha == current_sha or HEADER_ONLY_SHA_ALIASES.get(filename) == (recorded_sha, current_sha)
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -351,6 +373,17 @@ def _fetch_existing_ledger(cur: Any) -> dict[str, dict[str, Any]]:
     )
     existing_cols = [str(r[0]) for r in cur.fetchall()]
     if not existing_cols:
+        # information_schema hides tables the role cannot read; an unreadable ledger is NOT an empty ledger.
+        cur.execute(
+            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = %s",
+            (LEDGER_SCHEMA, LEDGER_TABLE),
+        )
+        if cur.fetchone() is not None:
+            raise ApplySqlError(
+                f"REFUSED: {LEDGER_SCHEMA}.{LEDGER_TABLE} exists but this role cannot read it",
+                exit_code=EXIT_REFUSED,
+            )
         return {}
     col_set = set(existing_cols)
     q_schema = _q_ident(LEDGER_SCHEMA)
@@ -998,7 +1031,15 @@ def _execute_batch(
                 forced_reapply = fname in reapply_files
 
                 if prev is not None:
-                    if prev["sha256"] == sha and not forced_reapply:
+                    if prev.get("status") in ("running", "failed"):
+                        err_msg = f"REFUSED: {fname!r} is recorded as {prev['status']} by pg_migrate.py; finish it there first"
+                        raise ApplySqlError(
+                            err_msg,
+                            exit_code=EXIT_REFUSED,
+                            receipt=_build_receipt(ok=False, error_msg=err_msg),
+                        )
+                    sha_same = ledger_sha_matches(fname, prev["sha256"], sha)
+                    if sha_same and not forced_reapply:
                         per_file.append(
                             {
                                 "filename": fname,
@@ -1009,7 +1050,7 @@ def _execute_batch(
                             }
                         )
                         continue
-                    if prev["sha256"] != sha and not repeatable:
+                    if not sha_same and not repeatable:
                         per_file.append(
                             {
                                 "filename": fname,

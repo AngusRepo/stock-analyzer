@@ -34,7 +34,12 @@ BEGIN
 END
 $$;
 
-ALTER ROLE sv_owner NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+-- PG16: only a role that HAS BYPASSRLS may mention it in ALTER ROLE, so section 5 verifies it instead.
+ALTER ROLE sv_owner NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT;
+
+-- The admin that runs this file (CREATEROLE, not superuser) gets only ADMIN OPTION on roles it creates.
+-- `ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner` and `ALTER ... OWNER TO sv_owner` need INHERIT and SET as well.
+GRANT sv_owner TO CURRENT_USER WITH INHERIT TRUE, SET TRUE;
 
 -- 2. sv_cd_migrate (CD migration role: CONNECTION LIMIT 2, SET ROLE sv_owner only)
 DO $$
@@ -45,7 +50,7 @@ BEGIN
 END
 $$;
 
-ALTER ROLE sv_cd_migrate NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS CONNECTION LIMIT 2;
+ALTER ROLE sv_cd_migrate NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT 2;
 ALTER ROLE sv_cd_migrate SET default_transaction_read_only = off;
 
 -- Enforce explicit `SET ROLE sv_owner` (PG16 INHERIT FALSE, SET TRUE)
@@ -60,7 +65,7 @@ BEGIN
 END
 $$;
 
-ALTER ROLE sv_cd_check NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS CONNECTION LIMIT 2;
+ALTER ROLE sv_cd_check NOLOGIN NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT 2;
 ALTER ROLE sv_cd_check SET statement_timeout = '10s';
 ALTER ROLE sv_cd_check SET lock_timeout = '2s';
 ALTER ROLE sv_cd_check SET default_transaction_read_only = on;
@@ -143,5 +148,38 @@ BEGIN
       ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner IN SCHEMA sv_mirror GRANT SELECT ON TABLES TO sv_readonly;
     END IF;
   END IF;
+END
+$$;
+
+-- 5. Hand over what the admin already created. CD runs as sv_owner, and only an owner may ALTER a table,
+--    replace a function or extend sv_mirror.applied_sql_v1. Re-run this file after every formal import.
+DO $$
+DECLARE
+  v_schemas text[] := ARRAY['sv_compat', 'sv_mirror', 'core', 'market', 'research', 'execution', 'ops', 'paper', 'learning'];
+  r record;
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('sv_owner', 'sv_cd_migrate', 'sv_cd_check')
+              AND (rolbypassrls OR rolsuper OR rolcreaterole OR rolcreatedb OR rolcanlogin)) THEN
+    RAISE EXCEPTION 'roles_cd_74: a CD role has an attribute it must not have';
+  END IF;
+  -- Sequences owned by a table column follow their table automatically.
+  FOR r IN
+    SELECT n.nspname, c.relname
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = ANY (v_schemas) AND c.relowner = current_user::regrole
+       AND (c.relkind IN ('r', 'p', 'v', 'm')
+            OR (c.relkind = 'S' AND NOT EXISTS (
+                  SELECT 1 FROM pg_depend d
+                   WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i'))))
+  LOOP
+    EXECUTE format('ALTER TABLE %I.%I OWNER TO sv_owner', r.nspname, r.relname);
+  END LOOP;
+  FOR r IN
+    SELECT p.oid::regprocedure::text AS sig
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = ANY (v_schemas) AND p.proowner = current_user::regrole
+  LOOP
+    EXECUTE format('ALTER ROUTINE %s OWNER TO sv_owner', r.sig);
+  END LOOP;
 END
 $$;

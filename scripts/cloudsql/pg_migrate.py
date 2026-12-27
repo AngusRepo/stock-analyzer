@@ -142,6 +142,7 @@ class MigrationHeader:
     kind: str
     tx: str
     after: tuple[str, ...] = ()
+    baseline_run: bool = False  # `baseline=run`: still executed after a baseline
 
 
 @dataclass(frozen=True)
@@ -193,6 +194,46 @@ def check_migrate_window(now_utc: dt.datetime | None = None) -> tuple[bool, dict
     }
 
 
+def _require_window(now_utc: dt.datetime | None, allow_outside_window: bool) -> dict[str, Any]:
+    ok, info = check_migrate_window(now_utc)
+    if not ok and not allow_outside_window:
+        raise PgMigrateError(
+            "outside_pg_migrate_window",
+            f"outside_pg_migrate_window: current Taipei time {info['taipei_time']} is outside weekday 15:05-21:30 window",
+            exit_code=EXIT_REFUSED,
+        )
+    return info
+
+
+def _require_real_target_guards(
+    pg_spec: fpc.PgConnSpec,
+    *,
+    repo_root: Path,
+    git_sha: str | None,
+    overrides: dict[str, Path | None],
+) -> None:
+    """On a non-test target: HEAD must be --git-sha with a clean tree, and hidden test overrides are refused."""
+    if pg_spec.mode == "dsn":
+        return
+    used = sorted(k for k, v in overrides.items() if v is not None)
+    if repo_root.resolve() != DEFAULT_REPO_ROOT.resolve():
+        used.append("repo_root")
+    if used:
+        raise PgMigrateError(
+            "test_override_forbidden",
+            f"REFUSED: test-only override(s) {used} are forbidden on a real target",
+            exit_code=EXIT_REFUSED,
+        )
+    rel = ["scripts/cloudsql/pg_migrations", "scripts/d1/retired_domains.json"]
+    afs.verify_git_invariants(
+        repo_root=repo_root,
+        files=[{"filename": r, "repo_relpath": r} for r in rel],
+        expected_sha=git_sha,
+        require_expected_sha=True,
+        enforce_clean=True,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Header Parsing (SPEC §3 #3-4)
 # ---------------------------------------------------------------------------
@@ -202,6 +243,7 @@ def parse_migration_header(sql_text: str, *, context_name: str = "<sql>") -> tup
     kind: str | None = None
     tx: str | None = None
     after_list: list[str] = []
+    baseline_run = False
 
     for lineno, raw_line in enumerate(sql_text.splitlines(), 1):
         stripped = raw_line.strip()
@@ -250,6 +292,11 @@ def parse_migration_header(sql_text: str, *, context_name: str = "<sql>") -> tup
                     continue
                 if dep not in after_list:
                     after_list.append(dep)
+        elif key == "baseline":
+            if val != "run":
+                errors.append(f"{context_name}:L{lineno}: invalid baseline={val!r} (only `run` is allowed)")
+            else:
+                baseline_run = True
         else:
             errors.append(f"{context_name}:L{lineno}: unknown pg-migrate directive key {key!r}")
 
@@ -259,7 +306,7 @@ def parse_migration_header(sql_text: str, *, context_name: str = "<sql>") -> tup
         errors.append(f"{context_name}: missing required header `-- pg-migrate: tx=on|off`")
     if errors or kind is None or tx is None:
         return None, errors
-    return MigrationHeader(kind=kind, tx=tx, after=tuple(after_list)), []
+    return MigrationHeader(kind=kind, tx=tx, after=tuple(after_list), baseline_run=baseline_run), []
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +319,17 @@ class _LexedStatement:
     dollar_bodies: list[str] = field(default_factory=list)
 
 
-_DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
+# PG allows any high-bit letter in a dollar tag, and `$` inside an identifier never opens a dollar quote.
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$")
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_$" or ord(ch) >= 0x80
+
+
+def _mask_quoted_idents(cleaned: str) -> str:
+    """Replace every "..." identifier with an inert token so its text cannot look like SQL syntax."""
+    return re.sub(r'"(?:""|[^"])*"', "_q_", cleaned)
 
 
 def _lex_pg_statements(sql: str) -> list[_LexedStatement] | None:
@@ -320,7 +377,7 @@ def _lex_pg_statements(sql: str) -> list[_LexedStatement] | None:
             continue
 
         # E'...' escape string literal
-        if ch in ("E", "e") and nxt == "'" and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
+        if ch in ("E", "e") and nxt == "'" and (i == 0 or not _is_ident_char(sql[i - 1])):
             start = i
             i += 2
             closed = False
@@ -384,7 +441,7 @@ def _lex_pg_statements(sql: str) -> list[_LexedStatement] | None:
             continue
 
         # Dollar-quoted string $tag$...$tag$
-        if ch == "$":
+        if ch == "$" and (i == 0 or not _is_ident_char(sql[i - 1])):
             dm = _DOLLAR_TAG_RE.match(sql, i)
             if dm:
                 tag = dm.group(0)
@@ -437,6 +494,7 @@ def _norm_qualified_name(raw: str) -> str:
 def _has_top_level_keyword(cleaned_sql: str, keyword: str) -> bool:
     """Return True iff `keyword` appears at parenthesis depth 0 in `cleaned_sql`."""
     pat = re.compile(rf"\b{re.escape(keyword)}\b", re.IGNORECASE)
+    cleaned_sql = _mask_quoted_idents(cleaned_sql)
     depth = 0
     i = 0
     n = len(cleaned_sql)
@@ -458,64 +516,21 @@ def _has_top_level_keyword(cleaned_sql: str, keyword: str) -> bool:
     return False
 
 
-def _strip_comments_and_strings_simple(sql: str) -> str | None:
-    """Strip comments & single-quoted literals from a PL/pgSQL body (fail-closed on unclosed quotes)."""
-    out: list[str] = []
-    i = 0
-    n = len(sql)
-    while i < n:
-        ch = sql[i]
-        nxt = sql[i + 1] if i + 1 < n else ""
-        if ch == "-" and nxt == "-":
-            i += 2
-            while i < n and sql[i] != "\n":
-                i += 1
-            out.append(" ")
-        elif ch == "/" and nxt == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            if depth != 0:
-                return None
-            out.append(" ")
-        elif ch == "'":
-            i += 1
-            closed = False
-            while i < n:
-                if sql[i] == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
-                        i += 2
-                        continue
-                    i += 1
-                    closed = True
-                    break
-                i += 1
-            if not closed:
-                return None
-            out.append("'__STR__'")
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
 def _split_top_level_commas(text: str) -> list[str]:
     parts: list[str] = []
     buf: list[str] = []
     depth = 0
+    in_ident = False
     for ch in text:
-        if ch == "(":
+        if ch == '"':
+            in_ident = not in_ident
+            buf.append(ch)
+        elif in_ident:
+            buf.append(ch)
+        elif ch in "([":
             depth += 1
             buf.append(ch)
-        elif ch == ")":
+        elif ch in ")]":
             depth = max(0, depth - 1)
             buf.append(ch)
         elif ch == "," and depth == 0:
@@ -531,17 +546,19 @@ def _split_top_level_commas(text: str) -> list[str]:
 
 _IDENT_PAT = r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)'
 _QUAL_IDENT_PAT = rf"{_IDENT_PAT}(?:\s*\.\s*{_IDENT_PAT})?"
+# `\b` never matches after a closing double quote, so quoted names need an explicit end-of-identifier check.
+_IDENT_END = r"(?![A-Za-z0-9_$\x80-\U0010ffff])"
 
 _DROP_TRIGGER_RE = re.compile(
-    rf"^\s*DROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?(?P<trg>{_IDENT_PAT})\s+ON\s+(?P<tbl>{_QUAL_IDENT_PAT})\b",
+    rf"^\s*DROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?(?P<trg>{_IDENT_PAT})\s+ON\s+(?P<tbl>{_QUAL_IDENT_PAT}){_IDENT_END}",
     re.IGNORECASE,
 )
 _CREATE_TRIGGER_RE = re.compile(
-    rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\s+(?P<trg>{_IDENT_PAT})\b.*?\bON\s+(?P<tbl>{_QUAL_IDENT_PAT})\b",
+    rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\s+(?P<trg>{_IDENT_PAT}){_IDENT_END}.*?\bON\s+(?P<tbl>{_QUAL_IDENT_PAT}){_IDENT_END}",
     re.IGNORECASE | re.DOTALL,
 )
 _CREATE_INDEX_CONC_RE = re.compile(
-    rf"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<idx>{_IDENT_PAT})\s+ON\s+(?:ONLY\s+)?(?P<tbl>{_QUAL_IDENT_PAT})\b",
+    rf"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<idx>{_IDENT_PAT})\s+ON\s+(?:ONLY\s+)?(?P<tbl>{_QUAL_IDENT_PAT}){_IDENT_END}",
     re.IGNORECASE,
 )
 _DROP_INDEX_CONC_RE = re.compile(
@@ -549,18 +566,24 @@ _DROP_INDEX_CONC_RE = re.compile(
     re.IGNORECASE,
 )
 _REINDEX_CONC_RE = re.compile(
-    rf"^\s*REINDEX\s+(?:\([^)]*\)\s+)?(?P<obj_kind>INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+CONCURRENTLY\s+(?P<target>{_QUAL_IDENT_PAT})\s*$",
+    r"^\s*REINDEX\s+(?:"
+    r"\([^)]*\bCONCURRENTLY\b[^)]*\)\s+(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\b"
+    r"|(?:\([^)]*\)\s+)?(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+CONCURRENTLY\b"
+    r")",
     re.IGNORECASE,
 )
 _ANY_CONCURRENT_RE = re.compile(
-    r"^\s*(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|REINDEX(?:\s*\([^)]*\))?\s+(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM))\s+CONCURRENTLY\b",
+    r"^\s*(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+CONCURRENTLY\b",
     re.IGNORECASE,
 )
 _DYNAMIC_EXECUTE_RE = re.compile(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)", re.IGNORECASE)
 
 
 def _extract_tx_off_target(cleaned_stmt: str) -> tuple[str, str, str] | None:
-    """Parse allowed `tx=off` single CONCURRENTLY statement into (op_type, schema, object_name)."""
+    """Parse allowed `tx=off` single CONCURRENTLY statement into (op_type, schema, object_name).
+
+    SA Decision #3 (2026-12-27): REINDEX ... CONCURRENTLY is disabled in pg_migrate (M1-c runs manually).
+    """
     m_ci = _CREATE_INDEX_CONC_RE.match(cleaned_stmt)
     if m_ci:
         tbl_parts = [p.strip() for p in m_ci.group("tbl").split(".")]
@@ -575,21 +598,14 @@ def _extract_tx_off_target(cleaned_stmt: str) -> tuple[str, str, str] | None:
             return None
         return ("drop_index_concurrently", _norm_ident(idx_parts[0]), _norm_ident(idx_parts[1]))
 
-    m_ri = _REINDEX_CONC_RE.match(cleaned_stmt)
-    if m_ri:
-        obj_kind = m_ri.group("obj_kind").upper()
-        t_parts = [p.strip() for p in m_ri.group("target").split(".")]
-        if obj_kind == "INDEX":
-            if len(t_parts) != 2:
-                return None
-            return ("reindex_index_concurrently", _norm_ident(t_parts[0]), _norm_ident(t_parts[1]))
-        if obj_kind == "TABLE":
-            if len(t_parts) != 2:
-                return None
-            return ("reindex_table_concurrently", _norm_ident(t_parts[0]), _norm_ident(t_parts[1]))
-        return (f"reindex_{obj_kind.lower()}_concurrently", _norm_ident(t_parts[0]), "")
-
     return None
+
+
+# `autovacuum_enabled = 0` is also numeric to PG but switches vacuum off, so it is not tuning.
+_AUTOVACUUM_PARAM_PAT = r"autovacuum_(?!enabled\b)[a-z_]+\s*=\s*-?\d+(?:\.\d+)?"
+_AUTOVACUUM_TUNING_RE = re.compile(
+    rf"^SET\s*\(\s*{_AUTOVACUUM_PARAM_PAT}(?:\s*,\s*{_AUTOVACUUM_PARAM_PAT})*\s*\)$", re.IGNORECASE
+)
 
 
 def _classify_alter_table(cleaned: str) -> tuple[str, list[str]]:
@@ -618,7 +634,7 @@ def _classify_alter_table(cleaned: str) -> tuple[str, list[str]]:
         if re.match(r"^DROP\s+CONSTRAINT\b", a, re.IGNORECASE):
             reasons.append("alter_table_drop_constraint")
             continue
-        if re.match(r"^DROP\s+(?:COLUMN\b|IF\s+EXISTS\b|" + _IDENT_PAT + r"\b)", a, re.IGNORECASE):
+        if re.match(r"^DROP\s+(?:COLUMN\b|IF\s+EXISTS\b|" + _IDENT_PAT + _IDENT_END + r")", a, re.IGNORECASE):
             reasons.append("alter_table_drop_column")
             continue
         m_ac = re.match(
@@ -637,9 +653,25 @@ def _classify_alter_table(cleaned: str) -> tuple[str, list[str]]:
             else:
                 reasons.append("alter_column_unrecognized")
             continue
-        if re.match(r"^ADD\s+(?:COLUMN\b|CONSTRAINT\b|CHECK\b|UNIQUE\b|FOREIGN\s+KEY\b|PRIMARY\s+KEY\b|" + _IDENT_PAT + r"\b)", a, re.IGNORECASE):
-            # Adding a column or constraint is additive
+        if re.match(
+            r"^ADD\s+(?:COLUMN\b|CONSTRAINT\b|CHECK\b|UNIQUE\b|FOREIGN\s+KEY\b|PRIMARY\s+KEY\b|" + _IDENT_PAT + _IDENT_END + r")",
+            a,
+            re.IGNORECASE,
+        ):
+            masked = _mask_quoted_idents(a)
+            is_constraint = re.match(r"^ADD\s+(?:CONSTRAINT|CHECK|UNIQUE|FOREIGN|PRIMARY|EXCLUDE)\b", masked, re.IGNORECASE)
+            if is_constraint:
+                # PRIMARY KEY implies SET NOT NULL on an existing column (SPEC §7)
+                if re.search(r"\bPRIMARY\s+KEY\b", masked, re.IGNORECASE):
+                    reasons.append("add_primary_key_sets_not_null")
+            elif re.search(r"\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b", masked, re.IGNORECASE) and not re.search(
+                r"\bDEFAULT\b|\bGENERATED\b", masked, re.IGNORECASE
+            ):
+                # The still-running old program does not send this column, so its INSERTs would start failing.
+                reasons.append("add_column_not_null_without_default")
             continue
+        if _AUTOVACUUM_TUNING_RE.match(a):
+            continue  # Only numeric autovacuum_* thresholds; every other storage parameter stays destructive
         if re.match(r"^VALIDATE\s+CONSTRAINT\b", a, re.IGNORECASE):
             continue
         if re.match(r"^(?:ENABLE|DISABLE)\s+ROW\s+LEVEL\s+SECURITY\b", a, re.IGNORECASE):
@@ -653,44 +685,435 @@ def _classify_alter_table(cleaned: str) -> tuple[str, list[str]]:
 
 
 def _scan_plpgsql_body(body: str, *, is_do_block: bool) -> tuple[list[str], list[str]]:
-    """Scan a PL/pgSQL dollar-quoted body for dynamic EXECUTE and (in DO blocks) destructive DDL/DML."""
+    """Scan a PL/pgSQL body for dynamic EXECUTE and (in DO blocks) anything that can destroy or hide work."""
     reasons: list[str] = []
     errors: list[str] = []
-    stripped = _strip_comments_and_strings_simple(body)
-    if stripped is None:
-        reasons.append("unparseable_plpgsql_body")
+    subs = _lex_pg_statements(body)
+    if subs is None:
+        return ["unparseable_plpgsql_body"], errors
+    stmts = [_mask_quoted_idents(st.cleaned) for st in subs]
+    text = re.sub(r"\s+", " ", " ; ".join(stmts))
+
+    if _DYNAMIC_EXECUTE_RE.search(text):
+        reasons.append("dynamic_execute")
+    if not is_do_block:
         return reasons, errors
 
-    if _DYNAMIC_EXECUTE_RE.search(stripped):
-        reasons.append("dynamic_execute")
-
-    if is_do_block:
-        # Check destructive DDL/DML keywords inside DO block
-        if re.search(r"\bTRUNCATE\b", stripped, re.IGNORECASE):
-            reasons.append("do_block_truncate")
-        if re.search(r"\bREVOKE\b", stripped, re.IGNORECASE):
-            reasons.append("do_block_revoke")
-        if re.search(r"\bRENAME\b", stripped, re.IGNORECASE):
-            reasons.append("do_block_rename")
-        if re.search(r"\bSET\s+NOT\s+NULL\b", stripped, re.IGNORECASE):
-            reasons.append("do_block_set_not_null")
-        if re.search(r"\bALTER\s+(?:COLUMN\s+)?" + _IDENT_PAT + r"\s+(?:SET\s+DATA\s+)?TYPE\b", stripped, re.IGNORECASE):
-            reasons.append("do_block_alter_column_type")
-        if re.search(r"\bDROP\s+(?:TABLE|SCHEMA|COLUMN|CONSTRAINT|FUNCTION|PROCEDURE|VIEW|INDEX|TRIGGER|SEQUENCE|TYPE|ROLE|EXTENSION)\b", stripped, re.IGNORECASE):
-            reasons.append("do_block_drop")
-        # Scan statements inside DO block for DELETE or unqualified UPDATE
-        for sub in stripped.split(";"):
-            s = sub.strip()
-            if not s:
-                continue
-            if re.search(r"\bDELETE\s+FROM\b", s, re.IGNORECASE):
-                reasons.append("do_block_delete")
-                if not _has_top_level_keyword(s, "WHERE"):
-                    errors.append("unqualified_bulk_delete")
-            if re.search(r"\bUPDATE\s+" + _QUAL_IDENT_PAT + r"\s+(?:AS\s+\w+\s+)?SET\b", s, re.IGNORECASE):
-                if not _has_top_level_keyword(s, "WHERE"):
-                    errors.append("unqualified_bulk_update")
+    for label, pat in _DO_BLOCK_DESTRUCTIVE:
+        if pat.search(text):
+            reasons.append(label)
+    for st, s in zip(subs, stmts):
+        if re.search(r"\bDELETE\s+FROM\b", s, re.IGNORECASE) and not _has_top_level_keyword(s, "WHERE"):
+            errors.append("unqualified_bulk_delete")
+        if re.search(r"\bUPDATE\s+(?:ONLY\s+)?" + _QUAL_IDENT_PAT + r"\s+(?:(?:AS\s+)?\w+\s+)?SET\b", s, re.IGNORECASE):
+            if not _has_top_level_keyword(s, "WHERE") or _ALWAYS_TRUE_WHERE_RE.search(s):
+                errors.append("unqualified_bulk_update")
+        # PL/pgSQL sub-statements may have leading BEGIN / IF ... THEN / ELSE / LOOP before INSERT or CREATE TABLE
+        for m_dml in re.finditer(
+            r"\b(?:INSERT\s+INTO|CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE)\b",
+            st.cleaned,
+            re.IGNORECASE,
+        ):
+            frag = st.cleaned[m_dml.start() :]
+            reasons.extend(_classify_insert_or_ctas_dml(frag, _mask_quoted_idents(frag)))
     return reasons, errors
+
+
+# SA Decision #4 (2026-12-27): SQL keywords/types that may precede `(` in INSERT / CTAS, plus safe PG built-ins.
+_SQL_NON_FUNC_KEYWORDS_BEFORE_PAREN: frozenset[str] = frozenset(
+    {
+        "all", "and", "any", "array", "as", "between", "by", "case", "check", "collate",
+        "conflict", "constraint", "cube", "default", "distinct", "else", "except", "exclude",
+        "exists", "fetch", "filter", "foreign", "from", "generated", "group", "grouping",
+        "having", "ilike", "in", "inout", "intersect", "into", "is", "join", "lateral",
+        "like", "limit", "not", "offset", "on", "only", "or", "order", "out", "over",
+        "partition", "primary", "references", "returning", "rollup", "row", "select", "set",
+        "sets", "similar", "some", "table", "then", "union", "unique", "using", "values",
+        "variadic", "when", "where", "window", "with", "within",
+    }
+)
+
+_PG_TYPE_NAMES_BEFORE_PAREN: frozenset[str] = frozenset(
+    {
+        "bit", "bpchar", "char", "character", "decimal", "float", "interval", "numeric",
+        "time", "timestamp", "timestamptz", "timetz", "varbit", "varchar", "varying",
+    }
+)
+
+# Explicit allowlist of safe, pure/read-only PostgreSQL built-in functions allowed inside INSERT / CTAS.
+# Excludes admin/session/file/DDL/sequence-mutating built-ins (e.g. pg_terminate_backend, setval, lo_unlink).
+_SAFE_PG_BUILTIN_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        # Conditional & SQL special expressions
+        "coalesce", "nullif", "greatest", "least", "cast", "extract", "overlay", "position",
+        "substring", "trim", "btrim", "ltrim", "rtrim", "normalize",
+        # String / text / regex / encoding / hashing
+        "lower", "upper", "initcap", "length", "char_length", "character_length", "octet_length",
+        "bit_length", "concat", "concat_ws", "left", "right", "lpad", "rpad", "repeat", "replace",
+        "reverse", "split_part", "strpos", "substr", "translate", "ascii", "chr", "format",
+        "quote_ident", "quote_literal", "quote_nullable", "starts_with", "to_ascii", "to_hex",
+        "md5", "sha224", "sha256", "sha384", "sha512", "encode", "decode", "convert",
+        "convert_from", "convert_to", "regexp_match", "regexp_matches", "regexp_replace",
+        "regexp_split_to_array", "regexp_split_to_table", "regexp_count", "regexp_instr",
+        "regexp_like", "regexp_substr", "string_to_array", "string_to_table", "parse_ident",
+        # Math / numeric
+        "abs", "cbrt", "ceil", "ceiling", "degrees", "div", "exp", "factorial", "floor",
+        "gcd", "lcm", "ln", "log", "log10", "min_scale", "mod", "pi", "power", "radians",
+        "round", "scale", "sign", "sqrt", "trim_scale", "trunc", "width_bucket", "random",
+        "acos", "acosd", "asin", "asind", "atan", "atand", "atan2", "atan2d", "cos", "cosd",
+        "cot", "cotd", "sin", "sind", "tan", "tand", "sinh", "cosh", "tanh", "asinh", "acosh",
+        "atanh", "isfinite", "isnan",
+        # Date / time / formatting
+        "now", "clock_timestamp", "statement_timestamp", "transaction_timestamp", "timeofday",
+        "age", "date_part", "date_trunc", "date_bin", "date_add", "date_subtract",
+        "make_date", "make_time", "make_timestamp", "make_timestamptz", "make_interval",
+        "to_timestamp", "to_date", "to_char", "to_number", "justify_days", "justify_hours",
+        "justify_interval", "timezone", "current_date", "current_time", "current_timestamp",
+        "localtime", "localtimestamp",
+        # JSON / JSONB
+        "to_json", "to_jsonb", "array_to_json", "row_to_json", "json_build_array",
+        "jsonb_build_array", "json_build_object", "jsonb_build_object", "json_object",
+        "jsonb_object", "json_array_length", "jsonb_array_length", "json_each", "jsonb_each",
+        "json_each_text", "jsonb_each_text", "json_extract_path", "jsonb_extract_path",
+        "json_extract_path_text", "jsonb_extract_path_text", "json_object_keys",
+        "jsonb_object_keys", "json_populate_record", "jsonb_populate_record",
+        "json_populate_recordset", "jsonb_populate_recordset", "json_to_record",
+        "jsonb_to_record", "json_to_recordset", "jsonb_to_recordset", "json_array_elements",
+        "jsonb_array_elements", "json_array_elements_text", "jsonb_array_elements_text",
+        "json_typeof", "jsonb_typeof", "json_strip_nulls", "jsonb_strip_nulls", "jsonb_set",
+        "jsonb_set_lax", "jsonb_insert", "jsonb_pretty", "jsonb_path_exists", "jsonb_path_match",
+        "jsonb_path_query", "jsonb_path_query_array", "jsonb_path_query_first",
+        # Array / set-returning
+        "array_agg", "array_append", "array_cat", "array_dims", "array_fill", "array_length",
+        "array_lower", "array_ndims", "array_position", "array_positions", "array_prepend",
+        "array_remove", "array_replace", "array_sample", "array_shuffle", "array_to_string",
+        "array_upper", "cardinality", "trim_array", "unnest", "generate_series",
+        "generate_subscripts",
+        # Aggregates & window functions
+        "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "bit_and",
+        "bit_or", "bit_xor", "string_agg", "json_agg", "jsonb_agg", "json_object_agg",
+        "jsonb_object_agg", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop",
+        "var_samp", "percentile_cont", "percentile_disc", "mode", "corr", "covar_pop",
+        "covar_samp", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2",
+        "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "row_number", "rank", "dense_rank",
+        "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value",
+        "nth_value",
+        # UUID / type casts / text search / misc pure built-ins
+        "gen_random_uuid", "uuid_generate_v4", "pg_typeof", "num_nulls", "num_nonnulls",
+        "text", "int2", "int4", "int8", "float4", "float8", "bool", "date", "uuid", "bytea",
+        "json", "jsonb", "to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery",
+        "websearch_to_tsquery", "ts_rank", "ts_rank_cd", "ts_headline", "setweight", "strip",
+        "version", "current_database", "current_schema", "current_schemas", "current_user",
+        "session_user",
+    }
+)
+
+
+def _find_matching_paren(text: str, open_idx: int) -> int | None:
+    """Return index of the matching `)` for `text[open_idx] == '('`, respecting quotes."""
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == '"':
+                    if i + 1 < n and text[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "'":
+                    if i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _extract_insert_expression_body(cleaned_stmt: str) -> str | None:
+    """Return the query/VALUES/ON CONFLICT/RETURNING portion of an INSERT INTO statement."""
+    m = re.match(
+        rf"^\s*INSERT\s+INTO\s+{_QUAL_IDENT_PAT}(?:\s+AS\s+{_IDENT_PAT})?\s*",
+        cleaned_stmt,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    rest = cleaned_stmt[m.end() :]
+    if rest.startswith("("):
+        close_idx = _find_matching_paren(rest, 0)
+        if close_idx is None:
+            return rest
+        inner = rest[1:close_idx].lstrip()
+        # Distinguish target column list `(a, b)` from parenthesized query `(SELECT ...)`
+        if not re.match(r"^(?:SELECT|WITH|VALUES|TABLE)\b", inner, re.IGNORECASE):
+            rest = rest[close_idx + 1 :]
+    return rest
+
+
+def _extract_ctas_query_body(cleaned_stmt: str) -> str | None:
+    """If `cleaned_stmt` is CREATE TABLE ... AS <query>, return `<query>`; else None."""
+    if not re.match(
+        r"^\s*CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\b",
+        cleaned_stmt,
+        re.IGNORECASE,
+    ):
+        return None
+    depth = 0
+    i = 0
+    n = len(cleaned_stmt)
+    while i < n:
+        ch = cleaned_stmt[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if cleaned_stmt[i] == '"':
+                    if i + 1 < n and cleaned_stmt[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if cleaned_stmt[i] == "'":
+                    if i + 1 < n and cleaned_stmt[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (ch == "A" or ch == "a"):
+            if (
+                i + 1 < n
+                and cleaned_stmt[i + 1] in ("S", "s")
+                and (i == 0 or not _is_ident_char(cleaned_stmt[i - 1]))
+                and (i + 2 == n or not _is_ident_char(cleaned_stmt[i + 2]))
+            ):
+                return cleaned_stmt[i + 2 :]
+        i += 1
+    return None
+
+
+@dataclass(frozen=True)
+class _SqlCallTok:
+    kind: str  # "IDENT", "DOT", "LPAREN", "RPAREN", "COMMA", "OTHER"
+    raw: str
+    is_quoted: bool = False
+    norm: str = ""
+
+
+def _tokenize_sql_for_calls(sql_fragment: str) -> list[_SqlCallTok]:
+    toks: list[_SqlCallTok] = []
+    i = 0
+    n = len(sql_fragment)
+    while i < n:
+        ch = sql_fragment[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if sql_fragment[i] == '"':
+                    if i + 1 < n and sql_fragment[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            raw = sql_fragment[start:i]
+            toks.append(_SqlCallTok("IDENT", raw, True, _norm_ident(raw)))
+            continue
+        if ch == "'":
+            start = i
+            i += 1
+            while i < n:
+                if sql_fragment[i] == "'":
+                    if i + 1 < n and sql_fragment[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            toks.append(_SqlCallTok("OTHER", sql_fragment[start:i]))
+            continue
+        if ch == "$" and sql_fragment.startswith("$__DOLLAR__$", i):
+            toks.append(_SqlCallTok("OTHER", "$__DOLLAR__$"))
+            i += len("$__DOLLAR__$")
+            continue
+        if ch.isalpha() or ch == "_" or ord(ch) >= 0x80:
+            start = i
+            i += 1
+            while i < n and _is_ident_char(sql_fragment[i]):
+                i += 1
+            raw = sql_fragment[start:i]
+            toks.append(_SqlCallTok("IDENT", raw, False, raw.lower()))
+            continue
+        if ch == ".":
+            toks.append(_SqlCallTok("DOT", "."))
+            i += 1
+            continue
+        if ch == "(":
+            toks.append(_SqlCallTok("LPAREN", "("))
+            i += 1
+            continue
+        if ch == ")":
+            toks.append(_SqlCallTok("RPAREN", ")"))
+            i += 1
+            continue
+        if ch == ",":
+            toks.append(_SqlCallTok("COMMA", ","))
+            i += 1
+            continue
+        toks.append(_SqlCallTok("OTHER", ch))
+        i += 1
+    return toks
+
+
+def _find_custom_function_calls(sql_fragment: str) -> list[str]:
+    """Return names of any non-builtin (custom or unsafe) function calls in `sql_fragment`."""
+    toks = _tokenize_sql_for_calls(sql_fragment)
+    custom: list[str] = []
+    i = 0
+    n = len(toks)
+    while i < n:
+        if toks[i].kind != "IDENT":
+            i += 1
+            continue
+        start_idx = i
+        chain = [toks[i]]
+        while i + 2 < n and toks[i + 1].kind == "DOT" and toks[i + 2].kind == "IDENT":
+            i += 2
+            chain.append(toks[i])
+        if i + 1 < n and toks[i + 1].kind == "LPAREN":
+            if len(chain) >= 2:
+                if not (
+                    len(chain) == 2
+                    and chain[0].norm == "pg_catalog"
+                    and chain[1].norm in _SAFE_PG_BUILTIN_FUNCTIONS
+                ):
+                    custom.append(".".join(t.norm for t in chain))
+            else:
+                tok = chain[0]
+                is_cte_cols = False
+                if not tok.is_quoted and start_idx > 0:
+                    prev_t = toks[start_idx - 1]
+                    if prev_t.kind == "COMMA" or (
+                        prev_t.kind == "IDENT" and not prev_t.is_quoted and prev_t.norm in ("with", "recursive")
+                    ):
+                        # Find matching RPAREN and check if immediately followed by `AS`
+                        depth = 0
+                        j = i + 1
+                        while j < n:
+                            if toks[j].kind == "LPAREN":
+                                depth += 1
+                            elif toks[j].kind == "RPAREN":
+                                depth -= 1
+                                if depth == 0:
+                                    break
+                            j += 1
+                        if j + 1 < n and toks[j + 1].kind == "IDENT" and not toks[j + 1].is_quoted and toks[j + 1].norm == "as":
+                            is_cte_cols = True
+                if is_cte_cols:
+                    pass
+                elif not tok.is_quoted and (
+                    tok.norm in _SQL_NON_FUNC_KEYWORDS_BEFORE_PAREN or tok.norm in _PG_TYPE_NAMES_BEFORE_PAREN
+                ):
+                    pass
+                elif tok.norm in _SAFE_PG_BUILTIN_FUNCTIONS:
+                    pass
+                else:
+                    custom.append(tok.norm)
+        i += 1
+    return list(dict.fromkeys(custom))
+
+
+def _classify_insert_or_ctas_dml(cleaned_stmt: str, masked_stmt: str) -> list[str]:
+    """SA Decision #4: classify INSERT ON CONFLICT DO UPDATE, INSERT custom_fn(), and CTAS custom_fn() as destructive."""
+    reasons: list[str] = []
+    if re.match(r"^\s*INSERT\s+INTO\b", cleaned_stmt, re.IGNORECASE):
+        if re.search(r"\bON\s+CONFLICT\b.*?\bDO\s+UPDATE\b", masked_stmt, re.IGNORECASE | re.DOTALL):
+            reasons.append("insert_on_conflict_do_update")
+        body = _extract_insert_expression_body(cleaned_stmt)
+        if body is not None:
+            for fn in _find_custom_function_calls(body):
+                reasons.append(f"insert_custom_function_call:{fn}")
+    else:
+        ctas_body = _extract_ctas_query_body(cleaned_stmt)
+        if ctas_body is not None:
+            for fn in _find_custom_function_calls(ctas_body):
+                reasons.append(f"ctas_custom_function_call:{fn}")
+    return reasons
+
+
+# DO blocks run immediately, so list what is allowed to stay additive by exclusion: every DROP except
+# `DROP DEFAULT` / `DROP NOT NULL`, every DELETE except an FK `ON DELETE ...` action, and every opaque call.
+_DO_BLOCK_DESTRUCTIVE: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (label, re.compile(pat, re.IGNORECASE))
+    for label, pat in (
+        ("do_block_drop", r"\bDROP\b(?!\s+(?:DEFAULT|NOT\s+NULL)\b)"),
+        ("do_block_truncate", r"\bTRUNCATE\b"),
+        ("do_block_revoke", r"\bREVOKE\b"),
+        ("do_block_grant", r"\bGRANT\b"),
+        ("do_block_rename", r"\bRENAME\b"),
+        ("do_block_detach", r"\bDETACH\b"),
+        ("do_block_set_not_null", r"\bSET\s+NOT\s+NULL\b"),
+        ("do_block_alter_column_type", r"\bALTER\s+(?:COLUMN\s+)?" + _IDENT_PAT + r"\s+(?:SET\s+DATA\s+)?TYPE\b"),
+        ("do_block_delete", r"(?<!\bON )\bDELETE\b"),
+        ("do_block_opaque_call", r"\bPERFORM\b(?!\s+pg_sleep\s*\(\s*[\d.]+\s*\)\s*;)|\bCALL\b"),
+        ("do_block_reassign", r"\bREASSIGN\b"),
+    )
+)
+_ALWAYS_TRUE_WHERE_RE = re.compile(r"\bWHERE\s*\(?\s*(?:NOT\s+FALSE|TRUE|(\d+)\s*=\s*\1)\s*\)?\s*(?:RETURNING\b.*)?$", re.IGNORECASE | re.DOTALL)
+_TX_CONTROL_RE = re.compile(r"^\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|PREPARE\s+TRANSACTION)\b", re.IGNORECASE)
+# A data-modifying CTE may sit under INSERT / UPDATE / CREATE TABLE AS; the outer verb must not hide it.
+_NESTED_DML_RE = re.compile(r"\(\s*(?:DELETE\s+FROM|UPDATE|MERGE\s+INTO)\b", re.IGNORECASE)
+
+
+def _grant_errors(masked: str) -> list[str]:
+    """SPEC §4: migrations may only hand out plain object privileges, never roles / PUBLIC / DDL-grade rights."""
+    m = re.match(r"^\s*GRANT\s+(?P<privs>.+?)\s+ON\s+.+?\s+TO\s+(?P<to>.+)$", masked, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return ["grant_role_membership_forbidden"]
+    errs: list[str] = []
+    if re.search(r"\b(?:ALL|TRUNCATE|CREATE|TRIGGER|REFERENCES|TEMP|TEMPORARY)\b", m.group("privs"), re.IGNORECASE):
+        errs.append("grant_privilege_forbidden")
+    if re.search(r"\bPUBLIC\b", m.group("to"), re.IGNORECASE):
+        errs.append("grant_to_public_forbidden")
+    if re.search(r"\bWITH\s+GRANT\s+OPTION\b", m.group("to"), re.IGNORECASE):
+        errs.append("grant_option_forbidden")
+    return errs
 
 
 def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> ClassificationResult:
@@ -730,14 +1153,23 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
         if len(stmts) != 1:
             errors.append(f"tx_off_must_be_single_statement:found={len(stmts)}")
         else:
-            tx_off_target = _extract_tx_off_target(stmts[0].cleaned)
-            if tx_off_target is None:
-                errors.append("tx_off_disallowed_statement")
+            if _REINDEX_CONC_RE.match(stmts[0].cleaned):
+                errors.append("reindex_concurrently_disabled")
+            else:
+                tx_off_target = _extract_tx_off_target(stmts[0].cleaned)
+                if tx_off_target is None:
+                    errors.append("tx_off_disallowed_statement")
 
     for st in stmts:
         c = st.cleaned.strip()
+        masked = _mask_quoted_idents(c)
         if tx_mode == "on" and _ANY_CONCURRENT_RE.match(c):
             errors.append("concurrent_op_requires_tx_off")
+        # The runner owns the transaction: COMMIT/ROLLBACK in a file breaks "all or nothing" and the ledger row.
+        if _TX_CONTROL_RE.match(c):
+            errors.append("transaction_control_forbidden")
+        if _NESTED_DML_RE.search(masked):
+            reasons.append("nested_data_modifying_cte")
 
         # 1. DROP TRIGGER (check same-file recreate exception)
         m_dt = _DROP_TRIGGER_RE.match(c)
@@ -758,8 +1190,10 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
         if _DROP_INDEX_CONC_RE.match(c):
             continue
 
-        # 4. REINDEX ... CONCURRENTLY (additive)
+        # 4. REINDEX ... CONCURRENTLY -> disabled per SA Decision #3 (M1-c runs manually if ever needed)
         if _REINDEX_CONC_RE.match(c):
+            errors.append("reindex_concurrently_disabled")
+            reasons.append("reindex_concurrently_disabled")
             continue
 
         # 5. Any other DROP ... -> destructive
@@ -793,7 +1227,7 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
 
         # 10. UPDATE -> additive ONLY with top-level WHERE; without WHERE -> CI RED (SPEC §6)
         if re.match(r"^\s*UPDATE\b", c, re.IGNORECASE):
-            if not _has_top_level_keyword(c, "WHERE"):
+            if not _has_top_level_keyword(c, "WHERE") or _ALWAYS_TRUE_WHERE_RE.search(masked):
                 errors.append("unqualified_bulk_update")
             continue
 
@@ -812,7 +1246,8 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
             elif re.match(r"^\s*ALTER\s+FUNCTION\b.*\bSET\s+search_path\b", c, re.IGNORECASE):
                 pass
             elif re.match(r"^\s*ALTER\s+SEQUENCE\b", c, re.IGNORECASE):
-                pass
+                if re.search(r"\b(?:RESTART|START|CYCLE|MINVALUE|MAXVALUE|OWNER|SET)\b", masked, re.IGNORECASE):
+                    reasons.append("alter_sequence_reset")  # can hand out ids that already exist
             elif re.match(r"^\s*ALTER\s+TYPE\b.*\bADD\s+VALUE\b", c, re.IGNORECASE):
                 pass
             else:
@@ -836,24 +1271,34 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
             if re.search(r"\bRETURNS\s+TRIGGER\b", c, re.IGNORECASE):
                 if not re.search(r"\bSET\s+search_path\s*=", c, re.IGNORECASE):
                     errors.append("trigger_function_missing_search_path")
+            if re.search(r"\bSECURITY\s+DEFINER\b", masked, re.IGNORECASE) and not re.search(
+                r"\bSET\s+search_path\b", masked, re.IGNORECASE
+            ):
+                errors.append("security_definer_missing_search_path")
+            if not st.dollar_bodies:
+                reasons.append("function_non_dollar_body")  # string body is not scanned
             for body in st.dollar_bodies:
                 b_reasons, b_errors = _scan_plpgsql_body(body, is_do_block=False)
                 reasons.extend(b_reasons)
                 errors.extend(b_errors)
             continue
 
-        # 15. Explicit additive DDL/DML allowlist
+        if re.match(r"^\s*GRANT\b", c, re.IGNORECASE):
+            errors.extend(_grant_errors(masked))
+            continue
+
+        # 15. Explicit additive DDL/DML allowlist (with SA Decision #4 checks on INSERT & CTAS)
         if re.match(
             r"^\s*(?:"
             r"CREATE\s+(?:SCHEMA|(?:UNLOGGED\s+)?TABLE|(?:UNIQUE\s+)?INDEX|(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW|SEQUENCE|TYPE|DOMAIN|EXTENSION|POLICY)"
             r"|COMMENT\s+ON"
-            r"|GRANT"
             r"|ANALYZE"
             r"|INSERT\s+INTO"
             r")\b",
             c,
             re.IGNORECASE,
         ):
+            reasons.extend(_classify_insert_or_ctas_dml(c, masked))
             continue
 
         # 16. Fail-closed: any unrecognized statement -> destructive (SPEC §7)
@@ -947,6 +1392,13 @@ def discover_migrations(
                 header=header,
                 classification=cls_res,
             )
+
+    by_number: dict[tuple[str, int], list[str]] = {}
+    for mf in discovered.values():
+        by_number.setdefault((mf.domain, mf.number), []).append(mf.basename)
+    for (dom, num), names in sorted(by_number.items()):
+        if len(names) > 1:
+            errors.append(f"duplicate_migration_number:{dom}/{num:04d}:{','.join(sorted(names))}")
 
     # Topological sort honoring canonical domain/number priority AND `after=` dependencies
     in_degree: dict[str, int] = {k: 0 for k in discovered}
@@ -1153,8 +1605,10 @@ def cmd_check_ci(
             timeout=30,
             check=False,
         )
-        if proc.returncode == 0:
-            pr_files = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        if proc.returncode != 0:
+            # An unknown base ref must not silently skip the mixed-kind rule.
+            mig_errors = [*mig_errors, f"base_ref_diff_failed:{base_ref}"]
+        pr_files = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
 
     mix_errors = check_pr_no_mixed_kinds(ordered, pr_files) if pr_files else []
     all_errors = [*mig_errors, *pairing["errors"], *mix_errors]
@@ -1366,6 +1820,7 @@ def _evaluate_plan(
 
     entries: list[dict[str, Any]] = []
     for mf in ordered:
+        must_run_after_baseline = mf.domain not in D1_PAIRED_DOMAINS or mf.header.baseline_run
         prev = ledger.get(mf.ledger_key)
         if prev is None:
             entries.append(
@@ -1376,6 +1831,7 @@ def _evaluate_plan(
                     "tx": mf.header.tx,
                     "sha256": mf.sha256,
                     "ledger_status": None,
+                    "must_run_after_baseline": must_run_after_baseline,
                     "plan_action": "pending_destructive" if mf.header.kind == "destructive" else "pending_apply",
                 }
             )
@@ -1383,7 +1839,7 @@ def _evaluate_plan(
 
         prev_status = str(prev.get("status") or "applied")
         prev_sha = str(prev.get("sha256") or "")
-        sha_same = prev_sha == mf.sha256
+        sha_same = afs.ledger_sha_matches(mf.ledger_key, prev_sha, mf.sha256)
 
         if prev_status in ("applied", "baseline"):
             if not sha_same:
@@ -1395,8 +1851,8 @@ def _evaluate_plan(
             if sha_same:
                 action = "blocked_failed_same_sha"
             else:
-                # SPEC §8: failed file MAY change sha256 to fix!
-                action = "pending_retry_failed_new_sha"
+                # SA Decision #1 (2026-12-27): failed file with changed sha -> failed_retry (non-blocking)!
+                action = "failed_retry"
         elif prev_status == "running":
             action = "blocked_prior_running"
         else:
@@ -1414,6 +1870,7 @@ def _evaluate_plan(
                 "sha_changed": not sha_same,
                 "ledger_status": prev_status,
                 "error_code": prev.get("error_code"),
+                "must_run_after_baseline": must_run_after_baseline,
                 "plan_action": action,
             }
         )
@@ -1421,7 +1878,7 @@ def _evaluate_plan(
 
 
 # ---------------------------------------------------------------------------
-# Subcommand: `plan` (Read-Only, SPEC §5 #4)
+# Subcommand: `plan` (Read-Only, SPEC §5 #4 & SA Decision #1)
 # ---------------------------------------------------------------------------
 def cmd_plan(
     pg_spec: fpc.PgConnSpec,
@@ -1450,13 +1907,28 @@ def cmd_plan(
             pass
 
     entries, blockers = _evaluate_plan(ordered, ledger)
-    # In strict read-only `plan` (SPEC §5 #4), ANY prior `running` or `failed` stops plan!
+    # SA Decision #1: failed + changed SHA -> failed_retry (non-blocking);
+    # unchanged-SHA failed or still running -> remains blocking!
     for e in entries:
-        if e["ledger_status"] in ("running", "failed"):
+        if e["plan_action"] in ("blocked_failed_same_sha", "blocked_prior_running"):
             blockers.append(f"prior_unfinished_migration:{e['filename']}:status={e['ledger_status']}")
 
-    pending_additive = [e["filename"] for e in entries if e["plan_action"] in ("pending_apply", "pending_retry_failed_new_sha") and e["kind"] == "additive"]
-    pending_destructive = [e["filename"] for e in entries if e["plan_action"] == "pending_destructive"]
+    failed_retry = [e["filename"] for e in entries if e["plan_action"] == "failed_retry"]
+    pending_additive = [
+        e["filename"]
+        for e in entries
+        if e["plan_action"] in ("pending_apply", "failed_retry") and e["kind"] == "additive"
+    ]
+    pending_destructive = [
+        e["filename"]
+        for e in entries
+        if e["plan_action"] in ("pending_destructive", "failed_retry") and e["kind"] == "destructive"
+    ]
+    must_run = [
+        e["filename"]
+        for e in entries
+        if e["plan_action"] != "up_to_date" and e.get("must_run_after_baseline")
+    ]
 
     return {
         "command": "plan",
@@ -1465,6 +1937,8 @@ def cmd_plan(
         "total_files": len(entries),
         "pending_additive": pending_additive,
         "pending_destructive": pending_destructive,
+        "failed_retry": failed_retry,
+        "must_run": must_run,
         "blockers": blockers,
         "files": entries,
     }
@@ -1582,6 +2056,7 @@ def _execute_tx_off_file(
     *,
     pg_spec: fpc.PgConnSpec,
     prior_status: str | None,
+    prior_sha: str | None = None,
     git_sha: str | None,
     run_id: str | None,
     statement_timeout_ms: int,
@@ -1595,6 +2070,12 @@ def _execute_tx_off_file(
             exit_code=EXIT_REFUSED,
         )
     op_type, target_schema, target_obj = mf.classification.tx_off_target
+    if op_type not in ("create_index_concurrently", "drop_index_concurrently"):
+        raise PgMigrateError(
+            "reindex_concurrently_disabled" if "reindex" in op_type else "tx_off_disallowed_statement",
+            f"REFUSED: tx=off operation {op_type!r} is disabled (run manually via M1-c if needed)",
+            exit_code=EXIT_REFUSED,
+        )
     sql_text = mf.abs_path.read_text(encoding="utf-8")
     t0 = time.monotonic()
     started_iso = afs.utc_now_iso()
@@ -1606,10 +2087,45 @@ def _execute_tx_off_file(
             cur.execute(f"SET lock_timeout = '{int(lock_timeout_ms)}ms'")
 
             # Pre-execution index check for CREATE INDEX CONCURRENTLY (SPEC §6)
+            if op_type == "drop_index_concurrently" and prior_status == "running" and prior_sha == mf.sha256:
+                if not _query_index_status(cur, target_schema, target_obj)["exists"]:
+                    # Runner died AFTER the drop finished, BEFORE marking applied: a rerun would fail with 42704.
+                    finished_iso = afs.utc_now_iso()
+                    afs.upsert_ledger_row(
+                        cur,
+                        filename=mf.ledger_key,
+                        sha256=mf.sha256,
+                        applied_at=finished_iso,
+                        status="applied",
+                        kind=mf.header.kind,
+                        git_sha=git_sha,
+                        run_id=run_id,
+                        started_at=started_iso,
+                        finished_at=finished_iso,
+                        error_code=None,
+                    )
+                    return {
+                        "filename": mf.ledger_key,
+                        "kind": mf.header.kind,
+                        "tx": mf.header.tx,
+                        "sha256": mf.sha256,
+                        "status": "applied",
+                        "recovered_dropped_index": True,
+                        "elapsed_sec": round(time.monotonic() - t0, 3),
+                    }
             if op_type == "create_index_concurrently":
+                if prior_status not in ("running", "failed"):
+                    # Without a prior attempt of ours, an invalid index may be someone else's build in progress.
+                    seen = _query_index_status(cur, target_schema, target_obj)
+                    if seen["exists"] and not seen["indisvalid"]:
+                        raise PgMigrateError(
+                            "foreign_invalid_index_exists",
+                            f"REFUSED: invalid index {target_schema}.{target_obj} exists but no prior run of {mf.ledger_key} is recorded",
+                            exit_code=EXIT_REFUSED,
+                        )
                 drop_outcome = _maybe_drop_invalid_index_for_retry(cur, target_schema, target_obj)
                 if drop_outcome == "valid_exists_refused":
-                    if prior_status == "running":
+                    if prior_status == "running" and prior_sha == mf.sha256:
                         # Runner died AFTER PG finished building a valid index, BEFORE marking applied!
                         finished_iso = afs.utc_now_iso()
                         afs.upsert_ledger_row(
@@ -1684,7 +2200,7 @@ def _execute_tx_off_file(
                 ) from None
 
             # 3. Verify pg_index.indisvalid before marking applied
-            if op_type in ("create_index_concurrently", "reindex_index_concurrently"):
+            if op_type == "create_index_concurrently":
                 idx_info = _query_index_status(cur, target_schema, target_obj)
                 if not idx_info["exists"] or not idx_info["indisvalid"]:
                     finished_iso = afs.utc_now_iso()
@@ -1785,13 +2301,10 @@ def cmd_apply(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Apply pending additive migrations safely under session advisory lock & window guard."""
-    win_ok, win_info = check_migrate_window(now_utc)
-    if not win_ok and not allow_outside_window:
-        raise PgMigrateError(
-            "outside_pg_migrate_window",
-            f"outside_pg_migrate_window: current Taipei time {win_info['taipei_time']} is outside weekday 15:05-21:30 window",
-            exit_code=EXIT_REFUSED,
-        )
+    win_info = _require_window(now_utc, allow_outside_window)
+    _require_real_target_guards(
+        pg_spec, repo_root=repo_root, git_sha=git_sha, overrides={"migrations_dir": migrations_dir}
+    )
 
     ordered, static_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
     if static_errors:
@@ -1873,6 +2386,8 @@ def cmd_apply(
                         exit_code=EXIT_REFUSED,
                     )
 
+            # The lock wait (10 min) and earlier files can push us past 21:30, so check again before each file.
+            _require_window(now_utc, allow_outside_window)
             if mf.header.tx == "on":
                 res = _execute_tx_on_file(
                     conn,
@@ -1893,6 +2408,7 @@ def cmd_apply(
                     mf,
                     pg_spec=pg_spec,
                     prior_status=prior_status,
+                    prior_sha=e.get("recorded_sha256"),
                     git_sha=git_sha,
                     run_id=run_id,
                     statement_timeout_ms=tx_off_statement_timeout_ms,
@@ -1920,6 +2436,13 @@ def cmd_apply(
                         f"Post-apply ownership/privilege check failed: {'; '.join(priv_failures)}",
                         exit_code=EXIT_ERROR,
                     )
+            ledger_after = afs.fetch_ledger(cur)
+            must_run_remaining = [
+                mf.ledger_key
+                for mf in ordered
+                if (mf.domain not in D1_PAIRED_DOMAINS or mf.header.baseline_run)
+                and ledger_after.get(mf.ledger_key, {}).get("status") not in ("applied", "baseline")
+            ]
 
         overall_status = "destructive_pending" if destructive_pending else "APPLY_OK"
         return {
@@ -1932,6 +2455,7 @@ def cmd_apply(
             "applied": applied_results,
             "skipped": skipped_files,
             "destructive_pending": destructive_pending,
+            "must_run": must_run_remaining,
             "invalid_indexes_count": 0,
             "owner_check": owner_check,
         }
@@ -1984,13 +2508,13 @@ def cmd_apply_destructive(
             exit_code=EXIT_REFUSED,
         )
 
-    win_ok, win_info = check_migrate_window(now_utc)
-    if not win_ok and not allow_outside_window:
-        raise PgMigrateError(
-            "outside_pg_migrate_window",
-            f"outside_pg_migrate_window: current Taipei time {win_info['taipei_time']} is outside window",
-            exit_code=EXIT_REFUSED,
-        )
+    _require_window(now_utc, allow_outside_window)
+    _require_real_target_guards(
+        pg_spec,
+        repo_root=repo_root,
+        git_sha=git_sha,
+        overrides={"migrations_dir": migrations_dir, "retired_path": retired_path},
+    )
 
     # SPEC §7: 24h backup + PITR enabled required
     if not pitr_enabled or not (backup_verified_at or "").strip():
@@ -2047,15 +2571,19 @@ def cmd_apply_destructive(
         )
 
     # SPEC §7: During coexistence (domain not in retired_domains.json), NO destructive PG migrations!
-    if mf.domain in D1_PAIRED_DOMAINS:
-        ret_path = (repo_root / "scripts" / "d1" / "retired_domains.json") if retired_path is None else retired_path
-        retired = d1_migrations.load_retired_domains(ret_path)
-        if mf.domain not in retired:
-            raise PgMigrateError(
-                "destructive_blocked_during_coexistence",
-                f"REFUSED: domain {mf.domain!r} is NOT in scripts/d1/retired_domains.json (destructive blocked during coexistence)",
-                exit_code=EXIT_REFUSED,
-            )
+    # The file may name tables of other domains, and sv_compat serves all 7, so check every domain it can touch.
+    ret_path = (repo_root / "scripts" / "d1" / "retired_domains.json") if retired_path is None else retired_path
+    retired = d1_migrations.load_retired_domains(ret_path)
+    touched = {mf.domain} if mf.domain in D1_PAIRED_DOMAINS else set(D1_PAIRED_DOMAINS)
+    lowered = mf.abs_path.read_text(encoding="utf-8").lower()
+    touched |= {d for d in D1_PAIRED_DOMAINS if re.search(rf'(?<![a-z0-9_])"?{d}"?\s*\.', lowered)}
+    still_live = sorted(touched - set(retired))
+    if still_live:
+        raise PgMigrateError(
+            "destructive_blocked_during_coexistence",
+            f"REFUSED: domain(s) {still_live} NOT in scripts/d1/retired_domains.json (destructive blocked during coexistence)",
+            exit_code=EXIT_REFUSED,
+        )
 
     conn = _open_conn_fail_closed(pg_spec, autocommit=True)
     lock_acquired = False
@@ -2066,9 +2594,28 @@ def cmd_apply_destructive(
         with conn.cursor() as cur:
             afs.ensure_ledger_table(cur)
             ledger = afs.fetch_ledger(cur)
+        _, hard_blockers = _evaluate_plan(ordered, ledger)
+        if hard_blockers:
+            raise PgMigrateError(
+                "plan_blocked",
+                f"REFUSED: plan blocked by integrity violation(s): {'; '.join(hard_blockers)}",
+                exit_code=EXIT_REFUSED,
+            )
+        unmet = [
+            d
+            for d in mf.header.after
+            if ledger.get(f"pg_migrations/{d}", {}).get("status") not in ("applied", "baseline")
+        ]
+        if unmet:
+            raise PgMigrateError(
+                "destructive_dependency_not_applied",
+                f"REFUSED: {mf.ledger_key} depends on migration(s) not applied yet: {unmet}",
+                exit_code=EXIT_REFUSED,
+            )
+        _require_window(now_utc, allow_outside_window)
         prev = ledger.get(mf.ledger_key)
         if prev is not None and prev.get("status") in ("applied", "baseline"):
-            if prev.get("sha256") != mf.sha256:
+            if not afs.ledger_sha_matches(mf.ledger_key, str(prev.get("sha256")), mf.sha256):
                 raise PgMigrateError("sha_mismatch_applied", f"REFUSED: {mf.ledger_key} SHA changed after apply", exit_code=EXIT_REFUSED)
             return {
                 "command": "apply-destructive",
@@ -2109,6 +2656,43 @@ def cmd_apply_destructive(
 # ---------------------------------------------------------------------------
 # Subcommand: `baseline` (SPEC §3 #7)
 # ---------------------------------------------------------------------------
+def _require_all_domains_checked(checked: dict[str, int], domains: Sequence[str]) -> None:
+    missing = sorted(set(domains) - set(checked))
+    if missing:
+        raise PgMigrateError(
+            "baseline_catalog_diff_incomplete",
+            f"REFUSED: no pg_catalog_diff result for domain(s) {missing}; every domain must report 0",
+            exit_code=EXIT_REFUSED,
+        )
+
+
+def _select_files_at_commit(
+    ordered: Sequence[MigrationFile], *, repo_root: Path, commit_sha: str
+) -> tuple[str, list[MigrationFile], list[str]]:
+    """Return (full sha, files that exist byte-identically at `commit_sha`, keys absent from it)."""
+    rc, full, _ = afs._run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{commit_sha}^{{commit}}"])
+    if rc != 0:
+        raise PgMigrateError(
+            "baseline_commit_not_found", f"REFUSED: commit {commit_sha!r} not found in repo", exit_code=EXIT_REFUSED
+        )
+    present: list[MigrationFile] = []
+    absent: list[str] = []
+    for mf in ordered:
+        rc, blob, _ = afs._run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{full}:scripts/cloudsql/{mf.ledger_key}"])
+        if rc != 0:
+            absent.append(mf.ledger_key)
+            continue
+        rc, disk_blob, _ = afs._run_git(repo_root, ["hash-object", "--no-filters", "--", str(mf.abs_path)])
+        if rc != 0 or disk_blob != blob:
+            raise PgMigrateError(
+                "baseline_file_differs_from_commit",
+                f"REFUSED: {mf.ledger_key} on disk differs from commit {full[:12]}",
+                exit_code=EXIT_REFUSED,
+            )
+        present.append(mf)
+    return full, present, absent
+
+
 def _verify_catalog_diff_zero(
     conn: Any,
     *,
@@ -2129,12 +2713,12 @@ def _verify_catalog_diff_zero(
                     exit_code=EXIT_REFUSED,
                 )
             doc = json.loads(rp.read_text(encoding="utf-8"))
-            dom = str(doc.get("domain") or rp.stem)
+            dom = doc.get("domain")
             diff_count = doc.get("diff_count")
-            if not isinstance(diff_count, int):
+            if dom not in domains or not isinstance(diff_count, int) or isinstance(diff_count, bool):
                 raise PgMigrateError(
                     "baseline_invalid_catalog_diff_report",
-                    f"REFUSED: catalog diff report {rp} missing integer diff_count",
+                    f"REFUSED: catalog diff report {rp} missing a known domain or integer diff_count",
                     exit_code=EXIT_REFUSED,
                 )
             checked[dom] = diff_count
@@ -2144,6 +2728,7 @@ def _verify_catalog_diff_zero(
                     f"REFUSED: pg_catalog_diff for domain {dom!r} reported diff_count={diff_count} (must be 0)",
                     exit_code=EXIT_REFUSED,
                 )
+        _require_all_domains_checked(checked, domains)
         return {"mode": "reports", "domains_checked": checked}
 
     if logical_dir is not None:
@@ -2176,6 +2761,7 @@ def _verify_catalog_diff_zero(
                 f"REFUSED: no domain logical schema JSON files found under {logical_dir}",
                 exit_code=EXIT_REFUSED,
             )
+        _require_all_domains_checked(checked, domains)
         return {"mode": "live_catalog_diff", "domains_checked": checked}
 
     raise PgMigrateError(
@@ -2215,6 +2801,10 @@ def cmd_baseline(
             exit_code=EXIT_REFUSED,
         )
 
+    sha_clean, to_baseline, not_in_commit = _select_files_at_commit(
+        ordered, repo_root=repo_root, commit_sha=sha_clean
+    )
+
     conn = _open_conn_fail_closed(pg_spec, autocommit=True)
     lock_acquired = False
     try:
@@ -2231,20 +2821,26 @@ def cmd_baseline(
 
         now_iso = afs.utc_now_iso()
         recorded: list[str] = []
+        must_run: list[str] = []
         conn.autocommit = False
         try:
             with conn.cursor() as cur:
                 afs.ensure_ledger_table(cur)
                 existing = afs.fetch_ledger(cur)
-                for mf in ordered:
+                for mf in to_baseline:
                     prev = existing.get(mf.ledger_key)
                     if prev is not None and prev.get("status") in ("applied", "baseline"):
-                        if prev.get("sha256") != mf.sha256:
+                        if not afs.ledger_sha_matches(mf.ledger_key, str(prev.get("sha256")), mf.sha256):
                             raise PgMigrateError(
                                 "sha_mismatch_applied",
                                 f"REFUSED: {mf.ledger_key} already recorded with different SHA-256",
                                 exit_code=EXIT_REFUSED,
                             )
+                        continue
+                    if mf.domain not in D1_PAIRED_DOMAINS or mf.header.baseline_run:
+                        # pg_catalog_diff compares the 7 domains with D1, so it cannot prove a PG-only file
+                        # (sv_compat, or `baseline=run`) is already in the database. Leave it pending for `apply`.
+                        must_run.append(mf.ledger_key)
                         continue
                     afs.upsert_ledger_row(
                         cur,
@@ -2275,6 +2871,8 @@ def cmd_baseline(
             "catalog_diff": diff_info,
             "recorded_count": len(recorded),
             "recorded": recorded,
+            "not_in_commit": not_in_commit,
+            "must_run": must_run,
         }
     finally:
         if lock_acquired:
@@ -2313,6 +2911,16 @@ def render_safe_summary(result: dict[str, Any]) -> str:
         lines.append(f"Pending destructive migrations (not applied): {len(result['destructive_pending'])}")
         for df in result["destructive_pending"]:
             lines.append(f"- `{df}`")
+    if result.get("failed_retry"):
+        lines.append("")
+        lines.append(f"Failed migrations with updated SHA (eligible for retry): {len(result['failed_retry'])}")
+        for fr in result["failed_retry"]:
+            lines.append(f"- `{fr}`")
+    if result.get("must_run"):
+        lines.append("")
+        lines.append(f"Not covered by the baseline, still to be run with `apply`: {len(result['must_run'])}")
+        for f in result["must_run"]:
+            lines.append(f"- `{f}`")
     return "\n".join(lines) + "\n"
 
 

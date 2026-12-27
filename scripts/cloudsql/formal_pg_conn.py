@@ -447,6 +447,18 @@ class PgConnSpec:
 
     def open_connection(self, *, autocommit: bool = False) -> Any:
         """Open a psycopg 3 connection and verify allowlisted DB name in formal mode."""
+        if self.mode == "cd_iam":
+            ck = dict(self.connect_kwargs or {})
+            if ck.get("host") != FORMAL_PROXY_HOST:
+                raise RuntimeError(
+                    f"REFUSED: cd_iam mode connects ONLY via local cloud-sql-proxy on {FORMAL_PROXY_HOST!r}"
+                )
+            validate_formal_proxy_port(ck.get("port"))
+            if not ck.get("user") or ck.get("dbname") != FORMAL_DB_ALLOWLIST:
+                raise RuntimeError(f"REFUSED: cd_iam mode requires user and dbname={FORMAL_DB_ALLOWLIST!r}")
+            # libpq reads PGHOSTADDR/PGSERVICE/PGOPTIONS even when host= is given; refuse them here too.
+            assert_formal_env_clean()
+
         import psycopg  # type: ignore
 
         if self.mode == "formal":
@@ -471,19 +483,14 @@ class PgConnSpec:
             return conn
 
         if self.mode == "cd_iam":
-            ck = dict(self.connect_kwargs or {})
-            if ck.get("host") != FORMAL_PROXY_HOST:
-                raise RuntimeError(
-                    f"REFUSED: cd_iam mode connects ONLY via local cloud-sql-proxy on {FORMAL_PROXY_HOST!r}"
-                )
-            validate_formal_proxy_port(ck.get("port"))
-            if not ck.get("user") or not ck.get("dbname"):
-                raise RuntimeError("REFUSED: cd_iam connect_kwargs requires user and dbname")
-            return psycopg.connect(**ck, autocommit=autocommit)
+            return psycopg.connect(**dict(self.connect_kwargs or {}), autocommit=autocommit)
 
         if not self.dsn:
             raise RuntimeError("REFUSED: Empty PG DSN")
         return psycopg.connect(self.dsn, autocommit=autocommit)
+
+    def to_connect_factory(self, *, autocommit: bool = False) -> Callable[[], Any]:
+        return lambda: self.open_connection(autocommit=autocommit)
 
 
 def build_cd_iam_conn_spec(
@@ -499,8 +506,8 @@ def build_cd_iam_conn_spec(
     clean_db = (dbname or "").strip()
     if not clean_user:
         raise RuntimeError("REFUSED: CD IAM user is required")
-    if not clean_db:
-        raise RuntimeError("REFUSED: CD IAM dbname is required")
+    if clean_db != FORMAL_DB_ALLOWLIST:
+        raise RuntimeError(f"REFUSED: CD IAM dbname must be exactly {FORMAL_DB_ALLOWLIST!r}")
     secrets: list[str] = [clean_user]
     if "@" in clean_user:
         domain_part = clean_user.split("@", 1)[1]
@@ -520,9 +527,6 @@ def build_cd_iam_conn_spec(
         },
         secrets=tuple(secrets),
     )
-
-    def to_connect_factory(self, *, autocommit: bool = False) -> Callable[[], Any]:
-        return lambda: self.open_connection(autocommit=autocommit)
 
 
 def resolve_cli_pg_target(

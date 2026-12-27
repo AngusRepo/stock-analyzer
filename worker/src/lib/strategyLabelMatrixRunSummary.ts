@@ -176,6 +176,10 @@ export async function readMatrixRunSummary(
 // Shared writers on `learning.strategy_label_matrix_runs_v4` and `learning.strategy_label_matrix_v4`:
 //   - worker/src/lib/selectionReferenceEvidence.ts (954-b3)
 //   - worker/src/lib/selectionReferenceRepair.ts (954-b4)
+//   - worker/src/lib/strategyLearning.ts (954-b2, PR #930): the challenger projection calls the clear and the
+//     refresh below, so those two transactions take the lock sequence below. Its own cell UPDATE on
+//     `strategy_label_matrix_v4` does NOT take `learning:selection_evidence_run` (see PR #937
+//     `selectionReferenceEvidence.ts`); the `FOR SHARE` in step 4 waits for it.
 //   - worker/src/lib/strategyLabelMatrixRunSummary.ts (954-b5):
 //     buildMatrixRunSummaryRefreshPgSql, MATRIX_RUN_SUMMARY_CLEAR_PG_SQL
 //   - worker/src/lib/strategyLearningCutoverContinuity.ts (954-b6)

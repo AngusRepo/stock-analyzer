@@ -142,7 +142,7 @@ class TestP1LearningB5CoverageOffline(unittest.TestCase):
 
     def test_all_primary_and_variant_pairs_pass_semantic_validation(self) -> None:
         all_pairs = [*cat.load_all_b5_dual_sql(), *cat.load_b5_secondary_variants()]
-        self.assertEqual(len(all_pairs), 172)
+        self.assertEqual(len(all_pairs), 174)
         all_errs: list[str] = []
         for item in all_pairs:
             all_errs.extend(validate_dual_sql_semantics(item))
@@ -202,9 +202,50 @@ class TestP1LearningB5CoverageOffline(unittest.TestCase):
             for marker in rule["code_lock_markers"]:
                 self.assertIn(marker, src)
 
+    def test_locked_writes_and_headers_cover_every_writer_of_the_guarded_rows(self) -> None:
+        """A write whose row is read by another locked write takes the same lock (never `single_row`)."""
+        inv_doc = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8"))
+        locks = {s["statement_key"]: s["lock"] for s in inv_doc["statements"]}
+        for group in (
+            # allocator run start / run fail <-> publish upsert
+            ("learning:write:1472e0127f82afec", "learning:write:038b656c8f8891af", "learning:write:1b88f7bde9ba7299"),
+            # parameter candidate upsert / evidence update / mark promoted <-> evidence CAS insert
+            ("learning:write:49d4501615b773e1", "learning:write:9dfca58214b0d562", "learning:write:11dedc350775b3dd", "learning:write:2538d3737ca8700b"),
+            # metric snapshot receipt <-> metric snapshot rows
+            ("learning:write:3aa25d5859cf29dd", "learning:write:8e51704bc531ac54"),
+        ):
+            self.assertEqual(len({locks[key] for key in group}), 1, group)
+            self.assertIn("pg_advisory_xact_lock", locks[group[0]])
+
+        # Promotion cutover: ops lock before learning lock, observability insert in the same transaction.
+        sme = (REPO_ROOT / "worker/src/lib/strategyMarginalEdgeV4.ts").read_text(encoding="utf-8")
+        header = sme.split("// Transaction lock sequence for the promotion cutover", 1)[1].split("\nconst ", 1)[0]
+        order = [header.index(f"STRATEGY_MARGINAL_EDGE_{name}_PG_SQL") for name in (
+            "LOCK_TIMEOUT", "LOCK_OBS_EVENT", "LOCK_NAV_ADOPTION", "ROW_LOCK_SPEC_PAIR", "OBS_EVENT_INSERT", "RUN_MARK_PROMOTED",
+        )]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("strategyLearning.ts (954-b2", (REPO_ROOT / "worker/src/lib/strategyLabelMatrixRunSummary.ts").read_text(encoding="utf-8"))
+
+    def test_d1_runtime_clauses_match_production_source(self) -> None:
+        self.assertEqual(cat.audit_b5_d1_runtime_clauses(), [])
+        rels = {rel for rel, _ in cat.B5_D1_RUNTIME_CLAUSES} | {"worker/src/lib/selectionReferenceEvidence.ts"}
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in rels:
+                (Path(tmp) / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, Path(tmp) / rel)
+            target = Path(tmp) / "worker/src/lib/strategyMultiHorizonOutcomes.ts"
+            src = target.read_text(encoding="utf-8")
+            for changed in (
+                src.replace("'hard_gate_passed=1',", "'hard_gate_passed=0',"),
+                src.replace("'hard_gate_passed=1',", "'hard_gate_passed=1', 'symbol <> ?',"),
+            ):
+                self.assertNotEqual(changed, src)
+                target.write_text(changed, encoding="utf-8")
+                self.assertEqual(len(cat.audit_b5_d1_runtime_clauses(Path(tmp))), 1)
+
     def test_tsx_and_pure_python_fallback_match_byte_for_byte(self) -> None:
         fb = cat._extract_ts_pg_fallback()
-        self.assertEqual(len(fb), 105)
+        self.assertEqual(len(fb), 107)
         tsx = cat._load_real_ts_builders_via_tsx()
         if tsx is not None:
             self.assertEqual(tsx, fb)
@@ -311,7 +352,7 @@ class TestP1LearningB5CoverageOffline(unittest.TestCase):
     def test_spec7_parity_sha_lockfile_matches_live_catalog(self) -> None:
         self.assertTrue(LOCKFILE_PATH.exists(), f"Missing SHA lockfile {LOCKFILE_PATH}")
         live = cat.build_b5_sha_lock_entries()
-        self.assertEqual(len(live), 203, f"Expected 161 primary + 11 variants + 31 lock SQLs = 203, got {len(live)}")
+        self.assertEqual(len(live), 205, f"Expected 161 primary + 13 variants + 31 lock SQLs = 205, got {len(live)}")
         self.assertEqual(verify_parity_sha_lockfile(LOCKFILE_PATH, live), [])
         # Mutation RED: altering any single SQL entry must fail SHA lockfile verification
         mutated = dict(live)

@@ -1582,7 +1582,11 @@ SELECT COUNT(*)::bigint AS ledger_rows,
  WHERE policy_id = 'LinUCB'
 `.trim()
 
-// Drops SQLite unary `+` planner hint on `model_name` and parses `forecast_data::jsonb` once (Card #979).
+// Same early stop as ML_THRESHOLD_POLICY_WATERMARK_SQL: walk idx_pred_date_model_stock from the newest
+// prediction_date and stop at the first row that qualifies. Only `prediction_date` is returned, so no id
+// tie-break is needed, and `<= $1` already drops NULL dates. Adding `NULLS LAST` or `, id` would sort every
+// ensemble row; a MATERIALIZED CTE would also parse every forecast_data (2026-11-06 incident).
+// The LATERAL subquery (OFFSET 0) parses each visited row once (Card #979).
 export const ML_THRESHOLD_POLICY_WATERMARK_PG_SQL = {
   latestPredictionDate: `
 SELECT prediction_date
@@ -1590,26 +1594,24 @@ SELECT prediction_date
  WHERE prediction_date <= $1
    AND model_name IN ('ensemble', 'ensemble_v2')
    AND forecast_data IS NOT NULL
- ORDER BY prediction_date DESC NULLS LAST, id ASC
+ ORDER BY prediction_date DESC
  LIMIT 1
 `.trim(),
   evidenceDate: `
-WITH parsed AS MATERIALIZED (
-  SELECT id, prediction_date,
-         CASE WHEN sv_compat.json_valid(forecast_data) THEN forecast_data::jsonb END AS fdata_j
-    FROM learning.predictions
-   WHERE prediction_date <= $1
-     AND model_name IN ('ensemble', 'ensemble_v2')
-     AND forecast_data IS NOT NULL
-)
-SELECT prediction_date
-  FROM parsed
- WHERE fdata_j IS NOT NULL
+SELECT p.prediction_date
+  FROM learning.predictions p
+ CROSS JOIN LATERAL (
+   SELECT CASE WHEN sv_compat.json_valid(p.forecast_data) THEN p.forecast_data::jsonb END AS fdata_j
+   OFFSET 0
+ ) parsed
+ WHERE p.prediction_date <= $1
+   AND p.model_name IN ('ensemble', 'ensemble_v2')
+   AND p.forecast_data IS NOT NULL
    AND (
-     jsonb_typeof(fdata_j #> '{ensemble_v2,signal_policy}') = 'object'
-     OR jsonb_typeof(fdata_j #> '{ensemble_v2,ml_threshold_policy}') = 'object'
+     jsonb_typeof(parsed.fdata_j #> '{ensemble_v2,signal_policy}') = 'object'
+     OR jsonb_typeof(parsed.fdata_j #> '{ensemble_v2,ml_threshold_policy}') = 'object'
    )
- ORDER BY prediction_date DESC NULLS LAST, id ASC
+ ORDER BY p.prediction_date DESC
  LIMIT 1
 `.trim(),
 } as const
@@ -1638,12 +1640,14 @@ export function buildObservabilityAuditEventsPgSql(options: {
   const limitParam = `$${++idx}`
   // Matches SQLite EXPLAIN QUERY PLAN: `idx_observability_events_domain` is `(domain, created_at DESC)`
   // so SQLite scans it FORWARD (hidden rowid tie-breaker `id ASC`), and table-scan + TEMP B-TREE also
-  // feeds rows in `id ASC` order.
+  // feeds rows in `id ASC` order. With only a date filter SQLite reads `idx_observability_events_date`
+  // `(date, severity, created_at DESC)` and then sorts, so tied timestamps come out severity first, then id.
+  const tie = options.hasDate && !options.hasSeverity && !options.hasDomain ? 'severity ASC, id ASC' : 'id ASC'
   return `
 SELECT event_id, date, severity, domain, source, status, title, summary,
        owner, impact, next_action, evidence, created_at
   FROM ops.observability_events
-${where} ORDER BY created_at DESC NULLS LAST, id ASC
+${where} ORDER BY created_at DESC NULLS LAST, ${tie}
  LIMIT ${limitParam}
 `.trim()
 }

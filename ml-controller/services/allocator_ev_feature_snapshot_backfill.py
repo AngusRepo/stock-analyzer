@@ -1327,7 +1327,14 @@ def backfill_allocator_ev_feature_snapshots(
 # `learning.allocator_ev_feature_snapshots`:
 #   - ml-controller/services/allocator_ev_feature_snapshot_backfill.py (954-b5; sole writer)
 #
-# Transaction lock sequence (READ COMMITTED):
+# Transaction lock sequence (READ COMMITTED). Publish picks the latest run of
+# (snapshot_date, snapshot_source), so every statement that adds a run or changes
+# its status takes the same advisory lock. FOR UPDATE cannot cover a run row that
+# another connection has not inserted yet.
+#   Run start / closure (`_snapshot_run_start_statement`) and run fail (`_snapshot_run_fail_statement`):
+#     1. ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#     2. ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL (`learning:allocator_ev_snapshot_publish:<snapshot_date>:<snapshot_source>`)
+#     3. ALLOCATOR_EV_SNAPSHOT_RUN_START_PG_SQL / ALLOCATOR_EV_SNAPSHOT_RUN_FAIL_PG_SQL
 #   Staging write (`_snapshot_staging_statement`):
 #     1. ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
 #     2. ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL (`learning:allocator_ev_snapshot_publish:<snapshot_date>:<snapshot_source>`)

@@ -90,6 +90,32 @@
     },
     {
       "file": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "sql_contains": "INSERT INTO allocator_ev_snapshot_runs",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+        "ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL",
+        "ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Adds the run row that the publish statements read when they pick the latest run of (snapshot_date, snapshot_source). FOR UPDATE in publish cannot lock a row that is not inserted yet, so run start takes the same advisory lock."
+    },
+    {
+      "file": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "sql_contains": "UPDATE allocator_ev_snapshot_runs SET status='failed'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+        "ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL",
+        "ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Changes the status that the publish statements read when they pick the latest run of (snapshot_date, snapshot_source); takes the same advisory lock as publish."
+    },
+    {
+      "file": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
       "sql_contains": "INSERT INTO allocator_ev_feature_snapshots",
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
@@ -166,6 +192,33 @@
       "rationale": "CAS-guarded INSERT into parameter_candidate_evidence inspecting parameter_candidate_registry (shared with config_pool.py 954-b6 and gaProductionShadow.ts 954-b6); serialized per candidate_id via 64-bit learning:parameter_candidate:<candidate_id> advisory lock + standalone SELECT candidate_id ... FOR UPDATE row lock."
     },
     {
+      "file": "worker/src/lib/parameterCandidateRegistry.ts",
+      "sql_contains": "INSERT INTO parameter_candidate_registry",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+        "PARAMETER_CANDIDATE_LOCK_TIMEOUT_PG_SQL",
+        "PARAMETER_CANDIDATE_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Writes the registry row that the evidence CAS INSERT reads; same learning:parameter_candidate:<candidate_id> lock as recordParameterCandidateEvidence."
+    },
+    {
+      "file": "worker/src/lib/parameterCandidateRegistry.ts",
+      "sql_contains": "UPDATE parameter_candidate_registry",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+        "PARAMETER_CANDIDATE_LOCK_TIMEOUT_PG_SQL",
+        "PARAMETER_CANDIDATE_ADVISORY_LOCK_PG_SQL",
+        "PARAMETER_CANDIDATE_ROW_LOCK_REGISTRY_PG_SQL"
+      ],
+      "rationale": "Changes the registry row that the evidence CAS INSERT reads; same learning:parameter_candidate:<candidate_id> lock as recordParameterCandidateEvidence."
+    },
+    {
       "file": "worker/src/lib/strategyLabelMatrixRunSummary.ts",
       "sql_contains": "UPDATE strategy_label_matrix_runs_v4 AS mr",
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
@@ -178,7 +231,7 @@
         "MATRIX_RUN_SUMMARY_ROW_LOCK_HEADER_PG_SQL",
         "MATRIX_RUN_SUMMARY_GUARD_LOCK_MATRIX_SHARE_PG_SQL"
       ],
-      "rationale": "Cross-batch shared writer on strategy_label_matrix_runs_v4 aggregating strategy_label_matrix_v4; serialized per producer_run_id with selectionReferenceEvidence.ts (954-b3, PR #937), selectionReferenceRepair.ts (954-b4), and strategyLearningCutoverContinuity.ts (954-b6) via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock + FOR SHARE matrix lock."
+      "rationale": "Cross-batch shared writer on strategy_label_matrix_runs_v4 aggregating strategy_label_matrix_v4; serialized per producer_run_id with selectionReferenceEvidence.ts (954-b3, PR #937), selectionReferenceRepair.ts (954-b4), and strategyLearningCutoverContinuity.ts (954-b6) via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock + FOR SHARE matrix lock. strategyLearning.ts (954-b2, PR #930) calls this statement too, so that transaction takes this lock; its own cell UPDATE does not."
     },
     {
       "file": "worker/src/lib/strategyLabelMatrixRunSummary.ts",
@@ -190,7 +243,7 @@
         "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
         "MATRIX_RUN_SUMMARY_ROW_LOCK_HEADER_PG_SQL"
       ],
-      "rationale": "Cross-batch shared writer clearing summary_version on strategy_label_matrix_runs_v4 before cell mutations; serialized per producer_run_id under shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock."
+      "rationale": "Cross-batch shared writer clearing summary_version on strategy_label_matrix_runs_v4 before cell mutations; serialized per producer_run_id under shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock. strategyLearning.ts (954-b2, PR #930) calls this statement too, so that transaction takes this lock; its own cell UPDATE does not."
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
@@ -231,7 +284,7 @@
         "STRATEGY_MARGINAL_EDGE_LOCK_OBS_EVENT_PG_SQL",
         "STRATEGY_MARGINAL_EDGE_GUARD_LOCK_OBS_SHARE_PG_SQL"
       ],
-      "rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard."
+      "rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard. Runs inside the promotion cutover transaction, so this ops lock is taken before learning:nav_adoption (SPEC #4: ops, paper, learning)."
     },
     {
       "file": "worker/src/lib/strategyMetricSnapshots.ts",
@@ -246,6 +299,19 @@
         "STRATEGY_METRIC_SNAPSHOT_GUARD_LOCK_RUN_SHARE_PG_SQL"
       ],
       "rationale": "Cross-table EXISTS write inserts snapshot rows into strategy_evidence_metric_snapshot_rows_v2 only when the winning receipt in strategy_evidence_metric_snapshot_runs_v2 matches (snapshot_run_id, payload_checksum); serialized per (date, definition, mode, scope) via 64-bit advisory lock + FOR SHARE receipt guard."
+    },
+    {
+      "file": "worker/src/lib/strategyMetricSnapshots.ts",
+      "sql_contains": "INSERT OR IGNORE INTO strategy_evidence_metric_snapshot_runs_v2",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_metric_snapshot_v2:' || $1::text || ':' || $2::text || ':' || $3::text || ':' || $4::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_metric_snapshot_v2:' || $1::text || ':' || $2::text || ':' || $3::text || ':' || $4::text, 0))",
+        "STRATEGY_METRIC_SNAPSHOT_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_METRIC_SNAPSHOT_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Writes the receipt that the snapshot row INSERT checks with EXISTS; same (date, definition, mode, scope) lock, same transaction."
     },
     {
       "file": "worker/src/lib/strategyMultiHorizonOutcomes.ts",

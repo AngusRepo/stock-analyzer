@@ -736,6 +736,7 @@ const out = {
   obs_audit_all_pg: obs.buildObservabilityAuditEventsPgSql({}),
   obs_audit_date_sev_dom_pg: obs.buildObservabilityAuditEventsPgSql({ hasDate: true, hasSeverity: true, hasDomain: true }),
   obs_audit_dom_only_pg: obs.buildObservabilityAuditEventsPgSql({ hasDomain: true }),
+  obs_audit_date_only_pg: obs.buildObservabilityAuditEventsPgSql({ hasDate: true }),
   obs_audit_by_ids_pg_2: obs.buildObservabilityAuditEventsByIdsPgSql(2),
   obs_exists_pg: obs.OBSERVABILITY_EVENT_EXISTS_PG_SQL,
   obs_insert_pg: obs.OBSERVABILITY_EVENT_INSERT_PG_SQL,
@@ -767,6 +768,7 @@ const out = {
   sab_alloc_manifests_pg: sab.STRATEGY_AB_ALLOCATION_PAIR_MANIFESTS_PG_SQL,
   sab_reg_exec_pair_pg: sab.STRATEGY_AB_REGISTERED_EXECUTION_PAIR_PG_SQL,
   lmrs_refresh_pg: lmrs.buildMatrixRunSummaryRefreshPgSql(),
+  lmrs_refresh_attempt_pg: lmrs.buildMatrixRunSummaryRefreshPgSql(' AND mr.promotion_attempt_id = $6 AND mr.payload_checksum = $7'),
   lmrs_clear_pg: lmrs.MATRIX_RUN_SUMMARY_CLEAR_PG_SQL,
   lmrs_read_pg: lmrs.READ_MATRIX_RUN_SUMMARY_PG_SQL,
   sme_ready_runs_pg: sme.buildStrategyMarginalEdgeReadyRunsPgSql(),
@@ -984,6 +986,7 @@ def _extract_ts_pg_fallback(repo_root: Path = REPO_ROOT) -> dict[str, str]:
         return (
             obs_audit_tpl
             .replace("${where}", where)
+            .replace("${tie}", "severity ASC, id ASC" if has_date and not has_sev and not has_dom else "id ASC")
             .replace("${limitParam}", limit_p)
         )
 
@@ -1115,6 +1118,7 @@ def _extract_ts_pg_fallback(repo_root: Path = REPO_ROOT) -> dict[str, str]:
         "obs_audit_all_pg": _obs_audit_pg(),
         "obs_audit_date_sev_dom_pg": _obs_audit_pg(True, True, True),
         "obs_audit_dom_only_pg": _obs_audit_pg(False, False, True),
+        "obs_audit_date_only_pg": _obs_audit_pg(True, False, False),
         "obs_audit_by_ids_pg_2": obs_by_ids_tpl.replace("${placeholders}", "$1, $2").replace("${n + 1}", "3"),
         "obs_exists_pg": obs_c["OBSERVABILITY_EVENT_EXISTS_PG_SQL"],
         "obs_insert_pg": obs_c["OBSERVABILITY_EVENT_INSERT_PG_SQL"],
@@ -1144,6 +1148,9 @@ def _extract_ts_pg_fallback(repo_root: Path = REPO_ROOT) -> dict[str, str]:
         "sab_alloc_manifests_pg": sab_c["STRATEGY_AB_ALLOCATION_PAIR_MANIFESTS_PG_SQL"],
         "sab_reg_exec_pair_pg": sab_c["STRATEGY_AB_REGISTERED_EXECUTION_PAIR_PG_SQL"],
         "lmrs_refresh_pg": lmrs_ref_tpl.replace("${extraWherePg}", ""),
+        "lmrs_refresh_attempt_pg": lmrs_ref_tpl.replace(
+            "${extraWherePg}", " AND mr.promotion_attempt_id = $6 AND mr.payload_checksum = $7",
+        ),
         "lmrs_clear_pg": lmrs_c["MATRIX_RUN_SUMMARY_CLEAR_PG_SQL"],
         "lmrs_read_pg": lmrs_read_pg,
         "sme_ready_runs_pg": sme_ready_pg,
@@ -1301,7 +1308,74 @@ def extract_b5_source_fragments(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
 # 5. Master 1:1 catalog loader for all 161 pending 954-b5 statements
 # ---------------------------------------------------------------------------
 
+# D1 WHERE clauses that production assembles at run time (`clauses.push` / `conditions.push`). The catalog
+# has to spell them out, so this table is compared with the source on every load: changing, adding or
+# removing a clause in production fails the load instead of testing an outdated D1 sentence.
+B5_D1_RUNTIME_CLAUSES: dict[tuple[str, str], tuple[str, ...]] = {
+    ("worker/src/lib/canonicalSelectionLabels.ts", "listCanonicalReferences"): (
+        "r.feature_contract_version IN (?, ?)",
+        "r.signal_date = ?",
+        "r.producer_run_id = ?",
+        "r.symbol > ?",
+        "EXISTS (SELECT 1 FROM canonical_run_heads h WHERE h.logical_run_key = 'screener:' || r.signal_date"
+        " || ':TW:production:market_screener' AND h.run_id = r.producer_run_id)",
+    ),
+    ("worker/src/lib/strategyMultiHorizonOutcomes.ts", "canonicalRunIds"): (
+        "logical_run_key LIKE 'screener:%:TW:production:market_screener'",
+        "substr(logical_run_key,10,10) >= ?",
+        "substr(logical_run_key,10,10) <= ?",
+    ),
+    ("worker/src/lib/strategyMultiHorizonOutcomes.ts", "listReferences"): (
+        "signal_date <= ?",
+        "hard_gate_passed=1",
+        "feature_contract_version IN (<dynamic>)",
+        "(signal_date, symbol, producer_run_id) > (?, ?, ?)",
+        "signal_date >= ?",
+    ),
+    ("worker/src/lib/observabilityEvents.ts", "listObservabilityAuditEvents"): (
+        "date = ?", "severity = ?", "domain = ?",
+    ),
+}
+B5_D1_REFRESH_ATTEMPT_WHERE = " AND mr.promotion_attempt_id=? AND mr.payload_checksum=?"
+
+_TS_CLAUSE_LITERAL_RE = re.compile(r"""\"([^\"\n]*)\"|'([^'\n]*)'|`([^`]*)`""")
+
+
+def audit_b5_d1_runtime_clauses(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Return one error per function whose run-time WHERE clauses differ from B5_D1_RUNTIME_CLAUSES."""
+    errs: list[str] = []
+    for (rel, fn), expected in B5_D1_RUNTIME_CLAUSES.items():
+        body = _extract_ts_function_body((repo_root / rel).read_text(encoding="utf-8-sig"), fn)
+        found: list[str] = []
+        for m in re.finditer(r"const (?:clauses|conditions)(?:: string\[\])? = \[|\b(?:clauses|conditions)\.push\(", body):
+            close = {"[": "]", "(": ")"}[body[m.end() - 1]]
+            pos = m.end()
+            while True:
+                while body[pos] in " \t\r\n,":
+                    pos += 1
+                if body[pos] == close:
+                    break
+                lit = _TS_CLAUSE_LITERAL_RE.match(body, pos)
+                if not lit:
+                    found.append(f"<unparsed:{body[pos:pos + 40]!r}>")
+                    break
+                found.append(re.sub(r"\$\{.*\}", "<dynamic>", next(g for g in lit.groups() if g is not None)))
+                pos = lit.end()
+        if tuple(found) != expected:
+            errs.append(f"{rel}::{fn}: source={found} catalog={list(expected)}")
+    refresh = set(re.findall(
+        r"matrixRunSummaryRefreshSql\('([^']+)'\)",
+        (repo_root / "worker/src/lib/selectionReferenceEvidence.ts").read_text(encoding="utf-8-sig"),
+    ))
+    if refresh != {B5_D1_REFRESH_ATTEMPT_WHERE}:
+        errs.append(f"selectionReferenceEvidence.ts::matrixRunSummaryRefreshSql: source={sorted(refresh)}")
+    return errs
+
+
 def load_all_b5_dual_sql(repo_root: Path = REPO_ROOT) -> list[B5DualSql]:
+    clause_errs = audit_b5_d1_runtime_clauses(repo_root)
+    if clause_errs:
+        raise RuntimeError(f"D1 run-time clauses changed in production source: {clause_errs}")
     tables_by_domain, domains_by_table = inv.load_all_domain_tables(repo_root)
     frags = extract_b5_source_fragments(repo_root)
     ts_pg = _load_ts_pg_map(repo_root)
@@ -2069,6 +2143,32 @@ def load_b5_secondary_variants(repo_root: Path = REPO_ROOT) -> list[B5DualSql]:
             .replace("${where}", "WHERE domain = ?")
             .strip(),
             pg_sql=ts_pg["obs_audit_dom_only_pg"],
+            dynamic=True,
+        ),
+        B5DualSql(
+            statement_key="b5_variant:observabilityEvents:audit_date_only",
+            domain="ops",
+            file="worker/src/lib/observabilityEvents.ts",
+            function="listObservabilityAuditEvents",
+            symbol="buildObservabilityAuditEventsPgSql[date_only]",
+            direction="read",
+            d1_sql=raw_for("worker/src/lib/observabilityEvents.ts", "ops:read:1cb9d1a164252910")
+            .replace("${where}", "WHERE date = ?")
+            .strip(),
+            pg_sql=ts_pg["obs_audit_date_only_pg"],
+            dynamic=True,
+        ),
+        B5DualSql(
+            statement_key="b5_variant:strategyLabelMatrixRunSummary:refresh_attempt",
+            domain="learning",
+            file="worker/src/lib/strategyLabelMatrixRunSummary.ts",
+            function="matrixRunSummaryRefreshSql",
+            symbol="buildMatrixRunSummaryRefreshPgSql[promotion_attempt]",
+            direction="write",
+            d1_sql=raw_for("worker/src/lib/strategyLabelMatrixRunSummary.ts", "learning:write:736b9ce1e6dcab4b")
+            .replace("${extraWhere}", B5_D1_REFRESH_ATTEMPT_WHERE)
+            .strip(),
+            pg_sql=ts_pg["lmrs_refresh_attempt_pg"],
             dynamic=True,
         ),
         B5DualSql(

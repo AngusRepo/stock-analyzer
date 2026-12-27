@@ -1854,24 +1854,24 @@ export async function loadPromotedStrategyMarginalEdgeWeightsV4(
 //   - worker/src/lib/observabilityEvents.ts (954-b5): OBSERVABILITY_EVENT_INSERT_PG_SQL
 //   - worker/src/lib/chipInstitutionalReconcile.ts (ops)
 //
-// Transaction lock sequence for atomic promotion cutover (READ COMMITTED; aligned byte-for-byte
-// with PR #930 `strategyLearning.ts` & `strategyProductionPolicyStore.ts` and Batch 1):
+// Transaction lock sequence for the promotion cutover (READ COMMITTED). D1 runs all of it in ONE
+// atomic `db.batch`, so PG runs all of it in ONE transaction. Lock order is ops -> learning (SPEC #4):
 //   1. STRATEGY_MARGINAL_EDGE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
-//   2. STRATEGY_MARGINAL_EDGE_LOCK_NAV_ADOPTION_PG_SQL (`learning:nav_adoption`)
-//   3. STRATEGY_MARGINAL_EDGE_ROW_LOCK_SPEC_PAIR_PG_SQL (`FOR UPDATE` on candidate + incumbent rows)
-//   4. STRATEGY_MARGINAL_EDGE_GUARD_LOCK_SPECS_SHARE_PG_SQL (`FOR SHARE` on strategy_spec_registry)
-//   5. STRATEGY_MARGINAL_EDGE_GUARD_PRE_INSERT_PG_SQL,
+//   2. STRATEGY_MARGINAL_EDGE_LOCK_OBS_EVENT_PG_SQL (`ops:observability_event:<event_id>:<date>`)
+//   3. STRATEGY_MARGINAL_EDGE_LOCK_NAV_ADOPTION_PG_SQL (`learning:nav_adoption`, same bytes as PR #930 and Batch 1)
+//   4. STRATEGY_MARGINAL_EDGE_GUARD_LOCK_OBS_SHARE_PG_SQL (`FOR SHARE` on existing event rows)
+//   5. STRATEGY_MARGINAL_EDGE_ROW_LOCK_SPEC_PAIR_PG_SQL (`FOR UPDATE` on candidate + incumbent rows)
+//   6. STRATEGY_MARGINAL_EDGE_GUARD_LOCK_SPECS_SHARE_PG_SQL (`FOR SHARE` on strategy_spec_registry)
+//   7. STRATEGY_ATOMIC_NAV_LEGACY_PROMOTION_GUARD_PG_SQL (strategyAtomicNavReceipt.ts, Batch 1 / PR #905), then
+//      STRATEGY_MARGINAL_EDGE_DECISION_UPSERT_PG_SQL (one per replacement decision),
+//      STRATEGY_MARGINAL_EDGE_GUARD_PRE_INSERT_PG_SQL,
 //      STRATEGY_MARGINAL_EDGE_SPEC_PROMOTE_PG_SQL,
 //      STRATEGY_MARGINAL_EDGE_SPEC_DEMOTE_PG_SQL,
 //      STRATEGY_MARGINAL_EDGE_GUARD_POST_INSERT_PG_SQL,
 //      STRATEGY_MARGINAL_EDGE_GUARD_PORTFOLIO_POST_INSERT_PG_SQL,
 //      STRATEGY_MARGINAL_EDGE_HEAD_UPSERT_PG_SQL,
+//      STRATEGY_MARGINAL_EDGE_OBS_EVENT_INSERT_PG_SQL,
 //      STRATEGY_MARGINAL_EDGE_RUN_MARK_PROMOTED_PG_SQL
-//   For `ops.observability_events` dedupe insert:
-//   1. STRATEGY_MARGINAL_EDGE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
-//   2. STRATEGY_MARGINAL_EDGE_LOCK_OBS_EVENT_PG_SQL (`ops:observability_event:<event_id>:<date>`)
-//   3. STRATEGY_MARGINAL_EDGE_GUARD_LOCK_OBS_SHARE_PG_SQL (`FOR SHARE`)
-//   4. STRATEGY_MARGINAL_EDGE_OBS_EVENT_INSERT_PG_SQL
 
 const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 

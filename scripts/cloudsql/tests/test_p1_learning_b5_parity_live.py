@@ -1229,7 +1229,7 @@ class TestP1LearningB5ParityLive(unittest.TestCase):
         self._run_read_parity("learning:read:31b075c0a1d234cb", ["art-1", "art-2"])
         self._run_read_parity("b5_variant:expectedReturnControlTableSemanticValidation:payloads", ["art-1", "art-2"])
 
-        # 14. observabilityEvents.ts (8 + 2 variants)
+        # 14. observabilityEvents.ts (8 + 3 variants)
         self._run_read_parity("learning:read:4b677edda6bce551", [])
         self._run_read_parity("learning:read:4fc722c6f188ad4a", ["2026-12-10"])
         self._run_read_parity("learning:read:c29710ce153ea626", ["2026-12-10"])
@@ -1237,6 +1237,18 @@ class TestP1LearningB5ParityLive(unittest.TestCase):
         self._run_read_parity("ops:read:1cb9d1a164252910", [50])
         self._run_read_parity("b5_variant:observabilityEvents:audit_all_filters", ["2026-12-10", "warn", "scheduler", 50])
         self._run_read_parity("b5_variant:observabilityEvents:audit_domain_only", ["scheduler", 50])
+        # Tied created_at across severities: SQLite returns severity ASC first, and LIMIT cuts by that order.
+        _seed_dual(self.sconns, self.pg_conn, "ops", "observability_events", [
+            {
+                "id": 100 + i, "event_id": f"ev-tie-{i}", "date": "2026-12-08", "severity": sev, "domain": "scheduler",
+                "source": "s", "status": "st", "title": "t", "summary": "x", "owner": "o", "impact": "i",
+                "next_action": "n", "evidence": "{}", "created_at": "2026-12-08 10:00:00",
+            }
+            for i, sev in enumerate(("warn", "ok", "error", "warn", "info", "error"))
+        ])
+        d1_tie, pg_tie = self._run_read_parity("b5_variant:observabilityEvents:audit_date_only", ["2026-12-08", 4])
+        self.assertEqual([r["event_id"] for r in pg_tie], ["ev-tie-2", "ev-tie-5", "ev-tie-4", "ev-tie-1"])
+        self.assertEqual([r["event_id"] for r in d1_tie], [r["event_id"] for r in pg_tie])
         self._run_read_parity("ops:read:e8a3f52ac9ced33a", ["ev-1", "ev-2", 50])
         self._run_read_parity("ops:read:86f5fe4107716874", ["ev-1", "2026-12-10", "warn", "running", "s1"])
         self._run_write_parity(
@@ -1321,6 +1333,44 @@ class TestP1LearningB5ParityLive(unittest.TestCase):
             ["strategy-threshold-margin-affinity-v2", "strategy-threshold-margin-affinity-v2", "matrix-run-summary-v1|strategy-threshold-margin-affinity-v2", "run-20261210", "2026-12-10"],
             "strategy_label_matrix_runs_v4", "producer_run_id",
         )
+        # The form selectionReferenceEvidence.ts really calls: only the attempt that owns the run may refresh it.
+        for conn, prefix, ph in ((self.sconns["learning"], "", "?"), (self.pg_conn, "learning.", "%s")):
+            conn.execute(
+                f"UPDATE {prefix}strategy_label_matrix_runs_v4 SET promotion_attempt_id={ph}, payload_checksum={ph}, "
+                f"summary_version=NULL WHERE producer_run_id={ph}", ("att-1", _h64("p"), "run-20261210"),
+            )
+            conn.commit()
+        # One cell per counting condition, so each of the seven counts differs from its neighbours.
+        cell = {
+            "signal_date": "2026-12-10", "producer_run_id": "run-20261210", "strategy_id": "strat-a", "strategy_version": "v1",
+            "strategy_status": "active", "alpha_bucket": "high", "family_id": "fam-1", "production_owner": 1, "strategy_hit": 1,
+            "evaluable": 1, "weak_label": 0, "affinity": 0.8, "affinity_evidence_count": 5, "position_weight": 0.2,
+            "challenger_affinity_version": "strategy-threshold-margin-affinity-v2", "overlap": 0,
+            "labeler_version": "strategy-labeler-v4-neutral-sentiment-v1", "strategy_registry_checksum": _h64("r"),
+            "reference_contract_version": "v4",
+        }
+        _seed_dual(self.sconns, self.pg_conn, "learning", "strategy_label_matrix_v4", [
+            {**cell, "symbol": "9001", "affinity_evidence_count": 0},
+            {**cell, "symbol": "9002", "evaluable": 0},
+            {**cell, "symbol": "9003", "strategy_hit": 0},
+            {**cell, "symbol": "9004", "strategy_registry_checksum": _h64("other")},
+            {**cell, "symbol": "9005", "challenger_affinity_version": None},
+        ])
+        for attempt, refreshed in (("att-other", False), ("att-1", True)):
+            self._run_write_parity(
+                "b5_variant:strategyLabelMatrixRunSummary:refresh_attempt",
+                ["strategy-threshold-margin-affinity-v2", "strategy-threshold-margin-affinity-v2", "matrix-run-summary-v1|strategy-threshold-margin-affinity-v2", "run-20261210", "2026-12-10", attempt, _h64("p")],
+                "strategy_label_matrix_runs_v4", "producer_run_id",
+            )
+            row = _fetch_dicts_pg(self.pg_conn, "SELECT summary_version FROM learning.strategy_label_matrix_runs_v4 WHERE producer_run_id = $1", ["run-20261210"])[0]
+            self.assertEqual(row["summary_version"] is not None, refreshed)
+        counts = _fetch_cols_rows_pg(
+            self.pg_conn,
+            "SELECT summary_matrix_rows, summary_contract_rows, summary_evaluable_rows, summary_matched_rows, "
+            "summary_threshold_evidence_rows, summary_challenger_projection_rows, summary_projected_threshold_rows "
+            "FROM learning.strategy_label_matrix_runs_v4 WHERE producer_run_id = $1", ["run-20261210"],
+        )[1][0]
+        self.assertEqual(tuple(counts), (6, 5, 5, 4, 3, 5, 2))
 
     def test_03_worker_files_part2_parity(self) -> None:
         # 23. strategyMarginalEdgeV4.ts (27) — exercises case-insensitive NOT LIKE / NOT ILIKE ('S12_exec' excluded!)
@@ -1583,19 +1633,20 @@ class TestP1LearningB5ParityLive(unittest.TestCase):
                 c1.close()
                 c2.close()
 
-        # Lock-drop mutation RED: WITHOUT the advisory lock, a read/check in conn2 completes immediately!
+        # Lock-drop: conn1 holds the same row locks and writes but NOT the advisory lock -> conn2 must not wait.
+        # So the waiting asserted above comes from the advisory lock.
         c1 = self.psycopg.connect(self.pg_dsn, autocommit=False)
         c2 = self.psycopg.connect(self.pg_dsn, autocommit=False)
         try:
             with c1.cursor() as cur1:
                 cur1.execute(timeout_sql)
-                cur1.execute("SELECT 1")
-            t0 = time.monotonic()
+                if row_lock_sql:
+                    _pg_exec_dollar_sql(cur1, row_lock_sql, row_lock_params)
+                if write_sql:
+                    _pg_exec_dollar_sql(cur1, write_sql, write_params)
             with c2.cursor() as cur2:
-                cur2.execute("SET LOCAL lock_timeout = '2s'")
-                cur2.execute("SELECT 1")
-            elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 0.15, f"{label} lock-drop RED: unguarded conn2 unexpectedly blocked")
+                cur2.execute("SET LOCAL lock_timeout = '1s'")
+                _pg_exec_dollar_sql(cur2, lock_b_sql, lock_b_params)
         finally:
             c1.rollback()
             c2.rollback()
@@ -1714,6 +1765,112 @@ class TestP1LearningB5ParityLive(unittest.TestCase):
             row_lock_sql=sme_locks["STRATEGY_MARGINAL_EDGE_GUARD_LOCK_OBS_SHARE_PG_SQL"],
             row_lock_params=("ev-1", "2026-12-10"),
         )
+
+    def _allocator_publish_race(self, *, start_takes_lock: bool) -> tuple[bool, list[tuple[int, float]], dict[str, str]]:
+        """Connection A publishes run-A; connection B starts run-B after A's first publish statement."""
+        day, source = "2026-12-21", "backfill_v1"
+        bf = LOCKS["allocator_ev_feature_snapshot_backfill.py"]
+        start, staging = "learning:write:1472e0127f82afec", "learning:write:eb5bdc06dba857e0"
+        publish, delete_stale = "learning:write:1b88f7bde9ba7299", "learning:write:23dfaacc2cce2227"
+        ready, delete_staging = "learning:write:cd0d4523fbbf3a72", "learning:write:87c2d6fa01483d95"
+
+        def run(cur: Any, key: str, params: Sequence[Any]) -> None:
+            _pg_exec_dollar_sql(cur, CATALOG_BY_KEY[key].pg_sql, params)
+
+        def stage(cur: Any, run_id: str, stock_id: int, score: float) -> None:
+            run(cur, staging, [run_id, day, stock_id, str(stock_id), "{}", score, "{}", "{}", "{}", 0.01, "TWSE", "REFERENCE", source, "l4-v1", None, "strict", day, "g", "c", "native", "s", "t", run_id])
+
+        with self.pg_conn.cursor() as cur:
+            for table in ("allocator_ev_feature_snapshots", "allocator_ev_feature_snapshot_staging", "allocator_ev_snapshot_runs"):
+                cur.execute(f"DELETE FROM learning.{table} WHERE snapshot_date = %s", (day,))
+            # Published before: stocks 101 and 102. Run A now publishes only 101, so 102 has to be deleted.
+            run(cur, start, ["run-0", day, source, "strict", 2, 2, 0, 0])
+            stage(cur, "run-0", 101, 1.0)
+            stage(cur, "run-0", 102, 1.0)
+            run(cur, publish, ["run-0", day, source])
+            run(cur, ready, [2, 2, "run-0", day, source])
+            run(cur, delete_staging, ["run-0"])
+            run(cur, start, ["run-A", day, source, "strict", 1, 1, 0, 0])
+            stage(cur, "run-A", 101, 9.0)
+            cur.execute("UPDATE learning.allocator_ev_snapshot_runs SET created_at = '2026-12-21 00:00:00' WHERE run_id = 'run-0'")
+            cur.execute("UPDATE learning.allocator_ev_snapshot_runs SET created_at = '2026-12-21 01:00:00' WHERE run_id = 'run-A'")
+        self.pg_conn.commit()
+
+        a = self.psycopg.connect(self.pg_dsn, autocommit=False)
+        b = self.psycopg.connect(self.pg_dsn, autocommit=False)
+        errors: list[BaseException] = []
+        try:
+            cur_a = a.cursor()
+            cur_a.execute(bf["ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL"])
+            _pg_exec_dollar_sql(cur_a, bf["ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL"], [day, source])
+            _pg_exec_dollar_sql(cur_a, bf["ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_RUNS_PG_SQL"], [day, source])
+            _pg_exec_dollar_sql(cur_a, bf["ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_SNAPSHOTS_PG_SQL"], [day, source])
+            _pg_exec_dollar_sql(cur_a, bf["ALLOCATOR_EV_SNAPSHOT_ROW_LOCK_STAGING_PG_SQL"], ["run-A"])
+            run(cur_a, publish, ["run-A", day, source])
+
+            def start_run_b() -> None:
+                try:
+                    cur_b = b.cursor()
+                    cur_b.execute(bf["ALLOCATOR_EV_SNAPSHOT_LOCK_TIMEOUT_PG_SQL"])
+                    if start_takes_lock:
+                        _pg_exec_dollar_sql(cur_b, bf["ALLOCATOR_EV_SNAPSHOT_ADVISORY_LOCK_PG_SQL"], [day, source])
+                    run(cur_b, start, ["run-B", day, source, "strict", 1, 1, 0, 0])
+                    b.commit()
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            thread = threading.Thread(target=start_run_b, daemon=True)
+            thread.start()
+            thread.join(timeout=0.5)
+            blocked = thread.is_alive()
+            run(cur_a, delete_stale, [day, source, "run-A", "run-A", day, source, "run-A"])
+            run(cur_a, ready, [1, 1, "run-A", day, source])
+            run(cur_a, delete_staging, ["run-A"])
+            a.commit()
+            thread.join(timeout=6.0)
+            self.assertEqual(errors, [])
+        finally:
+            a.close()
+            b.close()
+        snapshots = _fetch_cols_rows_pg(self.pg_conn, "SELECT stock_id, score FROM learning.allocator_ev_feature_snapshots WHERE snapshot_date = $1 ORDER BY stock_id", [day])[1]
+        statuses = dict(_fetch_cols_rows_pg(self.pg_conn, "SELECT run_id, status FROM learning.allocator_ev_snapshot_runs WHERE snapshot_date = $1", [day])[1])
+        self.pg_conn.rollback()
+        return blocked, snapshots, statuses
+
+    def test_05b_allocator_run_start_waits_for_publish(self) -> None:
+        """Run start adds a row that publish reads, so it takes the publish lock (D1 runs publish as one batch)."""
+        blocked, snapshots, statuses = self._allocator_publish_race(start_takes_lock=True)
+        self.assertTrue(blocked)
+        self.assertEqual(snapshots, [(101, 9.0)])
+        self.assertEqual(statuses, {"run-0": "ready", "run-A": "ready", "run-B": "writing"})
+        # RED without the lock: run-A's row is written, the stale row stays, and run-A never becomes ready.
+        blocked, snapshots, statuses = self._allocator_publish_race(start_takes_lock=False)
+        self.assertFalse(blocked)
+        self.assertEqual(snapshots, [(101, 9.0), (102, 1.0)])
+        self.assertEqual(statuses["run-A"], "writing")
+
+    def test_05c_watermark_queries_stop_at_the_newest_row(self) -> None:
+        """The D1 watermark walks prediction_date backwards; PG must not read or parse every ensemble row."""
+        with self.pg_conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO learning.predictions (id, stock_id, model_name, prediction_date, generated_at, forecast_data)
+                SELECT 9000000 + d * 100 + s, 7000 + s, 'ensemble', to_char(DATE '2025-01-01' + d, 'YYYY-MM-DD'),
+                       to_char(DATE '2025-01-01' + d, 'YYYY-MM-DD') || ' 09:00:00',
+                       '{"ensemble_v2":{"signal_policy":{"buy_coverage":0.8}}}'
+                  FROM generate_series(1, 200) d, generate_series(1, 50) s
+            """)
+            cur.execute("ANALYZE learning.predictions")
+            for key in ("learning:read:4fc722c6f188ad4a", "learning:read:c29710ce153ea626"):
+                cur.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + CATALOG_BY_KEY[key].pg_sql.replace("$1", "'2025-06-30'"))
+                plan = cur.fetchone()[0][0]["Plan"]
+                stack, rows_read = [plan], 0
+                while stack:
+                    node = stack.pop()
+                    stack.extend(node.get("Plans", []))
+                    if node.get("Relation Name") == "predictions":
+                        rows_read += node["Actual Rows"] * node["Actual Loops"] + node.get("Rows Removed by Filter", 0)
+                self.assertLessEqual(rows_read, 60, f"{key} reads {rows_read} prediction rows: {plan}")
+        self.pg_conn.rollback()
 
     def test_06_live_pg16_runtime_ddl_and_pragma_verifiers(self) -> None:
         # 1. Real Python `list_workbench_registry_columns_pg`
@@ -1849,11 +2006,11 @@ async function queryPg<T = Record<string, unknown>>(sql: string, params: unknown
                 _pg_exec_dollar_sql(cur, item_pcr.pg_sql, stale_params)
         self.pg_conn.rollback()
 
-    def test_99_all_161_statements_and_11_variants_executed_and_sha_locked(self) -> None:
+    def test_99_all_161_statements_and_13_variants_executed_and_sha_locked(self) -> None:
         expected_all = set(CATALOG_BY_KEY.keys())
         missing = sorted(expected_all - self.executed_keys)
         self.assertEqual(missing, [], f"Live parity missed {len(missing)} statements/variants: {missing[:10]}")
-        self.assertEqual(len(self.executed_keys), 172)
+        self.assertEqual(len(self.executed_keys), 174)
 
         live_entries = build_b5_sha_lock_entries(REPO_ROOT)
         if os.environ.get("CLOUDSQL_WRITE_SHA_LOCK", "").strip() == "1":

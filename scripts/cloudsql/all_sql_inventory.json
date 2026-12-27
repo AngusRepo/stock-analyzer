@@ -8637,8 +8637,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Changes the status that the publish statements read when they pick the latest run of (snapshot_date, snapshot_source); takes the same advisory lock as publish."
     },
     {
       "statement_key": "learning:write:1472e0127f82afec",
@@ -8659,8 +8659,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_snapshot_publish:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Adds the run row that the publish statements read when they pick the latest run of (snapshot_date, snapshot_source). FOR UPDATE in publish cannot lock a row that is not inserted yet, so run start takes the same advisory lock."
     },
     {
       "statement_key": "learning:write:eb5bdc06dba857e0",
@@ -21358,8 +21358,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+      "lock_rationale": "Changes the registry row that the evidence CAS INSERT reads; same learning:parameter_candidate:<candidate_id> lock as recordParameterCandidateEvidence."
     },
     {
       "statement_key": "learning:write:4373e4ff5dcd64a0",
@@ -21447,8 +21447,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+      "lock_rationale": "Changes the registry row that the evidence CAS INSERT reads; same learning:parameter_candidate:<candidate_id> lock as recordParameterCandidateEvidence."
     },
     {
       "statement_key": "learning:read:1d855d2a8df999b8",
@@ -21491,8 +21491,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
+      "lock_rationale": "Writes the registry row that the evidence CAS INSERT reads; same learning:parameter_candidate:<candidate_id> lock as recordParameterCandidateEvidence."
     },
     {
       "statement_key": "learning:read:019d7f6af1c443b8",
@@ -26575,7 +26575,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
-      "lock_rationale": "Cross-batch shared writer clearing summary_version on strategy_label_matrix_runs_v4 before cell mutations; serialized per producer_run_id under shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock."
+      "lock_rationale": "Cross-batch shared writer clearing summary_version on strategy_label_matrix_runs_v4 before cell mutations; serialized per producer_run_id under shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock. strategyLearning.ts (954-b2, PR #930) calls this statement too, so that transaction takes this lock; its own cell UPDATE does not."
     },
     {
       "statement_key": "learning:write:736b9ce1e6dcab4b",
@@ -26598,7 +26598,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
-      "lock_rationale": "Cross-batch shared writer on strategy_label_matrix_runs_v4 aggregating strategy_label_matrix_v4; serialized per producer_run_id with selectionReferenceEvidence.ts (954-b3, PR #937), selectionReferenceRepair.ts (954-b4), and strategyLearningCutoverContinuity.ts (954-b6) via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock + FOR SHARE matrix lock."
+      "lock_rationale": "Cross-batch shared writer on strategy_label_matrix_runs_v4 aggregating strategy_label_matrix_v4; serialized per producer_run_id with selectionReferenceEvidence.ts (954-b3, PR #937), selectionReferenceRepair.ts (954-b4), and strategyLearningCutoverContinuity.ts (954-b6) via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock + FOR SHARE matrix lock. strategyLearning.ts (954-b2, PR #930) calls this statement too, so that transaction takes this lock; its own cell UPDATE does not."
     },
     {
       "statement_key": "learning:read:3752a079933103d8",
@@ -28782,8 +28782,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_metric_snapshot_v2:' || $1::text || ':' || $2::text || ':' || $3::text || ':' || $4::text, 0))",
+      "lock_rationale": "Writes the receipt that the snapshot row INSERT checks with EXISTS; same (date, definition, mode, scope) lock, same transaction."
     },
     {
       "statement_key": "learning:write:8e51704bc531ac54",
@@ -61693,7 +61693,7 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))",
-      "lock_rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard."
+      "lock_rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard. Runs inside the promotion cutover transaction, so this ops lock is taken before learning:nav_adoption (SPEC #4: ops, paper, learning)."
     },
     {
       "statement_key": "ops:read:d194a3672406ffcb",

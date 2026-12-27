@@ -1851,8 +1851,9 @@ export const HALTED_HOLDINGS_ANY_SESSION_CLOSE_PG_SQL = `
 
 /**
  * PG-native equivalent of `hasMarketSessionCloseWritten` `core.stocks` sample query
- * (`listing_market` + `market` are always present on PG `core.stocks`; `in_current_universe`
- * was a legacy pre-cutover fallback column absent from prod `worker/domain-schemas/core.sql`).
+ * (`listing_market` + `market` are always present on PG `core.stocks`). It also stands in for the first
+ * `in_current_universe = 1` query: that column is absent from prod `worker/domain-schemas/core.sql`, so on
+ * D1 that query always fails with `no such column` and the loop falls through to this one.
  */
 export const HALTED_HOLDINGS_MARKET_CLOSE_SAMPLE_CORE_PG_SQL = `
   SELECT id

@@ -8,7 +8,9 @@ via `--live-scan`) across ALL Cloud SQL domains (`learning`, `market`, `core`, `
      (zero orphan files, zero duplicate batch ownership).
   2. Verified PG-native coverage on the current branch — auto-discovered from:
        - `inventory_all_sql.json` `pg_native_status in ('migrated_verified', 'offline_tool_exempt')`
-       - ALL `scripts/cloudsql/*_sql_catalog.py` modules (`load_all_*` + `EXEMPT_NON_D1_LOCAL_SQLITE_STATEMENTS`)
+       - ALL `scripts/cloudsql/*_sql_catalog.py` modules (`load_*dual_sql` / `load_*sql_pairs` records keyed by
+         `inventory_key` or `statement_key`, plus their exempt lists); a catalog with no key fails the check
+       - `batches.json` entries' `non_pg_statements: {statement_key: reason}` (D1-only or retired statements)
        - `batches.json` entries marked `non_pg_rationale == 'exempt_non_d1_local_sqlite'`
          (verified statically via Python AST: zero D1/PG imports, zero `_PG_SQL` symbols, uses `sqlite3`).
   3. Monotonic known-incomplete allowlist (`scripts/cloudsql/batch_inventory_known_incomplete.json`):
@@ -47,6 +49,10 @@ import inventory_all_sql as inv  # noqa: E402
 
 INCOMPLETE_SCHEMA_VERSION = "stockvision-cloudsql-batch-coverage-incomplete-v1"
 REQUIRED_ZERO_BY = "2027-01-08"
+# Ceiling fixed when the ratchet landed. The allowlist file carries its own (lower) caps, but those sit next
+# to the list and could be raised in the same edit; lower these too when shrinking.
+CEILING_INCOMPLETE_STATEMENTS = 3265
+CEILING_INCOMPLETE_BATCHES = 30
 ALL_TRACKED_DOMAINS = (
     "learning",
     "market",
@@ -187,8 +193,29 @@ def verify_local_sqlite_exempt_file(repo_root: Path, rel_path: str) -> list[str]
     return errors
 
 
+_STATEMENT_KEY_RE = re.compile(r"^[a-z_]+:(?:read|write):[0-9a-f]{16}")
+_PAIR_LOADER_RE = re.compile(r"^load_\w*(?:dual_sql|sql_pairs)$")
+_NON_PG_LOADER_RE = re.compile(r"^load_\w*(?:exempt_sql|non_pg_sql)$")
+_EXEMPT_ATTR_RE = re.compile(r"^(?:\w*EXEMPT\w*_STATEMENTS|LOCAL_SQLITE_EXEMPT_KEYS)$")
+_EXEMPT_STATUSES = frozenset({"legacy_d1_only_exempt", "exempt_non_d1_local_sqlite"})
+
+
+def _record_statement_key(record: Any) -> str | None:
+    """Inventory key of a catalog record. Batches name it `inventory_key` or `statement_key`,
+    and append `::variant` / `:table` / `#n` when one statement has several PG forms."""
+    for attr in ("inventory_key", "statement_key"):
+        m = _STATEMENT_KEY_RE.match(str(getattr(record, attr, "") or ""))
+        if m:
+            return m.group(0)
+    return None
+
+
 def discover_catalog_covered_keys(repo_root: Path) -> tuple[set[str], set[str], list[str]]:
-    """Auto-discover verified inventory keys and local-SQLite exempt keys across `scripts/cloudsql/*_sql_catalog.py`."""
+    """Auto-discover verified inventory keys and exempt keys across `scripts/cloudsql/*_sql_catalog.py`.
+
+    Fails closed: a catalog that yields no key at all raises, because its batch would otherwise stay
+    "known incomplete" forever without anyone noticing.
+    """
     cs_dir = repo_root / "scripts" / "cloudsql"
     covered_keys: set[str] = set()
     exempt_keys: set[str] = set()
@@ -212,27 +239,33 @@ def discover_catalog_covered_keys(repo_root: Path) -> tuple[set[str], set[str], 
         spec.loader.exec_module(mod)
         loaded_catalogs.append(cat_path.name)
 
-        # Collect explicit exempt local-SQLite statement keys if exported
-        exempt_dict = getattr(mod, "EXEMPT_NON_D1_LOCAL_SQLITE_STATEMENTS", None)
-        if isinstance(exempt_dict, dict):
-            exempt_keys.update(str(k) for k in exempt_dict.keys())
-
-        # Call any `load_all_*` function returning a dict/list of pair objects with `inventory_key`
-        for attr_name in sorted(dir(mod)):
-            if not attr_name.startswith("load_all_"):
+        found: set[str] = set()
+        for attr_name in sorted(vars(mod)):
+            value = getattr(mod, attr_name)
+            if _EXEMPT_ATTR_RE.match(attr_name) and isinstance(value, (dict, set, frozenset)):
+                exempt_keys.update(str(k) for k in value)
                 continue
-            fn = getattr(mod, attr_name)
-            if not callable(fn):
+            is_pair_loader = bool(_PAIR_LOADER_RE.match(attr_name))
+            if not (is_pair_loader or _NON_PG_LOADER_RE.match(attr_name)):
                 continue
-            try:
-                res = fn(repo_root)
-            except TypeError:
-                res = fn()
-            items = res.values() if isinstance(res, dict) else res
-            for item in items:
-                inv_key = getattr(item, "inventory_key", None)
-                if isinstance(inv_key, str) and inv_key:
-                    covered_keys.add(inv_key)
+            if getattr(value, "__module__", None) != mod_name:
+                continue  # imported from another catalog, which is scanned on its own
+            res = value(repo_root)
+            for item in res.values() if isinstance(res, dict) else res:
+                key = _record_statement_key(item)
+                if key is None:
+                    continue
+                if is_pair_loader:
+                    if str(getattr(item, "d1_sql", "")).strip() and str(getattr(item, "pg_sql", "")).strip():
+                        found.add(key)
+                elif str(getattr(item, "reason", "")).strip() and (
+                    getattr(item, "exemption", None) or getattr(item, "status", None) in _EXEMPT_STATUSES
+                ):
+                    exempt_keys.add(key)
+        # The P0 pilot has no inventory keys: `inventory_all_sql.py` matches it by SQL text instead.
+        if not found and cat_path.name != "p0_pilot_sql_catalog.py":
+            raise RuntimeError(f"catalog_without_inventory_keys:{cat_path.name}")
+        covered_keys |= found
 
     return covered_keys, exempt_keys, loaded_catalogs
 
@@ -264,6 +297,18 @@ def _load_batches(batches_path: Path) -> tuple[dict[str, str], dict[str, dict[st
             file_to_batch[fpath] = batch_name
             file_meta[fpath] = dict(entry)
     return file_to_batch, file_meta, errors
+
+
+def _reasoned_non_pg_keys(file_meta: dict[str, dict[str, Any]], errors: list[str]) -> set[str]:
+    """Keys from `batches.json` entries' `non_pg_statements: {statement_key: reason}`."""
+    keys: set[str] = set()
+    for fpath, meta in sorted(file_meta.items()):
+        for key, reason in (meta.get("non_pg_statements") or {}).items():
+            if not isinstance(reason, str) or not reason.strip():
+                errors.append(f"non_pg_statement_without_reason:{fpath}:{key}")
+                continue
+            keys.add(key)
+    return keys
 
 
 def check_batch_inventory_coverage(
@@ -315,6 +360,10 @@ def check_batch_inventory_coverage(
             exempt_local_files.add(fpath)
             errors.extend(verify_local_sqlite_exempt_file(repo_root, fpath))
 
+    # Statements that stay D1-only or retire at cut-over: one written reason per statement (never per file,
+    # so a new statement in the same file still fails).
+    reasoned_keys = _reasoned_non_pg_keys(file_meta, errors)
+
     # 4. Load monotonic known-incomplete allowlist
     if not inc_path.is_file():
         return {"ok": False, "errors": [*errors, f"known_incomplete_missing:{inc_path}"]}
@@ -363,6 +412,11 @@ def check_batch_inventory_coverage(
     if len(allowed_key_to_batch) > max_stmts:
         errors.append(
             f"known_incomplete_monotonicity_violation:statements={len(allowed_key_to_batch)}>{max_stmts}"
+        )
+    if max_stmts > CEILING_INCOMPLETE_STATEMENTS or max_batches > CEILING_INCOMPLETE_BATCHES:
+        errors.append(
+            "known_incomplete_ceiling_violation:"
+            f"{max_stmts}/{max_batches}>{CEILING_INCOMPLETE_STATEMENTS}/{CEILING_INCOMPLETE_BATCHES}"
         )
     if len(inc_batches) > max_batches:
         errors.append(
@@ -413,6 +467,7 @@ def check_batch_inventory_coverage(
             or stmt_key in catalog_covered_keys
             or stmt_key in catalog_exempt_keys
             or rel_path in exempt_local_files
+            or stmt_key in reasoned_keys
         )
         if is_covered:
             by_domain_stats[dom]["covered"] += 1
@@ -519,6 +574,7 @@ def shrink_known_incomplete_allowlist(
     exempt_local_files = {
         f for f, m in file_meta.items() if m.get("non_pg_rationale") == "exempt_non_d1_local_sqlite"
     }
+    reasoned_keys = _reasoned_non_pg_keys(file_meta, [])
 
     removed_count = 0
     new_batches: dict[str, Any] = {}
@@ -534,6 +590,7 @@ def shrink_known_incomplete_allowlist(
                 or k in catalog_covered
                 or k in catalog_exempt
                 or st["file"] in exempt_local_files
+                or k in reasoned_keys
             )
             if is_covered:
                 removed_count += 1

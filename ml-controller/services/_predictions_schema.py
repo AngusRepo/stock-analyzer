@@ -122,3 +122,33 @@ class TradeSimulationResult:
     trade_pnl_r: float
     max_favorable: float
     max_adverse: float
+
+
+# ── Shared PG-native lock constants for `learning.predictions` writes (Card #955 Item D) ──
+# Aligned byte-for-byte with:
+#   - worker/src/lib/retentionExactRows.ts (PR #927)
+#   - worker/src/lib/retentionPredictionColdStats.ts (PR #937)
+#   - ml-controller/services/learning_write_outbox.py (PR #946)
+#   - ml-controller/services/recommendation_service.py (PR #952) — sends `INSERT_PREDICTIONS_SQL`
+#   - ml-controller/services/verify_service.py (PR #951 + Card #955 Item D) — sends `UPDATE_VERIFY_SQL`
+# Purely additive Phase 1 constants (zero runtime D1 behavior change).
+
+PREDICTIONS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+PREDICTIONS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
+)
+
+
+def build_predictions_row_lock_pg_sql(id_count: int) -> str:
+    """Standalone ascending `id` FOR UPDATE row lock for `learning.predictions` batches."""
+    if not isinstance(id_count, int) or isinstance(id_count, bool) or id_count < 1:
+        raise ValueError(f"predictions_invalid_id_count:{id_count}")
+    placeholders = ", ".join(f"${i}" for i in range(1, id_count + 1))
+    return (
+        "SELECT id\n"
+        "  FROM learning.predictions\n"
+        f" WHERE id IN ({placeholders})\n"
+        " ORDER BY id ASC\n"
+        "   FOR UPDATE"
+    )

@@ -1099,6 +1099,7 @@ def run_verify_pipeline(lookback_days: int = 5, limit: int = 200) -> dict:
 #     - ml-controller/services/learning_write_outbox.py (PR #946): `_replay_predictions`
 #     - ml-controller/services/recommendation_service.py (PR #952): `prune_predictions_outside_universe`, `write_predictions_to_d1`
 #     - ml-controller/services/verify_service.py (PR #951 + Card #955 Item D): `clear_verification_labels`, `write_verified_predictions`
+#       (the latter sends `UPDATE_VERIFY_SQL` from ml-controller/services/_predictions_schema.py, which has its own lock rule)
 #   Disjoint writer (proven in 2-conn PG16 test):
 #     - worker/src/routes/other.ts (PR #929): `OTHER_ML_INSERT_MANUAL_PREDICTION_PG_SQL` is an
 #       append-only INSERT with surrogate `id`, `model_name='Ensemble'`, `prediction_date=NULL`,

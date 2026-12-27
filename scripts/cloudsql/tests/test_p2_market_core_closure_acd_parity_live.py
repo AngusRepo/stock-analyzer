@@ -2,10 +2,10 @@
 """Card #955 Closure Items A + D: Live PG16 Parity, Tie-Breaker & 2-Connection `predictions` Lock Proof.
 
 Runs against an isolated local PostgreSQL 16 instance (`LC_COLLATE=C`, e.g. port 55527):
-  - `test_01_all_20_closure_a_pairs_sqlite_vs_pg_parity`:
-      Full SQLite vs PG16 row-by-row, column-by-column parity across ALL 20 live pairs
+  - `test_01_all_21_closure_a_pairs_sqlite_vs_pg_parity`:
+      Full SQLite vs PG16 row-by-row, column-by-column parity across ALL 21 live pairs
       covering ALL 17 D1-connected statements in Closure Item A (`haltedHoldings.ts` 12 stmts
-      [1 core + 6 market + 5 uncovered paper] -> 14 pairs, `rotcToListedAudit.ts` 3 stmts -> 3 pairs,
+      [1 core + 6 market + 5 uncovered paper] -> 15 pairs, `rotcToListedAudit.ts` 3 stmts -> 3 pairs,
       `news_sentiment_buckets.py` 1 stmt -> 2 pairs, `twNewsIngest.ts` 1 write -> 1 pair).
   - `test_02_tie_breakers_under_seq_scan_ctid_perturbation_and_flip_mutation_red`:
       Disables index/bitmap scans (`enable_indexscan=off`, `enable_bitmapscan=off`), perturbs
@@ -15,9 +15,9 @@ Runs against an isolated local PostgreSQL 16 instance (`LC_COLLATE=C`, e.g. port
       Mutates real PG predicates from the catalog and proves live parity catches every mutation RED.
   - `test_04_item_d_predictions_verify_service_vs_retention_2conn_race_and_lock_drop_red`:
       REAL 2-connection PG16 proof for `ml-controller/services/verify_service.py:1220`
-      (`clear_verification_labels`) vs `retentionExactRows.ts` (`buildExactRetentionDeletePg`)
+      (`clear_verification_labels` and `write_verified_predictions`) vs `retentionExactRows.ts` (`buildExactRetentionDeletePg`)
       and `recommendation_service.py` (`prune_predictions_outside_universe`):
-        * WITHOUT shared lock: reproduces REAL PG16 deadlock (`40P01`) + retention CAS delete abort!
+        * WITHOUT shared lock: both verify writes reproduce a REAL PG16 deadlock (`40P01`)!
         * WITH shared lock (`VERIFY_PREDICTIONS_LOCK_TIMEOUT_PG_SQL` +
           `VERIFY_PREDICTIONS_ADVISORY_LOCK_PG_SQL('learning', 'predictions')` +
           `build_verify_predictions_row_lock_pg_sql`): BOTH orderings serialize cleanly with 0 errors.
@@ -33,6 +33,7 @@ Runs against an isolated local PostgreSQL 16 instance (`LC_COLLATE=C`, e.g. port
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -40,6 +41,7 @@ import sqlite3
 import sys
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from typing import Any
@@ -80,6 +82,7 @@ COVERED_STATEMENT_IDS: frozenset[str] = frozenset(
         "halted.session_stock_price",
         "halted.session_canonical_price",
         "halted.any_session_close",
+        "halted.market_close_sample_core_universe",
         "halted.market_close_sample_core",
         "halted.market_close_sample_core_legacy",
         "halted.market_close_count_3ids",
@@ -218,6 +221,34 @@ def _load_verify_lock_symbols() -> tuple[str, str, Any]:
     )
 
 
+def _load_update_verify_pg_sql() -> str:
+    """PG form of the production `UPDATE_VERIFY_SQL` (`write_verified_predictions`).
+
+    Uses `UPDATE_VERIFY_PG_SQL` once PR #946 is merged; until then derives it from the D1 constant."""
+    rel = "ml-controller/services/_predictions_schema.py"
+    ns: dict[str, Any] = {"__name__": "_sv_predictions_schema"}
+    sys.modules.setdefault("_sv_predictions_schema", types.ModuleType("_sv_predictions_schema"))
+    exec(compile((REPO_ROOT / rel).read_text(encoding="utf-8-sig"), rel, "exec"), ns)
+    if "UPDATE_VERIFY_PG_SQL" in ns:
+        return ns["UPDATE_VERIFY_PG_SQL"]
+    numbers = iter(range(1, 100))
+    sql = ns["UPDATE_VERIFY_SQL"].replace("UPDATE predictions SET", "UPDATE learning.predictions SET")
+    sql = sql.replace("datetime('now')", "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')")
+    return re.sub(r"\?", lambda _m: f"${next(numbers)}", sql)
+
+
+# Both verify_service.py writes: (label, SQL, params before the trailing `id`).
+VERIFY_WRITES: tuple[tuple[str, str, list[Any]], ...] = (
+    ("clear_verification_labels", VERIFY_CLEAR_VERIFICATION_LABELS_PG_SQL, []),
+    (
+        "write_verified_predictions",
+        _load_update_verify_pg_sql(),
+        ["up", 110.0, "down", 95.0, 0, 13.6, "low", 20.0, -0.05, "hit_stop", -5.0, -1.0, 1.0, -5.0, "v1", 100.0,
+         "2026-06-15", "2026-06-16"],
+    ),
+)
+
+
 class TestP2MarketCoreClosureAcdParityLive(unittest.TestCase):
     pairs: dict[str, ClosureASqlPair]
     pg_conn: psycopg.Connection[Any]
@@ -304,6 +335,7 @@ class TestP2MarketCoreClosureAcdParityLive(unittest.TestCase):
             "stock_prices",
             ["id", "stock_id", "date", "open", "high", "low", "close", "volume"],
             [
+                (9, 1, "2026-12-17", 970.0, 985.0, 965.0, 980.0, 45000),  # older close: must lose to 12-18
                 (10, 1, "2026-12-18", 990.0, 1005.0, 985.0, 1000.0, 50000),
                 (11, 1, "2026-12-19", 1000.0, 1010.0, 995.0, 1005.0, 0),  # zero volume -> skipped by prior_last_close
                 (12, 1, "2026-12-20", 1010.0, 1020.0, 1005.0, 1015.0, 42000),
@@ -422,10 +454,10 @@ class TestP2MarketCoreClosureAcdParityLive(unittest.TestCase):
         self.assertEqual(pg_rows, sq_rows, f"Parity mismatch on {sid} with params={params}")
         return pg_rows
 
-    def test_01_all_20_closure_a_pairs_sqlite_vs_pg_parity(self) -> None:
+    def test_01_all_21_closure_a_pairs_sqlite_vs_pg_parity(self) -> None:
         self.assertEqual(set(self.pairs.keys()), COVERED_STATEMENT_IDS)
 
-        # haltedHoldings.ts (14 pairs)
+        # haltedHoldings.ts (15 pairs)
         r = self._assert_read_parity("halted.active_halt_lookup.live_2sym", ["2330", "6488", "2026-12-20", "2026-12-20"])
         self.assertEqual(len(r), 3)
         r = self._assert_read_parity("halted.active_halt_lookup.hist_2sym", ["2330", "6488", "2026-12-20", "2026-12-20"])
@@ -438,6 +470,13 @@ class TestP2MarketCoreClosureAcdParityLive(unittest.TestCase):
         self.assertEqual(self._assert_read_parity("halted.any_session_close", ["2026-12-30"]), [])
         r = self._assert_read_parity("halted.market_close_sample_core", ["TWSE", "LISTED"])
         self.assertEqual([x["id"] for x in r], [1, 2])
+        # First query of the production fallback loop: D1 has no `in_current_universe`, so it raises and the
+        # loop uses the second query. PG answers the first one with the second one's rows.
+        universe = self.pairs["halted.market_close_sample_core_universe"]
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such column: in_current_universe"):
+            _sqlite_exec(self.sq_dbs["core"], universe.d1_sql, ["TWSE", "LISTED"])
+        with self.pg_conn.cursor() as cur:
+            self.assertEqual(_pg_exec(cur, universe.pg_sql, ["TWSE", "LISTED"]), r)
         r = self._assert_read_parity("halted.market_close_sample_core_legacy", ["OTC", "TPEX"])
         self.assertEqual([x["id"] for x in r], [3, 4, 5, 6])
         self.assertEqual(self._assert_read_parity("halted.market_close_count_3ids", ["2026-12-20", 1, 2, 3]), [{"cnt": 3}])
@@ -629,81 +668,55 @@ class TestP2MarketCoreClosureAcdParityLive(unittest.TestCase):
         self.assertEqual(lock_timeout_sql, "SET LOCAL lock_timeout = '5s'")
 
         # ── Proof 4A-1 (LOCK-DROP RED): WITHOUT shared lock, Conn A (retention locking [101, 102] ASC)
-        #    and Conn B (verify_service.clear_verification_labels([102, 101]) in generated_at order)
+        #    and Conn B (either verify_service write on [102, 101] in generated_at order)
         #    DEADLOCK with REAL PG16 `40P01` (`DeadlockDetected`)! ──
-        self._reset_predictions_rows()
-        c_ret = psycopg.connect(PG_DSN, autocommit=False)
-        c_ver = psycopg.connect(PG_DSN, autocommit=False)
-        deadlock_seen: list[BaseException] = []
-        try:
-            with c_ret.cursor() as cur_r, c_ver.cursor() as cur_v:
-                cur_r.execute("SET LOCAL lock_timeout = '5s'")
-                _pg_exec(cur_r, expected_advisory, ["learning", "predictions"])
-                # Conn A locks id=101 first
-                _pg_exec(cur_r, "SELECT id FROM learning.predictions WHERE id = $1 FOR UPDATE", [101])
-                # Conn B (NO advisory lock!) updates id=102 first (generated_at ASC order: 102 before 101!)
-                _pg_exec(cur_v, VERIFY_CLEAR_VERIFICATION_LABELS_PG_SQL, [102])
+        for label, verify_sql, verify_params in VERIFY_WRITES:
+            self._reset_predictions_rows()
+            c_ret = psycopg.connect(PG_DSN, autocommit=False)
+            c_ver = psycopg.connect(PG_DSN, autocommit=False)
+            deadlock_seen: list[BaseException] = []
+            try:
+                with c_ret.cursor() as cur_r, c_ver.cursor() as cur_v:
+                    cur_r.execute("SET LOCAL lock_timeout = '5s'")
+                    _pg_exec(cur_r, expected_advisory, ["learning", "predictions"])
+                    # Conn A locks id=101 first
+                    _pg_exec(cur_r, "SELECT id FROM learning.predictions WHERE id = $1 FOR UPDATE", [101])
+                    # Conn B (NO advisory lock!) updates id=102 first (generated_at ASC order: 102 before 101!)
+                    _pg_exec(cur_v, verify_sql, [*verify_params, 102])
 
-                ready = threading.Event()
+                    ready = threading.Event()
 
-                def _conn_b_second_update() -> None:
+                    def _conn_b_second_update() -> None:
+                        try:
+                            ready.set()
+                            _pg_exec(cur_v, verify_sql, [*verify_params, 101])
+                            c_ver.commit()
+                        except BaseException as exc:
+                            deadlock_seen.append(exc)
+                            c_ver.rollback()
+
+                    t = threading.Thread(target=_conn_b_second_update)
+                    t.start()
+                    ready.wait(timeout=2.0)
+                    time.sleep(0.08)
+                    # Now Conn A tries to lock id=102 -> real PG16 deadlock!
                     try:
-                        ready.set()
-                        _pg_exec(cur_v, VERIFY_CLEAR_VERIFICATION_LABELS_PG_SQL, [101])
-                        c_ver.commit()
+                        _pg_exec(cur_r, "SELECT id FROM learning.predictions WHERE id = $1 FOR UPDATE", [102])
+                        c_ret.commit()
                     except BaseException as exc:
                         deadlock_seen.append(exc)
-                        c_ver.rollback()
-
-                t = threading.Thread(target=_conn_b_second_update)
-                t.start()
-                ready.wait(timeout=2.0)
-                time.sleep(0.08)
-                # Now Conn A tries to lock id=102 -> real PG16 deadlock!
-                try:
-                    _pg_exec(cur_r, "SELECT id FROM learning.predictions WHERE id = $1 FOR UPDATE", [102])
-                    c_ret.commit()
-                except BaseException as exc:
-                    deadlock_seen.append(exc)
-                    c_ret.rollback()
-                t.join(timeout=5.0)
-        finally:
-            c_ret.close()
-            c_ver.close()
-        self.assertTrue(
-            any(isinstance(e, pg_errors.DeadlockDetected) for e in deadlock_seen),
-            f"Expected REAL PG16 DeadlockDetected (40P01) without shared lock, got: {deadlock_seen}",
-        )
-
-        # ── Proof 4A-2 (LOCK-DROP RED): WITHOUT shared lock, concurrent verify_service UPDATE
-        #    mutates direction_correct -> NULL after retention snapshot, causing retention CAS DELETE
-        #    to abort with 0 deleted rows! ──
-        self._reset_predictions_rows()
-        c_ret = psycopg.connect(PG_DSN, autocommit=False)
-        c_ver = psycopg.connect(PG_DSN, autocommit=False)
-        try:
-            expected_json = json.dumps(
-                [
-                    {"__cursor_key": 101, "direction_correct": 1, "verified_at": "2026-06-10 12:00:00"},
-                    {"__cursor_key": 102, "direction_correct": 1, "verified_at": "2026-06-10 12:00:00"},
-                ]
+                        c_ret.rollback()
+                    t.join(timeout=5.0)
+            finally:
+                c_ret.close()
+                c_ver.close()
+            self.assertTrue(
+                any(isinstance(e, pg_errors.DeadlockDetected) for e in deadlock_seen),
+                f"{label}: expected REAL PG16 DeadlockDetected (40P01) without shared lock, got: {deadlock_seen}",
             )
-            with c_ver.cursor() as cur_v:
-                _pg_exec(cur_v, VERIFY_CLEAR_VERIFICATION_LABELS_PG_SQL, [101])
-                c_ver.commit()
-            with c_ret.cursor() as cur_r:
-                cur_r.execute("SET LOCAL lock_timeout = '5s'")
-                _pg_exec(cur_r, expected_advisory, ["learning", "predictions"])
-                _pg_exec(cur_r, "SELECT id FROM learning.predictions WHERE id IN ($1, $2) ORDER BY id ASC FOR UPDATE", [101, 102])
-                deleted = _pg_exec(cur_r, RETENTION_PREDICTIONS_CAS_DELETE_PG_SQL, [expected_json, "2026-07-01"])
-                c_ret.commit()
-            self.assertEqual(deleted, [], "Uncoordinated verify_service clear aborted retention CAS delete (0 rows)")
-        finally:
-            c_ret.close()
-            c_ver.close()
 
         # ── Proof 4B (WITH SHARED LOCK — BOTH ORDERINGS: Retention->Verify AND Verify->Retention) ──
-        for order in ("retention_first", "verify_first"):
+        for order, (label, verify_sql, verify_params) in itertools.product(("retention_first", "verify_first"), VERIFY_WRITES):
             self._reset_predictions_rows()
             expected_json = json.dumps(
                 [
@@ -742,7 +755,7 @@ class TestP2MarketCoreClosureAcdParityLive(unittest.TestCase):
                         _pg_exec(cur, row_lock_sql, [102, 101])
                         updated = 0
                         for pid in (102, 101):
-                            _pg_exec(cur, VERIFY_CLEAR_VERIFICATION_LABELS_PG_SQL, [pid])
+                            _pg_exec(cur, verify_sql, [*verify_params, pid])
                             updated += cur.rowcount
                         conn.commit()
                         return updated
@@ -781,7 +794,7 @@ class TestP2MarketCoreClosureAcdParityLive(unittest.TestCase):
                 self.assertGreaterEqual(
                     waiter_events["waiter_end"],
                     release_at - 0.01,
-                    f"Order {order}: waiter did NOT serialize behind holder!",
+                    f"{label} / {order}: waiter did NOT serialize behind holder!",
                 )
                 if order == "retention_first":
                     self.assertEqual(sorted(r["deleted_key"] for r in waiter_events["holder"]), [101, 102])

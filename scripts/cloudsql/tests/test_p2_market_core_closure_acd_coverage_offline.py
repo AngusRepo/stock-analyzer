@@ -64,7 +64,7 @@ class TestP2MarketCoreClosureAcdCoverageOffline(unittest.TestCase):
         migrated_keys = {p.inventory_key for p in pairs.values()}
         exempt_keys = set(EXEMPT_NON_D1_LOCAL_SQLITE_STATEMENTS.keys())
 
-        self.assertEqual(len(pairs), 20)
+        self.assertEqual(len(pairs), 21)
         self.assertEqual(len(migrated_keys), 17)
         self.assertEqual(len(exempt_keys), 7)
         self.assertEqual(migrated_keys & exempt_keys, set(), "Overlap between migrated and exempt keys!")
@@ -132,6 +132,18 @@ class TestP2MarketCoreClosureAcdCoverageOffline(unittest.TestCase):
         for marker in ver_rule["code_lock_markers"]:
             self.assertIn(marker, ver_src, f"Missing lock marker {marker!r} in verify_service.py")
 
+        # `write_verified_predictions` sends UPDATE_VERIFY_SQL, whose text lives in _predictions_schema.py
+        schema_rules = [r for r in rules if r["file"] == "ml-controller/services/_predictions_schema.py"]
+        self.assertEqual(len(schema_rules), 2)
+        inv = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8-sig"))
+        for file, verb in (("verify_service.py", "UPDATE"), ("_predictions_schema.py", "UPDATE"), ("_predictions_schema.py", "INSERT INTO")):
+            locks_used = {
+                s["lock"]
+                for s in inv["statements"]
+                if s["file"] == f"ml-controller/services/{file}" and s["verb"] == verb and s["tables"] == ["predictions"]
+            }
+            self.assertEqual(locks_used, {ver_rule["lock"]}, f"{file} {verb} predictions must share the lock")
+
         # Item D: routes/other.ts INSERT INTO predictions registered single_row with empirical rationale
         oth_rules = [
             r
@@ -150,6 +162,62 @@ class TestP2MarketCoreClosureAcdCoverageOffline(unittest.TestCase):
             txt = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
             self.assertNotIn("pgNativeRouting", txt, f"Phase 1 non-wiring violated in {rel}")
             self.assertNotIn("pg_native_routing", txt, f"Phase 1 non-wiring violated in {rel}")
+
+    def test_08_d1_sql_is_exactly_what_production_sends(self) -> None:
+        """The cut-over registry looks PG SQL up by the full D1 text, whitespace and separators included."""
+        pairs = load_all_closure_a_sql_pairs(REPO_ROOT)
+        hh = "worker/src/lib/haltedHoldings.ts"
+        for sid, p in sorted(pairs.items()):
+            if p.file.endswith(".py") or "IN (?" in p.d1_sql:
+                continue
+            src = (REPO_ROOT / p.file).read_text(encoding="utf-8-sig")
+            self.assertIn(p.d1_sql, src, f"{sid}: catalog D1 text is not the production text")
+        for sid in ("live_2sym", "hist_2sym"):
+            self.assertTrue(pairs[f"halted.active_halt_lookup.{sid}"].d1_sql.startswith("\n    SELECT symbol"))
+        self.assertIn("AND stock_id IN (?,?)\n", pairs["rotc_audit.traded_symbols_2sym"].d1_sql)
+        self.assertIn("stock_id IN (?,?) AND", pairs["news_sentiment.group_scoped_2"].d1_sql)
+        # Every query of the production fallback loop has a PG version (a missing one aborts the loop on PG).
+        src = (REPO_ROOT / hh).read_text(encoding="utf-8-sig")
+        loop = re.search(r"const coreQueries = \[(.*?)\n  \]", src, re.DOTALL)
+        self.assertIsNotNone(loop)
+        sent = [q.replace("${MARKET_CLOSE_SAMPLE_LIMIT}", "60") for q in re.findall(r"`([^`]+)`", loop.group(1))]
+        core = {p.d1_sql for sid, p in pairs.items() if sid.startswith("halted.market_close_sample_core")}
+        self.assertEqual(core, set(sent))
+
+    def test_09_lock_test_opponents_match_production_once_merged(self) -> None:
+        """The 2-connection test carries copies of SQL that lives in unmerged PRs. As each PR merges, its
+        production text must equal the copy, otherwise the lock proof no longer covers production."""
+        copies = {
+            node.targets[0].id: node.value
+            for node in ast.parse(LIVE_TEST_PATH.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+        }
+
+        def copied(name: str) -> str:
+            value = copies[name]
+            if isinstance(value, ast.Call):  # """...""".strip()
+                value = value.func.value
+            return " ".join(ast.literal_eval(value).split())
+
+        for name, rel in (
+            ("VERIFY_CLEAR_VERIFICATION_LABELS_PG_SQL", "ml-controller/services/verify_service.py"),  # PR #951
+            ("OTHER_ML_INSERT_MANUAL_PREDICTION_PG_SQL", "worker/src/routes/other.ts"),  # PR #929
+        ):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+            if f"{name} = " in src:
+                self.assertIn(copied(name), " ".join(src.split()), f"{rel}:{name} differs from the lock test copy")
+
+        lock_expr = "hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0)"
+        for rel in (
+            "worker/src/lib/retentionExactRows.ts",  # PR #927
+            "worker/src/lib/retentionPredictionColdStats.ts",  # PR #937
+            "ml-controller/services/learning_write_outbox.py",  # PR #946
+            "ml-controller/services/recommendation_service.py",  # PR #952
+            "ml-controller/services/verify_service.py",
+        ):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+            if "retention_exact_delete:" in src:
+                self.assertIn(lock_expr, src, f"{rel} takes a different predictions lock")
 
     def test_07_screener_core_replay_ast_zero_remote_clients(self) -> None:
         p = REPO_ROOT / "ml-controller" / "services" / "screener_core_replay.py"

@@ -7450,8 +7450,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Card #955 Item D: INSERT_PREDICTIONS_SQL is sent by recommendation_service.write_predictions_to_d1 in the same batch as its DELETE, so it runs under the lock that batch already holds (PR #952)."
     },
     {
       "statement_key": "learning:write:9a270716a1b85271",
@@ -7472,8 +7472,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Card #955 Item D: UPDATE_VERIFY_SQL is sent by verify_service.write_verified_predictions in prediction_date/generated_at order (non-ascending id); same deadlock (40P01) as clear_verification_labels without the shared lock, so it takes the same lock sequence documented in ml-controller/services/verify_service.py."
     },
     {
       "statement_key": "learning:read:b3f0cc4b117b377a",
@@ -16011,7 +16011,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
-      "lock_rationale": "Card #955 Item D: clear_verification_labels (and write_verified_predictions) batch-updates learning.predictions rows by id in prediction_date/generated_at order (non-ascending id); empirically proven in 2-conn PG16 to deadlock (40P01) or abort retention CAS delete against retentionExactRows.ts without shared lock. Serialized with retentionExactRows.ts (PR #927), retentionPredictionColdStats.ts (PR #937), learning_write_outbox.py (PR #946), and recommendation_service.py (PR #952) via retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE under 5s lock_timeout."
+      "lock_rationale": "Card #955 Item D: clear_verification_labels batch-updates learning.predictions rows by id in prediction_date/generated_at order (non-ascending id); reproduced in 2-conn PG16 as a deadlock (40P01) against retentionExactRows.ts without the shared lock. Serialized with retentionExactRows.ts (PR #927), retentionPredictionColdStats.ts (PR #937), learning_write_outbox.py (PR #946), and recommendation_service.py (PR #952) via retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE under 5s lock_timeout."
     },
     {
       "statement_key": "learning:read:f59a7f4013546bed",

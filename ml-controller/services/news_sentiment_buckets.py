@@ -120,7 +120,9 @@ def sentiment_group_pg_sql(stock_count: int = 0) -> str:
       $(N+8): NEWS_BACKFILL_LIKE (case-insensitive SQLite LIKE -> PG ILIKE)
 
     NULL semantics match SQLite scalar `MAX(julianday(published_at), julianday(created_at))`
-    explicitly via `CASE WHEN ... IS NULL THEN NULL` (never PG `GREATEST`, which ignores NULL).
+    because the `<=` filters drop rows whose timestamps do not parse (never PG `GREATEST`, which
+    ignores NULL). `OFFSET 0` and `MATERIALIZED` keep each timestamp parsed once per row: the
+    sv_compat functions are plpgsql and PG re-runs them at every reference otherwise.
     """
     if not isinstance(stock_count, int) or isinstance(stock_count, bool) or stock_count < 0:
         raise ValueError(f"news_sentiment_invalid_stock_count:{stock_count}")
@@ -137,24 +139,26 @@ def sentiment_group_pg_sql(stock_count: int = 0) -> str:
     hi_tw = f"${7 + stock_count}"
     backfill_like = f"${8 + stock_count}"
     return (
-        "WITH scoped AS ("
-        "  SELECT stock_id, sentiment, "
-        "         sv_compat.sqlite_datetime("
-        "           CASE "
-        "             WHEN sv_compat.julianday(published_at) IS NULL OR sv_compat.julianday(created_at) IS NULL THEN NULL "
-        "             WHEN sv_compat.julianday(published_at) >= sv_compat.julianday(created_at) THEN published_at "
-        "             ELSE created_at "
-        "           END, "
-        "           '+8 hours'"
-        "         ) AS known_tw_dt "
+        "WITH ranged AS MATERIALIZED ("
+        "  SELECT stock_id, sentiment, published_at, created_at, pub_jd, crt_jd "
         "    FROM market.news "
+        "   CROSS JOIN LATERAL ("
+        "     SELECT sv_compat.julianday(published_at) AS pub_jd, "
+        "            sv_compat.julianday(created_at) AS crt_jd OFFSET 0"
+        "   ) AS jd "
         f"   WHERE {scope}"
         f"published_at >= substr(sv_compat.sqlite_datetime({lo_seek}, '-{NEWS_MAX_INGEST_LAG_DAYS + 2} days'), 1, 10) "
         f"     AND published_at < substr(sv_compat.sqlite_datetime({hi_seek}, '+2 days'), 1, 10) "
-        f"     AND sv_compat.julianday(published_at) <= sv_compat.julianday({cut_pub}) "
-        f"     AND sv_compat.julianday(created_at) <= sv_compat.julianday({cut_crt}) "
-        f"     AND sv_compat.julianday(created_at) - sv_compat.julianday(published_at) <= {NEWS_MAX_INGEST_LAG_DAYS} "
+        f"     AND pub_jd <= sv_compat.julianday({cut_pub}) "
+        f"     AND crt_jd <= sv_compat.julianday({cut_crt}) "
+        f"     AND crt_jd - pub_jd <= {NEWS_MAX_INGEST_LAG_DAYS} "
         f"     AND COALESCE(source, '') NOT ILIKE {backfill_like}"
+        "), scoped AS MATERIALIZED ("
+        "  SELECT stock_id, sentiment, "
+        "         sv_compat.sqlite_datetime("
+        "           CASE WHEN pub_jd >= crt_jd THEN published_at ELSE created_at END, '+8 hours'"
+        "         ) AS known_tw_dt "
+        "    FROM ranged"
         "), bucketed AS ("
         "  SELECT stock_id, "
         "         substr(known_tw_dt, 1, 10) AS tw_date, "

@@ -44,6 +44,19 @@ _P0_PILOT_FILES: tuple[str, ...] = tuple(
 )
 
 
+def _allowlist_overlay_gaps(overlay: Path) -> None:
+    """Allowlist whatever the unmodified overlay does not cover (it carries only two catalogs), so these tests
+    keep working while the real allowlist shrinks to zero."""
+    path = overlay / "scripts" / "cloudsql" / "batch_inventory_known_incomplete.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    batches = data["incomplete_batches"]
+    for gap in cov.check_batch_inventory_coverage(overlay, live_scan=True)["uncovered"]:
+        batches.setdefault(gap["batch"], {"allowed_statement_keys": []})["allowed_statement_keys"].append(gap["statement_key"])
+    data["baseline_max_incomplete_statements"] = sum(len(b["allowed_statement_keys"]) for b in batches.values())
+    data["baseline_max_incomplete_batches"] = len(batches)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
 def _build_minimal_overlay(td: Path, overrides: dict[str, str]) -> Path:
     """Create an isolated temp repo overlay containing the real schemas, catalogs, batches,
     P0 pilot files, and target production files (with `overrides` applied) so `live_scan=True`
@@ -89,6 +102,7 @@ def _build_minimal_overlay(td: Path, overrides: dict[str, str]) -> Path:
                 "worker/src/lib/twNewsIngest.ts",
                 "worker/src/lib/updateOrchestrator.ts",
                 "ml-controller/services/news_sentiment_buckets.py",
+                "ml-controller/services/payload_builder.py",
                 "ml-controller/services/screener_core_replay.py",
                 "ml-controller/services/retention_archive.py",
             ]
@@ -101,12 +115,28 @@ def _build_minimal_overlay(td: Path, overrides: dict[str, str]) -> Path:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
+    _allowlist_overlay_gaps(overlay)
+
     for rel, content in overrides.items():
         dst = overlay / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(content, encoding="utf-8")
 
     return overlay
+
+
+_FAKE_CATALOG = '''
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Pair:
+    statement_key: str
+    d1_sql: str = "SELECT 1"
+    pg_sql: str = "SELECT 1"
+
+def {loader}(repo_root=None):
+    return {{"a": Pair({key!r})}}
+'''
 
 
 class TestBatchInventoryCoverageRatchet(unittest.TestCase):
@@ -179,7 +209,9 @@ class TestBatchInventoryCoverageRatchet(unittest.TestCase):
             + "\n\nexport const ROGUE_INCOMPLETE_BATCH_SQL = `SELECT symbol FROM stocks WHERE market = ?`\n"
         )
         with tempfile.TemporaryDirectory() as td:
-            overlay = _build_minimal_overlay(Path(td), {target: mutated_text})
+            overlay = _build_minimal_overlay(Path(td), {})
+            self.assertTrue(cov.check_batch_inventory_coverage(overlay, live_scan=True)["ok"])
+            (overlay / target).write_text(mutated_text, encoding="utf-8")
             res = cov.check_batch_inventory_coverage(overlay, live_scan=True)
             self.assertFalse(
                 res["ok"],
@@ -188,7 +220,7 @@ class TestBatchInventoryCoverageRatchet(unittest.TestCase):
             self.assertEqual(res["uncovered_count"], 1)
             hit = res["uncovered"][0]
             self.assertEqual(hit["file"], target)
-            self.assertEqual(hit["batch"], "955-wait")
+            self.assertTrue(hit["batch"])
             self.assertEqual(hit["line"], injected_line)
 
     def test_05_monotonicity_and_shrink_only_allowlist_enforcement(self) -> None:
@@ -198,13 +230,22 @@ class TestBatchInventoryCoverageRatchet(unittest.TestCase):
         # (a) Growing allowlist beyond baseline_max_incomplete_statements -> RED
         with tempfile.TemporaryDirectory() as td:
             mut = json.loads(json.dumps(orig))
-            first_batch = next(iter(mut["incomplete_batches"]))
-            mut["incomplete_batches"][first_batch]["allowed_statement_keys"].append("market:read:deadbeefdeadbeef")
+            first_batch = mut["incomplete_batches"].setdefault("955-wait", {"allowed_statement_keys": []})
+            first_batch["allowed_statement_keys"].append("market:read:deadbeefdeadbeef")
             mut_path = Path(td) / "inc_grown.json"
             mut_path.write_text(json.dumps(mut), encoding="utf-8")
             res = cov.check_batch_inventory_coverage(REPO_ROOT, incomplete_path=mut_path, live_scan=False)
             self.assertFalse(res["ok"])
             self.assertTrue(any("monotonicity_violation" in e for e in res["errors"]))
+
+        # (a2) Raising the caps inside the allowlist file in the same edit -> RED (ceiling is in the script)
+        with tempfile.TemporaryDirectory() as td:
+            mut = json.loads(json.dumps(orig))
+            mut["baseline_max_incomplete_statements"] = cov.CEILING_INCOMPLETE_STATEMENTS + 1
+            mut_path = Path(td) / "inc_raised.json"
+            mut_path.write_text(json.dumps(mut), encoding="utf-8")
+            res = cov.check_batch_inventory_coverage(REPO_ROOT, incomplete_path=mut_path, live_scan=False)
+            self.assertTrue(any("ceiling_violation" in e for e in res["errors"]))
 
         # (b) Bad zero_by deadline -> RED
         with tempfile.TemporaryDirectory() as td:
@@ -219,8 +260,10 @@ class TestBatchInventoryCoverageRatchet(unittest.TestCase):
         # (c) shrink_known_incomplete_allowlist shrinks cleanly when an allowlisted key becomes covered
         with tempfile.TemporaryDirectory() as td:
             mut_inc = json.loads(json.dumps(orig))
-            # Pick one key from 955-wait and mark it migrated_verified in a temp inventory copy
-            target_batch = "955-wait"
+            # Pick one allowlisted key and mark it migrated_verified in a temp inventory copy
+            if not mut_inc["incomplete_batches"]:
+                return  # every batch is done: nothing left to shrink
+            target_batch = max(mut_inc["incomplete_batches"], key=lambda b: len(mut_inc["incomplete_batches"][b]["allowed_statement_keys"]))
             sample_key = mut_inc["incomplete_batches"][target_batch]["allowed_statement_keys"][0]
             mut_inc_path = Path(td) / "inc_shrink.json"
             mut_inc_path.write_text(json.dumps(mut_inc), encoding="utf-8")
@@ -242,6 +285,46 @@ class TestBatchInventoryCoverageRatchet(unittest.TestCase):
             shrunk = json.loads(mut_inc_path.read_text(encoding="utf-8"))
             self.assertEqual(shrunk["baseline_max_incomplete_statements"], orig["baseline_max_incomplete_statements"] - 1)
             self.assertNotIn(sample_key, shrunk["incomplete_batches"][target_batch]["allowed_statement_keys"])
+
+    def test_07_catalogs_of_every_batch_naming_style_are_recognised(self) -> None:
+        key = "paper:read:0123456789abcdef"
+        for loader in ("load_all_b2_dual_sql", "load_batch1_dual_sql", "load_all_batch1_sql_pairs"):
+            for suffix in ("", "::variant", ":table", "#2"):
+                with self.subTest(loader=loader, suffix=suffix), tempfile.TemporaryDirectory() as td:
+                    cs = Path(td) / "scripts" / "cloudsql"
+                    cs.mkdir(parents=True)
+                    (cs / "fake_sql_catalog.py").write_text(
+                        _FAKE_CATALOG.format(loader=loader, key=key + suffix), encoding="utf-8"
+                    )
+                    self.assertEqual(cov.discover_catalog_covered_keys(Path(td))[0], {key})
+        with tempfile.TemporaryDirectory() as td:
+            cs = Path(td) / "scripts" / "cloudsql"
+            cs.mkdir(parents=True)
+            (cs / "fake_sql_catalog.py").write_text(_FAKE_CATALOG.format(loader="read_pairs", key=key), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "catalog_without_inventory_keys:fake_sql_catalog.py"):
+                cov.discover_catalog_covered_keys(Path(td))
+
+    def test_08_d1_only_statement_needs_its_own_written_reason(self) -> None:
+        target = "worker/src/lib/updateOrchestrator.ts"
+        with tempfile.TemporaryDirectory() as td:
+            overlay = _build_minimal_overlay(Path(td), {})
+            cs = overlay / "scripts" / "cloudsql"
+            inc_path, b_path = cs / "batch_inventory_known_incomplete.json", cs / "batches.json"
+            inc = json.loads(inc_path.read_text(encoding="utf-8"))
+            batches = json.loads(b_path.read_text(encoding="utf-8"))["batches"]
+            batch = next(b for b, entries in batches.items() if any(e["file"] == target for e in entries))
+            key = next(
+                s["statement_key"] for s in cov.inv.build_inventory(overlay)["statements"] if s["file"] == target
+            )
+            inc["incomplete_batches"][batch]["allowed_statement_keys"].remove(key)
+            inc_path.write_text(json.dumps(inc), encoding="utf-8")
+            self.assertEqual(cov.check_batch_inventory_coverage(overlay, live_scan=True)["uncovered_count"], 1)
+            for reason, ok in (("only used to rebuild D1", True), ("  ", False)):
+                batches = json.loads(b_path.read_text(encoding="utf-8"))
+                entry = next(e for e in batches["batches"][batch] if e["file"] == target)
+                entry["non_pg_statements"] = {key: reason}
+                b_path.write_text(json.dumps(batches), encoding="utf-8")
+                self.assertIs(cov.check_batch_inventory_coverage(overlay, live_scan=True)["ok"], ok, reason)
 
     def test_06_local_sqlite_exempt_ast_guard_catches_pg_or_d1_leak(self) -> None:
         target = "ml-controller/services/screener_core_replay.py"

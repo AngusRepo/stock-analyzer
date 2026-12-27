@@ -4,10 +4,16 @@ Single-source, stdlib-only loader for ALL Closure Item A PG-native SQL constants
 alongside their untouched production D1 SQL literals (ZERO copy-pasted SQL in catalog or tests).
 
 Extracts directly from the live production source files:
-  1. `worker/src/lib/haltedHoldings.ts` (12 inventory stmts: 1 core + 6 market + 5 uncovered paper -> 14 live parity pairs)
+  1. `worker/src/lib/haltedHoldings.ts` (12 inventory stmts: 1 core + 6 market + 5 uncovered paper -> 15 live parity pairs)
   2. `worker/src/lib/rotcToListedAudit.ts` (3 inventory stmts: 1 core + 2 market -> 3 live parity pairs)
   3. `ml-controller/services/news_sentiment_buckets.py` (1 market stmt -> 2 live parity pairs: unscoped + scoped)
   4. `worker/src/lib/twNewsIngest.ts` (1 market write stmt -> 1 live parity pair)
+
+`d1_sql` is byte-for-byte what production sends (leading/trailing whitespace and the `IN (?,?)`
+separator included), because the cut-over registry looks PG SQL up by the full D1 text. Every runtime
+fragment (placeholders, parameter numbers, optional clauses) is evaluated from the production source,
+never retyped here.
+
   5. `ml-controller/services/screener_core_replay.py` (7 stmts: 4 core + 3 system_meta -> strictly local
      in-memory `sqlite3.connect(':memory:')` sandbox, ZERO D1/Cloud SQL connections; tracked in
      `EXEMPT_NON_D1_LOCAL_SQLITE_STATEMENTS` per SPEC Rule #3 and PG010, NEVER translated to PG).
@@ -274,9 +280,57 @@ def _extract_ts_function_body(text: str, fn_name: str) -> str:
     return text[brace + 1 : i - 1]
 
 
-def _extract_ts_return_template(rel_path: str, fn_name: str, subs: dict[str, str], repo_root: Path = REPO_ROOT) -> str:
+_TS_CONST_LINE_RE = re.compile(r"^  const (\w+) = (.+)$", re.MULTILINE)
+_TS_PLACEHOLDER_LIST_RE = re.compile(
+    r"Array\.from\(\{ length: (\w+) \}, (?:\(\) => '\?'|\(_, idx\) => `\$\$\{idx \+ (\d+)\}`)\)\.join\('([^']*)'\)"
+)
+_TS_PARAM_NUMBER_RE = re.compile(r"`\$\$\{(\w+) \+ (\d+)\}`")
+_TS_OPTION_CLAUSE_RE = re.compile(r"options\.(\w+) \? ('(?:[^'\\]|\\.)*') : ('(?:[^'\\]|\\.)*')")
+_TS_INLINE_PLACEHOLDERS_RE = re.compile(r"const placeholders = \w+\.map\(\(\) => '\?'\)\.join\('([^']*)'\)")
+
+
+def _eval_ts_builder_consts(body: str, count: int, options: dict[str, bool]) -> dict[str, str]:
+    """Evaluate the `const x = ...` lines of a SQL builder. Any other form raises (fail closed)."""
+    env: dict[str, str] = {}
+    for name, rhs in _TS_CONST_LINE_RE.findall(body):
+        if m := _TS_PLACEHOLDER_LIST_RE.fullmatch(rhs):
+            first = m.group(2)
+            items = ["?"] * count if first is None else [f"${i + int(first)}" for i in range(count)]
+            env[name] = m.group(3).join(items)
+        elif m := _TS_PARAM_NUMBER_RE.fullmatch(rhs):
+            env[name] = f"${count + int(m.group(2))}"
+        elif m := _TS_OPTION_CLAUSE_RE.fullmatch(rhs):
+            env[name] = _decode_ts_literal(m.group(2) if options[m.group(1)] else m.group(3))
+        else:
+            raise ValueError(f"Unsupported TS builder const: {name} = {rhs}")
+    return env
+
+
+def _expand_inline_placeholders(rel_path: str, d1_sql: str, count: int, repo_root: Path = REPO_ROOT) -> str:
+    """Fill `${placeholders}` of an inline D1 statement with the separator production uses for it."""
+    text = (repo_root / rel_path).read_text(encoding="utf-8-sig")
+    pos = text.find(d1_sql)
+    seps = _TS_INLINE_PLACEHOLDERS_RE.findall(text[:pos]) if pos >= 0 else []
+    if not seps:
+        raise ValueError(f"Inline placeholders not found before D1 SQL in {rel_path}")
+    return d1_sql.replace("${placeholders}", seps[-1].join(["?"] * count))
+
+
+def _payload_builder_stock_placeholders(count: int, repo_root: Path = REPO_ROOT) -> str:
+    """`stock_placeholders` exactly as `payload_builder._bulk_load_sentiment` passes it."""
+    text = (repo_root / "ml-controller/services/payload_builder.py").read_text(encoding="utf-8-sig")
+    m = re.search(r'sentiment_group_sql\("([^"]*)"\.join\("\?" \* len\(chunk\)\)\)', text)
+    if not m:
+        raise ValueError("payload_builder.py no longer calls sentiment_group_sql(<sep>.join(...))")
+    return m.group(1).join(["?"] * count)
+
+
+def _extract_ts_return_template(
+    rel_path: str, fn_name: str, count: int, repo_root: Path = REPO_ROOT, **options: bool
+) -> str:
     text = (repo_root / rel_path).read_text(encoding="utf-8-sig")
     body = _extract_ts_function_body(text, fn_name)
+    subs = _eval_ts_builder_consts(body, count, options)
     m = re.search(r"return\s*`", body)
     if not m:
         raise ValueError(f"Return template literal not found in {rel_path}:{fn_name}")
@@ -288,7 +342,7 @@ def _extract_ts_return_template(rel_path: str, fn_name: str, subs: dict[str, str
     leftover = re.findall(r"\$\{[^}]+\}", tpl)
     if leftover:
         raise ValueError(f"Unresolved template placeholders in {rel_path}:{fn_name}: {leftover}")
-    return tpl.strip()
+    return tpl
 
 
 def _extract_ts_core_queries_array(rel_path: str, repo_root: Path = REPO_ROOT) -> list[str]:
@@ -308,7 +362,7 @@ def _extract_ts_core_queries_array(rel_path: str, repo_root: Path = REPO_ROOT) -
         if arr_body[i] == "`":
             j = _scan_ts_template_end(arr_body, i)
             raw = _decode_ts_literal(arr_body[i : j + 1])
-            items.append(raw.replace("${MARKET_CLOSE_SAMPLE_LIMIT}", limit_val).strip())
+            items.append(raw.replace("${MARKET_CLOSE_SAMPLE_LIMIT}", limit_val))
             i = j + 1
         else:
             i += 1
@@ -343,7 +397,7 @@ def _extract_d1_by_inventory_key(rel_path: str, repo_root: Path = REPO_ROOT) -> 
             f"{rel_path}|{fn_name}|{direction}|{verb}|{norm}|{occ_idx}".encode("utf-8")
         ).hexdigest()[:16]
         key = f"{dom}:{direction}:{digest}"
-        out[key] = raw_sql.strip()
+        out[key] = raw_sql
     return out
 
 
@@ -358,7 +412,7 @@ def _load_python_module(rel_path: str, module_name: str, repo_root: Path = REPO_
 
 
 def load_all_closure_a_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, ClosureASqlPair]:
-    """Load all 20 Closure Item A live parity pairs directly from production files (zero hand-copied SQL)."""
+    """Load all 21 Closure Item A live parity pairs directly from production files (zero hand-copied SQL)."""
     pairs: dict[str, ClosureASqlPair] = {}
 
     def _add(pair: ClosureASqlPair) -> None:
@@ -366,7 +420,7 @@ def load_all_closure_a_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Closu
             raise ValueError(f"Duplicate statement_id: {pair.statement_id}")
         pairs[pair.statement_id] = pair
 
-    # ── 1. worker/src/lib/haltedHoldings.ts (12 inventory stmts -> 14 live parity pairs) ──
+    # ── 1. worker/src/lib/haltedHoldings.ts (12 inventory stmts -> 15 live parity pairs) ──
     hh_file = "worker/src/lib/haltedHoldings.ts"
     hh_d1 = _extract_d1_by_inventory_key(hh_file, repo_root)
     hh_pg = extract_ts_pg_constants(hh_file, repo_root)
@@ -387,19 +441,16 @@ def load_all_closure_a_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Closu
             d1_sql=_extract_ts_return_template(
                 hh_file,
                 "buildActiveHaltLookupSql",
-                {"placeholders": "?, ?", "activeClause": "\n       AND active = 1"},
+                2,
                 repo_root,
+                includeInactive=False,
             ),
             pg_sql=_extract_ts_return_template(
                 hh_file,
                 "buildActiveHaltLookupPgSql",
-                {
-                    "placeholders": "$1, $2",
-                    "activeClause": "\n       AND active = 1",
-                    "startParam": "$3",
-                    "endParam": "$4",
-                },
+                2,
                 repo_root,
+                includeInactive=False,
             ),
         )
     )
@@ -415,19 +466,16 @@ def load_all_closure_a_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Closu
             d1_sql=_extract_ts_return_template(
                 hh_file,
                 "buildActiveHaltLookupSql",
-                {"placeholders": "?, ?", "activeClause": ""},
+                2,
                 repo_root,
+                includeInactive=True,
             ),
             pg_sql=_extract_ts_return_template(
                 hh_file,
                 "buildActiveHaltLookupPgSql",
-                {
-                    "placeholders": "$1, $2",
-                    "activeClause": "",
-                    "startParam": "$3",
-                    "endParam": "$4",
-                },
+                2,
                 repo_root,
+                includeInactive=True,
             ),
         )
     )
@@ -477,7 +525,22 @@ def load_all_closure_a_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Closu
         )
     )
 
-    # 1f/1g. hasMarketSessionCloseWritten (core.stocks sample — primary + legacy market fallback)
+    # 1f/1g/1h. hasMarketSessionCloseWritten (core.stocks sample). Production sends all three queries in
+    # order and moves on only on SQLite `no such column`. `in_current_universe` is not in core.stocks, so on
+    # D1 the first query always falls through to the second: its PG version is the second query's.
+    _add(
+        ClosureASqlPair(
+            statement_id="halted.market_close_sample_core_universe",
+            inventory_key="core:read:70ce41f39ff8490f",
+            domain="core",
+            domains=("core",),
+            file=hh_file,
+            pg_symbol="HALTED_HOLDINGS_MARKET_CLOSE_SAMPLE_CORE_PG_SQL",
+            direction="read",
+            d1_sql=hh_core_arr[0],
+            pg_sql=hh_pg["HALTED_HOLDINGS_MARKET_CLOSE_SAMPLE_CORE_PG_SQL"],
+        )
+    )
     _add(
         ClosureASqlPair(
             statement_id="halted.market_close_sample_core",
@@ -515,11 +578,11 @@ def load_all_closure_a_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Closu
             file=hh_file,
             pg_symbol="buildHaltedHoldingsMarketCloseCountPgSql(3)",
             direction="read",
-            d1_sql=hh_d1["market:read:1e150705bb22b444"].replace("${placeholders}", "?, ?, ?"),
+            d1_sql=_expand_inline_placeholders(hh_file, hh_d1["market:read:1e150705bb22b444"], 3, repo_root),
             pg_sql=_extract_ts_return_template(
                 hh_file,
                 "buildHaltedHoldingsMarketCloseCountPgSql",
-                {"placeholders": "$2, $3, $4"},
+                3,
                 repo_root,
             ),
         )
@@ -550,11 +613,11 @@ def load_all_closure_a_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Closu
             file=hh_file,
             pg_symbol="buildHaltedHoldingsShareConversionsPgSql(2)",
             direction="read",
-            d1_sql=hh_d1["paper:read:1f216b5dbe4671e4"].replace("${placeholders}", "?, ?"),
+            d1_sql=_expand_inline_placeholders(hh_file, hh_d1["paper:read:1f216b5dbe4671e4"], 2, repo_root),
             pg_sql=_extract_ts_return_template(
                 hh_file,
                 "buildHaltedHoldingsShareConversionsPgSql",
-                {"placeholders": "$2, $3", "dateParam": "$4"},
+                2,
                 repo_root,
             ),
         )
@@ -652,11 +715,11 @@ def load_all_closure_a_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Closu
             file=rotc_file,
             pg_symbol="buildRotcListedAuditTradedSymbolsPgSql(2)",
             direction="read",
-            d1_sql=rotc_d1["market:read:39e54f742870348c"].replace("${placeholders}", "?, ?"),
+            d1_sql=_expand_inline_placeholders(rotc_file, rotc_d1["market:read:39e54f742870348c"], 2, repo_root),
             pg_sql=_extract_ts_return_template(
                 rotc_file,
                 "buildRotcListedAuditTradedSymbolsPgSql",
-                {"placeholders": "$1, $2", "startParam": "$3", "endParam": "$4"},
+                2,
                 repo_root,
             ),
         )
@@ -687,7 +750,7 @@ def load_all_closure_a_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Closu
             file=nsb_file,
             pg_symbol="sentiment_group_pg_sql(2)",
             direction="read",
-            d1_sql=nsb_mod.sentiment_group_sql("?, ?"),
+            d1_sql=nsb_mod.sentiment_group_sql(_payload_builder_stock_placeholders(2, repo_root)),
             pg_sql=nsb_mod.sentiment_group_pg_sql(2),
         )
     )

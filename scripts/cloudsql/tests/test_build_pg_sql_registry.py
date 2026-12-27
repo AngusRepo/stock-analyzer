@@ -513,10 +513,17 @@ def load_custom_secondary_variants(repo_root):
         ]
         res = reg.build_registry(REPO_ROOT, extra_pairs=sys_pairs)
         self.assertEqual(res.errors, [])
-        tbl = next(e for e in res.static_entries if "sys.list_tables" in e["statement_ids"])
-        prg = next(e for e in res.static_entries if "sys.pragma_info" in e["statement_ids"])
-        self.assertEqual(tbl["expected_params"], 1)
-        self.assertEqual(prg["expected_params"], 2)
+        # The caller binds no parameters, so a registry hit could only end in `pg_sql_param_count_mismatch`.
+        registered = {sid for e in res.static_entries for sid in e["statement_ids"]}
+        self.assertFalse(registered & {"sys.list_tables", "sys.pragma_info"})
+        self.assertEqual({u["statement_id"] for u in res.unservable if u["statement_id"].startswith("sys.")},
+                         {"sys.list_tables", "sys.pragma_info"})
+        accounting = reg.compute_inventory_accounting(REPO_ROOT, res)
+        self.assertTrue(any(
+            e.startswith("cutover_gate_adapter_unservable:paper:sys.list_tables:")
+            for e in reg.cutover_gate_errors(accounting, ["paper"])
+        ))
+        self.assertEqual(reg.cutover_gate_errors(accounting, ["execution", "research"]), [])
 
         # Normal non-system query with mismatched param count MUST still fail closed
         non_sys = reg.RawCatalogPair(
@@ -557,6 +564,16 @@ def load_custom_secondary_variants(repo_root):
         # Different explicit conflict targets MUST still fail closed
         conflict_res = reg.build_registry(REPO_ROOT, extra_pairs=[p_exp, p_other])
         self.assertTrue(any("conflicting_pg_sql_mapping:market:" in e for e in conflict_res.errors), conflict_res.errors)
+
+        # Any other table keeps failing: a second unique key makes the two forms behave differently.
+        two_keys = [
+            reg.RawCatalogPair(f"k{i}.py", f"two.{i}", None, "market", ("market",), "write", "a.ts", "K",
+                               "INSERT OR IGNORE INTO two_keys (a, b) VALUES (?, ?)",
+                               f"INSERT INTO market.two_keys (a, b) VALUES ($1, $2) ON CONFLICT {tgt}DO NOTHING")
+            for i, tgt in enumerate(("", "(a) "))
+        ]
+        two_res = reg.build_registry(REPO_ROOT, extra_pairs=two_keys)
+        self.assertTrue(any("conflicting_pg_sql_mapping:market:" in e for e in two_res.errors), two_res.errors)
 
         # Dynamic template with `--` line comment MUST fail closed
         commented_tpl = reg.RawCatalogPair(
@@ -618,6 +635,66 @@ export function q(flag: boolean, opt: boolean) {
                     norms, frags, "SELECT id FROM t WHERE 1 = 1 AND drifted_col=? AND date >= date(?, '-36 months')"
                 )
             )
+
+    def test_cr_r2_marker_values_and_joiners_must_come_from_the_source(self) -> None:
+        """`${NAME}` is not a wildcard: its value is what the production file binds, or at least writes."""
+        def how(source: str, target: str, rel: str) -> str | None:
+            with tempfile.TemporaryDirectory(prefix="sv_w2_scalar_") as tmp_s:
+                tmp = Path(tmp_s)
+                (tmp / rel).parent.mkdir(parents=True)
+                (tmp / rel).write_text(source, encoding="utf-8")
+                return reg._match_prod_literal(
+                    reg._extract_file_production_sql_norms(tmp, rel), reg._extract_file_string_fragments(tmp, rel),
+                    target, scalars=reg.SourceScalars(tmp, rel),
+                )
+
+        ts = "worker/src/lib/sample.ts"
+        src = """
+const HISTORY_MONTHS = 36
+const COLS = 'id,name'
+export const q = (table: string) =>
+  `SELECT ${COLS} FROM ${table} WHERE active = 1 AND date >= date(?, '-${HISTORY_MONTHS} months') LIMIT ${HISTORY_MONTHS}`
+q('stocks')
+"""
+        good = "SELECT id,name FROM stocks WHERE active = 1 AND date >= date(?, '-36 months') LIMIT 36"
+        self.assertEqual(how(src, good, ts), "composed")
+        for old, new in (
+            ("'-36 months'", "'-48 months'"), ("LIMIT 36", "LIMIT 60"), ("LIMIT 36", "LIMIT"),
+            ("id,name", "id"), ("id,name", "name,id"), ("FROM stocks", "FROM other_table"),
+        ):
+            self.assertIsNone(how(src, good.replace(old, new), ts), f"{old} -> {new}")
+        # The same drift seen from the other side: production changes, the catalog does not.
+        self.assertIsNone(how(src.replace("= 36", "= 48"), good, ts))
+
+        py = "ml-controller/services/sample.py"
+        psrc = """
+LIMIT = 50
+def q(where):
+    clauses = ["status = ?", "run_date >= ?"]
+    return f"SELECT id FROM runs_table WHERE {' AND '.join(clauses)} ORDER BY id LIMIT {LIMIT}"
+"""
+        pgood = "SELECT id FROM runs_table WHERE status = ? AND run_date >= ? ORDER BY id LIMIT 50"
+        self.assertEqual(how(psrc, pgood, py), "composed")
+        self.assertIsNone(how(psrc, pgood.replace("? AND run", "? OR run"), py))
+        self.assertIsNone(how(psrc, pgood.replace("50", "500"), py))
+
+    def test_cr_r2_constants_of_the_d1_text_must_survive_in_pg(self) -> None:
+        """Production moves `LIMIT 60` to 90, the hand-typed PG text stays at 60: no silent pairing."""
+        d1 = "SELECT id FROM t WHERE source = 'finlab.price' AND n <= 14 ORDER BY id LIMIT 60"
+        pg = "SELECT id FROM market.t WHERE source = 'finlab.price' AND n <= 14 ORDER BY id LIMIT 60"
+
+        def pair(d1_sql: str) -> Any:
+            return reg.RawCatalogPair("cat", "cr.lit", None, "market", ("market",), "read", "f.ts", "P", d1_sql, pg)
+
+        self.assertEqual(reg.pg_missing_literals(pair(d1), d1, pg), [])
+        for old, new, lost in (
+            ("LIMIT 60", "LIMIT 90", ["90", "LIMIT 90"]), ("<= 14", "<= 21", ["21"]),
+            ("finlab.price", "twse.price", ["twse"]), ("LIMIT 60", "LIMIT 14", ["LIMIT 14"]),
+        ):
+            moved = d1.replace(old, new)
+            self.assertEqual(reg.pg_missing_literals(pair(moved), moved, pg), lost)
+        built = reg.build_registry(REPO_ROOT, extra_pairs=[pair(d1.replace("LIMIT 60", "LIMIT 90"))])
+        self.assertIn("pg_literal_missing:market:cr.lit:90,LIMIT 90", built.errors)
 
     def test_split_by_domain_codegen_and_auto_threshold(self) -> None:
         res = reg.build_registry(REPO_ROOT)

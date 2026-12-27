@@ -256,6 +256,12 @@ def _is_sqlite_system_introspection_pair(
     return bool(_SQLITE_SYSTEM_D1_RE.search(d1_unquoted) and _PG_SYSTEM_CATALOG_RE.search(pg_unquoted))
 
 
+# Tables whose ONLY unique key a writer can hit is the named conflict target, so bare `ON CONFLICT DO NOTHING`
+# and `ON CONFLICT (<cols>) DO NOTHING` skip exactly the same rows. With a second unique key the explicit form
+# raises 23505 where D1 `INSERT OR IGNORE` skips, so any other table stays a hard conflict.
+_ON_CONFLICT_RECONCILABLE: dict[str, str] = {"market.news": "stock_id, url"}
+
+
 def _reconcile_on_conflict_do_nothing(pg_a: str, pg_b: str) -> str | None:
     """Deterministically reconcile bare `ON CONFLICT DO NOTHING` with explicit `ON CONFLICT (<cols>) DO NOTHING`.
 
@@ -274,6 +280,10 @@ def _reconcile_on_conflict_do_nothing(pg_a: str, pg_b: str) -> str | None:
     has_a = bool(ma.group(2) and ma.group(2).strip())
     has_b = bool(mb.group(2) and mb.group(2).strip())
     if has_a == has_b:
+        return None
+    table = re.match(r"INSERT\s+INTO\s+([\w.]+)", ma.group(1), re.IGNORECASE)
+    target = (ma if has_a else mb).group(2)
+    if not table or _ON_CONFLICT_RECONCILABLE.get(table.group(1)) != re.sub(r"\s*,\s*", ", ", target.strip()):
         return None
     return pg_a if has_a else pg_b
 
@@ -604,6 +614,7 @@ class RegistryBuildResult:
     exempt_keys: dict[str, str]
     raw_pairs: list[RawCatalogPair]
     errors: list[str] = field(default_factory=list)
+    unservable: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -871,6 +882,57 @@ def _resolve_lock_for_pair(
     return (lock_val or None), None
 
 
+# One sampled text is not coverage: at run time these statements are built with other dates / table names, and every
+# other text ends in `pg_sql_missing`. They stay out of the registry (and block the cutover gate) until the caller
+# binds the value as a parameter or every run-time variant has its own catalog entry.
+RUNTIME_SAMPLED_STATEMENTS: dict[str, str] = {
+    "learning:read:a717de750dfb1630:explicit_dates": "optuna.py writes start/end dates into the SQL text",
+    "learning:read:5ecf216e445c217d": "oof_storage_archive.py runs it for 3 tables, only l4_oof_predictions is registered",
+    "learning:read:1860cf2f13550348": "oof_storage_archive.py runs it for 3 tables, only l4_oof_predictions is registered",
+    "paper.native_bootstrap.integer_page_initial": "native_paper_bootstrap.py reads every paper table of the live schema",
+    "paper.native_bootstrap.integer_page_cursor": "native_paper_bootstrap.py reads every paper table of the live schema",
+    "paper.native_bootstrap.offset_page": "native_paper_bootstrap.py reads every paper table of the live schema",
+}
+
+# Reviewed pairs whose PG text spells a D1 constant differently: {statement_id: {token: why}}.
+PG_LITERAL_EXEMPT: dict[str, dict[str, str]] = {
+    "market.news_evidence.select": {"72": "'-72 hours' is written as `- 3.0` julian days"},
+    "research.trial_ledger.assert_immutable_triggers": {"trigger": "sqlite_master type filter; PG reads pg_trigger"},
+    "halted.market_close_sample_core_universe": {"1": "in_current_universe is not in core.stocks; D1 falls through"},
+}
+_SQL_STRING_RE = re.compile(r"'((?:[^']|'')*)'")
+_SQL_NUMBER_RE = re.compile(r"(?<![\w.$?:])\d+(?:\.\d+)?(?![\w.])")
+
+
+def pg_missing_literals(pair: RawCatalogPair, canonical_d1: str, canonical_pg: str) -> list[str]:
+    """Constants of the D1 text (numbers, words inside quotes) that the PG text lost.
+
+    Catalogs read the D1 text live from the source while many PG texts are typed by hand: after `LIMIT 60` becomes
+    `LIMIT 90`, regenerating would otherwise pair the new D1 text with the old PG text, which then runs silently.
+    """
+    if _is_sqlite_system_introspection_pair(pair, canonical_d1, canonical_pg):
+        return []
+    words = {w for q in _SQL_STRING_RE.findall(canonical_d1) for w in re.findall(r"\w+", q)}
+    words |= set(_SQL_NUMBER_RE.findall(_SQL_STRING_RE.sub(" ", canonical_d1)))
+    have = set(re.findall(r"\w+", canonical_pg)) | set(re.findall(r"\d+\.\d+", canonical_pg))
+    missing = words - have - {"now", "hours"} - set(PG_LITERAL_EXEMPT.get(pair.statement_id, {}))
+    pg_limits = set(re.findall(r"\bLIMIT\s+(\d+)\b", canonical_pg, re.IGNORECASE))
+    missing |= {f"LIMIT {n}" for n in re.findall(r"\bLIMIT\s+(\d+)\b", canonical_d1, re.IGNORECASE)} - {
+        f"LIMIT {n}" for n in pg_limits
+    }
+    return sorted(missing)
+
+
+# Files whose f-strings contain numbers computed from other text (not a constant a reader could change).
+COMPUTED_NUMBER_FILES: dict[str, str] = {
+    "ml-controller/services/oof_storage_archive.py": "row-size estimate: len(column name) + 4 per column",
+}
+
+
+class AdapterUnservablePair(ValueError):
+    """The PG text needs parameters the D1 caller never binds, so a registry hit could only fail."""
+
+
 def _validate_param_map(pair: RawCatalogPair, canonical_d1: str, canonical_pg: str) -> tuple[list[int] | None, int]:
     d1_q, _is_numbered = analyze_d1_placeholders(canonical_d1)
     pg_indices = extract_pg_param_indices(canonical_pg)
@@ -892,9 +954,10 @@ def _validate_param_map(pair: RawCatalogPair, canonical_d1: str, canonical_pg: s
 
     if d1_q != pg_max:
         if _is_sqlite_system_introspection_pair(pair, canonical_d1, canonical_pg) and pg_max > d1_q:
-            # SQLite `sqlite_master` / `PRAGMA` queries bind fewer params than their PG `pg_catalog`
-            # equivalents (which take schema/table params `$1`, `$2`). Keep strict PG arity on lookup.
-            return None, pg_max
+            # The PG `pg_catalog` text takes schema/table parameters (`$1`, `$2`) that a `sqlite_master` /
+            # `PRAGMA` caller does not bind: through the adapter it always ends in
+            # `pg_sql_param_count_mismatch`. The caller has to be changed, so this is not "registered".
+            raise AdapterUnservablePair(f"d1_q={d1_q}:pg_max={pg_max}")
         raise ValueError(
             f"param_count_mismatch_without_param_map:{pair.statement_id}:d1_q={d1_q}:pg_max={pg_max}"
         )
@@ -922,12 +985,28 @@ def build_registry(
     static_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     template_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     errors: list[str] = []
+    unservable: list[dict[str, Any]] = []
 
     for pair in pairs:
         canonical_d1 = canonicalize_d1_sql(pair.d1_sql)
         canonical_pg = canonicalize_d1_sql(pair.pg_sql)
         if not canonical_d1 or not canonical_pg:
             errors.append(f"empty_sql:{pair.catalog_module}:{pair.statement_id}")
+            continue
+
+        if pair.statement_id in RUNTIME_SAMPLED_STATEMENTS:
+            unservable.append({
+                "statement_id": pair.statement_id,
+                "inventory_key": pair.inventory_key,
+                "domains": list(pair.domains or (pair.domain,)),
+                "file": pair.file,
+                "reason": f"text_built_at_run_time:{RUNTIME_SAMPLED_STATEMENTS[pair.statement_id]}",
+            })
+            continue
+
+        lost = pg_missing_literals(pair, canonical_d1, canonical_pg)
+        if lost:
+            errors.append(f"pg_literal_missing:{pair.domain}:{pair.statement_id}:{','.join(lost)}")
             continue
 
         pattern_d1, sample_arities, d1_slots = _detect_catalog_dynamic_slots(canonical_d1)
@@ -1032,6 +1111,15 @@ def build_registry(
         # Static entry (supports repeatable `?1`, `?2`, ... and SQLite system-introspection catalog rules)
         try:
             param_map, expected_params = _validate_param_map(pair, canonical_d1, canonical_pg)
+        except AdapterUnservablePair as exc:
+            unservable.append({
+                "statement_id": pair.statement_id,
+                "inventory_key": pair.inventory_key,
+                "domains": list(target_domains),
+                "file": pair.file,
+                "reason": f"caller_must_bind_pg_params:{exc}",
+            })
+            continue
         except ValueError as exc:
             msg = str(exc)
             if "numbered_placeholder" in msg:
@@ -1157,6 +1245,7 @@ def build_registry(
         exempt_keys=exempt_keys,
         raw_pairs=pairs,
         errors=errors,
+        unservable=unservable,
     )
 
 
@@ -1378,6 +1467,87 @@ _MARKER_PLACEHOLDERS_RE = re.compile(
 )
 
 
+_TS_SCALAR_CONST_RE = re.compile(
+    r"""\bconst\s+([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:(\d[\d_]*(?:\.\d+)?)|'([^'\\\n]*)'|"([^"\\\n]*)")\s*(?:as\s+const\s*)?(?=[;\n]|$)"""
+)
+_MARKER_NAME_RE = re.compile(r"\$?\{\s*([A-Za-z_]\w*)\s*\}")
+
+
+class SourceScalars:
+    """What `${NAME}` may stand for: the literal bound to NAME, else only tokens written in the production source."""
+
+    def __init__(self, repo_root: Path, rel_path: str) -> None:
+        self.consts: dict[str, set[str]] = {}
+        texts: list[str] = []
+        for rel in [rel_path, *_resolve_direct_local_imports(repo_root, rel_path)]:
+            text = (repo_root / rel).read_text(encoding="utf-8-sig")
+            texts.append(text)
+            for name, values in self._file_consts(rel, text).items():
+                self.consts.setdefault(name, values)  # the file itself wins over its imports
+        self.text = "\n".join(texts)
+        self.computed_numbers = rel_path in COMPUTED_NUMBER_FILES
+        # `{NAME + 2}` / `${NAME * 2}`: arithmetic of one plain constant and one number
+        self.derived: set[str] = set()
+        for name, op, num in re.findall(r"\{\s*([A-Za-z_]\w*)\s*([+\-*])\s*(\d+)\s*\}", self.text):
+            for value in self.consts.get(name, ()):
+                if value.isdigit():
+                    a, b = int(value), int(num)
+                    self.derived.add(str(a + b if op == "+" else a - b if op == "-" else a * b))
+        self.joiners = {j for j in ("AND", "OR") if re.search(rf"""['"`]\s*{j}\s*['"`]""", self.text)}
+
+    @staticmethod
+    def _file_consts(rel: str, text: str) -> dict[str, set[str]]:
+        out: dict[str, set[str]] = defaultdict(set)
+        if rel.endswith(".py"):
+            unknown: set[str] = set()
+            for node in ast.walk(ast.parse(text, filename=rel)):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for tgt in targets:
+                        if not isinstance(tgt, ast.Name):
+                            continue
+                        val = node.value
+                        if isinstance(val, ast.Constant) and type(val.value) in (str, int, float):
+                            out[tgt.id].add(canonicalize_d1_sql(str(val.value)))
+                        else:
+                            unknown.add(tgt.id)
+                elif isinstance(node, ast.arg):
+                    unknown.add(node.arg)
+                elif isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name):
+                    unknown.add(node.target.id)
+                elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                    unknown.add(node.target.id)
+            return {k: v for k, v in out.items() if k not in unknown}
+        for m in _TS_SCALAR_CONST_RE.finditer(text):
+            num, sq, dq = m.group(2), m.group(3), m.group(4)
+            out[m.group(1)].add(num.replace("_", "") if num else canonicalize_d1_sql(sq if sq is not None else dq or ""))
+        # A name that is also bound to something else (ternary, parameter, ...) is not a plain constant.
+        return {
+            k: v for k, v in out.items()
+            if len(re.findall(rf"\b(?:const|let|var)\s+{k}\b", text)) == len(
+                [1 for m in _TS_SCALAR_CONST_RE.finditer(text) if m.group(1) == k]
+            ) and not re.search(rf"[(,]\s*{k}\s*\??\s*:", text)
+        }
+
+    def const_ok(self, marker: str, value: str) -> bool | None:
+        """True/False when `marker` names a plain constant, None when it does not."""
+        m = _MARKER_NAME_RE.fullmatch(marker)
+        allowed = self.consts.get(m.group(1)) if m else None
+        return None if allowed is None else value in allowed
+
+    def tokens_in_source(self, value: str) -> bool:
+        if value in self.derived or (self.computed_numbers and value.isdigit()):
+            return True
+        return all(
+            re.search(rf"(?<![\w.]){re.escape(tok.strip().strip(chr(34)))}(?!\w)", self.text)
+            for tok in value.split(",")
+        )
+
+
+def _marker_texts(literal: str) -> list[str]:
+    return [txt for is_m, txt in _split_template_markers(literal) if is_m]
+
+
 def _split_template_markers(literal: str) -> list[tuple[bool, str]]:
     """Split `literal` into `(is_marker, text)` chunks, supporting nested braces inside `${...}`."""
     parts: list[tuple[bool, str]] = []
@@ -1523,7 +1693,7 @@ def _template_regex(literal: str, *, greedy: bool = False) -> str:
     return "".join(regex_parts)
 
 
-def _strip_fragment_joiner(rest: str, prev_frag_end: str) -> list[str]:
+def _strip_fragment_joiner(rest: str, prev_frag_end: str, joiners: Iterable[str] = ("AND", "OR")) -> list[str]:
     """Return candidate next remainders after consuming a fragment (whitespace, `,`, `+`, `AND`/`OR`, or punctuation)."""
     if not rest:
         return [""]
@@ -1532,9 +1702,9 @@ def _strip_fragment_joiner(rest: str, prev_frag_end: str) -> list[str]:
         s = rest.lstrip(" ")
         out.append(s)
         su = s.upper()
-        if su.startswith("AND ") and len(s) > 4:
+        if "AND" in joiners and su.startswith("AND ") and len(s) > 4:
             out.append(s[4:].lstrip(" "))
-        if su.startswith("OR ") and len(s) > 3:
+        if "OR" in joiners and su.startswith("OR ") and len(s) > 3:
             out.append(s[3:].lstrip(" "))
         if s.startswith(","):
             out.append(s[1:].lstrip(" "))
@@ -1554,6 +1724,7 @@ def _built_from_fragments(
     depth: int = 0,
     max_depth: int = 3,
     allow_leading_and: bool = False,
+    scalars: SourceScalars | None = None,
 ) -> bool:
     """True when `text` is composed strictly from string literals of the production file(s)."""
     start = text.strip()
@@ -1567,6 +1738,7 @@ def _built_from_fragments(
         todo.append(start[4:].lstrip(" "))
     seen: set[str] = set()
     budget = 2500
+    joiners = ("AND", "OR") if scalars is None else scalars.joiners
 
     while todo and budget > 0:
         budget -= 1
@@ -1581,7 +1753,7 @@ def _built_from_fragments(
         if rest.startswith("(") and len(rest) > 2:
             todo.append(rest[1:].lstrip(" "))
         if rest.startswith(")"):
-            for nxt in _strip_fragment_joiner(rest[1:], ")"):
+            for nxt in _strip_fragment_joiner(rest[1:], ")", joiners):
                 if len(nxt) < len(rest):
                     todo.append(nxt)
 
@@ -1612,22 +1784,26 @@ def _built_from_fragments(
                 if m is None or m.end() == 0:
                     continue
                 tail_after = rest[m.end() :]
-                candidates = _strip_fragment_joiner(tail_after, rest[m.end() - 1])
+                candidates = _strip_fragment_joiner(tail_after, rest[m.end() - 1], joiners)
                 if not candidates:
                     continue
                 # Ensure all inner markers are strictly empty, scalar, placeholders, or composed of fragments
                 ok = True
-                for g in m.groups():
+                for marker, g in zip(_marker_texts(frag), m.groups()):
                     gv = (g or "").strip()
-                    if not gv:
+                    known = scalars.const_ok(marker, gv) if scalars else None
+                    if known is False:
+                        ok = False
+                        break
+                    if known or not gv or _MARKER_PLACEHOLDERS_RE.fullmatch(gv):
                         continue
-                    if _MARKER_SCALAR_RE.fullmatch(gv) or _MARKER_PLACEHOLDERS_RE.fullmatch(gv):
+                    if _MARKER_SCALAR_RE.fullmatch(gv) and (scalars is None or scalars.tokens_in_source(gv)):
                         continue
                     if len(gv) >= len(rest):
                         ok = False
                         break
                     if not _built_from_fragments(
-                        gv, fragments, depth=depth + 1, max_depth=max_depth, allow_leading_and=True
+                        gv, fragments, depth=depth + 1, max_depth=max_depth, allow_leading_and=True, scalars=scalars
                     ):
                         ok = False
                         break
@@ -1637,7 +1813,7 @@ def _built_from_fragments(
                             todo.append(nxt)
             elif rest.startswith(frag):
                 tail_after = rest[len(frag) :]
-                for nxt in _strip_fragment_joiner(tail_after, frag[-1]):
+                for nxt in _strip_fragment_joiner(tail_after, frag[-1], joiners):
                     if len(nxt) < len(rest):
                         todo.append(nxt)
     return False
@@ -1649,6 +1825,7 @@ def _match_prod_literal(
     target_canon: str,
     *,
     extra_fragments: list[str] = (),  # type: ignore[assignment]
+    scalars: SourceScalars | None = None,
 ) -> str | None:
     """How production spells `target_canon`: "exact", "placeholders" (a runtime `?` list), "composed", or None."""
     if target_canon in prod_norms:
@@ -1660,7 +1837,13 @@ def _match_prod_literal(
         else fragments
     )
 
-    def _check_markers(markers: list[str | None]) -> str | None:
+    def _check_markers(literal: str, markers: list[str | None]) -> str | None:
+        if scalars is not None:
+            names = _marker_texts(literal)
+            known = [scalars.const_ok(n, (g or "").strip()) for n, g in zip(names, markers)]
+            if False in known:
+                return None
+            markers = [None if k else g for k, g in zip(known, markers)]
         placeholders = [
             g for g in markers if g is not None and g.strip() and _MARKER_PLACEHOLDERS_RE.fullmatch(g.strip())
         ]
@@ -1670,12 +1853,14 @@ def _match_prod_literal(
             if g is not None
             and g.strip()
             and not _MARKER_PLACEHOLDERS_RE.fullmatch(g.strip())
-            and not _MARKER_SCALAR_RE.fullmatch(g.strip())
+            and not (
+                _MARKER_SCALAR_RE.fullmatch(g.strip()) and (scalars is None or scalars.tokens_in_source(g.strip()))
+            )
         ]
         for text in others:
-            if not _built_from_fragments(text, fragments, allow_leading_and=True):
+            if not _built_from_fragments(text, fragments, allow_leading_and=True, scalars=scalars):
                 if not extra_fragments or not _built_from_fragments(
-                    text, combined_fragments, allow_leading_and=True
+                    text, combined_fragments, allow_leading_and=True, scalars=scalars
                 ):
                     return None
         return "placeholders" if placeholders else "composed"
@@ -1691,7 +1876,7 @@ def _match_prod_literal(
                 break
             if m is None:
                 break
-            how = _check_markers(list(m.groups()))
+            how = _check_markers(p, list(m.groups()))
             if how is not None:
                 return how
 
@@ -1709,9 +1894,9 @@ def _match_prod_literal(
         if m is None:
             continue
         *markers, tail = m.groups()
-        if not _built_from_fragments(tail or "", fragments):
+        if not _built_from_fragments(tail or "", fragments, scalars=scalars):
             continue
-        how = _check_markers(list(markers))
+        how = _check_markers(p, list(markers))
         if how is not None:
             return how
 
@@ -1725,6 +1910,7 @@ def _match_cte_wrapper_sql(
     norms: list[str],
     fragments: list[str],
     extra_fragments: list[str],
+    scalars: SourceScalars | None = None,
 ) -> str | None:
     """Verify CTE wrapper SQL (`const query = cte + sql.replaceAll('src_tbl', 'cte_name')`) strictly."""
     full = repo_root / rel_path
@@ -1749,11 +1935,17 @@ def _match_cte_wrapper_sql(
                 continue
             *markers, body_sql = m.groups()
             ok = True
-            for g in markers:
+            for marker, g in zip(_marker_texts(cte_p), markers):
                 gv = (g or "").strip()
-                if not gv or _MARKER_SCALAR_RE.fullmatch(gv) or _MARKER_PLACEHOLDERS_RE.fullmatch(gv):
+                known = scalars.const_ok(marker, gv) if scalars else None
+                if known is False:
+                    ok = False
+                    break
+                if known or not gv or _MARKER_PLACEHOLDERS_RE.fullmatch(gv):
                     continue
-                if not _built_from_fragments(gv, combined_frags, allow_leading_and=True):
+                if _MARKER_SCALAR_RE.fullmatch(gv) and (scalars is None or scalars.tokens_in_source(gv)):
+                    continue
+                if not _built_from_fragments(gv, combined_frags, allow_leading_and=True, scalars=scalars):
                     ok = False
                     break
             if not ok:
@@ -1779,24 +1971,26 @@ def verify_production_fidelity(
 ) -> list[str]:
     """Direction 2: Verify EVERY registry D1 SQL still exists in its live production file."""
     errors: list[str] = []
-    file_cache: dict[str, tuple[list[str], list[str], list[str]]] = {}
+    file_cache: dict[str, tuple[list[str], list[str], list[str], SourceScalars]] = {}
 
-    def _get_file_data(rel_path: str) -> tuple[list[str], list[str], list[str]]:
+    def _get_file_data(rel_path: str) -> tuple[list[str], list[str], list[str], SourceScalars]:
         if rel_path not in file_cache:
             norms = _extract_file_production_sql_norms(repo_root, rel_path)
             frags = _extract_file_string_fragments(repo_root, rel_path)
             imp_frags_set: set[str] = set()
             for imp_rel in _resolve_direct_local_imports(repo_root, rel_path):
                 imp_frags_set.update(_extract_file_string_fragments(repo_root, imp_rel))
-            file_cache[rel_path] = (norms, frags, sorted(imp_frags_set, key=len, reverse=True))
+            file_cache[rel_path] = (
+                norms, frags, sorted(imp_frags_set, key=len, reverse=True), SourceScalars(repo_root, rel_path)
+            )
         return file_cache[rel_path]
 
     def _match(rel_path: str, target_canon: str) -> str | None:
-        norms, frags, imp_frags = _get_file_data(rel_path)
-        how = _match_prod_literal(norms, frags, target_canon, extra_fragments=imp_frags)
+        norms, frags, imp_frags, scalars = _get_file_data(rel_path)
+        how = _match_prod_literal(norms, frags, target_canon, extra_fragments=imp_frags, scalars=scalars)
         if how is not None:
             return how
-        return _match_cte_wrapper_sql(repo_root, rel_path, target_canon, norms, frags, imp_frags)
+        return _match_cte_wrapper_sql(repo_root, rel_path, target_canon, norms, frags, imp_frags, scalars)
 
     for entry in result.static_entries:
         files = entry.get("source_files") or []
@@ -1863,6 +2057,7 @@ def compute_inventory_accounting(
 
     # Build fast lookup maps from registry entries
     registered_inv_keys: set[str] = set()
+    unservable_keys = {u["inventory_key"] for u in result.unservable if u["inventory_key"]}
     by_file_d1: dict[str, list[str]] = defaultdict(list)
     exact_file_d1: set[tuple[str, str]] = set()
 
@@ -1943,7 +2138,9 @@ def compute_inventory_accounting(
         bucket["total"] += 1
 
         is_registered = False
-        if skey in registered_inv_keys:
+        if skey in unservable_keys:
+            pg_status = "adapter_unservable"
+        elif skey in registered_inv_keys:
             is_registered = True
         elif skey in stmt_key_to_canon:
             canon = stmt_key_to_canon[skey]
@@ -1997,6 +2194,7 @@ def compute_inventory_accounting(
         "exempt": total_exempt,
         "missing": total_missing,
         "migrated_regressions": migrated_regressions,
+        "unservable": result.unservable,
         "by_domain": {k: by_domain[k] for k in sorted(by_domain)},
     }
 
@@ -2892,6 +3090,27 @@ def check_generated_freshness(
     return errors
 
 
+def cutover_gate_errors(accounting: Mapping[str, Any], domains: Iterable[str]) -> list[str]:
+    """A domain can be switched only with 0 missing statements and 0 statements the adapter cannot serve."""
+    errors: list[str] = []
+    for dom in domains:
+        d = dom.strip()
+        if not d:
+            continue
+        dom_info = accounting["by_domain"].get(d)
+        if dom_info is None:
+            errors.append(f"cutover_gate_unknown_domain:{d}")
+        elif dom_info["missing"] > 0:
+            sample_keys = ",".join(s["statement_key"] for s in dom_info["missing_statements"][:5])
+            errors.append(f"cutover_gate_missing_nonzero:{d}:missing={dom_info['missing']}:sample={sample_keys}")
+        errors.extend(
+            f"cutover_gate_adapter_unservable:{d}:{u['statement_id']}:{u['file']}"
+            for u in accounting["unservable"]
+            if d in u["domains"]
+        )
+    return errors
+
+
 def run_bidirectional_check(
     repo_root: Path = REPO_ROOT,
     *,
@@ -2926,16 +3145,7 @@ def run_bidirectional_check(
     accounting = compute_inventory_accounting(repo_root, result, inventory_path=inventory_path)
     errors.extend(accounting["migrated_regressions"])
 
-    for dom in require_zero_missing:
-        d = dom.strip()
-        if not d:
-            continue
-        dom_info = accounting["by_domain"].get(d)
-        if dom_info is None:
-            errors.append(f"cutover_gate_unknown_domain:{d}")
-        elif dom_info["missing"] > 0:
-            sample_keys = ",".join(s["statement_key"] for s in dom_info["missing_statements"][:5])
-            errors.append(f"cutover_gate_missing_nonzero:{d}:missing={dom_info['missing']}:sample={sample_keys}")
+    errors.extend(cutover_gate_errors(accounting, require_zero_missing))
 
     summary = {
         "ok": len(errors) == 0,
@@ -2943,6 +3153,7 @@ def run_bidirectional_check(
         "static_entries": len(result.static_entries),
         "template_entries": len(result.template_entries),
         "optional_where_templates": len(result.optional_where_templates),
+        "adapter_unservable": result.unservable,
         "inventory": {
             "total_statements": accounting["total_statements"],
             "registered": accounting["registered"],
@@ -3011,11 +3222,7 @@ def main(argv: list[str] | None = None) -> int:
     accounting = compute_inventory_accounting(repo_root, result)
     if args.report_missing:
         print(json.dumps(accounting, indent=2, ensure_ascii=False))
-        gate_bad = [
-            d for d in req_domains
-            if d not in accounting["by_domain"] or accounting["by_domain"][d]["missing"] > 0
-        ]
-        return 1 if gate_bad else 0
+        return 1 if cutover_gate_errors(accounting, req_domains) else 0
 
     written = write_generated_files(
         repo_root,
@@ -3023,11 +3230,7 @@ def main(argv: list[str] | None = None) -> int:
         split_by_domain=args.split_by_domain,
         split_threshold_bytes=args.split_threshold_bytes,
     )
-    gate_errors: list[str] = []
-    for d in req_domains:
-        info = accounting["by_domain"].get(d)
-        if info is None or info["missing"] > 0:
-            gate_errors.append(f"cutover_gate_missing_nonzero:{d}")
+    gate_errors = cutover_gate_errors(accounting, req_domains)
 
     out = {
         "ok": len(gate_errors) == 0,

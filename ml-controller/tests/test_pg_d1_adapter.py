@@ -676,6 +676,7 @@ def test_generated_registry_is_active_and_resolves_every_statement() -> None:
     registry = adapter.get_active_pg_sql_registry()
     payload = json.loads(adapter._DEFAULT_GENERATED_REGISTRY_PATH.read_text(encoding="utf-8"))
     assert len(payload["static"]) > 0
+    assert len(registry._exact) == len(payload["static"])  # base-class index is filled too (PR #980 needs it)
     for entry in payload["static"]:
         params = (None,) * entry["expected_params"]
         if "advisory" in (entry.get("lock") or ""):

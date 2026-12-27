@@ -328,8 +328,16 @@ class GeneratedPgSqlRegistry(PgSqlRegistry):
     def __init__(self, path: Path) -> None:
         from services.pg_sql_registry_loader import PgSqlRegistry as _Loader
 
-        super().__init__()
-        self._loader = _Loader.from_file(path)
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        # The base class indexes these too (PR #980 looks statements up by their PG text).
+        super().__init__([
+            PgSqlRegistryEntry(
+                d1_sql=item["d1_sql"], pg_sql=item["pg_sql"], domain=item["domain"], direction=item["direction"],
+                locks=(item["lock"],) if item.get("lock") else (),
+            )
+            for item in payload.get("static", ())
+        ])
+        self._loader = _Loader(payload)
         if self._loader.static_count + self._loader.template_count == 0:
             raise ValueError("pg_sql_registry_empty")
 

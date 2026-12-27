@@ -38,6 +38,16 @@ from services.execution_submission_control import (  # noqa: E402
 from services.finlab_execution_gateway import BrokerOrderRejected, LiveSubmissionBlocked  # noqa: E402
 from services.finlab_live_submit_service import run_finlab_live_submit  # noqa: E402
 from services.live_market import GatewayLiveMarket, LiveMarketUnavailable  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@pytest.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({"execution": "d1"})):
+        yield
 from test_live_intake import (  # noqa: E402
     FEES,
     RISK,

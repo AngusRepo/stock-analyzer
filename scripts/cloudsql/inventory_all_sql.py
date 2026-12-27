@@ -1445,7 +1445,15 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
                 translatable, reason = _test_translatability(norm_sql, domain, direction, is_dynamic)
 
                 # CR r2 F3: Catalog-driven `pg_native_status` (NEVER blanket-mark by domain name!)
+                _OFFLINE_EXEMPT_EXECUTION_READ_TOOLS = frozenset({
+                    "tools/live/live_position_align.py",
+                    "tools/live/r4_gate_collect.py",
+                    "tools/live/t8_sim_harness.py",
+                    "tools/live/trial_preflight_check.py",
+                })
                 if rel == "ml-controller/scripts/backfill_research_trial_ledger.py" and domain == "research":
+                    pg_native_status = "offline_tool_exempt"
+                elif rel in _OFFLINE_EXEMPT_EXECUTION_READ_TOOLS and domain == "execution" and direction == "read":
                     pg_native_status = "offline_tool_exempt"
                 elif _is_in_verified_catalog(rel, norm_sql, exact_catalog_pairs, catalog_by_file):
                     pg_native_status = "migrated_verified"

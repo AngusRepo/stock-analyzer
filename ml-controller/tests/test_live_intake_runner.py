@@ -412,3 +412,16 @@ def test_cr_r2_f3_unreadable_control_in_runner_reports_exact_buy_and_sell_counts
     assert len(alerts) == 1
     desc = alerts[0]["embeds"][0]["description"]
     assert "買單 `2` 筆" in desc and "賣單 `1` 筆" in desc
+
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({"execution": "d1"})):
+        yield

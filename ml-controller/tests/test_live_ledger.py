@@ -630,3 +630,16 @@ def test_commission_rebate_is_recorded_immutable_and_excluded_from_net_external_
         conn.execute("UPDATE live_cash_flows_v1 SET amount=999 WHERE flow_id='rebate-20261211'")
     with pytest.raises(sqlite3.DatabaseError):
         conn.execute("DELETE FROM live_cash_flows_v1 WHERE flow_id='rebate-20261211'")
+
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({"execution": "d1"})):
+        yield

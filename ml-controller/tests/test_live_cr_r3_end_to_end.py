@@ -762,3 +762,20 @@ def test_card162_expired_unsent_sell_packet_alerts_and_resigns_same_pass_with_la
     assert isinstance(reason["sign_to_submit_ms"], (int, float)) and reason["sign_to_submit_ms"] >= 0.0
     assert len(out["submit_latencies"]) == 2
     assert out["submit_latencies"][-1]["outcome"] == "submitted"
+
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests(monkeypatch):
+    ctx = _create_frozen_flow_routing({"execution": "d1"})
+    from services import finlab_execution_gateway as _gw_mod
+
+    monkeypatch.setattr(_gw_mod, "freeze_flow_routing", lambda _domains, **_kw: ctx)
+    with _flow_routing_scope(ctx):
+        yield

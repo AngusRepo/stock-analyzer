@@ -126,3 +126,16 @@ def test_submission_state_route_uses_bounded_fast_fail_read(monkeypatch):
     assert action == "state"
     assert kwargs["max_attempts"] == 1
     assert 0.5 <= float(kwargs["timeout"]) <= 3.0
+
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({"execution": "d1"})):
+        yield

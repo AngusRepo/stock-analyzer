@@ -24,6 +24,222 @@ from datetime import date, datetime
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
+from services.pg_native_routing import (
+    DualSql,
+    FlowRoutingContext,
+    active_routing_engine,
+    current_flow_routing,
+    routed_pg_transaction,
+    routed_query,
+)
+
+
+# Card #980: Shared lock for NAV close (append_snapshot), cash flows/dividends/rebates
+# (record_cash_flow), and alignment/corporate actions (live_position_alignment.align_ledger_with_broker).
+LIVE_LEDGER_AND_NAV_PG_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '5s'"
+LIVE_LEDGER_AND_NAV_PG_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))"
+)
+
+_LIVE_LEDGER_CASH_FLOW_COLS = (
+    "flow_id, account_scope, flow_date, kind, amount, source, evidence_sha256, recorded_at"
+)
+_LIVE_LEDGER_SNAPSHOT_COLS = (
+    "account_scope, business_date, observation_sha256, cash, unsettled_net, positions_value, "
+    "nav, net_external_flow, return_index, peak_return_index, drawdown, marks_json, "
+    "payload_sha256, created_at"
+)
+
+_LEDGER_SQL_INSERT_EXTERNAL_FLOW = DualSql(
+    statement_id="exec.live_cash_flows.insert_external",
+    d1_sql=(
+        "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
+        "evidence_sha256,recorded_at) SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+        "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>=?) "
+        "ON CONFLICT(flow_id) DO NOTHING"
+    ),
+    pg_sql=(
+        "INSERT INTO execution.live_cash_flows_v1 "
+        "(flow_id, account_scope, flow_date, kind, amount, source, evidence_sha256, recorded_at) "
+        "SELECT $1, $2, $3, $4, $5, $6, $7, $8 "
+        "WHERE NOT EXISTS ("
+        "SELECT 1 FROM execution.live_daily_snapshots_v1 "
+        "WHERE account_scope = $9 AND business_date >= $10"
+        ") ON CONFLICT (flow_id) DO NOTHING"
+    ),
+)
+
+_LEDGER_SQL_INSERT_RETURN_FLOW = DualSql(
+    statement_id="exec.live_cash_flows.insert_return_flow",
+    d1_sql=(
+        "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
+        "evidence_sha256,recorded_at) VALUES (?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(flow_id) DO NOTHING"
+    ),
+    pg_sql=(
+        "INSERT INTO execution.live_cash_flows_v1 "
+        "(flow_id, account_scope, flow_date, kind, amount, source, evidence_sha256, recorded_at) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
+        "ON CONFLICT (flow_id) DO NOTHING"
+    ),
+)
+
+_LEDGER_SQL_GET_FLOW = DualSql(
+    statement_id="exec.live_cash_flows.get",
+    d1_sql=(
+        "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+        "FROM live_cash_flows_v1 WHERE flow_id=?"
+    ),
+    pg_sql=(
+        f"SELECT {_LIVE_LEDGER_CASH_FLOW_COLS} "
+        "FROM execution.live_cash_flows_v1 WHERE flow_id = $1"
+    ),
+)
+
+_LEDGER_SQL_NET_FLOW = DualSql(
+    statement_id="exec.live_cash_flows.net_external",
+    d1_sql=(
+        "SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
+        "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+        "AND kind IN ('deposit','withdrawal')"
+    ),
+    pg_sql=(
+        "SELECT COALESCE(SUM(amount), 0) AS total FROM execution.live_cash_flows_v1 "
+        "WHERE account_scope = $1 AND flow_date <= $2 AND flow_date > $3 "
+        "AND kind IN ('deposit', 'withdrawal')"
+    ),
+)
+
+_LEDGER_SQL_DIVIDENDS_TOTAL = DualSql(
+    statement_id="exec.live_cash_flows.cash_dividends_total",
+    d1_sql=(
+        "SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
+        "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+        "AND kind='cash_dividend'"
+    ),
+    pg_sql=(
+        "SELECT COALESCE(SUM(amount), 0) AS total FROM execution.live_cash_flows_v1 "
+        "WHERE account_scope = $1 AND flow_date <= $2 AND flow_date > $3 "
+        "AND kind = 'cash_dividend'"
+    ),
+)
+
+_LEDGER_SQL_REBATES_TOTAL = DualSql(
+    statement_id="exec.live_cash_flows.commission_rebates_total",
+    d1_sql=(
+        "SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
+        "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+        "AND kind='commission_rebate'"
+    ),
+    pg_sql=(
+        "SELECT COALESCE(SUM(amount), 0) AS total FROM execution.live_cash_flows_v1 "
+        "WHERE account_scope = $1 AND flow_date <= $2 AND flow_date > $3 "
+        "AND kind = 'commission_rebate'"
+    ),
+)
+
+_LEDGER_SQL_LIST_FLOWS_ALL = DualSql(
+    statement_id="exec.live_cash_flows.list_all",
+    d1_sql=(
+        "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+        "FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+        "ORDER BY flow_date ASC, recorded_at ASC, flow_id ASC"
+    ),
+    pg_sql=(
+        f"SELECT {_LIVE_LEDGER_CASH_FLOW_COLS} "
+        "FROM execution.live_cash_flows_v1 "
+        "WHERE account_scope = $1 AND flow_date <= $2 AND flow_date > $3 "
+        "ORDER BY flow_date ASC, recorded_at ASC, flow_id ASC"
+    ),
+)
+
+_LEDGER_SQL_LIST_FLOWS_BY_KINDS = DualSql(
+    statement_id="exec.live_cash_flows.list_by_kinds",
+    d1_sql=(
+        "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+        "FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+        "AND kind IN (?) "
+        "ORDER BY flow_date ASC, recorded_at ASC, flow_id ASC"
+    ),
+    pg_sql=(
+        f"SELECT {_LIVE_LEDGER_CASH_FLOW_COLS} "
+        "FROM execution.live_cash_flows_v1 "
+        "WHERE account_scope = $1 AND flow_date <= $2 AND flow_date > $3 "
+        "AND kind = ANY($4::text[]) "
+        "ORDER BY flow_date ASC, recorded_at ASC, flow_id ASC"
+    ),
+)
+
+_LEDGER_SQL_PREVIOUS_SNAPSHOT = DualSql(
+    statement_id="exec.live_daily_snapshots.previous",
+    d1_sql=(
+        "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
+        "ORDER BY business_date DESC LIMIT 1"
+    ),
+    pg_sql=(
+        f"SELECT {_LIVE_LEDGER_SNAPSHOT_COLS} FROM execution.live_daily_snapshots_v1 "
+        "WHERE account_scope = $1 AND business_date < $2 "
+        "ORDER BY business_date DESC, account_scope DESC LIMIT 1"
+    ),
+)
+
+_LEDGER_SQL_APPEND_SNAPSHOT = DualSql(
+    statement_id="exec.live_daily_snapshots.append",
+    d1_sql=(
+        "INSERT INTO live_daily_snapshots_v1 (account_scope,business_date,observation_sha256,cash,unsettled_net,"
+        "positions_value,nav,net_external_flow,return_index,peak_return_index,drawdown,marks_json,payload_sha256,"
+        "created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COALESCE(SUM(amount),0) "
+        "FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
+        "AND kind IN ('deposit','withdrawal'))=? "
+        "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>?) "
+        "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
+        "ORDER BY business_date DESC LIMIT 1) IS ? "
+        "ON CONFLICT(account_scope,business_date) DO NOTHING"
+    ),
+    pg_sql=(
+        "INSERT INTO execution.live_daily_snapshots_v1 "
+        "(account_scope, business_date, observation_sha256, cash, unsettled_net, "
+        "positions_value, nav, net_external_flow, return_index, peak_return_index, drawdown, "
+        "marks_json, payload_sha256, created_at) "
+        "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14 "
+        "WHERE (SELECT COALESCE(SUM(amount), 0) "
+        "FROM execution.live_cash_flows_v1 "
+        "WHERE account_scope = $15 AND flow_date <= $16 AND flow_date > $17 "
+        "AND kind IN ('deposit', 'withdrawal')) = $18::double precision "
+        "AND NOT EXISTS ("
+        "SELECT 1 FROM execution.live_daily_snapshots_v1 "
+        "WHERE account_scope = $19 AND business_date > $20"
+        ") "
+        "AND (SELECT payload_sha256 FROM execution.live_daily_snapshots_v1 "
+        "WHERE account_scope = $21 AND business_date < $22 "
+        "ORDER BY business_date DESC, account_scope DESC LIMIT 1) IS NOT DISTINCT FROM $23::text "
+        "ON CONFLICT (account_scope, business_date) DO NOTHING"
+    ),
+)
+
+_LEDGER_SQL_GET_SNAPSHOT_SHA = DualSql(
+    statement_id="exec.live_daily_snapshots.get_sha",
+    d1_sql="SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date=?",
+    pg_sql=(
+        "SELECT payload_sha256 FROM execution.live_daily_snapshots_v1 "
+        "WHERE account_scope = $1 AND business_date = $2"
+    ),
+)
+
+LIVE_LEDGER_DUAL_SQLS: tuple[DualSql, ...] = (
+    _LEDGER_SQL_INSERT_EXTERNAL_FLOW,
+    _LEDGER_SQL_INSERT_RETURN_FLOW,
+    _LEDGER_SQL_GET_FLOW,
+    _LEDGER_SQL_NET_FLOW,
+    _LEDGER_SQL_DIVIDENDS_TOTAL,
+    _LEDGER_SQL_REBATES_TOTAL,
+    _LEDGER_SQL_LIST_FLOWS_ALL,
+    _LEDGER_SQL_LIST_FLOWS_BY_KINDS,
+    _LEDGER_SQL_PREVIOUS_SNAPSHOT,
+    _LEDGER_SQL_APPEND_SNAPSHOT,
+    _LEDGER_SQL_GET_SNAPSHOT_SHA,
+)
+
 
 SCHEMA_VERSION = "live-daily-snapshot-v1"
 TW = ZoneInfo("Asia/Taipei")
@@ -252,17 +468,48 @@ def build_daily_snapshot(
 
 
 class LiveLedger:
-    def __init__(self, *, query: Callable | None = None, execute: Callable | None = None,
-                 now: Callable[[], datetime] | None = None):
+    def __init__(
+        self,
+        *,
+        query: Callable | None = None,
+        execute: Callable | None = None,
+        now: Callable[[], datetime] | None = None,
+        routing: FlowRoutingContext | None = None,
+    ):
         if (query is None) != (execute is None):
             raise ValueError("both_live_ledger_transports_required")
-        if query is None:
+        self._query = query
+        self._execute = execute
+        self._now = now or (lambda: datetime.now(TW))
+        self._routing = routing if routing is not None else current_flow_routing()
+
+    def _d1_transports(self) -> tuple[Callable, Callable]:
+        if self._query is None or self._execute is None:
             from services.d1_domain_client import D1DataDomain, DomainD1Client
 
             client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
-            query, execute = client.query, client.execute
-        self._query, self._execute = query, execute
-        self._now = now or (lambda: datetime.now(TW))
+            self._query, self._execute = client.query, client.execute
+        return self._query, self._execute
+
+    def _run_query(self, dual_sql: DualSql, params: list[Any], timeout: float = 5.0) -> list[dict[str, Any]]:
+        if active_routing_engine("execution", routing=self._routing) == "d1":
+            d1_query, _ = self._d1_transports()
+            return routed_query(
+                "execution",
+                lambda sql, p=None: d1_query(sql, p, timeout),
+                dual_sql,
+                params,
+                routing=self._routing,
+                timeout=timeout,
+            )
+        return routed_query(
+            "execution",
+            lambda _sql, _p=None: [],
+            dual_sql,
+            params,
+            routing=self._routing,
+            timeout=timeout,
+        )
 
     def record_cash_flow(self, *, flow_id: str, account_scope: str, flow_date: str, kind: str,
                          amount: float, source: str, evidence_sha256: str) -> dict[str, Any]:
@@ -294,16 +541,63 @@ class LiveLedger:
             raise ValueError("live_cash_flow_evidence_invalid")
         row = {"flow_id": flow_id, "account_scope": _scope(account_scope), "flow_date": flow_date,
                "kind": kind, "amount": amount, "source": source, "evidence_sha256": evidence_sha256}
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            with routed_pg_transaction("execution", routing=self._routing, timeout=5.0, lock_timeout=5.0) as tx:
+                tx.execute(LIVE_LEDGER_AND_NAV_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_ledger.lock_timeout")
+                tx.query(LIVE_LEDGER_AND_NAV_PG_LOCK_SQL, (), statement_id="exec.live_ledger.lock")
+                existing_rows = tx.query(
+                    _LEDGER_SQL_GET_FLOW.pg_sql,
+                    [flow_id],
+                    statement_id=_LEDGER_SQL_GET_FLOW.statement_id,
+                )
+                existing = dict(existing_rows[0]) if existing_rows else None
+                if existing is None:
+                    recorded_at = self._now().isoformat()
+                    if kind in EXTERNAL_CASH_FLOW_KINDS:
+                        tx.execute(
+                            _LEDGER_SQL_INSERT_EXTERNAL_FLOW.pg_sql,
+                            [*row.values(), recorded_at, row["account_scope"], flow_date],
+                            statement_id=_LEDGER_SQL_INSERT_EXTERNAL_FLOW.statement_id,
+                        )
+                        existing_rows = tx.query(
+                            _LEDGER_SQL_GET_FLOW.pg_sql,
+                            [flow_id],
+                            statement_id=_LEDGER_SQL_GET_FLOW.statement_id,
+                        )
+                        existing = dict(existing_rows[0]) if existing_rows else None
+                        if existing is None:
+                            latest_rows = tx.query(
+                                _LEDGER_SQL_PREVIOUS_SNAPSHOT.pg_sql,
+                                [row["account_scope"], "9999-12-31"],
+                                statement_id=_LEDGER_SQL_PREVIOUS_SNAPSHOT.statement_id,
+                            )
+                            latest = dict(latest_rows[0]) if latest_rows else None
+                            if latest is not None and str(latest["business_date"]) >= flow_date:
+                                raise ValueError("live_cash_flow_date_already_closed")
+                    else:
+                        tx.execute(
+                            _LEDGER_SQL_INSERT_RETURN_FLOW.pg_sql,
+                            [*row.values(), recorded_at],
+                            statement_id=_LEDGER_SQL_INSERT_RETURN_FLOW.statement_id,
+                        )
+                        existing_rows = tx.query(
+                            _LEDGER_SQL_GET_FLOW.pg_sql,
+                            [flow_id],
+                            statement_id=_LEDGER_SQL_GET_FLOW.statement_id,
+                        )
+                        existing = dict(existing_rows[0]) if existing_rows else None
+                if existing is None or any(existing[key] != value for key, value in row.items()):
+                    raise ValueError("live_cash_flow_conflict")
+                return existing
+
+        _, d1_execute = self._d1_transports()
         existing = self._flow(flow_id)
         if existing is None:
             if kind in EXTERNAL_CASH_FLOW_KINDS:
                 # One statement: an external flow dated on or before a day whose snapshot
                 # already fixed its return would never enter any return index, so it is refused.
-                self._execute(
-                    "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
-                    "evidence_sha256,recorded_at) SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
-                    "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>=?) "
-                    "ON CONFLICT(flow_id) DO NOTHING",
+                d1_execute(
+                    _LEDGER_SQL_INSERT_EXTERNAL_FLOW.d1_sql,
                     [*row.values(), self._now().isoformat(), row["account_scope"], flow_date], 5.0)
                 existing = self._flow(flow_id)
                 latest = self.previous_snapshot(row["account_scope"], "9999-12-31") if existing is None else None
@@ -313,10 +607,8 @@ class LiveLedger:
                 # cash_dividend / commission_rebate are NOT external cash flows (count toward
                 # return and never alter net_external_flow), so append-only recording stays open
                 # for cash reconciliation.
-                self._execute(
-                    "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
-                    "evidence_sha256,recorded_at) VALUES (?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(flow_id) DO NOTHING",
+                d1_execute(
+                    _LEDGER_SQL_INSERT_RETURN_FLOW.d1_sql,
                     [*row.values(), self._now().isoformat()], 5.0)
                 existing = self._flow(flow_id)
         if existing is None or any(existing[key] != value for key, value in row.items()):
@@ -324,8 +616,7 @@ class LiveLedger:
         return existing
 
     def _flow(self, flow_id: str) -> dict[str, Any] | None:
-        rows = self._query("SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
-                           "FROM live_cash_flows_v1 WHERE flow_id=?", [flow_id], 5.0)
+        rows = self._run_query(_LEDGER_SQL_GET_FLOW, [flow_id], 5.0)
         return dict(rows[0]) if rows else None
 
     def net_flow(self, account_scope: str, business_date: str, *, after: str | None) -> float:
@@ -337,10 +628,11 @@ class LiveLedger:
         business_date = _iso_day(business_date, "business_date")
         if after is not None and _iso_day(after, "after") >= business_date:
             raise ValueError("live_ledger_flow_window_invalid")
-        rows = self._query("SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
-                           "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
-                           "AND kind IN ('deposit','withdrawal')",
-                           [_scope(account_scope), business_date, after or ""], 5.0)
+        rows = self._run_query(
+            _LEDGER_SQL_NET_FLOW,
+            [_scope(account_scope), business_date, after or ""],
+            5.0,
+        )
         return _finite(rows[0]["total"] if rows else 0, "flow_total")
 
     def cash_dividends_total(self, account_scope: str, business_date: str, *, after: str | None = None) -> float:
@@ -348,10 +640,11 @@ class LiveLedger:
         business_date = _iso_day(business_date, "business_date")
         if after is not None and _iso_day(after, "after") >= business_date:
             raise ValueError("live_ledger_flow_window_invalid")
-        rows = self._query("SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
-                           "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
-                           "AND kind='cash_dividend'",
-                           [_scope(account_scope), business_date, after or ""], 5.0)
+        rows = self._run_query(
+            _LEDGER_SQL_DIVIDENDS_TOTAL,
+            [_scope(account_scope), business_date, after or ""],
+            5.0,
+        )
         return _finite(rows[0]["total"] if rows else 0, "cash_dividend_total")
 
     def commission_rebates_total(self, account_scope: str, business_date: str, *, after: str | None = None) -> float:
@@ -359,10 +652,11 @@ class LiveLedger:
         business_date = _iso_day(business_date, "business_date")
         if after is not None and _iso_day(after, "after") >= business_date:
             raise ValueError("live_ledger_flow_window_invalid")
-        rows = self._query("SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
-                           "WHERE account_scope=? AND flow_date<=? AND flow_date>? "
-                           "AND kind='commission_rebate'",
-                           [_scope(account_scope), business_date, after or ""], 5.0)
+        rows = self._run_query(
+            _LEDGER_SQL_REBATES_TOTAL,
+            [_scope(account_scope), business_date, after or ""],
+            5.0,
+        )
         return _finite(rows[0]["total"] if rows else 0, "commission_rebate_total")
 
     def list_cash_flows(
@@ -377,18 +671,27 @@ class LiveLedger:
         business_date = _iso_day(business_date, "business_date")
         if after is not None and _iso_day(after, "after") >= business_date:
             raise ValueError("live_ledger_flow_window_invalid")
-        params: list[Any] = [_scope(account_scope), business_date, after or ""]
-        kind_clause = ""
-        if kinds is not None:
-            selected = sorted(str(k) for k in kinds)
-            if not selected or any(k not in CASH_FLOW_KINDS for k in selected):
-                raise ValueError("live_cash_flow_kind_invalid")
-            placeholders = ",".join("?" for _ in selected)
-            kind_clause = f" AND kind IN ({placeholders})"
-            params.extend(selected)
-        rows = self._query(
+        scope = _scope(account_scope)
+        after_str = after or ""
+        if kinds is None:
+            rows = self._run_query(_LEDGER_SQL_LIST_FLOWS_ALL, [scope, business_date, after_str], 5.0)
+            return [dict(row) for row in rows]
+        selected = sorted(str(k) for k in kinds)
+        if not selected or any(k not in CASH_FLOW_KINDS for k in selected):
+            raise ValueError("live_cash_flow_kind_invalid")
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            rows = self._run_query(
+                _LEDGER_SQL_LIST_FLOWS_BY_KINDS,
+                [scope, business_date, after_str, selected],
+                5.0,
+            )
+            return [dict(row) for row in rows]
+        d1_query, _ = self._d1_transports()
+        placeholders = ",".join("?" for _ in selected)
+        params: list[Any] = [scope, business_date, after_str, *selected]
+        rows = d1_query(
             "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
-            f"FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>?{kind_clause} "
+            f"FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? AND kind IN ({placeholders}) "
             "ORDER BY flow_date ASC, recorded_at ASC, flow_id ASC",
             params,
             5.0,
@@ -396,9 +699,11 @@ class LiveLedger:
         return [dict(row) for row in rows]
 
     def previous_snapshot(self, account_scope: str, business_date: str) -> dict[str, Any] | None:
-        rows = self._query("SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
-                           "ORDER BY business_date DESC LIMIT 1",
-                           [_scope(account_scope), _iso_day(business_date, "business_date")], 5.0)
+        rows = self._run_query(
+            _LEDGER_SQL_PREVIOUS_SNAPSHOT,
+            [_scope(account_scope), _iso_day(business_date, "business_date")],
+            5.0,
+        )
         return dict(rows[0]) if rows else None
 
     def append_snapshot(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
@@ -413,20 +718,43 @@ class LiveLedger:
                   snapshot["net_external_flow"], snapshot["return_index"], snapshot["peak_return_index"],
                   snapshot["drawdown"], _canonical(snapshot["marks"]), snapshot["payload_sha256"],
                   self._now().isoformat()]
-        self._execute(
-            "INSERT INTO live_daily_snapshots_v1 (account_scope,business_date,observation_sha256,cash,unsettled_net,"
-            "positions_value,nav,net_external_flow,return_index,peak_return_index,drawdown,marks_json,payload_sha256,"
-            "created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COALESCE(SUM(amount),0) "
-            "FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? "
-            "AND kind IN ('deposit','withdrawal'))=? "
-            "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>?) "
-            "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
-            "ORDER BY business_date DESC LIMIT 1) IS ? "
-            "ON CONFLICT(account_scope,business_date) DO NOTHING",
-            [*values, scope, day, after, snapshot["net_external_flow"], scope, day, scope, day,
-             snapshot.get("previous_payload_sha256")], 5.0)
-        rows = self._query("SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date=?",
-                           [scope, day], 5.0)
+        params = [
+            *values, scope, day, after, snapshot["net_external_flow"], scope, day, scope, day,
+            snapshot.get("previous_payload_sha256"),
+        ]
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            with routed_pg_transaction("execution", routing=self._routing, timeout=5.0, lock_timeout=5.0) as tx:
+                tx.execute(LIVE_LEDGER_AND_NAV_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_ledger.lock_timeout")
+                tx.query(LIVE_LEDGER_AND_NAV_PG_LOCK_SQL, (), statement_id="exec.live_ledger.lock")
+                tx.execute(
+                    _LEDGER_SQL_APPEND_SNAPSHOT.pg_sql,
+                    params,
+                    statement_id=_LEDGER_SQL_APPEND_SNAPSHOT.statement_id,
+                )
+                rows = tx.query(
+                    _LEDGER_SQL_GET_SNAPSHOT_SHA.pg_sql,
+                    [scope, day],
+                    statement_id=_LEDGER_SQL_GET_SNAPSHOT_SHA.statement_id,
+                )
+                if rows:
+                    if rows[0]["payload_sha256"] != snapshot["payload_sha256"]:
+                        raise RuntimeError("live_snapshot_conflict")
+                    return dict(snapshot)
+                latest_rows = tx.query(
+                    _LEDGER_SQL_PREVIOUS_SNAPSHOT.pg_sql,
+                    [scope, "9999-12-31"],
+                    statement_id=_LEDGER_SQL_PREVIOUS_SNAPSHOT.statement_id,
+                )
+                latest = dict(latest_rows[0]) if latest_rows else None
+                if latest is not None and str(latest["business_date"]) > day:
+                    raise RuntimeError("live_snapshot_out_of_order")
+                if (latest or {}).get("payload_sha256") != snapshot.get("previous_payload_sha256"):
+                    raise RuntimeError("live_snapshot_previous_mismatch")
+                raise RuntimeError("live_snapshot_flow_changed")
+
+        _, d1_execute = self._d1_transports()
+        d1_execute(_LEDGER_SQL_APPEND_SNAPSHOT.d1_sql, params, 5.0)
+        rows = self._run_query(_LEDGER_SQL_GET_SNAPSHOT_SHA, [scope, day], 5.0)
         if rows:
             if rows[0]["payload_sha256"] != snapshot["payload_sha256"]:
                 raise RuntimeError("live_snapshot_conflict")
@@ -438,4 +766,3 @@ class LiveLedger:
             raise RuntimeError("live_snapshot_previous_mismatch")
         # A flow was recorded after this snapshot read its window: rebuild it.
         raise RuntimeError("live_snapshot_flow_changed")
-        return dict(snapshot)

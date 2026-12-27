@@ -1,0 +1,59 @@
+{
+  "schema": "pg-native-batches-v2",
+  "spec_ref": "output/cloudsql-pg-native-cutover-20261225/SPEC.md",
+  "card_ref": "AngusRepo/stockvision-board#980",
+  "description": "Card #980 execution-domain Live 7-table cutover files (control chain, account observations, live ledger & NAV snapshots, intake orders, alert state, distributed submission lease, broker alignment, and Worker heartbeat).",
+  "batches": {
+    "980-execution-live": [
+      {
+        "file": "ml-controller/services/execution_submission_control.py",
+        "domain": "execution",
+        "statements": 5,
+        "writes": 2,
+        "needs_lock": 2
+      },
+      {
+        "file": "ml-controller/services/live_account_snapshot.py",
+        "domain": "execution",
+        "statements": 2,
+        "writes": 1,
+        "needs_lock": 0
+      },
+      {
+        "file": "ml-controller/services/live_intake.py",
+        "domain": "execution",
+        "statements": 16,
+        "writes": 6,
+        "needs_lock": 4
+      },
+      {
+        "file": "ml-controller/services/live_intake_lease.py",
+        "domain": "execution",
+        "statements": 5,
+        "writes": 4,
+        "needs_lock": 4
+      },
+      {
+        "file": "ml-controller/services/live_ledger.py",
+        "domain": "execution",
+        "statements": 11,
+        "writes": 3,
+        "needs_lock": 3
+      },
+      {
+        "file": "ml-controller/services/live_position_alignment.py",
+        "domain": "execution",
+        "statements": 10,
+        "writes": 3,
+        "needs_lock": 3
+      },
+      {
+        "file": "worker/src/lib/liveIntakeHeartbeat.ts",
+        "domain": "execution",
+        "statements": 2,
+        "writes": 0,
+        "needs_lock": 0
+      }
+    ]
+  }
+}

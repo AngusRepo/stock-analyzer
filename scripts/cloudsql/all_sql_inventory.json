@@ -11,15 +11,15 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3377,
-    "total_reads": 2405,
-    "total_writes": 972,
-    "total_files": 563,
-    "machine_translatable_yes": 2383,
-    "machine_translatable_no": 994,
-    "pg_native_migrated_verified": 80,
-    "pg_native_offline_tool_exempt": 1,
-    "pg_native_pending": 3296,
+    "total_statements": 3433,
+    "total_reads": 2446,
+    "total_writes": 987,
+    "total_files": 569,
+    "machine_translatable_yes": 2432,
+    "machine_translatable_no": 1001,
+    "pg_native_migrated_verified": 142,
+    "pg_native_offline_tool_exempt": 8,
+    "pg_native_pending": 3283,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -27,77 +27,77 @@
     "migrated_missing_lock_failures": [],
     "by_domain": {
       "learning": {
-        "total": 1123,
-        "reads": 821,
-        "writes": 302,
-        "files": 255,
-        "machine_translatable_yes": 807,
-        "machine_translatable_no": 316,
-        "reads_translatable_yes": 572,
-        "writes_translatable_yes": 235,
+        "total": 1101,
+        "reads": 805,
+        "writes": 296,
+        "files": 249,
+        "machine_translatable_yes": 791,
+        "machine_translatable_no": 310,
+        "reads_translatable_yes": 562,
+        "writes_translatable_yes": 229,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 1123,
+        "pg_native_pending": 1101,
         "writes_requiring_lock": 54,
         "writes_missing_lock": 54
       },
       "market": {
-        "total": 569,
-        "reads": 462,
+        "total": 570,
+        "reads": 463,
         "writes": 107,
-        "files": 148,
-        "machine_translatable_yes": 388,
+        "files": 147,
+        "machine_translatable_yes": 389,
         "machine_translatable_no": 181,
-        "reads_translatable_yes": 306,
+        "reads_translatable_yes": 307,
         "writes_translatable_yes": 82,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 569,
+        "pg_native_pending": 570,
         "writes_requiring_lock": 15,
         "writes_missing_lock": 15
       },
       "ops": {
-        "total": 736,
-        "reads": 410,
-        "writes": 326,
-        "files": 182,
-        "machine_translatable_yes": 571,
-        "machine_translatable_no": 165,
+        "total": 740,
+        "reads": 413,
+        "writes": 327,
+        "files": 183,
+        "machine_translatable_yes": 572,
+        "machine_translatable_no": 168,
         "reads_translatable_yes": 316,
-        "writes_translatable_yes": 255,
+        "writes_translatable_yes": 256,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 736,
+        "pg_native_pending": 740,
         "writes_requiring_lock": 48,
         "writes_missing_lock": 48
       },
       "core": {
-        "total": 240,
-        "reads": 189,
+        "total": 236,
+        "reads": 185,
         "writes": 51,
-        "files": 104,
-        "machine_translatable_yes": 160,
-        "machine_translatable_no": 80,
-        "reads_translatable_yes": 124,
+        "files": 101,
+        "machine_translatable_yes": 157,
+        "machine_translatable_no": 79,
+        "reads_translatable_yes": 121,
         "writes_translatable_yes": 36,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 240,
+        "pg_native_pending": 236,
         "writes_requiring_lock": 2,
         "writes_missing_lock": 2
       },
       "paper": {
-        "total": 450,
-        "reads": 319,
-        "writes": 131,
-        "files": 114,
-        "machine_translatable_yes": 388,
-        "machine_translatable_no": 62,
-        "reads_translatable_yes": 286,
-        "writes_translatable_yes": 102,
+        "total": 458,
+        "reads": 326,
+        "writes": 132,
+        "files": 116,
+        "machine_translatable_yes": 394,
+        "machine_translatable_no": 64,
+        "reads_translatable_yes": 291,
+        "writes_translatable_yes": 103,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 450,
+        "pg_native_pending": 458,
         "writes_requiring_lock": 25,
         "writes_missing_lock": 25
       },
@@ -117,47 +117,47 @@
         "writes_missing_lock": 0
       },
       "execution": {
-        "total": 29,
-        "reads": 14,
-        "writes": 15,
-        "files": 5,
-        "machine_translatable_yes": 28,
-        "machine_translatable_no": 1,
-        "reads_translatable_yes": 14,
-        "writes_translatable_yes": 14,
-        "pg_native_migrated_verified": 29,
-        "pg_native_offline_tool_exempt": 0,
+        "total": 98,
+        "reads": 64,
+        "writes": 34,
+        "files": 16,
+        "machine_translatable_yes": 88,
+        "machine_translatable_no": 10,
+        "reads_translatable_yes": 57,
+        "writes_translatable_yes": 31,
+        "pg_native_migrated_verified": 91,
+        "pg_native_offline_tool_exempt": 7,
         "pg_native_pending": 0,
-        "writes_requiring_lock": 2,
+        "writes_requiring_lock": 3,
         "writes_missing_lock": 0
       },
       "multi_domain": {
-        "total": 92,
-        "reads": 73,
+        "total": 90,
+        "reads": 71,
         "writes": 19,
-        "files": 37,
+        "files": 35,
         "machine_translatable_yes": 0,
-        "machine_translatable_no": 92,
+        "machine_translatable_no": 90,
         "reads_translatable_yes": 0,
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 92,
+        "pg_native_pending": 90,
         "writes_requiring_lock": 4,
         "writes_missing_lock": 4
       },
       "system_meta": {
-        "total": 87,
-        "reads": 85,
+        "total": 89,
+        "reads": 87,
         "writes": 2,
-        "files": 52,
+        "files": 53,
         "machine_translatable_yes": 0,
-        "machine_translatable_no": 87,
+        "machine_translatable_no": 89,
         "reads_translatable_yes": 0,
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 1,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 86,
+        "pg_native_pending": 88,
         "writes_requiring_lock": 0,
         "writes_missing_lock": 0
       },
@@ -178,21 +178,21 @@
       }
     },
     "top_untranslatable_reasons": {
-      "dynamic_sql_template": 733,
-      "sqlite_system_meta": 65,
+      "dynamic_sql_template": 739,
+      "sqlite_system_meta": 67,
       "table_valued_function_manual_rewrite:json_each": 31,
       "function_not_whitelisted": 23,
       "multi_domain_shared_sql": 17,
       "unsupported_function:json": 14,
       "unsupported_datetime_modifier": 12,
-      "indexed_by_manual_rewrite": 12,
-      "rowid_reference_manual_rewrite": 10,
+      "indexed_by_manual_rewrite": 10,
       "json_extract_table_column_unsupported": 9,
+      "rowid_reference_manual_rewrite": 9,
       "forbidden_identifier": 8,
       "insert_select_missing_identity": 7,
       "json_type_manual_rewrite": 5,
-      "sum_non_bigint_unsupported": 4,
-      "unexpected_expression_token": 4,
+      "sum_non_bigint_unsupported": 5,
+      "unexpected_expression_token": 5,
       "column_not_whitelisted": 3,
       "unsupported_function:json_group_array": 3,
       "forbidden_identifier_prefix:pg_": 3,
@@ -665,50 +665,6 @@
       "tables": [
         "market_risk",
         "market_risk_quality_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "core:read:60455207f8492d4a",
-      "file": "ml-controller/services/ipo_prospective_inputs.py",
-      "function": "_query_inputs",
-      "runtime": "controller",
-      "domain": "core",
-      "domains": [
-        "core"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "daily_recommendations"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "core:read:f59e24def3139130",
-      "file": "ml-controller/services/ipo_shadow_collection.py",
-      "function": "collect_native_daily",
-      "runtime": "controller",
-      "domain": "core",
-      "domains": [
-        "core"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "daily_recommendations"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -2099,50 +2055,6 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "core:read:5ac9a220b228dce6",
-      "file": "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
-      "function": "listAdaptiveMetaPolicyReplayRowsAcrossDomains",
-      "runtime": "worker",
-      "domain": "core",
-      "domains": [
-        "core"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "stocks"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "core:read:ed205b1d768b0526",
-      "file": "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
-      "function": "listAdaptiveMetaPolicyReplayRowsAcrossDomains",
-      "runtime": "worker",
-      "domain": "core",
-      "domains": [
-        "core"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "daily_recommendations"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,
@@ -5507,6 +5419,29 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
+      "statement_key": "execution:read:069b6ac5631a3747",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_intents",
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "execution:read:1a165d07215d8964",
       "file": "ml-controller/services/broker_execution_repository.py",
       "function": "<module>",
@@ -5519,6 +5454,29 @@
       "verb": "SELECT",
       "tables": [
         "broker_execution_intents"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:1e7fc7bef668eac2",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_intents",
+        "broker_execution_legs"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -5573,7 +5531,98 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "execution:read:38eeda56ebe55b4f",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_intents",
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:3a82207dbf743e2b",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_intents",
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:56ce34d4e4bfb62f",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_intents",
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "execution:read:60988f720099fb85",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:8a872a1956c6deac",
       "file": "ml-controller/services/broker_execution_repository.py",
       "function": "<module>",
       "runtime": "controller",
@@ -5640,6 +5689,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "execution:read:a81d63d68b761bff",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "execution:read:a862a2df54307c26",
       "file": "ml-controller/services/broker_execution_repository.py",
       "function": "<module>",
@@ -5651,6 +5722,51 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:c164dac92e883756",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:c36286dc6a617d87",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_intents",
         "broker_execution_legs"
       ],
       "dynamic": false,
@@ -5728,6 +5844,51 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "execution:read:ede0ae9d7bcfa1ac",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_intents",
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:write:3b45c18cf72a788d",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
+    },
+    {
       "statement_key": "execution:write:483dacb098d42a82",
       "file": "ml-controller/services/broker_execution_repository.py",
       "function": "<module>",
@@ -5746,8 +5907,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:5086c0163d394158",
@@ -5768,8 +5929,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:5a329f5d2f04d2a5",
@@ -5790,8 +5951,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:5b6e8ac3d18de22a",
@@ -5812,30 +5973,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "execution:write:636c5bc197dd0e53",
-      "file": "ml-controller/services/broker_execution_repository.py",
-      "function": "<module>",
-      "runtime": "controller",
-      "domain": "execution",
-      "domains": [
-        "execution"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "broker_execution_legs"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "migrated_verified",
-      "requires_lock": true,
-      "lock": "single_row",
-      "lock_rationale": "Scalar 2-arg MAX(filled_shares, ?) on single row WHERE leg_id = ?; does not inspect other rows."
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:853241762910a103",
@@ -5856,8 +5995,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:8fdfe28e861fbdb1",
@@ -5878,8 +6017,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:ad27b44f4b2cee66",
@@ -5900,8 +6039,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:e49a46ac2dab4262",
@@ -5922,8 +6061,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:ec53fabdfb0a4e35",
@@ -5944,8 +6083,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:ef56a301dd07c95c",
@@ -5966,8 +6105,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "statement_key": "execution:write:eff4561d8c97f4ab",
@@ -5988,8 +6127,1266 @@
       "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
+    },
+    {
+      "statement_key": "execution:read:11e9c5eb42a9b524",
+      "file": "ml-controller/services/execution_submission_control.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_submission_control_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:2f42f13c1c077084",
+      "file": "ml-controller/services/execution_submission_control.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_submission_control_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:fa59c813759a26d1",
+      "file": "ml-controller/services/execution_submission_control.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_alert_state_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:write:7d70616c7bb8b9f0",
+      "file": "ml-controller/services/execution_submission_control.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "live_submission_control_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_submission_control:v1', 0))",
+      "lock_rationale": "Card #980: Append-only hash-chained live_submission_control_v1 writes inspect prior chain sequence/row_sha256; serialized with exclusive advisory lock + 5s lock_timeout inside one PG transaction (paired with shared advisory lock on fast-fail order-path reads)."
+    },
+    {
+      "statement_key": "execution:write:ad3501ddb0f27c5b",
+      "file": "ml-controller/services/execution_submission_control.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "live_intake_alert_state_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+      "lock_rationale": "Card #980: claim_resume_request_id checks live_submission_control_v1 then inserts one-time request_id into live_intake_alert_state_v1; shares execution:live_intake_alert_state:v1 lock symmetrically with live_intake.py."
+    },
+    {
+      "statement_key": "execution:read:eb30fa932e55b8e5",
+      "file": "ml-controller/services/live_account_snapshot.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:write:34c5a34a0c6adde6",
+      "file": "ml-controller/services/live_account_snapshot.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Card #980: ON CONFLICT (account_scope, request_id) DO NOTHING inspects only its own PRIMARY KEY row, enforced by PK + live_account_observations_no_replace BEFORE INSERT trigger."
+    },
+    {
+      "statement_key": "execution:read:1045cea46c36c128",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_orders_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:185ed1a9537e16a0",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_orders_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:3cbbe502c8ae96ca",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_orders_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:4da992f261bee699",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_orders_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:56761aff53a340ec",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_orders_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:64e492395899f6a9",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_orders_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:6648da846d82697a",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_orders_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:763df299ab13809f",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_alert_state_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:dcda5f0ebc052067",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_alert_state_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:ff26d4a141e26213",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_alert_state_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:write:3202fc443f0dbd22",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "live_intake_orders_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "Card #980: Single-row CAS UPDATE WHERE paper_order_ref = $6 AND status = $7 RETURNING status, status_reason; does not inspect other rows."
+    },
+    {
+      "statement_key": "execution:write:3e430e328bfa50c0",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "live_intake_alert_state_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+      "lock_rationale": "Card #980: raise_alert inserts dedup row and prunes older alert_day rows inside one PG transaction; shares execution:live_intake_alert_state:v1 lock symmetrically with execution_submission_control.py."
+    },
+    {
+      "statement_key": "execution:write:4e658afaf0c40b15",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "live_intake_alert_state_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+      "lock_rationale": "Card #980: alert state cleanup/pruning serialized symmetrically under execution:live_intake_alert_state:v1 lock with 5s lock_timeout."
+    },
+    {
+      "statement_key": "execution:write:53ae89c1a807b185",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "live_intake_orders_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "Card #980: ON CONFLICT (paper_order_ref) DO NOTHING inserts only its own PRIMARY KEY row; immutability trigger protects conversion."
+    },
+    {
+      "statement_key": "execution:write:9a0ef6359c21bc38",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "live_intake_alert_state_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+      "lock_rationale": "Card #980: alert state cleanup/pruning serialized symmetrically under execution:live_intake_alert_state:v1 lock with 5s lock_timeout."
+    },
+    {
+      "statement_key": "execution:write:a390eb095c90acee",
+      "file": "ml-controller/services/live_intake.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "live_intake_alert_state_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+      "lock_rationale": "Card #980: alert state cleanup/pruning serialized symmetrically under execution:live_intake_alert_state:v1 lock with 5s lock_timeout."
+    },
+    {
+      "statement_key": "execution:read:2bc0c1d1814ac8a6",
+      "file": "ml-controller/services/live_intake_lease.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_lease_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:write:0253b7e02020fc32",
+      "file": "ml-controller/services/live_intake_lease.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "live_intake_lease_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_lease:v1', 0))",
+      "lock_rationale": "Card #980: Distributed singleton submission lock acquire (seed / idle->active / expired takeover) and release serialized inside one PG transaction under execution:live_intake_lease:v1 advisory lock with 5s lock_timeout."
+    },
+    {
+      "statement_key": "execution:write:2deca068fb0aa6e7",
+      "file": "ml-controller/services/live_intake_lease.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "live_intake_lease_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_lease:v1', 0))",
+      "lock_rationale": "Card #980: Distributed singleton submission lock acquire (seed / idle->active / expired takeover) and release serialized inside one PG transaction under execution:live_intake_lease:v1 advisory lock with 5s lock_timeout."
+    },
+    {
+      "statement_key": "execution:write:544819c9b791166a",
+      "file": "ml-controller/services/live_intake_lease.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "live_intake_lease_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_lease:v1', 0))",
+      "lock_rationale": "Card #980: Distributed singleton submission lock acquire (seed / idle->active / expired takeover) and release serialized inside one PG transaction under execution:live_intake_lease:v1 advisory lock with 5s lock_timeout."
+    },
+    {
+      "statement_key": "execution:write:da4bd046501a6e71",
+      "file": "ml-controller/services/live_intake_lease.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "live_intake_lease_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_lease:v1', 0))",
+      "lock_rationale": "Card #980: Distributed singleton submission lock acquire (seed / idle->active / expired takeover) and release serialized inside one PG transaction under execution:live_intake_lease:v1 advisory lock with 5s lock_timeout."
+    },
+    {
+      "statement_key": "execution:read:1a5b8e5ba8278248",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_daily_snapshots_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:366d46ba6a4235b5",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_cash_flows_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:4b1fb04667a528de",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_cash_flows_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:a75a5c062892e90f",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_cash_flows_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:c7eb0d06fadc1c70",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_cash_flows_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:c97a889a1e5fbd8f",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_cash_flows_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:cacdfe90fccee3a9",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_cash_flows_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:ddb668f5fe43cc29",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_daily_snapshots_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:write:1e28fd52a487d040",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "live_cash_flows_v1",
+        "live_daily_snapshots_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "sum_non_bigint_unsupported",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": true,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: EOD NAV snapshot close checks live_cash_flows_v1 SUM + prior live_daily_snapshots_v1 hash chain; serialized with shared execution:live_ledger_and_nav:v1 advisory lock + 5s lock_timeout inside one PG transaction."
+    },
+    {
+      "statement_key": "execution:write:4891ef3b82030717",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "live_cash_flows_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: External cash flows and dividend/rebate entries share execution:live_ledger_and_nav:v1 advisory lock with EOD NAV snapshot close and broker alignment inside one PG transaction."
+    },
+    {
+      "statement_key": "execution:write:69b3740213b3840f",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "live_cash_flows_v1",
+        "live_daily_snapshots_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": true,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: External cash flows and dividend/rebate entries share execution:live_ledger_and_nav:v1 advisory lock with EOD NAV snapshot close and broker alignment inside one PG transaction."
+    },
+    {
+      "statement_key": "execution:read:7a7cbcc7c67a9ee7",
+      "file": "ml-controller/services/live_ledger.py",
+      "function": "LiveLedger.list_cash_flows",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_cash_flows_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:3b46abe4b11c6ef5",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:5f0cf4d48e9fb196",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:75b0c105b5cc0ab8",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_intents",
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:a48664bcf91a193a",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:b3c762dd5fd3285f",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:c15cb5806c7df91e",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:c222393fd174e159",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_intents",
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:write:2a7970a564dfcd8f",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: Broker-ledger alignment / corporate-action adjustment checks all legs & prior alignments then writes alignment event + resolves prior-day legs inside one PG transaction sharing execution:live_ledger_and_nav:v1 with live_ledger.py."
+    },
+    {
+      "statement_key": "execution:write:7f3ca9f533b6d396",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "broker_execution_legs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: Prior-day leg resolution during broker alignment runs inside the same execution:live_ledger_and_nav:v1 transaction as the alignment event insert."
+    },
+    {
+      "statement_key": "execution:write:afffbf9098cd1860",
+      "file": "ml-controller/services/live_position_alignment.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "broker_execution_intents"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_rationale": "Card #980: Intent status refresh during broker alignment runs inside the same execution:live_ledger_and_nav:v1 transaction."
+    },
+    {
+      "statement_key": "execution:read:d07618041d784c9c",
+      "file": "tools/live/live_position_align.py",
+      "function": "_dry_run_check",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:4a461b374e1b6ffa",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:bdc17b0134a3d707",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:cec14dac23ce9fc6",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:0a0e6d1effba889f",
+      "file": "tools/live/t8_sim_harness.py",
+      "function": "_event_counts",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:0b8d1e15121171e7",
+      "file": "tools/live/t8_sim_harness.py",
+      "function": "_orders_with",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:2e7bfe97228d4a35",
+      "file": "tools/live/trial_preflight_check.py",
+      "function": "collect_live_readonly_snapshot",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_submission_control_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
     },
     {
       "statement_key": "execution:read:7086eef6aeba21eb",
@@ -6026,6 +7423,50 @@
       "verb": "SELECT",
       "tables": [
         "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:675ab1dd93af84cb",
+      "file": "worker/src/lib/liveIntakeHeartbeat.ts",
+      "function": "Rule",
+      "runtime": "worker",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_submission_control_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:8dfe73e86213a520",
+      "file": "worker/src/lib/liveIntakeHeartbeat.ts",
+      "function": "Rule",
+      "runtime": "worker",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_intake_lease_v1"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -9722,315 +11163,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "learning:read:2ca0997d903572a2",
-      "file": "ml-controller/services/ipo_prospective_inputs.py",
-      "function": "_query_inputs",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "selection_reference_snapshots_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:6fafa2d5dfab1a4d",
-      "file": "ml-controller/services/ipo_prospective_inputs.py",
-      "function": "_query_inputs",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "model_artifact_registry"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:f0adaa345dd73aaf",
-      "file": "ml-controller/services/ipo_prospective_inputs.py",
-      "function": "_query_inputs",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "predictions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:62be29e45b7fdcdf",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "_verify_frozen",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_predictions_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:2c47b7fabdc7696c",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "freeze_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_batches_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:5eeb1568bb971840",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "freeze_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_batches_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:e1b5887d1642d83d",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "freeze_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_candidates_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:write:2d56f07dc6c0d257",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "freeze_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "INSERT OR IGNORE INTO",
-      "tables": [
-        "ipo_shadow_candidates_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "learning:write:2d57a5ecb989142b",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "freeze_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "INSERT OR IGNORE INTO",
-      "tables": [
-        "ipo_shadow_batches_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "learning:write:83e124e3e3f40fef",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "freeze_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "INSERT OR IGNORE INTO",
-      "tables": [
-        "ipo_shadow_predictions_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "learning:read:0327280d572760a7",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "mature_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_daily_evaluations_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:666faa29b3b4b673",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "mature_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_batches_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:de687700fd3ab38b",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "mature_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_predictions_v1",
-        "price_horizon_labels_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:write:1ebe45becadcfc09",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "mature_daily",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "INSERT OR IGNORE INTO",
-      "tables": [
-        "ipo_shadow_daily_evaluations_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
       "statement_key": "learning:read:5e645ff6f783a560",
       "file": "ml-controller/services/l4_alpha_ev_artifact_builder.py",
       "function": "load_l4_alpha_ev_oof_training_rows",
@@ -11511,6 +12643,28 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
+      "statement_key": "learning:write:0612d80e6e927126",
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "function": "run_active8_ensemble_bundle_promotion_controller",
+      "runtime": "controller",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "model_artifact_registry"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
       "statement_key": "learning:write:0b9ff0f56cc1baad",
       "file": "ml-controller/services/model_artifact_registry.py",
       "function": "run_active8_ensemble_bundle_promotion_controller",
@@ -11523,6 +12677,28 @@
       "verb": "UPDATE",
       "tables": [
         "model_artifact_registry"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "learning:write:26dbdee01bf7f992",
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "function": "run_active8_ensemble_bundle_promotion_controller",
+      "runtime": "controller",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "active8_ensemble_artifacts_v1"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -15131,6 +16307,138 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "learning:read:445a9c8013323407",
+      "file": "ml-controller/services/r33_switch.py",
+      "function": "_observe_live_state",
+      "runtime": "controller",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "active8_ensemble_pointer_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:c304b44a97926648",
+      "file": "ml-controller/services/r33_switch.py",
+      "function": "_observe_live_state",
+      "runtime": "controller",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "active8_ensemble_artifacts_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:3fa62a1a6d995454",
+      "file": "ml-controller/services/r33_switch.py",
+      "function": "promote_r33_reinstate",
+      "runtime": "controller",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "model_champion_pointers"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:f517af6ba2b9e143",
+      "file": "ml-controller/services/r33_switch.py",
+      "function": "promote_r33_reinstate",
+      "runtime": "controller",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "model_artifact_registry"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:fb4615e87d9ab5f6",
+      "file": "ml-controller/services/r33_switch.py",
+      "function": "unwind_cutover_steps",
+      "runtime": "controller",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "active8_ensemble_artifacts_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:write:18e8f942a038ecd0",
+      "file": "ml-controller/services/r33_switch.py",
+      "function": "unwind_cutover_steps",
+      "runtime": "controller",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "active8_ensemble_artifacts_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
       "statement_key": "learning:write:60842b5157e0f946",
       "file": "ml-controller/services/recommendation_service.py",
       "function": "_build_per_model_insert_sql",
@@ -17098,72 +18406,6 @@
       "verb": "SELECT",
       "tables": [
         "model_accuracy"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:write:2695fdfbfd455b05",
-      "file": "worker/src/lib/adaptiveMetaPolicyController.ts",
-      "function": "finishDecision",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "adaptive_meta_policy_decisions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "learning:write:e8aa353cc655a368",
-      "file": "worker/src/lib/adaptiveMetaPolicyController.ts",
-      "function": "writeDecisionStart",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "adaptive_meta_policy_decisions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "learning:read:f4a68dd366e087c5",
-      "file": "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
-      "function": "listAdaptiveMetaPolicyReplayRowsAcrossDomains",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "WITH_SELECT",
-      "tables": [
-        "predictions"
       ],
       "dynamic": true,
       "machine_translatable": "no",
@@ -19244,72 +20486,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "learning:read:20f0ffe3bb62e6c1",
-      "file": "worker/src/lib/ipoShadowReadModel.ts",
-      "function": "readIpoShadow",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_candidates_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:b7bc1a94c70d309e",
-      "file": "worker/src/lib/ipoShadowReadModel.ts",
-      "function": "readIpoShadow",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_daily_evaluations_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "rowid_reference_manual_rewrite",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:bf2689d5cc2681b6",
-      "file": "worker/src/lib/ipoShadowReadModel.ts",
-      "function": "readIpoShadow",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "ipo_shadow_batches_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "learning:read:bbc8d443350a9fe0",
       "file": "worker/src/lib/l4PortfolioPlan.ts",
       "function": "assertL4PlanCurrentPolicy",
@@ -19740,72 +20916,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "learning:read:6a620b860f9f258f",
-      "file": "worker/src/lib/metaLearningResearchTrack.ts",
-      "function": "listMetaRewardLedgerRows",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "meta_reward_ledger"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:001c34dfb9027ce3",
-      "file": "worker/src/lib/metaLearningResearchTrack.ts",
-      "function": "listMetaShadowDecisionEvidence",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "meta_shadow_decisions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:26980f5275b3822b",
-      "file": "worker/src/lib/metaLearningResearchTrack.ts",
-      "function": "listMetaShadowDecisionEvidence",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "meta_shadow_cold_stats_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "learning:write:242a571cc3d98785",
       "file": "worker/src/lib/metaLearningRewardLedger.ts",
       "function": "flush",
@@ -19848,161 +20958,6 @@
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:a14f93c30503cafc",
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "function": "hydrateMatureMetaShadowDecisionRewards",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "meta_shadow_decisions",
-        "predictions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "indexed_by_manual_rewrite",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:c4a1ba59d59ca8ca",
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "function": "hydrateMatureMetaShadowDecisionRewards",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "meta_shadow_decisions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:a65306900c83d07a",
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "function": "markColdUnavailableDecisions",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "predictions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "indexed_by_manual_rewrite",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:write:6f326acd3eaba0e7",
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "function": "markColdUnavailableDecisions",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "meta_shadow_decisions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "learning:read:9c258b827f51c787",
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "function": "mergeArchivedHydrationRows",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "meta_shadow_decisions"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:write:9f1708ef4e9b0b67",
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "function": "mergeArchivedHydrationRows",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "meta_shadow_decisions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "learning:write:9d736e69b640fb83",
-      "file": "worker/src/lib/metaLearningShadowDecisions.ts",
-      "function": "persistMetaShadowDecisionRows",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "INSERT OR REPLACE INTO",
-      "tables": [
-        "meta_shadow_decisions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
     },
     {
       "statement_key": "learning:read:ae0af2a088feca2c",
@@ -30803,9 +31758,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "learning:read:c854b0ae3ed8d2ec",
+      "statement_key": "learning:read:4ceefd291091ec2b",
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "function": "<module>",
+      "function": "verifyActiveJWT",
       "runtime": "worker",
       "domain": "learning",
       "domains": [
@@ -32503,9 +33458,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "market:read:fc93e74746fbc143",
-      "file": "ml-controller/services/ipo_prospective_inputs.py",
-      "function": "_load_context",
+      "statement_key": "market:read:0450a4a4fe254690",
+      "file": "ml-controller/services/hmm_v4_inputs.py",
+      "function": "<module>",
       "runtime": "controller",
       "domain": "market",
       "domains": [
@@ -32514,7 +33469,7 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
-        "market_regime_state_history_v1"
+        "canonical_market_index_daily"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -32525,9 +33480,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "market:read:c084a8380863866f",
-      "file": "ml-controller/services/ipo_shadow.py",
-      "function": "mature_daily",
+      "statement_key": "market:read:7dba9dd2bda75443",
+      "file": "ml-controller/services/hmm_v4_inputs.py",
+      "function": "<module>",
       "runtime": "controller",
       "domain": "market",
       "domains": [
@@ -32536,7 +33491,29 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
-        "finlab_source_sessions_v1"
+        "market_trading_sessions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:c0c6a72206547ba5",
+      "file": "ml-controller/services/hmm_v4_inputs.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "market_trading_sessions"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -44390,31 +45367,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "multi_domain:read:9f373318da60946d",
-      "file": "ml-service/scripts/adaptive_meta_policy_replay.py",
-      "function": "load_rows_from_d1",
-      "runtime": "ml_service",
-      "domain": "multi_domain",
-      "domains": [
-        "core",
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "daily_recommendations",
-        "predictions",
-        "stocks"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "multi_domain:read:dcd66b0061c9b276",
       "file": "ml-service/scripts/optuna_barrier.py",
       "function": "load_prices_from_d1",
@@ -44460,31 +45412,6 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "",
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "multi_domain:read:57a35d79d73ac5bf",
-      "file": "worker/src/lib/adaptiveMetaPolicyReplayRunner.ts",
-      "function": "listAdaptiveMetaPolicyReplayRows",
-      "runtime": "worker",
-      "domain": "multi_domain",
-      "domains": [
-        "core",
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "WITH_SELECT",
-      "tables": [
-        "daily_recommendations",
-        "predictions",
-        "stocks"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
       "lock_rationale": null
     },
     {
@@ -47536,28 +48463,6 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "ops:read:2fb5e5145afc8510",
-      "file": "ml-controller/services/ipo_prospective_inputs.py",
-      "function": "_query_inputs",
-      "runtime": "controller",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "canonical_run_heads"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "ops:read:47b9d791acec396f",
       "file": "ml-controller/services/l1_no_new_entries.py",
       "function": "load_l1_no_new_entries",
@@ -47658,6 +48563,28 @@
       "verb": "UPDATE",
       "tables": [
         "maintenance_task_leases"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "ops:write:09fc98ad1bdee9dd",
+      "file": "ml-controller/services/live_intake_alerts.py",
+      "function": "_default_ops_log_writer",
+      "runtime": "controller",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "system_logs"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -48961,6 +49888,94 @@
       "requires_lock": false,
       "lock": "single_row",
       "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "ops:read:816d66abaadc3709",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "ops_chain_stage_state_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:8fa4f0dd450c5259",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "scheduler_execution_tickets_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "unexpected_expression_token",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:fc56038a496c4615",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "scheduler_execution_tickets_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:821453801f254d25",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.scope_violations",
+      "runtime": "tools_scripts",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "pipeline_stage_runs"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
     },
     {
       "statement_key": "ops:read:3d66c4825a54f761",
@@ -62931,9 +63946,53 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:3b4b23c1df120146",
+      "statement_key": "ops:read:0919b4d7c0ffe8b1",
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "function": "<module>",
+      "function": "verifyActiveJWT",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "artifact_expected_digests_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:209d80d3f2028872",
+      "file": "worker/src/routes/adminWriteRoutes.ts",
+      "function": "verifyActiveJWT",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "artifact_expected_digests_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:44ebc3d5b5a45d9f",
+      "file": "worker/src/routes/adminWriteRoutes.ts",
+      "function": "verifyActiveJWT",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -62953,9 +64012,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:52bd835761ef4f31",
+      "statement_key": "ops:read:a71a5ed939d9e6c4",
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "function": "<module>",
+      "function": "verifyActiveJWT",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -62975,9 +64034,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:650e717ee0a5ce91",
+      "statement_key": "ops:read:d5034262502041a0",
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "function": "<module>",
+      "function": "verifyActiveJWT",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -62997,62 +64056,18 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:6dee3cccde6a6005",
+      "statement_key": "ops:write:837e0e31a0435050",
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "function": "<module>",
-      "runtime": "worker",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "artifact_expected_digests_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "ops:read:9fb1c6fc3d3d7e0c",
-      "file": "worker/src/routes/adminWriteRoutes.ts",
-      "function": "<module>",
-      "runtime": "worker",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "artifact_expected_digests_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "ops:write:1c48881a37bf745f",
-      "file": "worker/src/routes/adminWriteRoutes.ts",
-      "function": "<module>",
+      "function": "verifyActiveJWT",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
         "ops"
       ],
       "direction": "write",
-      "verb": "INSERT INTO",
+      "verb": "INSERT OR IGNORE INTO",
       "tables": [
-        "cost_events"
+        "artifact_expected_digests_v1"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -63063,18 +64078,18 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "ops:write:a85ad950a3ff05cc",
+      "statement_key": "ops:write:d08f3dfc29d5086e",
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "function": "<module>",
+      "function": "verifyActiveJWT",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
         "ops"
       ],
       "direction": "write",
-      "verb": "INSERT OR IGNORE INTO",
+      "verb": "INSERT INTO",
       "tables": [
-        "artifact_expected_digests_v1"
+        "cost_events"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -63892,6 +64907,50 @@
       "verb": "SELECT",
       "tables": [
         "premarket_serving_predictions_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:1e01ade2401b0ab2",
+      "file": "ml-controller/services/live_paper_reader.py",
+      "function": "D1PaperReader.orders",
+      "runtime": "controller",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:866be51fc5b5d4f6",
+      "file": "ml-controller/services/live_paper_reader.py",
+      "function": "D1PaperReader.portfolio_value",
+      "runtime": "controller",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_order_sizing_v1"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -64818,6 +65877,117 @@
       "verb": "SELECT",
       "tables": [
         "l4_portfolio_plans_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:2b9fb98499cfbb58",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "pending_buy_items",
+        "pending_buy_runs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:3b9ba4e0a1711f44",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.identity",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "l4_portfolio_plans_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:4f781d898f439b5d",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.nav_quote_date_mismatch",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:4e76a7b20775c47f",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.net_excess_days",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_daily_snapshots"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:95a0fc1abd17d825",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.net_excess_days",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_orders"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -68330,6 +69500,28 @@
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:write:bb8347e9b01b6946",
+      "file": "worker/src/lib/paperEntryTasks.ts",
+      "function": "shouldPersistActiveExecutionStatus",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_order_sizing_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
     },
     {
       "statement_key": "paper:write:c580b7a7f9ac7e2a",
@@ -75363,6 +76555,46 @@
       "statement_key": "system_meta:read:d5f61d9bae1d490d",
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "materialize_canonical_to_d1",
+      "runtime": "tools_scripts",
+      "domain": "system_meta",
+      "domains": [],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "sqlite_master"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "sqlite_system_meta",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "system_meta:read:51ddf1ae9244b3c8",
+      "file": "tools/live/trial_preflight_check.py",
+      "function": "collect_live_readonly_snapshot",
+      "runtime": "tools_scripts",
+      "domain": "system_meta",
+      "domains": [],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "sqlite_master"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "sqlite_system_meta",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "system_meta:read:9e2f89f148d5c748",
+      "file": "tools/live/trial_preflight_check.py",
+      "function": "collect_live_readonly_snapshot",
       "runtime": "tools_scripts",
       "domain": "system_meta",
       "domains": [],

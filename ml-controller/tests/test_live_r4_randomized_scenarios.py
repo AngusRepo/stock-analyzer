@@ -43,6 +43,16 @@ from services import live_intake as li  # noqa: E402
 from services.broker_execution_contract import TERMINAL_LEG_STATES, sign_packet  # noqa: E402
 from services.broker_execution_repository import D1BrokerExecutionRepository  # noqa: E402
 from services.finlab_execution_gateway import BrokerOrderRejected, PersistentFinlabExecutionGateway  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@pytest.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({"execution": "d1"})):
+        yield
 from services.finlab_live_submit_service import run_finlab_live_submit  # noqa: E402
 from services.live_position_alignment import (  # noqa: E402
     align_ledger_with_broker,

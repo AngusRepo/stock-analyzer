@@ -14,6 +14,24 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { writeSystemLog } from './notify'
 import { sendOperatorAlertBestEffort, type OperatorAlertEnv } from './operatorAlert'
+import {
+  freezeFlowRouting,
+  routedQueryFirst,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from './pgNativeRouting'
+
+export const LIVE_INTAKE_HEARTBEAT_CONTROL_SQL: DualSqlSpec = {
+  id: 'exec.live_intake_heartbeat.latest_control_action',
+  d1Sql: 'SELECT action FROM live_submission_control_v1 ORDER BY sequence DESC LIMIT 1',
+  pgSql: 'SELECT action FROM execution.live_submission_control_v1 ORDER BY sequence DESC LIMIT 1',
+}
+
+export const LIVE_INTAKE_HEARTBEAT_LEASE_SQL: DualSqlSpec = {
+  id: 'exec.live_intake_heartbeat.lease_last_success',
+  d1Sql: "SELECT last_success_at FROM live_intake_lease_v1 WHERE lease_key='live_intake_runner' LIMIT 1",
+  pgSql: "SELECT last_success_at FROM execution.live_intake_lease_v1 WHERE lease_key = 'live_intake_runner' LIMIT 1",
+}
 
 export const LIVE_INTAKE_HEARTBEAT_KV_KEY = 'live:intake:heartbeat:v1'
 export const LIVE_INTAKE_HEARTBEAT_ALERT_PREFIX = 'live:intake:heartbeat_alert:v1:'
@@ -168,33 +186,53 @@ export async function recordLiveIntakeHeartbeat(
   return record
 }
 
-async function defaultReadExecutionControlAndLease(env: Bindings): Promise<{
+async function defaultReadExecutionControlAndLease(
+  env: Bindings,
+  routing?: FlowRoutingContext,
+): Promise<{
   controlOpen: boolean
   leaseLastSuccessAt: string | null
 }> {
-  let db: D1Database | null = null
+  let ctx: FlowRoutingContext
   try {
-    db = databaseForDataDomain(env, 'execution')
+    ctx = routing ?? await freezeFlowRouting(env, ['execution'])
   } catch {
     return { controlOpen: false, leaseLastSuccessAt: null }
   }
-  if (!db || typeof (db as { prepare?: unknown }).prepare !== 'function') {
-    return { controlOpen: false, leaseLastSuccessAt: null }
+  const engine = ctx.getEngine('execution')
+  let db: D1Database | null = null
+  if (engine === 'd1') {
+    try {
+      db = databaseForDataDomain(env, 'execution')
+    } catch {
+      return { controlOpen: false, leaseLastSuccessAt: null }
+    }
+    if (!db || typeof (db as { prepare?: unknown }).prepare !== 'function') {
+      return { controlOpen: false, leaseLastSuccessAt: null }
+    }
   }
   let controlOpen = false
   let leaseLastSuccessAt: string | null = null
   try {
-    const ctrl = await db.prepare(
-      'SELECT action FROM live_submission_control_v1 ORDER BY sequence DESC LIMIT 1',
-    ).first<{ action?: string }>()
+    const ctrl = await routedQueryFirst<{ action?: string }>(
+      ctx,
+      'execution',
+      db,
+      LIVE_INTAKE_HEARTBEAT_CONTROL_SQL,
+      [],
+    )
     controlOpen = ctrl?.action === 'resume'
   } catch {
     controlOpen = false
   }
   try {
-    const lease = await db.prepare(
-      "SELECT last_success_at FROM live_intake_lease_v1 WHERE lease_key='live_intake_runner' LIMIT 1",
-    ).first<{ last_success_at?: string | null }>()
+    const lease = await routedQueryFirst<{ last_success_at?: string | null }>(
+      ctx,
+      'execution',
+      db,
+      LIVE_INTAKE_HEARTBEAT_LEASE_SQL,
+      [],
+    )
     leaseLastSuccessAt = typeof lease?.last_success_at === 'string' ? lease.last_success_at : null
   } catch {
     leaseLastSuccessAt = null

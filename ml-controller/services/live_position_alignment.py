@@ -28,6 +28,191 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
 
 from services.broker_execution_contract import CLOCK_SKEW_SECONDS, TERMINAL_LEG_STATES, canonical_json, parse_time
+from services.pg_native_routing import (
+    DualSql,
+    FlowRoutingContext,
+    active_routing_engine,
+    routed_pg_transaction,
+    routed_query,
+)
+
+
+# Card #980: Shared lock with live_ledger.py (NAV close + cash flows/dividends/rebates +
+# alignment / corporate actions MUST share the exact same advisory lock key).
+LIVE_LEDGER_AND_NAV_PG_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '5s'"
+LIVE_LEDGER_AND_NAV_PG_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))"
+)
+
+_ALIGN_SQL_LOAD_DELTAS = DualSql(
+    statement_id="exec.live_alignment.load_deltas",
+    d1_sql=(
+        """SELECT event_id, event_time, payload_json
+           FROM broker_execution_events
+           WHERE broker_order_id IS NULL AND leg_id IS NULL
+             AND event_type = ? AND source = ? AND event_status = ?
+           ORDER BY event_time, received_at, event_id"""
+    ),
+    pg_sql=(
+        "SELECT event_id, event_time, payload_json "
+        "FROM execution.broker_execution_events "
+        "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+        "AND event_type = $1 AND source = $2 AND event_status = $3 "
+        "ORDER BY event_time, received_at, event_id"
+    ),
+)
+
+_ALIGN_SQL_ALL_LEGS = DualSql(
+    statement_id="exec.live_alignment.all_legs",
+    d1_sql=(
+        """SELECT
+             l.leg_id, l.intent_id, l.client_tag, l.requested_shares,
+             l.filled_shares, l.status, l.broker_order_id, l.last_error,
+             i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json
+           FROM broker_execution_legs l
+           JOIN broker_execution_intents i ON i.intent_id = l.intent_id"""
+    ),
+    pg_sql=(
+        "SELECT l.leg_id, l.intent_id, l.client_tag, l.requested_shares, "
+        "l.filled_shares, l.status, l.broker_order_id, l.last_error, "
+        "i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json "
+        "FROM execution.broker_execution_legs l "
+        "JOIN execution.broker_execution_intents i ON i.intent_id = l.intent_id"
+    ),
+)
+
+_ALIGN_SQL_SYMBOL_LEGS = DualSql(
+    statement_id="exec.live_alignment.symbol_legs",
+    d1_sql=(
+        """SELECT
+             l.leg_id, l.intent_id, l.client_tag, l.requested_shares,
+             l.filled_shares, l.status, l.broker_order_id, l.last_error,
+             i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json
+           FROM broker_execution_legs l
+           JOIN broker_execution_intents i ON i.intent_id = l.intent_id
+           WHERE i.symbol = ?"""
+    ),
+    pg_sql=(
+        "SELECT l.leg_id, l.intent_id, l.client_tag, l.requested_shares, "
+        "l.filled_shares, l.status, l.broker_order_id, l.last_error, "
+        "i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json "
+        "FROM execution.broker_execution_legs l "
+        "JOIN execution.broker_execution_intents i ON i.intent_id = l.intent_id "
+        "WHERE i.symbol = $1"
+    ),
+)
+
+_ALIGN_SQL_LEG_STATUSES_BY_INTENT = DualSql(
+    statement_id="exec.live_alignment.leg_statuses_by_intent",
+    d1_sql="SELECT status FROM broker_execution_legs WHERE intent_id = ?",
+    pg_sql="SELECT status FROM execution.broker_execution_legs WHERE intent_id = $1",
+)
+
+_ALIGN_SQL_REFRESH_INTENT_STATUS = DualSql(
+    statement_id="exec.live_alignment.refresh_intent_status",
+    d1_sql="UPDATE broker_execution_intents SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE intent_id = ?",
+    pg_sql=(
+        "UPDATE execution.broker_execution_intents "
+        "SET status = $1, "
+        "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+        "WHERE intent_id = $2"
+    ),
+)
+
+_ALIGN_SQL_FIND_BY_EVIDENCE = DualSql(
+    statement_id="exec.live_alignment.find_by_evidence",
+    d1_sql=(
+        """SELECT event_id, payload_json
+           FROM broker_execution_events
+           WHERE broker_order_id IS NULL AND leg_id IS NULL
+             AND event_type = ? AND source = ? AND event_status = ?
+           ORDER BY event_time DESC, received_at DESC, event_id DESC"""
+    ),
+    pg_sql=(
+        "SELECT event_id, payload_json "
+        "FROM execution.broker_execution_events "
+        "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+        "AND event_type = $1 AND source = $2 AND event_status = $3 "
+        "ORDER BY event_time DESC, received_at DESC, event_id DESC"
+    ),
+)
+
+_ALIGN_SQL_FIND_BY_EVENT_ID = DualSql(
+    statement_id="exec.live_alignment.find_by_event_id",
+    d1_sql="SELECT event_id, payload_json FROM broker_execution_events WHERE event_id = ? LIMIT 1",
+    pg_sql="SELECT event_id, payload_json FROM execution.broker_execution_events WHERE event_id = $1 LIMIT 1",
+)
+
+_ALIGN_SQL_RESOLVE_PRIOR_DAY_LEG = DualSql(
+    statement_id="exec.live_alignment.resolve_prior_day_leg",
+    d1_sql=(
+        """UPDATE broker_execution_legs
+               SET status = ?,
+                   completed_at = COALESCE(completed_at, ?),
+                   last_error = COALESCE(last_error, ?),
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE leg_id = ?"""
+    ),
+    pg_sql=(
+        "UPDATE execution.broker_execution_legs "
+        "SET status = $1, "
+        "completed_at = COALESCE(completed_at, $2::text), "
+        "last_error = COALESCE(last_error, $3::text), "
+        "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+        "WHERE leg_id = $4"
+    ),
+)
+
+_ALIGN_SQL_INSERT_EVENT = DualSql(
+    statement_id="exec.live_alignment.insert_event",
+    d1_sql=(
+        """INSERT INTO broker_execution_events
+           (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
+            event_status, event_time, exchange_sequence, payload_json, source)
+           VALUES (?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(event_id) DO NOTHING"""
+    ),
+    pg_sql=(
+        "INSERT INTO execution.broker_execution_events "
+        "(event_id, intent_id, leg_id, broker_order_id, client_tag, event_type, "
+        "event_status, event_time, exchange_sequence, payload_json, source) "
+        "VALUES ($1, NULL, NULL, NULL, NULL, $2, $3, $4, $5, $6, $7) "
+        "ON CONFLICT (event_id) DO NOTHING"
+    ),
+)
+
+_ALIGN_SQL_LIST_ALIGNMENTS = DualSql(
+    statement_id="exec.live_alignment.list_alignments",
+    d1_sql=(
+        """SELECT event_id, event_time, exchange_sequence, payload_json
+           FROM broker_execution_events
+           WHERE broker_order_id IS NULL AND leg_id IS NULL
+             AND event_type = ? AND source = ? AND event_status = ?
+           ORDER BY event_time DESC, received_at DESC, event_id DESC
+           LIMIT ?"""
+    ),
+    pg_sql=(
+        "SELECT event_id, event_time, exchange_sequence, payload_json "
+        "FROM execution.broker_execution_events "
+        "WHERE broker_order_id IS NULL AND leg_id IS NULL "
+        "AND event_type = $1 AND source = $2 AND event_status = $3 "
+        "ORDER BY event_time DESC, received_at DESC, event_id DESC "
+        "LIMIT $4"
+    ),
+)
+
+LIVE_POSITION_ALIGNMENT_DUAL_SQLS: tuple[DualSql, ...] = (
+    _ALIGN_SQL_LOAD_DELTAS,
+    _ALIGN_SQL_ALL_LEGS,
+    _ALIGN_SQL_SYMBOL_LEGS,
+    _ALIGN_SQL_LEG_STATUSES_BY_INTENT,
+    _ALIGN_SQL_REFRESH_INTENT_STATUS,
+    _ALIGN_SQL_FIND_BY_EVIDENCE,
+    _ALIGN_SQL_FIND_BY_EVENT_ID,
+    _ALIGN_SQL_RESOLVE_PRIOR_DAY_LEG,
+    _ALIGN_SQL_INSERT_EVENT,
+    _ALIGN_SQL_LIST_ALIGNMENTS,
+)
 
 
 QueryFn = Callable[[str, list[Any] | None, float], list[dict[str, Any]]]
@@ -138,23 +323,45 @@ def normalize_broker_holdings(
     return totals
 
 
+def _run_align_query(
+    query_fn: QueryFn,
+    dual_sql: DualSql,
+    params: list[Any],
+    *,
+    timeout: float = 5.0,
+    routing: FlowRoutingContext | None = None,
+    tx: Any = None,
+) -> list[dict[str, Any]]:
+    if tx is not None:
+        return tx.query(dual_sql.pg_sql, params, statement_id=dual_sql.statement_id)
+    return routed_query(
+        "execution",
+        lambda sql, p=None: query_fn(sql, p, timeout),
+        dual_sql,
+        params,
+        routing=routing,
+        timeout=timeout,
+    )
+
+
 def _load_alignment_deltas(
     query_fn: QueryFn,
     *,
     symbol: str | None = None,
     timeout: float = 5.0,
+    routing: FlowRoutingContext | None = None,
+    tx: Any = None,
 ) -> tuple[dict[str, int], set[str], set[str]]:
     """Aggregate recorded broker alignment deltas, adopted-unbought flags, and resolved overfilled leg IDs."""
     # Filter broker_order_id IS NULL AND leg_id IS NULL so SQLite uses idx_broker_events_unmatched
     # instead of scanning the entire broker_execution_events table (CR r4 suggestion 2).
-    rows = query_fn(
-        """SELECT event_id, event_time, payload_json
-           FROM broker_execution_events
-           WHERE broker_order_id IS NULL AND leg_id IS NULL
-             AND event_type = ? AND source = ? AND event_status = ?
-           ORDER BY event_time, received_at, event_id""",
+    rows = _run_align_query(
+        query_fn,
+        _ALIGN_SQL_LOAD_DELTAS,
         [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
-        timeout,
+        timeout=timeout,
+        routing=routing,
+        tx=tx,
     )
     deltas: dict[str, int] = {}
     adopted: set[str] = set()
@@ -330,19 +537,14 @@ def compute_all_system_position_ledgers(
     today: str | None = None,
     now: datetime | None = None,
     timeout: float = 5.0,
+    routing: FlowRoutingContext | None = None,
+    tx: Any = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute per-symbol system execution ledgers for all symbols in one batched query."""
-    leg_rows = query_fn(
-        """SELECT
-             l.leg_id, l.intent_id, l.client_tag, l.requested_shares,
-             l.filled_shares, l.status, l.broker_order_id, l.last_error,
-             i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json
-           FROM broker_execution_legs l
-           JOIN broker_execution_intents i ON i.intent_id = l.intent_id""",
-        [],
-        timeout,
+    leg_rows = _run_align_query(query_fn, _ALIGN_SQL_ALL_LEGS, [], timeout=timeout, routing=routing, tx=tx)
+    deltas, adopted, resolved_overfills = _load_alignment_deltas(
+        query_fn, timeout=timeout, routing=routing, tx=tx
     )
-    deltas, adopted, resolved_overfills = _load_alignment_deltas(query_fn, timeout=timeout)
     return _aggregate_leg_rows(
         leg_rows,
         deltas,
@@ -362,6 +564,8 @@ def compute_system_position_ledger(
     today: str | None = None,
     now: datetime | None = None,
     timeout: float = 5.0,
+    routing: FlowRoutingContext | None = None,
+    tx: Any = None,
 ) -> dict[str, Any]:
     """Single shared system execution ledger computation used by both Live intake and Gateway.
 
@@ -377,18 +581,10 @@ def compute_system_position_ledger(
     - sell_leg_keys (idempotency_keys of sell intents already tracked in broker_execution_legs; r4 F5)
     """
     sym = str(symbol or "").strip()
-    leg_rows = query_fn(
-        """SELECT
-             l.leg_id, l.intent_id, l.client_tag, l.requested_shares,
-             l.filled_shares, l.status, l.broker_order_id, l.last_error,
-             i.idempotency_key, i.trade_date, i.symbol, i.side, i.packet_json
-           FROM broker_execution_legs l
-           JOIN broker_execution_intents i ON i.intent_id = l.intent_id
-           WHERE i.symbol = ?""",
-        [sym],
-        timeout,
+    leg_rows = _run_align_query(query_fn, _ALIGN_SQL_SYMBOL_LEGS, [sym], timeout=timeout, routing=routing, tx=tx)
+    deltas, adopted, resolved_overfills = _load_alignment_deltas(
+        query_fn, symbol=sym, timeout=timeout, routing=routing, tx=tx
     )
-    deltas, adopted, resolved_overfills = _load_alignment_deltas(query_fn, symbol=sym, timeout=timeout)
     ledgers = _aggregate_leg_rows(
         leg_rows,
         deltas,
@@ -487,6 +683,8 @@ def check_broker_ledger_alignment(
     today: str | None = None,
     now: datetime | None = None,
     timeout: float = 5.0,
+    routing: FlowRoutingContext | None = None,
+    tx: Any = None,
 ) -> dict[str, Any]:
     """Compare system execution ledger holdings & open orders against broker actuals.
 
@@ -496,7 +694,9 @@ def check_broker_ledger_alignment(
     - Daily close reconciliation W1/W2 (PR #916 / Card #963)
     """
     broker_map = normalize_broker_holdings(broker_holdings)
-    ledgers = compute_all_system_position_ledgers(query_fn, today=today, now=now, timeout=timeout)
+    ledgers = compute_all_system_position_ledgers(
+        query_fn, today=today, now=now, timeout=timeout, routing=routing, tx=tx
+    )
     all_symbols = sorted(set(ledgers.keys()) | set(broker_map.keys()))
 
     ledger_holdings: dict[str, int] = {}
@@ -572,13 +772,13 @@ def _refresh_intent_status_for_alignment(
     intent_id: str,
     *,
     timeout: float = 5.0,
+    routing: FlowRoutingContext | None = None,
+    tx: Any = None,
 ) -> None:
     if not intent_id:
         return
-    legs = query_fn(
-        "SELECT status FROM broker_execution_legs WHERE intent_id = ?",
-        [intent_id],
-        timeout,
+    legs = _run_align_query(
+        query_fn, _ALIGN_SQL_LEG_STATUSES_BY_INTENT, [intent_id], timeout=timeout, routing=routing, tx=tx
     )
     statuses = {str(leg.get("status") or "RESERVED") for leg in legs}
     if not statuses:
@@ -599,11 +799,14 @@ def _refresh_intent_status_for_alignment(
         status = "ACKNOWLEDGED"
     else:
         status = "RESERVED"
-    execute_fn(
-        "UPDATE broker_execution_intents SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE intent_id = ?",
-        [status, intent_id],
-        timeout,
-    )
+    if tx is not None:
+        tx.execute(
+            _ALIGN_SQL_REFRESH_INTENT_STATUS.pg_sql,
+            [status, intent_id],
+            statement_id=_ALIGN_SQL_REFRESH_INTENT_STATUS.statement_id,
+        )
+    else:
+        execute_fn(_ALIGN_SQL_REFRESH_INTENT_STATUS.d1_sql, [status, intent_id], timeout)
 
 
 def _find_alignment_by_evidence(
@@ -611,15 +814,16 @@ def _find_alignment_by_evidence(
     evidence_sha256: str,
     *,
     timeout: float = 5.0,
+    routing: FlowRoutingContext | None = None,
+    tx: Any = None,
 ) -> tuple[str, dict[str, Any]] | None:
-    rows = query_fn(
-        """SELECT event_id, payload_json
-           FROM broker_execution_events
-           WHERE broker_order_id IS NULL AND leg_id IS NULL
-             AND event_type = ? AND source = ? AND event_status = ?
-           ORDER BY event_time DESC, received_at DESC, event_id DESC""",
+    rows = _run_align_query(
+        query_fn,
+        _ALIGN_SQL_FIND_BY_EVIDENCE,
         [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
-        timeout,
+        timeout=timeout,
+        routing=routing,
+        tx=tx,
     )
     for row in rows:
         try:
@@ -651,6 +855,7 @@ def align_ledger_with_broker(
     today: str | None = None,
     now: datetime | None = None,
     timeout: float = 5.0,
+    routing: FlowRoutingContext | None = None,
 ) -> dict[str, Any]:
     """Record an explicit append-only alignment snapshot aligning system ledger to broker holdings.
 
@@ -717,68 +922,33 @@ def align_ledger_with_broker(
             return False
         return True
 
-    # Idempotency check by request_id/alignment_id BEFORE applying any delta.
-    existing = query_fn(
-        "SELECT event_id, payload_json FROM broker_execution_events WHERE event_id = ? LIMIT 1",
-        [event_id],
-        timeout,
-    )
-    if existing:
-        try:
-            saved = json.loads(str(existing[0].get("payload_json") or "{}"))
-        except (TypeError, ValueError):
-            saved = {}
-        if not _matches_saved(saved):
-            return {
-                "status": "conflict",
-                "aligned": False,
-                "reason": "alignment_request_id_conflict",
-                "alignment_id": alignment_id,
-                "event_id": event_id,
-            }
-        after = check_broker_ledger_alignment(
-            query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current, timeout=timeout
+    def _run_body(tx: Any = None) -> dict[str, Any]:
+        # Idempotency check by request_id/alignment_id BEFORE applying any delta.
+        existing = _run_align_query(
+            query_fn, _ALIGN_SQL_FIND_BY_EVENT_ID, [event_id], timeout=timeout, routing=routing, tx=tx
         )
-        return {
-            "status": "idempotent_replay",
-            "aligned": after["aligned"],
-            "alignment_id": alignment_id,
-            "event_id": event_id,
-            "evidence_sha256": saved.get("evidence_sha256"),
-            "alignment_kind": saved.get("alignment_kind"),
-            "net_proceeds_twd": saved.get("net_proceeds_twd"),
-            "business_date": saved.get("business_date"),
-            "actor": clean_actor,
-            "reason": saved.get("reason"),
-            "aligned_at": saved.get("aligned_at"),
-            "adjustments": list(saved.get("adjustments") or []),
-            "resolved_prior_day_legs": list(saved.get("resolved_prior_day_legs") or []),
-            "resolved_overfilled_legs": list(saved.get("resolved_overfilled_legs") or []),
-            "before": after,
-            "after": after,
-        }
-
-    # SA 12/26 idempotency by evidence_sha256: re-applying the same evidence writes only once.
-    if clean_evidence is not None:
-        ev_match = _find_alignment_by_evidence(query_fn, clean_evidence, timeout=timeout)
-        if ev_match is not None:
-            saved_event_id, saved = ev_match
+        if existing:
+            try:
+                saved = json.loads(str(existing[0].get("payload_json") or "{}"))
+            except (TypeError, ValueError):
+                saved = {}
             if not _matches_saved(saved):
                 return {
                     "status": "conflict",
                     "aligned": False,
-                    "reason": "alignment_evidence_sha256_conflict",
-                    "alignment_id": str(saved.get("alignment_id") or alignment_id),
-                    "event_id": saved_event_id,
+                    "reason": "alignment_request_id_conflict",
+                    "alignment_id": alignment_id,
+                    "event_id": event_id,
                 }
             after = check_broker_ledger_alignment(
-                query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current, timeout=timeout
+                query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current,
+                timeout=timeout, routing=routing, tx=tx,
             )
             return {
                 "status": "idempotent_replay",
                 "aligned": after["aligned"],
-                "alignment_id": str(saved.get("alignment_id") or alignment_id),
-                "event_id": saved_event_id,
+                "alignment_id": alignment_id,
+                "event_id": event_id,
                 "evidence_sha256": saved.get("evidence_sha256"),
                 "alignment_kind": saved.get("alignment_kind"),
                 "net_proceeds_twd": saved.get("net_proceeds_twd"),
@@ -793,175 +963,207 @@ def align_ledger_with_broker(
                 "after": after,
             }
 
-    before = check_broker_ledger_alignment(
-        query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current, timeout=timeout
-    )
-    if before["open_order_mismatches"]:
-        return {
-            "status": "blocked",
-            "aligned": False,
-            "reason": "open_order_mismatches_present",
-            "alignment_id": alignment_id,
-            "before": before,
-            "after": before,
-        }
-    if before["unreconciled_prior_day_legs"] and not resolve_prior_day_legs:
-        return {
-            "status": "blocked",
-            "aligned": False,
-            "reason": "unreconciled_prior_day_legs_present",
-            "alignment_id": alignment_id,
-            "before": before,
-            "after": before,
-        }
-    if before["unexpected_broker_symbols"] and not allow_adopt_unbought:
-        return {
-            "status": "blocked",
-            "aligned": False,
-            "reason": "unexpected_broker_holdings_without_system_buy",
-            "unexpected_broker_symbols": list(before["unexpected_broker_symbols"]),
-            "alignment_id": alignment_id,
-            "before": before,
-            "after": before,
-        }
-
-    # Exact share diff validation (SA 12/26): reject even +1/-1 share discrepancy.
-    if expected_deltas is not None:
-        normalized_expected: dict[str, int] = {}
-        for sym_raw, delta_raw in expected_deltas.items():
-            sym_clean = str(sym_raw or "").strip()
-            if not sym_clean or isinstance(delta_raw, bool) or not isinstance(delta_raw, int):
-                raise ValueError("alignment_expected_deltas_invalid")
-            normalized_expected[sym_clean] = delta_raw
-        actual_diffs = {
-            item["symbol"]: int(item["diff_shares"]) for item in before["mismatches"]
-        }
-        for sym, exp_delta in normalized_expected.items():
-            actual_delta = int(broker_map.get(sym, 0)) - int(before["ledger_holdings"].get(sym, 0))
-            if actual_delta != exp_delta:
+        # SA 12/26 idempotency by evidence_sha256: re-applying the same evidence writes only once.
+        if clean_evidence is not None:
+            ev_match = _find_alignment_by_evidence(query_fn, clean_evidence, timeout=timeout, routing=routing, tx=tx)
+            if ev_match is not None:
+                saved_event_id, saved = ev_match
+                if not _matches_saved(saved):
+                    return {
+                        "status": "conflict",
+                        "aligned": False,
+                        "reason": "alignment_evidence_sha256_conflict",
+                        "alignment_id": str(saved.get("alignment_id") or alignment_id),
+                        "event_id": saved_event_id,
+                    }
+                after = check_broker_ledger_alignment(
+                    query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current,
+                    timeout=timeout, routing=routing, tx=tx,
+                )
                 return {
-                    "status": "blocked",
-                    "aligned": False,
-                    "reason": "alignment_share_diff_mismatch",
-                    "symbol": sym,
-                    "expected_delta_shares": exp_delta,
-                    "actual_diff_shares": actual_delta,
-                    "ledger_shares": int(before["ledger_holdings"].get(sym, 0)),
-                    "broker_shares": int(broker_map.get(sym, 0)),
-                    "alignment_id": alignment_id,
-                    "before": before,
-                    "after": before,
+                    "status": "idempotent_replay",
+                    "aligned": after["aligned"],
+                    "alignment_id": str(saved.get("alignment_id") or alignment_id),
+                    "event_id": saved_event_id,
+                    "evidence_sha256": saved.get("evidence_sha256"),
+                    "alignment_kind": saved.get("alignment_kind"),
+                    "net_proceeds_twd": saved.get("net_proceeds_twd"),
+                    "business_date": saved.get("business_date"),
+                    "actor": clean_actor,
+                    "reason": saved.get("reason"),
+                    "aligned_at": saved.get("aligned_at"),
+                    "adjustments": list(saved.get("adjustments") or []),
+                    "resolved_prior_day_legs": list(saved.get("resolved_prior_day_legs") or []),
+                    "resolved_overfilled_legs": list(saved.get("resolved_overfilled_legs") or []),
+                    "before": after,
+                    "after": after,
                 }
-        unexpected_other = [sym for sym in actual_diffs if sym not in normalized_expected]
-        if unexpected_other:
+
+        before = check_broker_ledger_alignment(
+            query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current,
+            timeout=timeout, routing=routing, tx=tx,
+        )
+        if before["open_order_mismatches"]:
             return {
                 "status": "blocked",
                 "aligned": False,
-                "reason": "alignment_unexpected_other_symbol_mismatch",
-                "unexpected_symbols": sorted(unexpected_other),
+                "reason": "open_order_mismatches_present",
+                "alignment_id": alignment_id,
+                "before": before,
+                "after": before,
+            }
+        if before["unreconciled_prior_day_legs"] and not resolve_prior_day_legs:
+            return {
+                "status": "blocked",
+                "aligned": False,
+                "reason": "unreconciled_prior_day_legs_present",
+                "alignment_id": alignment_id,
+                "before": before,
+                "after": before,
+            }
+        if before["unexpected_broker_symbols"] and not allow_adopt_unbought:
+            return {
+                "status": "blocked",
+                "aligned": False,
+                "reason": "unexpected_broker_holdings_without_system_buy",
+                "unexpected_broker_symbols": list(before["unexpected_broker_symbols"]),
                 "alignment_id": alignment_id,
                 "before": before,
                 "after": before,
             }
 
-    # CR r4 F3(4): resolve prior-day unclosed legs (expired ROD orders from earlier trading days)
-    # by transitioning them to terminal state with explicit audit trail.
-    resolved_prior_day_legs: list[dict[str, Any]] = []
-    touched_intents: set[str] = set()
-    for leg in before["unreconciled_prior_day_legs"]:
-        leg_id = str(leg.get("leg_id") or "")
-        intent_id = str(leg.get("intent_id") or "")
-        requested = int(leg.get("requested_shares") or 0)
-        filled = int(leg.get("filled_shares") or 0)
-        terminal_status = "FILLED" if (requested > 0 and filled >= requested) else "CANCELLED"
-        resolution_note = f"resolved_by_broker_alignment:{alignment_id}"
-        execute_fn(
-            """UPDATE broker_execution_legs
-               SET status = ?,
-                   completed_at = COALESCE(completed_at, ?),
-                   last_error = COALESCE(last_error, ?),
-                   updated_at = CURRENT_TIMESTAMP
-               WHERE leg_id = ?""",
-            [terminal_status, aligned_at, resolution_note, leg_id],
-            timeout,
+        # Exact share diff validation (SA 12/26): reject even +1/-1 share discrepancy.
+        if expected_deltas is not None:
+            normalized_expected: dict[str, int] = {}
+            for sym_raw, delta_raw in expected_deltas.items():
+                sym_clean = str(sym_raw or "").strip()
+                if not sym_clean or isinstance(delta_raw, bool) or not isinstance(delta_raw, int):
+                    raise ValueError("alignment_expected_deltas_invalid")
+                normalized_expected[sym_clean] = delta_raw
+            actual_diffs = {
+                item["symbol"]: int(item["diff_shares"]) for item in before["mismatches"]
+            }
+            for sym, exp_delta in normalized_expected.items():
+                actual_delta = int(broker_map.get(sym, 0)) - int(before["ledger_holdings"].get(sym, 0))
+                if actual_delta != exp_delta:
+                    return {
+                        "status": "blocked",
+                        "aligned": False,
+                        "reason": "alignment_share_diff_mismatch",
+                        "symbol": sym,
+                        "expected_delta_shares": exp_delta,
+                        "actual_diff_shares": actual_delta,
+                        "ledger_shares": int(before["ledger_holdings"].get(sym, 0)),
+                        "broker_shares": int(broker_map.get(sym, 0)),
+                        "alignment_id": alignment_id,
+                        "before": before,
+                        "after": before,
+                    }
+            unexpected_other = [sym for sym in actual_diffs if sym not in normalized_expected]
+            if unexpected_other:
+                return {
+                    "status": "blocked",
+                    "aligned": False,
+                    "reason": "alignment_unexpected_other_symbol_mismatch",
+                    "unexpected_symbols": sorted(unexpected_other),
+                    "alignment_id": alignment_id,
+                    "before": before,
+                    "after": before,
+                }
+
+        # CR r4 F3(4): resolve prior-day unclosed legs (expired ROD orders from earlier trading days)
+        # by transitioning them to terminal state with explicit audit trail.
+        resolved_prior_day_legs: list[dict[str, Any]] = []
+        touched_intents: set[str] = set()
+        for leg in before["unreconciled_prior_day_legs"]:
+            leg_id = str(leg.get("leg_id") or "")
+            intent_id = str(leg.get("intent_id") or "")
+            requested = int(leg.get("requested_shares") or 0)
+            filled = int(leg.get("filled_shares") or 0)
+            terminal_status = "FILLED" if (requested > 0 and filled >= requested) else "CANCELLED"
+            resolution_note = f"resolved_by_broker_alignment:{alignment_id}"
+            leg_params = [terminal_status, aligned_at, resolution_note, leg_id]
+            if tx is not None:
+                tx.execute(
+                    _ALIGN_SQL_RESOLVE_PRIOR_DAY_LEG.pg_sql,
+                    leg_params,
+                    statement_id=_ALIGN_SQL_RESOLVE_PRIOR_DAY_LEG.statement_id,
+                )
+            else:
+                execute_fn(_ALIGN_SQL_RESOLVE_PRIOR_DAY_LEG.d1_sql, leg_params, timeout)
+            if intent_id:
+                touched_intents.add(intent_id)
+            resolved_prior_day_legs.append({
+                "leg_id": leg_id,
+                "intent_id": intent_id,
+                "symbol": leg.get("symbol"),
+                "side": leg.get("side"),
+                "trade_date": leg.get("trade_date"),
+                "prior_status": leg.get("status"),
+                "resolved_status": terminal_status,
+                "requested_shares": requested,
+                "filled_shares": filled,
+            })
+        for intent_id in sorted(touched_intents):
+            _refresh_intent_status_for_alignment(
+                query_fn, execute_fn, intent_id, timeout=timeout, routing=routing, tx=tx
+            )
+
+        # CR r4 F3(4): collect & audit-resolve any overfilled legs (filled_shares > requested_shares).
+        resolved_overfilled_legs: list[dict[str, Any]] = []
+        for sym in sorted(before["ledgers"].keys()):
+            for over_leg in before["ledgers"][sym].get("overfilled_legs") or []:
+                resolved_overfilled_legs.append(dict(over_leg))
+
+        adjustments: list[dict[str, Any]] = []
+        for item in before["mismatches"]:
+            adj_entry: dict[str, Any] = {
+                "symbol": item["symbol"],
+                "ledger_shares_before": int(item["ledger_shares"]),
+                "broker_shares": int(item["broker_shares"]),
+                "delta_shares": int(item["broker_shares"]) - int(item["ledger_shares"]),
+                "adopted_unbought": bool(not item["has_system_buy"] and int(item["broker_shares"]) > 0),
+            }
+            if clean_kind is not None:
+                adj_entry["alignment_kind"] = clean_kind
+            if parsed_proceeds is not None and (expected_deltas is None or item["symbol"] in expected_deltas):
+                adj_entry["net_proceeds_twd"] = parsed_proceeds
+            adjustments.append(adj_entry)
+
+        approval_record = (
+            {str(k): v for k, v in wei_approval.items()}
+            if isinstance(wei_approval, Mapping)
+            else None
         )
-        if intent_id:
-            touched_intents.add(intent_id)
-        resolved_prior_day_legs.append({
-            "leg_id": leg_id,
-            "intent_id": intent_id,
-            "symbol": leg.get("symbol"),
-            "side": leg.get("side"),
-            "trade_date": leg.get("trade_date"),
-            "prior_status": leg.get("status"),
-            "resolved_status": terminal_status,
-            "requested_shares": requested,
-            "filled_shares": filled,
-        })
-    for intent_id in sorted(touched_intents):
-        _refresh_intent_status_for_alignment(query_fn, execute_fn, intent_id, timeout=timeout)
-
-    # CR r4 F3(4): collect & audit-resolve any overfilled legs (filled_shares > requested_shares).
-    resolved_overfilled_legs: list[dict[str, Any]] = []
-    for sym in sorted(before["ledgers"].keys()):
-        for over_leg in before["ledgers"][sym].get("overfilled_legs") or []:
-            resolved_overfilled_legs.append(dict(over_leg))
-
-    adjustments: list[dict[str, Any]] = []
-    for item in before["mismatches"]:
-        adj_entry: dict[str, Any] = {
-            "symbol": item["symbol"],
-            "ledger_shares_before": int(item["ledger_shares"]),
-            "broker_shares": int(item["broker_shares"]),
-            "delta_shares": int(item["broker_shares"]) - int(item["ledger_shares"]),
-            "adopted_unbought": bool(not item["has_system_buy"] and int(item["broker_shares"]) > 0),
+        evidence_material: dict[str, Any] = {
+            "schema_version": ALIGNMENT_SCHEMA_VERSION,
+            "alignment_id": alignment_id,
+            "actor": clean_actor,
+            "reason": clean_reason,
+            "broker_holdings": broker_map,
+            "ledger_holdings_before": before["ledger_holdings"],
+            "adjustments": adjustments,
         }
         if clean_kind is not None:
-            adj_entry["alignment_kind"] = clean_kind
-        if parsed_proceeds is not None and (expected_deltas is None or item["symbol"] in expected_deltas):
-            adj_entry["net_proceeds_twd"] = parsed_proceeds
-        adjustments.append(adj_entry)
+            evidence_material["alignment_kind"] = clean_kind
+        if parsed_proceeds is not None:
+            evidence_material["net_proceeds_twd"] = parsed_proceeds
+        if clean_bdate is not None:
+            evidence_material["business_date"] = clean_bdate
+        if resolved_prior_day_legs:
+            evidence_material["resolved_prior_day_legs"] = resolved_prior_day_legs
+        if resolved_overfilled_legs:
+            evidence_material["resolved_overfilled_legs"] = resolved_overfilled_legs
 
-    approval_record = (
-        {str(k): v for k, v in wei_approval.items()}
-        if isinstance(wei_approval, Mapping)
-        else None
-    )
-    evidence_material: dict[str, Any] = {
-        "schema_version": ALIGNMENT_SCHEMA_VERSION,
-        "alignment_id": alignment_id,
-        "actor": clean_actor,
-        "reason": clean_reason,
-        "broker_holdings": broker_map,
-        "ledger_holdings_before": before["ledger_holdings"],
-        "adjustments": adjustments,
-    }
-    if clean_kind is not None:
-        evidence_material["alignment_kind"] = clean_kind
-    if parsed_proceeds is not None:
-        evidence_material["net_proceeds_twd"] = parsed_proceeds
-    if clean_bdate is not None:
-        evidence_material["business_date"] = clean_bdate
-    if resolved_prior_day_legs:
-        evidence_material["resolved_prior_day_legs"] = resolved_prior_day_legs
-    if resolved_overfilled_legs:
-        evidence_material["resolved_overfilled_legs"] = resolved_overfilled_legs
+        digest = clean_evidence or _sha256(evidence_material)
+        record = {
+            **evidence_material,
+            "evidence_sha256": digest,
+            "wei_approval": approval_record,
+            "aligned_at": aligned_at,
+        }
 
-    digest = clean_evidence or _sha256(evidence_material)
-    record = {
-        **evidence_material,
-        "evidence_sha256": digest,
-        "wei_approval": approval_record,
-        "aligned_at": aligned_at,
-    }
-
-    execute_fn(
-        """INSERT INTO broker_execution_events
-           (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
-            event_status, event_time, exchange_sequence, payload_json, source)
-           VALUES (?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(event_id) DO NOTHING""",
-        [
+        insert_params = [
             event_id,
             ALIGNMENT_EVENT_TYPE,
             ALIGNMENT_EVENT_STATUS,
@@ -969,31 +1171,45 @@ def align_ledger_with_broker(
             alignment_id,
             canonical_json(record),
             ALIGNMENT_EVENT_SOURCE,
-        ],
-        timeout,
-    )
+        ]
+        if tx is not None:
+            tx.execute(
+                _ALIGN_SQL_INSERT_EVENT.pg_sql,
+                insert_params,
+                statement_id=_ALIGN_SQL_INSERT_EVENT.statement_id,
+            )
+        else:
+            execute_fn(_ALIGN_SQL_INSERT_EVENT.d1_sql, insert_params, timeout)
 
-    after = check_broker_ledger_alignment(
-        query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current, timeout=timeout
-    )
-    return {
-        "status": "aligned" if after["aligned"] else "partial",
-        "aligned": after["aligned"],
-        "alignment_id": alignment_id,
-        "event_id": event_id,
-        "evidence_sha256": digest,
-        "alignment_kind": clean_kind,
-        "net_proceeds_twd": parsed_proceeds,
-        "business_date": clean_bdate,
-        "actor": clean_actor,
-        "reason": clean_reason,
-        "aligned_at": aligned_at,
-        "adjustments": adjustments,
-        "resolved_prior_day_legs": resolved_prior_day_legs,
-        "resolved_overfilled_legs": resolved_overfilled_legs,
-        "before": before,
-        "after": after,
-    }
+        after = check_broker_ledger_alignment(
+            query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current,
+            timeout=timeout, routing=routing, tx=tx,
+        )
+        return {
+            "status": "aligned" if after["aligned"] else "partial",
+            "aligned": after["aligned"],
+            "alignment_id": alignment_id,
+            "event_id": event_id,
+            "evidence_sha256": digest,
+            "alignment_kind": clean_kind,
+            "net_proceeds_twd": parsed_proceeds,
+            "business_date": clean_bdate,
+            "actor": clean_actor,
+            "reason": clean_reason,
+            "aligned_at": aligned_at,
+            "adjustments": adjustments,
+            "resolved_prior_day_legs": resolved_prior_day_legs,
+            "resolved_overfilled_legs": resolved_overfilled_legs,
+            "before": before,
+            "after": after,
+        }
+
+    if active_routing_engine("execution", routing=routing) == "pg":
+        with routed_pg_transaction("execution", routing=routing, timeout=timeout, lock_timeout=5.0) as tx:
+            tx.execute(LIVE_LEDGER_AND_NAV_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_alignment.lock_timeout")
+            tx.query(LIVE_LEDGER_AND_NAV_PG_LOCK_SQL, (), statement_id="exec.live_alignment.lock")
+            return _run_body(tx=tx)
+    return _run_body(tx=None)
 
 
 def list_broker_ledger_alignments(
@@ -1001,18 +1217,16 @@ def list_broker_ledger_alignments(
     *,
     limit: int = 50,
     timeout: float = 5.0,
+    routing: FlowRoutingContext | None = None,
 ) -> list[dict[str, Any]]:
     """Return recent append-only broker alignment records (newest first)."""
     capped = max(1, min(int(limit), 500))
-    rows = query_fn(
-        """SELECT event_id, event_time, exchange_sequence, payload_json
-           FROM broker_execution_events
-           WHERE broker_order_id IS NULL AND leg_id IS NULL
-             AND event_type = ? AND source = ? AND event_status = ?
-           ORDER BY event_time DESC, received_at DESC, event_id DESC
-           LIMIT ?""",
+    rows = _run_align_query(
+        query_fn,
+        _ALIGN_SQL_LIST_ALIGNMENTS,
         [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS, capped],
-        timeout,
+        timeout=timeout,
+        routing=routing,
     )
     results: list[dict[str, Any]] = []
     for row in rows:

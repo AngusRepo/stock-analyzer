@@ -54,6 +54,197 @@ from services.live_trial import (
     is_trial_enabled,
     load_trial_authorization,
 )
+from services.pg_native_routing import (
+    DualSql,
+    FlowRoutingContext,
+    active_routing_engine,
+    current_flow_routing,
+    routed_execute,
+    routed_pg_transaction,
+    routed_query,
+)
+
+# Card #980: Serialize live_intake_alert_state_v1 writes identically with execution_submission_control.py.
+LIVE_INTAKE_ALERT_STATE_PG_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '5s'"
+LIVE_INTAKE_ALERT_STATE_PG_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))"
+)
+
+_INTAKE_ORDER_COLS_D1 = (
+    "paper_order_ref,trade_date,symbol,side,paper_shares,live_shares,"
+    "idempotency_key,conversion_json,conversion_sha256,status,status_reason,"
+    "sent_on,created_at,updated_at"
+)
+_INTAKE_ORDER_COLS_PG = (
+    "paper_order_ref, trade_date, symbol, side, paper_shares, live_shares, "
+    "idempotency_key, conversion_json, conversion_sha256, status, status_reason, "
+    "sent_on, created_at, updated_at"
+)
+_INTAKE_ORDER_INSERT_COLS_D1 = f"{_INTAKE_ORDER_COLS_D1},writer"
+_INTAKE_ORDER_INSERT_COLS_PG = f"{_INTAKE_ORDER_COLS_PG}, writer"
+
+_INTAKE_SQL_ALERT_INSERT = DualSql(
+    statement_id="exec.live_intake_alert_state.insert",
+    d1_sql=(
+        "INSERT INTO live_intake_alert_state_v1 (alert,alert_day,reason,token,writer,updated_at) VALUES (?,?,?,?,?,?) "
+        "ON CONFLICT(alert,alert_day,reason) DO NOTHING"
+    ),
+    pg_sql=(
+        "INSERT INTO execution.live_intake_alert_state_v1 (alert, alert_day, reason, token, writer, updated_at) "
+        "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (alert, alert_day, reason) DO NOTHING"
+    ),
+)
+_INTAKE_SQL_ALERT_GET_TOKEN = DualSql(
+    statement_id="exec.live_intake_alert_state.get_token",
+    d1_sql="SELECT token FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? AND reason=?",
+    pg_sql=(
+        "SELECT token FROM execution.live_intake_alert_state_v1 "
+        "WHERE alert = $1 AND alert_day = $2 AND reason = $3"
+    ),
+)
+_INTAKE_SQL_ALERT_PRUNE_OLD = DualSql(
+    statement_id="exec.live_intake_alert_state.prune_old",
+    d1_sql="DELETE FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day<?",
+    pg_sql="DELETE FROM execution.live_intake_alert_state_v1 WHERE alert = $1 AND alert_day < $2",
+)
+_INTAKE_SQL_ALERT_EXISTS = DualSql(
+    statement_id="exec.live_intake_alert_state.exists",
+    d1_sql="SELECT 1 FROM live_intake_alert_state_v1 WHERE alert=?",
+    pg_sql="SELECT 1 FROM execution.live_intake_alert_state_v1 WHERE alert = $1",
+)
+_INTAKE_SQL_ALERT_CLEAR = DualSql(
+    statement_id="exec.live_intake_alert_state.clear",
+    d1_sql="DELETE FROM live_intake_alert_state_v1 WHERE alert=?",
+    pg_sql="DELETE FROM execution.live_intake_alert_state_v1 WHERE alert = $1",
+)
+_INTAKE_SQL_ALERT_CLEAR_REASON = DualSql(
+    statement_id="exec.live_intake_alert_state.clear_reason",
+    d1_sql="DELETE FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? AND reason=?",
+    pg_sql=(
+        "DELETE FROM execution.live_intake_alert_state_v1 "
+        "WHERE alert = $1 AND alert_day = $2 AND reason = $3"
+    ),
+)
+_INTAKE_SQL_ALERT_LIST = DualSql(
+    statement_id="exec.live_intake_alert_state.list",
+    d1_sql="SELECT reason FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? ORDER BY updated_at, reason",
+    pg_sql=(
+        "SELECT reason FROM execution.live_intake_alert_state_v1 "
+        "WHERE alert = $1 AND alert_day = $2 ORDER BY updated_at, alert, alert_day, reason"
+    ),
+)
+_INTAKE_SQL_ORDER_GET = DualSql(
+    statement_id="exec.live_intake_orders.get",
+    d1_sql=f"SELECT {_INTAKE_ORDER_COLS_D1} FROM live_intake_orders_v1 WHERE paper_order_ref=?",
+    pg_sql=f"SELECT {_INTAKE_ORDER_COLS_PG} FROM execution.live_intake_orders_v1 WHERE paper_order_ref = $1",
+)
+_INTAKE_SQL_ORDER_INSERT = DualSql(
+    statement_id="exec.live_intake_orders.insert",
+    d1_sql=(
+        f"INSERT INTO live_intake_orders_v1 ({_INTAKE_ORDER_INSERT_COLS_D1}) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(paper_order_ref) DO NOTHING"
+    ),
+    pg_sql=(
+        f"INSERT INTO execution.live_intake_orders_v1 ({_INTAKE_ORDER_INSERT_COLS_PG}) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) "
+        "ON CONFLICT (paper_order_ref) DO NOTHING"
+    ),
+)
+_INTAKE_SQL_ORDER_TRANSITION = DualSql(
+    statement_id="exec.live_intake_orders.transition",
+    d1_sql=(
+        "UPDATE live_intake_orders_v1 SET status=?, status_reason=?, updated_at=?, "
+        "idempotency_key=COALESCE(idempotency_key, ?), sent_on=COALESCE(?, sent_on) "
+        "WHERE paper_order_ref=? AND status=? RETURNING status, status_reason"
+    ),
+    pg_sql=(
+        "UPDATE execution.live_intake_orders_v1 "
+        "SET status = $1, status_reason = $2, updated_at = $3, "
+        "idempotency_key = COALESCE(idempotency_key, $4::text), sent_on = COALESCE($5::text, sent_on) "
+        "WHERE paper_order_ref = $6 AND status = $7 RETURNING status, status_reason"
+    ),
+)
+_INTAKE_SQL_ORDER_PENDING = DualSql(
+    statement_id="exec.live_intake_orders.pending",
+    d1_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_D1} FROM live_intake_orders_v1 "
+        "WHERE status IN ('RECEIVED','DEFERRED','UNKNOWN') ORDER BY created_at, paper_order_ref"
+    ),
+    pg_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_PG} FROM execution.live_intake_orders_v1 "
+        "WHERE status IN ('RECEIVED', 'DEFERRED', 'UNKNOWN') ORDER BY created_at, paper_order_ref"
+    ),
+)
+_INTAKE_SQL_ORDER_DAY_ROWS = DualSql(
+    statement_id="exec.live_intake_orders.day_rows",
+    d1_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_D1} FROM live_intake_orders_v1 WHERE trade_date=? "
+        "ORDER BY created_at, paper_order_ref"
+    ),
+    pg_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_PG} FROM execution.live_intake_orders_v1 WHERE trade_date = $1 "
+        "ORDER BY created_at, paper_order_ref"
+    ),
+)
+_INTAKE_SQL_ORDER_SENT_ROWS = DualSql(
+    statement_id="exec.live_intake_orders.sent_rows",
+    d1_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_D1} FROM live_intake_orders_v1 WHERE sent_on=? "
+        "ORDER BY created_at, paper_order_ref"
+    ),
+    pg_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_PG} FROM execution.live_intake_orders_v1 WHERE sent_on = $1 "
+        "ORDER BY created_at, paper_order_ref"
+    ),
+)
+_INTAKE_SQL_ORDER_FIRST_DATE = DualSql(
+    statement_id="exec.live_intake_orders.first_trade_date",
+    d1_sql="SELECT MIN(trade_date) AS first FROM live_intake_orders_v1",
+    pg_sql="SELECT MIN(trade_date) AS first FROM execution.live_intake_orders_v1",
+)
+_INTAKE_SQL_ORDER_SYMBOL_ROWS = DualSql(
+    statement_id="exec.live_intake_orders.symbol_rows",
+    d1_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_D1} FROM live_intake_orders_v1 WHERE symbol=? "
+        "ORDER BY created_at, paper_order_ref"
+    ),
+    pg_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_PG} FROM execution.live_intake_orders_v1 WHERE symbol = $1 "
+        "ORDER BY created_at, paper_order_ref"
+    ),
+)
+_INTAKE_SQL_ORDER_BUY_ROWS_SINCE = DualSql(
+    statement_id="exec.live_intake_orders.buy_rows_since",
+    d1_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_D1} FROM live_intake_orders_v1 "
+        "WHERE trade_date>=? AND status IN ('RELAYED','UNKNOWN') AND side='buy' "
+        "ORDER BY created_at, paper_order_ref"
+    ),
+    pg_sql=(
+        f"SELECT {_INTAKE_ORDER_COLS_PG} FROM execution.live_intake_orders_v1 "
+        "WHERE trade_date >= $1 AND status IN ('RELAYED', 'UNKNOWN') AND side = 'buy' "
+        "ORDER BY created_at, paper_order_ref"
+    ),
+)
+
+LIVE_INTAKE_DUAL_SQLS: tuple[DualSql, ...] = (
+    _INTAKE_SQL_ALERT_INSERT,
+    _INTAKE_SQL_ALERT_GET_TOKEN,
+    _INTAKE_SQL_ALERT_PRUNE_OLD,
+    _INTAKE_SQL_ALERT_EXISTS,
+    _INTAKE_SQL_ALERT_CLEAR,
+    _INTAKE_SQL_ALERT_CLEAR_REASON,
+    _INTAKE_SQL_ALERT_LIST,
+    _INTAKE_SQL_ORDER_GET,
+    _INTAKE_SQL_ORDER_INSERT,
+    _INTAKE_SQL_ORDER_TRANSITION,
+    _INTAKE_SQL_ORDER_PENDING,
+    _INTAKE_SQL_ORDER_DAY_ROWS,
+    _INTAKE_SQL_ORDER_SENT_ROWS,
+    _INTAKE_SQL_ORDER_FIRST_DATE,
+    _INTAKE_SQL_ORDER_SYMBOL_ROWS,
+    _INTAKE_SQL_ORDER_BUY_ROWS_SINCE,
+)
 
 SCHEMA_VERSION = "live-intake-conversion-v1"
 TW = ZoneInfo("Asia/Taipei")
@@ -459,72 +650,153 @@ class IntakeRepository(Protocol):
 
 
 class D1IntakeRepository:
-    """live_intake_orders_v1 on the execution D1; the 0008 trigger keeps conversions immutable."""
+    """live_intake_orders_v1 on the execution DB; the 0008 trigger keeps conversions immutable."""
 
     _COLUMNS = ("paper_order_ref", "trade_date", "symbol", "side", "paper_shares", "live_shares",
                 "idempotency_key", "conversion_json", "conversion_sha256", "status", "status_reason",
                 "sent_on", "created_at", "updated_at")
     _INSERT_COLUMNS = (*_COLUMNS, "writer")
 
-    def __init__(self, *, query: Callable | None = None, execute: Callable | None = None,
-                 now: Callable[[], datetime] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        query: Callable | None = None,
+        execute: Callable | None = None,
+        now: Callable[[], datetime] | None = None,
+        routing: FlowRoutingContext | None = None,
+    ) -> None:
         if (query is None) != (execute is None):
             raise ValueError("both_live_intake_transports_required")
-        if query is None:
+        self._query, self._execute = query, execute
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._routing = routing if routing is not None else current_flow_routing()
+
+    def _d1_transports(self) -> tuple[Callable, Callable]:
+        if self._query is None or self._execute is None:
             from services.d1_domain_client import D1DataDomain, DomainD1Client
 
             client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
-            query, execute = client.query, client.execute
-        self._query, self._execute = query, execute
-        self._now = now or (lambda: datetime.now(timezone.utc))
+            self._query, self._execute = client.query, client.execute
+        return self._query, self._execute
+
+    def _run_query(self, dual_sql: DualSql, params: list[Any], timeout: float = 5.0) -> list[dict[str, Any]]:
+        if active_routing_engine("execution", routing=self._routing) == "d1":
+            d1_query, _ = self._d1_transports()
+            return routed_query(
+                "execution",
+                lambda sql, p=None: d1_query(sql, p, timeout),
+                dual_sql,
+                params,
+                routing=self._routing,
+                timeout=timeout,
+            )
+        return routed_query(
+            "execution",
+            lambda _sql, _p=None: [],
+            dual_sql,
+            params,
+            routing=self._routing,
+            timeout=timeout,
+        )
+
+    def _run_execute(self, dual_sql: DualSql, params: list[Any], timeout: float = 5.0) -> dict[str, Any]:
+        if active_routing_engine("execution", routing=self._routing) == "d1":
+            _, d1_execute = self._d1_transports()
+            return routed_execute(
+                "execution",
+                lambda sql, p=None: d1_execute(sql, p, timeout),
+                dual_sql,
+                params,
+                routing=self._routing,
+                timeout=timeout,
+            )
+        return routed_execute(
+            "execution",
+            lambda _sql, _p=None: {},
+            dual_sql,
+            params,
+            routing=self._routing,
+            timeout=timeout,
+        )
 
     def raise_alert(self, alert: str, day: str, reason: str) -> bool:
         """Record that the alert holds on day for reason; True only for the pass that added the
         (day, reason) row, so the ops log gets each reason once a day even if reasons alternate."""
         token, reason = uuid.uuid4().hex, reason[:300]
-        self._execute(
-            "INSERT INTO live_intake_alert_state_v1 (alert,alert_day,reason,token,writer,updated_at) VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(alert,alert_day,reason) DO NOTHING",  # a CHECK failure still raises: then logged
-            [alert, day, reason, token, "live_intake", self._now().isoformat()], 5.0)
-        rows = self._query("SELECT token FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? AND reason=?",
-                           [alert, day, reason], 5.0)
+        stamp = self._now().isoformat()
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            with routed_pg_transaction("execution", routing=self._routing, timeout=5.0, lock_timeout=5.0) as tx:
+                tx.execute(LIVE_INTAKE_ALERT_STATE_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_intake_alert_state.lock_timeout")
+                tx.query(LIVE_INTAKE_ALERT_STATE_PG_LOCK_SQL, (), statement_id="exec.live_intake_alert_state.lock")
+                tx.execute(
+                    _INTAKE_SQL_ALERT_INSERT.pg_sql,
+                    [alert, day, reason, token, "live_intake", stamp],
+                    statement_id=_INTAKE_SQL_ALERT_INSERT.statement_id,
+                )
+                rows = tx.query(
+                    _INTAKE_SQL_ALERT_GET_TOKEN.pg_sql,
+                    [alert, day, reason],
+                    statement_id=_INTAKE_SQL_ALERT_GET_TOKEN.statement_id,
+                )
+                added = bool(rows) and rows[0]["token"] == token
+                if added:
+                    tx.execute(
+                        _INTAKE_SQL_ALERT_PRUNE_OLD.pg_sql,
+                        [alert, day],
+                        statement_id=_INTAKE_SQL_ALERT_PRUNE_OLD.statement_id,
+                    )
+                return added
+
+        self._run_execute(_INTAKE_SQL_ALERT_INSERT, [alert, day, reason, token, "live_intake", stamp], 5.0)
+        rows = self._run_query(_INTAKE_SQL_ALERT_GET_TOKEN, [alert, day, reason], 5.0)
         added = bool(rows) and rows[0]["token"] == token
         if added:  # earlier days are over; keep the table to the current condition
-            self._execute("DELETE FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day<?", [alert, day], 5.0)
+            self._run_execute(_INTAKE_SQL_ALERT_PRUNE_OLD, [alert, day], 5.0)
         return added
 
     def clear_alert(self, alert: str) -> None:
         """The condition is over: the next failure is logged again. Reads first, so a healthy
         pass writes nothing."""
-        if self._query("SELECT 1 FROM live_intake_alert_state_v1 WHERE alert=?", [alert], 5.0):
-            self._execute("DELETE FROM live_intake_alert_state_v1 WHERE alert=?", [alert], 5.0)
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            if not self._run_query(_INTAKE_SQL_ALERT_EXISTS, [alert], 5.0):
+                return
+            with routed_pg_transaction("execution", routing=self._routing, timeout=5.0, lock_timeout=5.0) as tx:
+                tx.execute(LIVE_INTAKE_ALERT_STATE_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_intake_alert_state.lock_timeout")
+                tx.query(LIVE_INTAKE_ALERT_STATE_PG_LOCK_SQL, (), statement_id="exec.live_intake_alert_state.lock")
+                if tx.query(_INTAKE_SQL_ALERT_EXISTS.pg_sql, [alert], statement_id=_INTAKE_SQL_ALERT_EXISTS.statement_id):
+                    tx.execute(_INTAKE_SQL_ALERT_CLEAR.pg_sql, [alert], statement_id=_INTAKE_SQL_ALERT_CLEAR.statement_id)
+            return
+        if self._run_query(_INTAKE_SQL_ALERT_EXISTS, [alert], 5.0):
+            self._run_execute(_INTAKE_SQL_ALERT_CLEAR, [alert], 5.0)
 
     def clear_alert_reason(self, alert: str, day: str, reason: str) -> None:
         """Rollback a specific (alert, alert_day, reason) dedup row (e.g. after Discord delivery failure)."""
-        self._execute(
-            "DELETE FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? AND reason=?",
-            [alert[:100], day, reason[:300]], 5.0,
-        )
+        params = [alert[:100], day, reason[:300]]
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            with routed_pg_transaction("execution", routing=self._routing, timeout=5.0, lock_timeout=5.0) as tx:
+                tx.execute(LIVE_INTAKE_ALERT_STATE_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_intake_alert_state.lock_timeout")
+                tx.query(LIVE_INTAKE_ALERT_STATE_PG_LOCK_SQL, (), statement_id="exec.live_intake_alert_state.lock")
+                tx.execute(
+                    _INTAKE_SQL_ALERT_CLEAR_REASON.pg_sql,
+                    params,
+                    statement_id=_INTAKE_SQL_ALERT_CLEAR_REASON.statement_id,
+                )
+            return
+        self._run_execute(_INTAKE_SQL_ALERT_CLEAR_REASON, params, 5.0)
 
     def list_alerts(self, alert: str, day: str) -> list[str]:
         """List active alert reason payloads for (alert, alert_day)."""
-        rows = self._query(
-            "SELECT reason FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? ORDER BY updated_at, reason",
-            [alert[:100], day], 5.0,
-        )
+        rows = self._run_query(_INTAKE_SQL_ALERT_LIST, [alert[:100], day], 5.0)
         return [str(r["reason"]) for r in rows if r.get("reason") is not None]
 
     def get(self, ref: str) -> dict[str, Any] | None:
-        rows = self._query(f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 WHERE paper_order_ref=?",
-                           [ref], 5.0)
+        rows = self._run_query(_INTAKE_SQL_ORDER_GET, [ref], 5.0)
         return dict(rows[0]) if rows else None
 
     def insert(self, row: Mapping[str, Any]) -> dict[str, Any]:
         stamp = self._now().isoformat()
         values = {**row, "writer": "live_intake", "created_at": stamp, "updated_at": stamp}
-        self._execute(
-            f"INSERT INTO live_intake_orders_v1 ({','.join(self._INSERT_COLUMNS)}) VALUES ({','.join('?' * len(self._INSERT_COLUMNS))}) "
-            "ON CONFLICT(paper_order_ref) DO NOTHING", [values.get(c) for c in self._INSERT_COLUMNS], 5.0)
+        self._run_execute(_INTAKE_SQL_ORDER_INSERT, [values.get(c) for c in self._INSERT_COLUMNS], 5.0)
         saved = self.get(str(row["paper_order_ref"]))
         if saved is None or saved["conversion_sha256"] != row["conversion_sha256"]:
             raise RuntimeError("live_intake_conversion_conflict")
@@ -534,11 +806,11 @@ class D1IntakeRepository:
                    idempotency_key: str | None = None, sent_on: str | None = None) -> bool:
         # Latency optimization (Card #162 11:42 TW): use RETURNING to avoid a second D1 SELECT
         # round-trip post-sign; fall back to self.get(ref) if a test transport returns None.
-        exec_res = self._execute(
-            "UPDATE live_intake_orders_v1 SET status=?, status_reason=?, updated_at=?, "
-            "idempotency_key=COALESCE(idempotency_key, ?), sent_on=COALESCE(?, sent_on) "
-            "WHERE paper_order_ref=? AND status=? RETURNING status, status_reason",
-            [status, reason, self._now().isoformat(), idempotency_key, sent_on, ref, expected], 5.0)
+        exec_res = self._run_execute(
+            _INTAKE_SQL_ORDER_TRANSITION,
+            [status, reason, self._now().isoformat(), idempotency_key, sent_on, ref, expected],
+            5.0,
+        )
         if isinstance(exec_res, Mapping) and isinstance(exec_res.get("results"), list):
             rows = exec_res["results"]
             return bool(rows) and rows[0].get("status") == status and rows[0].get("status_reason") == reason
@@ -546,41 +818,51 @@ class D1IntakeRepository:
         return saved is not None and saved["status"] == status and saved["status_reason"] == reason
 
     def pending(self) -> list[dict[str, Any]]:
-        return [dict(r) for r in self._query(
-            f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 "
-            "WHERE status IN ('RECEIVED','DEFERRED','UNKNOWN') ORDER BY created_at, paper_order_ref", [], 5.0)]
+        return [dict(r) for r in self._run_query(_INTAKE_SQL_ORDER_PENDING, [], 5.0)]
 
     def day_rows(self, trade_date: str) -> list[dict[str, Any]]:
-        return [dict(r) for r in self._query(
-            f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 WHERE trade_date=? "
-            "ORDER BY created_at, paper_order_ref", [trade_date], 5.0)]
+        return [dict(r) for r in self._run_query(_INTAKE_SQL_ORDER_DAY_ROWS, [trade_date], 5.0)]
 
     def sent_rows(self, sent_on: str) -> list[dict[str, Any]]:
         """Rows relayed on a Taiwan date, whatever day the Paper order was (released DEFERRED exits)."""
-        return [dict(r) for r in self._query(
-            f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 WHERE sent_on=? "
-            "ORDER BY created_at, paper_order_ref", [sent_on], 5.0)]
+        return [dict(r) for r in self._run_query(_INTAKE_SQL_ORDER_SENT_ROWS, [sent_on], 5.0)]
 
     def first_trade_date(self) -> str | None:
-        rows = self._query("SELECT MIN(trade_date) AS first FROM live_intake_orders_v1", [], 5.0)
+        rows = self._run_query(_INTAKE_SQL_ORDER_FIRST_DATE, [], 5.0)
         return rows[0]["first"] if rows and rows[0]["first"] else None
 
     def symbol_rows(self, symbol: str) -> list[dict[str, Any]]:
-        return [dict(r) for r in self._query(
-            f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 WHERE symbol=? "
-            "ORDER BY created_at, paper_order_ref", [symbol], 5.0)]
+        return [dict(r) for r in self._run_query(_INTAKE_SQL_ORDER_SYMBOL_ROWS, [symbol], 5.0)]
+
+    def _alignment_query_fn(self) -> Callable:
+        if active_routing_engine("execution", routing=self._routing) == "d1":
+            return self._d1_transports()[0]
+        return lambda _sql, _p=None, _t=5.0: []
 
     def system_position_ledger(
         self, symbol: str, *, exclude_key: str = "", today: str | None = None, now: datetime | None = None
     ) -> dict[str, Any]:
         """Shared execution ledger computation (identical function used by gateway)."""
-        return compute_system_position_ledger(self._query, symbol, exclude_key=exclude_key, today=today, now=now)
+        return compute_system_position_ledger(
+            self._alignment_query_fn(),
+            symbol,
+            exclude_key=exclude_key,
+            today=today,
+            now=now,
+            routing=self._routing,
+        )
 
     def all_system_position_ledgers(
         self, *, exclude_key: str = "", today: str | None = None, now: datetime | None = None
     ) -> dict[str, dict[str, Any]]:
         """Batched per-symbol execution ledgers for all symbols."""
-        return compute_all_system_position_ledgers(self._query, exclude_key=exclude_key, today=today, now=now)
+        return compute_all_system_position_ledgers(
+            self._alignment_query_fn(),
+            exclude_key=exclude_key,
+            today=today,
+            now=now,
+            routing=self._routing,
+        )
 
     def check_broker_ledger_alignment(
         self,
@@ -592,21 +874,23 @@ class D1IntakeRepository:
     ) -> dict[str, Any]:
         """Shared broker-holdings alignment check."""
         return check_broker_ledger_alignment(
-            self._query, broker_holdings, broker_open_orders=broker_open_orders, today=today, now=now
+            self._alignment_query_fn(),
+            broker_holdings,
+            broker_open_orders=broker_open_orders,
+            today=today,
+            now=now,
+            routing=self._routing,
         )
 
     def system_sellable_shares(
         self, symbol: str, *, exclude_key: str = "", today: str | None = None, now: datetime | None = None
     ) -> int:
-        """System-owned sellable shares from live execution ledger on the execution D1."""
+        """System-owned sellable shares from live execution ledger on the execution DB."""
         return int(self.system_position_ledger(symbol, exclude_key=exclude_key, today=today, now=now)["sellable_shares"])
 
     def buy_rows_since(self, start_date: str) -> list[dict[str, Any]]:
         """Relayed or in-flight buy rows since start_date (uses idx_live_intake_orders_day)."""
-        return [dict(r) for r in self._query(
-            f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 "
-            "WHERE trade_date>=? AND status IN ('RELAYED','UNKNOWN') AND side='buy' "
-            "ORDER BY created_at, paper_order_ref", [start_date], 5.0)]
+        return [dict(r) for r in self._run_query(_INTAKE_SQL_ORDER_BUY_ROWS_SINCE, [start_date], 5.0)]
 
 
 class LiveMarket(Protocol):

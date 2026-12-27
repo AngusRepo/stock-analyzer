@@ -14,8 +14,18 @@ from services.broker_execution_contract import canonical_json, packet_hash, redu
 from services.pg_native_routing import (
     DualSql,
     FlowRoutingContext,
+    active_routing_engine,
+    current_flow_routing,
     routed_execute,
+    routed_pg_transaction,
     routed_query,
+)
+
+# Card #980: Share execution:live_ledger_and_nav:v1 lock symmetrically with
+# live_position_alignment.py and live_ledger.py for all broker_execution_* writes.
+EXEC_LEDGER_AND_NAV_PG_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '5s'"
+EXEC_LEDGER_AND_NAV_PG_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))"
 )
 
 
@@ -136,16 +146,18 @@ _EXEC_SQL_EVENTS_FOR_ORDER_UNMATCHED = DualSql(
 )
 _EXEC_SQL_APPLY_EVENT_LEG = DualSql(
     statement_id="exec.legs.apply_event",
-    d1_sql="""UPDATE broker_execution_legs SET status=?,filled_shares=MAX(filled_shares,?),
+    d1_sql="""UPDATE broker_execution_legs SET status=?,filled_shares=?,
                average_fill_price=COALESCE(?,average_fill_price),completed_at=COALESCE(?,completed_at),
+               last_error=COALESCE(?,last_error),
                updated_at=CURRENT_TIMESTAMP WHERE leg_id=?""",
     pg_sql=(
         "UPDATE execution.broker_execution_legs "
-        "SET status = $1, filled_shares = GREATEST(filled_shares, $2::bigint), "
+        "SET status = $1, filled_shares = $2::bigint, "
         "average_fill_price = COALESCE($3::double precision, average_fill_price), "
         "completed_at = COALESCE($4::text, completed_at), "
+        "last_error = COALESCE($5::text, last_error), "
         "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
-        "WHERE leg_id = $5"
+        "WHERE leg_id = $6"
     ),
 )
 _EXEC_SQL_REFRESH_INTENT_STATUS = DualSql(
@@ -214,7 +226,8 @@ _EXEC_SQL_MATCH_LEG_BY_ORDER_OR_TAG = DualSql(
     pg_sql=(
         f"SELECT {_EXEC_LEG_COLS} FROM execution.broker_execution_legs "
         "WHERE ($1::text IS NOT NULL AND broker_order_id = $2::text) "
-        "OR ($3::text IS NOT NULL AND client_tag = $4::text) LIMIT 1"
+        "OR ($3::text IS NOT NULL AND client_tag = $4::text) "
+        "ORDER BY leg_id LIMIT 1"
     ),
 )
 _EXEC_SQL_BACKFILL_LEG_ORDER_ID = DualSql(
@@ -258,8 +271,209 @@ _EXEC_SQL_RECOVERABLE_LEGS = DualSql(
         "FROM execution.broker_execution_legs l "
         "JOIN execution.broker_execution_intents i ON i.intent_id = l.intent_id "
         "WHERE l.status IN ('SUBMITTING', 'UNKNOWN') "
-        "ORDER BY l.updated_at"
+        "ORDER BY l.updated_at, l.leg_id"
     ),
+)
+_EXEC_SQL_PRE_SUBMIT_STATS = DualSql(
+    statement_id="exec.intents.pre_submit_stats",
+    d1_sql="""SELECT
+                 EXISTS(SELECT 1 FROM broker_execution_intents WHERE idempotency_key=?) AS key_exists,
+                 (SELECT COUNT(*) FROM broker_execution_intents
+                  WHERE trade_date=? AND side=? AND status NOT IN ('BLOCKED','REJECTED')) AS daily_count""",
+    pg_sql=(
+        "SELECT "
+        "EXISTS(SELECT 1 FROM execution.broker_execution_intents WHERE idempotency_key = $1) AS key_exists, "
+        "(SELECT COUNT(*) FROM execution.broker_execution_intents "
+        "WHERE trade_date = $2 AND side = $3 AND status NOT IN ('BLOCKED', 'REJECTED')) AS daily_count"
+    ),
+)
+_EXEC_SQL_UNCLOSED_LEGS_LTE_ACTIVE = DualSql(
+    statement_id="exec.legs.unclosed_lte_active",
+    d1_sql="""SELECT l.*, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json
+               FROM broker_execution_legs l
+               JOIN broker_execution_intents i ON i.intent_id = l.intent_id
+               WHERE i.trade_date <= ?
+                 AND l.status IN ('ACKNOWLEDGED','PARTIALLY_FILLED','SUBMITTING','UNKNOWN')
+               ORDER BY i.trade_date, l.updated_at, l.leg_id""",
+    pg_sql=(
+        f"SELECT {_EXEC_LEG_ALIASED_COLS}, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json "
+        "FROM execution.broker_execution_legs l "
+        "JOIN execution.broker_execution_intents i ON i.intent_id = l.intent_id "
+        "WHERE i.trade_date <= $1 "
+        "AND l.status IN ('ACKNOWLEDGED', 'PARTIALLY_FILLED', 'SUBMITTING', 'UNKNOWN') "
+        "ORDER BY i.trade_date, l.updated_at, l.leg_id"
+    ),
+)
+_EXEC_SQL_UNCLOSED_LEGS_LT_ACTIVE = DualSql(
+    statement_id="exec.legs.unclosed_lt_active",
+    d1_sql="""SELECT l.*, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json
+               FROM broker_execution_legs l
+               JOIN broker_execution_intents i ON i.intent_id = l.intent_id
+               WHERE i.trade_date < ?
+                 AND l.status IN ('ACKNOWLEDGED','PARTIALLY_FILLED','SUBMITTING','UNKNOWN')
+               ORDER BY i.trade_date, l.updated_at, l.leg_id""",
+    pg_sql=(
+        f"SELECT {_EXEC_LEG_ALIASED_COLS}, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json "
+        "FROM execution.broker_execution_legs l "
+        "JOIN execution.broker_execution_intents i ON i.intent_id = l.intent_id "
+        "WHERE i.trade_date < $1 "
+        "AND l.status IN ('ACKNOWLEDGED', 'PARTIALLY_FILLED', 'SUBMITTING', 'UNKNOWN') "
+        "ORDER BY i.trade_date, l.updated_at, l.leg_id"
+    ),
+)
+_EXEC_SQL_UNCLOSED_LEGS_LTE_ALL = DualSql(
+    statement_id="exec.legs.unclosed_lte_all",
+    d1_sql="""SELECT l.*, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json
+               FROM broker_execution_legs l
+               JOIN broker_execution_intents i ON i.intent_id = l.intent_id
+               WHERE i.trade_date <= ?
+                 AND l.status IN ('RESERVED','ACKNOWLEDGED','PARTIALLY_FILLED','SUBMITTING','UNKNOWN')
+               ORDER BY i.trade_date, l.updated_at, l.leg_id""",
+    pg_sql=(
+        f"SELECT {_EXEC_LEG_ALIASED_COLS}, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json "
+        "FROM execution.broker_execution_legs l "
+        "JOIN execution.broker_execution_intents i ON i.intent_id = l.intent_id "
+        "WHERE i.trade_date <= $1 "
+        "AND l.status IN ('RESERVED', 'ACKNOWLEDGED', 'PARTIALLY_FILLED', 'SUBMITTING', 'UNKNOWN') "
+        "ORDER BY i.trade_date, l.updated_at, l.leg_id"
+    ),
+)
+_EXEC_SQL_UNCLOSED_LEGS_LT_ALL = DualSql(
+    statement_id="exec.legs.unclosed_lt_all",
+    d1_sql="""SELECT l.*, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json
+               FROM broker_execution_legs l
+               JOIN broker_execution_intents i ON i.intent_id = l.intent_id
+               WHERE i.trade_date < ?
+                 AND l.status IN ('RESERVED','ACKNOWLEDGED','PARTIALLY_FILLED','SUBMITTING','UNKNOWN')
+               ORDER BY i.trade_date, l.updated_at, l.leg_id""",
+    pg_sql=(
+        f"SELECT {_EXEC_LEG_ALIASED_COLS}, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json "
+        "FROM execution.broker_execution_legs l "
+        "JOIN execution.broker_execution_intents i ON i.intent_id = l.intent_id "
+        "WHERE i.trade_date < $1 "
+        "AND l.status IN ('RESERVED', 'ACKNOWLEDGED', 'PARTIALLY_FILLED', 'SUBMITTING', 'UNKNOWN') "
+        "ORDER BY i.trade_date, l.updated_at, l.leg_id"
+    ),
+)
+_EXEC_SQL_SCOPE_BUY_NOTIONAL = DualSql(
+    statement_id="exec.intents.scope_buy_notional",
+    d1_sql="""SELECT COALESCE(SUM(i.requested_shares * i.limit_price), 0) AS total
+               FROM broker_execution_intents i
+               WHERE i.approval_scope=? AND i.side='buy' AND i.idempotency_key!=?
+                 AND (
+                   i.status NOT IN ('BLOCKED','REJECTED')
+                   OR EXISTS (
+                     SELECT 1 FROM broker_execution_legs l
+                     WHERE l.intent_id = i.intent_id
+                       AND (
+                         (l.broker_order_id IS NOT NULL AND TRIM(l.broker_order_id) != '')
+                         OR COALESCE(l.filled_shares, 0) > 0
+                       )
+                   )
+                 )""",
+    pg_sql=(
+        "SELECT COALESCE(SUM(i.requested_shares * i.limit_price), 0) AS total "
+        "FROM execution.broker_execution_intents i "
+        "WHERE i.approval_scope = $1 AND i.side = 'buy' AND i.idempotency_key <> $2 "
+        "AND ("
+        "  i.status NOT IN ('BLOCKED', 'REJECTED') "
+        "  OR EXISTS ("
+        "    SELECT 1 FROM execution.broker_execution_legs l "
+        "    WHERE l.intent_id = i.intent_id "
+        "      AND ((l.broker_order_id IS NOT NULL AND btrim(l.broker_order_id) <> '') "
+        "           OR COALESCE(l.filled_shares, 0) > 0)"
+        "  )"
+        ")"
+    ),
+)
+_EXEC_SQL_SCOPE_BUY_NOTIONAL_SINCE = DualSql(
+    statement_id="exec.intents.scope_buy_notional_since",
+    d1_sql="""SELECT COALESCE(SUM(i.requested_shares * i.limit_price), 0) AS total
+               FROM broker_execution_intents i
+               WHERE i.approval_scope=? AND i.side='buy' AND i.idempotency_key!=? AND i.trade_date >= ?
+                 AND (
+                   i.status NOT IN ('BLOCKED','REJECTED')
+                   OR EXISTS (
+                     SELECT 1 FROM broker_execution_legs l
+                     WHERE l.intent_id = i.intent_id
+                       AND (
+                         (l.broker_order_id IS NOT NULL AND TRIM(l.broker_order_id) != '')
+                         OR COALESCE(l.filled_shares, 0) > 0
+                       )
+                   )
+                 )""",
+    pg_sql=(
+        "SELECT COALESCE(SUM(i.requested_shares * i.limit_price), 0) AS total "
+        "FROM execution.broker_execution_intents i "
+        "WHERE i.approval_scope = $1 AND i.side = 'buy' AND i.idempotency_key <> $2 AND i.trade_date >= $3 "
+        "AND ("
+        "  i.status NOT IN ('BLOCKED', 'REJECTED') "
+        "  OR EXISTS ("
+        "    SELECT 1 FROM execution.broker_execution_legs l "
+        "    WHERE l.intent_id = i.intent_id "
+        "      AND ((l.broker_order_id IS NOT NULL AND btrim(l.broker_order_id) <> '') "
+        "           OR COALESCE(l.filled_shares, 0) > 0)"
+        "  )"
+        ")"
+    ),
+)
+_EXEC_SQL_OPEN_BUY_SYMBOLS = DualSql(
+    statement_id="exec.intents.open_buy_symbols",
+    d1_sql="""SELECT DISTINCT i.symbol
+               FROM broker_execution_intents i
+               WHERE i.trade_date=? AND i.side='buy' AND i.idempotency_key!=?
+                 AND (
+                   i.status NOT IN ('BLOCKED','REJECTED')
+                   OR EXISTS (
+                     SELECT 1 FROM broker_execution_legs l
+                     WHERE l.intent_id = i.intent_id
+                       AND (
+                         (l.broker_order_id IS NOT NULL AND TRIM(l.broker_order_id) != '')
+                         OR COALESCE(l.filled_shares, 0) > 0
+                       )
+                   )
+                 )""",
+    pg_sql=(
+        "SELECT DISTINCT i.symbol "
+        "FROM execution.broker_execution_intents i "
+        "WHERE i.trade_date = $1 AND i.side = 'buy' AND i.idempotency_key <> $2 "
+        "AND ("
+        "  i.status NOT IN ('BLOCKED', 'REJECTED') "
+        "  OR EXISTS ("
+        "    SELECT 1 FROM execution.broker_execution_legs l "
+        "    WHERE l.intent_id = i.intent_id "
+        "      AND ((l.broker_order_id IS NOT NULL AND btrim(l.broker_order_id) <> '') "
+        "           OR COALESCE(l.filled_shares, 0) > 0)"
+        "  )"
+        ")"
+    ),
+)
+_EXEC_SQL_EVENTS_FOR_LEG = DualSql(
+    statement_id="exec.events.for_leg",
+    d1_sql=(
+        "SELECT * FROM broker_execution_events "
+        "WHERE (? IS NOT NULL AND leg_id = ?) "
+        "OR (? IS NOT NULL AND broker_order_id = ?) "
+        "OR (? IS NOT NULL AND client_tag = ?) "
+        "ORDER BY event_time, received_at, event_id"
+    ),
+    pg_sql=(
+        f"SELECT {_EXEC_EVENT_COLS} FROM execution.broker_execution_events "
+        "WHERE ($1::text IS NOT NULL AND leg_id = $2::text) "
+        "OR ($3::text IS NOT NULL AND broker_order_id = $4::text) "
+        "OR ($5::text IS NOT NULL AND client_tag = $6::text) "
+        "ORDER BY event_time, received_at, event_id"
+    ),
+)
+_EXEC_SQL_MATCH_LEG_BY_ORDER_ID = DualSql(
+    statement_id="exec.legs.match_order_id",
+    d1_sql="SELECT * FROM broker_execution_legs WHERE broker_order_id=? LIMIT 1",
+    pg_sql=f"SELECT {_EXEC_LEG_COLS} FROM execution.broker_execution_legs WHERE broker_order_id = $1 LIMIT 1",
+)
+_EXEC_SQL_MATCH_LEG_BY_CLIENT_TAG = DualSql(
+    statement_id="exec.legs.match_client_tag",
+    d1_sql="SELECT * FROM broker_execution_legs WHERE client_tag=? LIMIT 1",
+    pg_sql=f"SELECT {_EXEC_LEG_COLS} FROM execution.broker_execution_legs WHERE client_tag = $1 LIMIT 1",
 )
 
 EXECUTION_REPO_DUAL_SQLS: tuple[DualSql, ...] = (
@@ -285,6 +499,17 @@ EXECUTION_REPO_DUAL_SQLS: tuple[DualSql, ...] = (
     _EXEC_SQL_GET_EVENT,
     _EXEC_SQL_INSERT_EVENT,
     _EXEC_SQL_RECOVERABLE_LEGS,
+    _EXEC_SQL_PRE_SUBMIT_STATS,
+    _EXEC_SQL_UNCLOSED_LEGS_LTE_ACTIVE,
+    _EXEC_SQL_UNCLOSED_LEGS_LT_ACTIVE,
+    _EXEC_SQL_UNCLOSED_LEGS_LTE_ALL,
+    _EXEC_SQL_UNCLOSED_LEGS_LT_ALL,
+    _EXEC_SQL_SCOPE_BUY_NOTIONAL,
+    _EXEC_SQL_SCOPE_BUY_NOTIONAL_SINCE,
+    _EXEC_SQL_OPEN_BUY_SYMBOLS,
+    _EXEC_SQL_EVENTS_FOR_LEG,
+    _EXEC_SQL_MATCH_LEG_BY_ORDER_ID,
+    _EXEC_SQL_MATCH_LEG_BY_CLIENT_TAG,
 )
 from services.live_position_alignment import (
     ALIGNMENT_EVENT_SOURCE,
@@ -538,7 +763,7 @@ class D1BrokerExecutionRepository:
             execute_fn = execute_fn or client.execute
         self._query = query_fn
         self._execute = execute_fn
-        self._routing = routing
+        self._routing = routing if routing is not None else current_flow_routing()
 
     def _run_query(self, dual_sql: DualSql, params: list[Any] | None, timeout: float = 5.0) -> list[dict[str, Any]]:
         return routed_query(
@@ -551,6 +776,15 @@ class D1BrokerExecutionRepository:
         )
 
     def _run_execute(self, dual_sql: DualSql, params: list[Any] | None, timeout: float = 5.0) -> dict[str, Any]:
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            with routed_pg_transaction("execution", routing=self._routing, timeout=timeout, lock_timeout=5.0) as tx:
+                tx.execute(EXEC_LEDGER_AND_NAV_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.broker.lock_timeout")
+                tx.query(EXEC_LEDGER_AND_NAV_PG_LOCK_SQL, (), statement_id="exec.broker.lock")
+                return tx.execute(
+                    dual_sql.pg_sql,
+                    () if params is None else params,
+                    statement_id=dual_sql.statement_id,
+                )
         return routed_execute(
             "execution",
             lambda sql, p=None: self._execute(sql, p, timeout),
@@ -567,15 +801,8 @@ class D1BrokerExecutionRepository:
     def pre_submit_intent_stats(
         self, idempotency_key: str, trade_date: str, side: str
     ) -> tuple[bool, int]:
-        """Single D1 round-trip checking whether idempotency_key exists AND daily side order count."""
-        rows = self._query(
-            """SELECT
-                 EXISTS(SELECT 1 FROM broker_execution_intents WHERE idempotency_key=?) AS key_exists,
-                 (SELECT COUNT(*) FROM broker_execution_intents
-                  WHERE trade_date=? AND side=? AND status NOT IN ('BLOCKED','REJECTED')) AS daily_count""",
-            [idempotency_key, trade_date, side],
-            5.0,
-        )
+        """Single round-trip checking whether idempotency_key exists AND daily side order count."""
+        rows = self._run_query(_EXEC_SQL_PRE_SUBMIT_STATS, [idempotency_key, trade_date, side], 5.0)
         row = rows[0] if rows else {}
         return bool(row.get("key_exists")), int(row.get("daily_count") or 0)
 
@@ -588,7 +815,9 @@ class D1BrokerExecutionRepository:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Breakdown of system-bought, system-sold, open-sell, alignment, and sellable shares for symbol."""
-        return compute_system_position_ledger(self._query, symbol, exclude_key=exclude_key, today=today, now=now)
+        return compute_system_position_ledger(
+            self._query, symbol, exclude_key=exclude_key, today=today, now=now, routing=self._routing
+        )
 
     def all_system_position_ledgers(
         self,
@@ -598,7 +827,9 @@ class D1BrokerExecutionRepository:
         now: datetime | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Per-symbol system execution ledgers for all symbols in one batched query."""
-        return compute_all_system_position_ledgers(self._query, exclude_key=exclude_key, today=today, now=now)
+        return compute_all_system_position_ledgers(
+            self._query, exclude_key=exclude_key, today=today, now=now, routing=self._routing
+        )
 
     def system_sellable_shares(
         self,
@@ -636,7 +867,8 @@ class D1BrokerExecutionRepository:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         return check_broker_ledger_alignment(
-            self._query, broker_holdings, broker_open_orders=broker_open_orders, today=today, now=now
+            self._query, broker_holdings, broker_open_orders=broker_open_orders,
+            today=today, now=now, routing=self._routing,
         )
 
     def align_ledger_with_broker(
@@ -676,10 +908,11 @@ class D1BrokerExecutionRepository:
             resolve_prior_day_legs=resolve_prior_day_legs,
             today=today,
             now=now,
+            routing=self._routing,
         )
 
     def list_broker_ledger_alignments(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        return list_broker_ledger_alignments(self._query, limit=limit)
+        return list_broker_ledger_alignments(self._query, limit=limit, routing=self._routing)
 
     def unclosed_legs_for_date(
         self,
@@ -690,22 +923,11 @@ class D1BrokerExecutionRepository:
     ) -> list[dict[str, Any]]:
         """CR r4 F3: unclosed broker-facing legs up to trade_date (today + all prior days,
         or strictly prior days when include_today=False for pre-market reconcile)."""
-        op = "<=" if include_today else "<"
-        status_sql = (
-            "('RESERVED','ACKNOWLEDGED','PARTIALLY_FILLED','SUBMITTING','UNKNOWN')"
-            if include_reserved
-            else "('ACKNOWLEDGED','PARTIALLY_FILLED','SUBMITTING','UNKNOWN')"
-        )
-        return self._query(
-            f"""SELECT l.*, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json
-               FROM broker_execution_legs l
-               JOIN broker_execution_intents i ON i.intent_id = l.intent_id
-               WHERE i.trade_date {op} ?
-                 AND l.status IN {status_sql}
-               ORDER BY i.trade_date, l.updated_at, l.leg_id""",
-            [str(trade_date)],
-            5.0,
-        )
+        if include_today:
+            dual = _EXEC_SQL_UNCLOSED_LEGS_LTE_ALL if include_reserved else _EXEC_SQL_UNCLOSED_LEGS_LTE_ACTIVE
+        else:
+            dual = _EXEC_SQL_UNCLOSED_LEGS_LT_ALL if include_reserved else _EXEC_SQL_UNCLOSED_LEGS_LT_ACTIVE
+        return self._run_query(dual, [str(trade_date)], 5.0)
 
     def unreconciled_prior_day_legs(self, today: str, *, now: datetime | None = None) -> list[dict[str, Any]]:
         """All non-terminal legs from prior trading days (excluding expired unsubmitted RESERVED)."""
@@ -728,50 +950,23 @@ class D1BrokerExecutionRepository:
         the broker). Broker-submitted / cancel-failed / partially-filled / CANCELLED /
         UNKNOWN orders are always counted at full requested notional.
         """
-        date_clause = " AND i.trade_date >= ?" if start_date else ""
-        params: list[Any] = [approval_scope, exclude_key]
         if start_date:
-            params.append(start_date)
-        rows = self._query(
-            f"""SELECT COALESCE(SUM(i.requested_shares * i.limit_price), 0) AS total
-               FROM broker_execution_intents i
-               WHERE i.approval_scope=? AND i.side='buy' AND i.idempotency_key!=?{date_clause}
-                 AND (
-                   i.status NOT IN ('BLOCKED','REJECTED')
-                   OR EXISTS (
-                     SELECT 1 FROM broker_execution_legs l
-                     WHERE l.intent_id = i.intent_id
-                       AND (
-                         (l.broker_order_id IS NOT NULL AND TRIM(l.broker_order_id) != '')
-                         OR COALESCE(l.filled_shares, 0) > 0
-                       )
-                   )
-                 )""",
-            params,
-            5.0,
-        )
+            rows = self._run_query(
+                _EXEC_SQL_SCOPE_BUY_NOTIONAL_SINCE,
+                [approval_scope, exclude_key, start_date],
+                5.0,
+            )
+        else:
+            rows = self._run_query(
+                _EXEC_SQL_SCOPE_BUY_NOTIONAL,
+                [approval_scope, exclude_key],
+                5.0,
+            )
         return float((rows[0] if rows else {}).get("total") or 0.0)
 
     def open_buy_symbols(self, trade_date: str, *, exclude_key: str = "") -> list[str]:
         """Symbols with buy intents today that may hold or have reached the broker (F3)."""
-        rows = self._query(
-            """SELECT DISTINCT i.symbol
-               FROM broker_execution_intents i
-               WHERE i.trade_date=? AND i.side='buy' AND i.idempotency_key!=?
-                 AND (
-                   i.status NOT IN ('BLOCKED','REJECTED')
-                   OR EXISTS (
-                     SELECT 1 FROM broker_execution_legs l
-                     WHERE l.intent_id = i.intent_id
-                       AND (
-                         (l.broker_order_id IS NOT NULL AND TRIM(l.broker_order_id) != '')
-                         OR COALESCE(l.filled_shares, 0) > 0
-                       )
-                   )
-                 )""",
-            [trade_date, exclude_key],
-            5.0,
-        )
+        rows = self._run_query(_EXEC_SQL_OPEN_BUY_SYMBOLS, [trade_date, exclude_key], 5.0)
         return sorted({str(row.get("symbol") or "").strip() for row in rows if str(row.get("symbol") or "").strip()})
 
     def intent_lifecycle(self, idempotency_key: str) -> dict[str, Any] | None:
@@ -864,21 +1059,13 @@ class D1BrokerExecutionRepository:
         leg_id = str(leg.get("leg_id") or "").strip() or None
         broker_order_id = str(leg.get("broker_order_id") or "").strip() or None
         client_tag = str(leg.get("client_tag") or "").strip() or None
-        clauses: list[str] = []
-        params: list[Any] = []
-        if leg_id:
-            clauses.append("SELECT * FROM broker_execution_events WHERE leg_id = ?")
-            params.append(leg_id)
-        if broker_order_id:
-            clauses.append("SELECT * FROM broker_execution_events WHERE broker_order_id = ?")
-            params.append(broker_order_id)
-        if client_tag:
-            clauses.append("SELECT * FROM broker_execution_events WHERE client_tag = ?")
-            params.append(client_tag)
-        if not clauses:
+        if not (leg_id or broker_order_id or client_tag):
             return []
-        sql = " UNION ".join(clauses) + " ORDER BY event_time, received_at, event_id"
-        return self._query(sql, params, 5.0)
+        return self._run_query(
+            _EXEC_SQL_EVENTS_FOR_LEG,
+            [leg_id, leg_id, broker_order_id, broker_order_id, client_tag, client_tag],
+            5.0,
+        )
 
     def _apply_event_to_leg(self, leg: Mapping[str, Any], event_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         requested = int(leg.get("requested_shares") or 0)
@@ -901,11 +1088,8 @@ class D1BrokerExecutionRepository:
         )
         completed = _utc_now() if next_status in {"FILLED", "CANCELLED", "REJECTED"} else None
         resolution_reason = str(payload.get("resolution_reason") or "").strip()[:500] or None
-        self._execute(
-            """UPDATE broker_execution_legs SET status=?,filled_shares=?,
-               average_fill_price=COALESCE(?,average_fill_price),completed_at=COALESCE(?,completed_at),
-               last_error=COALESCE(?,last_error),
-               updated_at=CURRENT_TIMESTAMP WHERE leg_id=?""",
+        self._run_execute(
+            _EXEC_SQL_APPLY_EVENT_LEG,
             [next_status, filled, average_price, completed, resolution_reason, leg.get("leg_id")],
             5.0,
         )
@@ -998,17 +1182,9 @@ class D1BrokerExecutionRepository:
         leg_id_hint = str(payload.get("leg_id") or "").strip() or None
         legs: list[dict[str, Any]] = []
         if broker_order_id:
-            legs = self._query(
-                "SELECT * FROM broker_execution_legs WHERE broker_order_id=? LIMIT 1",
-                [broker_order_id],
-                5.0,
-            )
+            legs = self._run_query(_EXEC_SQL_MATCH_LEG_BY_ORDER_ID, [broker_order_id], 5.0)
         if not legs and client_tag:
-            legs = self._query(
-                "SELECT * FROM broker_execution_legs WHERE client_tag=? LIMIT 1",
-                [client_tag],
-                5.0,
-            )
+            legs = self._run_query(_EXEC_SQL_MATCH_LEG_BY_CLIENT_TAG, [client_tag], 5.0)
         if not legs and leg_id_hint:
             legs = self._run_query(_EXEC_SQL_GET_LEG, [leg_id_hint], 5.0)
         leg = legs[0] if legs else None

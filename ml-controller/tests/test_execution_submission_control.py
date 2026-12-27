@@ -1086,3 +1086,16 @@ def test_state_reports_when_the_latest_pause_was_written():
     _resume(control, request_id="resume-2")
     state = control.state()
     assert state["status"] == OPEN and state["last_pause_at"] == (NOW + timedelta(minutes=2)).isoformat()
+
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({"execution": "d1"})):
+        yield

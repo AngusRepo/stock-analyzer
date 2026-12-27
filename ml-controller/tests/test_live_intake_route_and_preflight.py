@@ -3165,3 +3165,17 @@ def test_trim_retry_15_reason_zh_labels_present_and_rendered():
     assert reason_zh_label("trim_retry_check_failed:KeyError") == REASON_ZH_LABELS["trim_retry_check_failed"]
     assert reason_zh_label("trim_retry_insert_failed:OSError") == REASON_ZH_LABELS["trim_retry_insert_failed"]
 
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests(monkeypatch):
+    ctx = _create_frozen_flow_routing({"execution": "d1"})
+    monkeypatch.setattr(live_intake_router, "freeze_flow_routing", lambda _domains, **_kw: ctx)
+    with _flow_routing_scope(ctx):
+        yield

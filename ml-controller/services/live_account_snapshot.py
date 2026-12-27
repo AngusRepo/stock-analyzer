@@ -12,6 +12,46 @@ import math
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Mapping
 
+from services.pg_native_routing import (
+    DualSql,
+    FlowRoutingContext,
+    PgExecutionError,
+    active_routing_engine,
+    current_flow_routing,
+    routed_execute,
+    routed_query,
+)
+
+
+_OBS_SQL_GET = DualSql(
+    statement_id="exec.live_account_observations.get",
+    d1_sql="SELECT payload_json,sha256 FROM live_account_observations_v1 WHERE account_scope=? AND request_id=?",
+    pg_sql=(
+        "SELECT payload_json, sha256 FROM execution.live_account_observations_v1 "
+        "WHERE account_scope = $1 AND request_id = $2"
+    ),
+)
+
+_OBS_SQL_APPEND = DualSql(
+    statement_id="exec.live_account_observations.append",
+    d1_sql=(
+        "INSERT INTO live_account_observations_v1 "
+        "(account_scope,request_id,observed_at,sha256,payload_json) VALUES(?,?,?,?,?) "
+        "ON CONFLICT(account_scope,request_id) DO NOTHING"
+    ),
+    pg_sql=(
+        "INSERT INTO execution.live_account_observations_v1 "
+        "(account_scope, request_id, observed_at, sha256, payload_json) "
+        "VALUES ($1, $2, $3, $4, $5) "
+        "ON CONFLICT (account_scope, request_id) DO NOTHING"
+    ),
+)
+
+LIVE_ACCOUNT_SNAPSHOT_DUAL_SQLS: tuple[DualSql, ...] = (
+    _OBS_SQL_GET,
+    _OBS_SQL_APPEND,
+)
+
 
 def _field(value: Any, name: str) -> Any:
     return value.get(name) if isinstance(value, Mapping) else getattr(value, name, None)
@@ -218,19 +258,47 @@ def build_observation(*, scope: str, request_id: str, balance: Any,
 
 
 class LiveAccountObservations:
-    def __init__(self, *, query: Callable | None = None, execute: Callable | None = None):
+    def __init__(
+        self,
+        *,
+        query: Callable | None = None,
+        execute: Callable | None = None,
+        routing: FlowRoutingContext | None = None,
+    ):
         if (query is None) != (execute is None):
             raise ValueError("both_live_account_transports_required")
-        if query is None:
+        self._query = query
+        self._execute = execute
+        self._routing = routing if routing is not None else current_flow_routing()
+
+    def _d1_transports(self) -> tuple[Callable, Callable]:
+        if self._query is None or self._execute is None:
             from services.d1_domain_client import D1DataDomain, DomainD1Client
 
             client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
-            query, execute = client.query, client.execute
-        self._query, self._execute = query, execute
+            self._query, self._execute = client.query, client.execute
+        return self._query, self._execute
 
     def get(self, scope: str, request_id: str) -> dict[str, Any] | None:
-        rows = self._query("SELECT payload_json,sha256 FROM live_account_observations_v1 "
-                           "WHERE account_scope=? AND request_id=?", [scope, request_id], 5.0)
+        if active_routing_engine("execution", routing=self._routing) == "d1":
+            d1_query, _ = self._d1_transports()
+            rows = routed_query(
+                "execution",
+                lambda sql, p=None: d1_query(sql, p, 5.0),
+                _OBS_SQL_GET,
+                [scope, request_id],
+                routing=self._routing,
+                timeout=5.0,
+            )
+        else:
+            rows = routed_query(
+                "execution",
+                lambda _sql, _p=None: [],
+                _OBS_SQL_GET,
+                [scope, request_id],
+                routing=self._routing,
+                timeout=5.0,
+            )
         if not rows:
             return None
         payload = json.loads(rows[0]["payload_json"])
@@ -248,11 +316,37 @@ class LiveAccountObservations:
                 or payload.get("decision_ready") is not False or payload.get("nav") is not None
                 or digest != hashlib.sha256(_canonical(payload).encode()).hexdigest()):
             raise ValueError("live_account_observation_integrity_failed")
-        self._execute("INSERT INTO live_account_observations_v1 "
-                      "(account_scope,request_id,observed_at,sha256,payload_json) VALUES(?,?,?,?,?) "
-                      "ON CONFLICT(account_scope,request_id) DO NOTHING",
-                      [payload["account_scope"], payload["request_id"], payload["observed_at"],
-                       digest, _canonical(observation)], 5.0)
+        params = [
+            payload["account_scope"],
+            payload["request_id"],
+            payload["observed_at"],
+            digest,
+            _canonical(observation),
+        ]
+        if active_routing_engine("execution", routing=self._routing) == "d1":
+            _, d1_execute = self._d1_transports()
+            routed_execute(
+                "execution",
+                lambda sql, p=None: d1_execute(sql, p, 5.0),
+                _OBS_SQL_APPEND,
+                params,
+                routing=self._routing,
+                timeout=5.0,
+            )
+        else:
+            try:
+                routed_execute(
+                    "execution",
+                    lambda _sql, _p=None: {},
+                    _OBS_SQL_APPEND,
+                    params,
+                    routing=self._routing,
+                    timeout=5.0,
+                )
+            except PgExecutionError as exc:
+                if exc.sqlstate == "P0001":
+                    raise RuntimeError("live_account_observation_conflict") from None
+                raise
         saved = self.get(payload["account_scope"], payload["request_id"])
         if saved is None or saved["sha256"] != digest:
             raise RuntimeError("live_account_observation_conflict")

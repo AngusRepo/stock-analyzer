@@ -4,6 +4,21 @@ from __future__ import annotations
 
 import pytest
 
+from services.pg_native_routing import (
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@pytest.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests(monkeypatch):
+    import execution_gateway_app as app
+
+    ctx = _create_frozen_flow_routing({"execution": "d1"})
+    monkeypatch.setattr(app, "freeze_flow_routing", lambda *a, **kw: ctx)
+    with _flow_routing_scope(ctx):
+        yield
+
 
 def test_gateway_submission_state_is_authenticated_read_only_and_never_shows_values(monkeypatch):
     import execution_gateway_app as app

@@ -461,6 +461,7 @@ def _load_strategy_mining_dualsql(repo_root: Path = REPO_ROOT) -> list[PilotDual
 TS_PILOT_FILES: tuple[tuple[str, str], ...] = (
     ("worker/src/lib/riskAudit.ts", "execution"),
     ("worker/src/lib/dailyExecutionPaperLineage.ts", "execution"),
+    ("worker/src/lib/liveIntakeHeartbeat.ts", "execution"),
     ("worker/src/lib/shadowEvidenceClocks.ts", "execution"),
     ("worker/src/monitoring/evidenceClocks.ts", "execution"),
     ("worker/src/routes/dashboardReadRoutes.ts", "research"),
@@ -471,6 +472,12 @@ TS_PILOT_FILES: tuple[tuple[str, str], ...] = (
 
 PY_PILOT_FILES: tuple[tuple[str, str], ...] = (
     ("ml-controller/services/broker_execution_repository.py", "execution"),
+    ("ml-controller/services/execution_submission_control.py", "execution"),
+    ("ml-controller/services/live_account_snapshot.py", "execution"),
+    ("ml-controller/services/live_intake.py", "execution"),
+    ("ml-controller/services/live_intake_lease.py", "execution"),
+    ("ml-controller/services/live_ledger.py", "execution"),
+    ("ml-controller/services/live_position_alignment.py", "execution"),
     ("ml-controller/services/backtest_result_store.py", "research"),
     ("ml-controller/services/backtest_service.py", "research"),
     ("ml-controller/services/monte_carlo_service.py", "research"),

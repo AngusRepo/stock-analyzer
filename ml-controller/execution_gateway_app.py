@@ -175,7 +175,17 @@ def validate_shadow(
 def submission_state(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """R19 deploy check: the gateway's own read of the R17 chain. Never logs in to the broker."""
     _verify_service_token(authorization)
-    state = gateway.submission_control.state()  # never raises; unreadable reads paused
+    ctx = current_flow_routing()
+    if ctx is not None and "execution" in ctx.domains:
+        state = gateway.submission_control.state()  # never raises; unreadable reads paused
+    else:
+        try:
+            frozen = freeze_flow_routing(["execution"])
+        except Exception:
+            state = gateway.submission_control.state()  # fail-closed -> PAUSED
+        else:
+            with flow_routing_scope(frozen):
+                state = gateway.submission_control.state()
     flag = lambda name: str(os.environ.get(name) or "").lower() in {"1", "true", "yes", "enabled"}  # noqa: E731
     receipt = state.get("receipt") if isinstance(state.get("receipt"), dict) else None
     now_fn = getattr(gateway.submission_control, "_now", None)
@@ -230,9 +240,13 @@ def capture_account_observation(req: AccountObservationRequest,
                                 authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _verify_service_token(authorization)
     try:
-        if req.persist:
+        if not req.persist:
+            return gateway.capture_account_observation(request_id=req.request_id, persist=False)
+        ctx = current_flow_routing()
+        if ctx is not None and "execution" in ctx.domains:
             return gateway.capture_account_observation(request_id=req.request_id)
-        return gateway.capture_account_observation(request_id=req.request_id, persist=False)
+        with flow_routing_scope(freeze_flow_routing(["execution"])):
+            return gateway.capture_account_observation(request_id=req.request_id)
     except ValueError as exc:
         raise HTTPException(422, "live account source rejected") from exc
     except Exception as exc:

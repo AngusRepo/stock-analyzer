@@ -773,8 +773,13 @@ class Collector:
         def refuse_write(*_: Any) -> Any:
             raise RuntimeError("collector_is_read_only")
 
-        store = LiveAccountObservations(query=lambda sql, params, timeout=None: self.q("execution", sql, params),
-                                        execute=refuse_write)
+        from services.pg_native_routing import create_frozen_flow_routing
+
+        store = LiveAccountObservations(
+            query=lambda sql, params, timeout=None: self.q("execution", sql, params),
+            execute=refuse_write,
+            routing=create_frozen_flow_routing({"execution": "d1"}),
+        )
         return store.get(latest["account_scope"], latest["request_id"])  # integrity re-checked
 
     # --- bundle -------------------------------------------------------------

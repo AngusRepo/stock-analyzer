@@ -811,3 +811,16 @@ def test_cr_r6_retry_check_does_not_read_every_symbol_ever_sold():
     w.repo.symbol_rows = lambda symbol: (reads.append(symbol), symbol_rows(symbol))[1]
     w.run([*history, BUY_500], _tw(DAY, "09:21"))
     assert not [s for s in reads if s.startswith("30")]
+
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({"execution": "d1"})):
+        yield

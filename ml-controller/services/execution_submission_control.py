@@ -60,6 +60,101 @@ from services.live_trial import (
     trial_authorization_confirmation_code,
     try_trial_authorization_sha256,
 )
+from services.pg_native_routing import (
+    DomainRoutingConfigError,
+    DualSql,
+    FlowRoutingContext,
+    PgExecutionError,
+    PgTransportUnavailableError,
+    active_routing_engine,
+    current_flow_routing,
+    routed_pg_transaction,
+)
+
+
+# Card #980: Serialize live_submission_control_v1 writes (exclusive lock) vs fast-fail order-path
+# reads (shared lock, capped at SUBMIT_READ_TIMEOUT_SECONDS = 1.5s) and resume request_id claims.
+LIVE_SUBMISSION_CONTROL_PG_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '5s'"
+LIVE_SUBMISSION_CONTROL_PG_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('execution:live_submission_control:v1', 0))"
+)
+LIVE_SUBMISSION_CONTROL_PG_SHARED_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock_shared(hashtextextended('execution:live_submission_control:v1', 0))"
+)
+LIVE_INTAKE_ALERT_STATE_PG_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))"
+)
+
+_CTRL_SQL_READ_CHAIN = DualSql(
+    statement_id="exec.live_submission_control.read_chain",
+    d1_sql=(
+        "SELECT sequence,action,request_id,actor,reason,approval_scope,approval_expires_at,"
+        "gate_receipt_sha256,created_at,previous_sha256,row_sha256 "
+        "FROM live_submission_control_v1 ORDER BY sequence"
+    ),
+    pg_sql=(
+        "SELECT sequence, action, request_id, actor, reason, approval_scope, approval_expires_at, "
+        "gate_receipt_sha256, created_at, previous_sha256, row_sha256 "
+        "FROM execution.live_submission_control_v1 ORDER BY sequence"
+    ),
+)
+
+_CTRL_SQL_APPEND = DualSql(
+    statement_id="exec.live_submission_control.append",
+    d1_sql=(
+        "INSERT INTO live_submission_control_v1 (sequence,action,request_id,actor,reason,approval_scope,"
+        "approval_expires_at,gate_receipt_sha256,created_at,previous_sha256,row_sha256) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+    ),
+    pg_sql=(
+        "INSERT INTO execution.live_submission_control_v1 "
+        "(sequence, action, request_id, actor, reason, approval_scope, "
+        "approval_expires_at, gate_receipt_sha256, created_at, previous_sha256, row_sha256) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+    ),
+)
+
+_CTRL_SQL_REQUEST_ID_EXISTS = DualSql(
+    statement_id="exec.live_submission_control.request_id_exists",
+    d1_sql="SELECT 1 AS hit FROM live_submission_control_v1 WHERE request_id = ? LIMIT 1",
+    pg_sql="SELECT 1 AS hit FROM execution.live_submission_control_v1 WHERE request_id = $1 LIMIT 1",
+)
+
+_CTRL_SQL_CLAIM_REQUEST_ID = DualSql(
+    statement_id="exec.live_intake_alert_state.claim_resume_request_id",
+    d1_sql=(
+        "INSERT INTO live_intake_alert_state_v1 "
+        "(alert, alert_day, reason, token, writer, updated_at) "
+        "VALUES (?, ?, ?, ?, 'live_intake', ?) "
+        "ON CONFLICT(alert, alert_day, reason) DO NOTHING"
+    ),
+    pg_sql=(
+        "INSERT INTO execution.live_intake_alert_state_v1 "
+        "(alert, alert_day, reason, token, writer, updated_at) "
+        "VALUES ($1, $2, $3, $4, 'live_intake', $5) "
+        "ON CONFLICT (alert, alert_day, reason) DO NOTHING"
+    ),
+)
+
+_CTRL_SQL_READ_CLAIM_TOKEN = DualSql(
+    statement_id="exec.live_intake_alert_state.read_resume_claim_token",
+    d1_sql=(
+        "SELECT token FROM live_intake_alert_state_v1 "
+        "WHERE alert = ? AND alert_day = ? AND reason = ? LIMIT 1"
+    ),
+    pg_sql=(
+        "SELECT token FROM execution.live_intake_alert_state_v1 "
+        "WHERE alert = $1 AND alert_day = $2 AND reason = $3 LIMIT 1"
+    ),
+)
+
+EXECUTION_SUBMISSION_CONTROL_DUAL_SQLS: tuple[DualSql, ...] = (
+    _CTRL_SQL_READ_CHAIN,
+    _CTRL_SQL_APPEND,
+    _CTRL_SQL_REQUEST_ID_EXISTS,
+    _CTRL_SQL_CLAIM_REQUEST_ID,
+    _CTRL_SQL_READ_CLAIM_TOKEN,
+)
 
 
 GENESIS_SHA256 = "0" * 64
@@ -923,19 +1018,21 @@ class D1SubmissionControl:
         service: str | None = None,
         broker_state_reader: Callable[[], Mapping[str, Any] | None] | None = None,
         gateway_status_reader: Callable[[], Mapping[str, Any] | None] | None = None,
+        routing: FlowRoutingContext | None = None,
     ):
         if (query is None) != (execute is None):
             raise ValueError("both_submission_control_transports_required")
-        if query is None:
+        if env is None:
+            env = os.environ
+        self._routing = routing if routing is not None else current_flow_routing()
+        if query is None and self._routing is not None and self._routing.get_engine("execution") == "d1":
             from services.d1_domain_client import D1DataDomain, DomainD1Client
 
             client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
             query, execute = client.query, client.execute
-        if env is None:
-            env = os.environ
         self._query, self._execute, self._env = query, execute, env
         self._now = now or (lambda: datetime.now(timezone.utc))
-        self._query_accepts_max_attempts = _accepts_kwarg(query, "max_attempts")
+        self._query_accepts_max_attempts = _accepts_kwarg(query, "max_attempts") if query is not None else False
         self._read_timeout = float(read_timeout) if read_timeout is not None else DEFAULT_READ_TIMEOUT_SECONDS
         if submit_timeout_seconds is not None:
             self._submit_timeout_seconds = max(0.1, min(float(submit_timeout_seconds), 2.0))
@@ -954,25 +1051,17 @@ class D1SubmissionControl:
         self._broker_state_reader = broker_state_reader
         self._gateway_status_reader = gateway_status_reader
 
-    # ---- reads -------------------------------------------------------------
-    def _chain(
-        self,
-        *,
-        timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
-        max_attempts: int | None = None,
-    ) -> list[dict[str, Any]]:
-        sql = (
-            "SELECT sequence,action,request_id,actor,reason,approval_scope,approval_expires_at,"
-            "gate_receipt_sha256,created_at,previous_sha256,row_sha256 "
-            "FROM live_submission_control_v1 ORDER BY sequence"
-        )
-        started = time.monotonic()
-        if max_attempts is not None and self._query_accepts_max_attempts:
-            raw_rows = self._query(sql, [], timeout, max_attempts=max_attempts)
-        else:
-            raw_rows = self._query(sql, [], timeout)
-        if max_attempts is not None and (time.monotonic() - started) > timeout:
-            raise TimeoutError("live_submission_control_timeout")
+    def _d1_transports(self) -> tuple[Callable, Callable]:
+        if self._query is None or self._execute is None:
+            from services.d1_domain_client import D1DataDomain, DomainD1Client
+
+            client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
+            self._query, self._execute = client.query, client.execute
+            self._query_accepts_max_attempts = _accepts_kwarg(self._query, "max_attempts")
+        return self._query, self._execute
+
+    @staticmethod
+    def _validate_chain_rows(raw_rows: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
         rows = [dict(row) for row in raw_rows]
         if not rows:
             raise RuntimeError("live_submission_control_empty")
@@ -985,6 +1074,50 @@ class D1SubmissionControl:
         if rows[0]["action"] != "pause":
             raise RuntimeError("live_submission_control_seed_invalid")
         return rows
+
+    # ---- reads -------------------------------------------------------------
+    def _chain(
+        self,
+        *,
+        timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
+        max_attempts: int | None = None,
+    ) -> list[dict[str, Any]]:
+        started = time.monotonic()
+        engine = active_routing_engine("execution", routing=self._routing)
+        if engine == "pg":
+            # 1 attempt on PG; cap fast-fail reads at timeout (<= 1.5s on order path)
+            # and acquire shared advisory lock so concurrent stop/pause commits are observed.
+            eff_timeout = max(0.05, float(timeout))
+            eff_lock_timeout = max(0.05, min(eff_timeout, eff_timeout * 0.85))
+            with routed_pg_transaction(
+                "execution",
+                routing=self._routing,
+                timeout=eff_timeout,
+                lock_timeout=eff_lock_timeout,
+            ) as tx:
+                tx.query(
+                    LIVE_SUBMISSION_CONTROL_PG_SHARED_LOCK_SQL,
+                    (),
+                    statement_id="exec.live_submission_control.shared_lock",
+                )
+                raw_rows = tx.query(
+                    _CTRL_SQL_READ_CHAIN.pg_sql,
+                    (),
+                    statement_id=_CTRL_SQL_READ_CHAIN.statement_id,
+                )
+            if max_attempts is not None and (time.monotonic() - started) > eff_timeout:
+                raise TimeoutError("live_submission_control_timeout")
+            return self._validate_chain_rows(raw_rows)
+
+        d1_query, _ = self._d1_transports()
+        sql = _CTRL_SQL_READ_CHAIN.d1_sql
+        if max_attempts is not None and self._query_accepts_max_attempts:
+            raw_rows = d1_query(sql, [], timeout, max_attempts=max_attempts)
+        else:
+            raw_rows = d1_query(sql, [], timeout)
+        if max_attempts is not None and (time.monotonic() - started) > timeout:
+            raise TimeoutError("live_submission_control_timeout")
+        return self._validate_chain_rows(raw_rows)
 
     def _approval(self) -> dict[str, str]:
         return {
@@ -1183,6 +1316,16 @@ class D1SubmissionControl:
                 effective_timeout = self._read_timeout if timeout is None else float(timeout)
                 rows = self._chain(timeout=effective_timeout, max_attempts=max_attempts)
             return rows, None
+        except DomainRoutingConfigError:
+            return None, "live_submission_control_routing_unavailable"
+        except PgTransportUnavailableError:
+            return None, "live_submission_control_pg_unavailable"
+        except PgExecutionError as exc:
+            if exc.sqlstate == "55P03":
+                return None, "live_submission_control_lock_timeout"
+            if exc.sqlstate == "57014" or exc.code == "timeout":
+                return None, "live_submission_control_timeout"
+            return None, "live_submission_control_pg_unavailable"
         except Exception as exc:
             text = str(exc)
             reason = text if text.startswith(UNREADABLE_CONTROL_PREFIX) else "live_submission_control_unavailable"
@@ -1322,7 +1465,7 @@ class D1SubmissionControl:
         )
 
     # ---- writes ------------------------------------------------------------
-    def _append(self, rows: list[dict[str, Any]], fields: dict[str, Any]) -> None:
+    def _build_append_row(self, rows: list[dict[str, Any]], fields: dict[str, Any]) -> dict[str, Any]:
         row = {
             "sequence": len(rows) + 1,
             "previous_sha256": rows[-1]["row_sha256"],
@@ -1331,10 +1474,13 @@ class D1SubmissionControl:
             **fields,
         }
         row["row_sha256"] = row_sha256(row)
-        self._execute(
-            "INSERT INTO live_submission_control_v1 (sequence,action,request_id,actor,reason,approval_scope,"
-            "approval_expires_at,gate_receipt_sha256,created_at,previous_sha256,row_sha256) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        return row
+
+    def _append(self, rows: list[dict[str, Any]], fields: dict[str, Any]) -> None:
+        row = self._build_append_row(rows, fields)
+        _, d1_execute = self._d1_transports()
+        d1_execute(
+            _CTRL_SQL_APPEND.d1_sql,
             [row[key] for key in (*COLUMNS, "row_sha256")], 5.0,
         )
 
@@ -1358,6 +1504,33 @@ class D1SubmissionControl:
 
     def pause(self, *, request_id: str, actor: str, reason: str) -> dict[str, Any]:
         request_id, actor, reason = _text(request_id, 128), _text(actor, 160), _text(reason, 500)
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            with routed_pg_transaction("execution", routing=self._routing, timeout=5.0, lock_timeout=5.0) as tx:
+                tx.execute(LIVE_SUBMISSION_CONTROL_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_submission_control.lock_timeout")
+                tx.query(LIVE_SUBMISSION_CONTROL_PG_LOCK_SQL, (), statement_id="exec.live_submission_control.lock")
+                rows = self._validate_chain_rows(
+                    tx.query(_CTRL_SQL_READ_CHAIN.pg_sql, (), statement_id=_CTRL_SQL_READ_CHAIN.statement_id)
+                )
+                row = self._replay(rows, request_id, "pause")
+                if row is None:
+                    new_row = self._build_append_row(
+                        rows,
+                        {"action": "pause", "request_id": request_id, "actor": actor, "reason": reason},
+                    )
+                    tx.execute(
+                        _CTRL_SQL_APPEND.pg_sql,
+                        [new_row[key] for key in (*COLUMNS, "row_sha256")],
+                        statement_id=_CTRL_SQL_APPEND.statement_id,
+                    )
+                    rows_after = self._validate_chain_rows(
+                        tx.query(_CTRL_SQL_READ_CHAIN.pg_sql, (), statement_id=_CTRL_SQL_READ_CHAIN.statement_id)
+                    )
+                    row = self._replay(rows_after, request_id, "pause")
+                if row is None:
+                    raise RuntimeError("paper_return_not_persisted")
+                return {"status": PAUSED, "receipt": self._receipt(row), "policy": POLICY,
+                        "existing_orders_and_positions": "preserved", "reconciliation": "continues"}
+
         for _ in range(2):
             rows = self._chain()
             row = self._replay(rows, request_id, "pause")
@@ -1399,6 +1572,36 @@ class D1SubmissionControl:
         expires = _parse_time(requested["approval_expires_at"])
         if expires is None or self._now() >= expires:
             raise SubmissionControlConflict("live_approval_expired")
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            with routed_pg_transaction("execution", routing=self._routing, timeout=5.0, lock_timeout=5.0) as tx:
+                tx.execute(LIVE_SUBMISSION_CONTROL_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_submission_control.lock_timeout")
+                tx.query(LIVE_SUBMISSION_CONTROL_PG_LOCK_SQL, (), statement_id="exec.live_submission_control.lock")
+                rows = self._validate_chain_rows(
+                    tx.query(_CTRL_SQL_READ_CHAIN.pg_sql, (), statement_id=_CTRL_SQL_READ_CHAIN.statement_id)
+                )
+                if self._is_trial_receipt_conflict(requested["gate_receipt_sha256"], rows):
+                    raise SubmissionControlConflict("live_formal_receipt_conflicts_with_trial_authorization")
+                row = self._replay(rows, request_id, "resume")
+                if row is None:
+                    if rows[-1]["action"] != "pause":
+                        raise SubmissionControlConflict("live_submission_not_paused")
+                    new_row = self._build_append_row(
+                        rows,
+                        {"action": "resume", "request_id": request_id, "actor": actor, "reason": reason, **requested},
+                    )
+                    tx.execute(
+                        _CTRL_SQL_APPEND.pg_sql,
+                        [new_row[key] for key in (*COLUMNS, "row_sha256")],
+                        statement_id=_CTRL_SQL_APPEND.statement_id,
+                    )
+                    rows_after = self._validate_chain_rows(
+                        tx.query(_CTRL_SQL_READ_CHAIN.pg_sql, (), statement_id=_CTRL_SQL_READ_CHAIN.statement_id)
+                    )
+                    row = self._replay(rows_after, request_id, "resume")
+                    if row is None:
+                        raise RuntimeError("live_resume_not_persisted")
+            return {**self.state(), "resume_receipt": self._receipt(row)}
+
         rows = self._chain()
         if self._is_trial_receipt_conflict(requested["gate_receipt_sha256"], rows):
             raise SubmissionControlConflict("live_formal_receipt_conflicts_with_trial_authorization")
@@ -1450,9 +1653,51 @@ class D1SubmissionControl:
             raise SubmissionControlConflict("live_trial_resume_authorization_mismatch")
         if check_trial_window(auth, now=now, side="buy") == "trial_authorization_expired":
             raise SubmissionControlConflict("trial_authorization_expired")
+        newly_opened = False
+        if active_routing_engine("execution", routing=self._routing) == "pg":
+            with routed_pg_transaction("execution", routing=self._routing, timeout=5.0, lock_timeout=5.0) as tx:
+                tx.execute(LIVE_SUBMISSION_CONTROL_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_submission_control.lock_timeout")
+                tx.query(LIVE_SUBMISSION_CONTROL_PG_LOCK_SQL, (), statement_id="exec.live_submission_control.lock")
+                rows = self._validate_chain_rows(
+                    tx.query(_CTRL_SQL_READ_CHAIN.pg_sql, (), statement_id=_CTRL_SQL_READ_CHAIN.statement_id)
+                )
+                row = self._replay(rows, request_id, "resume")
+                if row is None:
+                    if rows[-1]["action"] != "pause":
+                        raise SubmissionControlConflict("live_submission_not_paused")
+                    if self._trial_revoked_by_pause(auth, auth_sha, rows):
+                        raise SubmissionControlConflict("live_trial_authorization_revoked_by_pause")
+                    new_row = self._build_append_row(
+                        rows,
+                        {
+                            "action": "resume",
+                            "request_id": request_id,
+                            "actor": actor,
+                            "reason": reason,
+                            "approval_scope": trial_approval_scope(auth_sha),
+                            "approval_expires_at": f"{auth['end_date']}T23:59:59+08:00",
+                            "gate_receipt_sha256": auth_sha,
+                        },
+                    )
+                    tx.execute(
+                        _CTRL_SQL_APPEND.pg_sql,
+                        [new_row[key] for key in (*COLUMNS, "row_sha256")],
+                        statement_id=_CTRL_SQL_APPEND.statement_id,
+                    )
+                    rows_after = self._validate_chain_rows(
+                        tx.query(_CTRL_SQL_READ_CHAIN.pg_sql, (), statement_id=_CTRL_SQL_READ_CHAIN.statement_id)
+                    )
+                    row = self._replay(rows_after, request_id, "resume")
+                    if row is None:
+                        raise RuntimeError("live_resume_not_persisted")
+                    newly_opened = True
+            result = {**self.state(), "resume_receipt": self._receipt(row)}
+            if newly_opened:
+                self._alerter.notify_trial_opened(actor=actor, now=now, env=self._env)
+            return result
+
         rows = self._chain()
         row = self._replay(rows, request_id, "resume")
-        newly_opened = False
         if row is None:
             if rows[-1]["action"] != "pause":
                 raise SubmissionControlConflict("live_submission_not_paused")
@@ -1489,16 +1734,54 @@ class D1SubmissionControl:
     def claim_resume_request_id(self, request_id: str, *, kind: str = "trial") -> None:
         """CR r3 F3 + SA Ruling: Record every seen resume request_id atomically (0 extra migrations).
 
-        Persists into existing execution D1 ``live_intake_alert_state_v1`` BEFORE business checks
+        Persists into existing execution DB ``live_intake_alert_state_v1`` BEFORE business checks
         (so even rejected attempts such as holdings > 0 or approval mismatch cannot be replayed).
         Any second attempt with the same ``request_id`` raises ``SubmissionControlConflict`` (409).
         """
         clean_id = _text(request_id, 128)
         _ = kind
+        claim_token = uuid.uuid4().hex
+        now_iso = self._now().astimezone(timezone.utc).isoformat()
+        try:
+            engine = active_routing_engine("execution", routing=self._routing)
+        except Exception as exc:
+            raise SubmissionControlConflict("live_resume_request_id_store_unavailable") from exc
+
+        if engine == "pg":
+            try:
+                with routed_pg_transaction("execution", routing=self._routing, timeout=5.0, lock_timeout=5.0) as tx:
+                    tx.execute(LIVE_SUBMISSION_CONTROL_PG_LOCK_TIMEOUT_SQL, (), statement_id="exec.live_intake_alert_state.lock_timeout")
+                    tx.query(LIVE_INTAKE_ALERT_STATE_PG_LOCK_SQL, (), statement_id="exec.live_intake_alert_state.lock")
+                    existing_chain = tx.query(
+                        _CTRL_SQL_REQUEST_ID_EXISTS.pg_sql,
+                        [clean_id],
+                        statement_id=_CTRL_SQL_REQUEST_ID_EXISTS.statement_id,
+                    )
+                    if existing_chain:
+                        raise SubmissionControlConflict("live_resume_request_id_replayed")
+                    tx.execute(
+                        _CTRL_SQL_CLAIM_REQUEST_ID.pg_sql,
+                        [RESUME_REQUEST_ID_ALERT_KEY, RESUME_REQUEST_ID_SENTINEL_DAY, clean_id, claim_token, now_iso],
+                        statement_id=_CTRL_SQL_CLAIM_REQUEST_ID.statement_id,
+                    )
+                    rows = tx.query(
+                        _CTRL_SQL_READ_CLAIM_TOKEN.pg_sql,
+                        [RESUME_REQUEST_ID_ALERT_KEY, RESUME_REQUEST_ID_SENTINEL_DAY, clean_id],
+                        statement_id=_CTRL_SQL_READ_CLAIM_TOKEN.statement_id,
+                    )
+            except SubmissionControlConflict:
+                raise
+            except Exception as exc:
+                raise SubmissionControlConflict("live_resume_request_id_store_unavailable") from exc
+            if not rows or str(rows[0].get("token") or "") != claim_token:
+                raise SubmissionControlConflict("live_resume_request_id_replayed")
+            return
+
+        d1_query, d1_execute = self._d1_transports()
         # Also reject any request_id already recorded in the durable control chain.
         try:
-            existing_chain = self._query(
-                "SELECT 1 AS hit FROM live_submission_control_v1 WHERE request_id = ? LIMIT 1",
+            existing_chain = d1_query(
+                _CTRL_SQL_REQUEST_ID_EXISTS.d1_sql,
                 [clean_id],
                 5.0,
             )
@@ -1509,20 +1792,14 @@ class D1SubmissionControl:
         except Exception as exc:
             raise SubmissionControlConflict("live_resume_request_id_store_unavailable") from exc
 
-        claim_token = uuid.uuid4().hex
-        now_iso = self._now().astimezone(timezone.utc).isoformat()
         try:
-            self._execute(
-                "INSERT INTO live_intake_alert_state_v1 "
-                "(alert, alert_day, reason, token, writer, updated_at) "
-                "VALUES (?, ?, ?, ?, 'live_intake', ?) "
-                "ON CONFLICT(alert, alert_day, reason) DO NOTHING",
+            d1_execute(
+                _CTRL_SQL_CLAIM_REQUEST_ID.d1_sql,
                 [RESUME_REQUEST_ID_ALERT_KEY, RESUME_REQUEST_ID_SENTINEL_DAY, clean_id, claim_token, now_iso],
                 5.0,
             )
-            rows = self._query(
-                "SELECT token FROM live_intake_alert_state_v1 "
-                "WHERE alert = ? AND alert_day = ? AND reason = ? LIMIT 1",
+            rows = d1_query(
+                _CTRL_SQL_READ_CLAIM_TOKEN.d1_sql,
                 [RESUME_REQUEST_ID_ALERT_KEY, RESUME_REQUEST_ID_SENTINEL_DAY, clean_id],
                 5.0,
             )
@@ -1647,13 +1924,19 @@ class D1SubmissionControl:
             }
 
         try:
+            align_query = (
+                self._d1_transports()[0]
+                if active_routing_engine("execution", routing=self._routing) == "d1"
+                else (lambda _sql, _p=None, _t=5.0: [])
+            )
             alignment = check_broker_ledger_alignment(
-                self._query,
+                align_query,
                 holdings,
                 broker_open_orders=open_orders,
                 today=today_tw,
                 now=current,
                 timeout=min(timeout, 5.0),
+                routing=self._routing,
             )
         except Exception:
             return {

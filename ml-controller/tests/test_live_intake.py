@@ -3220,3 +3220,16 @@ def test_cr_r2_nonblocking_reconcile_retry_does_not_double_deduct_holdings_left(
          system_sellable_shares=lambda s: 500)
     assert repo.get("paper_orders:2:retry")["status"] == "RELAYED"
     assert repo.get("paper_orders:3")["live_shares"] == 300, "order 3 must see 300 remaining shares, not double-deducted 100"
+
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({"execution": "d1"})):
+        yield

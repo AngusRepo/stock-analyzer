@@ -44,6 +44,12 @@ from services.live_intake import SUMMARY_LISTS
 from services.live_intake_alerts import dispatch_intake_warnings
 from services.live_intake_lease import DEFAULT_LEASE_TTL_SECONDS, D1IntakeLease
 from services.live_intake_runner import run_live_intake_pass
+from services.pg_native_routing import (
+    DomainRoutingConfigError,
+    current_flow_routing,
+    flow_routing_scope,
+    freeze_flow_routing,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/live", tags=["live"])
@@ -161,6 +167,74 @@ def execute_live_intake_run(
             duration_ms=int((mono() - started) * 1000),
         )
 
+    existing_routing = current_flow_routing()
+    if existing_routing is not None and "execution" in existing_routing.domains:
+        return _execute_live_intake_run_with_frozen_routing(
+            mode=mode,
+            values=values,
+            started=started,
+            mono=mono,
+            current_now=current_now,
+            today_tw=today_tw,
+            kwargs=kwargs,
+            eff_discord=eff_discord,
+            eff_ops=eff_ops,
+            lease_factory=lease_factory,
+            pass_runner=pass_runner,
+            pass_deadline_seconds=pass_deadline_seconds,
+        )
+    try:
+        frozen_ctx = freeze_flow_routing(["execution"])
+    except DomainRoutingConfigError as exc:
+        reason = f"live_submission_control_routing_unavailable:{exc.code}"
+        logger.error("[LiveIntake] date=%s reason=%s", today_tw, _safe_code(reason, 120))
+        dispatch_intake_warnings(
+            [{"event": "live_intake_routing_error", "reason": reason}],
+            today=today_tw,
+            now=current_now,
+            repository=None,
+            env=values,
+            discord_sender=eff_discord,
+            ops_log_writer=eff_ops,
+        )
+        return _sanitize_pass_response(
+            status="blocked",
+            mode=mode,
+            reason=reason,
+            duration_ms=int((mono() - started) * 1000),
+        )
+    with flow_routing_scope(frozen_ctx):
+        return _execute_live_intake_run_with_frozen_routing(
+            mode=mode,
+            values=values,
+            started=started,
+            mono=mono,
+            current_now=current_now,
+            today_tw=today_tw,
+            kwargs=kwargs,
+            eff_discord=eff_discord,
+            eff_ops=eff_ops,
+            lease_factory=lease_factory,
+            pass_runner=pass_runner,
+            pass_deadline_seconds=pass_deadline_seconds,
+        )
+
+
+def _execute_live_intake_run_with_frozen_routing(
+    *,
+    mode: Literal["normal", "close"],
+    values: Mapping[str, str],
+    started: float,
+    mono: Callable[[], float],
+    current_now: datetime,
+    today_tw: str,
+    kwargs: dict[str, Any],
+    eff_discord: Callable[[dict[str, Any]], Any] | None,
+    eff_ops: Callable[[str, str, str, Mapping[str, Any]], Any] | None,
+    lease_factory: Callable[[], Any] | None,
+    pass_runner: Callable[..., dict[str, Any]],
+    pass_deadline_seconds: float,
+) -> dict[str, Any]:
     try:
         lease = lease_factory() if lease_factory is not None else D1IntakeLease(ttl_seconds=DEFAULT_LEASE_TTL_SECONDS)
         acquisition = lease.acquire()

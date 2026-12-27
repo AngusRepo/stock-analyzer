@@ -764,7 +764,7 @@
     },
     {
       "file": "ml-controller/services/live_intake_alerts.py",
-      "line": 256,
+      "line": 271,
       "verb": "INSERT INTO",
       "table": "system_logs",
       "context": "C1/C2",

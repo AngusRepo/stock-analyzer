@@ -1174,16 +1174,46 @@ def relay_finlab_execution_live_route(
     )
 
 
+def _with_execution_routing(fn):
+    """Freeze `db:routing:v1:execution` ONCE per request if caller has not already frozen it."""
+    from services.pg_native_routing import (
+        current_flow_routing,
+        flow_routing_scope,
+        freeze_flow_routing,
+    )
+
+    ctx = current_flow_routing()
+    if ctx is not None and "execution" in ctx.domains:
+        return fn()
+    with flow_routing_scope(freeze_flow_routing(["execution"])):
+        return fn()
+
+
 @router.post("/execution/return-to-paper")
 def return_to_paper_route(req: FinLabPaperReturnRequest) -> dict:
     """R17 one-click pause: no approval, stops new Live buys and sells, keeps reconciliation."""
-    control = D1SubmissionControl()
+    def _run() -> dict:
+        control = D1SubmissionControl()
+        try:
+            return control.pause(request_id=req.request_id, actor=req.actor, reason=req.reason)
+        except SubmissionControlConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except Exception:
+            # A lost write must never read as confirmed; the chain itself still reads paused.
+            return {
+                **control.state(
+                    timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+                    max_attempts=UI_STATUS_MAX_ATTEMPTS,
+                ),
+                "pause_confirmed": False,
+                "reason_detail": "paper_return_unconfirmed_read_submission_state",
+            }
     try:
-        return control.pause(request_id=req.request_id, actor=req.actor, reason=req.reason)
-    except SubmissionControlConflict as exc:
-        raise HTTPException(409, str(exc)) from exc
+        return _with_execution_routing(_run)
+    except HTTPException:
+        raise
     except Exception:
-        # A lost write must never read as confirmed; the chain itself still reads paused.
+        control = D1SubmissionControl()
         return {
             **control.state(
                 timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
@@ -1231,25 +1261,34 @@ def resume_live(
     if sig_err is not None or not verified_actor:
         raise HTTPException(422, sig_err or "live_trial_worker_signature_invalid")
 
-    control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
-    claim_fn = getattr(control, "claim_resume_request_id", None)
-    if callable(claim_fn):
+    def _run() -> dict:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        claim_fn = getattr(control, "claim_resume_request_id", None)
+        if callable(claim_fn):
+            try:
+                claim_fn(req.request_id, kind="formal")
+            except SubmissionControlConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
         try:
-            claim_fn(req.request_id, kind="formal")
+            return control.resume(
+                request_id=req.request_id,
+                actor=verified_actor,
+                reason=req.reason,
+                approval_scope=req.approval_scope,
+                approval_expires_at=req.approval_expires_at,
+                gate_receipt_sha256=req.gate_receipt_sha256,
+            )
         except SubmissionControlConflict as exc:
             raise HTTPException(409, str(exc)) from exc
+        except Exception:
+            return {**control.state(), "resume_confirmed": False}
+
     try:
-        return control.resume(
-            request_id=req.request_id,
-            actor=verified_actor,
-            reason=req.reason,
-            approval_scope=req.approval_scope,
-            approval_expires_at=req.approval_expires_at,
-            gate_receipt_sha256=req.gate_receipt_sha256,
-        )
-    except SubmissionControlConflict as exc:
-        raise HTTPException(409, str(exc)) from exc
+        return _with_execution_routing(_run)
+    except HTTPException:
+        raise
     except Exception:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
         return {**control.state(), "resume_confirmed": False}
 
 
@@ -1298,25 +1337,34 @@ def resume_trial_live(
     if sig_err is not None or not verified_actor:
         raise HTTPException(422, sig_err or "live_trial_worker_signature_invalid")
 
-    control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
-    claim_fn = getattr(control, "claim_resume_request_id", None)
-    if callable(claim_fn):
+    def _run() -> dict:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        claim_fn = getattr(control, "claim_resume_request_id", None)
+        if callable(claim_fn):
+            try:
+                claim_fn(req.request_id, kind="trial")
+            except SubmissionControlConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
         try:
-            claim_fn(req.request_id, kind="trial")
+            return control.resume_trial_deployed(
+                request_id=req.request_id,
+                actor=verified_actor,
+                reason=req.reason,
+                confirmation_code=req.confirmation_code,
+            )
         except SubmissionControlConflict as exc:
+            if getattr(exc, "details", None):
+                raise HTTPException(409, {"reason": str(exc), **exc.details}) from exc
             raise HTTPException(409, str(exc)) from exc
+        except Exception:
+            return {**control.state(), "resume_confirmed": False}
+
     try:
-        return control.resume_trial_deployed(
-            request_id=req.request_id,
-            actor=verified_actor,
-            reason=req.reason,
-            confirmation_code=req.confirmation_code,
-        )
-    except SubmissionControlConflict as exc:
-        if getattr(exc, "details", None):
-            raise HTTPException(409, {"reason": str(exc), **exc.details}) from exc
-        raise HTTPException(409, str(exc)) from exc
+        return _with_execution_routing(_run)
+    except HTTPException:
+        raise
     except Exception:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
         return {**control.state(), "resume_confirmed": False}
 
 
@@ -1327,8 +1375,14 @@ async def trial_broker_check_route() -> dict:
 
 
 def trial_broker_check_live(*, env: Mapping[str, str] | None = None) -> dict:
-    control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
-    return control.trial_broker_check()
+    def _run() -> dict:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return control.trial_broker_check()
+    try:
+        return _with_execution_routing(_run)
+    except Exception:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return control.trial_broker_check()
 
 
 @router.get("/execution/trial-preflight-status")
@@ -1338,27 +1392,38 @@ async def trial_preflight_status_route() -> dict:
 
 
 def trial_preflight_status_live(*, env: Mapping[str, str] | None = None) -> dict:
-    control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
-    return control.trial_preflight_status()
+    def _run() -> dict:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return control.trial_preflight_status()
+    try:
+        return _with_execution_routing(_run)
+    except Exception:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return control.trial_preflight_status()
 
 
 @router.get("/execution/submission-state")
 def submission_state_route() -> dict:
-    control = D1SubmissionControl()
-    combined_fn = getattr(control, "state_with_trial_ui_status", None)
-    if callable(combined_fn):
-        return combined_fn(
+    def _run() -> dict:
+        control = D1SubmissionControl()
+        combined_fn = getattr(control, "state_with_trial_ui_status", None)
+        if callable(combined_fn):
+            return combined_fn(
+                timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+                max_attempts=UI_STATUS_MAX_ATTEMPTS,
+            )
+        base = control.state(
             timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
             max_attempts=UI_STATUS_MAX_ATTEMPTS,
         )
-    base = control.state(
-        timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
-        max_attempts=UI_STATUS_MAX_ATTEMPTS,
-    )
-    ui_status_fn = getattr(control, "trial_authorization_ui_status", None)
-    if callable(ui_status_fn):
-        return {**base, "trial_authorization": ui_status_fn()}
-    return base
+        ui_status_fn = getattr(control, "trial_authorization_ui_status", None)
+        if callable(ui_status_fn):
+            return {**base, "trial_authorization": ui_status_fn()}
+        return base
+    try:
+        return _with_execution_routing(_run)
+    except Exception:
+        return _run()
 
 
 @router.get("/execution/live-intents/{idempotency_key}")

@@ -196,3 +196,16 @@ def test_private_endpoint_authenticates_before_broker_read_and_sanitizes_failure
         app.capture_account_observation(request, authorization="Bearer unit-test-observation-token")
     assert error.value.status_code == 503
     assert error.value.detail == "live account observation unavailable"
+
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({"execution": "d1"})):
+        yield

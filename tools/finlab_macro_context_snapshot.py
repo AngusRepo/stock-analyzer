@@ -250,3 +250,35 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# ============================================================================
+# Card #955 Item B (955-tool active prod) — Additive PG-Native SQL Constants
+# ============================================================================
+
+FINLAB_MACRO_SOURCE_QUALITY_UPSERT_PG_SQL = """
+INSERT INTO market.source_quality_metrics (
+  source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate, schema_drift_status,
+  entity_link_confidence, latest_materialization, metrics_json, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT(source, dataset, as_of_date) DO UPDATE SET
+  freshness_status=EXCLUDED.freshness_status,
+  missing_rate=EXCLUDED.missing_rate,
+  duplicate_rate=EXCLUDED.duplicate_rate,
+  schema_drift_status=EXCLUDED.schema_drift_status,
+  entity_link_confidence=EXCLUDED.entity_link_confidence,
+  latest_materialization=EXCLUDED.latest_materialization,
+  metrics_json=EXCLUDED.metrics_json,
+  created_at=to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+""".strip()
+
+FINLAB_MACRO_CANONICAL_REGIME_CONTEXT_UPSERT_PG_SQL = """
+INSERT INTO market.canonical_regime_context_daily (
+  date, dataset, field, category, value, text_value, source, lineage_json, as_of_date
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT(date, dataset, field, category, source) DO UPDATE SET
+  value=EXCLUDED.value,
+  text_value=EXCLUDED.text_value,
+  lineage_json=EXCLUDED.lineage_json,
+  as_of_date=EXCLUDED.as_of_date
+""".strip()

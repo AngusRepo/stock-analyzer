@@ -1193,3 +1193,215 @@ def build_payloads(
     logger.info("[payload_builder] Built %d payloads read_seconds=%.1f assemble_seconds=%.1f",
                 len(payloads), read_seconds, time.monotonic() - started - read_seconds)
     return payloads
+
+
+# ============================================================================
+# Card #955 Item B (955-wait) — Additive PG-Native SQL Constants & Builders
+# (D1 execution path untouched byte-for-byte)
+# ============================================================================
+
+PAYLOAD_MARKET_RISK_PG_SQL = (
+    "SELECT date, risk_level, risk_score, risk_summary "
+    "FROM core.market_risk WHERE date = $1 ORDER BY id ASC LIMIT 1"
+)
+
+PAYLOAD_MARKET_BREADTH_PG_SQL = (
+    "SELECT date, advance_ratio, bull_alignment_pct "
+    "FROM market.market_breadth WHERE date <= $1 ORDER BY date DESC LIMIT 5"
+)
+
+PAYLOAD_FINLAB_TAXONOMY_INDUSTRY_TAGS_PG_SQL = """
+SELECT symbol, tag
+  FROM (
+    SELECT symbol, tag,
+           ROW_NUMBER() OVER (
+             PARTITION BY symbol
+             ORDER BY sv_compat.sqlite_date(as_of_date) DESC, tag ASC, tag_type ASC, source ASC
+           ) AS rn
+      FROM market.finlab_taxonomy_tags
+     WHERE tag_type = 'industry'
+       AND source = 'finlab.security_categories'
+       AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date($1)
+  ) AS sub
+ WHERE rn = 1
+""".strip()
+
+
+def _pg_placeholders(count: int, start: int = 1) -> str:
+    if count <= 0:
+        raise ValueError("pg_placeholder_count_must_be_positive")
+    return ",".join(f"${i}" for i in range(start, start + count))
+
+
+def build_payload_stock_prices_pg_sql(stock_count: int, years: int) -> str:
+    ph = _pg_placeholders(stock_count, 1)
+    p_lo = stock_count + 1
+    p_hi = stock_count + 2
+    yrs = int(years)
+    return (
+        f"SELECT stock_id, date, open, high, low, close, volume, adj_close, avg_price "
+        f"FROM market.stock_prices "
+        f"WHERE stock_id IN ({ph}) "
+        f"AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(${p_lo}, '-{yrs} years')) "
+        f"AND date <= sv_compat.sqlite_date(${p_hi}) "
+        f"ORDER BY stock_id ASC, date ASC"
+    )
+
+
+def build_payload_canonical_prices_pg_sql(symbol_count: int, years: int) -> str:
+    ph = _pg_placeholders(symbol_count, 1)
+    p_lo = symbol_count + 1
+    p_hi = symbol_count + 2
+    p_asof = symbol_count + 3
+    yrs = int(years)
+    return (
+        f"SELECT stock_id AS symbol, date, close, adj_close, as_of_date "
+        f"FROM market.canonical_market_daily "
+        f"WHERE stock_id IN ({ph}) AND source = 'finlab.price' "
+        f"AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(${p_lo}, '-{yrs} years')) "
+        f"AND date <= sv_compat.sqlite_date(${p_hi}) "
+        f"AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date(${p_asof}) "
+        f"ORDER BY stock_id ASC, date ASC, source ASC"
+    )
+
+
+def build_payload_indicators_pg_sql(stock_count: int, years: int) -> str:
+    ph = _pg_placeholders(stock_count, 1)
+    p_lo = stock_count + 1
+    p_hi = stock_count + 2
+    yrs = int(years)
+    return (
+        f'SELECT stock_id, date, ma5, ma10, ma20, ma60, rsi14, '
+        f'       macd_hist AS "macdHist", bb_upper, bb_lower, atr14, '
+        f'       plus_di14, minus_di14, adx14, parabolic_sar, cci20, '
+        f'       volume_weighted_rsi14, volume_momentum_divergence_13_27_10 '
+        f'FROM market.technical_indicators '
+        f'WHERE stock_id IN ({ph}) '
+        f"AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(${p_lo}, '-{yrs} years')) "
+        f'AND date <= sv_compat.sqlite_date(${p_hi}) '
+        f'ORDER BY stock_id ASC, date ASC'
+    )
+
+
+def build_payload_chip_data_pg_sql(symbol_count: int) -> str:
+    ph = _pg_placeholders(symbol_count, 1)
+    p_base = symbol_count + 1
+    p_mod = symbol_count + 2
+    p_hi = symbol_count + 3
+    return (
+        f"SELECT symbol, date, foreign_net, trust_net, dealer_net, "
+        f"       margin_balance, short_balance "
+        f"FROM market.chip_data "
+        f"WHERE symbol IN ({ph}) "
+        f"AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(${p_base}, ${p_mod})) "
+        f"AND date <= sv_compat.sqlite_date(${p_hi}) "
+        f"ORDER BY symbol ASC, date ASC"
+    )
+
+
+def build_payload_canonical_chip_pg_sql(symbol_count: int) -> str:
+    ph = _pg_placeholders(symbol_count, 1)
+    p_base = symbol_count + 1
+    p_mod = symbol_count + 2
+    p_hi = symbol_count + 3
+    p_asof = symbol_count + 4
+    return (
+        f"SELECT stock_id AS symbol, date, market_segment, foreign_net, trust_net, dealer_net, "
+        f"       margin_balance, short_balance, source, as_of_date "
+        f"FROM market.canonical_chip_daily "
+        f"WHERE stock_id IN ({ph}) "
+        f"AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(${p_base}, ${p_mod})) "
+        f"AND date <= sv_compat.sqlite_date(${p_hi}) "
+        f"AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date(${p_asof}) "
+        f"ORDER BY stock_id ASC, date ASC, source ASC"
+    )
+
+
+def build_payload_canonical_broker_flow_pg_sql(symbol_count: int) -> str:
+    ph = _pg_placeholders(symbol_count, 1)
+    p_base = symbol_count + 1
+    p_mod = symbol_count + 2
+    p_hi = symbol_count + 3
+    p_asof = symbol_count + 4
+    return (
+        f"SELECT stock_id AS symbol, date, market_segment, net_shares, estimated_amount, "
+        f"       broker_count, concentration, source, as_of_date "
+        f"FROM market.canonical_broker_flow_daily "
+        f"WHERE stock_id IN ({ph}) "
+        f"AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(${p_base}, ${p_mod})) "
+        f"AND date <= sv_compat.sqlite_date(${p_hi}) "
+        f"AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date(${p_asof}) "
+        f"ORDER BY stock_id ASC, date ASC, source ASC"
+    )
+
+
+def build_payload_model_accuracy_pg_sql(stock_count: int) -> str:
+    ph = _pg_placeholders(stock_count, 1)
+    return (
+        f"SELECT stock_id, model_name, accuracy, profit_factor, expectancy, "
+        f"       avg_win_pct, avg_loss_pct, avg_trade_pnl_r, "
+        f"       hit_target_rate, hit_stop_rate "
+        f"FROM learning.model_accuracy "
+        f"WHERE stock_id IN ({ph}) AND period = '30d' AND total_count >= 5"
+    )
+
+
+def build_payload_margin_latest_pg_sql(stock_count: int) -> str:
+    ph = _pg_placeholders(stock_count, 1)
+    p_date = stock_count + 1
+    return (
+        f"SELECT m1.stock_id, m1.margin_balance, m1.short_ratio "
+        f"FROM market.margin_data m1 "
+        f"INNER JOIN ("
+        f"  SELECT stock_id, MAX(replace(date, '-', '')) AS max_date "
+        f"  FROM market.margin_data WHERE stock_id IN ({ph}) AND replace(date, '-', '') <= replace(${p_date}, '-', '') GROUP BY stock_id"
+        f") m2 ON m1.stock_id = m2.stock_id AND replace(m1.date, '-', '') = m2.max_date"
+    )
+
+
+def build_payload_shareholding_latest_pg_sql(stock_count: int) -> str:
+    ph = _pg_placeholders(stock_count, 1)
+    p_date = stock_count + 1
+    p_created = stock_count + 2
+    return (
+        f"SELECT s1.stock_id, s1.retail_pct "
+        f"FROM market.shareholding s1 "
+        f"INNER JOIN ("
+        f"  SELECT stock_id, MAX(replace(date, '-', '')) AS max_date "
+        f"  FROM market.shareholding WHERE stock_id IN ({ph}) AND replace(date, '-', '') <= replace(${p_date}, '-', '') "
+        f"  AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(created_at, '+8 hours')) <= ${p_created} GROUP BY stock_id"
+        f") s2 ON s1.stock_id = s2.stock_id AND replace(s1.date, '-', '') = s2.max_date"
+    )
+
+
+def build_payload_canonical_revenue_latest_pg_sql(symbol_count: int) -> str:
+    ph = _pg_placeholders(symbol_count, 1)
+    p_month = symbol_count + 1
+    p_asof = symbol_count + 2
+    return (
+        f"SELECT stock_id AS symbol, yoy AS revenue_yoy, mom AS revenue_mom, revenue "
+        f"FROM ("
+        f"  SELECT r.*, ROW_NUMBER() OVER ("
+        f"    PARTITION BY r.stock_id ORDER BY r.revenue_month DESC, r.as_of_date DESC, r.source ASC"
+        f"  ) AS rn "
+        f"  FROM market.canonical_revenue_monthly r "
+        f"  WHERE r.stock_id IN ({ph}) "
+        f"    AND r.revenue_month <= ${p_month} "
+        f"    AND r.as_of_date <= ${p_asof}"
+        f") AS sub WHERE rn = 1"
+    )
+
+
+def build_payload_canonical_fundamentals_pg_sql(symbol_count: int) -> str:
+    ph = _pg_placeholders(symbol_count, 1)
+    p_avail = symbol_count + 1
+    p_asof = symbol_count + 2
+    return (
+        f"SELECT f.stock_id AS symbol, f.eps, f.roe, f.pe, f.pb, f.dividend_yield "
+        f"FROM market.canonical_fundamental_features f "
+        f"WHERE f.stock_id IN ({ph}) "
+        f"  AND f.available_date <= ${p_avail} "
+        f"  AND f.as_of_date <= ${p_asof} "
+        f"  AND f.source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation') "
+        f"ORDER BY f.stock_id ASC, f.available_date DESC, f.period DESC, f.source ASC"
+    )

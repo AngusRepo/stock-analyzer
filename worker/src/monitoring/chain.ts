@@ -14,7 +14,7 @@ import { chainPhaseForStage, chainStageIds } from './judgment/chainPhases'
 import { errorBrief } from './errorBrief'
 import type { SchedulerJob } from './judgment/schedulerJob'
 import { readStageProgress, subStageCards, type SubStageCard } from './chainSubStages'
-import { addDays, memoized, twDate, TW_OFFSET_MS, type MonitoringEnv } from './env'
+import { addDays, memoized, monitoringDomainDb, twDate, TW_OFFSET_MS, type MonitoringEnv } from './env'
 import { isTradingDay, resolveBusinessDates, type BusinessDates } from './tradingDay'
 
 export const CHAIN_ID = 'daily_readiness'
@@ -198,7 +198,7 @@ export function drawnStageRows<T extends { stage_id?: unknown }>(rows: T[]): T[]
 }
 
 export async function readChainState(env: MonitoringEnv, dates: BusinessDates, chainId: ChainId = CHAIN_ID): Promise<ChainStateRow[]> {
-  const result = await env.OPS_DB.prepare(STATE_SQL).bind(dates.x, dates.xPrev ?? dates.x, chainId).all<ChainStateRow>()
+  const result = await monitoringDomainDb(env, 'ops').prepare(STATE_SQL).bind(dates.x, dates.xPrev ?? dates.x, chainId).all<ChainStateRow>()
   return drawnStageRows(result.results ?? [])
 }
 
@@ -225,7 +225,7 @@ const tradingFlag = (dates: ChainDates, date: string) => (dates.chain.period ===
 async function readStateRows(env: MonitoringEnv, dates: ChainDates): Promise<ChainStateRow[]> {
   const { chainId, period } = dates.chain
   if (period === 'trading_day') return readChainState(env, dates, chainId)
-  const read = async (date: string) => drawnStageRows((await env.OPS_DB.prepare(STATE_SQL).bind(date, date, chainId).all<ChainStateRow>()).results ?? [])
+  const read = async (date: string) => drawnStageRows((await monitoringDomainDb(env, 'ops').prepare(STATE_SQL).bind(date, date, chainId).all<ChainStateRow>()).results ?? [])
   const previous = dates.xPrev
     ? await memoized(env.MEMO, `chain-state|${chainId}|${dates.xPrev}`, PERIOD_ENDED_TTL_S, () => read(dates.xPrev!))
     : []
@@ -348,7 +348,7 @@ function keyedHistoryPlan(dates: ChainDates, days: number) {
 
 async function readKeyed<T>(env: MonitoringEnv, sql: (count: number) => string, chainId: ChainId, keys: string[]): Promise<T[]> {
   if (!keys.length) return []
-  return (await env.OPS_DB.prepare(sql(keys.length)).bind(...keys, chainId).all<T>()).results ?? []
+  return (await monitoringDomainDb(env, 'ops').prepare(sql(keys.length)).bind(...keys, chainId).all<T>()).results ?? []
 }
 
 /** Final stage states of [X − days + 1, X] (daily, intraday) or the last N periods (week, month), oldest first.

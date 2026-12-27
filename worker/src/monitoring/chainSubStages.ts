@@ -6,7 +6,7 @@ import { FINLAB_STAGE_CARDS, finlabStageCards } from './judgment/finlabStageCard
 import { PIPELINE_STAGE_CARDS, pipelineStageCards } from './judgment/pipelineStageCards'
 import type { SchedulerJob } from './judgment/schedulerJob'
 import { validFinLabStageProgress, validPipelineProgress } from './judgment/stageProgress'
-import type { MonitoringEnv } from './env'
+import { monitoringDomainDb, type MonitoringEnv } from './env'
 import type { BusinessDates } from './tradingDay'
 
 export const FINLAB_PARENT_STAGE = 'finlab-v4-backfill'
@@ -31,7 +31,7 @@ export type ProgressRow = {
 
 /** business_date → stage → row; at most 5 rows a date. */
 export async function readStageProgress(env: MonitoringEnv, dates: BusinessDates): Promise<Map<string, Map<string, ProgressRow>>> {
-  const result = await env.OPS_DB.prepare(PROGRESS_SQL).bind(dates.x, dates.xPrev ?? dates.x).all<ProgressRow>()
+  const result = await monitoringDomainDb(env, 'ops').prepare(PROGRESS_SQL).bind(dates.x, dates.xPrev ?? dates.x).all<ProgressRow>()
   const out = new Map<string, Map<string, ProgressRow>>()
   for (const row of result.results ?? []) out.set(row.business_date, (out.get(row.business_date) ?? new Map()).set(row.stage, row))
   return out

@@ -6,7 +6,7 @@
  * No ORDER BY ... ticket_id DESC (a temp B-tree for the last term); sorting is in JS. */
 import { schedulerTicketClosureDefect, type SchedulerExecutionTicketKind, type SchedulerExecutionTicketStatus } from '../lib/schedulerExecutionTickets'
 import { classifySchedulerRunSummary } from '../lib/schedulerRunLogger'
-import { addDays, twDate, type MonitoringEnv } from './env'
+import { addDays, monitoringDomainDb, twDate, type MonitoringEnv } from './env'
 import { D1_OVERLOAD_MARKERS } from '../lib/d1CapacityErrors'
 
 /** Step 1 cap: ~500 rows for 14 days today; a watchdog failing every 30 min adds 48 a day. */
@@ -78,7 +78,7 @@ export function classifyTicketGroup(tickets: Ticket[], final: FinalTicket | null
 export async function failureClassesReport(env: MonitoringEnv, nowMs: number, days: number) {
   const today = twDate(nowMs)
   const since = addDays(today, -(days - 1))
-  const db = env.OPS_DB
+  const db = monitoringDomainDb(env, 'ops')
   const tickets = (await db.prepare(FAILURES_SQL).bind(...NON_SUCCESS_STATUSES, since).all<Ticket>()).results ?? []
   const groups = new Map<string, { jobId: string | null; task: string; date: string; tickets: Ticket[] }>()
   for (const ticket of tickets) {
@@ -159,7 +159,7 @@ export function parseKvDriftSummary(text: string) {
 
 export async function kvDriftReport(env: MonitoringEnv, nowMs: number) {
   const since = addDays(twDate(nowMs), -(KV_DRIFT_DAYS - 1))
-  const tickets = (await env.OPS_DB.prepare(KV_DRIFT_SQL).bind(KV_DRIFT_JOB_ID, since)
+  const tickets = (await monitoringDomainDb(env, 'ops').prepare(KV_DRIFT_SQL).bind(KV_DRIFT_JOB_ID, since)
     .all<{ ticket_id: string; business_date: string; status: string; last_summary: string | null; last_error: string | null; completed_at: string | null; updated_at: string }>()).results ?? []
   const latestByDate = new Map<string, typeof tickets[number]>()
   for (const ticket of tickets) {
@@ -210,7 +210,7 @@ export async function d1OverloadReport(env: MonitoringEnv, nowMs: number) {
   const dates = Array.from({ length: D1_OVERLOAD_DAYS_BACK + D1_OVERLOAD_DAYS_AHEAD + 1 }, (_, i) => addDays(today, i - D1_OVERLOAD_DAYS_BACK))
   // updated_at is SQLite CURRENT_TIMESTAMP ('YYYY-MM-DD HH:MM:SS', UTC).
   const since = new Date(sinceMs).toISOString().slice(0, 19).replace('T', ' ')
-  const tickets = (await env.OPS_DB.prepare(d1OverloadSql(dates.length))
+  const tickets = (await monitoringDomainDb(env, 'ops').prepare(d1OverloadSql(dates.length))
     .bind(...D1_OVERLOAD_MARKERS, ...D1_OVERLOAD_MARKERS, ...dates, since)
     .all<{ ticket_id: string; scheduler_job_id: string | null; task: string; business_date: string; status: string; error: string | null
       updated_at: string; overloaded: number }>()).results ?? []

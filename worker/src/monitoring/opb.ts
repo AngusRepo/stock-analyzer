@@ -8,7 +8,7 @@
  *   dates. effective_groups and arm_count are served per date for the 1 − groups ÷ arms reading.
  * - reward receipts: receipts with known_date in the window, and how many are complete (learnable); account receipts
  *   are audit-only for v2/v3 — v2 learns from l4_opb_arm_replay_v1 and v3 learns from l4_opb_arm_replay_v2. */
-import { addDays, twDate, type MonitoringEnv } from './env'
+import { addDays, monitoringDomainDb, twDate, type MonitoringEnv } from './env'
 import { PAPER_ACCOUNT_ID } from './paperNav'
 
 const PLANS_SQL = `SELECT plan_id, signal_date, activated, created_at,
@@ -83,10 +83,12 @@ export function latestArmStatistics(daily: Pick<PlanRow, 'signal_date' | 'contex
 
 export async function opbReport(env: MonitoringEnv, nowMs: number, days: number) {
   const since = addDays(twDate(nowMs), -(days - 1))
+  const paperDb = monitoringDomainDb(env, 'paper')
+  const learningDb = monitoringDomainDb(env, 'learning')
   const [plans, receipts, ledger] = await Promise.all([
-    env.PAPER_DB.prepare(PLANS_SQL).bind(PAPER_ACCOUNT_ID, since).all<PlanRow>(),
-    env.PAPER_DB.prepare(RECEIPTS_SQL).bind(days).all<Record<string, unknown>>(),
-    env.LEARNING_DB.prepare(LEDGER_SQL).all<LedgerRow>(),
+    paperDb.prepare(PLANS_SQL).bind(PAPER_ACCOUNT_ID, since).all<PlanRow>(),
+    paperDb.prepare(RECEIPTS_SQL).bind(days).all<Record<string, unknown>>(),
+    learningDb.prepare(LEDGER_SQL).all<LedgerRow>(),
   ])
   const byDate = new Map<string, PlanRow>()
   for (const plan of plans.results ?? []) {
@@ -98,7 +100,7 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
   const replayTable = replayTableForSchema(latest?.schema_version)
   const replaySql = replayTable === 'v2' ? REPLAY_V2_SQL : REPLAY_V1_SQL
   const replay = latest?.context_identity
-    ? (await env.LEARNING_DB.prepare(replaySql).bind(latest.context_identity, since).all<Record<string, unknown>>()).results ?? []
+    ? (await learningDb.prepare(replaySql).bind(latest.context_identity, since).all<Record<string, unknown>>()).results ?? []
     : []
   const replaySignalDays = new Set(
     replay.map((row) => (typeof row.signal_date === 'string' ? row.signal_date : '')).filter(Boolean),

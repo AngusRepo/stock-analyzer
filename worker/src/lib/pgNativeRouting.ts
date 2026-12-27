@@ -19,7 +19,7 @@
  */
 
 import type { Bindings } from '../types'
-import { DATA_DOMAINS, type DataDomain } from './dataDomainRegistry'
+import type { DataDomain } from './dataDomainRegistry'
 import { scopedPaperAccountId } from './paperExecutionScope'
 
 export const PG_NATIVE_ROUTING_KEY_PREFIX = 'db:routing:v1:'
@@ -168,7 +168,7 @@ export class PgExecutionError extends Error {
   }
 }
 
-const VALID_DOMAIN_SET = new Set<string>(DATA_DOMAINS)
+const VALID_DOMAIN_SET = new Set<string>(['core', 'market', 'learning', 'ops', 'execution', 'paper', 'research'])
 
 const MODE_TO_ENGINE: Readonly<Record<RawDomainRoutingMode, DbEngine>> = Object.freeze({
   d1: 'd1',

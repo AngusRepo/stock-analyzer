@@ -3,7 +3,7 @@
 # Shares worker/node_modules and the main Worker's src/lib; everything it runs is under src/monitoring.
 name = "stockvision-monitoring"
 main = "src/monitoring/index.ts"
-compatibility_date = "2024-07-01"
+compatibility_date = "2024-09-23"
 # global_fetch_strictly_public: /v1/cicd/status reads the main Worker's /api/health on the same workers.dev subdomain
 # (without it that fetch is error 1042, same-zone Worker to Worker).
 compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
@@ -89,3 +89,9 @@ id = "bc973e5be8ca49f58efabee549acb305"
 [[kv_namespaces]]
 binding = "KV"
 id = "39dcebcf5b6848c98f269ef9a48dc3f8"
+
+# Read-only Cloud SQL Hyperdrive binding (Card #988 W1): provisioned out-of-band before PG cutover.
+# D1 mode runs unchanged while HYPERDRIVE_MONITORING is unbound.
+# [[hyperdrive]]
+# binding = "HYPERDRIVE_MONITORING"
+# id = "<provisioned-readonly-hyperdrive-id>"

@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { scopedPaperDatabase } from './paperExecutionScope'
+import { resolvePgD1AdapterForDomain } from './pgD1Adapter'
 import { dataDomainControlPlaneDatabase, requireLegacyDatabase, requireLegacyShadowSource } from './legacyDatabase'
 
 export type DataDomain = 'core' | 'market' | 'learning' | 'ops' | 'execution' | 'paper' | 'research'
@@ -574,9 +575,12 @@ export function shadowDatabaseForDataDomain(
 export function databaseForDataDomain(
   env: Pick<Bindings, 'DB'> & Partial<Bindings>,
   domain: DataDomain,
+  entryHint?: string,
 ): D1Database {
   const scoped = scopedPaperDatabase(env, domain)
   if (scoped) return scoped
+  const pgAdapter = resolvePgD1AdapterForDomain(env, domain, entryHint)
+  if (pgAdapter) return pgAdapter
   const bindings = domainBindings(env)
   const active = activeDataDomains(env)
   const route = resolveDataDomainRoute({

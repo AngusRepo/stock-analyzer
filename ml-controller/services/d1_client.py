@@ -448,10 +448,14 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None,
 
 
 def read_raw_batch(requests: list[dict], *, database_id: str, timeout: float = 60.0,
-                   max_attempts: int | None = None) -> list[list[dict]]:
+                   max_attempts: int | None = None, domain: str | None = None) -> list[list[dict]]:
     """One complete UI source recheck; malformed/partial results fail closed. `max_attempts` as _post_raw."""
     if not requests:
         return []
+    from services.pg_d1_adapter import pg_read_raw_batch, resolve_pg_domain_if_routed
+    pg_domain = resolve_pg_domain_if_routed(database_id=database_id, domain=domain, entry_hint="d1_client.read_raw_batch")
+    if pg_domain is not None:
+        return pg_read_raw_batch(pg_domain, requests, timeout=timeout)
     capped = {} if max_attempts is None else {'max_attempts': max_attempts}
     data = _post_raw({'batch': requests}, timeout=timeout, database_id=database_id, **capped)
     results = data.get('result')
@@ -471,7 +475,14 @@ def read_raw_batch(requests: list[dict], *, database_id: str, timeout: float = 6
     return output
 
 
-def query(sql: str, params: list[Any] | None = None, timeout: float = 60.0) -> list[dict]:
+def query(
+    sql: str,
+    params: list[Any] | None = None,
+    timeout: float = 60.0,
+    *,
+    database_id: str | None = None,
+    domain: str | None = None,
+) -> list[dict]:
     if allocator_contract_guard_enabled() and _is_mutating_sql(sql):
         logger.warning("[AllocatorContractGuard] D1 mutation passed to query() was no-op: %s", _first_sql_token(sql))
         return []
@@ -479,17 +490,32 @@ def query(sql: str, params: list[Any] | None = None, timeout: float = 60.0) -> l
     if STRATEGY_MINING_D1_WORKER_ONLY:
         result = _worker_strategy_mining_statement(sql, params or [], timeout=timeout)
         return result.get("results", []) or []
+    from services.pg_d1_adapter import pg_query, resolve_pg_domain_if_routed
+    pg_domain = resolve_pg_domain_if_routed(
+        database_id=database_id or CF_D1_DB_ID,
+        domain=domain,
+        entry_hint="d1_client.query",
+    )
+    if pg_domain is not None:
+        return pg_query(pg_domain, sql, params, timeout=timeout)
     body: dict = {"sql": sql}
     if params:
         body["params"] = params
-    data = _post(body, timeout=timeout)
+    data = _post(body, timeout=timeout) if database_id is None else _post(body, timeout=timeout, database_id=database_id)
     result_list = data.get("result", [])
     if not result_list:
         return []
     return result_list[0].get("results", []) or []
 
 
-def execute(sql: str, params: list[Any] | None = None, timeout: float = 60.0) -> dict:
+def execute(
+    sql: str,
+    params: list[Any] | None = None,
+    timeout: float = 60.0,
+    *,
+    database_id: str | None = None,
+    domain: str | None = None,
+) -> dict:
     """
     Write statement (INSERT/UPDATE/DELETE) — returns meta dict.
     CF D1 REST API uses same /query endpoint for read & write.
@@ -511,10 +537,18 @@ def execute(sql: str, params: list[Any] | None = None, timeout: float = 60.0) ->
             "meta": result.get("meta", {}) or {},
             "results": result.get("results", []) or [],
         }
+    from services.pg_d1_adapter import pg_execute, resolve_pg_domain_if_routed
+    pg_domain = resolve_pg_domain_if_routed(
+        database_id=database_id or CF_D1_DB_ID,
+        domain=domain,
+        entry_hint="d1_client.execute",
+    )
+    if pg_domain is not None:
+        return pg_execute(pg_domain, sql, params, timeout=timeout)
     body: dict = {"sql": sql}
     if params:
         body["params"] = params
-    data = _post(body, timeout=timeout)
+    data = _post(body, timeout=timeout) if database_id is None else _post(body, timeout=timeout, database_id=database_id)
     result_list = data.get("result", [])
     if not result_list:
         return {"success": True, "meta": {}}
@@ -529,6 +563,9 @@ def batch_execute(
     statements: list[tuple[str, list[Any]]],
     timeout: float = 30.0,
     chunk_size: int = 250,
+    *,
+    database_id: str | None = None,
+    domain: str | None = None,
 ) -> dict:
     """Execute multiple INSERT/UPDATE/DELETE statements.
 
@@ -562,6 +599,16 @@ def batch_execute(
             "sql_duration_ms_total": 0,
         }
 
+    if not STRATEGY_MINING_D1_WORKER_ONLY:
+        from services.pg_d1_adapter import pg_batch_execute, resolve_pg_domain_if_routed
+        pg_domain = resolve_pg_domain_if_routed(
+            database_id=database_id or CF_D1_DB_ID,
+            domain=domain,
+            entry_hint="d1_client.batch_execute",
+        )
+        if pg_domain is not None:
+            return pg_batch_execute(pg_domain, statements, timeout=timeout, atomic=False)
+
     worker_error: RuntimeError | None = None
     if WORKER_URL and WORKER_AUTH:
         try:
@@ -578,7 +625,9 @@ def batch_execute(
         raise D1DurableBatchRetryRequired(detail) from worker_error
 
     try:
-        return _raw_batch_execute(statements, timeout=timeout, chunk_size=chunk_size)
+        if database_id is None:
+            return _raw_batch_execute(statements, timeout=timeout, chunk_size=chunk_size)
+        return _raw_batch_execute(statements, timeout=timeout, chunk_size=chunk_size, database_id=database_id)
     except RuntimeError as e:
         detail = (
             f"worker={worker_error or 'not_configured'}; raw={e}; "
@@ -591,6 +640,9 @@ def batch_execute(
 def atomic_batch_execute(
     statements: list[tuple[str, list[Any]]],
     timeout: float = 30.0,
+    *,
+    database_id: str | None = None,
+    domain: str | None = None,
 ) -> dict:
     """Execute one fail-closed D1 batch without per-statement fallback.
 
@@ -613,6 +665,17 @@ def atomic_batch_execute(
         raise RuntimeError("Atomic strategy mining gateway batch exceeds 100 statements")
     if allocator_contract_guard_enabled():
         raise RuntimeError("Atomic D1 batch cannot run while allocator contract guard is enabled")
+
+    if not STRATEGY_MINING_D1_WORKER_ONLY:
+        from services.pg_d1_adapter import pg_batch_execute, resolve_pg_domain_if_routed
+        pg_domain = resolve_pg_domain_if_routed(
+            database_id=database_id or CF_D1_DB_ID,
+            domain=domain,
+            entry_hint="d1_client.atomic_batch_execute",
+        )
+        if pg_domain is not None:
+            return pg_batch_execute(pg_domain, statements, timeout=timeout, atomic=True)
+
     if not WORKER_URL or not WORKER_AUTH:
         raise RuntimeError("Atomic D1 batch requires the Worker D1 binding endpoint")
 

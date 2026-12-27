@@ -427,17 +427,21 @@ async def _run() -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
+    from pg_mirror import connect as _pg_connect
     from pg_mirror.hook import install as install_pg_mirror_hook
+    from services.pg_d1_adapter import controller_db_routing_scope, register_default_pg_connect_fn
 
     # Must install BEFORE the --postclose-worker branch so the postclose
     # subprocess mirrors its predictions writes (and records outbox on failure).
     install_pg_mirror_hook(source="controller:dataset-snapshot-export")
+    register_default_pg_connect_fn(_pg_connect.connect)
     args = sys.argv[1:] if argv is None else argv
-    if len(args) == 3 and args[0] == "--postclose-worker":
-        exit_code = asyncio.run(_run_postclose_worker(args[1], args[2]))
+    with controller_db_routing_scope("job:dataset-snapshot-export"):
+        if len(args) == 3 and args[0] == "--postclose-worker":
+            exit_code = asyncio.run(_run_postclose_worker(args[1], args[2]))
+            raise SystemExit(exit_code)
+        exit_code = asyncio.run(_run())
         raise SystemExit(exit_code)
-    exit_code = asyncio.run(_run())
-    raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

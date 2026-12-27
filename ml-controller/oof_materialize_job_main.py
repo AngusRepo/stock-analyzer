@@ -1245,10 +1245,14 @@ async def _run() -> int:
 
 
 def main() -> None:
+    from pg_mirror import connect as _pg_connect
     from pg_mirror.hook import install as install_pg_mirror_hook
+    from services.pg_d1_adapter import controller_db_routing_scope, register_default_pg_connect_fn
 
     install_pg_mirror_hook(source="controller:active8-oof-materialize")
-    raise SystemExit(asyncio.run(_run()))
+    register_default_pg_connect_fn(_pg_connect.connect)
+    with controller_db_routing_scope("job:active8-oof-materialize"):
+        raise SystemExit(asyncio.run(_run()))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import { paperExecutionDate } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
+import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import {
   appendPendingBuyExecutionNote,
@@ -172,14 +173,6 @@ const PENDING_BUY_BASE_COLUMNS = `
 `
 const PENDING_BUY_COLUMNS_WITH_TURNS = `${PENDING_BUY_BASE_COLUMNS}, debate_turns_json`
 const debateTurnsColumnCache = new WeakMap<D1Database, boolean>()
-
-function isMissingTableError(error: unknown): boolean {
-  return /no such table/i.test(String(error))
-}
-
-function isMissingColumnError(error: unknown): boolean {
-  return /no such column/i.test(String(error))
-}
 
 function toWatchPointsJson(points: string[] | null | undefined): string {
   return JSON.stringify(Array.isArray(points) ? points : [])

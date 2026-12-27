@@ -35,11 +35,6 @@ GITHUB_TOKEN  = os.environ.get("GITHUB_TOKEN",   "")
 GITHUB_REPO_VAULT = os.environ.get("GITHUB_REPO_VAULT", "")  # e.g. "AngusRepo/stockvision-brain"
 GITHUB_REPO_MAIN  = os.environ.get("GITHUB_REPO_MAIN",  "")  # e.g. "AngusRepo/stock-analyzer"
 
-D1_API = (
-    f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/{CF_D1_DB_ID}/query"
-    if CF_ACCOUNT_ID and CF_D1_DB_ID
-    else ""
-)
 GITHUB_API = "https://api.github.com"
 
 TEMPLATES_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")

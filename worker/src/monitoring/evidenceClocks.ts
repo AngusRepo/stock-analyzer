@@ -10,7 +10,7 @@ import {
 } from '../lib/pgNativeRouting'
 import { summarizeRfs, type RfsSummary } from '../lib/rfsSparseClock'
 import { STRATEGY_ROUTE_CHALLENGER_VERSION } from '../lib/strategyRouteCalibration'
-import { addDays, type MonitoringEnv } from './env'
+import { addDays, monitoringDomainDb, type MonitoringEnv } from './env'
 
 type Row = Record<string, unknown>
 const SHADOW_A_COLUMNS = `run_id, artifact_version, candidate_route_version, as_of_date, status, sample_count, date_count,
@@ -105,11 +105,14 @@ export async function evidenceClocksReport(
   const executionRoutingPromise = flowRouting
     ? Promise.resolve(flowRouting)
     : freezeFlowRouting(env, ['execution'])
+  const learningDb = monitoringDomainDb(env, 'learning')
+  const paperDb = monitoringDomainDb(env, 'paper')
+  const executionDb = monitoringDomainDb(env, 'execution')
   const clocks = await Promise.all([
-    shadowAClock(env.LEARNING_DB).catch((error) => unavailable('shadow_a', 'Shadow A route comparison', 'comparison_only', error)),
-    rfsClock(env.LEARNING_DB, env.PAPER_DB).catch((error) => unavailable('rfs_allocator', 'RFS allocator comparison', 'comparison_only', error)),
+    shadowAClock(learningDb).catch((error) => unavailable('shadow_a', 'Shadow A route comparison', 'comparison_only', error)),
+    rfsClock(learningDb, paperDb).catch((error) => unavailable('rfs_allocator', 'RFS allocator comparison', 'comparison_only', error)),
     executionRoutingPromise
-      .then((routing) => executionParityClock(env.PAPER_DB, env.EXECUTION_DB, nowMs, routing))
+      .then((routing) => executionParityClock(paperDb, executionDb, nowMs, routing))
       .catch((error) => unavailable('execution_parity', 'Execution parity', 'manual_only', error)),
   ])
   return {

@@ -6,7 +6,7 @@ import {
   STEADY_STATE_SESSIONS_SQL,
   evaluateStorageSteadyState,
 } from '../lib/storageSteadyState'
-import { addDays, memoized, twDate, type MonitoringEnv } from './env'
+import { addDays, memoized, monitoringDomainDb, optionalMonitoringDomainDb, twDate, type MonitoringEnv } from './env'
 
 export const CAPACITY_HISTORY_DAYS = 70
 /** Runway alert threshold owned by monitoring/capacity.ts without modifying native constants. */
@@ -33,11 +33,12 @@ export async function capacityReport(env: MonitoringEnv, nowMs: number) {
   const [rows, history, sessions] = await Promise.all([
     inspectStorageCapacityTelemetry(env as never),
     memoized(env.MEMO, `capacity-history|${observedDate}`, CAPACITY_HISTORY_TTL_S, async () =>
-      (await env.OPS_DB.prepare(CAPACITY_HISTORY_SQL).bind(historyStart).all<HistoryRow>()).results ?? []),
+      (await monitoringDomainDb(env, 'ops').prepare(CAPACITY_HISTORY_SQL).bind(historyStart).all<HistoryRow>()).results ?? []),
     memoized(env.MEMO, `capacity-sessions|${observedDate}`, CAPACITY_HISTORY_TTL_S, async () => {
-      if (!env.MARKET_DB) return []
+      const marketDb = optionalMonitoringDomainDb(env, 'market')
+      if (!marketDb) return []
       try {
-        const res = await env.MARKET_DB.prepare(STEADY_STATE_SESSIONS_SQL)
+        const res = await marketDb.prepare(STEADY_STATE_SESSIONS_SQL)
           .bind(historyStart, observedDate)
           .all<{ session_date: string }>()
         return (res.results ?? []).map((r) => String(r.session_date))

@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Protocol
 from services.broker_execution_contract import canonical_json, packet_hash, reduce_leg_state
 from services.live_gateway_backfill_adapter import (
     is_mapping_like,
+    sanitize_sensitive_text,
     serialize_broker_event_payload_json,
 )
 from services.live_position_alignment import (
@@ -721,6 +722,7 @@ class D1BrokerExecutionRepository:
         return current
 
     def mark_submit_unknown(self, leg_id: str, error: str, payload: Mapping[str, Any]) -> None:
+        error = sanitize_sensitive_text(error)  # broker exceptions can carry the Account repr
         self._execute(
             "UPDATE broker_execution_legs SET status='UNKNOWN',last_error=?,updated_at=CURRENT_TIMESTAMP WHERE leg_id=?",
             [error[:500], leg_id],
@@ -764,6 +766,7 @@ class D1BrokerExecutionRepository:
         return {**leg, "status": "UNKNOWN", "last_error": clean_reason}
 
     def mark_submit_rejected(self, leg_id: str, error: str, payload: Mapping[str, Any]) -> None:
+        error = sanitize_sensitive_text(error)
         self._execute(
             """UPDATE broker_execution_legs SET status='REJECTED',last_error=?,completed_at=CURRENT_TIMESTAMP,
                updated_at=CURRENT_TIMESTAMP WHERE leg_id=?""",
@@ -818,7 +821,7 @@ class D1BrokerExecutionRepository:
                 5.0,
             )
             leg = {**leg, "broker_order_id": broker_order_id}
-        payload_json = serialize_broker_event_payload_json(payload, event_type=event_type)
+        payload_json = serialize_broker_event_payload_json(payload, event_type=event_type, redact_text=True)
         try:
             persisted_payload = json.loads(payload_json)
         except (TypeError, ValueError):

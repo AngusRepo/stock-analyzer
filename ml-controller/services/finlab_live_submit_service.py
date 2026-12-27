@@ -27,6 +27,7 @@ from services.finlab_execution_gateway import BrokerOrderRejected, LiveSubmissio
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
 from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
+from services.live_gateway_backfill_adapter import redact_labeled_text
 from services.live_config import buy_cash_required, live_limits, load_live_config, load_trading_fees
 from services.live_ledger import PAUSE_CHECK_TIMEOUT_SECONDS, LiveLedger, TW, evaluate_live_drawdown_pause
 from services.live_trial import (
@@ -95,7 +96,7 @@ def _sanitize(text: str, env: Mapping[str, str]) -> str:
         value = env.get(key)
         if value and len(value) >= 3:
             sanitized = sanitized.replace(value, "***")
-    return sanitized
+    return redact_labeled_text(sanitized)
 
 
 def _blocked(

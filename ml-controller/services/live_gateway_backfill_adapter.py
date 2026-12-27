@@ -25,7 +25,7 @@ import logging
 import math
 import os
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, time as dt_time, timezone
 from typing import Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -96,8 +96,18 @@ _DROP_PII_AND_SECRET_FIELDS: frozenset[str] = frozenset({
 _KV_SECRET_RE = re.compile(
     r"(?i)\b("
     + "|".join(sorted(_MASK_LAST3_PII_FIELDS | _DROP_PII_AND_SECRET_FIELDS))
-    + r")\s*([=:])\s*([^\s,;'\"}\])]+)"
+    # Also `person_id='..'` (shioaji Account repr) and `"person_id": ".."` (JSON, escaped or not).
+    + r")(\\*['\"]?\s*[=:]\s*)(\\*'[^'\\]*\\*'|\\*\"[^\"\\]*\\*\"|[^\s,;'\"}\])]+)"
 )
+
+
+def _field_key(name: str) -> str:
+    """Spelling-insensitive field key: person_id, Person-ID and personId are the same field."""
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+_MASK_KEYS = frozenset(map(_field_key, _MASK_LAST3_PII_FIELDS))
+_DROP_KEYS = frozenset(map(_field_key, _DROP_PII_AND_SECRET_FIELDS))
 PAYLOAD_OMITTED_DETAIL = "payload 已略過"
 _MAX_SANITIZE_DEPTH = 16
 
@@ -194,8 +204,12 @@ def sanitize_sensitive_text(
     result = _DISCORD_WEBHOOK_RE.sub("[REDACTED_WEBHOOK]", result)
     result = _AUTH_URL_RE.sub("[REDACTED_URL]", result)
     result = _BEARER_RE.sub("Bearer [REDACTED]", result)
-    result = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", result)
-    return result
+    return redact_labeled_text(result)
+
+
+def redact_labeled_text(text: str) -> str:
+    """Redact `<sensitive field>=value` / `"<sensitive field>": "value"` inside free text."""
+    return _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
 
 
 def sanitize_alert_record(
@@ -296,14 +310,23 @@ def _mask_account_id_last3(value: Any) -> Any:
     return ("*" * (len(text) - 3)) + text[-3:]
 
 
-def _sanitize_payload_value(value: Any, *, depth: int, seen: set[int]) -> Any:
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
+def _sanitize_payload_value(value: Any, *, depth: int, seen: set[int], redact_text: bool = False) -> Any:
+    # Enum before str/int: a shioaji enum passes isinstance(x, str) but json.dumps refuses it.
     if isinstance(value, enum.Enum):
-        return _sanitize_payload_value(value.value, depth=depth + 1, seen=seen)
-    if isinstance(value, datetime):
+        if depth >= _MAX_SANITIZE_DEPTH:
+            return omitted_broker_event_payload(type(value).__name__)
+        return _sanitize_payload_value(value.value, depth=depth + 1, seen=seen, redact_text=redact_text)
+    if value is None or type(value) is bool or type(value) is int:
+        return value
+    if isinstance(value, str):
+        text = str.__str__(value)
+        return redact_labeled_text(text) if redact_text else text
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        number = float.__float__(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, (datetime, date, dt_time)):
         return value.isoformat()
     if hasattr(value, "as_tuple"):
         try:
@@ -321,12 +344,14 @@ def _sanitize_payload_value(value: Any, *, depth: int, seen: set[int]) -> Any:
 
     if isinstance(value, (list, tuple)):
         next_seen = seen | {obj_id}
-        return [_sanitize_payload_value(item, depth=depth + 1, seen=next_seen) for item in value]
+        return [
+            _sanitize_payload_value(item, depth=depth + 1, seen=next_seen, redact_text=redact_text) for item in value
+        ]
 
     if is_mapping_like(value):
         next_seen = seen | {obj_id}
         try:
-            return _sanitize_payload_mapping(value, depth=depth + 1, seen=next_seen)
+            return _sanitize_payload_mapping(value, depth=depth + 1, seen=next_seen, redact_text=redact_text)
         except Exception:
             return omitted_broker_event_payload(type(value).__name__)
 
@@ -339,13 +364,15 @@ def _sanitize_payload_value(value: Any, *, depth: int, seen: set[int]) -> Any:
                 dumped = None
             if is_mapping_like(dumped):
                 next_seen = seen | {obj_id}
-                return _sanitize_payload_mapping(dumped, depth=depth + 1, seen=next_seen)
+                return _sanitize_payload_mapping(dumped, depth=depth + 1, seen=next_seen, redact_text=redact_text)
 
     # Unparseable / opaque object: NEVER fall back to str(value) or repr(value).
     return omitted_broker_event_payload(type(value).__name__)
 
 
-def _sanitize_payload_mapping(mapping: Any, *, depth: int, seen: set[int]) -> dict[str, Any]:
+def _sanitize_payload_mapping(
+    mapping: Any, *, depth: int, seen: set[int], redact_text: bool = False
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if isinstance(mapping, Mapping):
         items = list(mapping.items())
@@ -353,13 +380,17 @@ def _sanitize_payload_mapping(mapping: Any, *, depth: int, seen: set[int]) -> di
         items = [(k, mapping.get(k)) for k in mapping.keys()]
     for raw_key, raw_val in items:
         key = str(raw_key)
-        key_norm = key.strip().lower()
-        if key_norm in _DROP_PII_AND_SECRET_FIELDS:
+        key_norm = _field_key(key)
+        if key_norm in _DROP_KEYS:
             continue
-        if key_norm in _MASK_LAST3_PII_FIELDS:
+        if key_norm in _MASK_KEYS:
             out[key] = _mask_account_id_last3(raw_val)
             continue
-        out[key] = _sanitize_payload_value(raw_val, depth=depth, seen=seen)
+        try:
+            out[key] = _sanitize_payload_value(raw_val, depth=depth, seen=seen, redact_text=redact_text)
+        except Exception:
+            # One unreadable value must not take the order id, shares and price down with it.
+            out[key] = omitted_broker_event_payload(type(raw_val).__name__)
     return out
 
 
@@ -367,6 +398,7 @@ def sanitize_broker_event_payload_for_storage(
     payload: Any,
     *,
     event_type: str | None = None,
+    redact_text: bool = False,
 ) -> dict[str, Any]:
     """Return a PII-sanitized copy of a broker event payload before persisting `payload_json`.
 
@@ -375,6 +407,8 @@ def sanitize_broker_event_payload_for_storage(
       mapping-like objects (`.get()`/`.keys()`).
     - Removes all `_DROP_PII_AND_SECRET_FIELDS` (`person_id`, `username`, `broker_id`, `web_id`, etc.).
     - Masks `_MASK_LAST3_PII_FIELDS` (`account_id`) to keep ONLY the last 3 characters (`****543`).
+    - `redact_text=True` (broker events) also redacts labeled PII inside free text such as
+      `error` / `op_msg`; operator records keep their text verbatim because replays compare it.
     - Preserves `account_scope` and all trading/audit fields verbatim.
     - Fail-closed: if `payload` cannot be structured or raises, returns
       `{"event_type": ..., "payload_omitted": True, "detail": "payload 已略過"}` with zero raw text.
@@ -382,13 +416,15 @@ def sanitize_broker_event_payload_for_storage(
     ev_label = str(event_type or "").strip() or type(payload).__name__
     try:
         if is_mapping_like(payload):
-            return _sanitize_payload_mapping(payload, depth=0, seen={id(payload)})
+            return _sanitize_payload_mapping(payload, depth=0, seen={id(payload)}, redact_text=redact_text)
         for method_name in ("model_dump", "dict"):
             dumper = getattr(payload, method_name, None)
             if callable(dumper):
                 dumped = dumper()
                 if is_mapping_like(dumped):
-                    return _sanitize_payload_mapping(dumped, depth=0, seen={id(payload), id(dumped)})
+                    return _sanitize_payload_mapping(
+                        dumped, depth=0, seen={id(payload), id(dumped)}, redact_text=redact_text
+                    )
         return omitted_broker_event_payload(ev_label)
     except Exception:
         return omitted_broker_event_payload(ev_label)
@@ -399,10 +435,11 @@ def serialize_broker_event_payload_json(
     *,
     event_type: str | None = None,
     allow_nan: bool = True,
+    redact_text: bool = False,
 ) -> str:
     """Sanitize and serialize a broker event payload to canonical JSON for `broker_execution_events.payload_json`."""
     ev_label = str(event_type or "").strip() or type(payload).__name__
-    sanitized = sanitize_broker_event_payload_for_storage(payload, event_type=ev_label)
+    sanitized = sanitize_broker_event_payload_for_storage(payload, event_type=ev_label, redact_text=redact_text)
     try:
         return json.dumps(
             sanitized,

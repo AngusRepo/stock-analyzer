@@ -390,7 +390,7 @@ def _fetch_existing_ledger(cur: Any) -> dict[str, dict[str, Any]]:
     col_set = set(existing_cols)
     q_schema = _q_ident(LEDGER_SCHEMA)
     q_table = _q_ident(LEDGER_TABLE)
-    extra_cols = ("status", "kind", "git_sha", "run_id", "started_at", "finished_at", "error_code")
+    extra_cols = ("status", "kind", "git_sha", "run_id", "started_at", "finished_at", "error_code", "export_receipt_json")
     select_exprs = ["filename", "sha256", "applied_at"] + [
         (c if c in col_set else ("'applied'::text" if c == "status" else "NULL::text"))
         for c in extra_cols
@@ -409,6 +409,7 @@ def _fetch_existing_ledger(cur: Any) -> dict[str, dict[str, Any]]:
             "started_at": str(row[7]) if row[7] is not None else None,
             "finished_at": str(row[8]) if row[8] is not None else None,
             "error_code": str(row[9]) if row[9] is not None else None,
+            "export_receipt_json": str(row[10]) if row[10] is not None else None,
         }
     return out
 
@@ -434,7 +435,8 @@ def _ensure_ledger_and_select_only_grant(cur: Any) -> None:
           run_id TEXT,
           started_at TEXT,
           finished_at TEXT,
-          error_code TEXT
+          error_code TEXT,
+          export_receipt_json TEXT
         )
         """
     )
@@ -459,7 +461,7 @@ def _ensure_ledger_and_select_only_grant(cur: Any) -> None:
             cur.execute(f"UPDATE {q_schema}.{q_table} SET status = 'applied' WHERE status IS NULL")
             cur.execute(f"ALTER TABLE {q_schema}.{q_table} ALTER COLUMN status SET DEFAULT 'applied'")
             cur.execute(f"ALTER TABLE {q_schema}.{q_table} ALTER COLUMN status SET NOT NULL")
-    for col in ("kind", "git_sha", "run_id", "started_at", "finished_at", "error_code"):
+    for col in ("kind", "git_sha", "run_id", "started_at", "finished_at", "error_code", "export_receipt_json"):
         if col not in existing_cols:
             cur.execute(f"ALTER TABLE {q_schema}.{q_table} ADD COLUMN {col} TEXT")
     cur.execute(
@@ -506,6 +508,7 @@ def _upsert_ledger_row(
     started_at: str | None = None,
     finished_at: str | None = None,
     error_code: str | None = None,
+    export_receipt_json: str | None = None,
 ) -> None:
     if status not in LEDGER_VALID_STATUSES:
         raise ApplySqlError(f"REFUSED: invalid ledger status {status!r}")
@@ -514,8 +517,8 @@ def _upsert_ledger_row(
     cur.execute(
         f"""
         INSERT INTO {q_schema}.{q_table}
-          (filename, sha256, applied_at, status, kind, git_sha, run_id, started_at, finished_at, error_code)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+          (filename, sha256, applied_at, status, kind, git_sha, run_id, started_at, finished_at, error_code, export_receipt_json)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (filename) DO UPDATE
           SET sha256 = EXCLUDED.sha256,
               applied_at = EXCLUDED.applied_at,
@@ -525,9 +528,22 @@ def _upsert_ledger_row(
               run_id = EXCLUDED.run_id,
               started_at = EXCLUDED.started_at,
               finished_at = EXCLUDED.finished_at,
-              error_code = EXCLUDED.error_code
+              error_code = EXCLUDED.error_code,
+              export_receipt_json = COALESCE(EXCLUDED.export_receipt_json, {q_schema}.{q_table}.export_receipt_json)
         """,
-        (filename, sha256, applied_at, status, kind, git_sha, run_id, started_at, finished_at, error_code),
+        (
+            filename,
+            sha256,
+            applied_at,
+            status,
+            kind,
+            git_sha,
+            run_id,
+            started_at,
+            finished_at,
+            error_code,
+            export_receipt_json,
+        ),
     )
 
 
@@ -731,6 +747,7 @@ _EXPECTED_TABLE_STRUCTURES: dict[tuple[str, str], dict[str, Any]] = {
             "started_at": ("text", True),
             "finished_at": ("text", True),
             "error_code": ("text", True),
+            "export_receipt_json": ("text", True),
         },
         "pk": ("filename",),
         "check_tokens": (

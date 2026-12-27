@@ -63,9 +63,20 @@ jobs:
           BASE: ${{ steps.units.outputs.gate_base }}
         run: python3 tools/deploy_units.py gate --base "$BASE"
 
-  cloudflare:
+  pg-migrate:
     needs: plan
-    if: needs.plan.outputs.worker == 'true' || needs.plan.outputs.pages == 'true' || needs.plan.outputs.monitoring == 'true'
+    if: vars.CD_PG_MIGRATE_ENABLED == 'true' && github.ref == 'refs/heads/main' && (needs.plan.outputs.worker == 'true' || needs.plan.outputs.monitoring == 'true')
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/pg-migrate.yml
+    with:
+      mode: apply
+      caller_unit: cloudflare
+
+  cloudflare:
+    needs: [plan, pg-migrate]
+    if: "!cancelled() && needs.plan.result == 'success' && (needs.pg-migrate.result == 'success' || needs.pg-migrate.result == 'skipped') && (needs.plan.outputs.worker == 'true' || needs.plan.outputs.pages == 'true' || needs.plan.outputs.monitoring == 'true')"
     runs-on: ubuntu-latest
     environment: production
     # Up to 100 min waiting for a controller rollout that started first, then the deploy itself.

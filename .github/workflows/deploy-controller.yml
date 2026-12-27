@@ -127,8 +127,8 @@ jobs:
         run: python3 tools/deploy_units.py gate --base "$BASE"
 
   controller:
-    needs: plan
-    if: needs.plan.outputs.controller == 'true' && needs.plan.outputs.identity == 'reuse'
+    needs: [plan, pg-migrate]
+    if: "!cancelled() && needs.plan.result == 'success' && (needs.pg-migrate.result == 'success' || needs.pg-migrate.result == 'skipped') && needs.plan.outputs.controller == 'true' && needs.plan.outputs.identity == 'reuse'"
     runs-on: ubuntu-latest
     environment: production
     # Worst case: build 46 min, scaler-window wait up to ~105 min, production turn, idle wait up to
@@ -698,3 +698,14 @@ jobs:
         env:
           PREVIOUS: ${{ steps.decide.outputs.revision }}
         run: python3 tools/deploy_shioaji.py rollback --service "$SERVICE" --to "$PREVIOUS"
+
+  pg-migrate:
+    needs: plan
+    if: vars.CD_PG_MIGRATE_ENABLED == 'true' && github.ref == 'refs/heads/main' && needs.plan.outputs.controller == 'true' && needs.plan.outputs.identity == 'reuse' && !(github.event_name == 'workflow_dispatch' && inputs.mode != 'deploy')
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/pg-migrate.yml
+    with:
+      mode: apply
+      caller_unit: controller

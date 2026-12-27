@@ -89,7 +89,12 @@ MIGRATION_FILENAME_RE = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
 HEADER_DIRECTIVE_RE = re.compile(r"^--\s*pg-migrate\s*:\s*(.+?)\s*$", re.IGNORECASE)
 _HEADER_LOOKALIKE_RE = re.compile(r"^--\s*pg-migrate", re.IGNORECASE)
 EXEMPT_SCHEMA_VERSION = "stockvision-pg-migrations-exempt-v1"
+EXPORT_RECEIPT_SCHEMA_VERSION = "stockvision-pg-drop-export-receipt-v1"
 _SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_GCS_URI_RE = re.compile(r"^gs://[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]/.+$")
+_ARCHIVE_URI_RE = re.compile(r"^(?:gs://|s3://|r2://)[A-Za-z0-9._-]+/.+$")
+_SAFE_INSTANCE_RE = re.compile(r"^[a-z][a-z0-9-]{1,96}$")
 
 # SPEC §6: session advisory lock key & timeout defaults
 PG_MIGRATE_ADVISORY_LOCK_KEY = afs.PG_MIGRATE_ADVISORY_LOCK_KEY  # shared with apply_formal_sql.py
@@ -2438,6 +2443,7 @@ def _execute_tx_on_file(
     idle_tx_timeout_ms: int,
     max_lock_attempts: int,
     lock_retry_backoff_sec: float,
+    export_receipt_json: str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Execute one `tx=on` migration in a single transaction with lock_timeout retry."""
@@ -2468,6 +2474,7 @@ def _execute_tx_on_file(
                     started_at=started_iso,
                     finished_at=finished_iso,
                     error_code=None,
+                    export_receipt_json=export_receipt_json,
                 )
             conn.commit()
             return {
@@ -2478,6 +2485,7 @@ def _execute_tx_on_file(
                 "status": "applied",
                 "attempts": attempts,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
+                **({"export_receipt_recorded": True} if export_receipt_json else {}),
             }
         except Exception as exc:
             try:
@@ -2979,6 +2987,557 @@ def cmd_apply(
 
 
 # ---------------------------------------------------------------------------
+# SPEC 補充 Prerequisites: Live Cloud SQL Backup/PITR Probe & DROP TABLE Export Receipt
+# ---------------------------------------------------------------------------
+_DROP_TABLE_STMT_RE = re.compile(
+    r"^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<targets>.+?)(?:\s+(?:CASCADE|RESTRICT))?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_DESTRUCTIVE_TARGET_RE = re.compile(
+    rf"^\s*(?:DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?|ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?|TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?|DELETE\s+FROM\s+(?:ONLY\s+)?)(?P<tbl>{_QUAL_IDENT_PAT}){_IDENT_END}",
+    re.IGNORECASE,
+)
+
+
+def _parse_iso_utc(raw: str, *, error_code: str, label: str) -> dt.datetime:
+    try:
+        ts = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=dt.timezone.utc)
+        return ts.astimezone(dt.timezone.utc)
+    except ValueError:
+        raise PgMigrateError(
+            error_code,
+            f"REFUSED: {label} must be a valid ISO-8601 UTC timestamp",
+            exit_code=EXIT_REFUSED,
+        ) from None
+
+
+def verify_cloudsql_backup_and_pitr(
+    *,
+    cloudsql_instance: str | None = None,
+    now_utc: dt.datetime | None = None,
+    gcloud_runner: Callable[[list[str], str], str] | None = None,
+    probe_cmd: Sequence[str] | None = None,
+    max_backup_age_sec: int = 86400,
+) -> dict[str, Any]:
+    """Query live GCP Cloud SQL backup & PITR status (SPEC §7 & 補充; strictly fail-closed).
+
+    Uses `gcloud sql instances describe` + `gcloud sql backups list` via `fpc.run_gcloud_capture`,
+    or an injectable `gcloud_runner` / test-only `probe_cmd` returning JSON with
+    `{"instance": {...}, "backups": [...]}`.
+    """
+    now = dt.datetime.now(dt.timezone.utc) if now_utc is None else now_utc
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.timezone.utc)
+
+    instance_doc: Any = None
+    backups_doc: Any = None
+    probe_source = "gcloud_live"
+
+    if probe_cmd is not None:
+        probe_source = "custom_probe_cmd"
+        try:
+            proc = subprocess.run(
+                list(probe_cmd),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise PgMigrateError(
+                "destructive_backup_probe_failed",
+                f"REFUSED: backup/PITR probe command failed to execute ({type(exc).__name__})",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        if proc.returncode != 0:
+            raise PgMigrateError(
+                "destructive_backup_probe_failed",
+                f"REFUSED: backup/PITR probe command exited rc={proc.returncode}",
+                exit_code=EXIT_REFUSED,
+            )
+        try:
+            payload = json.loads(proc.stdout or "")
+        except json.JSONDecodeError:
+            raise PgMigrateError(
+                "destructive_backup_probe_failed",
+                "REFUSED: backup/PITR probe command returned invalid JSON",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        if not isinstance(payload, dict):
+            raise PgMigrateError(
+                "destructive_backup_probe_failed",
+                "REFUSED: backup/PITR probe JSON must be an object with 'instance' and 'backups'",
+                exit_code=EXIT_REFUSED,
+            )
+        instance_doc = payload.get("instance")
+        backups_doc = payload.get("backups")
+    else:
+        inst = (cloudsql_instance or "").strip()
+        if not inst or not _SAFE_INSTANCE_RE.fullmatch(inst):
+            raise PgMigrateError(
+                "destructive_backup_probe_failed",
+                "REFUSED: valid --cloudsql-instance name is required for live backup & PITR verification",
+                exit_code=EXIT_REFUSED,
+            )
+        runner = gcloud_runner or fpc.run_gcloud_capture
+        try:
+            raw_inst = runner(["sql", "instances", "describe", inst, "--format=json"], "sql instances describe")
+            raw_baks = runner(
+                ["sql", "backups", "list", f"--instance={inst}", "--limit=20", "--format=json"],
+                "sql backups list",
+            )
+        except Exception as exc:
+            raise PgMigrateError(
+                "destructive_backup_probe_failed",
+                f"REFUSED: Cloud SQL backup/PITR probe failed ({type(exc).__name__})",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        try:
+            instance_doc = json.loads(raw_inst)
+            backups_doc = json.loads(raw_baks)
+        except json.JSONDecodeError:
+            raise PgMigrateError(
+                "destructive_backup_probe_failed",
+                "REFUSED: Cloud SQL backup/PITR probe returned invalid JSON",
+                exit_code=EXIT_REFUSED,
+            ) from None
+
+    if not isinstance(instance_doc, dict) or not isinstance(backups_doc, list):
+        raise PgMigrateError(
+            "destructive_backup_probe_failed",
+            "REFUSED: Cloud SQL backup/PITR probe payload missing instance object or backups list",
+            exit_code=EXIT_REFUSED,
+        )
+
+    state = str(instance_doc.get("state") or "").upper()
+    if state != "RUNNABLE":
+        raise PgMigrateError(
+            "destructive_instance_not_runnable",
+            f"REFUSED: Cloud SQL instance state is {state or 'UNKNOWN'!r} (expected 'RUNNABLE')",
+            exit_code=EXIT_REFUSED,
+        )
+
+    settings = instance_doc.get("settings")
+    backup_cfg = settings.get("backupConfiguration") if isinstance(settings, dict) else None
+    if not isinstance(backup_cfg, dict) or backup_cfg.get("enabled") is not True:
+        raise PgMigrateError(
+            "destructive_backup_disabled",
+            "REFUSED: Cloud SQL automated backups are NOT enabled on target instance",
+            exit_code=EXIT_REFUSED,
+        )
+    if backup_cfg.get("pointInTimeRecoveryEnabled") is not True:
+        raise PgMigrateError(
+            "destructive_pitr_disabled",
+            "REFUSED: Cloud SQL point-in-time recovery (PITR) is NOT enabled on target instance",
+            exit_code=EXIT_REFUSED,
+        )
+
+    latest_ts: dt.datetime | None = None
+    latest_id: str | None = None
+    for row in backups_doc:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("status") or "").upper() != "SUCCESSFUL":
+            continue
+        raw_end = row.get("endTime")
+        if not isinstance(raw_end, str) or not raw_end.strip():
+            continue
+        try:
+            ts = _parse_iso_utc(raw_end, error_code="destructive_invalid_backup_timestamp", label="backup endTime")
+        except PgMigrateError:
+            continue
+        if latest_ts is None or ts > latest_ts:
+            latest_ts = ts
+            latest_id = str(row.get("id") or "")
+
+    if latest_ts is None:
+        raise PgMigrateError(
+            "destructive_no_successful_backup",
+            "REFUSED: no SUCCESSFUL Cloud SQL backup run found with valid endTime",
+            exit_code=EXIT_REFUSED,
+        )
+
+    age_sec = (now - latest_ts).total_seconds()
+    if age_sec < -300 or age_sec > max_backup_age_sec:
+        raise PgMigrateError(
+            "destructive_backup_too_old",
+            f"REFUSED: latest successful Cloud SQL backup is {int(age_sec)}s old (must be within {max_backup_age_sec}s)",
+            exit_code=EXIT_REFUSED,
+        )
+
+    return {
+        "verified": True,
+        "source": probe_source,
+        "instance_state": state,
+        "backup_enabled": True,
+        "pitr_enabled": True,
+        "latest_backup_at": latest_ts.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "latest_backup_id": latest_id,
+        "backup_age_sec": round(age_sec, 1),
+    }
+
+
+def extract_dropped_tables(sql_text: str) -> list[str]:
+    """Extract normalized `schema.table` names for EVERY `DROP TABLE` statement (top-level and inside DO blocks)."""
+    stmts = _lex_pg_statements(sql_text)
+    if stmts is None:
+        raise PgMigrateError(
+            "unparseable_drop_table_target",
+            "REFUSED: unable to lex SQL while checking DROP TABLE targets",
+            exit_code=EXIT_REFUSED,
+        )
+
+    dropped: list[str] = []
+
+    def _scan_stmt_list(stmt_list: Sequence[_LexedStatement]) -> None:
+        for st in stmt_list:
+            c = st.cleaned.strip()
+            if re.match(r"^\s*DROP\s+TABLE\b", c, re.IGNORECASE):
+                m = _DROP_TABLE_STMT_RE.match(c)
+                if not m:
+                    raise PgMigrateError(
+                        "unparseable_drop_table_target",
+                        "REFUSED: unable to parse DROP TABLE target list",
+                        exit_code=EXIT_REFUSED,
+                    )
+                for raw_part in _split_top_level_commas(m.group("targets")):
+                    part = raw_part.strip()
+                    if not re.fullmatch(_QUAL_IDENT_PAT, part):
+                        raise PgMigrateError(
+                            "unparseable_drop_table_target",
+                            f"REFUSED: unrecognized DROP TABLE target token {part!r}",
+                            exit_code=EXIT_REFUSED,
+                        )
+                    norm = _norm_qualified_name(part)
+                    if norm not in dropped:
+                        dropped.append(norm)
+            elif re.match(r"^\s*DO\b", c, re.IGNORECASE) and st.dollar_bodies:
+                for body in st.dollar_bodies:
+                    inner_stmts = _lex_pg_statements(body)
+                    if inner_stmts is None:
+                        raise PgMigrateError(
+                            "unparseable_drop_table_target",
+                            "REFUSED: unable to lex DO block while checking DROP TABLE targets",
+                            exit_code=EXIT_REFUSED,
+                        )
+                    for ist in inner_stmts:
+                        inner, _ = _peel_do_control_wrappers(ist.cleaned)
+                        if inner and re.match(r"^\s*DROP\s+TABLE\b", inner, re.IGNORECASE):
+                            _scan_stmt_list([_LexedStatement(cleaned=inner, raw_no_comments=inner)])
+
+    _scan_stmt_list(stmts)
+    return dropped
+
+
+def _extract_affected_tables(sql_text: str) -> list[str]:
+    """Best-effort list of qualified tables touched by a destructive migration (for approval summary)."""
+    tables = list(extract_dropped_tables(sql_text))
+    stmts = _lex_pg_statements(sql_text) or []
+    for st in stmts:
+        m = _DESTRUCTIVE_TARGET_RE.match(st.cleaned.strip())
+        if m:
+            norm = _norm_qualified_name(m.group("tbl"))
+            if norm not in tables:
+                tables.append(norm)
+    return tables
+
+
+def verify_drop_table_export_receipt(
+    mf: MigrationFile,
+    *,
+    dropped_tables: Sequence[str],
+    receipt_path: Path | None,
+    now_utc: dt.datetime | None = None,
+    is_real_target: bool = False,
+    live_row_counts: dict[str, int] | None = None,
+    max_receipt_age_sec: int = 86400,
+) -> dict[str, Any]:
+    """Validate pre-drop export receipt covering EVERY dropped table (SPEC §7 & 補充; fail-closed)."""
+    if not dropped_tables:
+        return {}
+    if receipt_path is None:
+        raise PgMigrateError(
+            "destructive_drop_table_export_receipt_required",
+            f"REFUSED: {mf.ledger_key} drops table(s) {list(dropped_tables)}; --export-receipt <json> is required",
+            exit_code=EXIT_REFUSED,
+        )
+    if not receipt_path.is_file():
+        raise PgMigrateError(
+            "destructive_export_receipt_missing_file",
+            f"REFUSED: export receipt file not found: {receipt_path}",
+            exit_code=EXIT_REFUSED,
+        )
+    try:
+        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except Exception:
+        raise PgMigrateError(
+            "destructive_export_receipt_invalid_json",
+            "REFUSED: export receipt is not valid JSON",
+            exit_code=EXIT_REFUSED,
+        ) from None
+    if not isinstance(doc, dict):
+        raise PgMigrateError(
+            "destructive_export_receipt_invalid_schema",
+            "REFUSED: export receipt root must be a JSON object",
+            exit_code=EXIT_REFUSED,
+        )
+    if doc.get("schema_version") != EXPORT_RECEIPT_SCHEMA_VERSION:
+        raise PgMigrateError(
+            "destructive_export_receipt_bad_schema_version",
+            f"REFUSED: export receipt schema_version must be {EXPORT_RECEIPT_SCHEMA_VERSION!r}",
+            exit_code=EXIT_REFUSED,
+        )
+
+    rec_file = str(doc.get("migration_file") or "").strip().replace("\\", "/")
+    if rec_file not in (mf.ledger_key, mf.short_key, f"scripts/cloudsql/{mf.ledger_key}"):
+        raise PgMigrateError(
+            "destructive_export_receipt_file_mismatch",
+            f"REFUSED: export receipt migration_file={rec_file!r} does not match {mf.ledger_key!r}",
+            exit_code=EXIT_REFUSED,
+        )
+    rec_sha = str(doc.get("migration_sha256") or "").strip().lower()
+    if rec_sha != mf.sha256.lower():
+        raise PgMigrateError(
+            "destructive_export_receipt_sha_mismatch",
+            "REFUSED: export receipt migration_sha256 does not match current migration file SHA-256",
+            exit_code=EXIT_REFUSED,
+        )
+
+    raw_exported_at = doc.get("exported_at")
+    if not isinstance(raw_exported_at, str) or not raw_exported_at.strip():
+        raise PgMigrateError(
+            "destructive_export_receipt_missing_timestamp",
+            "REFUSED: export receipt missing exported_at UTC ISO-8601 timestamp",
+            exit_code=EXIT_REFUSED,
+        )
+    exp_ts = _parse_iso_utc(raw_exported_at, error_code="destructive_export_receipt_bad_timestamp", label="exported_at")
+    now = dt.datetime.now(dt.timezone.utc) if now_utc is None else now_utc
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.timezone.utc)
+    age_sec = (now - exp_ts).total_seconds()
+    if age_sec < -300 or age_sec > max_receipt_age_sec:
+        raise PgMigrateError(
+            "destructive_export_receipt_too_old",
+            f"REFUSED: export receipt exported_at is {int(age_sec)}s old (must be within {max_receipt_age_sec}s)",
+            exit_code=EXIT_REFUSED,
+        )
+
+    raw_tables = doc.get("tables")
+    if not isinstance(raw_tables, list) or not raw_tables:
+        raise PgMigrateError(
+            "destructive_export_receipt_missing_tables",
+            "REFUSED: export receipt must contain a non-empty 'tables' list",
+            exit_code=EXIT_REFUSED,
+        )
+
+    parsed_by_table: dict[str, dict[str, Any]] = {}
+    for entry in raw_tables:
+        if not isinstance(entry, dict):
+            raise PgMigrateError(
+                "destructive_export_receipt_invalid_entry",
+                "REFUSED: each entry in export receipt 'tables' must be an object",
+                exit_code=EXIT_REFUSED,
+            )
+        t_raw = entry.get("table")
+        if not isinstance(t_raw, str) or not t_raw.strip():
+            raise PgMigrateError(
+                "destructive_export_receipt_invalid_entry",
+                "REFUSED: export receipt table entry missing 'table' name",
+                exit_code=EXIT_REFUSED,
+            )
+        t_norm = _norm_qualified_name(t_raw)
+        if t_norm in parsed_by_table:
+            raise PgMigrateError(
+                "destructive_export_receipt_duplicate_table",
+                f"REFUSED: duplicate table {t_norm!r} in export receipt",
+                exit_code=EXIT_REFUSED,
+            )
+        row_count = entry.get("row_count")
+        if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count < 0:
+            raise PgMigrateError(
+                "destructive_export_receipt_invalid_row_count",
+                f"REFUSED: export receipt for {t_norm!r} must have non-negative integer row_count",
+                exit_code=EXIT_REFUSED,
+            )
+        exp_sha = str(entry.get("sha256") or "").strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(exp_sha):
+            raise PgMigrateError(
+                "destructive_export_receipt_invalid_sha256",
+                f"REFUSED: export receipt for {t_norm!r} must have valid 64-char hex sha256",
+                exit_code=EXIT_REFUSED,
+            )
+        archive_path = str(entry.get("archive_path") or "").strip()
+        uri_re = _GCS_URI_RE if is_real_target else _ARCHIVE_URI_RE
+        if not uri_re.fullmatch(archive_path):
+            raise PgMigrateError(
+                "destructive_export_receipt_invalid_archive_path",
+                f"REFUSED: export receipt for {t_norm!r} has invalid archive_path (expected gs://<bucket>/<object>)",
+                exit_code=EXIT_REFUSED,
+            )
+        parsed_by_table[t_norm] = {
+            "table": t_norm,
+            "row_count": row_count,
+            "sha256": exp_sha,
+            "archive_path": archive_path,
+        }
+
+    missing = [t for t in dropped_tables if t not in parsed_by_table]
+    if missing:
+        raise PgMigrateError(
+            "destructive_export_receipt_missing_table",
+            f"REFUSED: export receipt missing dropped table(s): {missing}",
+            exit_code=EXIT_REFUSED,
+        )
+
+    if live_row_counts is not None:
+        for t in dropped_tables:
+            actual = live_row_counts.get(t)
+            expected = parsed_by_table[t]["row_count"]
+            if actual is not None and actual != expected:
+                raise PgMigrateError(
+                    "destructive_export_receipt_row_count_mismatch",
+                    f"REFUSED: live row count for {t} is {actual}, but export receipt claims {expected}",
+                    exit_code=EXIT_REFUSED,
+                )
+
+    return {
+        "schema_version": EXPORT_RECEIPT_SCHEMA_VERSION,
+        "migration_file": mf.ledger_key,
+        "migration_sha256": mf.sha256,
+        "exported_at": exp_ts.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "tables": [parsed_by_table[t] for t in dropped_tables],
+    }
+
+
+def _query_table_stats(cur: Any, qualified_tables: Sequence[str]) -> list[dict[str, Any]]:
+    """Read-only inspection of live table existence, exact row count, and total relation size."""
+    stats: list[dict[str, Any]] = []
+    for qt in qualified_tables:
+        if "." not in qt:
+            stats.append({"table": qt, "exists": False, "row_count": None, "total_bytes": None})
+            continue
+        sch, tbl = qt.split(".", 1)
+        cur.execute(
+            """
+            SELECT c.oid, pg_total_relation_size(c.oid)
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+            """,
+            (sch, tbl),
+        )
+        row = cur.fetchone()
+        if row is None:
+            stats.append({"table": qt, "exists": False, "row_count": 0, "total_bytes": 0})
+            continue
+        total_bytes = int(row[1]) if row[1] is not None else 0
+        q_sch = afs.q_ident(sch)
+        q_tbl = afs.q_ident(tbl)
+        cur.execute(f"SELECT COUNT(*) FROM {q_sch}.{q_tbl}")
+        cnt_row = cur.fetchone()
+        cnt = int(cnt_row[0]) if cnt_row and cnt_row[0] is not None else 0
+        stats.append({"table": qt, "exists": True, "row_count": cnt, "total_bytes": total_bytes})
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: `inspect-destructive` (Read-Only Pre-Approval Preflight, SPEC §7)
+# ---------------------------------------------------------------------------
+def cmd_inspect_destructive(
+    pg_spec: fpc.PgConnSpec,
+    *,
+    repo_root: Path,
+    target_file: str,
+    cloudsql_instance: str | None = None,
+    backup_probe_cmd: Sequence[str] | None = None,
+    gcloud_runner: Callable[[list[str], str], str] | None = None,
+    migrations_dir: Path | None = None,
+    retired_path: Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only inspection for `pg-destructive` approval screen (filename, targets, row counts, size, latest backup)."""
+    if pg_spec.mode != "dsn" and backup_probe_cmd is not None:
+        raise PgMigrateError(
+            "test_override_forbidden",
+            "REFUSED: --backup-probe-cmd is forbidden on a real target",
+            exit_code=EXIT_REFUSED,
+        )
+    ordered, static_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
+    if static_errors:
+        raise PgMigrateError(
+            "static_check_failed",
+            f"Static migration validation failed: {'; '.join(static_errors)}",
+            exit_code=EXIT_REFUSED,
+        )
+    norm_target = target_file.strip().replace("\\", "/")
+    if norm_target.startswith("scripts/cloudsql/"):
+        norm_target = norm_target[len("scripts/cloudsql/") :]
+    if not norm_target.startswith("pg_migrations/"):
+        norm_target = f"pg_migrations/{norm_target}"
+
+    mf = next((m for m in ordered if m.ledger_key == norm_target), None)
+    if mf is None:
+        raise PgMigrateError(
+            "destructive_file_not_found",
+            f"REFUSED: migration file {norm_target!r} not found",
+            exit_code=EXIT_REFUSED,
+        )
+    if mf.header.kind != "destructive":
+        raise PgMigrateError(
+            "not_a_destructive_migration",
+            f"REFUSED: {mf.ledger_key} is kind={mf.header.kind!r}, not destructive",
+            exit_code=EXIT_REFUSED,
+        )
+
+    sql_text = mf.abs_path.read_text(encoding="utf-8")
+    dropped_tables = extract_dropped_tables(sql_text)
+    affected_tables = _extract_affected_tables(sql_text)
+
+    ret_path = (repo_root / "scripts" / "d1" / "retired_domains.json") if retired_path is None else retired_path
+    retired = d1_migrations.load_retired_domains(ret_path)
+    touched = {mf.domain} if mf.domain in D1_PAIRED_DOMAINS else set(D1_PAIRED_DOMAINS)
+    lowered = sql_text.lower()
+    touched |= {d for d in D1_PAIRED_DOMAINS if re.search(rf'(?<![a-z0-9_])"?{d}"?\s*\.', lowered)}
+    still_live = sorted(touched - set(retired))
+
+    backup_info: dict[str, Any] | None = None
+    if cloudsql_instance or backup_probe_cmd is not None or gcloud_runner is not None:
+        backup_info = verify_cloudsql_backup_and_pitr(
+            cloudsql_instance=cloudsql_instance,
+            now_utc=now_utc,
+            gcloud_runner=gcloud_runner,
+            probe_cmd=backup_probe_cmd,
+        )
+
+    conn = _open_conn_fail_closed(pg_spec, autocommit=False)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            table_stats = _query_table_stats(cur, affected_tables)
+        conn.rollback()
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    return {
+        "command": "inspect-destructive",
+        "status": "INSPECT_DESTRUCTIVE_OK" if not still_live else "BLOCKED_COEXISTENCE",
+        "filename": mf.ledger_key,
+        "sha256": mf.sha256,
+        "domain": mf.domain,
+        "coexistence_blocking_domains": still_live,
+        "dropped_tables": dropped_tables,
+        "requires_export_receipt": bool(dropped_tables),
+        "tables": table_stats,
+        "backup_pitr": backup_info,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Subcommand: `apply-destructive` (Single Destructive File, SPEC §7)
 # ---------------------------------------------------------------------------
 def cmd_apply_destructive(
@@ -2988,8 +3547,12 @@ def cmd_apply_destructive(
     target_file: str,
     execute: bool,
     confirm_destructive: bool,
-    backup_verified_at: str | None,
-    pitr_enabled: bool,
+    backup_verified_at: str | None = None,
+    pitr_enabled: bool = False,
+    cloudsql_instance: str | None = None,
+    backup_probe_cmd: Sequence[str] | None = None,
+    gcloud_runner: Callable[[list[str], str], str] | None = None,
+    export_receipt_path: Path | None = None,
     migrations_dir: Path | None = None,
     retired_path: Path | None = None,
     git_sha: str | None = None,
@@ -3006,7 +3569,7 @@ def cmd_apply_destructive(
     lock_retry_backoff_sec: float = DEFAULT_LOCK_RETRY_BACKOFF_SEC,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Execute strictly ONE destructive migration after coexistence + backup/PITR checks."""
+    """Execute strictly ONE destructive migration after coexistence + live backup/PITR + export receipt checks."""
     if not execute or not confirm_destructive:
         raise PgMigrateError(
             "destructive_confirmation_required",
@@ -3019,34 +3582,68 @@ def cmd_apply_destructive(
         pg_spec,
         repo_root=repo_root,
         git_sha=git_sha,
-        overrides={"migrations_dir": migrations_dir, "retired_path": retired_path},
+        overrides={
+            "migrations_dir": migrations_dir,
+            "retired_path": retired_path,
+            "backup_probe_cmd": Path("override") if backup_probe_cmd is not None else None,
+        },
     )
 
-    # SPEC §7: 24h backup + PITR enabled required
-    if not pitr_enabled or not (backup_verified_at or "").strip():
-        raise PgMigrateError(
-            "destructive_missing_backup_precondition",
-            "REFUSED: apply-destructive requires --pitr-enabled and --backup-verified-at (<24h UTC ISO-8601)",
-            exit_code=EXIT_REFUSED,
-        )
-    try:
-        b_ts = dt.datetime.fromisoformat(backup_verified_at.strip().replace("Z", "+00:00"))
-        if b_ts.tzinfo is None:
-            b_ts = b_ts.replace(tzinfo=dt.timezone.utc)
-    except ValueError:
-        raise PgMigrateError(
-            "destructive_invalid_backup_timestamp",
-            "REFUSED: --backup-verified-at must be valid ISO-8601 UTC timestamp",
-            exit_code=EXIT_REFUSED,
-        ) from None
+    is_real_target = pg_spec.mode != "dsn"
     now = dt.datetime.now(dt.timezone.utc) if now_utc is None else now_utc
-    age_sec = (now - b_ts).total_seconds()
-    if age_sec < -300 or age_sec > 86400:
-        raise PgMigrateError(
-            "destructive_backup_too_old",
-            "REFUSED: verified backup must be within the last 24 hours",
-            exit_code=EXIT_REFUSED,
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.timezone.utc)
+
+    # SPEC §7 & 補充: Real Cloud SQL backup & PITR verification!
+    # Real targets MUST run live gcloud probe against allowlisted instance (never caller-asserted flags).
+    if is_real_target:
+        target_instance = (cloudsql_instance or "").strip() or fpc.FORMAL_INSTANCE_ALLOWLIST
+        if target_instance != fpc.FORMAL_INSTANCE_ALLOWLIST:
+            raise PgMigrateError(
+                "destructive_backup_probe_failed",
+                f"REFUSED: --cloudsql-instance on real target must be {fpc.FORMAL_INSTANCE_ALLOWLIST!r}",
+                exit_code=EXIT_REFUSED,
+            )
+        backup_info = verify_cloudsql_backup_and_pitr(
+            cloudsql_instance=target_instance,
+            now_utc=now,
+            gcloud_runner=gcloud_runner,
         )
+    elif cloudsql_instance or backup_probe_cmd is not None or gcloud_runner is not None:
+        backup_info = verify_cloudsql_backup_and_pitr(
+            cloudsql_instance=cloudsql_instance,
+            now_utc=now,
+            gcloud_runner=gcloud_runner,
+            probe_cmd=backup_probe_cmd,
+        )
+    else:
+        # Local test-DSN legacy fallback (still fails closed if missing/stale)
+        if not pitr_enabled or not (backup_verified_at or "").strip():
+            raise PgMigrateError(
+                "destructive_missing_backup_precondition",
+                "REFUSED: apply-destructive requires live --cloudsql-instance / backup probe (or test-only --pitr-enabled + --backup-verified-at <24h)",
+                exit_code=EXIT_REFUSED,
+            )
+        b_ts = _parse_iso_utc(
+            backup_verified_at,
+            error_code="destructive_invalid_backup_timestamp",
+            label="--backup-verified-at",
+        )
+        age_sec = (now - b_ts).total_seconds()
+        if age_sec < -300 or age_sec > 86400:
+            raise PgMigrateError(
+                "destructive_backup_too_old",
+                "REFUSED: verified backup must be within the last 24 hours",
+                exit_code=EXIT_REFUSED,
+            )
+        backup_info = {
+            "verified": True,
+            "source": "test_dsn_flag",
+            "backup_enabled": True,
+            "pitr_enabled": True,
+            "latest_backup_at": b_ts.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "backup_age_sec": round(age_sec, 1),
+        }
 
     ordered, static_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
     if static_errors:
@@ -3076,12 +3673,15 @@ def cmd_apply_destructive(
             exit_code=EXIT_REFUSED,
         )
 
+    sql_text = mf.abs_path.read_text(encoding="utf-8")
+    dropped_tables = extract_dropped_tables(sql_text)
+
     # SPEC §7: During coexistence (domain not in retired_domains.json), NO destructive PG migrations!
     # The file may name tables of other domains, and sv_compat serves all 7, so check every domain it can touch.
     ret_path = (repo_root / "scripts" / "d1" / "retired_domains.json") if retired_path is None else retired_path
     retired = d1_migrations.load_retired_domains(ret_path)
     touched = {mf.domain} if mf.domain in D1_PAIRED_DOMAINS else set(D1_PAIRED_DOMAINS)
-    lowered = mf.abs_path.read_text(encoding="utf-8").lower()
+    lowered = sql_text.lower()
     touched |= {d for d in D1_PAIRED_DOMAINS if re.search(rf'(?<![a-z0-9_])"?{d}"?\s*\.', lowered)}
     still_live = sorted(touched - set(retired))
     if still_live:
@@ -3135,6 +3735,32 @@ def cmd_apply_destructive(
                 "status": "ALREADY_APPLIED",
                 "filename": mf.ledger_key,
             }
+
+        # SPEC §7 & 補充: DROP TABLE requires valid pre-drop export receipt matching live row counts (under advisory lock!)
+        validated_receipt: dict[str, Any] = {}
+        export_receipt_json_str: str | None = None
+        if dropped_tables:
+            # First validate schema/SHA/table coverage before live COUNT(*) scan
+            verify_drop_table_export_receipt(
+                mf,
+                dropped_tables=dropped_tables,
+                receipt_path=export_receipt_path,
+                now_utc=now,
+                is_real_target=is_real_target,
+            )
+            with conn.cursor() as cur:
+                live_stats = _query_table_stats(cur, dropped_tables)
+            live_counts = {s["table"]: s["row_count"] for s in live_stats if s["row_count"] is not None}
+            validated_receipt = verify_drop_table_export_receipt(
+                mf,
+                dropped_tables=dropped_tables,
+                receipt_path=export_receipt_path,
+                now_utc=now,
+                is_real_target=is_real_target,
+                live_row_counts=live_counts,
+            )
+            export_receipt_json_str = json.dumps(validated_receipt, sort_keys=True, ensure_ascii=False)
+
         res = _execute_tx_on_file(
             conn,
             mf,
@@ -3146,11 +3772,14 @@ def cmd_apply_destructive(
             idle_tx_timeout_ms=idle_tx_timeout_ms,
             max_lock_attempts=max_lock_attempts,
             lock_retry_backoff_sec=lock_retry_backoff_sec,
+            export_receipt_json=export_receipt_json_str,
             sleep_fn=sleep_fn,
         )
         return {
             "command": "apply-destructive",
             "status": "APPLY_DESTRUCTIVE_OK",
+            "backup_pitr": backup_info,
+            **({"export_receipt": validated_receipt} if validated_receipt else {}),
             "result": res,
         }
     finally:
@@ -3419,6 +4048,30 @@ def render_safe_summary(result: dict[str, Any]) -> str:
             sec = r.get("elapsed_sec")
             sec_s = f"{sec:.3f}" if isinstance(sec, (int, float)) else "-"
             lines.append(f"| `{fname}` | `{kind}` | `{st}` | {sec_s} |")
+    if result.get("result") and isinstance(result["result"], dict):
+        r = result["result"]
+        lines.append("| File | Kind | Status | Seconds |")
+        lines.append("|---|---|---|---|")
+        sec = r.get("elapsed_sec")
+        sec_s = f"{sec:.3f}" if isinstance(sec, (int, float)) else "-"
+        lines.append(f"| `{r.get('filename', '')}` | `{r.get('kind', '')}` | `{r.get('status', '')}` | {sec_s} |")
+    if result.get("tables"):
+        lines.append("")
+        lines.append(f"Target file: `{result.get('filename', '')}`")
+        lines.append("")
+        lines.append("| Table | Exists | Row Count | Total Bytes |")
+        lines.append("|---|---|---|---|")
+        for t in result["tables"]:
+            lines.append(
+                f"| `{t.get('table', '')}` | `{t.get('exists')}` | {t.get('row_count')} | {t.get('total_bytes')} |"
+            )
+    if result.get("backup_pitr") and isinstance(result["backup_pitr"], dict):
+        bp = result["backup_pitr"]
+        lines.append("")
+        lines.append(
+            f"Backup/PITR verified: `pitr_enabled={bp.get('pitr_enabled')}`, "
+            f"`latest_backup_at={bp.get('latest_backup_at')}`"
+        )
     if result.get("destructive_pending"):
         lines.append("")
         lines.append(f"Pending destructive migrations (not applied): {len(result['destructive_pending'])}")
@@ -3486,13 +4139,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--tx-off-statement-timeout-ms", type=int, default=DEFAULT_TX_OFF_STATEMENT_TIMEOUT_MS)
     p_apply.add_argument("--tx-off-lock-timeout-ms", type=int, default=DEFAULT_TX_OFF_LOCK_TIMEOUT_MS)
 
+    p_insp = sub.add_parser(
+        "inspect-destructive",
+        help="Read-only pre-approval summary for a destructive migration (targets, row counts, size, latest backup).",
+    )
+    _add_common(p_insp)
+    p_insp.add_argument("--file", required=True, help="Single destructive migration file path.")
+    p_insp.add_argument("--cloudsql-instance", default=None, help="Cloud SQL instance name for live backup & PITR probe.")
+    p_insp.add_argument("--backup-probe-cmd", nargs="+", default=None, help=argparse.SUPPRESS)
+    p_insp.add_argument("--retired-path", type=Path, default=None, help=argparse.SUPPRESS)
+
     p_dest = sub.add_parser("apply-destructive", help="Apply a single destructive migration with manual approval guards.")
     _add_common(p_dest)
     p_dest.add_argument("--file", required=True, help="Single destructive migration file path.")
     p_dest.add_argument("--execute", action="store_true", required=False)
     p_dest.add_argument("--confirm-destructive", action="store_true", required=False)
-    p_dest.add_argument("--backup-verified-at", default=None, help="ISO-8601 UTC timestamp of latest backup (<24h).")
-    p_dest.add_argument("--pitr-enabled", action="store_true", help="Assert PITR is verified enabled.")
+    p_dest.add_argument("--cloudsql-instance", default=None, help="Cloud SQL instance name for live backup & PITR probe.")
+    p_dest.add_argument("--backup-probe-cmd", nargs="+", default=None, help=argparse.SUPPRESS)
+    p_dest.add_argument("--export-receipt", type=Path, default=None, help="Pre-drop JSON export receipt (required for DROP TABLE).")
+    p_dest.add_argument("--backup-verified-at", default=None, help="Test-DSN-only ISO-8601 UTC timestamp of latest backup (<24h).")
+    p_dest.add_argument("--pitr-enabled", action="store_true", help="Test-DSN-only assertion that PITR is enabled.")
     p_dest.add_argument("--retired-path", type=Path, default=None, help=argparse.SUPPRESS)
     p_dest.add_argument("--git-sha", default=None)
     p_dest.add_argument("--run-id", default=None)
@@ -3598,6 +4264,16 @@ def main(argv: list[str] | None = None) -> int:
                     tx_off_lock_timeout_ms=args.tx_off_lock_timeout_ms,
                     recover_failed=args.recover,
                 )
+            elif args.command == "inspect-destructive":
+                result = cmd_inspect_destructive(
+                    pg_spec,
+                    repo_root=args.repo_root,
+                    target_file=args.file,
+                    cloudsql_instance=args.cloudsql_instance,
+                    backup_probe_cmd=args.backup_probe_cmd,
+                    migrations_dir=args.migrations_dir,
+                    retired_path=args.retired_path,
+                )
             elif args.command == "apply-destructive":
                 result = cmd_apply_destructive(
                     pg_spec,
@@ -3607,6 +4283,9 @@ def main(argv: list[str] | None = None) -> int:
                     confirm_destructive=args.confirm_destructive,
                     backup_verified_at=args.backup_verified_at,
                     pitr_enabled=args.pitr_enabled,
+                    cloudsql_instance=args.cloudsql_instance,
+                    backup_probe_cmd=args.backup_probe_cmd,
+                    export_receipt_path=args.export_receipt,
                     migrations_dir=args.migrations_dir,
                     retired_path=args.retired_path,
                     git_sha=args.git_sha,
@@ -3661,6 +4340,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_ERROR
     if args.command == "plan" and redacted.get("status") != "PLAN_OK":
         return EXIT_ERROR
+    if args.command == "inspect-destructive" and redacted.get("status") != "INSPECT_DESTRUCTIVE_OK":
+        return EXIT_REFUSED
     return EXIT_OK
 
 

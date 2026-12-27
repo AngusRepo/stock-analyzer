@@ -235,7 +235,7 @@ def cloudflare_workflow():
     import yaml  # PyYAML: present in the controller suite (langchain-core, optuna, dagster depend on it)
     text = (ROOT / '.github/workflows' / du.WORKFLOW).read_text(encoding='utf-8')
     jobs = yaml.safe_load(text)['jobs']
-    return text, jobs, {job: {step.get('name') or step['uses']: step for step in body['steps']} for job, body in jobs.items()}
+    return text, jobs, {job: {step.get('name') or step['uses']: step for step in body.get('steps', [])} for job, body in jobs.items()}
 
 
 def test_workflow_decides_the_monitoring_worker_from_live():

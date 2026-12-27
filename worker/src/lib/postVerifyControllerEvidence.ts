@@ -239,6 +239,7 @@ SELECT r.artifact_id, r.model_name, r.version, r.checksum,
     SELECT CASE
              WHEN sv_compat.json_valid(r.live_evidence_json) THEN r.live_evidence_json::jsonb
            END AS doc
+    OFFSET 0
   ) AS j ON TRUE
  WHERE r.artifact_id = $1
 `.trim()
@@ -256,6 +257,7 @@ SELECT h.event_id, h.model_name, h.version, h.artifact_id,
     SELECT CASE
              WHEN sv_compat.json_valid(h.evidence_json) THEN h.evidence_json::jsonb
            END AS doc
+    OFFSET 0
   ) AS j ON TRUE
  WHERE h.artifact_id = $1
    AND h.model_name = $2

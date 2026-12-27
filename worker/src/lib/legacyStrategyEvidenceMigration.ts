@@ -332,32 +332,31 @@ SELECT decision_id
  FOR UPDATE
 `.trim()
 
+// The cursor and LIMIT sit in the CTE, so the scan walks the (date, symbol, ...) unique index from the cursor and
+// stops after $4 contexts: `context_json` is parsed once per row read. A materialized "eligible" CTE without the
+// cursor would parse the whole table on every call. $1 and $2 are the same cursor date (D1 binds it twice).
 export const LEGACY_STRATEGY_EVIDENCE_CANDIDATES_PG_SQL = `
-WITH eligible AS MATERIALIZED (
-  SELECT d.decision_id, d.date, d.symbol, d.name, d.strategy_id, d.strategy_version,
-         d.strategy_status, d.alpha_bucket, d.matched, d.match_score, d.reason_code,
-         d.context_json, d.evidence_json, d.created_at
+WITH candidate_contexts AS MATERIALIZED (
+  SELECT d.date, d.symbol, ARRAY_AGG(d.decision_id) AS decision_ids
     FROM learning.strategy_decision_log d
    WHERE d.context_id IS NULL
+     AND d.date >= $1
+     AND (d.date, d.symbol) > ($2, $3)
      AND CASE
            WHEN sv_compat.json_valid(d.context_json)
            THEN COALESCE(d.context_json::jsonb ->> 'schema_version', '')
            ELSE ''
          END NOT IN ('strategy-context-historical-matrix-projection-v1', 'strategy-context-pointer-v1')
-),
-candidate_contexts AS (
-  SELECT date, symbol
-    FROM eligible
-   WHERE date > $1 OR (date = $2 AND symbol > $3)
-   GROUP BY date, symbol
-   ORDER BY date ASC, symbol ASC
+   GROUP BY d.date, d.symbol
+   ORDER BY d.date ASC, d.symbol ASC
    LIMIT $4
 )
 SELECT e.decision_id, e.date, e.symbol, e.name, e.strategy_id, e.strategy_version,
        e.strategy_status, e.alpha_bucket, e.matched, e.match_score, e.reason_code,
        e.context_json, e.evidence_json, e.created_at
-  FROM eligible e
-  JOIN candidate_contexts c ON c.date = e.date AND c.symbol = e.symbol
+  FROM candidate_contexts c
+ CROSS JOIN LATERAL unnest(c.decision_ids) AS u(decision_id)
+  JOIN learning.strategy_decision_log e ON e.decision_id = u.decision_id
  ORDER BY e.date ASC, e.symbol ASC, e.strategy_id ASC, e.decision_id ASC
 `.trim()
 

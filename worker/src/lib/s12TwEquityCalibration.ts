@@ -1059,7 +1059,7 @@ SELECT artifact_id, run_id, status, cadence, market_segment, entry_cohort, alpha
  WHERE status = 'approved'
    ${activeClause}
  ORDER BY approved_at DESC NULLS LAST, created_at DESC,
-          market_segment ASC, alpha_bucket ASC NULLS FIRST,
+          superseded_at ASC NULLS FIRST, market_segment ASC, alpha_bucket ASC NULLS FIRST,
           entry_time_bucket ASC NULLS FIRST, legacy_rowid ASC
  LIMIT 500
 `.trim()
@@ -1096,6 +1096,7 @@ SELECT o.id, o.symbol, o.signal_date, o.setup_id, o.trade_date, o.assessment_sta
   LEFT JOIN learning.allocator_ev_daily_lifecycle l ON l.business_date = o.signal_date
   LEFT JOIN LATERAL (
     SELECT CASE WHEN sv_compat.json_valid(o.detail_json) THEN o.detail_json::jsonb END AS dj
+    OFFSET 0
   ) AS d ON TRUE
  WHERE o.trade_date >= $4
    AND o.trade_date <= $5
@@ -1129,6 +1130,7 @@ SELECT o.signal_date,
   LEFT JOIN learning.allocator_ev_daily_lifecycle l ON l.business_date = o.signal_date
   LEFT JOIN LATERAL (
     SELECT CASE WHEN sv_compat.json_valid(o.detail_json) THEN o.detail_json::jsonb END AS dj
+    OFFSET 0
   ) AS d ON TRUE
  WHERE o.trade_date >= $5
    AND o.trade_date <= $6
@@ -1144,6 +1146,7 @@ SELECT COALESCE(MAX(o.id), 0) AS max_id
   FROM learning.s12_replay_trade_outcomes o
   LEFT JOIN LATERAL (
     SELECT CASE WHEN sv_compat.json_valid(o.detail_json) THEN o.detail_json::jsonb END AS dj
+    OFFSET 0
   ) AS d ON TRUE
  WHERE o.trade_date >= $1
    AND o.trade_date <= $2
@@ -1176,6 +1179,7 @@ SELECT o.id, o.symbol, o.signal_date, o.setup_id, o.trade_date, o.assessment_sta
   FROM learning.s12_replay_trade_outcomes o
   LEFT JOIN LATERAL (
     SELECT CASE WHEN sv_compat.json_valid(o.detail_json) THEN o.detail_json::jsonb END AS dj
+    OFFSET 0
   ) AS d ON TRUE
  WHERE o.id > $1
    AND o.id <= $2

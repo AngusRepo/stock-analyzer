@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -177,6 +179,51 @@ class TestP1LearningB6CoverageOffline(unittest.TestCase):
         self.assertEqual(
             locks["strategy_learning_cutover_continuity"]["advisory"],
             "SELECT pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        )
+
+    def test_d1_runtime_sources_match_production(self) -> None:
+        """Changing or adding a run-time D1 condition in production must fail the catalog load."""
+        self.assertEqual(cat.audit_b6_d1_runtime_sources(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in {rel for rel, _, _ in cat.B6_D1_RUNTIME_SOURCES}:
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, root / rel)
+            for rel, old, new in (
+                ("worker/src/lib/postVerifyLabelEvidence.ts", "hard_gate_passed=1`", "hard_gate_passed=0`"),
+                ("worker/src/lib/postVerifyLabelEvidence.ts", "'horizon_days IN (3,5,10) AND outcome_known_date>? AND '", "'horizon_days IN (3,5) AND outcome_known_date>? AND '"),
+                ("worker/src/lib/allocatorEvDailyLifecycle.ts", "AND authority.lease_owner=?\n             AND", "AND"),
+                ("ml-controller/services/verify_service.py", '"AND generated_at >= ?"', '"AND generated_at > ?"'),
+                ("ml-controller/services/dataset_snapshots.py", 'where.append("business_date <= ?")', 'where.append("business_date <= ?")\n        where.append("row_count > 0")'),
+                ("ml-controller/routers/optuna.py", "'-180 days'", "'-90 days'"),
+            ):
+                src = (root / rel).read_text(encoding="utf-8")
+                self.assertIn(old, src)
+                (root / rel).write_text(src.replace(old, new), encoding="utf-8")
+                self.assertNotEqual(cat.audit_b6_d1_runtime_sources(root), [], (rel, old))
+                (root / rel).write_text(src, encoding="utf-8")
+
+    def test_lock_headers_state_the_real_order(self) -> None:
+        """`ops` locks come before `learning` locks, and the champion commit lists every lock its two guards need."""
+        def header_order(rel: str, start: str, end: str, names: tuple[str, ...]) -> None:
+            header = (REPO_ROOT / rel).read_text(encoding="utf-8").split(start, 1)[1].split(end, 1)[0]
+            order = [header.index(name) for name in names]
+            self.assertEqual(order, sorted(order), rel)
+
+        header_order("worker/src/lib/allocatorEvDailyLifecycle.ts", "Card #954", "\nconst ", (
+            "ALLOCATOR_EV_LIFECYCLE_LOCK_TIMEOUT_PG_SQL", "ALLOCATOR_EV_LIFECYCLE_GUARD_AUTHORITY_SHARE_PG_SQL",
+            "ALLOCATOR_EV_LIFECYCLE_LOCK_DATE_PG_SQL", "ALLOCATOR_EV_LIFECYCLE_ROW_LOCK_PG_SQL",
+        ))
+        header_order("worker/src/lib/expectedReturnServingRegistry.ts", "On PG it is ONE transaction", "\nconst ", (
+            "EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL", "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+            "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL", "EXPECTED_RETURN_SERVING_LOCK_JOURNAL_PG_SQL",
+            "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL", "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL",
+            "PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL", "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL",
+            "EXPECTED_RETURN_PREVIOUS_POINTER_PG_SQL", "NAV_JOURNAL_FRONTIER_GUARD_PG_SQL", "buildNavPointerCompareAndSwapGuardPgSql", "7 commit writes",
+        ))
+        self.assertEqual(
+            cat.load_b6_lock_sql()["expected_return_serving"]["active8_bundle_advisory"],
+            "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
         )
 
     def test_sql_write_locks_registry_complete_for_b6(self) -> None:

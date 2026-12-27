@@ -251,11 +251,14 @@ def build_latest_dataset_snapshot_pg_sql(
             f"sv_compat.json_extract(CASE WHEN sv_compat.json_valid(metadata_json) THEN metadata_json ELSE '{{}}' END, ${idx}) IS NOT NULL"
         )
         idx += 1
+    # D1 tie order: an exact date reads idx_dataset_snapshots_kind_date (rowid order); every other shape reads
+    # idx_dataset_snapshots_access_date (primary_store, then rowid).
+    tie = "" if has_business_date else "primary_store ASC, "
     return f"""
 SELECT {_DATASET_SNAPSHOTS_PG_COLUMNS}
   FROM learning.dataset_snapshots
  WHERE {' AND '.join(where)}
- ORDER BY business_date DESC, created_at DESC, primary_store ASC, legacy_rowid ASC
+ ORDER BY business_date DESC, created_at DESC, {tie}legacy_rowid ASC
  LIMIT 1
 """.strip()
 

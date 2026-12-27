@@ -815,12 +815,26 @@ export async function inspectExpectedReturnLifecycleHealth(
 //    `paired_nav_journal.py` (954-ng / PR #935), and `learning_write_outbox.py` (954-b4) when running the
 //    journal frontier CAS guard inside `commitExpectedReturnChampion`.
 //
-// Callers execute inside the PG transaction BEFORE mutating champion pointers/registry/history:
+// 3. `learning:active8_bundle_promotion`: shared with `model_artifact_registry.py` (954 Batch 1 / PR #905),
+//    the writer of `active8_ensemble_pointer_v1`, which `buildNavPointerCompareAndSwapGuardPgSql` reads.
+//
+// The D1 commit is ONE batch: 2 guards + 7 writes. On PG it is ONE transaction, in this order:
 //   1. EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
-//   2. EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL (bound to `input.owner`)
-//   3. EXPECTED_RETURN_SERVING_LOCK_JOURNAL_PG_SQL (per guarded `pair_id` in ascending order)
-//   4. EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL & EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL
-//   5. Guard statements + 7 commit writes
+//   2. EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL
+//   3. EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL, once per name in
+//      `expectedReturnServingOwnerLockKeys(input.owner)` (ascending). A Fusion commit also locks `l4_alpha_ev`:
+//      its guard depends on that champion.
+//   4. EXPECTED_RETURN_SERVING_LOCK_JOURNAL_PG_SQL (per guarded `pair_id` in ascending order)
+//   5. EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL, then
+//      EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL (same text as PR #930
+//      `pairedNavPromotionContext.ts`), then PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL (PR #937)
+//   6. EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL & EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL
+//   7. EXPECTED_RETURN_PREVIOUS_POINTER_PG_SQL (re-read after the locks: it feeds the guard and `rollback_*`)
+//   8. NAV_JOURNAL_FRONTIER_GUARD_PG_SQL (PR #937) + buildNavPointerCompareAndSwapGuardPgSql (PR #930)
+//   9. The 7 commit writes
+//
+// FOR SHARE without the advisory locks of steps 2-3 is not enough: every registry / pointer write also updates
+// one shared `data_domain_control_revisions` row by trigger, so the two commits deadlock.
 
 const EXPECTED_RETURN_PG_NOW_UTC_EXPR =
   "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
@@ -829,6 +843,28 @@ export const EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeo
 
 export const EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+
+export const EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
+
+export function expectedReturnServingOwnerLockKeys(owner: ExpectedReturnOwner): string[] {
+  return [...new Set<string>([owner, 'l4_alpha_ev'])].sort()
+}
+
+export const EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL = `
+SELECT singleton_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   FOR SHARE
+`.trim()
+
+export const EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL = `
+SELECT model_name
+  FROM learning.model_champion_pointers
+ WHERE model_name IN ($1, 'l4_alpha_ev')
+ ORDER BY model_name ASC
+   FOR SHARE
+`.trim()
 
 export const EXPECTED_RETURN_SERVING_LOCK_JOURNAL_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"

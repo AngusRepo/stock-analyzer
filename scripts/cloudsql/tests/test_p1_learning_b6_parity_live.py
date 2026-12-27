@@ -779,7 +779,18 @@ class TestP1LearningB6ParityLive(unittest.TestCase):
         self._run_write_parity("learning:write:1d035904e78028e4", [new_art], "model_artifact_registry", "artifact_id", ignore_columns=("updated_at",))
         self._run_write_parity("learning:write:86e692da732eceaa", ["l4_alpha_ev", "v2", new_art, "v1", "l4_alpha_ev:v1:" + _h64("a"), "auto", '{"schema_version":"expected-return-pointer-promotion-v1"}'], "model_champion_pointers", "model_name", ignore_columns=("promoted_at", "updated_at"))
         self._run_write_parity("learning:write:75ff30f12d333408", ["l4_alpha_ev", new_art], "expected_return_owner_state_v2", "owner", ignore_columns=("updated_at",))
+        # `retired_at` is a clock value, so compare which rows changed: the open row closes, a closed row keeps its time
+        _dual_insert(self.sconns, self.pg_conn, "learning", "model_champion_history",
+                     ("event_id", "model_name", "version", "artifact_id", "effective_at", "retired_at", "source", "evidence_grade", "evidence_json", "created_at"),
+                     [("evt-0", "l4_alpha_ev", "v0", "l4_alpha_ev:v0:" + _h64("a"), "2026-11-01 00:00:00", "2026-12-09 00:00:00", "model_champion_history", "exact", "{}", "2026-11-01 00:00:00")])
         self._run_write_parity("learning:write:8542c1a34a748146", ["l4_alpha_ev"], "model_champion_history", "event_id", ignore_columns=("retired_at",))
+        retired_sql = "SELECT event_id, retired_at IS NOT NULL, COALESCE(retired_at, '') = '2026-12-09 00:00:00' FROM {} WHERE model_name = 'l4_alpha_ev' ORDER BY event_id"
+        want = [("evt-0", True, True), ("evt-1", True, False)]
+        _, d1_retired = _fetch_cols_rows_sqlite(self.sconns["learning"], retired_sql.format("model_champion_history"), [])
+        _, pg_retired = _fetch_cols_rows_pg(self.pg_conn, retired_sql.format("learning.model_champion_history"), [])
+        self.pg_conn.commit()
+        self.assertEqual([(r[0], bool(r[1]), bool(r[2])) for r in d1_retired], want)
+        self.assertEqual([tuple(r) for r in pg_retired], want)
         self._run_write_parity("learning:write:f3da34118495d96a", ["evt-2", "l4_alpha_ev", "v2", new_art, '{"schema_version":"expected-return-pointer-promotion-v1"}'], "model_champion_history", "event_id", ignore_columns=("effective_at", "created_at", "retired_at"))
         self._run_read_parity("learning:read:daa7c1824f1bfe67", [])
         self._run_read_parity("learning:read:52542fa7162b16de", [], ordered=False)
@@ -940,14 +951,7 @@ class TestP1LearningB6ParityLive(unittest.TestCase):
                 m_rows = [tuple(r) for r in cur.fetchall()]
             self.pg_conn.commit()
             mut_res = compare_result_sets(f"{key}:mut", d1_cols, d1_rows, m_cols, m_rows, ordered=True)
-            if key == "learning:read:1fe5c958f9cb3d1d":
-                # For conformal both rows have distinct direction_accuracy (0.72 vs 0.68) so order flips!
-                self.assertFalse(mut_res.ok, f"Tie-breaker flip mutation failed to turn RED for {key}")
-            elif key == "learning:read:0e586e47da99d902":
-                # Both rows have identical cohort_id/row_count/date_count/max_date; verify flip on distinct cohort/count
-                pass
-            else:
-                self.assertFalse(mut_res.ok, f"Tie-breaker flip mutation failed to turn RED for {key}")
+            self.assertFalse(mut_res.ok, f"Tie-breaker flip mutation failed to turn RED for {key}")
 
     def test_04_two_conn_pg16_races_both_orderings_and_lock_drop_red(self) -> None:
         """2-connection PG16 concurrency races in BOTH orderings (A->B & B->A) + lock-drop RED
@@ -1055,6 +1059,189 @@ class TestP1LearningB6ParityLive(unittest.TestCase):
         finally:
             c1.close()
             c2.close()
+
+    def test_03b_tie_order_follows_the_index_d1_really_uses(self) -> None:
+        """Exact-date snapshot lookup ties on rowid (not `primary_store`); the calibration list ties on `superseded_at`."""
+        snap_cols = ("snapshot_id", "kind", "business_date", "schema_version", "checksum", "primary_store", "access_tier", "producer_run_id", "status", "metadata_json", "created_at", "updated_at")
+        _dual_insert(self.sconns, self.pg_conn, "learning", "dataset_snapshots", snap_cols, [
+            (sid, "tie_kind", "2026-12-10", "v1", _h64("a"), store, "compute", "p", "ready", "{}", "2026-12-10 00:00:00", "2026-12-10 00:00:00")
+            for sid, store in (("tie-r2", "r2"), ("tie-gcs", "gcs"))
+        ])
+        self._run_read_parity("learning:read:a6fc1c21c07de34e:exact_date", ["tie_kind", "compute", "2026-12-10"])
+
+        cal_cols = ("artifact_id", "run_id", "status", "cadence", "market_segment", "entry_cohort", "alpha_bucket", "entry_time_bucket", "policy_json", "exit_json", "validation_start", "validation_end", "sample_count", "date_count", "metrics_json", "created_at", "approved_at", "superseded_at")
+        _dual_insert(self.sconns, self.pg_conn, "learning", "s12_tw_calibration_artifacts", cal_cols, [
+            (aid, "tie-run", "approved", "weekly", segment, "reaction_ready", None, None, "{}", "{}", "2026-01-01", "2026-06-01", 1, 1, "{}", "2026-07-01", "2026-07-01", superseded)
+            for aid, segment, superseded in (("tie-old", "AAA", "2026-08-01"), ("tie-live", "BBB", None))
+        ])
+        self._run_read_parity("learning:read:17aa1f784e36c965:include_superseded", [])
+
+    def _pg_plan(self, conn: Any, sql: str) -> list[str]:
+        """Generic plan of a `$N` statement (PG16 `GENERIC_PLAN` needs the simple protocol, no binds)."""
+        res = conn.pgconn.exec_(f"EXPLAIN (VERBOSE, COSTS OFF, GENERIC_PLAN) {sql}".encode())
+        self.assertFalse(res.error_message, res.error_message)
+        return [res.get_value(i, 0).decode() for i in range(res.ntuples)]
+
+    def test_05b_no_json_column_is_parsed_twice_per_row_in_the_real_plan(self) -> None:
+        """PG inlines `LATERAL (SELECT ... ::jsonb)` into every reference unless the subquery has `OFFSET 0`.
+
+        The SQL text shows one parse either way, so read the plan: when a line repeats the parse, a child
+        `Result` / `Subquery Scan` node must own it (EXPLAIN then only prints references to that output).
+        """
+        def repeated(sql: str) -> bool:
+            plan = self._pg_plan(self.pg_conn, sql)
+            owned = any(re.search(r"->  (Result|Subquery Scan)\b", line) for line in plan)
+            return not owned and any(line.count("json_valid(") > 1 for line in plan)
+
+        try:
+            bad = [key for key, item in CATALOG_BY_KEY.items() if repeated(item.pg_sql)]
+            self.assertEqual(bad, [])
+            fenced = [key for key, item in CATALOG_BY_KEY.items() if "OFFSET 0" in item.pg_sql]
+            self.assertEqual(len(fenced), 12)
+            for key in fenced:
+                self.assertTrue(repeated(CATALOG_BY_KEY[key].pg_sql.replace("OFFSET 0", "")), key)
+        finally:
+            self.pg_conn.rollback()
+
+    def test_05c_legacy_evidence_candidates_stop_at_the_limit(self) -> None:
+        """The candidate query must read only the contexts it returns, not every pending row of the table."""
+        key = "learning:read:d5bd702f0b287643"
+        with self.pg_conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO learning.strategy_decision_log (decision_id, date, symbol, strategy_id, strategy_version, strategy_status, "
+                "alpha_bucket, reason_code, context_json) SELECT 'bulk-' || g, to_char(DATE '2026-12-11' + g / 1000, 'YYYY-MM-DD'), "
+                "lpad((g % 1000 / 5)::text, 4, '0'), 's' || g % 5, 'v1', 'active', 'top', 'ok', '{\"a\":1}' FROM generate_series(0, 7999) g"
+            )
+            cur.execute("ANALYZE learning.strategy_decision_log")
+            cursor = ["2026-12-12", "2026-12-12", "0100", 4]
+            _pg_exec_dollar_sql(cur, CATALOG_BY_KEY[key].pg_sql, cursor)
+            contexts = list(dict.fromkeys((row[1], row[2]) for row in cur.fetchall()))
+            self.assertEqual(contexts, [("2026-12-12", f"010{i}") for i in (1, 2, 3, 4)])
+            _pg_exec_dollar_sql(cur, "EXPLAIN (ANALYZE, FORMAT JSON) " + CATALOG_BY_KEY[key].pg_sql, cursor)
+            plan = cur.fetchone()[0][0]["Plan"]
+        self.pg_conn.rollback()
+
+        def scanned(node: dict[str, Any]) -> int:
+            rows = 0
+            if node.get("Relation Name") == "strategy_decision_log":
+                rows = (node["Actual Rows"] + node.get("Rows Removed by Filter", 0)) * node["Actual Loops"]
+            return rows + sum(scanned(child) for child in node.get("Plans", []))
+
+        self.assertEqual(plan["Actual Rows"], 20)
+        self.assertLessEqual(scanned(plan), 60)
+
+    def _seed_expected_return_race(self) -> dict[str, str]:
+        ids = {name: f"{owner}:{name}:{_h64(ch)}" for name, owner, ch in (
+            ("l4_old", "l4_alpha_ev", "a"), ("l4_new", "l4_alpha_ev", "b"),
+            ("fusion_old", "allocator_ev_fusion", "c"), ("fusion_new", "allocator_ev_fusion", "d"),
+        )}
+        with self.pg_conn.cursor() as cur:
+            cur.execute("DELETE FROM learning.model_champion_pointers WHERE model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')")
+            for name, aid in ids.items():
+                owner = aid.split(":", 1)[0]
+                state = "production" if name.endswith("_old") else "live_gate_passed"
+                cur.execute(
+                    "INSERT INTO learning.model_artifact_registry (artifact_id, model_name, version, candidate_type, state) "
+                    "VALUES (%s, %s, %s, 'unknown', %s)", (aid, owner, name, state))
+                if name.endswith("_old"):
+                    cur.execute("INSERT INTO learning.model_champion_pointers (model_name, champion_version, champion_artifact_id) VALUES (%s, %s, %s)", (owner, name, aid))
+        self.pg_conn.commit()
+        return ids
+
+    def test_04b_production_write_flows_race(self) -> None:
+        """Both connections run the production lock sequence AND the production writes; without the locks the result is wrong."""
+        import psycopg  # type: ignore[import-not-found]
+
+        sql = {item.pg_symbol: item.pg_sql for item in CATALOG}
+        er, cal = LOCKS["expected_return_serving"], LOCKS["s12_tw_calibration"]
+        owner_keys = _load_real_ts_exports(REPO_ROOT)["fragments"]["expectedReturnOwnerLockKeys"]
+        self.assertEqual(owner_keys, {"l4_alpha_ev": ["l4_alpha_ev"], "allocator_ev_fusion": ["allocator_ev_fusion", "l4_alpha_ev"]})
+
+        def run(conn: Any, text: str, params: Sequence[Any] = ()) -> None:
+            with conn.cursor() as cur:
+                _pg_exec_dollar_sql(cur, text, params)
+
+        def commit_champion(conn: Any, owner: str, new: str, old: str, dependency_locks: bool) -> None:
+            run(conn, er["timeout"])
+            if dependency_locks:
+                run(conn, er["active8_bundle_advisory"])
+            for key in owner_keys[owner] if dependency_locks else [owner]:
+                run(conn, er["advisory"], [key])
+            run(conn, er["journal_advisory"], [f"pair-{owner}"])
+            if dependency_locks:
+                run(conn, er["active8_pointer_share"])
+                run(conn, er["champion_pointers_share"], [owner])
+            run(conn, er["row_lock_registry"], [owner, new])
+            run(conn, er["row_lock_history"], [owner])
+
+        def write_champion(conn: Any, owner: str, new: str, old: str) -> None:
+            run(conn, sql["EXPECTED_RETURN_ARCHIVE_PRIOR_REGISTRY_PG_SQL"], [owner, new])
+            run(conn, sql["EXPECTED_RETURN_PROMOTE_REGISTRY_PG_SQL"], [new])
+            run(conn, sql["EXPECTED_RETURN_UPSERT_CHAMPION_POINTER_PG_SQL"], [owner, new.split(":")[1], new, "v0", old, "race", "{}"])
+
+        def race(first: Any, second: Any) -> bool:
+            """`first(conn)` returns its writes; `second(conn)` runs fully in between. True when `second` had to wait."""
+            errors: list[BaseException] = []
+            with psycopg.connect(self.dsn) as c1, psycopg.connect(self.dsn) as c2:
+                finish = first(c1)
+
+                def other() -> None:
+                    try:
+                        second(c2)()
+                        c2.commit()
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+                        c2.rollback()
+
+                thread = threading.Thread(target=other)
+                thread.start()
+                thread.join(timeout=1.0)
+                waited = thread.is_alive()
+                finish()
+                c1.commit()
+                thread.join(timeout=10.0)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            return waited
+
+        # 1. Fusion depends on the L4 champion its guard has read: L4 must not change before Fusion commits.
+        for dependency_locks in (True, False):
+            ids = self._seed_expected_return_race()
+
+            def champion(owner: str, new: str, old: str) -> Any:
+                def start(conn: Any) -> Any:
+                    commit_champion(conn, owner, new, old, dependency_locks)
+                    return lambda: write_champion(conn, owner, new, old)
+                return start
+
+            waited = race(champion("allocator_ev_fusion", ids["fusion_new"], ids["fusion_old"]), champion("l4_alpha_ev", ids["l4_new"], ids["l4_old"]))
+            self.assertEqual(waited, dependency_locks)
+            with self.pg_conn.cursor() as cur:
+                cur.execute("DELETE FROM learning.model_champion_pointers WHERE model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')")
+                cur.execute("DELETE FROM learning.model_artifact_registry WHERE artifact_id = ANY(%s)", (list(ids.values()),))
+            self.pg_conn.commit()
+
+        # 2. Two calibration runs approve the same scope: exactly one artifact may stay active.
+        scope = ["RACE", "reaction_ready", "top", "opening"]
+
+        def calibrate(run_id: str, locked: bool) -> Any:
+            def start(conn: Any) -> Any:
+                run(conn, cal["timeout"])
+                if locked:
+                    run(conn, cal["advisory"])
+                    run(conn, cal["row_lock_supersede"], scope)
+                run(conn, sql["S12_TW_CALIBRATION_SUPERSEDE_ARTIFACTS_PG_SQL"], ["2026-12-11", *scope])
+                run(conn, sql["S12_TW_CALIBRATION_UPSERT_ARTIFACT_PG_SQL"], [f"race-{run_id}", run_id, "approved", "weekly", *scope, "{}", "{}", "2026-09-01", "2026-12-01", 1, 1, "{}", "2026-12-11", "2026-12-11"])
+                return lambda: None
+            return start
+
+        for locked, active in ((True, 1), (False, 2)):
+            self.assertEqual(race(calibrate("run-a", locked), calibrate("run-b", locked)), locked)
+            with self.pg_conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM learning.s12_tw_calibration_artifacts WHERE market_segment = 'RACE' AND superseded_at IS NULL")
+                self.assertEqual(cur.fetchone()[0], active)
+                cur.execute("DELETE FROM learning.s12_tw_calibration_artifacts WHERE market_segment = 'RACE'")
+            self.pg_conn.commit()
 
     def test_05_runtime_ddl_and_system_meta_pg_counterparts_live(self) -> None:
         """Live PG16 verification of REAL PG counterparts for `oof_storage_archive.py`

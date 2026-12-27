@@ -96,7 +96,10 @@
         "SET LOCAL lock_timeout = '5s'",
         "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
         "EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL"
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #905 model_artifact_registry.py/opbNavPublication.ts/opbNavRetirement.ts and PR #930 expected_return_candidate_forward_evaluator.py): atomic expected-return champion commit upserts expected_return_artifact_payloads under learning:model_champion_pointer:<model_name>."
     },
@@ -109,7 +112,10 @@
         "SET LOCAL lock_timeout = '5s'",
         "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
         "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL"
+        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Cross-batch shared lock on model_artifact_registry demotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock in ascending artifact_id order."
     },
@@ -122,7 +128,10 @@
         "SET LOCAL lock_timeout = '5s'",
         "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
         "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL"
+        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Cross-batch shared lock on model_artifact_registry promotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
     },
@@ -134,7 +143,10 @@
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
         "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL"
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Cross-batch shared lock on model_champion_pointers upsert: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name>."
     },
@@ -146,7 +158,10 @@
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
         "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL"
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Atomic expected_return_owner_state_v2 upsert paired with model_champion_pointers under learning:model_champion_pointer:<model_name>."
     },
@@ -159,7 +174,10 @@
         "SET LOCAL lock_timeout = '5s'",
         "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
         "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL"
+        "EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Cross-batch shared lock retiring open model_champion_history rows: serialized with PR #905 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
     },
@@ -171,7 +189,10 @@
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
         "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL"
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Cross-batch shared lock appending exact model_champion_history event: serialized with PR #905 via learning:model_champion_pointer:<model_name>."
     },

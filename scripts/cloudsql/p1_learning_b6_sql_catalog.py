@@ -333,6 +333,10 @@ const out = {
     registryStates: mr.REGISTRY_STATES,
     replayProjectedColumns: rs12p.REPLAY_PROJECTED_COLUMNS,
     selectionTable: mr.SELECTION_TABLE,
+    expectedReturnOwnerLockKeys: {
+      l4_alpha_ev: ersr.expectedReturnServingOwnerLockKeys('l4_alpha_ev'),
+      allocator_ev_fusion: ersr.expectedReturnServingOwnerLockKeys('allocator_ev_fusion'),
+    },
   },
   sql: {
     // allocatorEvDailyLifecycle.ts
@@ -500,7 +504,10 @@ const out = {
     expected_return_serving: {
       timeout: ersr.EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL,
       advisory: ersr.EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL,
+      active8_bundle_advisory: ersr.EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL,
       journal_advisory: ersr.EXPECTED_RETURN_SERVING_LOCK_JOURNAL_PG_SQL,
+      active8_pointer_share: ersr.EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL,
+      champion_pointers_share: ersr.EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL,
       row_lock_registry: ersr.EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL,
       row_lock_history: ersr.EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL,
     },
@@ -573,8 +580,102 @@ def _oof_d1_cost_expr(cols: tuple[str, ...]) -> str:
     )
 
 
+# D1 fragments that production assembles at run time (`where.append`, `${options.where}`, ...). The catalog has to
+# spell them out, so every occurrence in the D1 part of the source is compared on every load: changing, adding or
+# removing one fails the load instead of testing an outdated D1 sentence. When it fails, update the matching
+# `d1_replacements` below first, then this table.
+B6_D1_RUNTIME_SOURCES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("ml-controller/routers/optuna.py", "\\bwhere(?:\\.append\\(| = )(.*)", (
+        "[\"sample_eligible = 1\", \"trade_pnl_r IS NOT NULL\"]",
+        "f\"trade_date >= '{start_date}'\" if start_date else \"trade_date >= date('now', '-180 days')\")",
+        "f\"trade_date <= '{end_date}'\")",
+    )),
+    ("ml-controller/routers/optuna.py", "\\blimit_clause = (.*)", (
+        "\"\"",
+        "\"WHERE rn <= ?\"",
+    )),
+    ("ml-controller/services/dataset_snapshots.py", "\\bwhere(?:\\.append\\(| = )(.*)", (
+        "[\"kind = ?\", \"access_tier = ?\", \"status = 'ready'\"]",
+        "\"business_date = ?\")",
+        "\"business_date <= ?\")",
+        "\"(market_segment = ? OR market_segment IS NULL)\")",
+        "'datetime(created_at) < datetime(?)')",
+        "\"json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, ?) IS NOT NULL\")",
+    )),
+    ("ml-controller/services/oof_storage_archive.py", "\\bcost=(.*)", (
+        "'+'.join(f'(length(CAST(json_quote({name}) AS BLOB))+{len(name.encode())+4})' for name in names)",
+    )),
+    ("ml-controller/services/paired_nav_opb_candidate.py", "\\bwhere = (.*)", (
+        "\"model_name='opb_arm_prior' AND state NOT IN ('archived','rejected')\"",
+    )),
+    ("ml-controller/services/verify_service.py", "(?s)\\bcursor_sql = (\"\"\".*?\"\"\"|\"\")", (
+        "\"\"",
+        "\"\"\" AND ( p.prediction_date > ? OR (p.prediction_date = ? AND COALESCE(p.generated_at, '') > ?) OR (p.prediction_date = ? AND COALESCE(p.generated_at, '') = ? AND p.id > ?) ) \"\"\"",
+    )),
+    ("ml-controller/services/verify_service.py", "(?s)\\bwhere_base = (\\(.*?\\n +\\)|\"[^\"\\n]*\")", (
+        "( \"stock_id=? AND model_name=? AND direction_correct IN (0,1) \" \"AND generated_at >= ?\" )",
+        "\"stock_id=? AND model_name=? AND direction_correct IN (0,1)\"",
+        "( \"stock_id=? AND model_name=? AND trade_pnl_pct IS NOT NULL \" \"AND generated_at >= ?\" )",
+        "( \"stock_id=? AND model_name=? AND trade_pnl_pct IS NOT NULL\" )",
+    )),
+    ("worker/src/lib/allocatorEvDailyLifecycle.ts", "(?s)const authoritySql = (.*?)\\n  const ", (
+        "authority && !splitAuthorityDb ? `EXISTS ( SELECT 1 FROM pipeline_stage_runs authority WHERE authority.business_date=? AND authority.stage=? AND authority.canonical_run_id=? AND (? IS NULL OR ( authority.status='running' AND authority.lease_owner=? AND authority.lease_expires_at >= CURRENT_TIMESTAMP )) )` : '1=1'",
+    )),
+    ("worker/src/lib/postVerifyLabelEvidence.ts", "(?s)const (?:LABEL_COLUMNS|PAGE_SIZE|RUN_SCOPE) = (.*?)\\n(?=const|function)", (
+        "4096",
+        "['stock_id','price_date','entry_date','entry_raw_open','entry_adjustment_factor', 'exit_date','exit_raw_close','exit_adjustment_factor','outcome_known_date','source','projection_version','materialized_at']",
+        "'run_id=? AND start_date=? AND end_date=? AND outcome_as_of_date=?'",
+    )),
+    ("worker/src/lib/postVerifyLabelEvidence.ts", "const seek = (.*)", (
+        "cursor ? `${options.keys[0]}>=? AND (${options.keys.join(',')}) > (${options.keys.map(()=>'?').join(',')}) AND ` : ''",
+    )),
+    ("worker/src/lib/postVerifyLabelEvidence.ts", "\\bwhere: ?([`'\\\"$].*?),\\s*(?:binds|$)", (
+        "'horizon_days=? AND outcome_known_date>? AND outcome_known_date<=? AND price_date=?'",
+        "'horizon_days=? AND price_date=?'",
+        "'signal_date=? AND +horizon_days=?'",
+        "'signal_date=?'",
+        "'price_date=?'",
+        "`${options.where} AND ${key.where}`",
+        "'signal_date>=? AND signal_date<=? AND source=? AND projection_version=? AND exit_date<=?'",
+        "'signal_date>=? AND signal_date<=? AND source=? AND projection_version=?'",
+        "`price_date>=? AND price_date<=? AND source=? AND projection_version=? AND ${v===2&&!rejection?'outcome_known_date':'exit_date'}<=?`",
+        "''",
+        "'horizon_days IN (3,5,10) AND '",
+        "'horizon_days IN (3,5,10) AND outcome_known_date>? AND '",
+        "\"logical_run_key LIKE 'screener:%:TW:production:market_screener' AND substr(logical_run_key,10,10)>=? AND substr(logical_run_key,10,10)<=?\"",
+        "'price_date>=? AND price_date<=? AND projection_version=?'",
+        "'signal_date>=? AND signal_date<=? AND outcome_known_date<=? AND label_schema_version=?'",
+    )),
+    ("worker/src/lib/postVerifyLabelEvidence.ts", "(?s)const (?:groupBy|indexed|referenceWhere|mature) ?= ?(.*?)\\n +(?=const|tables)", (
+        "v===1?['price_date']:['price_date','horizon_days']",
+        "v===1?{where:'',binds:[] as unknown[]}:rejection?{where:'horizon_days IN (3,5,10) AND ',binds:[]} :{where:'horizon_days IN (3,5,10) AND outcome_known_date>? AND ',binds:[startDate]}",
+        "referenceScope('')",
+        "`l.outcome_known_date<=? AND l.entry_raw_open>0 AND l.entry_adjustment_factor>0 AND l.exit_raw_close>0 AND l.exit_adjustment_factor>0`",
+    )),
+    ("worker/src/lib/postVerifyLabelEvidence.ts", "(?s)const referenceScope=(.*?)\\n +const", (
+        "(alias:string)=>`${alias}signal_date>=? AND ${alias}signal_date<=? AND ${alias}hard_gate_passed=1` +` AND ${alias}feature_contract_version IN (${versions.map(()=>'?').join(',')})`",
+    )),
+    ("worker/src/lib/retentionS12ReplayReader.ts", "(?s)const cte = (.*?)\\n  const ", (
+        "`WITH retained_replay AS (SELECT ${COLUMNS.map(c => `json_extract(j.value,'$.${c}') AS ${c}`).join(',')} FROM json_each(?) j) `",
+    )),
+)
+
+
+def audit_b6_d1_runtime_sources(repo_root: Path = REPO_ROOT) -> list[str]:
+    errs: list[str] = []
+    for rel, pattern, expected in B6_D1_RUNTIME_SOURCES:
+        d1_part = (repo_root / rel).read_text(encoding="utf-8-sig").split("Card #954", 1)[0]
+        found = tuple(re.sub(r"\s+", " ", hit).strip() for hit in re.findall(pattern, d1_part))
+        if found != expected:
+            errs.append(f"{rel}: source={list(found)} catalog={list(expected)}")
+    return errs
+
+
 def load_all_b6_dual_sql(repo_root: Path = REPO_ROOT) -> list[B6DualSql]:
     """Load ALL 146 pending inventory statements for Batch `954-b6`."""
+    source_errs = audit_b6_d1_runtime_sources(repo_root)
+    if source_errs:
+        raise RuntimeError(f"D1 run-time SQL changed in production source: {source_errs}")
     tables_by_domain, domains_by_table = inv.load_all_domain_tables(repo_root)
     inv_by_file: dict[str, dict[str, dict[str, Any]]] = {}
     for rel in B6_ALL_FILES:

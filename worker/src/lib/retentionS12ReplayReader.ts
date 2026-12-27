@@ -186,6 +186,7 @@ SELECT a.artifact_id, a.domain, a.r2_key, a.checksum, a.row_count, a.byte_size,
     SELECT CASE
              WHEN sv_compat.json_valid(a.metadata_json) THEN a.metadata_json::jsonb
            END AS doc
+    OFFSET 0
   ) AS m ON TRUE
  WHERE a.domain = $1
    AND a.schema_version = $2
@@ -249,6 +250,7 @@ SELECT MAX(i.completed_at) AS release_verified_at
     SELECT CASE
              WHEN sv_compat.json_valid(i.evidence_json) THEN i.evidence_json::jsonb
            END AS doc
+    OFFSET 0
   ) AS e ON TRUE
  WHERE i.status = 'success'
    AND i.deleted_rows = $1

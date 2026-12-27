@@ -297,6 +297,7 @@ SELECT r.candidate_type, r.artifact_id, r.model_name, r.version, r.state,
     SELECT CASE
              WHEN sv_compat.json_valid(r.offline_evidence_json) THEN r.offline_evidence_json::jsonb
            END AS doc
+    OFFSET 0
   ) AS e ON TRUE
  WHERE r.training_run_id IN (${placeholders})
 `.trim()

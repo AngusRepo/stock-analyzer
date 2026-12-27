@@ -1496,8 +1496,9 @@ async function queuePostPipelineRecovery(
 // self-table (`learning.allocator_ev_daily_lifecycle`) EXISTS-guarded upsert with `RETURNING`.
 // Under PG READ COMMITTED, callers execute inside the transaction BEFORE the upsert:
 //   1. ALLOCATOR_EV_LIFECYCLE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
-//   2. ALLOCATOR_EV_LIFECYCLE_LOCK_DATE_PG_SQL (`learning:allocator_ev_daily_lifecycle:<business_date>`)
-//   3. ALLOCATOR_EV_LIFECYCLE_GUARD_AUTHORITY_SHARE_PG_SQL (when stageAuthority is checked on PG)
+//   2. ALLOCATOR_EV_LIFECYCLE_GUARD_AUTHORITY_SHARE_PG_SQL (when stageAuthority is checked on PG; the `ops`
+//      row comes before every `learning` lock: SPEC lock order ops -> paper -> learning)
+//   3. ALLOCATOR_EV_LIFECYCLE_LOCK_DATE_PG_SQL (`learning:allocator_ev_daily_lifecycle:<business_date>`)
 //   4. ALLOCATOR_EV_LIFECYCLE_ROW_LOCK_PG_SQL (`FOR UPDATE` on existing lifecycle row)
 //   5. buildAllocatorEvLifecycleRecordPgSql(...)
 

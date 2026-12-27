@@ -405,6 +405,41 @@ def load_custom_secondary_variants(repo_root):
                 f"Expected ghost_registry_entry_not_in_production error, got: {fidelity_errors}",
             )
 
+    def _fidelity_after(self, rel_file: str, old: str, new: str) -> list[str]:
+        res = reg.build_registry(REPO_ROOT)
+        source = (REPO_ROOT / rel_file).read_text(encoding="utf-8")
+        self.assertEqual(source.count(old), 1)
+        with tempfile.TemporaryDirectory(prefix="sv_w2_fid_") as tmp_s:
+            target = Path(tmp_s) / rel_file
+            target.parent.mkdir(parents=True)
+            target.write_text(source.replace(old, new), encoding="utf-8")
+            return reg.verify_production_fidelity(Path(tmp_s), reg.RegistryBuildResult(
+                static_entries=[e for e in res.static_entries if e["source_files"] == [rel_file]],
+                template_entries=[e for e in res.template_entries if e["source_files"] == [rel_file]],
+                optional_where_templates=[], loaded_catalogs=[], exempt_keys={}, raw_pairs=[],
+            ))
+
+    def test_cr_r1_drift_in_appended_sql_or_dynamic_list_turns_red(self) -> None:
+        """`sql += ' WHERE ...'` tails and text around `{marks}` are part of the statement."""
+        ledger = "ml-controller/services/research_trial_ledger.py"
+        self.assertEqual(self._fidelity_after(ledger, "' WHERE run_key=?'", "' WHERE run_key=?'"), [])
+        for old, new in (
+            ("' WHERE run_key=?'", "' WHERE logical_id=?'"),
+            ("' ORDER BY receipt_id LIMIT ?'", "' ORDER BY recorded_at LIMIT ?'"),
+        ):
+            errors = self._fidelity_after(ledger, old, new)
+            self.assertTrue(any(e.startswith("ghost_registry_entry_not_in_production:research:") for e in errors), errors)
+
+    def test_cr_r1_one_item_sample_of_a_runtime_list_is_rejected(self) -> None:
+        norms = [reg.canonicalize_d1_sql("SELECT id FROM t WHERE run_id = ? AND id IN ({marks})")]
+        self.assertEqual(reg._match_prod_literal(norms, [], "SELECT id FROM t WHERE run_id = ? AND id IN (?)"), "placeholders")
+        self.assertIsNone(reg._match_prod_literal(norms, [], "SELECT id FROM t WHERE run_id = ? AND id IN (SELECT x FROM y)"))
+        prefix = ["SELECT id, status FROM some_table"]
+        self.assertIsNone(reg._match_prod_literal(prefix, ["WHERE a = ?"], "SELECT id, status FROM some_table WHERE b = ?"))
+        self.assertEqual(reg._match_prod_literal(prefix, ["WHERE a = ?"], "SELECT id, status FROM some_table WHERE a = ?"), "composed")
+        self.assertTrue(reg.has_numbered_placeholders("SELECT ?1, ?1"))
+        self.assertFalse(reg.has_numbered_placeholders("SELECT '?1', ?"))
+
     def test_split_by_domain_codegen_and_auto_threshold(self) -> None:
         res = reg.build_registry(REPO_ROOT)
         with tempfile.TemporaryDirectory(prefix="sv_w2_split_") as tmp_s:

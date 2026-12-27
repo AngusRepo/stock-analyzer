@@ -181,6 +181,14 @@ def _split_outside_quotes(sql: str) -> list[tuple[bool, str]]:
     return segs
 
 
+_NUMBERED_PLACEHOLDER_RE = re.compile(r"\?\d")
+
+
+def has_numbered_placeholders(sql: str) -> bool:
+    """`?1` may repeat, so counting `?` gives the wrong parameter count."""
+    return any(not is_q and _NUMBERED_PLACEHOLDER_RE.search(seg) for is_q, seg in _split_outside_quotes(sql))
+
+
 def count_d1_placeholders(sql: str) -> int:
     return sum(seg.count("?") for is_q, seg in _split_outside_quotes(sql) if not is_q)
 
@@ -924,6 +932,10 @@ def build_registry(
                 template_by_key[tkey] = entry
             continue
 
+        if has_numbered_placeholders(canonical_d1):
+            errors.append(f"numbered_placeholder_unsupported:{pair.statement_id}")
+            continue
+
         # Static entry
         try:
             param_map = _validate_param_map(pair, canonical_d1, canonical_pg)
@@ -1104,23 +1116,70 @@ def _extract_file_production_sql_norms(repo_root: Path, rel_path: str) -> list[s
     return norms
 
 
-def _prod_literal_matches_entry(prod_norms: list[str], target_canon: str) -> bool:
-    if target_canon in prod_norms:
-        return True
-    # Match parameterized production templates (`{table}`, `{placeholders}`, `${...}`, `{EXPR}`)
-    for p in prod_norms:
-        if inv.ANY_DYNAMIC_MARKER_RE.search(p):
-            escaped = re.escape(p)
-            pat_str = re.sub(r"\\\{[^}]+\\\}|\\\$\{[^}]+\\\}", r".+?", escaped)
-            try:
-                if re.fullmatch(pat_str, target_canon, re.IGNORECASE):
-                    return True
-            except re.error:
-                pass
-        # Multi-statement assembled SQL prefix (e.g. `sql = 'SELECT ...'; sql += ' WHERE ...'`)
-        if len(p) >= 24 and target_canon.startswith(p):
+_PROD_MARKER_RE = re.compile(r"\$\{[^}]+\}|\{[A-Za-z_][^}]*\}")
+# What one `{...}` / `${...}` may stand for: an identifier, or a run of `?` / `(?, ?)` placeholders.
+_MARKER_IDENT_RE = re.compile(r'"?[A-Za-z_][A-Za-z0-9_.]*"?')
+_MARKER_PLACEHOLDERS_RE = re.compile(r"\??(?:\s*,\s*\?)*|\(\s*\?(?:\s*,\s*\?)*\s*\)(?:\s*,\s*\(\s*\?(?:\s*,\s*\?)*\s*\))*")
+
+
+def _extract_file_string_fragments(repo_root: Path, rel_path: str) -> list[str]:
+    """Every string literal of a production file (canonicalized), longest first: the only text it can append."""
+    text = (repo_root / rel_path).read_text(encoding="utf-8-sig")
+    raw: list[str] = []
+    if rel_path.endswith(".py"):
+        for node in ast.walk(ast.parse(text, filename=rel_path)):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                raw.append(node.value)
+            elif isinstance(node, ast.JoinedStr):
+                raw.append("".join(v.value if isinstance(v, ast.Constant) else "{EXPR}" for v in node.values))
+    else:
+        for m in re.finditer(r"'((?:[^'\\\n]|\\.)*)'|\"((?:[^\"\\\n]|\\.)*)\"|`((?:[^`\\]|\\.)*)`", text):
+            raw.append(next(g for g in m.groups() if g is not None))
+    out = {canonicalize_d1_sql(r) for r in raw}
+    return sorted((f for f in out if len(f) >= 3), key=len, reverse=True)
+
+
+def _template_regex(literal: str) -> str:
+    return "(.+?)".join(re.escape(part) for part in _PROD_MARKER_RE.split(literal))
+
+
+def _built_from_fragments(text: str, fragments: list[str]) -> bool:
+    """True when `text` is a sequence of string literals of the same production file."""
+    todo, seen = [text.strip()], set()
+    while todo:
+        rest = todo.pop()
+        if not rest:
             return True
+        if rest in seen:
+            continue
+        seen.add(rest)
+        for frag in fragments:
+            if _PROD_MARKER_RE.search(frag):
+                m = re.match(_template_regex(frag) + r"(?=\s|$)", rest)
+                if m and all(_MARKER_IDENT_RE.fullmatch(g) or _MARKER_PLACEHOLDERS_RE.fullmatch(g) for g in m.groups()):
+                    todo.append(rest[m.end():].strip())
+            elif rest.startswith(frag) and (len(rest) == len(frag) or rest[len(frag)] == " "):
+                todo.append(rest[len(frag):].strip())
     return False
+
+
+def _match_prod_literal(prod_norms: list[str], fragments: list[str], target_canon: str) -> str | None:
+    """How production spells `target_canon`: "exact", "placeholders" (a runtime `?` list), "composed", or None."""
+    if target_canon in prod_norms:
+        return "exact"
+    for p in prod_norms:
+        has_marker = bool(_PROD_MARKER_RE.search(p))
+        if not has_marker and not (len(p) >= 24 and target_canon.startswith(p)):
+            continue
+        m = re.fullmatch(_template_regex(p) + (r"((?:\s.*)?)" if len(p) >= 24 else "()"), target_canon, re.IGNORECASE)
+        if m is None:
+            continue
+        *markers, tail = m.groups()
+        placeholders = [g for g in markers if _MARKER_PLACEHOLDERS_RE.fullmatch(g)]
+        others = [g for g in markers if g not in placeholders and not _MARKER_IDENT_RE.fullmatch(g)]
+        if all(_built_from_fragments(text, fragments) for text in [*others, tail]):
+            return "placeholders" if placeholders else "composed"
+    return None
 
 
 def verify_production_fidelity(
@@ -1129,12 +1188,15 @@ def verify_production_fidelity(
 ) -> list[str]:
     """Direction 2: Verify EVERY registry D1 SQL still exists in its live production file."""
     errors: list[str] = []
-    file_cache: dict[str, list[str]] = {}
+    file_cache: dict[str, tuple[list[str], list[str]]] = {}
 
-    def _get_norms(rel_path: str) -> list[str]:
+    def _match(rel_path: str, target_canon: str) -> str | None:
         if rel_path not in file_cache:
-            file_cache[rel_path] = _extract_file_production_sql_norms(repo_root, rel_path)
-        return file_cache[rel_path]
+            file_cache[rel_path] = (
+                _extract_file_production_sql_norms(repo_root, rel_path),
+                _extract_file_string_fragments(repo_root, rel_path),
+            )
+        return _match_prod_literal(*file_cache[rel_path], target_canon)
 
     for entry in result.static_entries:
         files = entry.get("source_files") or []
@@ -1146,8 +1208,12 @@ def verify_production_fidelity(
             if not (repo_root / rel).is_file():
                 errors.append(f"registry_source_file_missing:{rel}:{entry['d1_sha8']}")
                 continue
-            if _prod_literal_matches_entry(_get_norms(rel), entry["canonical_d1_sql"]):
+            how = _match(rel, entry["canonical_d1_sql"])
+            if how is not None:
                 matched_any = True
+                if how == "placeholders":
+                    # Production builds the `?` list at runtime; one sampled arity would miss all the others.
+                    errors.append(f"dynamic_sql_registered_as_static:{entry['domain']}:{entry['d1_sha8']}:{rel}")
                 break
         if not matched_any:
             errors.append(
@@ -1165,7 +1231,7 @@ def verify_production_fidelity(
             if not (repo_root / rel).is_file():
                 errors.append(f"registry_source_file_missing:{rel}:{entry['d1_sha8']}")
                 continue
-            if _prod_literal_matches_entry(_get_norms(rel), sample_canon):
+            if _match(rel, sample_canon) is not None:
                 matched_any = True
                 break
         if not matched_any:

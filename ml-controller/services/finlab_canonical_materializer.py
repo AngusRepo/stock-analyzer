@@ -3926,6 +3926,23 @@ FINLAB_TAXONOMY_OWNER_LOCK_KEY = "market:finlab_taxonomy_owner:repair"
 FINLAB_TAXONOMY_OWNER_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL = "SELECT pg_advisory_xact_lock(hashtext($1::text))"
 
+# Every writer of this table takes the owner lock, the bulk upserts and the
+# exact-PK stale-row cleanup included. The prune counts `retained_rows` and then
+# deletes every row of another materialization: an upsert run still uncommitted
+# at the count is invisible to the guard, but its rows match the DELETE once it
+# commits. D1 runs the two batches one after the other, so the guard sees them.
+FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES: frozenset[str] = frozenset({"finlab_taxonomy_tags"})
+
+
+def build_finlab_upsert_lock_pg_sql(table: str) -> list[tuple[str, list[Any]]]:
+    """Statements to run first in the transaction that writes `table` (empty: no shared lock)."""
+    if table not in FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES:
+        return []
+    return [
+        (FINLAB_TAXONOMY_OWNER_LOCK_TIMEOUT_PG_SQL, []),
+        (FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL, [FINLAB_TAXONOMY_OWNER_LOCK_KEY]),
+    ]
+
 # Standalone row locks (`FOR UPDATE`) and guard `FOR SHARE` executed inside the
 # same transaction after `FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL`:
 TAXONOMY_PRUNE_GUARD_RECEIPT_ROW_LOCK_PG_SQL = (

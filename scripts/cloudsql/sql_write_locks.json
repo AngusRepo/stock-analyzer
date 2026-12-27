@@ -114,14 +114,30 @@
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
       "sql_contains": "DELETE FROM finlab_taxonomy_tags WHERE symbol=? AND tag=? AND tag_type=? AND source=?",
-      "lock": "single_row",
-      "rationale": "Exact 4-column PRIMARY KEY (symbol, tag, tag_type, source) delete on market.finlab_taxonomy_tags; inspects no other rows."
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES",
+        "build_finlab_upsert_lock_pg_sql"
+      ],
+      "rationale": "Exact 4-column PRIMARY KEY delete on market.finlab_taxonomy_tags; changes the row counts the prune guard compares, so it takes the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock first (build_finlab_upsert_lock_pg_sql)."
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
       "sql_contains": "INSERT INTO {table} ({column_sql})",
-      "lock": "single_row",
-      "rationale": "Per-PK/UNIQUE idempotent upsert builder across 19 canonical tables via ON CONFLICT (...) DO UPDATE/DO NOTHING; finlab_taxonomy_tags bulk snapshot upserts execute inside the enclosing 'market:finlab_taxonomy_owner:repair' transaction."
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES",
+        "build_finlab_upsert_lock_pg_sql"
+      ],
+      "rationale": "Upsert builder across 19 canonical tables. finlab_taxonomy_tags (FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES) is counted and pruned as a set by the prune guard, so its upserts take the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock first; the other 18 tables are per-PK/UNIQUE upserts whose guards read only the conflicting row and take no shared lock."
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",

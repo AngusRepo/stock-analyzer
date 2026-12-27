@@ -1620,6 +1620,95 @@ class TestP2MarketCoreBatch4ParityLive(unittest.TestCase):
         self.assertTrue(run_stocks_race(True, "B"), "stocks watchlist lock B->A must serialize")
         self.assertFalse(run_stocks_race(False, "A"), "stocks watchlist lock-drop RED must proceed unblocked")
 
+    def test_07b_two_conn_race_taxonomy_upsert_vs_prune_guard(self) -> None:
+        """Run B's upserts commit after run A counted and decided, before A deletes.
+
+        Both sides execute production statements only. With the lock statements the writer owns,
+        A waits, counts 0 retained rows and skips (what D1's serial batches do). Without them
+        (RED) A decides on its own rows, then the DELETE's newer snapshot removes every row B committed.
+        """
+        import psycopg  # type: ignore[import-not-found]
+
+        fpc, builders = extract_py_pg_symbols("ml-controller/services/finlab_canonical_materializer.py", REPO_ROOT)
+        src, tag_type = "finlab.security_categories", "race07b"
+        dataset = f"finlab_taxonomy_tags.prune_guard:{tag_type}"
+        run_a, run_b = "2026-08-02T01:00:00Z", "2026-08-02T02:00:00Z"
+        key = [src, dataset, run_a[:10], run_a]
+        lock_statements = builders["build_finlab_upsert_lock_pg_sql"]("finlab_taxonomy_tags")
+        self.assertEqual(
+            [params for _, params in lock_statements], [[], [fpc["FINLAB_TAXONOMY_OWNER_LOCK_KEY"]]],
+            "finlab_taxonomy_tags upserts must take the prune's own advisory lock",
+        )
+        self.assertEqual(builders["build_finlab_upsert_lock_pg_sql"]("canonical_market_daily"), [])
+        upsert = builders["build_finlab_upsert_pg_sql"](
+            "finlab_taxonomy_tags",
+            ["symbol", "tag", "tag_type", "source", "weight", "lineage_json", "as_of_date"],
+            ["symbol", "tag", "tag_type", "source"], ["weight", "lineage_json", "as_of_date"],
+        )
+
+        def write_tags(cur: Any, run_id: str, *, with_lock: bool = True) -> None:
+            for sql, params in lock_statements if with_lock else []:
+                _pg_exec_dollar(cur, sql, params)
+            for i in range(20):
+                _pg_exec_dollar(cur, upsert, [str(9000 + i), "Semi", tag_type, src, 1.0,
+                                              json.dumps({"materialization_id": run_id}), run_id[:10]])
+
+        def cleanup(cur: Any) -> None:
+            cur.execute("DELETE FROM market.finlab_taxonomy_tags WHERE tag_type = %s", (tag_type,))
+            cur.execute("DELETE FROM market.source_quality_metrics WHERE dataset = %s", (dataset,))
+
+        def race(with_lock: bool) -> tuple[int, str]:
+            with psycopg.connect(self.dsn) as conn_a, psycopg.connect(self.dsn) as conn_b:
+                with conn_a.cursor() as cur:
+                    cleanup(cur)
+                    write_tags(cur, run_a)
+                    _pg_exec_dollar(cur, fpc["TAXONOMY_PRUNE_GUARD_BASELINE_PG_SQL"], [
+                        src, dataset, run_a[:10], run_a, run_a, 0.95, run_a[:10], src, tag_type, src, dataset])
+                conn_a.commit()
+                with conn_b.cursor() as cur:
+                    write_tags(cur, run_b, with_lock=with_lock)
+                errors: list[BaseException] = []
+                decided = threading.Event()
+
+                def prune() -> None:
+                    try:
+                        with conn_a.cursor() as cur:
+                            _pg_exec_dollar(cur, fpc["FINLAB_TAXONOMY_OWNER_LOCK_TIMEOUT_PG_SQL"], [])
+                            _pg_exec_dollar(cur, fpc["FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL"],
+                                            [fpc["FINLAB_TAXONOMY_OWNER_LOCK_KEY"]])
+                            _pg_exec_dollar(cur, fpc["TAXONOMY_PRUNE_GUARD_RECEIPT_ROW_LOCK_PG_SQL"], key)
+                            _pg_exec_dollar(cur, fpc["TAXONOMY_OWNER_SNAPSHOT_METRICS_UPDATE_PG_SQL"],
+                                            [src, tag_type, run_a, src, tag_type, *key])
+                            _pg_exec_dollar(cur, fpc["TAXONOMY_OWNER_SNAPSHOT_DECISION_UPDATE_PG_SQL"], key)
+                            _pg_exec_dollar(cur, fpc["TAXONOMY_PRUNE_GUARD_RECEIPT_SHARE_PG_SQL"], key)
+                            decided.set()
+                            time.sleep(0.5)  # B commits here when nothing makes it wait
+                            _pg_exec_dollar(cur, fpc["TAXONOMY_PRUNE_STALE_TAGS_ROW_LOCK_PG_SQL"], [src, tag_type, run_a])
+                            _pg_exec_dollar(cur, fpc["TAXONOMY_OWNER_SNAPSHOT_PRUNE_DELETE_PG_SQL"],
+                                            [src, tag_type, run_a, *key])
+                        conn_a.commit()
+                    except BaseException as exc:  # surfaced below
+                        errors.append(exc)
+
+                worker = threading.Thread(target=prune)
+                worker.start()
+                decided.wait(timeout=1.0)
+                conn_b.commit()
+                worker.join(timeout=10.0)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+                with conn_a.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM market.finlab_taxonomy_tags WHERE tag_type = %s", (tag_type,))
+                    left = int(cur.fetchone()[0])
+                    cur.execute("SELECT freshness_status FROM market.source_quality_metrics WHERE dataset = %s", (dataset,))
+                    status = str(cur.fetchone()[0])
+                    cleanup(cur)
+                conn_a.commit()
+                return left, status
+
+        self.assertEqual(race(True), (20, "prune_skipped"))
+        self.assertEqual(race(False), (0, "prune_applied"), "lock-drop RED: B's committed rows are deleted")
+
     def test_08_complete_coverage_and_sha_lockfile_write_or_verify(self) -> None:
         self.assertEqual(
             self.executed_ids,

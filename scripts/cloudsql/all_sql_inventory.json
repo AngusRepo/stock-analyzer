@@ -32257,8 +32257,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "Exact 4-column PRIMARY KEY (symbol, tag, tag_type, source) delete on market.finlab_taxonomy_tags; inspects no other rows."
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Exact 4-column PRIMARY KEY delete on market.finlab_taxonomy_tags; changes the row counts the prune guard compares, so it takes the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock first (build_finlab_upsert_lock_pg_sql)."
     },
     {
       "statement_key": "market:read:4080e2acc99bbe9c",
@@ -43960,8 +43960,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "Per-PK/UNIQUE idempotent upsert builder across 19 canonical tables via ON CONFLICT (...) DO UPDATE/DO NOTHING; finlab_taxonomy_tags bulk snapshot upserts execute inside the enclosing 'market:finlab_taxonomy_owner:repair' transaction."
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Upsert builder across 19 canonical tables. finlab_taxonomy_tags (FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES) is counted and pruned as a set by the prune guard, so its upserts take the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock first; the other 18 tables are per-PK/UNIQUE upserts whose guards read only the conflicting row and take no shared lock."
     },
     {
       "statement_key": "multi_domain:write:823e3d5ac3cea14c",

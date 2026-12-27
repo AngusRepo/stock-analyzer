@@ -296,3 +296,12 @@ def _collect_ev_allocations(*, snapshot_id: str, query: Query, writer: Writer, b
             if failures else 'allocation_pairs_frozen', 'plans': plans,
             **({'candidate_failures': failures} if failures else {}),
             'lifecycle_transition_plan': transitions, 'lifecycle_transitions': []}
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+PAIRED_NAV_CANDIDATE_EXISTING_MANIFEST_PG_SQL = """
+SELECT snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_id = $1
+""".strip()

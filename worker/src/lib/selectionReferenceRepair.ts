@@ -423,3 +423,233 @@ export async function repairSelectionReferenceStockIdentities(
     throw error
   }
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL & shared lock alignment (additive; D1 unchanged) ──
+//
+// Shared writers on `learning.selection_reference_snapshots_v1`:
+//   - worker/src/lib/selectionReferenceRepair.ts (954-b4): historical reconstruction INSERT + stock_id backfill UPDATE
+//   - worker/src/lib/selectionReferenceEvidence.ts (954-b3 / PR #937): formal selection reference writes
+//   Aligned per `producer_run_id` via `learning:selection_evidence_run:<producer_run_id>`.
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const SELECTION_REFERENCE_REPAIR_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const SELECTION_REFERENCE_REPAIR_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))"
+
+export const REPAIR_HISTORICAL_SOURCE_PG_SQL = `
+SELECT h.run_id AS producer_run_id, sfr.candidate_count AS expected_rows,
+       ra.artifact_id AS source_artifact_id, ra.checksum AS source_artifact_checksum,
+       ra.schema_version AS source_artifact_schema
+  FROM ops.canonical_run_heads h
+  JOIN ops.pipeline_runs p ON p.run_id = h.run_id AND p.status = 'canonical'
+  JOIN ops.screener_funnel_runs sfr
+    ON sfr.run_id = h.run_id AND sfr.date = $1 AND sfr.status = 'success'
+  JOIN ops.run_artifacts ra
+    ON ra.producer_run_id = h.run_id AND ra.domain = 'screener_funnel'
+   AND ra.business_date = $2 AND ra.status = 'ready'
+   AND ra.schema_version IN ('screener-funnel-evidence-v2', 'screener-funnel-evidence-v3')
+   AND ra.checksum_verified_at IS NOT NULL
+ WHERE h.logical_run_key = 'screener:' || $3 || ':TW:production:market_screener'
+ ORDER BY ra.created_at DESC NULLS LAST, ra.legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const REPAIR_HISTORICAL_COVERAGE_PG_SQL = `
+WITH scored AS MATERIALIZED (
+  SELECT symbol,
+         decision,
+         CASE WHEN sv_compat.json_valid(evidence) THEN evidence::jsonb END AS ev
+    FROM ops.screener_funnel_items
+   WHERE run_id = $2
+     AND date = $3
+     AND stage = 'scoring'
+)
+SELECT COUNT(*) AS row_count,
+       COUNT(DISTINCT symbol) AS symbol_count,
+       SUM(CASE WHEN decision = 'pass' THEN 1 ELSE 0 END) AS pass_count,
+       SUM(CASE WHEN ev IS NOT NULL THEN 1 ELSE 0 END) AS valid_evidence_count,
+       SUM(CASE
+             WHEN ev IS NOT NULL AND (
+               (jsonb_typeof(ev -> 'score_components') = 'object'
+                AND ev -> 'score_components' ->> 'version' = 'score_v2')
+               OR (jsonb_typeof(ev -> 'score_components') = 'string'
+                AND sv_compat.json_extract(ev ->> 'score_components', '$.version') = 'score_v2')
+             )
+             THEN 1 ELSE 0
+           END) AS score_v2_count,
+       SUM(CASE
+             WHEN ev IS NOT NULL AND ev ->> 'schema_version' = $1
+             THEN 1 ELSE 0
+           END) AS archived_count
+  FROM scored
+`.trim()
+
+export const REPAIR_HISTORICAL_ARCHIVED_ITEMS_PG_SQL = `
+SELECT id, run_id, stage, symbol, evidence
+  FROM ops.screener_funnel_items
+ WHERE run_id = $1
+   AND date = $2
+   AND stage = 'scoring'
+   AND sv_compat.json_valid(evidence)
+   AND evidence::jsonb ->> 'schema_version' = $3
+`.trim()
+
+export const REPAIR_HISTORICAL_EXISTING_SNAPSHOTS_PG_SQL = `
+SELECT COUNT(*) AS row_count,
+       COUNT(DISTINCT producer_run_id) AS run_count,
+       COUNT(DISTINCT source_artifact_checksum) AS checksum_count,
+       SUM(CASE WHEN stock_id IS NOT NULL THEN 1 ELSE 0 END) AS identity_count,
+       MIN(producer_run_id) AS producer_run_id,
+       MIN(source_artifact_checksum) AS source_artifact_checksum
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+`.trim()
+
+export const REPAIR_HISTORICAL_UPSERT_RUN_WRITING_PG_SQL = `
+INSERT INTO learning.selection_reference_repair_runs_v1 (
+  signal_date, producer_run_id, status, expected_rows, persisted_rows,
+  source_artifact_id, source_artifact_checksum, source_artifact_schema, strategy_matrix_status
+) VALUES ($1, $2, 'writing', $3, 0, $4, $5, $6, 'unavailable')
+ON CONFLICT (signal_date, producer_run_id) DO UPDATE SET
+  status = 'writing',
+  error_code = NULL,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+
+export const REPAIR_HISTORICAL_FUNNEL_PAGE_PG_SQL = `
+SELECT id, symbol, name, score_after, evidence
+  FROM ops.screener_funnel_items
+ WHERE run_id = $1
+   AND date = $2
+   AND stage = 'scoring'
+   AND decision = 'pass'
+   AND id > $3
+ ORDER BY id ASC
+ LIMIT 150
+`.trim()
+
+export function buildRepairHistoricalStocksPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`selection_reference_repair_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(',')
+  return `SELECT id, symbol, market, sector FROM core.stocks WHERE symbol IN (${placeholders})`
+}
+
+export const REPAIR_HISTORICAL_INSERT_SNAPSHOT_PG_SQL = `
+INSERT INTO learning.selection_reference_snapshots_v1 (
+  signal_date, symbol, producer_run_id, stock_id, name, market_segment, sector,
+  hard_gate_passed, hard_gate_reason, feature_available, feature_rejection_reason,
+  strategy_labeled, strategy_selected, ml_selected, l4_selected,
+  ev_owner_available, final_signal, selection_stage, rejection_reason,
+  selection_propensity, score_v2, score_components, allocation_selected,
+  decision_evidence_reconciled_at, strategy_labeler_version,
+  strategy_router_version, strategy_registry_checksum,
+  feature_contract_version, evidence_artifact_id, reference_source,
+  strategy_matrix_status, reconstruction_reason, source_artifact_checksum
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, 1, 'canonical_scoring_pass', $8, $9,
+  0, 0, 0, 0, 0, NULL, 'l0_reference_reconstructed',
+  'strategy_matrix_point_in_time_evidence_unavailable', 1.0, $10, $11, 0,
+  NULL, NULL, NULL, 'unavailable:historical-pre-v4', $12, $13,
+  'historical_reconstruction', 'unavailable',
+  'canonical_l0_preserved_but_v4_strategy_vectors_absent', $14
+)
+ON CONFLICT DO NOTHING
+`.trim()
+
+export const REPAIR_HISTORICAL_FINAL_COUNT_PG_SQL = `
+SELECT COUNT(*) AS row_count
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND reference_source = 'historical_reconstruction'
+   AND strategy_labeled = 0
+   AND strategy_matrix_status = 'unavailable'
+   AND source_artifact_checksum = $3
+`.trim()
+
+export const REPAIR_HISTORICAL_MARK_RUN_READY_PG_SQL = `
+UPDATE learning.selection_reference_repair_runs_v1
+   SET status = 'ready',
+       persisted_rows = $1,
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE signal_date = $2
+   AND producer_run_id = $3
+   AND status = 'writing'
+`.trim()
+
+export const REPAIR_HISTORICAL_MARK_RUN_FAILED_PG_SQL = `
+UPDATE learning.selection_reference_repair_runs_v1
+   SET status = 'failed',
+       error_code = $1,
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE signal_date = $2
+   AND producer_run_id = $3
+`.trim()
+
+export const REPAIR_IDENTITY_SNAPSHOT_PAGE_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id, stock_id
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date >= $1
+   AND signal_date <= $2
+   AND hard_gate_passed = 1
+   AND (
+     signal_date > $3
+     OR (signal_date = $4 AND symbol > $5)
+     OR (signal_date = $6 AND symbol = $7 AND producer_run_id > $8)
+   )
+ ORDER BY signal_date ASC, symbol ASC, producer_run_id ASC
+ LIMIT 400
+`.trim()
+
+export function buildRepairIdentityStocksPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`selection_reference_identity_repair_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(',')
+  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${placeholders})`
+}
+
+export const REPAIR_IDENTITY_INSERT_RUN_PG_SQL = `
+INSERT INTO learning.selection_reference_identity_repair_runs_v1 (
+  run_id, start_date, end_date, status, expected_rows, missing_before
+) VALUES ($1, $2, $3, 'running', $4, $5)
+`.trim()
+
+export const REPAIR_IDENTITY_UPDATE_STOCK_ID_PG_SQL = `
+UPDATE learning.selection_reference_snapshots_v1
+   SET stock_id = $1
+ WHERE signal_date = $2
+   AND symbol = $3
+   AND producer_run_id = $4
+   AND stock_id IS NULL
+`.trim()
+
+export const REPAIR_IDENTITY_COVERAGE_PG_SQL = `
+SELECT COUNT(*) AS expected_rows,
+       SUM(CASE WHEN stock_id IS NULL THEN 1 ELSE 0 END) AS missing_rows
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date >= $1
+   AND signal_date <= $2
+   AND hard_gate_passed = 1
+`.trim()
+
+export const REPAIR_IDENTITY_MARK_RUN_SUCCESS_PG_SQL = `
+UPDATE learning.selection_reference_identity_repair_runs_v1
+   SET status = 'success',
+       repaired_rows = $1,
+       missing_after = 0,
+       completed_at = ${PG_NOW_UTC_EXPR}
+ WHERE run_id = $2
+`.trim()
+
+export const REPAIR_IDENTITY_MARK_RUN_ERROR_PG_SQL = `
+UPDATE learning.selection_reference_identity_repair_runs_v1
+   SET status = 'error',
+       last_error = $1,
+       completed_at = ${PG_NOW_UTC_EXPR}
+ WHERE run_id = $2
+`.trim()

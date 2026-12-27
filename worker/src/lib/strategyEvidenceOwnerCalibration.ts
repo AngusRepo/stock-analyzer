@@ -637,3 +637,200 @@ export async function loadPromotedStrategyEvidenceOwnerCalibrationBefore(
   )
   return history[0] ?? null
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const CANONICAL_RUN_IDS_BEFORE_PG_SQL = `
+SELECT logical_run_key, run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key ~ sv_compat.glob_to_regex('screener:????-??-??:TW:production:market_screener')
+   AND substr(logical_run_key, 10, 10) < $1
+ ORDER BY logical_run_key ASC
+`.trim()
+
+function formalMatrixCompatibilityPgPredicate(startParamIndex = 5): string {
+  let idx = startParamIndex
+  return FORMAL_MATRIX_COMPATIBILITY.sql.replace(/\?/g, () => `$${idx++}`)
+}
+
+export const LOAD_OWNER_CALIBRATION_DATE_RETURNS_PG_SQL = `
+SELECT m.signal_date,
+       m.producer_run_id,
+       AVG(o.residual_return_net) AS residual_return_net,
+       COUNT(*) AS sample_count
+  FROM learning.strategy_label_matrix_v4 m
+  JOIN learning.canonical_selection_outcomes_v1 o
+    ON o.signal_date = m.signal_date
+   AND o.symbol = m.symbol
+   AND o.producer_run_id = m.producer_run_id
+ WHERE m.strategy_id = $1
+   AND m.strategy_version = $2
+   AND m.strategy_hit = 1
+   AND m.evaluable = 1
+   AND o.horizon_days = $3
+   AND o.outcome_known_date < $4
+   AND EXISTS (
+     SELECT 1
+       FROM learning.selection_reference_snapshots_v1 r
+      WHERE r.signal_date = m.signal_date
+        AND r.symbol = m.symbol
+        AND r.producer_run_id = m.producer_run_id
+        AND r.strategy_matrix_status = 'ready'
+        AND EXISTS (
+          SELECT 1
+            FROM learning.strategy_label_matrix_runs_v4 mr
+           WHERE mr.producer_run_id = m.producer_run_id
+             AND mr.status = 'ready'
+             AND ${formalMatrixCompatibilityPgPredicate(5)}
+             AND mr.expected_cell_count > 0
+             AND mr.persisted_cell_count = mr.expected_cell_count
+             AND mr.labeler_version = r.strategy_labeler_version
+             AND mr.strategy_registry_checksum = r.strategy_registry_checksum
+             AND mr.reference_contract_version = r.feature_contract_version
+        )
+   )
+ GROUP BY m.signal_date, m.producer_run_id
+ ORDER BY m.signal_date ASC, m.producer_run_id ASC
+`.trim()
+
+export const LOAD_OWNER_CALIBRATION_METRIC_ROWS_PG_SQL = `
+WITH v2_parsed AS MATERIALIZED (
+  SELECT s.snapshot_run_id,
+         s.created_at AS snapshot_created_at,
+         s.source_mode,
+         CASE WHEN sv_compat.json_valid(m.row_json) THEN m.row_json::jsonb END AS j
+    FROM learning.strategy_evidence_metric_snapshot_rows_v2 m
+    JOIN learning.strategy_evidence_metric_snapshot_runs_v2 s
+      ON s.snapshot_run_id = m.snapshot_run_id
+     AND s.status = 'ready'
+),
+metric_snapshot_rows AS (
+  SELECT p.snapshot_run_id,
+         p.snapshot_created_at,
+         p.source_mode,
+         p.j ->> 'strategy_id' AS strategy_id,
+         p.j ->> 'strategy_version' AS strategy_version,
+         CASE
+           WHEN jsonb_typeof(p.j -> 'primary_horizon_days') = 'number'
+           THEN (p.j ->> 'primary_horizon_days')::bigint
+         END AS primary_horizon_days,
+         p.j ->> 'metric_name' AS metric_name,
+         CASE
+           WHEN jsonb_typeof(p.j -> 'metric_value') = 'number'
+           THEN (p.j ->> 'metric_value')::double precision
+         END AS metric_value,
+         p.j ->> 'metric_status' AS metric_status,
+         p.j ->> 'outcome_as_of_date' AS outcome_as_of_date,
+         p.j ->> 'definition_version' AS definition_version
+    FROM v2_parsed p
+  UNION ALL
+  SELECT s.snapshot_run_id,
+         s.created_at AS snapshot_created_at,
+         s.source_mode,
+         m.strategy_id,
+         m.strategy_version,
+         m.primary_horizon_days,
+         m.metric_name,
+         m.metric_value,
+         m.metric_status,
+         m.outcome_as_of_date,
+         m.definition_version
+    FROM learning.strategy_evidence_metrics_v1 m
+    JOIN learning.strategy_evidence_metric_snapshot_runs_v1 s
+      ON s.outcome_as_of_date = m.outcome_as_of_date
+     AND s.definition_version = m.definition_version
+     AND s.status = 'ready'
+),
+metric_revisions AS (
+  SELECT strategy_id, strategy_version, primary_horizon_days, metric_name,
+         metric_value, metric_status, outcome_as_of_date, definition_version,
+         DENSE_RANK() OVER (
+           PARTITION BY outcome_as_of_date, definition_version, source_mode
+           ORDER BY sv_compat.sqlite_datetime(snapshot_created_at) DESC NULLS LAST,
+                    snapshot_run_id DESC
+         ) AS snapshot_rank
+    FROM metric_snapshot_rows
+   WHERE outcome_as_of_date < $1
+     AND sv_compat.sqlite_datetime(snapshot_created_at) < sv_compat.sqlite_datetime($2, '-8 hours')
+     AND source_mode = 'authority_bridge'
+)
+SELECT strategy_id, strategy_version, primary_horizon_days, metric_name,
+       metric_value, metric_status, outcome_as_of_date, definition_version
+  FROM metric_revisions
+ WHERE snapshot_rank = 1
+   AND definition_version = 'strategy-evidence-metrics-v4'
+ ORDER BY outcome_as_of_date ASC, strategy_id ASC, strategy_version ASC, metric_name ASC
+`.trim()
+
+export const INSERT_OWNER_CALIBRATION_RUN_PG_SQL = `
+INSERT INTO learning.strategy_evidence_owner_calibration_runs_v1 (
+  run_id, artifact_version, knowledge_cutoff_date, status,
+  source_metric_definition_version, source_snapshot_count, source_snapshot_checksum,
+  sample_count, date_count, train_dates_json, purge_dates_json, oos_dates_json,
+  baseline_return, challenger_return, challenger_delta, challenger_delta_lcb90,
+  coverage, gate_json, artifact_checksum
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+ON CONFLICT DO NOTHING
+`.trim()
+
+export const INSERT_OWNER_CALIBRATION_ARTIFACT_PG_SQL = `
+INSERT INTO learning.strategy_evidence_owner_calibration_artifacts_v1 (
+  artifact_id, run_id, strategy_id, strategy_version, metric_outcome_as_of_date,
+  multi_horizon_score, weight_multiplier, source_metric_checksum, payload_checksum
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT DO NOTHING
+`.trim()
+
+export const UPSERT_OWNER_CALIBRATION_HEAD_PG_SQL = `
+INSERT INTO learning.strategy_evidence_owner_calibration_head_v1 (
+  singleton_id, run_id, artifact_checksum, knowledge_cutoff_date
+) VALUES (1, $1, $2, $3)
+ON CONFLICT (singleton_id) DO UPDATE SET
+  run_id = EXCLUDED.run_id,
+  artifact_checksum = EXCLUDED.artifact_checksum,
+  knowledge_cutoff_date = EXCLUDED.knowledge_cutoff_date,
+  promoted_at = ${PG_NOW_UTC_EXPR}
+WHERE strategy_evidence_owner_calibration_head_v1.knowledge_cutoff_date <= EXCLUDED.knowledge_cutoff_date
+`.trim()
+
+export const READBACK_OWNER_CALIBRATION_RUN_PG_SQL = `
+SELECT r.status,
+       r.artifact_checksum,
+       COUNT(a.artifact_id) AS artifact_count
+  FROM learning.strategy_evidence_owner_calibration_runs_v1 r
+  LEFT JOIN learning.strategy_evidence_owner_calibration_artifacts_v1 a
+    ON a.run_id = r.run_id
+ WHERE r.run_id = $1
+ GROUP BY r.run_id, r.status, r.artifact_checksum
+`.trim()
+
+export const LOAD_PROMOTED_OWNER_CALIBRATION_RUNS_BEFORE_PG_SQL = `
+WITH ranked AS (
+  SELECT run_id, knowledge_cutoff_date, source_snapshot_checksum,
+         artifact_checksum, gate_json,
+         ROW_NUMBER() OVER (
+           PARTITION BY knowledge_cutoff_date
+           ORDER BY created_at DESC NULLS LAST, run_id DESC
+         ) AS ordinal
+    FROM learning.strategy_evidence_owner_calibration_runs_v1
+   WHERE status = 'promoted'
+     AND knowledge_cutoff_date <= $1
+     AND artifact_version = $2
+)
+SELECT run_id, knowledge_cutoff_date, source_snapshot_checksum,
+       artifact_checksum, gate_json
+  FROM ranked
+ WHERE ordinal = 1
+ ORDER BY knowledge_cutoff_date DESC, run_id DESC
+ LIMIT $3
+`.trim()
+
+export const LOAD_PROMOTED_OWNER_CALIBRATION_ARTIFACTS_PG_SQL = `
+SELECT strategy_id, strategy_version, metric_outcome_as_of_date, multi_horizon_score,
+       weight_multiplier, source_metric_checksum, payload_checksum
+  FROM learning.strategy_evidence_owner_calibration_artifacts_v1
+ WHERE run_id = $1
+ ORDER BY strategy_id ASC, strategy_version ASC
+`.trim()

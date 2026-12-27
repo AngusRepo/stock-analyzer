@@ -1414,3 +1414,20 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                                          "artifact_ids": [item["artifact_id"] for item in bundle["artifacts"].values()]}}
 
     return await asyncio.to_thread(_phase3_finalize_bundle)
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+R33_SELECTION_EVIDENCE_INSERT_PG_SQL = f"""
+INSERT INTO learning.{SELECTION_TABLE} (
+  cohort_id, manifest_checksum, knowledge_cutoff_date,
+  schema_version, status, selected_json, evidence_json, receipt_path, receipt_checksum
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (cohort_id) DO NOTHING
+""".strip()
+
+R33_SELECTION_EVIDENCE_READBACK_PG_SQL = f"""
+SELECT receipt_checksum, manifest_checksum, status, selected_json
+  FROM learning.{SELECTION_TABLE}
+ WHERE cohort_id = $1
+""".strip()

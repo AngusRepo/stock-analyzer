@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 49
       },
       "market": {
         "total": 569,
@@ -11129,8 +11129,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
+      "lock_rationale": "Chain-append INSERT ... SELECT WHERE NOT EXISTS (session_date > ?) AND COALESCE(prev_checksum) = ? on learning.paired_nav_daily_journal_v1; aligned byte-for-byte with paired_nav_journal.py (954-ng / PR #935) and pairedNavJournalFrontier.ts (954-b3 / PR #937) per pair_id via 64-bit learning:paired_nav_daily_journal:<pair_id> advisory lock + standalone SELECT pair_id, session_date ... ORDER BY session_date ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:ac1bc8518d7fa735",
@@ -12128,8 +12128,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",
+      "lock_rationale": "Content-checked bounded DELETE on learning.{active8_oof_predictions,allocator_ev_oof_snapshots,l4_oof_predictions} after verifying retention ledger and hard references; serialized per cohort_id with l4_oof_lifecycle.py (954-b3 / PR #937), oof_retention_policy.py (954-b3), and active8_oof_cohort_materializer.py (954-b5) via 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + FOR SHARE ledger guard + standalone SELECT legacy_rowid ... ORDER BY legacy_rowid ASC LIMIT $2 FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:7d569d7c2b4ec111",
@@ -19010,8 +19010,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:ga_production_shadow', 0))",
+      "lock_rationale": "Enrollment INSERT ... SELECT CASE WHEN EXISTS (SELECT 1 FROM ga_optimizer_shadow_candidates_v1 WHERE status='ACTIVE') THEN 'QUEUED' ELSE 'ACTIVE' END on learning.ga_optimizer_shadow_candidates_v1; aligned byte-for-byte with ga_production_shadow_service.py (954-b3 / PR #937) via shared 64-bit learning:ga_production_shadow advisory lock + FOR SHARE active guard."
     },
     {
       "statement_key": "learning:read:359284d55bf14793",
@@ -19164,8 +19164,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:ga_production_shadow', 0))",
+      "lock_rationale": "Multi-row L4 shadow rotation (ACTIVE->PROMOTION_READY, QUEUED->ACTIVE, other QUEUED->RETIRED) on learning.ga_optimizer_shadow_candidates_v1; serialized with enrollGaProductionShadowCandidate and ga_production_shadow_service.py (954-b3 / PR #937) via shared 64-bit learning:ga_production_shadow advisory lock + standalone SELECT shadow_id ... ORDER BY shadow_id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:d08cf5fb96179e79",
@@ -23197,8 +23197,8 @@
       "untranslatable_reason": "json_extract_table_column_unsupported",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row aggregate INSERT ... SELECT FROM s12_replay_trade_outcomes into learning.s12_replay_cold_rewards_v1 inside exact-delete transaction; aligned byte-for-byte with retentionExactRows.ts (957-b2) and retentionPredictionColdStats.ts (954-b3 / PR #937) via retention_exact_delete:'learning':'s12_replay_trade_outcomes' advisory lock + standalone SELECT id FROM learning.s12_replay_trade_outcomes ... ORDER BY id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:93491fec33c39eb1",
@@ -23241,8 +23241,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row INSERT ... SELECT FROM jsonb_array_elements into learning.s12_replay_cold_identities_v1 executed inside exact-delete transaction; aligned byte-for-byte with retentionExactRows.ts (957-b2) and retentionPredictionColdStats.ts (954-b3 / PR #937) via retention_exact_delete:'learning':'s12_replay_trade_outcomes' advisory lock + standalone SELECT id FROM learning.s12_replay_trade_outcomes ... ORDER BY id ASC FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:8cc713cc4e183ac9",

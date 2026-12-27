@@ -119,3 +119,18 @@ def refresh_registered_opb_nav_decisions(*, business_date, query, writer, now=No
         'evaluated_count': len(completed), 'failure_count': len(failures),
         'decisions': completed, 'decisions_checksum': digest(completed), 'failures': failures,
         'registry_state_unchanged': True, 'promotion_allowed': False}
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+PAIRED_NAV_OPB_REGISTRY_BY_ARTIFACT_PG_SQL = """
+SELECT artifact_id, model_name, version, candidate_type, state, artifact_path,
+       metadata_path, training_run_id, training_manifest_path, trained_from_snapshot,
+       evaluation_baseline_version, final_compared_to, feature_policy_version, checksum,
+       source_run_date, is_monthly, offline_gate_status, offline_gate_decision,
+       offline_gate_failed_gates, offline_evidence_json, live_gate_status,
+       live_evidence_json, promotion_decision, approval_state, created_at, updated_at
+  FROM learning.model_artifact_registry
+ WHERE artifact_id = $1
+   AND checksum = $2
+""".strip()

@@ -57,3 +57,46 @@ export function finlabProgressForDisplay(parent: Parent | undefined, row?: { cur
     return validFinLabStageProgress(p) && matchesFinLabParent(p,parent) ? p : null
   } catch { return null }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// Single-row atomic PK upsert on `(business_date, 'finlab_progress')`.
+// Guards `::jsonb` casts with `sv_compat.json_valid(...)` and parses each JSON column at most once.
+export const FINLAB_STAGE_PROGRESS_PG_SQL = {
+  recordFinLabStageProgress: {
+    statementKey: 'ops:write:1f7eb178493ed353',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, cursor_key, started_at, updated_at
+) VALUES ($1, 'finlab_progress', $2, $3, $4, $5, $6)
+ON CONFLICT (business_date, stage) DO UPDATE SET
+  canonical_run_id = EXCLUDED.canonical_run_id,
+  status = EXCLUDED.status,
+  cursor_key = EXCLUDED.cursor_key,
+  started_at = EXCLUDED.started_at,
+  updated_at = EXCLUDED.updated_at
+WHERE ops.pipeline_stage_runs.canonical_run_id <> EXCLUDED.canonical_run_id
+   OR CASE
+        WHEN sv_compat.json_valid(ops.pipeline_stage_runs.cursor_key)
+         AND sv_compat.json_valid(EXCLUDED.cursor_key)
+        THEN EXISTS (
+          SELECT 1
+            FROM (
+              SELECT ops.pipeline_stage_runs.cursor_key::jsonb AS cur_j,
+                     EXCLUDED.cursor_key::jsonb AS exc_j
+            ) AS _j
+           WHERE jsonb_typeof(_j.exc_j -> 'dispatch_attempt') = 'number'
+             AND jsonb_typeof(_j.cur_j -> 'dispatch_attempt') = 'number'
+             AND (
+               (_j.exc_j ->> 'dispatch_attempt')::numeric > (_j.cur_j ->> 'dispatch_attempt')::numeric
+               OR (
+                 (_j.exc_j ->> 'dispatch_attempt')::numeric = (_j.cur_j ->> 'dispatch_attempt')::numeric
+                 AND jsonb_typeof(_j.exc_j -> 'sequence') = 'number'
+                 AND jsonb_typeof(_j.cur_j -> 'sequence') = 'number'
+                 AND (_j.exc_j ->> 'sequence')::numeric > (_j.cur_j ->> 'sequence')::numeric
+               )
+             )
+        )
+        ELSE FALSE
+      END
+RETURNING canonical_run_id`,
+  },
+} as const

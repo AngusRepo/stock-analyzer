@@ -503,3 +503,33 @@ export async function listQueue(
   const filtered = opts.status ? entries.filter(e => e.status === opts.status) : entries
   return filtered.slice(0, Math.max(1, Math.min(opts.limit ?? 50, 200)))
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// All 3 writes are single-row atomic PK (`lock_key`) operations on `ops.scheduler_locks`.
+export const OPTUNA_QUEUE_PG_SQL = {
+  acquireD1SchedulerLock: {
+    statementKey: 'ops:write:b3019575d2ddb655',
+    pgSql: `INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (lock_key) DO UPDATE SET
+  owner = EXCLUDED.owner,
+  run_date = EXCLUDED.run_date,
+  run_id = EXCLUDED.run_id,
+  created_at = EXCLUDED.created_at,
+  expires_at = EXCLUDED.expires_at
+WHERE ops.scheduler_locks.expires_at IS NOT NULL
+  AND ops.scheduler_locks.expires_at <= EXCLUDED.created_at`,
+  },
+  releaseOptunaQueueProcessorD1Lock: {
+    statementKey: 'ops:write:794c64c7f1beaf79',
+    pgSql: `DELETE FROM ops.scheduler_locks
+ WHERE lock_key = $1 AND run_id = $2`,
+  },
+  closeOptunaRunD1Lock: {
+    statementKey: 'ops:write:0e528e476e88e836',
+    pgSql: `UPDATE ops.scheduler_locks
+   SET owner = $1,
+       expires_at = $2
+ WHERE lock_key = $3`,
+  },
+} as const

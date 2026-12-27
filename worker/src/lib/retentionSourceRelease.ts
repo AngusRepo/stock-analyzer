@@ -19,8 +19,8 @@ export function sourceReleaseTable(domain: string): string {
 
 /**
  * LH (Card #631 PR-1): atomic cold aggregate rollup for meta_shadow_decisions in the same
- * learning transaction before the exact DELETE, preserving exact lifetime counts/means for
- * metaLearningResearchTrack.listMetaShadowDecisionEvidence.
+ * learning transaction before the exact DELETE, preserving exact lifetime counts/means
+ * verified by d1RetentionBatchPr1.test.ts.
  */
 function metaShadowColdStatsStatement(db: D1Database, rows: Record<string, unknown>[]) {
   const rowids = rows.map((row) => row.__cursor_key)

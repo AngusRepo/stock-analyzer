@@ -126,11 +126,29 @@ export async function captureL4AccountContext(
   const { results: vetoRows } = await db.prepare(
     "SELECT o.request_json FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE p.signal_date=? AND o.status<>'expired'",
   ).bind(signalDate).all<{request_json:string}>()
-  const vetoes = [...new Set(vetoRows.flatMap(row => (JSON.parse(row.request_json).veto_symbols ?? []) as string[]))]
+  const parsedVetoRows = vetoRows.map(row => JSON.parse(row.request_json) as {
+    veto_symbols?: string[]
+    weight_caps?: Record<string, number>
+    reason?: unknown
+  })
+  const vetoes: string[] = []
+  const vetoSet = new Set<string>()
+  const vetoReasons = new Map<string, string>()
   const nameCaps: Record<string,number> = {}
-  for (const row of vetoRows) for (const [symbol,cap] of Object.entries(JSON.parse(row.request_json).weight_caps ?? {})) {
-    if (typeof cap!=='number' || !Number.isFinite(cap) || cap<0 || cap>1) throw new Error('l4_account_name_cap_invalid')
-    nameCaps[symbol]=Math.min(nameCaps[symbol] ?? 1,cap)
+  for (const parsed of parsedVetoRows) {
+    const rawReason = typeof parsed.reason === 'string' ? parsed.reason.trim() : ''
+    const vetoReason = rawReason.length > 0 ? rawReason : 'veto'
+    for (const symbol of parsed.veto_symbols ?? []) {
+      if (!vetoSet.has(symbol)) {
+        vetoSet.add(symbol)
+        vetoes.push(symbol)
+      }
+      if (!vetoReasons.has(symbol)) vetoReasons.set(symbol, vetoReason)
+    }
+    for (const [symbol,cap] of Object.entries(parsed.weight_caps ?? {})) {
+      if (typeof cap!=='number' || !Number.isFinite(cap) || cap<0 || cap>1) throw new Error('l4_account_name_cap_invalid')
+      nameCaps[symbol]=Math.min(nameCaps[symbol] ?? 1,cap)
+    }
   }
   const currentPrices = intraday
     ? positions.every(row=>marks.has(row.symbol))
@@ -222,11 +240,29 @@ export async function captureL4AccountContext(
       }).catch(() => {})
     }
   }
+  const heldNoAddSymbols = dailyPlanOwner(env) ? positions.map(row => row.symbol) : []
+  const forbiddenBuys = [...new Set([...vetoes,...cooldownSymbols,...unfillableBlocked,...heldPrecursorForbidden,...heldNoAddSymbols,...lockedSymbols])]
+  // Primary reason priority (board#231 SPEC 12/24 + CR r1 F1):
+  // veto original reason -> (buys_halted / beta_reference_halt in controller) -> halted_holding -> held_no_add -> disposition_precursor -> post_exit_cooldown -> unfillable -> unknown_source
+  const forbiddenBuyReasonsMap = new Map<string, string>()
+  const setForbiddenReason = (symbol: string, reason: string) => {
+    if (!forbiddenBuyReasonsMap.has(symbol)) forbiddenBuyReasonsMap.set(symbol, reason)
+  }
+  for (const [symbol, reason] of vetoReasons) setForbiddenReason(symbol, reason)
+  for (const symbol of lockedSymbols) setForbiddenReason(symbol, 'halted_holding')
+  for (const symbol of heldNoAddSymbols) setForbiddenReason(symbol, 'held_no_add')
+  for (const symbol of heldPrecursorForbidden) setForbiddenReason(symbol, 'disposition_precursor')
+  for (const symbol of cooldownSymbols) setForbiddenReason(symbol, 'post_exit_cooldown')
+  for (const symbol of unfillableBlocked) setForbiddenReason(symbol, 'unfillable')
+  for (const symbol of forbiddenBuys) setForbiddenReason(symbol, 'unknown_source')
+  const forbiddenBuyReasons: Record<string, string> = Object.fromEntries(
+    [...forbiddenBuyReasonsMap.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  )
   return { execution_policy:env.PAPER_INTRADAY_ENTRY_OWNER ?? 'legacy',schema_version: 'l4-account-context-v1', account_id: 1, signal_date: signalDate,
     active_plan_id: finalHead?.plan_id ?? null, observed_at: paperExecutionDate().toISOString(), nav, available_cash: cash,
     complete: unchanged && currentPrices && corporate.complete && Number(pending?.n ?? 0) === 0 && Number(exitPending?.n ?? 0) === 0,
     holdings,
-    locked_symbols: lockedSymbols, forbidden_buys: [...new Set([...vetoes,...cooldownSymbols,...unfillableBlocked,...heldPrecursorForbidden,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : []),...lockedSymbols])], name_caps:nameCaps,
+    locked_symbols: lockedSymbols, forbidden_buys: forbiddenBuys, forbidden_buy_reasons: forbiddenBuyReasons, name_caps:nameCaps,
     ...(haltedHoldings.length > 0 ? { halted_holdings: haltedHoldings } : {}),
     risk_limits:riskLimits, fees:decisionFees(cfg.fees),
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},

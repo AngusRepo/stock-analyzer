@@ -6,11 +6,26 @@ import hashlib
 import hmac
 import json
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
+
+from services.live_config import LiveConfigInvalid, buy_cash_required, in_continuous_session, live_limits
+from services.live_trial import (
+    DEGRADED_SELL_ONLY_REASONS,
+    TrialAuthorizationError,
+    check_trial_window,
+    is_sha256_hex,
+    is_trial_enabled,
+    is_trial_scope,
+    load_trial_authorization,
+    matches_degraded_sell_approval,
+    trial_approval_scope,
+    try_trial_authorization_sha256,
+)
 
 
 SCHEMA_VERSION = "stockvision-live-execution-packet-v1"
+CLOCK_SKEW_SECONDS = 2  # tolerance for timestamps slightly in the future
 SHADOW_SCHEMA_VERSION = "stockvision-execution-shadow-packet-v1"
 # Hard safety bounds mirroring trading:config.position.executionQuoteMaxAgeMs
 # (worker/src/lib/tradingConfig.ts:EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS & config/kv/manifest.json).
@@ -18,10 +33,15 @@ SHADOW_SCHEMA_VERSION = "stockvision-execution-shadow-packet-v1"
 EXECUTION_QUOTE_MAX_AGE_BOUNDS_MS: dict[str, tuple[int, int]] = {
     "book": (500, 10_000),
     "l5_board": (500, 30_000),
-    "l5_odd_lot": (500, 60_000),
+    "l5_odd_lot": (500, 1_800_000),
     "signal": (5_000, 180_000),
+    "odd_lot_connection_alive": (5_000, 300_000),
+    "odd_lot_stale_board_price_max_ticks": (1, 20),
 }
 STREAM_HEARTBEAT_MAX_AGE_MS = 10_000
+ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT = 60_000
+ODD_LOT_SHORT_SOURCE_AGE_MS = 10_000
+ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT = 5
 TERMINAL_LEG_STATES = {"FILLED", "CANCELLED", "REJECTED"}
 NON_RETRYABLE_LEG_STATES = TERMINAL_LEG_STATES | {
     "SUBMITTING",
@@ -122,6 +142,37 @@ def _extract_aliased_int(raw: Mapping[str, Any], primary: str, alias: str) -> tu
     return primary_val if has_primary else alias_val, True
 
 
+def extract_execution_quote_max_age_ms(trading_config: Mapping[str, Any] | None) -> dict[str, int] | None:
+    """Read and validate the 4 quote-freshness ceilings from trading:config.position.executionQuoteMaxAgeMs.
+
+    Single owner shared with Worker (board#236 / Wei 2026-12-22 AQ). No Python fallback default:
+    missing or out-of-bounds values return None so callers fail closed.
+    """
+    position = trading_config.get("position") if isinstance(trading_config, Mapping) else None
+    raw = position.get("executionQuoteMaxAgeMs") if isinstance(position, Mapping) else None
+    if not isinstance(raw, Mapping) or set(raw.keys()) != {"book", "l5Board", "l5OddLot", "signal"}:
+        return None
+    book = _strict_int(raw.get("book"))
+    l5_board = _strict_int(raw.get("l5Board"))
+    l5_odd_lot = _strict_int(raw.get("l5OddLot"))
+    signal = _strict_int(raw.get("signal"))
+    if (
+        not _in_bound("book", book)
+        or not _in_bound("l5_board", l5_board)
+        or not _in_bound("l5_odd_lot", l5_odd_lot)
+        or not _in_bound("signal", signal)
+        or book > l5_board  # type: ignore[operator]
+        or book > l5_odd_lot  # type: ignore[operator]
+    ):
+        return None
+    return {
+        "book": book,  # type: ignore[dict-item]
+        "l5_board": l5_board,  # type: ignore[dict-item]
+        "l5_odd_lot": l5_odd_lot,  # type: ignore[dict-item]
+        "signal": signal,  # type: ignore[dict-item]
+    }
+
+
 def resolve_execution_quote_max_age_ms(
     packet: Mapping[str, Any],
     *,
@@ -140,16 +191,37 @@ def resolve_execution_quote_max_age_ms(
         raw = packet.get("execution_quote_max_age_ms")
         if not isinstance(raw, Mapping):
             return None, ["execution_quote_max_age_invalid"]
-        allowed_keys = {"book", "l5_board", "l5Board", "l5_odd_lot", "l5OddLot", "signal"}
+        allowed_keys = {
+            "book",
+            "l5_board",
+            "l5Board",
+            "l5_odd_lot",
+            "l5OddLot",
+            "signal",
+            "odd_lot_connection_alive",
+            "oddLotConnectionAlive",
+            "odd_lot_stale_board_price_max_ticks",
+            "oddLotStaleBoardPriceMaxTicks",
+        }
         if any(str(key) not in allowed_keys for key in raw.keys()):
             return None, ["execution_quote_max_age_invalid"]
         book = _strict_int(raw.get("book"))
         l5_board, has_board = _extract_aliased_int(raw, "l5_board", "l5Board")
         l5_odd_lot, has_odd = _extract_aliased_int(raw, "l5_odd_lot", "l5OddLot")
+        odd_conn_alive, has_odd_conn = _extract_aliased_int(
+            raw, "odd_lot_connection_alive", "oddLotConnectionAlive"
+        )
+        odd_stale_ticks, has_odd_ticks = _extract_aliased_int(
+            raw, "odd_lot_stale_board_price_max_ticks", "oddLotStaleBoardPriceMaxTicks"
+        )
         if "signal" in raw:
             signal = _strict_int(raw.get("signal"))
             if not _in_bound("signal", signal):
                 return None, ["execution_quote_max_age_invalid"]
+        if has_odd_conn and not _in_bound("odd_lot_connection_alive", odd_conn_alive):
+            return None, ["execution_quote_max_age_invalid"]
+        if has_odd_ticks and not _in_bound("odd_lot_stale_board_price_max_ticks", odd_stale_ticks):
+            return None, ["execution_quote_max_age_invalid"]
         if (
             not has_board
             or not has_odd
@@ -160,7 +232,17 @@ def resolve_execution_quote_max_age_ms(
             or book > l5_odd_lot  # type: ignore[operator]
         ):
             return None, ["execution_quote_max_age_invalid"]
-        return {"book": book, "l5_board": l5_board, "l5_odd_lot": l5_odd_lot}, []
+        return {
+            "book": book,
+            "l5_board": l5_board,
+            "l5_odd_lot": l5_odd_lot,
+            "odd_lot_connection_alive": (
+                odd_conn_alive if has_odd_conn else ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT
+            ),
+            "odd_lot_stale_board_price_max_ticks": (
+                odd_stale_ticks if has_odd_ticks else ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT
+            ),
+        }, []
 
     snapshots = packet.get("execution_snapshots")
     if isinstance(snapshots, Mapping):
@@ -183,7 +265,13 @@ def resolve_execution_quote_max_age_ms(
                 parsed_ages.append(snap_max)  # type: ignore[arg-type]
             if len(set(parsed_ages)) != 1:
                 return None, ["execution_quote_max_age_invalid"]
-            return {"book": parsed_ages[0], "l5_board": None, "l5_odd_lot": None}, []
+            return {
+                "book": parsed_ages[0],
+                "l5_board": None,
+                "l5_odd_lot": None,
+                "odd_lot_connection_alive": None,
+                "odd_lot_stale_board_price_max_ticks": None,
+            }, []
 
     if env is not None:
         raw_env = str(env.get("LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS") or "").strip()
@@ -191,7 +279,13 @@ def resolve_execution_quote_max_age_ms(
             env_max = _strict_env_int(raw_env)
             if not _in_bound("book", env_max):
                 return None, ["execution_quote_max_age_invalid"]
-            return {"book": env_max, "l5_board": None, "l5_odd_lot": None}, []
+            return {
+                "book": env_max,
+                "l5_board": None,
+                "l5_odd_lot": None,
+                "odd_lot_connection_alive": None,
+                "odd_lot_stale_board_price_max_ticks": None,
+            }, []
 
     return None, ["execution_quote_max_age_unavailable"]
 
@@ -251,6 +345,7 @@ def _snapshot_errors(
     intent: Mapping[str, Any],
     *,
     max_snapshot_age_ms: int | None,
+    expected_snapshot_max_age_ms: int | None = None,
     enforce_snapshot_max_age_match: bool = False,
 ) -> list[str]:
     errors: list[str] = []
@@ -259,6 +354,7 @@ def _snapshot_errors(
         return ["execution_snapshots_required"]
     side = str(intent.get("side") or "").lower()
     price = limit_price(intent)
+    expected_match = expected_snapshot_max_age_ms if expected_snapshot_max_age_ms is not None else max_snapshot_age_ms
     for leg in order_legs(intent):
         current_lot = lot_type(leg)
         snapshot = snapshots.get(current_lot)
@@ -276,11 +372,11 @@ def _snapshot_errors(
             errors.append(f"execution_snapshot_stale:{current_lot}")
         if (
             enforce_snapshot_max_age_match
-            and max_snapshot_age_ms is not None
+            and expected_match is not None
             and "max_age_ms" in snapshot
             and snapshot.get("max_age_ms") is not None
         ):
-            if _strict_int(snapshot.get("max_age_ms")) != max_snapshot_age_ms:
+            if _strict_int(snapshot.get("max_age_ms")) != expected_match:
                 errors.append(f"execution_snapshot_max_age_mismatch:{current_lot}")
         if not str(snapshot.get("selected_source") or "").strip():
             errors.append(f"execution_snapshot_source_missing:{current_lot}")
@@ -296,6 +392,15 @@ def _snapshot_errors(
     return errors
 
 
+def _limits(live_config: Mapping[str, Any] | None, env: Mapping[str, str], errors: list[str]):
+    """KV trading:live_config session/freshness bounded by env caps; failure leaves zero limits."""
+    try:
+        return live_limits(live_config, env)
+    except LiveConfigInvalid as exc:
+        errors.append(str(exc))
+        return None, {"max_packet_age_seconds": 0, "max_broker_truth_age_seconds": 0}
+
+
 def validate_execution_packet(
     packet: Mapping[str, Any],
     *,
@@ -303,10 +408,45 @@ def validate_execution_packet(
     env: Mapping[str, str],
     risk_config: Mapping[str, Any] | None,
     daily_side_order_count: int,
+    live_config: Mapping[str, Any] | None = None,
+    fees: Mapping[str, Any] | None = None,
     now: datetime | None = None,
+    trial_authorization_loader: Callable[[], Any] | None = None,
+    service: str | None = None,
+    degraded_sell_control: Mapping[str, Any] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    config, freshness = _limits(live_config, env, errors)
+    intent_preview = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
+    side_preview = str(intent_preview.get("side") or "").lower()
+    approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
+    trial_enabled = is_trial_enabled(env)
+    trial_packet = str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope"))
+    degraded_disabled_sell = (
+        config is not None
+        and config["mode"] == "paper"
+        and not trial_enabled
+        and side_preview == "sell"
+        and matches_degraded_sell_approval(degraded_sell_control, approval)
+    )
+    trial_disabled_paper_packet = (
+        config is not None
+        and config["mode"] == "paper"
+        and not trial_enabled
+        and not degraded_disabled_sell
+        and trial_packet
+    )
+    trial_mode = config is not None and config["mode"] == "paper" and (trial_enabled or degraded_disabled_sell)
+    if config is not None:
+        if config["mode"] == "live" and trial_enabled:
+            errors.append("live_trial_conflicts_with_formal_mode")
+        elif config["mode"] != "live" and not trial_mode:
+            if trial_disabled_paper_packet:
+                # CR r4 F2: return explicit degraded reason when gateway forgot LIVE_TRIAL_ENABLED for a trial packet.
+                errors.append("live_trial_disabled")
+            else:
+                errors.append("live_config_mode_not_live")
     if packet.get("schema_version") != SCHEMA_VERSION:
         errors.append("execution_packet_schema_invalid")
 
@@ -320,21 +460,91 @@ def validate_execution_packet(
 
     generated_at = parse_time(packet.get("generated_at"))
     expires_at = parse_time(packet.get("expires_at"))
-    max_packet_age_seconds = max(1, int(env.get("LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS") or 5))
-    if generated_at is None or (now - generated_at).total_seconds() < -2 or (now - generated_at).total_seconds() > max_packet_age_seconds:
+    max_packet_age_seconds = freshness["max_packet_age_seconds"]
+    if generated_at is None or (now - generated_at).total_seconds() < -CLOCK_SKEW_SECONDS or (now - generated_at).total_seconds() > max_packet_age_seconds:
         errors.append("execution_packet_stale_or_future")
     if expires_at is None or now >= expires_at:
         errors.append("execution_packet_expired")
 
-    approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
-    approved_scope = str(env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
-    approval_expiry = parse_time(env.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
-    if str(approval.get("approved_by") or "").strip() != "Wei":
-        errors.append("explicit_wei_approval_required")
-    if not approved_scope or str(approval.get("scope") or "").strip() != approved_scope:
-        errors.append("live_trading_approval_scope_mismatch")
-    if approval_expiry is None or now >= approval_expiry:
-        errors.append("live_trading_approval_expired")
+    trial_auth: dict[str, Any] | None = None
+    if trial_mode:
+        if str(approval.get("approved_by") or "").strip() != "Wei":
+            errors.append("explicit_wei_approval_required")
+        if str(approval.get("kind") or "").strip() != "trial":
+            errors.append("live_trial_approval_kind_required")
+        if not trial_enabled:
+            # Admitted solely via degraded_disabled_sell (Wei 12/26 AQ: unset LIVE_TRIAL_ENABLED with active unpaused trial resume).
+            pass
+        else:
+            try:
+                trial_auth, trial_sha = load_trial_authorization(
+                    env,
+                    loader=trial_authorization_loader,
+                    service=service,
+                    now=now,
+                )
+            except TrialAuthorizationError as exc:
+                degraded_sell_ok = (
+                    side_preview == "sell"
+                    and exc.reason in DEGRADED_SELL_ONLY_REASONS
+                    and matches_degraded_sell_approval(degraded_sell_control, approval)
+                )
+                if not degraded_sell_ok:
+                    errors.append(exc.reason)
+            else:
+                degraded_sell_packet = (
+                    side_preview == "sell"
+                    and str(approval.get("degraded_sell_only_reason") or "").strip() in DEGRADED_SELL_ONLY_REASONS
+                )
+                scope_and_sha_ok = (
+                    str(approval.get("scope") or "").strip() == trial_approval_scope(trial_sha)
+                    and str(approval.get("trial_authorization_sha256") or "").strip().lower() == trial_sha
+                )
+                if not scope_and_sha_ok:
+                    if side_preview == "sell" and matches_degraded_sell_approval(degraded_sell_control, approval):
+                        # Wei 12/26 AQ (F2 #4): auth replaced before re-open; active trial resume evaluated via resume-time hash.
+                        trial_auth = None
+                    else:
+                        # CR r4 F2: when gateway holds a different trial authorization than a well-formed trial packet,
+                        # return explicit degraded reason so buy-only days still emit the degraded alert.
+                        pkt_scope = str(approval.get("scope") or "").strip()
+                        pkt_sha = str(approval.get("trial_authorization_sha256") or "").strip().lower()
+                        if is_trial_scope(pkt_scope) and is_sha256_hex(pkt_sha) and pkt_scope == trial_approval_scope(pkt_sha):
+                            errors.append("trial_authorization_changed_since_resume")
+                        else:
+                            errors.append("live_trial_approval_mismatch")
+                else:
+                    if not degraded_sell_packet and (
+                        approval.get("degraded_sell_only_reason") is not None
+                        or str(approval.get("controller_release_sha") or "").strip() != trial_auth["controller_release_sha"]
+                        or str(approval.get("gateway_release_sha") or "").strip() != trial_auth["gateway_release_sha"]
+                    ):
+                        errors.append("live_trial_approval_mismatch")
+                    window_err = check_trial_window(trial_auth, now=now, side=side_preview)
+                    if window_err:
+                        errors.append(window_err)
+    elif trial_disabled_paper_packet:
+        # CR r4 F2: trial_disabled_paper_packet already recorded live_trial_disabled above;
+        # validate trial approval shape without adding formal-only approval errors.
+        if str(approval.get("approved_by") or "").strip() != "Wei":
+            errors.append("explicit_wei_approval_required")
+        if str(approval.get("kind") or "").strip() != "trial":
+            errors.append("live_trial_approval_kind_required")
+    else:
+        if str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope")):
+            errors.append("live_trial_cannot_substitute_formal")
+        formal_receipt = str(env.get("LIVE_GATE_RECEIPT_SHA256") or "").strip().lower()
+        trial_hash_present = try_trial_authorization_sha256(env, loader=trial_authorization_loader)
+        if formal_receipt and trial_hash_present and formal_receipt == trial_hash_present:
+            errors.append("live_trial_cannot_substitute_formal")
+        approved_scope = str(env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
+        approval_expiry = parse_time(env.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
+        if str(approval.get("approved_by") or "").strip() != "Wei":
+            errors.append("explicit_wei_approval_required")
+        if not approved_scope or is_trial_scope(approved_scope) or str(approval.get("scope") or "").strip() != approved_scope:
+            errors.append("live_trading_approval_scope_mismatch")
+        if approval_expiry is None or now >= approval_expiry:
+            errors.append("live_trading_approval_expired")
 
     controls = packet.get("controls") if isinstance(packet.get("controls"), Mapping) else {}
     required_true = ("risk_checks_passed", "market_session_open", "trading_day_confirmed", "broker_truth_ready")
@@ -346,8 +556,7 @@ def validate_execution_packet(
     if str(controls.get("market_phase") or "") != "continuous":
         errors.append("unsupported_market_phase")
     tw_now = now.astimezone(ZoneInfo("Asia/Taipei"))
-    minutes = tw_now.hour * 60 + tw_now.minute
-    if tw_now.weekday() >= 5 or not (9 * 60 <= minutes <= 13 * 60 + 30):
+    if config is None or not in_continuous_session(config, tw_now):
         errors.append("runtime_market_session_closed")
     if str(packet.get("trade_date") or "") != tw_now.date().isoformat():
         errors.append("execution_trade_date_mismatch")
@@ -369,8 +578,8 @@ def validate_execution_packet(
     if reference is None or limit_up is None or limit_down is None or not (limit_down <= price <= limit_up):
         errors.append("broker_price_band_invalid")
     broker_observed_at = parse_time(broker_truth.get("observed_at"))
-    max_broker_truth_age_seconds = max(1, int(env.get("LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS") or 5))
-    if broker_observed_at is None or (now - broker_observed_at).total_seconds() < -2 or (now - broker_observed_at).total_seconds() > max_broker_truth_age_seconds:
+    max_broker_truth_age_seconds = freshness["max_broker_truth_age_seconds"]
+    if broker_observed_at is None or (now - broker_observed_at).total_seconds() < -CLOCK_SKEW_SECONDS or (now - broker_observed_at).total_seconds() > max_broker_truth_age_seconds:
         errors.append("broker_truth_stale")
 
     if risk_config is None:
@@ -396,8 +605,13 @@ def validate_execution_packet(
     side = str(intent.get("side") or "").lower()
     shares = requested_shares(intent)
     if side == "buy":
+        if trial_mode and trial_auth is not None and shares * price > float(trial_auth["max_single_order_twd"]):
+            errors.append("trial_single_order_cap_exceeded")
         cash = _positive(broker_truth.get("available_cash"))
-        if cash is None or cash < shares * price * 1.005:
+        required = buy_cash_required(shares, price, fees)
+        if required is None:
+            errors.append("trading_fees_unavailable")
+        elif cash is None or cash < required:
             errors.append("broker_cash_insufficient")
     elif side == "sell":
         position = _integer(broker_truth.get("position_shares"))
@@ -408,11 +622,13 @@ def validate_execution_packet(
 
     quote_limits, limit_errors = resolve_execution_quote_max_age_ms(packet, env=env)
     errors.extend(limit_errors)
+    packet_book_limit = quote_limits["book"] if quote_limits is not None else None
     errors.extend(
         _snapshot_errors(
             packet,
             intent,
-            max_snapshot_age_ms=quote_limits["book"] if quote_limits is not None else None,
+            max_snapshot_age_ms=packet_book_limit,
+            expected_snapshot_max_age_ms=packet_book_limit,
             enforce_snapshot_max_age_match="execution_quote_max_age_ms" in packet,
         )
     )
@@ -426,6 +642,7 @@ def validate_execution_shadow_packet(
     env: Mapping[str, str],
     risk_config: Mapping[str, Any] | None,
     daily_side_order_count: int,
+    live_config: Mapping[str, Any] | None = None,
     now: datetime | None = None,
 ) -> list[str]:
     """Validate market/risk parity without requiring broker login or live approval.
@@ -436,6 +653,7 @@ def validate_execution_shadow_packet(
     """
     errors: list[str] = []
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    config, freshness = _limits(live_config, env, errors)
     if packet.get("schema_version") != SHADOW_SCHEMA_VERSION:
         errors.append("execution_shadow_packet_schema_invalid")
     if not signature_valid(packet, signature, str(env.get("LIVE_EXECUTION_HMAC_SECRET") or "")):
@@ -450,8 +668,8 @@ def validate_execution_shadow_packet(
 
     generated_at = parse_time(packet.get("generated_at"))
     expires_at = parse_time(packet.get("expires_at"))
-    max_packet_age_seconds = max(1, int(env.get("LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS") or 5))
-    if generated_at is None or (now - generated_at).total_seconds() < -2 or (now - generated_at).total_seconds() > max_packet_age_seconds:
+    max_packet_age_seconds = freshness["max_packet_age_seconds"]
+    if generated_at is None or (now - generated_at).total_seconds() < -CLOCK_SKEW_SECONDS or (now - generated_at).total_seconds() > max_packet_age_seconds:
         errors.append("execution_packet_stale_or_future")
     if expires_at is None or now >= expires_at:
         errors.append("execution_packet_expired")
@@ -465,8 +683,7 @@ def validate_execution_shadow_packet(
     if str(controls.get("market_phase") or "") != "continuous":
         errors.append("unsupported_market_phase")
     tw_now = now.astimezone(ZoneInfo("Asia/Taipei"))
-    minutes = tw_now.hour * 60 + tw_now.minute
-    if tw_now.weekday() >= 5 or not (9 * 60 <= minutes <= 13 * 60 + 30):
+    if config is None or not in_continuous_session(config, tw_now):
         errors.append("runtime_market_session_closed")
     if str(packet.get("trade_date") or "") != tw_now.date().isoformat():
         errors.append("execution_trade_date_mismatch")
@@ -507,11 +724,13 @@ def validate_execution_shadow_packet(
 
     quote_limits, limit_errors = resolve_execution_quote_max_age_ms(packet, env=env)
     errors.extend(limit_errors)
+    packet_book_limit = quote_limits["book"] if quote_limits is not None else None
     errors.extend(
         _snapshot_errors(
             packet,
             intent,
-            max_snapshot_age_ms=quote_limits["book"] if quote_limits is not None else None,
+            max_snapshot_age_ms=packet_book_limit,
+            expected_snapshot_max_age_ms=packet_book_limit,
             enforce_snapshot_max_age_match="execution_quote_max_age_ms" in packet,
         )
     )
@@ -532,6 +751,13 @@ def reduce_leg_state(
     event = str(event_type or "").upper()
     broker = str(broker_status or "").replace("OrderStatus.", "").replace("Status.", "").upper()
     if status == "FILLED":
+        return status
+    if status in {"CANCELLED", "REJECTED"}:
+        # CR r4 F2: CANCELLED and REJECTED are terminal states. Subsequent reconciliations
+        # or late fill callbacks may update filled_shares / average_fill_price and may promote
+        # to FILLED only when filled_shares reaches requested_shares; never revert to open.
+        if requested > 0 and filled_shares >= requested:
+            return "FILLED"
         return status
     if broker in {"CANCELLED", "CANCELED"}:
         return "CANCELLED"

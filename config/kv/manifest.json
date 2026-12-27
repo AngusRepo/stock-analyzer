@@ -314,18 +314,21 @@
         },
         "position.executionQuoteMaxAgeMs": {
           "owner": "trading:config",
-          "type": "object{book,l5Board,l5OddLot,signal: integer ms}",
-          "range": "book [500,10000], l5Board [500,30000], l5OddLot [500,60000], signal [5000,180000]; cross-field: book <= l5Board and book <= l5OddLot",
+          "type": "object{book,l5Board,l5OddLot,signal: integer ms; oddLotConnectionAlive?: integer ms; oddLotStaleBoardPriceMaxTicks?: integer ticks}",
+          "range": "book [500,10000], l5Board [500,30000], l5OddLot [500,1800000], signal [5000,180000], oddLotConnectionAlive [5000,300000], oddLotStaleBoardPriceMaxTicks [1,20]; cross-field: book <= l5Board and book <= l5OddLot",
           "default": {
             "book": 1500,
             "l5Board": 3000,
-            "l5OddLot": 10000,
-            "signal": 90000
+            "l5OddLot": 600000,
+            "signal": 90000,
+            "oddLotConnectionAlive": 60000,
+            "oddLotStaleBoardPriceMaxTicks": 5
           },
           "optional": true,
           "default_owner": "worker/src/lib/tradingConfig.ts:EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT",
+          "written_by": "tools/activate_l4_policy.py prepare-position --position-set executionQuoteMaxAgeMs=... (policy chain l4-policy-position-change-v1)",
           "optuna": false,
-          "note": "PAPER-EXEC-FILL-GAP E3: the one owner of execution-time quote freshness (book, L5 board, L5 odd-lot, swing signal; replaces env EXECUTION_BOOK_MAX_AGE_MS, the odd-lot quote age env and the swing 90 s literal). Absent from the merged config until set (Paper grant identity); absent reads the default, which equals the pre-E3 values, so leaving it unset changes no decision. All four fields or none, with cross-field constraint book <= l5Board and book <= l5OddLot (#744); an invalid value fails closed. Not in any Optuna search space. Pre-trade stale_quote DEFER and L4 account valuation stay on position.maxQuoteAgeMs."
+          "note": "PAPER-EXEC-FILL-GAP E3 + board#816: the one owner of execution-time quote freshness (book, L5 board, L5 odd-lot single-symbol max age, swing signal, optional oddLotConnectionAlive stream liveness window, and optional oddLotStaleBoardPriceMaxTicks stale-book board-price deviation guard; replaces env EXECUTION_BOOK_MAX_AGE_MS, the odd-lot quote age env and the swing 90 s literal). Absent from DEFAULT_TRADING_CONFIG / merged config until set (Paper grant identity); absent reads the default. Existing 4-key or 5-key KV values remain valid and default omitted optional keys (oddLotConnectionAlive=60000 ms, oddLotStaleBoardPriceMaxTicks=5 ticks calibrated via 12/23-12/24 M1-c replay). Board-lot rules (book/l5Board/signal/10s heartbeat) are unchanged; odd-lot accepts books up to l5OddLot (default 600000 ms) only when stream connection-alive holds within oddLotConnectionAlive (default 60000 ms) and, for >10s odd-lot books, a fresh 10s board-lot trade price does not deviate outside [odd_bid1, odd_ask1] by more than oddLotStaleBoardPriceMaxTicks Taiwan stock ticks, failing closed otherwise. Cross-field constraint book <= l5Board and book <= l5OddLot (#744); an invalid value fails closed. Not in any Optuna search space. Pre-trade stale_quote DEFER and L4 account valuation stay on position.maxQuoteAgeMs."
         },
         "position.swingEntry": {
           "owner": "trading:config",

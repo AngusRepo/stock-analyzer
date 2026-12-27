@@ -18,8 +18,6 @@ import {
 } from './retentionPredictionsReader'
 import { loadCandidateSignalDates, loadCandidateStockIds } from './priceHorizonProjection'
 import { listLinUcbRewardSourceRows, listLinUcbRewardSourceRowsAcrossDomains } from './metaLearningRewardLedger'
-import { listAdaptiveMetaPolicyReplayRowsAcrossDomains } from './adaptiveMetaPolicyReplayRunner'
-import { META_SHADOW_COLD_MARK_LIMIT, hydrateMatureMetaShadowDecisionRewards } from './metaLearningShadowDecisions'
 import { PREDICTION_COLD_STATS_COLUMNS } from './retentionPredictionColdStats'
 import { seedOpsRetentionDefaults } from './domainSchemaReplay.testSupport'
 import type { Bindings } from '../types'
@@ -106,10 +104,6 @@ async function fixture(drained: boolean) {
               verified ? ((id % 13) - 6) / 100 : null, verified && id % 3 ? ((id % 9) - 4) / 100 : null,
               verified ? 0.4 : null, 1.2, 0.3 + (id % 5) / 10, verified ? `${date} 20:00:00` : null, `${date} 13:30:00`)
         }
-      }
-      for (const arm of ['tree_family', 'do_nothing']) {
-        sql.prepare(`INSERT INTO meta_shadow_decisions(decision_id, policy_id, business_date, symbol, arm_id, evidence_json)
-          VALUES(?,?,?,?,?,?)`).run(`${date}:${stock}:${arm}`, 'NeuralUCB', date, String(stock), arm, '{}')
       }
     }
   }
@@ -322,155 +316,6 @@ test('an archive whose delete never committed is retired by the drain and skippe
   broken.sql.prepare(`UPDATE run_artifacts SET retention_class='ten_year_cold_archive' WHERE artifact_id=?`).run(orphan.artifact_id)
   for (const stock of STOCKS)
     assert.deepEqual(await readPredictionTradeHistory(broken.env, stock, 40), await readPredictionTradeHistory(before.env, stock, 40))
-})
-
-test('adaptive meta-policy replay rows match before and after the drain', async () => {
-  const before = await fixture(false)
-  const after = await fixture(true)
-  for (const options of [{ startDate: '2026-05-01', endDate: '2026-12-01' }, { startDate: '2026-06-01', endDate: '2026-08-10' },
-    { startDate: '2026-05-01', endDate: '2026-12-01', limit: 25 }]) {
-    const expected = await listAdaptiveMetaPolicyReplayRowsAcrossDomains(before.learning, before.core, options)
-    assert.ok(expected.length > 0)
-    const actual = await listAdaptiveMetaPolicyReplayRowsAcrossDomains(after.learning, after.core, { ...options, coldEnv: after.env })
-    assert.deepEqual(actual, expected, JSON.stringify(options))
-  }
-})
-
-test('meta shadow reward hydration matches before and after the drain', async () => {
-  const nowIso = `${BUSINESS_DATE}T05:00:00.000Z`
-  for (const limit of [7, 20000]) {
-    const b = await fixture(false), a = await fixture(true)
-    const expected = await hydrateMatureMetaShadowDecisionRewards(b.learning, { endDate: BUSINESS_DATE, limit, nowIso })
-    const { cold_unavailable_decisions: coldUnavailable, ...actual } = await hydrateMatureMetaShadowDecisionRewards(a.learning,
-      { endDate: BUSINESS_DATE, limit, nowIso, coldEnv: a.env })
-    const { cold_unavailable_decisions: undrainedUnavailable, ...expectedRest } = expected
-    assert.equal(undrainedUnavailable, 0)
-    assert.deepEqual(actual, expectedRest, String(limit))
-    const state = (sql: DatabaseSync) => sql.prepare(`SELECT decision_id, business_date, counterfactual_reward, evidence_json
-      FROM meta_shadow_decisions ORDER BY decision_id`).all() as any[]
-    // Rewards are identical; the drained copy only adds the explicit terminal status to pre-floor
-    // decisions that have no reward in the undrained copy either.
-    const terminal = state(a.sql).filter((row) => JSON.parse(row.evidence_json).outcome_hydration?.status === 'outcome_unavailable_after_cold_scan')
-    assert.equal(terminal.length, coldUnavailable)
-    const undrained = new Map(state(b.sql).map((row) => [row.decision_id, row]))
-    for (const row of terminal) {
-      assert.ok(row.business_date < CUTOFF && row.counterfactual_reward === null)
-      assert.equal(undrained.get(row.decision_id).counterfactual_reward, null, row.decision_id)
-    }
-    const strip = (rows: any[]) => rows.map((row) => terminal.some((t) => t.decision_id === row.decision_id)
-      ? { ...row, evidence_json: '{}' } : row)
-    assert.deepEqual(strip(state(a.sql)), strip(state(b.sql)))
-    if (limit !== 20000) assert.equal(coldUnavailable, 0, 'a truncated page never declares a decision unavailable')
-    if (limit === 20000) {
-      const oldHydrated = a.sql.prepare(`SELECT COUNT(*) n FROM meta_shadow_decisions
-        WHERE business_date < ? AND counterfactual_reward IS NOT NULL`).get(CUTOFF) as { n: number }
-      assert.ok(oldHydrated.n > 0, 'decisions past the hot window hydrate from the archive')
-    }
-  }
-})
-
-test('meta shadow hydration reads each pre-floor chunk once: unmatched decisions become explicit terminal rows', async () => {
-  const after = await fixture(true)
-  // Decisions on dates with no predictions at all (never matchable).
-  for (const [date, sym] of [['2026-05-05', '2330'], ['2026-07-20', '2317']]) {
-    after.sql.prepare(`INSERT INTO meta_shadow_decisions(decision_id, policy_id, business_date, symbol, arm_id, evidence_json)
-      VALUES(?,?,?,?,?,?)`).run(`${date}:${sym}:stuck`, 'NeuralUCB', date, sym, 'tree_family', '{}')
-  }
-  let gets = 0
-  const artifacts = (after.env as any).ARTIFACTS
-  const env = { ...after.env, ARTIFACTS: { put: artifacts.put, async get(key: string) { gets++; return artifacts.get(key) } } } as any
-  const nights = []
-  for (let night = 0; night < 3; night++) {
-    gets = 0
-    const report = await hydrateMatureMetaShadowDecisionRewards(after.learning,
-      { endDate: BUSINESS_DATE, limit: 50000, nowIso: `${BUSINESS_DATE}T05:00:00.000Z`, coldEnv: env })
-    nights.push({ gets, report })
-  }
-  assert.ok(nights[0].gets > 0 && nights[0].report.cold_unavailable_decisions >= 2)
-  assert.equal(nights[1].gets, 0, 'second night: no R2 get')
-  assert.equal(nights[2].gets, 0)
-  assert.equal(nights[1].report.cold_unavailable_decisions, 0)
-  const stuck = after.sql.prepare(`SELECT counterfactual_reward, evidence_json FROM meta_shadow_decisions
-    WHERE decision_id LIKE '%:stuck'`).all() as any[]
-  assert.equal(stuck.length, 2)
-  for (const row of stuck) {
-    assert.equal(row.counterfactual_reward, null, 'never a fake reward')
-    assert.equal(JSON.parse(row.evidence_json).outcome_hydration.reason, 'no_verified_prediction_in_hot_window_or_released_cold_archive')
-  }
-  const pendingOld = after.sql.prepare(`SELECT COUNT(*) n FROM meta_shadow_decisions WHERE counterfactual_reward IS NULL
-    AND business_date < ? AND instr(evidence_json, '"outcome_unavailable_after_cold_scan"') = 0`).get(CUTOFF) as { n: number }
-  assert.equal(pendingOld.n, 0, 'every pre-floor decision is hydrated or explicitly unavailable')
-})
-
-test('before the drain reaches a date, its pending decisions stay pending with no presence seek or write', async () => {
-  const before = await fixture(false)
-  // Old decisions with no prediction rows at all: before the drain nothing proves they are unavailable.
-  for (const [date, sym] of [['2026-05-05', '2330'], ['2026-07-20', '2317']]) {
-    before.sql.prepare(`INSERT INTO meta_shadow_decisions(decision_id, policy_id, business_date, symbol, arm_id, evidence_json)
-      VALUES(?,?,?,?,?,?)`).run(`${date}:${sym}:stuck`, 'NeuralUCB', date, sym, 'tree_family', '{}')
-  }
-  const statements: string[] = []
-  const learning = { prepare(query: string) { statements.push(query); return before.learning.prepare(query) } } as unknown as D1Database
-  const report = await hydrateMatureMetaShadowDecisionRewards(learning,
-    { endDate: BUSINESS_DATE, limit: 50000, nowIso: `${BUSINESS_DATE}T05:00:00.000Z`, coldEnv: before.env })
-  assert.equal(report.cold_unavailable_decisions, 0)
-  assert.equal(statements.filter((q) => /idx_pred_date_stock_model_generated/.test(q) && /SELECT 1 AS present/.test(q)).length, 0,
-    'no per-decision presence seek before the drain')
-  assert.equal(statements.filter((q) => /UPDATE meta_shadow_decisions\s+SET evidence_json/.test(q)).length, 0)
-  const marked = before.sql.prepare(`SELECT COUNT(*) n FROM meta_shadow_decisions
-    WHERE instr(evidence_json, '"outcome_unavailable_after_cold_scan"') > 0`).get() as { n: number }
-  assert.equal(marked.n, 0)
-})
-
-test('a partly drained history marks only decisions up to the released frontier', async () => {
-  const partial = await fixture(false)
-  for (const [date, sym] of [['2026-05-05', '2330'], ['2026-07-20', '2317']]) {
-    partial.sql.prepare(`INSERT INTO meta_shadow_decisions(decision_id, policy_id, business_date, symbol, arm_id, evidence_json)
-      VALUES(?,?,?,?,?,?)`).run(`${date}:${sym}:stuck`, 'NeuralUCB', date, sym, 'tree_family', '{}')
-  }
-  // One small round: only the oldest rows (2026-05-04) leave the hot table.
-  const result = await runRetentionHotWindowDrain(partial.env, { policyIds: ['learning_lineage_v1'], businessDate: BUSINESS_DATE,
-    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE, limitPerDataset: 5, maxRounds: 1, budgetMs: 120_000 })
-  assert.notEqual(result.status, 'error', JSON.stringify(result))
-  const frontier = await releasedPredictionFrontier(partial.env as any, '2026-01-01')
-  assert.ok(frontier && frontier < '2026-05-05', String(frontier))
-  const seeks: unknown[][] = []
-  const learning = { prepare(query: string) {
-    const statement = partial.learning.prepare(query)
-    if (!/SELECT 1 AS present/.test(query)) return statement
-    return { bind(...values: unknown[]) { seeks.push(values); return statement.bind(...values) } }
-  } } as unknown as D1Database
-  await hydrateMatureMetaShadowDecisionRewards(learning,
-    { endDate: BUSINESS_DATE, limit: 50000, nowIso: `${BUSINESS_DATE}T05:00:00.000Z`, coldEnv: partial.env })
-  assert.ok(seeks.every(([date]) => String(date) <= frontier!), 'no presence seek past the frontier')
-  const marked = partial.sql.prepare(`SELECT decision_id, business_date FROM meta_shadow_decisions
-    WHERE instr(evidence_json, '"outcome_unavailable_after_cold_scan"') > 0`).all() as any[]
-  assert.ok(marked.every((row) => row.business_date <= frontier!), JSON.stringify(marked))
-  const stuck = partial.sql.prepare(`SELECT evidence_json FROM meta_shadow_decisions WHERE decision_id LIKE '%:stuck'`).all() as any[]
-  assert.equal(stuck.length, 2)
-  assert.ok(stuck.every((row) => row.evidence_json === '{}'), 'dates past the frontier stay pending')
-})
-
-test('terminal marks are capped per run and the backlog drains oldest first on later runs', async () => {
-  const after = await fixture(true)
-  for (let i = 0; i < META_SHADOW_COLD_MARK_LIMIT + 50; i++) {
-    after.sql.prepare(`INSERT INTO meta_shadow_decisions(decision_id, policy_id, business_date, symbol, arm_id, evidence_json)
-      VALUES(?,?,?,?,?,?)`).run(`2026-05-05:${9000 + i}:stuck`, 'NeuralUCB', '2026-05-05', String(9000 + i), 'tree_family', '{}')
-  }
-  const run = () => hydrateMatureMetaShadowDecisionRewards(after.learning,
-    { endDate: BUSINESS_DATE, limit: 50000, nowIso: `${BUSINESS_DATE}T05:00:00.000Z`, coldEnv: after.env })
-  const first = await run()
-  assert.equal(first.cold_unavailable_decisions, META_SHADOW_COLD_MARK_LIMIT)
-  const stuckMarked = (after.sql.prepare(`SELECT decision_id, instr(evidence_json, '"outcome_unavailable_after_cold_scan"') > 0 AS marked
-    FROM meta_shadow_decisions WHERE decision_id LIKE '2026-05-05:%:stuck' ORDER BY decision_id`).all() as any[]).map((row) => Number(row.marked))
-  const firstPending = stuckMarked.indexOf(0)
-  assert.ok(firstPending >= 0 && stuckMarked.slice(firstPending).every((m) => m === 0), 'marked oldest first, in decision order')
-  let total = first.cold_unavailable_decisions
-  for (let night = 0; night < 3; night++) total += (await run()).cold_unavailable_decisions
-  const pendingOld = after.sql.prepare(`SELECT COUNT(*) n FROM meta_shadow_decisions WHERE counterfactual_reward IS NULL
-    AND business_date < ? AND instr(evidence_json, '"outcome_unavailable_after_cold_scan"') = 0`).get(CUTOFF) as { n: number }
-  assert.equal(pendingOld.n, 0, 'later runs finish the backlog')
-  assert.ok(total >= META_SHADOW_COLD_MARK_LIMIT + 50)
 })
 
 test('the drain keeps whole-history totals of the deleted rows for verify period=all', async () => {

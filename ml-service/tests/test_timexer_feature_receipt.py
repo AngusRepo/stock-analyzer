@@ -131,7 +131,7 @@ def test_batch_predict_reads_only_npz_shards(monkeypatch, names_in_inventory):
             'checksum': 'a' * 64,
         },
         feature_source=reference, signal_date='2026-10-05',
-        version='v1', bucket=bucket,
+        version='v1', bucket=bucket, expected_sessions=['2026-10-05'],
     )
     assert [row['symbol'] for row in rows] == ['2330']
     assert bucket.downloads.count(shard_path) == 1
@@ -168,7 +168,7 @@ def test_batch_predict_runs_only_on_features_built_under_the_artifacts_contract(
             artifact_identity={'model': 'TimeXer', 'version': 'v1', 'artifact_id': 'test', 'artifact_path': 'model.pt',
                                'metadata_path': 'model.json', 'checksum': 'a' * 64},
             feature_source=reference, signal_date='2026-10-05', version='v1', bucket=bucket,
-            pit_feature_sources=pit_sources)
+            pit_feature_sources=pit_sources, expected_sessions=['2026-10-05'])
     if artifact_version:
         # C28-02 P2: a PIT artifact reads only its version's daily source, never the legacy one.
         with pytest.raises(ValueError, match='timexer_pit_feature_source_missing'):
@@ -197,5 +197,6 @@ def test_a_legacy_artifact_ignores_pit_sources_on_a_pit_day(monkeypatch):
         artifact_identity={'model': 'TimeXer', 'version': 'v1', 'artifact_id': 'test', 'artifact_path': 'model.pt',
                            'metadata_path': 'model.json', 'checksum': 'a' * 64},
         feature_source=reference, signal_date='2026-10-05', version='v1', bucket=bucket,
-        pit_feature_sources={'pit-availability-contract-v1': {'schema_version': 'not-a-source'}})
+        pit_feature_sources={'pit-availability-contract-v1': {'schema_version': 'not-a-source'}},
+        expected_sessions=['2026-10-05'])
     assert [row['symbol'] for row in rows] == ['2330']

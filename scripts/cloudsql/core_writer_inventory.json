@@ -819,7 +819,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5582,
+      "line": 5578,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -2122,7 +2122,7 @@
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
-      "line": 117,
+      "line": 115,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "T1",
@@ -2400,7 +2400,7 @@
     },
     {
       "file": "ml-controller/services/research_trial_ledger.py",
-      "line": 137,
+      "line": 51,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "C1/C2",

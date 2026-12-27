@@ -2152,10 +2152,10 @@ def _extract_programmatic_rewrite_caps(repo_root: Path) -> tuple[dict[str, tuple
         r"\bconst\s+DEFAULT_LOOKBACK_DAYS\s*=\s*(\d+)",
         "matureSelectionEvidenceRecovery.DEFAULT_LOOKBACK_DAYS",
     )
-    cold_mark_limit = _parse_int(
-        "worker/src/lib/metaLearningShadowDecisions.ts",
-        r"\bexport\s+const\s+META_SHADOW_COLD_MARK_LIMIT\s*=\s*(\d+)",
-        "metaLearningShadowDecisions.META_SHADOW_COLD_MARK_LIMIT",
+    meta_shadow_hot = _parse_int(
+        "worker/src/lib/retentionLearningDrainGates.ts",
+        r"dataset:\s*'meta_shadow_decisions'[^\n]*hotRetentionDays:\s*(\d+)",
+        "retentionLearningDrainGates.meta_shadow_decisions.hotRetentionDays",
     )
     verify_horizon = _parse_int(
         "ml-controller/services/verify_service.py",
@@ -2199,11 +2199,11 @@ def _extract_programmatic_rewrite_caps(repo_root: Path) -> tuple[dict[str, tuple
                 effective_v1,
                 f"matureSelectionEvidenceRecovery.ts DEFAULT_LOOKBACK_DAYS={effective_v1}",
             )
-    if cold_mark_limit is not None and cold_mark_limit > 0:
-        # Daily cold-archive hydration & markColdUnavailableDecisions mutates 190-205d+ old rows (SPEC 12/22).
+    if meta_shadow_hot is not None and meta_shadow_hot > 0:
+        # Runtime metaLearningShadowDecisions.ts retired (board#830); retention drain DELETE remains active.
         caps["meta_shadow_decisions"] = (
-            205,
-            f"metaLearningShadowDecisions.ts cold-archive hydration/marking (META_SHADOW_COLD_MARK_LIMIT={cold_mark_limit}, >=205d)",
+            meta_shadow_hot,
+            f"retentionLearningDrainGates.ts meta_shadow_decisions hotRetentionDays={meta_shadow_hot}",
         )
     if verify_horizon is not None and verify_grace is not None:
         # Calendar span covering 5 trading sessions (~7-11d) + stale_grace_days (10d).

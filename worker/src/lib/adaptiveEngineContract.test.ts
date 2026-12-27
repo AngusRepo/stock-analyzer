@@ -57,25 +57,14 @@ function makeFakeDb(calls: Array<{ sql: string; binds: unknown[] }>, riskRow: Re
             return { run_date: '2026-06-08', state_json: state, state_checksum: checksum }
           }
           if (sql.includes('FROM market_risk')) return riskRow
-          if (sql.includes('SUM(correct_count)')) return { avg_acc: 0.5, sample_count: 120, model_count: 3 }
+          if (/model_accuracy/i.test(sql)) {
+            throw new Error(`retired model_accuracy table must not be queried: ${sql}`)
+          }
           return null
         },
         async all() {
-          if (sql.includes("period='30d'")) {
-            return {
-              results: [
-                { model_name: 'LightGBM', total_count: 80, accuracy: 0.55, profit_factor: 1.2 },
-                { model_name: 'TabM', total_count: 40, accuracy: 0.40, profit_factor: 0.8 },
-              ],
-            }
-          }
-          if (sql.includes("period='90d'")) {
-            return {
-              results: [
-                { model_name: 'LightGBM', total_count: 180, accuracy: 0.58, profit_factor: 1.1 },
-                { model_name: 'TabM', total_count: 90, accuracy: 0.45, profit_factor: 0.9 },
-              ],
-            }
+          if (/model_accuracy/i.test(sql)) {
+            throw new Error(`retired model_accuracy table must not be queried: ${sql}`)
           }
           return { results: [] }
         },
@@ -180,15 +169,9 @@ void (async () => {
     assert(riskCalls.length === 1 && riskCalls[0].sql.includes('WHERE date <= ?'), 'adaptive market risk must be read as of the run date')
     assert(riskCalls[0].binds.length === 1 && riskCalls[0].binds[0] === twToday, 'daily adaptive run must read market risk as of the TW wall-clock date')
     assert(requestBody.market.risk_score === 80 && requestBody.market.risk_level === 'red', 'risk-assess payload must carry the as-of market risk row')
-    const modelAccuracyCalls = dbCalls.filter((call) => call.sql.includes('FROM model_accuracy'))
-    assert(modelAccuracyCalls.length >= 3, 'adaptive update should query active-8 model_accuracy evidence')
-    assert(modelAccuracyCalls.every((call) => call.sql.includes('model_name IN')), 'model_accuracy evidence queries must be scoped to active-8 models')
-    const allBinds = modelAccuracyCalls.flatMap((call) => call.binds)
-    assert(allBinds.includes('LightGBM') && allBinds.includes('TabM') && allBinds.includes('iTransformer') && !allBinds.includes('TimesFM'), 'active-8 model binds must include tree, TabM, sequence and exclude TimesFM sidecar')
-    assert(!allBinds.includes('CatBoost'), 'active-8 adaptive evidence must not bind retired CatBoost')
-    assert(requestBody.accuracy.active_9_quality_30d === 0.5, 'risk-assess payload must include Active-8 direct-alpha confidence quality')
-    assert(requestBody.accuracy.active_9_samples_30d === 120, 'risk-assess payload must include Active-8 direct-alpha sample count')
-    assert(requestBody.accuracy.rows_30d[0].accuracy === 0.55, 'risk-assess rows_30d must carry per-model accuracy for the controller hook')
+    const modelAccuracyCalls = dbCalls.filter((call) => /model_accuracy/i.test(call.sql))
+    assert(modelAccuracyCalls.length === 0, 'adaptive update must not query retired model_accuracy')
+    assert(!('accuracy' in requestBody), 'risk-assess payload must omit retired accuracy block')
     assert(requestBody.market.regime === 'sideways', 'risk-assess payload must carry immutable HMM regime family')
     assert(requestBody.market.regime_as_of_date === '2026-06-08', 'risk-assess payload must carry regime evidence date')
     assert(requestBody.market.regime_source === 'hmm', 'risk-assess payload must reject legacy or fallback regime sources')

@@ -10,7 +10,7 @@ import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, 
 import { useQuery } from '@tanstack/react-query'
 import { useLocation, useSearch } from 'wouter'
 import { nextFillPageSize, pageKeepingFirstRow, TRADE_HISTORY_MIN_PAGE_SIZE, tradeHistoryMinFillHeight } from '@/lib/tradeHistoryFill'
-import { paperApi, backtestApi, adaptiveApi, recommendationsApi } from '@/lib/api'
+import { paperApi, backtestApi, recommendationsApi } from '@/lib/api'
 import { useAuth } from '@/_core/hooks/useAuth'
 import { Bot, ArrowUpRight, ArrowDownRight, ChevronDown, ChevronRight } from 'lucide-react'
 import { StockFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPanel'
@@ -1408,62 +1408,6 @@ function BacktestCard() {
   )
 }
 
-// ─── Adaptive Params Card ────────────────────────────────────────────────────
-
-function AdaptiveParamsCard() {
-  const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ['adaptive', 'params'],
-    queryFn: adaptiveApi.get,
-    staleTime: 5 * 60_000,
-  })
-
-  if (isLoading) return <SubBlock title="調整參數"><DataState kind="loading" className="px-0" /></SubBlock>
-  if (error && !data) {
-    return (
-      <SubBlock title="調整參數">
-        <DataState kind="error" title="調整參數讀取失敗" code={error instanceof Error ? error.message : undefined} onRetry={() => { void refetch() }} className="px-0" />
-      </SubBlock>
-    )
-  }
-  if (!data || !data.computed_at) return <SubBlock title="調整參數"><p className="text-muted-foreground text-xs">尚未計算（今日 16:05 後可用）</p></SubBlock>
-
-  const confThreshold = data.confidence_threshold ?? 0.60
-  // Score the adaptive update was computed with; it carries no level, so it is not colored as one.
-  const riskScore     = typeof data.market_risk_score === 'number' && Number.isFinite(data.market_risk_score) ? data.market_risk_score : null
-  const acc30d        = data.recent_accuracy_30d ?? 0
-  const banditMult    = data.bandit_max_mult ?? 2.5
-  const forceExplore  = data.bandit_force_explore ?? false
-  const slOverride    = data.sl_tp_override
-  const version       = data.version ?? 0
-  const computedAt    = data.computed_at ? data.computed_at.slice(0, 16).replace('T', ' ') : '-'
-
-  const confColor = confThreshold > 0.65 ? 'text-warn' : confThreshold < 0.58 ? 'text-ok' : 'text-foreground/80'
-
-  const items: { label: string; value: string; cls: string }[] = [
-    { label: '信心門檻', value: confThreshold.toFixed(2), cls: confColor },
-    { label: '風險分數', value: riskScore == null ? '待接資料' : String(riskScore), cls: 'text-foreground/80' },
-    { label: '30 日準確率', value: `${(acc30d * 100).toFixed(0)}%`, cls: acc30d >= 0.6 ? 'text-ok' : 'text-warn' },
-    { label: 'Bandit 倍數', value: forceExplore ? '強制探索' : `×${banditMult.toFixed(1)}`, cls: forceExplore ? 'text-warn' : 'text-foreground/80' },
-  ]
-  return (
-    <SubBlock title="調整參數" meta={`v${version} · ${computedAt}`}>
-      <div className="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-4 xl:grid-cols-2">
-        {items.map((it) => (
-          <div key={it.label}>
-            <div className="text-xs text-muted-foreground">{it.label}</div>
-            <div className={`text-sm sv-num ${it.cls}`}>{it.value}</div>
-          </div>
-        ))}
-      </div>
-      {slOverride && (
-        <div className="mt-2 border-l-2 border-border px-2 py-1 text-xs text-muted-foreground">
-          SL +{slOverride.sl_add} / TP +{slOverride.tp_add} 參考值（未套用：Paper 不使用此欄位）
-        </div>
-      )}
-    </SubBlock>
-  )
-}
-
 // ─── Trade Journal Analytics ────────────────────────────────────────────────
 
 
@@ -1659,14 +1603,11 @@ export default function BotDashboard() {
               </BotSection>
             </DeferredRender>
 
-            {/* Tab 2 Row 3：L4 換倉追蹤（左）＋回測與調整參數（右）；無換倉追蹤時右側自動撐滿 */}
+            {/* Tab 2 Row 3：L4 換倉追蹤（左）＋回測（右）；無換倉追蹤時右側自動撐滿 */}
             <div className="flex flex-col gap-3 xl:flex-row xl:items-start">
               <RotationAudit className="min-w-0 xl:w-[calc((100%-0.75rem)/2)] xl:shrink-0" />
-              <BotSection title="回測與調整參數" kicker="先看 MDD／Calmar，再看 Sharpe／Sortino，最後 PF／期望值" className="min-w-0 flex-1">
-                <div className="grid grid-cols-1 md:grid-cols-2 md:divide-x md:divide-border md:[&>*]:border-b-0">
-                  <BacktestCard />
-                  <AdaptiveParamsCard />
-                </div>
+              <BotSection title="回測" kicker="先看 MDD／Calmar，再看 Sharpe／Sortino，最後 PF／期望值" className="min-w-0 flex-1">
+                <BacktestCard />
               </BotSection>
             </div>
           </div>

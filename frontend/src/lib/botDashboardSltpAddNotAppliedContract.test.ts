@@ -6,8 +6,9 @@ function assert(condition: unknown, message: string): void {
 
 const botDashboard = readFileSync('src/pages/BotDashboard.tsx', 'utf8')
 
-// Paper never applies the risk-level SL/TP add (Wei 10/30 B).
+// Paper never applies the risk-level SL/TP add (Wei 10/30 B), and Card #233 Part A
+// removed the retired AdaptiveParamsCard section from BotDashboard entirely.
 assert(
-  botDashboard.includes('未套用：Paper 不使用此欄位') && !botDashboard.includes('高風險 regime 加寬'),
-  'BotDashboard must not present the SL/TP add as applied',
+  !botDashboard.includes('sl_tp_override') && !botDashboard.includes('高風險 regime 加寬'),
+  'BotDashboard must not render sl_tp_override or present the SL/TP add as applied',
 )

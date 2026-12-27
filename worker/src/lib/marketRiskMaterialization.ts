@@ -6,6 +6,7 @@ import { buildMarketRegimeFactorPacket,upsertMarketRegimeFactorPacket,validFacto
 import { readMarketRegimeStateForDate,readMarketRegimeStateHistory } from './marketRegimeState'
 import { getRiskConfig,riskConfigUnavailable,riskScoringPolicy } from './riskConfig'
 import { marketRiskLevelPolicy,storedRiskV2Drift,storedRiskV2FromQuality } from './marketRiskStressV2'
+import { resolveTwTradingSession } from './schedulerPolicy'
 export const MARKET_RISK_LATEST_CACHE_KEYS = [
   'market:risk:latest',
   'market:risk:latest:v4-context',
@@ -27,10 +28,115 @@ async function storedRiskV2Statement(db:D1Database,quality:any,qualityChecksum:s
     canonicalRiskJson(stress),await riskPacketChecksum(stress),new Date().toISOString())
 }
 
+async function findEarliestQualifiedMarketRiskDate(coreDb: D1Database): Promise<string | null> {
+  const { results } = await coreDb.prepare(`
+    SELECT date, schema_version, status, known_score, upper_score, json, checksum
+      FROM market_risk_quality_v1
+     WHERE schema_version = 'market-risk-quality-v1'
+       AND status IN ('complete', 'bounded')
+       AND known_score = upper_score
+       AND known_score BETWEEN 0 AND 100
+     ORDER BY date ASC
+  `).all<{
+    date: string
+    schema_version: string
+    status: string
+    known_score: number
+    upper_score: number
+    json: string
+    checksum: string
+  }>()
+  for (const row of results ?? []) {
+    try {
+      const decoded = JSON.parse(row.json ?? 'null')
+      if (
+        decoded?.schema_version === 'market-risk-quality-v1'
+        && decoded?.date === row.date
+        && (decoded?.status === 'complete' || decoded?.status === 'bounded')
+        && decoded?.status === row.status
+        && decoded?.known_score === row.known_score
+        && decoded?.upper_score === row.upper_score
+        && Array.isArray(decoded?.critical_missing)
+        && decoded.critical_missing.length === 0
+        && await riskPacketChecksum(decoded) === row.checksum
+      ) {
+        return row.date
+      }
+    } catch {
+      continue
+    }
+  }
+  return null
+}
+
+async function alertHolidayCalendarUnavailable(env: Bindings, twDate: string, reason: string): Promise<void> {
+  const dedupKey = `cron:alert:market-risk-holiday-calendar:${twDate}`
+  let alreadyAlerted = false
+  try {
+    alreadyAlerted = Boolean(await env.KV.get(dedupKey))
+    if (!alreadyAlerted) {
+      await env.KV.put(dedupKey, '1', { expirationTtl: 86400 })
+    }
+  } catch {
+    // KV itself may be down; do not suppress the alert.
+  }
+  if (alreadyAlerted) return
+  try {
+    const { sendOperatorAlertBestEffort } = await import('./operatorAlert')
+    await sendOperatorAlertBestEffort(
+      env,
+      'market-risk-materialization',
+      `Holiday calendar unavailable for ${twDate} (${reason}); continuing market_risk write with existing behavior.`,
+    )
+  } catch {
+    // Alerting must never block market_risk materialization.
+  }
+}
+
 export async function recomputeDailyMarketRisk(env:Bindings,twDate:string) {
   const parsed=new Date(twDate+'T00:00:00Z')
   if(!/^\d{4}-\d{2}-\d{2}$/.test(twDate)||!Number.isFinite(parsed.getTime())||parsed.toISOString().slice(0,10)!==twDate||twDate>twToday())throw new Error('market_risk_date_invalid')
+  // Non-trading days (weekends, TWSE holidays, ad-hoc closures) never write market_risk; if the holiday
+  // calendar cannot be read, preserve current write behavior and warn/alert the operator.
+  let holidayCalendarUnavailableReason: string | null = null
+  try {
+    const session = await resolveTwTradingSession(env.KV, twDate, env)
+    if (!session.trading) {
+      console.log(`[ML V2] Skipping market_risk materialization for non-trading date=${twDate} reason=${session.reason}`)
+      return {
+        date: twDate,
+        skipped: true as const,
+        written: false as const,
+        skip_reason: session.reason,
+        owner: 'market-risk-quality-v1' as const,
+        quality_status: 'skipped' as const,
+        known_score: null,
+        upper_score: null,
+        quality_checksum: null,
+        model_training: false as const,
+        prediction_pipeline_started: false as const,
+        risk_config_unavailable: false as const,
+      }
+    }
+    if (session.holidaySchedule === 'unavailable') {
+      holidayCalendarUnavailableReason = `twse_holiday_schedule_unavailable:${twDate.slice(0, 4)}`
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    holidayCalendarUnavailableReason = `trading_session_lookup_failed:${detail.slice(0, 160)}`
+  }
   const marketDb=databaseForDataDomain(env,'market'),coreDb=databaseForDataDomain(env,'core')
+  // Guard against extending qualified market_risk_quality_v1 history earlier (which changes HMM v2 history length).
+  const earliestQualifiedDate = await findEarliestQualifiedMarketRiskDate(coreDb)
+  if (earliestQualifiedDate && twDate < earliestQualifiedDate) {
+    throw new Error(
+      `market_risk_pre_qualified_history_forbidden:refusing to recompute ${twDate} earlier than earliest qualified market_risk_quality_v1 date ${earliestQualifiedDate} to preserve HMM v2 history length`,
+    )
+  }
+  if (holidayCalendarUnavailableReason) {
+    console.warn(`[ML V2] Holiday calendar unavailable for ${twDate} (${holidayCalendarUnavailableReason}); proceeding with market_risk materialization`)
+    await alertHolidayCalendarUnavailable(env, twDate, holidayCalendarUnavailableReason)
+  }
   const riskConfig=await getRiskConfig(env.KV)
   // A missing / unreadable trading:risk_config never writes v2. The KV-independent v1 row + receipt and a packet
   // flagged as built on built-in defaults are still written (what main wrote), so HMM still runs and the runtime
@@ -142,9 +248,10 @@ export async function recomputeDailyMarketRisk(env:Bindings,twDate:string) {
   }
   const readback=await databaseForDataDomain(env,'core').prepare('SELECT r.risk_score,q.* FROM market_risk r JOIN market_risk_quality_v1 q ON r.date=q.date WHERE r.date=?').bind(twDate).first<any>()
   if(!readback||readback.date!==twDate||readback.risk_score!==readback.upper_score||await riskPacketChecksum(JSON.parse(readback.json))!==readback.checksum)throw new Error('market_risk_quality_readback_failed')
-  const result={date:twDate,owner:'market-risk-quality-v1' as const,quality_status:readback.status,
+  const result={date:twDate,skipped:false as const,written:true as const,owner:'market-risk-quality-v1' as const,quality_status:readback.status,
     known_score:readback.known_score,upper_score:readback.upper_score,quality_checksum:readback.checksum,
-    model_training:false,prediction_pipeline_started:false}
+    model_training:false as const,prediction_pipeline_started:false as const,
+    ...(holidayCalendarUnavailableReason ? {holiday_calendar_unavailable:true as const} : {})}
   // No v2 under an unavailable config: after KV is back, rerun this date to write v2 and an unflagged packet.
   if(configUnavailable)return {...result,risk_config_unavailable:true as const}
   const stress=await coreDb.prepare('SELECT * FROM market_risk_stress_v2 WHERE date=?').bind(twDate).first<any>()

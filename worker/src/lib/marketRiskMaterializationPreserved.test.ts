@@ -40,6 +40,10 @@ void (async () => {
   assert.equal(riskConfigUnavailable(forged), false); assert.equal(forged.portfolio.configUnavailable, undefined)
 
   const f = l4NativeFixture()
+  f.kvs.set('market:twse_holiday_schedule:v2:2026', JSON.stringify({
+    schemaVersion: 'twse-holiday-schedule-v2', dates: ['2026-01-01'], loadedAt: '2026-01-01T00:00:00Z', source: 'twse.rwd.holidaySchedule',
+  }))
+  f.kvs.set(`market:twse_adhoc_closure_check:v1:${date}`, 'open')
   try {
     const q = fixtureQuality(date, 40, 30000, 29900, undefined, inputs)
     f.sqls.core.prepare('INSERT OR REPLACE INTO market_risk_quality_v1(date,schema_version,status,known_score,upper_score,json,checksum,updated_at) VALUES(?,?,?,?,?,?,?,?)')

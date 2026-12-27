@@ -854,5 +854,5 @@ adminConfigCoreRoutes.post('/api/admin/risk/recompute',async c=>{
     const result=await recomputeDailyMarketRisk(c.env,body.run_date)
     // Written without trading:risk_config (no v2, packet flagged): the rerun has not repaired the date yet.
     return c.json(result,result.risk_config_unavailable?503:200)}
-  catch{return c.json({error:'dated_market_risk_materialization_failed'},409)}
+  catch(error:any){return c.json({error:'dated_market_risk_materialization_failed',detail:error?.message??String(error)},409)}
 })

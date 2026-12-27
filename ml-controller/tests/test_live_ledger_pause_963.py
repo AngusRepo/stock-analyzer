@@ -3846,28 +3846,75 @@ def test_pre_merge_supersedes_already_superseded_rejected_with_latest_id_and_clo
 
 
 def test_pre_merge_supersedes_already_superseded_mutation_kill(monkeypatch, tmp_path: Path):
-    """Mutation kill: disabling the already-superseded guard allows 3rd targeting 1st to slip in,
-    summing 98558 + 99558 = 198116 and breaking cash reconciliation."""
+    """Mutation kill: with the read-side guard disabled, the INSERT itself still refuses the 3rd
+    correction targeting 1st, so 98558 + 99558 = 198116 can never be summed."""
     from services import live_position_alignment as lpa
 
     close, run, _ = _cr4_env(tmp_path)
     base = ("--kind", "manual_sell", "--symbol", "2330", "--broker-shares", "0", "--evidence-sha256", "a" * 64)
     _, first = run(*base, "--expected-delta-shares", "-1000", "--net-proceeds-twd", "995580")
-    _, _second = run(
+    _, second = run(
         *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "98558",
         "--supersedes-alignment-id", first["alignment_id"],
     )
 
-    # Simulate guard removal -> 3rd targeting 1st is accepted and breaks reconciliation!
-    monkeypatch.setattr(lpa, "find_latest_superseding_alignment_id", lambda *a, **kw: None)
-    code_mut, mut_out = run(
+    with monkeypatch.context() as patched:
+        patched.setattr(lpa, "find_latest_superseding_alignment_id", lambda *a, **kw: None)
+        code_mut, mut_out = run(
+            *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
+            "--supersedes-alignment-id", first["alignment_id"],
+        )
+    assert code_mut == 1 and mut_out["reason"] == "live_position_alignment_not_persisted"
+    code, _ = run(
         *base, "--expected-delta-shares", "0", "--net-proceeds-twd", "99558",
-        "--supersedes-alignment-id", first["alignment_id"],
+        "--supersedes-alignment-id", second["alignment_id"],
     )
-    assert code_mut == 0 and mut_out["applied"] is True
-    broken = close("2026-12-15", "14:30", 100_000.0, settlements=[("2026-12-17", 99_558.0)])
-    assert broken["reason"] == "live_ledger_cash_reconciliation_mismatch"
-    assert broken["reconciliation"]["manual_sell_proceeds_twd"] == 98_558.0 + 99_558.0
+    assert code == 0
+    done = close("2026-12-15", "14:30", 100_000.0, settlements=[("2026-12-17", 99_558.0)])
+    assert done["status"] == "ok" and done["reconciliation"]["manual_sell_proceeds_twd"] == 99_558.0
+
+
+def test_two_corrections_of_same_alignment_race_on_d1_writes_only_one(tmp_path: Path):
+    """D1 has no advisory lock: B finishes between A's check and A's INSERT; A must be refused."""
+    from services.live_position_alignment import align_ledger_with_broker
+
+    close, run, conn = _cr4_env(tmp_path)
+    code, first = run(
+        "--kind", "manual_sell", "--symbol", "2330", "--broker-shares", "0", "--evidence-sha256", "c" * 64,
+        "--expected-delta-shares", "-1000", "--net-proceeds-twd", "995580",
+    )
+    assert code == 0
+
+    def query(sql, params, _timeout):
+        cur = conn.execute(sql, params or [])
+        cols = [c[0] for c in cur.description]
+        return [dict(zip(cols, tuple(row))) for row in cur.fetchall()]
+
+    def execute(sql, params, _timeout):
+        conn.execute(sql, params or [])
+        conn.commit()
+        return {"ok": True}
+
+    def correct(request_id, amount, execute_fn):
+        return align_ledger_with_broker(
+            query, execute_fn, {}, actor="m1-c", reason=request_id, request_id=request_id,
+            evidence_sha256="c" * 64, alignment_kind="manual_sell", net_proceeds_twd=amount,
+            business_date="2026-12-15", account_scope=SCOPE, enforce_unclosed_snapshot=True,
+            expected_deltas={"2330": 0}, supersedes_alignment_id=first["alignment_id"], today="2026-12-15",
+        )
+
+    raced: list[str] = []
+
+    def execute_after_b(sql, params, timeout):
+        if "INSERT INTO broker_execution_events" in sql and not raced:
+            raced.append(correct("race-b", 99_558, execute)["status"])
+        return execute(sql, params, timeout)
+
+    with pytest.raises(ValueError, match="alignment_supersedes_target_already_superseded:latest=race-b"):
+        correct("race-a", 98_558, execute_after_b)
+    assert raced == ["aligned"]
+    done = close("2026-12-15", "14:30", 100_000.0, settlements=[("2026-12-17", 99_558.0)])
+    assert done["status"] == "ok" and done["reconciliation"]["manual_sell_proceeds_twd"] == 99_558.0
 
 
 def test_cr_r4_one_statement_covers_two_manual_sells(tmp_path: Path):

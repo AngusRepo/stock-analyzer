@@ -1102,6 +1102,11 @@ def align_ledger_with_broker(
     }
 
     if enforce_unclosed_snapshot and clean_scope and clean_bdate:
+        # D1 has no lock: two corrections of the same record may both pass the read above, so the
+        # INSERT itself refuses the second one. Empty marker (not a correction) matches nothing.
+        supersedes_marker = (
+            f'"supersedes_alignment_id":{canonical_json(clean_supersedes)}' if clean_supersedes else ""
+        )
         execute_fn(
             """INSERT INTO broker_execution_events
                (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
@@ -1109,6 +1114,11 @@ def align_ledger_with_broker(
                SELECT ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?
                WHERE NOT EXISTS (
                  SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope = ? AND business_date >= ?
+               ) AND NOT EXISTS (
+                 SELECT 1 FROM broker_execution_events
+                 WHERE broker_order_id IS NULL AND leg_id IS NULL
+                   AND event_type = ? AND source = ? AND event_status = ?
+                   AND REPLACE(payload_json, ?, '') <> payload_json
                )
                ON CONFLICT(event_id) DO NOTHING""",
             [
@@ -1121,6 +1131,10 @@ def align_ledger_with_broker(
                 ALIGNMENT_EVENT_SOURCE,
                 clean_scope,
                 clean_bdate,
+                ALIGNMENT_EVENT_TYPE,
+                ALIGNMENT_EVENT_SOURCE,
+                ALIGNMENT_EVENT_STATUS,
+                supersedes_marker,
             ],
             timeout,
         )
@@ -1138,6 +1152,12 @@ def align_ledger_with_broker(
             )
             if closed_rows and str(closed_rows[0].get("business_date") or "") >= clean_bdate:
                 raise ValueError("live_position_alignment_date_already_closed")
+            latest_active = (
+                find_latest_superseding_alignment_id(query_fn, clean_supersedes, timeout=timeout)
+                if clean_supersedes else None
+            )
+            if latest_active is not None:
+                raise ValueError(f"alignment_supersedes_target_already_superseded:latest={latest_active}")
             raise RuntimeError("live_position_alignment_not_persisted")
     else:
         execute_fn(

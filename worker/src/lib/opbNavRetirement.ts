@@ -3,6 +3,7 @@
  */
 import { readOpbNavCommitReceipt, readOpbComparisonSource, verifyOpbPriorSource, type OpbNavIdentity } from './opbNavPublication'
 import { verifyNavFormalBaseline, type NavCurrentConfigReader } from './pairedNavPromotionContext'
+import { learningChampionPromotionLocks, withDomainTransaction } from './pgDomainTransaction'
 import { invalidateConfigCache, setTradingConfig, validateTradingConfig } from './tradingConfig'
 import { preserveStrategyGovernanceFromRaw } from './strategyGovernanceConfig'
 import type { Bindings } from '../types'
@@ -256,9 +257,16 @@ export async function reconcileOpbNavPublication(db: D1Database, kv: KVNamespace
     db.prepare('DELETE FROM model_champion_pointers WHERE model_name=? AND champion_artifact_id=?')
       .bind(OWNER, identity.artifactId),
   ]
-  const result = await db.batch(statements)
-  if (result.length !== statements.length || result.some(r => r.success !== true)) fail('batch_incomplete')
-  const recorded = await readRetirement(db, identity)
+  const recorded = await withDomainTransaction(
+    db,
+    'learning',
+    learningChampionPromotionLocks(['allocator_ev_fusion', 'l4_alpha_ev', OWNER]),
+    async () => {
+      const result = await db.batch(statements)
+      if (result.length !== statements.length || result.some(r => r.success !== true)) fail('batch_incomplete')
+      return await readRetirement(db, identity)
+    },
+  )
   if (!same(recorded, record) || !same(await kv.get('trading:config', 'json'), rawTarget)) fail('readback_mismatch')
   return response(recorded!)
 }

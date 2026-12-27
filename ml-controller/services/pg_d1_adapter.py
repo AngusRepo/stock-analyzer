@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import datetime as _dt
 import decimal
 import hashlib
@@ -272,9 +273,18 @@ class PgSqlRegistry:
         params: Sequence[Any] = (),
     ) -> PgResolvedSql:
         resolved = self._resolve(domain, d1_sql, params)
-        if any("advisory" in lock.lower() for lock in resolved.locks):
-            # Locked flows go through the transaction wrapper (card #989); never run them unlocked from here.
-            raise PgExecutionError("pg_lock_required", str(domain or "").strip().lower(), resolved.sha8)
+        required_locks = [
+            str(lock).strip()
+            for lock in resolved.locks
+            if str(lock or "").strip() and str(lock).strip().lower() != "single_row"
+        ]
+        if required_locks:
+            active_tx = _ACTIVE_PG_TX.get()
+            if active_tx is None or not all(
+                is_required_lock_held(active_tx, req) for req in required_locks
+            ):
+                # Locked flows go through with_domain_transaction (card #989); never run them unlocked or with the wrong lock.
+                raise PgExecutionError("pg_lock_required", str(domain or "").strip().lower(), resolved.sha8)
         return resolved
 
     def _resolve(
@@ -660,6 +670,367 @@ def _build_execute_meta(
     return _PgExecuteMeta(base, has_last_row_id=False, domain=domain, sha8=sha8)
 
 
+# ─── W3 Transactional Lock Wrapping (`with_domain_transaction`) ──────────────
+
+DOMAIN_LOCK_ORDER: dict[str, int] = {
+    "ops": 0,
+    "paper": 1,
+    "learning": 2,
+    "execution": 3,
+    "market": 4,
+    "core": 5,
+    "research": 6,
+}
+
+DEFAULT_LOCK_TIMEOUT_MS = 5_000
+_ADVISORY_HASHTEXTEXTENDED_RE = re.compile(r"hashtextextended\s*\(\s*'([^']+)'\s*(\|\|)?", re.IGNORECASE)
+_ADVISORY_HASHTEXT_RE = re.compile(r"pg_advisory_xact_lock\s*\(\s*hashtext\s*\(", re.IGNORECASE)
+_ROW_LOCK_TABLE_RE = re.compile(r"\bFROM\s+([a-zA-Z_][a-zA-Z0-9_.]*)", re.IGNORECASE)
+_ROW_LOCK_FOR_UPDATE_RE = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b", re.IGNORECASE)
+_ROW_LOCK_FOR_SHARE_RE = re.compile(r"\bFOR\s+(?:KEY\s+)?SHARE\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class DomainTransactionLock:
+    kind: str  # "advisory" | "row"
+    domain: str
+    key: str
+    hash_fn: str = "hashtextextended"  # "hashtextextended" | "hashtext"
+    sql: str | None = None
+    params: tuple[Any, ...] = ()
+    require_row: bool = True
+    lock_tag: str | None = None
+
+
+def advisory_lock(
+    domain: str,
+    key: str,
+    *,
+    hash_fn: str = "hashtextextended",
+    lock_tag: str | None = None,
+) -> DomainTransactionLock:
+    norm = str(domain or "").strip().lower()
+    clean_key = str(key or "").strip()
+    if norm not in DOMAIN_LOCK_ORDER:
+        raise PgExecutionError("pg_lock_unknown_domain", norm, "")
+    if not clean_key:
+        raise PgExecutionError("pg_lock_key_empty", norm, "")
+    return DomainTransactionLock(
+        kind="advisory",
+        domain=norm,
+        key=clean_key,
+        hash_fn=hash_fn,
+        lock_tag=lock_tag,
+    )
+
+
+def row_lock(
+    domain: str,
+    key: str,
+    sql: str,
+    params: Sequence[Any] = (),
+    *,
+    require_row: bool = True,
+    lock_tag: str | None = None,
+) -> DomainTransactionLock:
+    norm = str(domain or "").strip().lower()
+    clean_sql = str(sql or "").strip()
+    if norm not in DOMAIN_LOCK_ORDER:
+        raise PgExecutionError("pg_lock_unknown_domain", norm, "")
+    if not clean_sql or not (_ROW_LOCK_FOR_UPDATE_RE.search(clean_sql) or _ROW_LOCK_FOR_SHARE_RE.search(clean_sql)):
+        raise PgExecutionError("pg_row_lock_sql_invalid", norm, sql_sha8(clean_sql))
+    return DomainTransactionLock(
+        kind="row",
+        domain=norm,
+        key=str(key or clean_sql),
+        sql=clean_sql,
+        params=tuple(params),
+        require_row=bool(require_row),
+        lock_tag=lock_tag,
+    )
+
+
+def paper_account_head_lock(account_id: int) -> DomainTransactionLock:
+    acct = max(0, int(account_id))
+    sql = "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE"
+    return row_lock(
+        "paper",
+        f"paper:l4_portfolio_head_v1:{acct:012d}",
+        sql,
+        (acct,),
+        require_row=True,
+        lock_tag=sql,
+    )
+
+
+def _lock_order_tuple(lock: DomainTransactionLock) -> tuple[int, int, str]:
+    rank = DOMAIN_LOCK_ORDER.get(lock.domain)
+    if rank is None:
+        raise PgExecutionError("pg_lock_unknown_domain", lock.domain, "")
+    kind_rank = 0 if lock.kind == "advisory" else 1
+    return (rank, kind_rank, lock.key)
+
+
+def _lock_fingerprint(lock: DomainTransactionLock) -> tuple[Any, ...]:
+    if lock.kind == "advisory":
+        return ("advisory", lock.domain, lock.hash_fn, lock.key)
+    return ("row", lock.domain, lock.key, lock.sql, lock.params)
+
+
+def assert_canonical_lock_order(locks: Sequence[DomainTransactionLock]) -> None:
+    for idx in range(1, len(locks)):
+        if _lock_order_tuple(locks[idx - 1]) > _lock_order_tuple(locks[idx]):
+            raise PgExecutionError("pg_lock_order_violation", locks[idx].domain, "")
+
+
+def sort_domain_locks(locks: Sequence[DomainTransactionLock]) -> list[DomainTransactionLock]:
+    seen: set[tuple[Any, ...]] = set()
+    unique: list[DomainTransactionLock] = []
+    for lock in locks:
+        fp = _lock_fingerprint(lock)
+        if fp in seen:
+            continue
+        seen.add(fp)
+        unique.append(lock)
+    return sorted(unique, key=_lock_order_tuple)
+
+
+class ActivePgTransaction:
+    """Live PG transaction state bound via `contextvars.ContextVar`."""
+
+    def __init__(self, *, conn: Any, domain: str) -> None:
+        self.conn = conn
+        self.domain = domain
+        self.held_locks: list[DomainTransactionLock] = []
+        self.max_order_tuple: tuple[int, int, str] | None = None
+        self.savepoint_seq = 0
+        self.aborted = False
+
+
+_ACTIVE_PG_TX: contextvars.ContextVar[ActivePgTransaction | None] = contextvars.ContextVar(
+    "sv_active_pg_tx",
+    default=None,
+)
+
+
+def current_active_pg_transaction() -> ActivePgTransaction | None:
+    return _ACTIVE_PG_TX.get()
+
+
+def is_required_lock_held(active_tx: ActivePgTransaction, required_lock: str) -> bool:
+    req = str(required_lock or "").strip()
+    if not req or req.lower() == "single_row":
+        return True
+
+    ext_match = _ADVISORY_HASHTEXTEXTENDED_RE.search(req)
+    if ext_match:
+        literal = ext_match.group(1)
+        is_prefix = bool(ext_match.group(2))
+        for held in active_tx.held_locks:
+            if held.kind != "advisory":
+                continue
+            if held.hash_fn and held.hash_fn != "hashtextextended":
+                continue
+            if (held.key.startswith(literal) if is_prefix else held.key == literal):
+                return True
+        return False
+
+    if _ADVISORY_HASHTEXT_RE.search(req):
+        return any(held.kind == "advisory" and bool(held.key) for held in active_tx.held_locks)
+
+    table_match = _ROW_LOCK_TABLE_RE.search(req)
+    req_for_update = bool(_ROW_LOCK_FOR_UPDATE_RE.search(req))
+    req_for_share = bool(_ROW_LOCK_FOR_SHARE_RE.search(req))
+    if table_match and (req_for_update or req_for_share):
+        req_table = table_match.group(1).lower()
+        for held in active_tx.held_locks:
+            if held.kind != "row" or not held.sql:
+                continue
+            held_table_match = _ROW_LOCK_TABLE_RE.search(held.sql)
+            if not held_table_match:
+                continue
+            held_table = held_table_match.group(1).lower()
+            if not (
+                held_table == req_table
+                or held_table.endswith(f".{req_table}")
+                or req_table.endswith(f".{held_table}")
+            ):
+                continue
+            held_for_update = bool(_ROW_LOCK_FOR_UPDATE_RE.search(held.sql))
+            held_for_share = bool(_ROW_LOCK_FOR_SHARE_RE.search(held.sql))
+            if req_for_update and held_for_update:
+                return True
+            if not req_for_update and (held_for_update or held_for_share):
+                return True
+        return False
+
+    req_lower = req.lower()
+    for held in active_tx.held_locks:
+        if (
+            (held.lock_tag and held.lock_tag.lower() == req_lower)
+            or held.key.lower() == req_lower
+            or (held.sql and held.sql.strip().lower() == req_lower)
+        ):
+            return True
+    return False
+
+
+def _format_lock_timeout_sql(lock_timeout_ms: int) -> str:
+    ms = max(1, int(lock_timeout_ms))
+    if ms == 5_000:
+        return "SET LOCAL lock_timeout = '5s'"
+    return f"SET LOCAL lock_timeout = '{ms}ms'"
+
+
+def _acquire_single_lock_on_cursor(cur: Any, lock: DomainTransactionLock) -> None:
+    if lock.kind == "advisory":
+        if lock.hash_fn == "hashtext":
+            sql = "SELECT pg_advisory_xact_lock(hashtext($1::text))"
+        else:
+            sql = "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))"
+        try:
+            cur.execute(sql, (lock.key,))
+        except Exception as exc:
+            raise PgExecutionError(_classify_pg_error_code(exc), lock.domain, sql_sha8(sql)) from None
+        return
+
+    assert lock.sql is not None
+    sha8 = sql_sha8(lock.sql)
+    try:
+        cur.execute(lock.sql, lock.params or None)
+        rows = cur.fetchall() if getattr(cur, "description", None) else []
+    except Exception as exc:
+        raise PgExecutionError(_classify_pg_error_code(exc), lock.domain, sha8) from None
+    if lock.require_row and len(rows) == 0:
+        raise PgExecutionError("pg_lock_row_missing", lock.domain, sha8)
+
+
+def _is_retryable_pg_lock_error(exc: BaseException, retry_sqlstates: Sequence[str] = ("55P03", "40P01")) -> bool:
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and code.startswith("pg_") and code[3:] in retry_sqlstates:
+        return True
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(sqlstate, str) and sqlstate in retry_sqlstates:
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def with_domain_transaction(
+    domain: str,
+    locks: Sequence[DomainTransactionLock] = (),
+    *,
+    lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+    enforce_lock_order: str = "sort",
+    pool: PgConnectionPool | None = None,
+    _unsafe_skip_locks_for_mutation_red_test: bool = False,
+) -> Iterator[ActivePgTransaction | None]:
+    """Open a single PG transaction with `SET LOCAL lock_timeout = '5s'` and ordered locks.
+
+    - **D1 mode**: yields `None` directly with ZERO extra queries / ZERO behavior change.
+    - **PG mode**: acquires ONE pooled connection, runs `SET LOCAL lock_timeout = '5s'`,
+      acquires locks in strict global `ops -> paper -> learning` ascending key order,
+      binds `_ACTIVE_PG_TX` so all `d1_client` / `DomainD1Client` calls share that same
+      transaction and satisfy F11 `pg_lock_required`, and commits/rolls back cleanly.
+    """
+    norm = str(domain or "").strip().lower()
+    if resolve_pg_domain_if_routed(domain=norm, entry_hint="with_domain_transaction") is None:
+        yield None
+        return
+
+    if enforce_lock_order == "reject":
+        assert_canonical_lock_order(locks)
+    ordered_locks = sort_domain_locks(locks)
+
+    existing = _ACTIVE_PG_TX.get()
+    if existing is not None:
+        if existing.aborted:
+            raise PgExecutionError("pg_tx_aborted", norm, "")
+        if not _unsafe_skip_locks_for_mutation_red_test:
+            held_fps = {_lock_fingerprint(h) for h in existing.held_locks}
+            with _open_fidelity_raw_cursor(existing.conn) as cur:
+                for lock in ordered_locks:
+                    if _lock_fingerprint(lock) in held_fps:
+                        continue
+                    nxt = _lock_order_tuple(lock)
+                    if existing.max_order_tuple is not None and existing.max_order_tuple > nxt:
+                        raise PgExecutionError("pg_lock_order_violation", lock.domain, "")
+                    _acquire_single_lock_on_cursor(cur, lock)
+                    existing.held_locks.append(lock)
+                    held_fps.add(_lock_fingerprint(lock))
+                    existing.max_order_tuple = nxt
+        yield existing
+        return
+
+    active_pool = pool or get_process_pg_pool()
+    with active_pool.connection(domain=norm, sha8="") as conn:
+        tx = ActivePgTransaction(conn=conn, domain=norm)
+        token = _ACTIVE_PG_TX.set(tx)
+        try:
+            with _open_fidelity_raw_cursor(conn) as cur:
+                cur.execute(_format_lock_timeout_sql(lock_timeout_ms))
+                if not _unsafe_skip_locks_for_mutation_red_test:
+                    for lock in ordered_locks:
+                        _acquire_single_lock_on_cursor(cur, lock)
+                        tx.held_locks.append(lock)
+                        tx.max_order_tuple = _lock_order_tuple(lock)
+            yield tx
+            conn.commit()
+        except Exception:
+            tx.aborted = True
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            _ACTIVE_PG_TX.reset(token)
+
+
+def run_in_domain_transaction(
+    domain: str,
+    locks: Sequence[DomainTransactionLock],
+    fn: Callable[[], Any],
+    *,
+    on_lock_timeout: str = "fail_fast",
+    max_retries: int = 2,
+    retry_delay_s: float = 0.25,
+    lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+    enforce_lock_order: str = "sort",
+    retry_sqlstates: Sequence[str] = ("55P03", "40P01"),
+    on_retry: Callable[[int, BaseException], None] | None = None,
+    pool: PgConnectionPool | None = None,
+    _unsafe_skip_locks_for_mutation_red_test: bool = False,
+) -> Any:
+    """Run `fn()` inside `with_domain_transaction` with optional retry on `55P03`/`40P01`."""
+    effective_retries = max(0, int(max_retries)) if on_lock_timeout == "retry" else 0
+    attempt = 0
+    while True:
+        try:
+            with with_domain_transaction(
+                domain,
+                locks,
+                lock_timeout_ms=lock_timeout_ms,
+                enforce_lock_order=enforce_lock_order,
+                pool=pool,
+                _unsafe_skip_locks_for_mutation_red_test=_unsafe_skip_locks_for_mutation_red_test,
+            ):
+                return fn()
+        except Exception as exc:
+            if (
+                on_lock_timeout == "retry"
+                and attempt < effective_retries
+                and _is_retryable_pg_lock_error(exc, retry_sqlstates)
+            ):
+                attempt += 1
+                if on_retry is not None:
+                    on_retry(attempt, exc)
+                if retry_delay_s > 0:
+                    time.sleep(retry_delay_s)
+                continue
+            raise
+
+
 # ─── Single-Entry PG Execution Operations (Wired from d1_client.py) ──────────
 
 def pg_query(
@@ -676,6 +1047,23 @@ def pg_query(
     validated = _validate_bind_params(params, norm, sha8)
     resolved = (registry or get_active_pg_sql_registry()).resolve(norm, d1_sql, validated)
     timeout_ms = max(1, int(float(timeout) * 1000))
+
+    active_tx = _ACTIVE_PG_TX.get()
+    if active_tx is not None:
+        if active_tx.aborted:
+            raise PgExecutionError("pg_tx_aborted", norm, resolved.sha8)
+        try:
+            with _open_fidelity_raw_cursor(active_tx.conn) as cur:
+                cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                cur.execute(resolved.pg_sql, resolved.params or None)
+                return _fetch_normalized_rows(cur, norm, resolved.sha8)
+        except (PgExecutionError, PgSqlMissingError):
+            active_tx.aborted = True
+            raise
+        except Exception as exc:
+            active_tx.aborted = True
+            raise PgExecutionError(_classify_pg_error_code(exc), norm, resolved.sha8) from None
+
     active_pool = pool or get_process_pg_pool()
 
     with active_pool.connection(domain=norm, sha8=resolved.sha8) as conn:
@@ -714,6 +1102,33 @@ def pg_execute(
     validated = _validate_bind_params(params, norm, sha8)
     resolved = (registry or get_active_pg_sql_registry()).resolve(norm, d1_sql, validated)
     timeout_ms = max(1, int(float(timeout) * 1000))
+
+    active_tx = _ACTIVE_PG_TX.get()
+    if active_tx is not None:
+        if active_tx.aborted:
+            raise PgExecutionError("pg_tx_aborted", norm, resolved.sha8)
+        try:
+            with _open_fidelity_raw_cursor(active_tx.conn) as cur:
+                cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                cur.execute(resolved.pg_sql, resolved.params or None)
+                rows = _fetch_normalized_rows(cur, norm, resolved.sha8)
+                changes = max(0, int(cur.rowcount or 0))
+            meta = _build_execute_meta(
+                changes=changes,
+                rows=rows,
+                pg_sql=resolved.pg_sql,
+                returns_id=resolved.returns_id,
+                domain=norm,
+                sha8=resolved.sha8,
+            )
+            return {"success": True, "meta": meta, "results": rows}
+        except (PgExecutionError, PgSqlMissingError):
+            active_tx.aborted = True
+            raise
+        except Exception as exc:
+            active_tx.aborted = True
+            raise PgExecutionError(_classify_pg_error_code(exc), norm, resolved.sha8) from None
+
     active_pool = pool or get_process_pg_pool()
 
     with active_pool.connection(domain=norm, sha8=resolved.sha8) as conn:
@@ -777,9 +1192,53 @@ def pg_batch_execute(
         resolved_list.append(reg.resolve(norm, d1_sql, validated))
 
     timeout_ms = max(1, int(float(timeout) * 1000))
-    active_pool = pool or get_process_pg_pool()
     changes_total = 0
     current_sha8 = resolved_list[0].sha8
+
+    active_tx = _ACTIVE_PG_TX.get()
+    if active_tx is not None:
+        if active_tx.aborted:
+            raise PgExecutionError("pg_tx_aborted", norm, current_sha8)
+        active_tx.savepoint_seq += 1
+        sp_name = f"sv_w3_batch_{active_tx.savepoint_seq}"
+        with _open_fidelity_raw_cursor(active_tx.conn) as cur:
+            cur.execute(f"SAVEPOINT {sp_name}")
+            try:
+                cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                for resolved in resolved_list:
+                    current_sha8 = resolved.sha8
+                    cur.execute(resolved.pg_sql, resolved.params or None)
+                    if cur.rowcount and cur.rowcount > 0:
+                        changes_total += int(cur.rowcount)
+                cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except (PgExecutionError, PgSqlMissingError):
+                try:
+                    cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except Exception:
+                    active_tx.aborted = True
+                raise
+            except Exception as exc:
+                try:
+                    cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except Exception:
+                    active_tx.aborted = True
+                raise PgExecutionError(_classify_pg_error_code(exc), norm, current_sha8) from None
+        result: dict[str, Any] = {
+            "total": len(resolved_list),
+            "success_count": len(resolved_list),
+            "error_count": 0,
+            "changes_total": changes_total,
+            "first_error": None,
+            "partial_failure": False,
+            "mode": "pg_atomic_batch" if atomic else "pg_batch",
+        }
+        if atomic:
+            result["atomic"] = True
+        return result
+
+    active_pool = pool or get_process_pg_pool()
 
     with active_pool.connection(domain=norm, sha8=current_sha8) as conn:
         try:
@@ -839,9 +1298,29 @@ def pg_read_raw_batch(
         resolved_list.append(reg.resolve(norm, d1_sql, validated))
 
     timeout_ms = max(1, int(float(timeout) * 1000))
-    active_pool = pool or get_process_pg_pool()
     output: list[list[dict[str, Any]]] = []
     current_sha8 = resolved_list[0].sha8
+
+    active_tx = _ACTIVE_PG_TX.get()
+    if active_tx is not None:
+        if active_tx.aborted:
+            raise PgExecutionError("pg_tx_aborted", norm, current_sha8)
+        try:
+            with _open_fidelity_raw_cursor(active_tx.conn) as cur:
+                cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                for resolved in resolved_list:
+                    current_sha8 = resolved.sha8
+                    cur.execute(resolved.pg_sql, resolved.params or None)
+                    output.append(_fetch_normalized_rows(cur, norm, resolved.sha8))
+            return output
+        except (PgExecutionError, PgSqlMissingError):
+            active_tx.aborted = True
+            raise
+        except Exception as exc:
+            active_tx.aborted = True
+            raise PgExecutionError(_classify_pg_error_code(exc), norm, current_sha8) from None
+
+    active_pool = pool or get_process_pg_pool()
 
     with active_pool.connection(domain=norm, sha8=current_sha8) as conn:
         try:

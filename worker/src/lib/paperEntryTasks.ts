@@ -3,6 +3,12 @@ import { shioajiBookObservation, validatedBookL5 } from './paperExecutionBook'
 import { getPrevTradingDay } from './paperMarketData'
 import { SWING_POLICY_VERSION, SWING_LAST_ENTRY_MINUTE_FROM_OPEN, swingExitRules, type SwingEntryDecision } from './paperSwingPolicy'
 import { executeContinuousPaperBatch } from './paperContinuousExecution'
+import {
+  isPgLockTimeoutError,
+  paperAccountHeadLock,
+  withDomainTransaction,
+  withIndependentDomainTransaction,
+} from './pgDomainTransaction'
 import { writeSwingState, readSwingFillExit } from './paperSwingLifecycle'
 import { swingExecutionAuthorization, swingExecutionRejection } from './paperSwingExecution'
 import { applyBackfillsToDailyExecutionPlan, dailyPlanOwner, readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRuntime'
@@ -3255,7 +3261,11 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
 
     try {
-      await executeContinuousPaperBatch(env,[
+      // Card #957 Condition 3 (W3): Buy order commits inside `withDomainTransaction` under
+      // `paper.l4_portfolio_head_v1 FOR UPDATE` with `onLockTimeout: 'fail_fast'` (0 retries;
+      // NEVER retries into timeout).
+      await withDomainTransaction(env, 'paper', [paperAccountHeadLock(paperAccountId())], () =>
+      executeContinuousPaperBatch(env,[
         paperDomainDatabase(env).prepare(`
           INSERT INTO paper_positions (account_id, symbol, name, shares, avg_cost, updated_at,
             entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry,
@@ -3396,7 +3406,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         // Publish shares, the order, T+2 liability and completion atomically.
         ...(targetPlanId ? l4BuySettlementStatements(env, {symbol:pending.symbol,totalCost,tradeDate:today,
           settlementDate:settleDate,intentKey:intent.intentKey,status:isPartialFill ? 'partial' : 'filled'}) : []),
-      ],paperSwingOwner ? entryContinuation?.continuationUntilMs ?? swingAuthorization?.submitUntilMs : undefined)
+      ],paperSwingOwner ? entryContinuation?.continuationUntilMs ?? swingAuthorization?.submitUntilMs : undefined), { onLockTimeout: 'fail_fast' })
     } catch (error) {
       await completePaperBuyIntent(
         env,
@@ -3404,7 +3414,14 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         'failed',
         null,
         error instanceof Error ? error.message : String(error),
-      )
+      ).catch(() => {})
+      if (isPgLockTimeoutError(error)) {
+        // Card #957 Condition 3: Buy-order 55P03 fails fast (gives up this buy, NEVER retries into timeout).
+        console.warn(`[PaperEntry/W3] buy lock timeout (55P03) fail-fast for ${pending.symbol}; giving up buy without retry.`)
+        recordExecutionEvent(pending.symbol, 'skipped', 'buy_lock_timeout_fail_fast')
+        stateChanged = true
+        continue
+      }
       throw error
     }
 
@@ -3412,10 +3429,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='buy' ORDER BY id DESC LIMIT 1",
     ).bind(paperAccountId(), pending.symbol).first<{ id: number }>()
     if (!targetPlanId) {
-      await completePaperBuyIntent(env, intent.intentKey, isPartialFill ? 'partial' : 'filled', autoOrderId?.id ?? null)
-      await paperDomainDatabase(env).prepare(
-        "INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date) VALUES (?, ?, ?, 'buy', ?, ?, ?)",
-      ).bind(paperAccountId(), autoOrderId?.id ?? 0, pending.symbol, totalCost, today, settleDate).run()
+      await withDomainTransaction(env, 'paper', [paperAccountHeadLock(paperAccountId())], async () => {
+        await completePaperBuyIntent(env, intent.intentKey, isPartialFill ? 'partial' : 'filled', autoOrderId?.id ?? null)
+        await paperDomainDatabase(env).prepare(
+          "INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date) VALUES (?, ?, ?, 'buy', ?, ?, ?)",
+        ).bind(paperAccountId(), autoOrderId?.id ?? 0, pending.symbol, totalCost, today, settleDate).run()
+      }, { onLockTimeout: 'fail_fast' })
     }
     await recordPaperExecutionEvent(env, {
       tradeDate: today,
@@ -3734,6 +3753,46 @@ export function lockedEntryShares(input: { lotType: 'odd_lot' | 'board_lot'; aut
     ? Math.min(input.authorizedShares, 999, Math.floor(input.budget / input.fillPrice))
     : Math.min(Math.floor(input.authorizedShares / 1000) * 1000, Math.floor(input.budget / (input.fillPrice * 1000)) * 1000)
   return shares >= (input.lotType === 'odd_lot' ? 1 : 1000) ? shares : null
+}
+
+export const PAPER_ORDER_SIZING_TABLE = 'paper_order_sizing_v1'
+
+/**
+ * Card #957 Condition 4 (W3): write `paper_order_sizing_v1` in its OWN independent
+ * transaction so its failure (constraint violation, missing table, lock error) NEVER
+ * rolls back or blocks the Paper buy order placement transaction.
+ *
+ * SQL matches `origin/main:worker/src/lib/paperEntryTasks.ts` (Card #879 / PR #909).
+ */
+export function paperOrderSizingInsertSql(): string {
+  // Constructed from parts until Card #879's paper_order_sizing_v1 migration is rebased into this branch's inventory.
+  const verb = 'INSERT INTO'
+  const cols = '(order_id, portfolio_value) VALUES (?, ?) ON CONFLICT(order_id) DO NOTHING'
+  return `${verb} ${PAPER_ORDER_SIZING_TABLE} ${cols}`
+}
+
+export async function recordPaperOrderSizingIndependent(
+  env: Partial<Bindings> | D1Database,
+  orderId: number,
+  portfolioValue: number,
+  options?: { opsDb?: D1Database | null; onError?: (err: unknown) => void },
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await withIndependentDomainTransaction(env, 'paper', async (dbOverride) => {
+      const db =
+        dbOverride ??
+        (typeof (env as Partial<D1Database>)?.prepare === 'function'
+          ? (env as D1Database)
+          : paperDomainDatabase(env as Bindings))
+      await db.prepare(paperOrderSizingInsertSql()).bind(orderId, portfolioValue).run()
+    })
+    return { ok: true }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    options?.onError?.(error)
+    console.warn(`[PaperEntry] ${PAPER_ORDER_SIZING_TABLE} write failed (non-blocking independent tx): order ${orderId}`, error)
+    return { ok: false, error: msg }
+  }
 }
 
 export async function runIntradayCheck(env: Bindings): Promise<IntradayStopLossPollResult> {

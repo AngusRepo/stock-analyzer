@@ -1,3 +1,5 @@
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
+
 export type RetentionCursor = {
   policy_id: string
   dataset_id: string
@@ -125,7 +127,14 @@ export async function checkpointRetentionItem(
       input.backlogRemaining ? 1 : 0, input.runId, input.error?.slice(0, 1000) ?? null,
     ),
   ]
-  await db.batch(input.preserveCursor ? statements.slice(0, 1) : statements)
+  await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:retention_cursor:${input.policyId}:${input.datasetId}`)],
+    async () => {
+      await db.batch(input.preserveCursor ? statements.slice(0, 1) : statements)
+    },
+  )
 }
 
 export async function finishRetentionRun(

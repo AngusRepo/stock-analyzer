@@ -543,7 +543,7 @@ function validateBindParams(
   return out
 }
 
-function classifyPgDriverError(
+export function classifyPgDriverError(
   err: unknown,
   domain: DataDomain,
   sha8: string,
@@ -767,6 +767,124 @@ export class InvocationPgConnection {
     }
     await this.discardClient()
   }
+
+  /**
+   * Create a short-lived independent PG connection using the same Hyperdrive target and
+   * client factory (Card #957 Condition 4: independent transactions like `paper_order_sizing_v1`
+   * must never share or abort an outer transaction).
+   */
+  createIndependentConnection(): InvocationPgConnection {
+    return new InvocationPgConnection(this.connectionString, this.clientFactory, this.readOnly)
+  }
+}
+
+// ─── Active PG Transaction Context (W3 `withDomainTransaction` + F11 Guard) ──
+
+export interface ActivePgHeldLock {
+  readonly kind: 'advisory' | 'row'
+  readonly domain: DataDomain
+  readonly key: string
+  readonly hashFn?: 'hashtextextended' | 'hashtext'
+  readonly sql?: string
+  readonly params?: readonly unknown[]
+  readonly lockTag?: string
+}
+
+export interface ActivePgTransactionState {
+  readonly connection: InvocationPgConnection
+  readonly client: PgClientLike
+  readonly domain: DataDomain
+  readonly heldLocks: ActivePgHeldLock[]
+  maxOrderTuple: readonly [number, number, string] | null
+  savepointSeq: number
+  aborted: boolean
+}
+
+const activePgTxStorage = new AsyncLocalStorage<ActivePgTransactionState | undefined>()
+
+const ADVISORY_HASHTEXTEXTENDED_RE = /hashtextextended\s*\(\s*'([^']+)'\s*(\|\|)?/i
+const ADVISORY_HASHTEXT_RE = /pg_advisory_xact_lock\s*\(\s*hashtext\s*\(/i
+const ROW_LOCK_TABLE_RE = /\bFROM\s+([a-zA-Z_][a-zA-Z0-9_.]*)/i
+const ROW_LOCK_FOR_UPDATE_RE = /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b/i
+const ROW_LOCK_FOR_SHARE_RE = /\bFOR\s+(?:KEY\s+)?SHARE\b/i
+
+/**
+ * Deterministically check whether an active PG transaction holds a lock satisfying
+ * a registry `locks[]` requirement (advisory lock prefix/exact key or row lock table+strength).
+ */
+export function isRequiredLockHeld(
+  activeTx: Pick<ActivePgTransactionState, 'heldLocks'>,
+  requiredLock: string,
+): boolean {
+  const req = String(requiredLock ?? '').trim()
+  if (!req || req.toLowerCase() === 'single_row') return true
+
+  // 1. Advisory lock: hashtextextended('prefix:' || $1::text, 0) or hashtextextended('exact', 0)
+  const extMatch = ADVISORY_HASHTEXTEXTENDED_RE.exec(req)
+  if (extMatch) {
+    const literal = extMatch[1]
+    const isPrefix = Boolean(extMatch[2])
+    return activeTx.heldLocks.some((held) => {
+      if (held.kind !== 'advisory') return false
+      if (held.hashFn && held.hashFn !== 'hashtextextended') return false
+      return isPrefix ? held.key.startsWith(literal) : held.key === literal
+    })
+  }
+
+  // 2. Advisory lock: hashtext($1::text)
+  if (ADVISORY_HASHTEXT_RE.test(req)) {
+    return activeTx.heldLocks.some((held) => held.kind === 'advisory' && held.key.length > 0)
+  }
+
+  // 3. Row lock: SELECT ... FROM schema.table ... FOR UPDATE / FOR SHARE
+  const tableMatch = ROW_LOCK_TABLE_RE.exec(req)
+  const reqForUpdate = ROW_LOCK_FOR_UPDATE_RE.test(req)
+  const reqForShare = ROW_LOCK_FOR_SHARE_RE.test(req)
+  if (tableMatch && (reqForUpdate || reqForShare)) {
+    const reqTable = tableMatch[1].toLowerCase()
+    return activeTx.heldLocks.some((held) => {
+      if (held.kind !== 'row' || !held.sql) return false
+      const heldTable = ROW_LOCK_TABLE_RE.exec(held.sql)?.[1]?.toLowerCase()
+      if (!heldTable) return false
+      const tableMatches =
+        heldTable === reqTable ||
+        heldTable.endsWith(`.${reqTable}`) ||
+        reqTable.endsWith(`.${heldTable}`)
+      if (!tableMatches) return false
+      const heldForUpdate = ROW_LOCK_FOR_UPDATE_RE.test(held.sql)
+      const heldForShare = ROW_LOCK_FOR_SHARE_RE.test(held.sql)
+      if (reqForUpdate) return heldForUpdate
+      return heldForUpdate || heldForShare
+    })
+  }
+
+  // 4. Explicit lockTag / exact match fallback
+  const reqLower = req.toLowerCase()
+  return activeTx.heldLocks.some(
+    (held) =>
+      held.lockTag?.toLowerCase() === reqLower ||
+      held.key.toLowerCase() === reqLower ||
+      (held.sql ? held.sql.trim().toLowerCase() === reqLower : false),
+  )
+}
+
+export function getActivePgTransactionForConnection(
+  connection: InvocationPgConnection,
+): ActivePgTransactionState | null {
+  const tx = activePgTxStorage.getStore()
+  if (!tx || tx.connection !== connection) return null
+  return tx
+}
+
+export function getCurrentActivePgTransaction(): ActivePgTransactionState | null {
+  return activePgTxStorage.getStore() ?? null
+}
+
+export function runWithActivePgTransaction<T>(
+  state: ActivePgTransactionState | undefined,
+  fn: () => Promise<T> | T,
+): Promise<T> | T {
+  return activePgTxStorage.run(state, fn)
 }
 
 /** D1 handle for a domain whose routing cannot be resolved: nothing runs, every use rejects with the routing error. */
@@ -821,6 +939,26 @@ export class PgD1Adapter implements D1Database {
     this.readOnly = options.readOnly === true
   }
 
+  /** Internal accessor for W3 `withDomainTransaction`. */
+  getConnection(): InvocationPgConnection {
+    return this.connection
+  }
+
+  /** Internal accessor for W3 `withDomainTransaction`. */
+  isReadOnlySession(): boolean {
+    return this.readOnly
+  }
+
+  /** Internal helper for W3 `withIndependentDomainTransaction`. */
+  cloneWithConnection(connection: InvocationPgConnection): PgD1Adapter {
+    return new PgD1Adapter({
+      domain: this.domain,
+      connection,
+      registry: this.registryOverride,
+      readOnly: this.readOnly,
+    })
+  }
+
   private resolveStatement(d1Sql: string, params: readonly unknown[]): PgResolvedSql {
     const sha8 = sqlSha8(d1Sql)
     const validatedParams = validateBindParams(params, this.domain, sha8)
@@ -832,9 +970,16 @@ export class PgD1Adapter implements D1Database {
     if (this.readOnly && resolved.direction === 'write') {
       throw new PgD1AdapterError('pg_readonly_write_forbidden', this.domain, resolved.sha8)
     }
-    if (resolved.locks?.some((lock) => /advisory/i.test(lock))) {
-      // Locked flows go through withDomainTransaction (card #989); never run them unlocked from here.
-      throw new PgD1AdapterError('pg_lock_required', this.domain, resolved.sha8)
+    const requiredLocks = (resolved.locks ?? []).filter((lock) => {
+      const trimmed = String(lock ?? '').trim()
+      return trimmed !== '' && trimmed.toLowerCase() !== 'single_row'
+    })
+    if (requiredLocks.length > 0) {
+      const activeTx = getActivePgTransactionForConnection(this.connection)
+      if (!activeTx || !requiredLocks.every((req) => isRequiredLockHeld(activeTx, req))) {
+        // Locked flows go through withDomainTransaction (card #989); never run them unlocked or with the wrong lock.
+        throw new PgD1AdapterError('pg_lock_required', this.domain, resolved.sha8)
+      }
     }
     return resolved
   }
@@ -849,6 +994,25 @@ export class PgD1Adapter implements D1Database {
   }> {
     const resolved = this.resolveStatement(d1Sql, params)
     const types = createPgD1TypeParsers(this.domain, resolved.sha8)
+    const activeTx = getActivePgTransactionForConnection(this.connection)
+    if (activeTx) {
+      if (activeTx.aborted) {
+        throw new PgD1AdapterError('pg_tx_aborted', this.domain, resolved.sha8)
+      }
+      try {
+        const raw = await activeTx.client.query({
+          text: resolved.pgSql,
+          values: [...resolved.params],
+          ...(mode === 'array' ? { rowMode: 'array' as const } : {}),
+          types,
+        })
+        return { resolved, raw }
+      } catch (err) {
+        activeTx.aborted = true
+        if (err instanceof PgD1AdapterError || err instanceof PgSqlMissingError) throw err
+        throw classifyPgDriverError(err, this.domain, resolved.sha8)
+      }
+    }
     const raw = await this.connection.withLock(this.domain, resolved.sha8, async (client) => {
       try {
         return await client.query({
@@ -957,6 +1121,54 @@ export class PgD1Adapter implements D1Database {
     })
 
     const batchSha8 = resolvedBatch[0].sha8
+    const activeTx = getActivePgTransactionForConnection(this.connection)
+    if (activeTx) {
+      if (activeTx.aborted) {
+        throw new PgD1AdapterError('pg_tx_aborted', this.domain, batchSha8)
+      }
+      const spName = `sv_w3_batch_${++activeTx.savepointSeq}`
+      let currentSha8 = batchSha8
+      await activeTx.client.query(`SAVEPOINT ${spName}`)
+      try {
+        const results: D1Result<T>[] = []
+        for (const resolved of resolvedBatch) {
+          currentSha8 = resolved.sha8
+          const types = createPgD1TypeParsers(this.domain, resolved.sha8)
+          const raw = await activeTx.client.query({
+            text: resolved.pgSql,
+            values: [...resolved.params],
+            types,
+          })
+          const rows = normalizePgRows(raw.rows ?? [], raw.fields, this.domain, resolved.sha8)
+          const meta = buildD1Meta({
+            rowCount: raw.rowCount,
+            rows,
+            direction: resolved.direction,
+            pgSql: resolved.pgSql,
+            returnsId: resolved.returnsId,
+            domain: this.domain,
+            sha8: resolved.sha8,
+          })
+          results.push({
+            results: rows as T[],
+            success: true,
+            meta,
+          })
+        }
+        await activeTx.client.query(`RELEASE SAVEPOINT ${spName}`)
+        return results
+      } catch (err) {
+        try {
+          await activeTx.client.query(`ROLLBACK TO SAVEPOINT ${spName}`)
+          await activeTx.client.query(`RELEASE SAVEPOINT ${spName}`)
+        } catch {
+          activeTx.aborted = true
+        }
+        if (err instanceof PgD1AdapterError || err instanceof PgSqlMissingError) throw err
+        throw classifyPgDriverError(err, this.domain, currentSha8)
+      }
+    }
+
     return this.connection.withLock(this.domain, batchSha8, async (client) => {
       let inTx = false
       let currentSha8 = batchSha8
@@ -1455,6 +1667,71 @@ setScopedRoutingBridge({
     return connection ? createScopedPgExecutor(domain, connection) : null
   },
 })
+
+/**
+ * Internal helper for W3 `withIndependentDomainTransaction` (Card #957 Condition 4):
+ * runs `fn` inside a cloned routing scope backed by a fresh independent PG connection
+ * (with no inherited active PG transaction) and always closes that connection in `finally`.
+ */
+export async function runWithIndependentPgRoutingConnection<T>(
+  connection: InvocationPgConnection,
+  fn: (independentConn: InvocationPgConnection) => Promise<T>,
+): Promise<T> {
+  const store = routingStorage.getStore()
+  const independentConn = connection.createIndependentConnection()
+  try {
+    if (!store) {
+      return await activePgTxStorage.run(undefined, () => fn(independentConn))
+    }
+    const childState: DbRoutingScopeState = {
+      ...store,
+      connection: independentConn,
+      adapters: {},
+    }
+    return await routingStorage.run(childState, () => activePgTxStorage.run(undefined, () => fn(independentConn)))
+  } finally {
+    await independentConn.close()
+  }
+}
+
+/**
+ * Resolve the PG connection for a domain transaction (or return `null` in D1 / sandbox mode
+ * so `withDomainTransaction` runs `fn()` directly with ZERO extra queries).
+ */
+export function resolvePgTransactionTarget(
+  envOrDb: Partial<Bindings> | D1Database | null | undefined,
+  domain: DataDomain,
+): { readonly connection: InvocationPgConnection; readonly readOnly: boolean; readonly adapter?: PgD1Adapter } | null {
+  if (!envOrDb) return null
+  if (envOrDb instanceof PgD1Adapter) {
+    return {
+      connection: envOrDb.getConnection(),
+      readOnly: envOrDb.isReadOnlySession(),
+      adapter: envOrDb,
+    }
+  }
+  // Native D1Database binding (not PgD1Adapter) -> D1 mode no-op
+  if (typeof (envOrDb as Partial<D1Database>).prepare === 'function') {
+    return null
+  }
+  // Paper sandbox always stays on local SQLite
+  if (scopedPaperAccountId() !== null) return null
+
+  const store = routingStorage.getStore()
+  if (!store) return null
+  const slot = store.domains[domain]
+  if (slot.error || !slot.decision) {
+    throw slot.error ?? new DomainRoutingConfigError('routing_config_missing', domain)
+  }
+  if (slot.decision.engine !== 'pg') {
+    return null
+  }
+  const connection = scopeConnection(store, envOrDb as Partial<Bindings>)
+  if (!connection) {
+    throw new PgD1AdapterError('pg_hyperdrive_binding_missing', domain, '')
+  }
+  return { connection, readOnly: store.readOnly }
+}
 
 /**
  * Called synchronously by `databaseForDataDomain(env, domain)`.

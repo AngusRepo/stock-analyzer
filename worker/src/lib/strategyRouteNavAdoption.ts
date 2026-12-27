@@ -3,6 +3,7 @@ import type { Bindings } from '../types'
 import { verifyNavPolicyPromotionEvidence, inspectNavPolicyCandidate, originalNavComparisonContext,
   navJournalFrontierGuard, type VerifiedNavPromotion } from './pairedNavPromotionEvidence'
 import { verifyNavCurrentContext, verifyNavFormalBaseline, navPointerCompareAndSwapGuard, type NavCurrentConfigReader } from './pairedNavPromotionContext'
+import { learningChampionPromotionLocks, withDomainTransaction } from './pgDomainTransaction'
 import { loadPromotedStrategyRouteCalibration, STRATEGY_ROUTE_CHALLENGER_VERSION } from './strategyRouteCalibration'
 import { L15_MARGINAL_SLATE_BUILDER_VERSION, MULTI_STRATEGY_PLE_ROUTER_VERSION } from './multiStrategyPleRouter'
 import { ROUTE_NAV_ARTIFACT_VERSION, readRouteNavReceipt, routeReceiptHash } from './strategyRouteNavReceipt'
@@ -209,8 +210,15 @@ export async function adoptNavStrategyRoute(db: D1Database, env: Bindings, paylo
   ]
   // Re-read after authority work; config changes must not silently inherit a PASS.
   await verifyNavCurrentContext(db, proof, readCurrent, env)
-  const writes = await db.batch(statements)
-  if (writes.length !== statements.length || writes.some(write => !write.success))
-    throw new Error('strategy_route_nav_publication_incomplete')
+  await withDomainTransaction(
+    db,
+    'learning',
+    learningChampionPromotionLocks(['l15_route', 'l4_alpha_ev'], { includeNavAdoption: true }),
+    async () => {
+      const writes = await db.batch(statements)
+      if (writes.length !== statements.length || writes.some(write => !write.success))
+        throw new Error('strategy_route_nav_publication_incomplete')
+    },
+  )
   return publication(db, env, payload, false)
 }

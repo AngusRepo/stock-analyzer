@@ -578,8 +578,9 @@ def write_verified_predictions(updates: list[dict]) -> int:
     """Batch-update predictions table with verification results."""
     if not updates:
         return 0
-    statements = [(UPDATE_VERIFY_SQL, u["bind"]) for u in updates]
-    result = LEARNING_D1_CLIENT.batch_execute(statements)
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+    with with_domain_transaction("learning", [advisory_lock("learning", "retention_exact_delete:learning:predictions")]):
+        result = LEARNING_D1_CLIENT.batch_execute([(UPDATE_VERIFY_SQL, u["bind"]) for u in updates])
     return result.get("changes_total", 0)
 
 
@@ -606,7 +607,9 @@ def clear_verification_labels(prediction_ids: list[int]) -> int:
             verified_at = NULL
         WHERE id = ?
     """.strip()
-    result = LEARNING_D1_CLIENT.batch_execute([(sql, [prediction_id]) for prediction_id in prediction_ids])
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+    with with_domain_transaction("learning", [advisory_lock("learning", "retention_exact_delete:learning:predictions")]):
+        result = LEARNING_D1_CLIENT.batch_execute([(sql, [prediction_id]) for prediction_id in prediction_ids])
     return result.get("changes_total", 0)
 
 

@@ -6,6 +6,11 @@ import { readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRunt
 import { resolvePositionExit, preparePositionTakeProfit, recordPositionTakeProfitFill } from './positionExitArbiter'
 import { executePaperSellBatch } from './paperSellTransaction'
 import { isPaperContinuousSession } from './paperContinuousExecution'
+import {
+  isPgRetryableLockError,
+  paperAccountHeadLock,
+  withDomainTransaction,
+} from './pgDomainTransaction'
 import { assertL4PlanCurrentPolicy, l4TargetExitShares, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { paperAccountId, paperExecutionNow, paperExecutionDate } from './paperExecutionScope'
 import type { Bindings } from '../types'
@@ -174,20 +179,27 @@ async function persistExitPositionUpdate(
 
   if (!changed) return
 
-  await paperDomainDatabase(env).prepare(`
+  await withDomainTransaction(
+    env,
+    'paper',
+    [paperAccountHeadLock(paperAccountId())],
+    async () => {
+      await paperDomainDatabase(env).prepare(`
     UPDATE paper_positions
     SET trailing_stop=?, highest_since_entry=?, tp2_price=?,
         trade_lifecycle_json=COALESCE(?, trade_lifecycle_json),
         updated_at=datetime('now')
     WHERE account_id=? AND symbol=?
   `).bind(
-    nextTrailingStop,
-    nextHighest,
-    nextTp2,
-    nextLifecycleJson,
-    paperAccountId(),
-    pos.symbol,
-  ).run()
+        nextTrailingStop,
+        nextHighest,
+        nextTp2,
+        nextLifecycleJson,
+        paperAccountId(),
+        pos.symbol,
+      ).run()
+    },
+  )
 
   await recordPaperExecutionEvent(env, {
     tradeDate,
@@ -696,6 +708,7 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
     : { halted: new Map<string, HaltedHoldingRecord>(), confirmedHaltMeta: new Map() }
   const atrMap = await batchGetAtrByDomain(env, symbols)
   for (const pos of sameDayPos) {
+    try {
     const haltedRecord = haltedDayTradeRes.halted.get(pos.symbol) ?? haltedDayTradeRes.confirmedHaltMeta.get(pos.symbol)
     if (haltedRecord) {
       await recordHaltedHoldingNoOrderEventOnce(env, {
@@ -848,6 +861,27 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
       (env as any).DISCORD_WEBHOOK_URL,
       formatTradeNotification('sell', pos.symbol, pos.name, shares, fillPrice, `13:24 daytrade force close: ${decision.reason}`, pnl),
     )
+    } catch (error) {
+      // Card #957 Condition 1 (W3): isolate per-symbol failures (including exhausted 55P03/40P01
+      // lock retries) so one symbol NEVER aborts selling the remaining holdings.
+      const msg = error instanceof Error ? error.message : String(error)
+      if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
+      const isLockErr = isPgRetryableLockError(error)
+      const alertMsg = `[DayTrade/W3] sell failed for ${pos.symbol} (${isLockErr ? 'lock_timeout_exhausted' : 'holding_exception'}): ${msg}; continuing remaining holdings.`
+      console.error(alertMsg)
+      void sendDiscordNotification((env as any).DISCORD_WEBHOOK_URL, alertMsg).catch(() => {})
+      await recordPaperExecutionEvent(env, {
+        tradeDate: today,
+        symbol: pos.symbol,
+        side: 'sell',
+        eventType: 'paper_order',
+        status: 'error',
+        reason: isLockErr ? 'daytrade_force_close_lock_timeout_exhausted' : 'daytrade_force_close_holding_exception',
+        detail: { symbol: pos.symbol, error: msg, retryable_lock_error: isLockErr },
+        source: 'force_day_trade_close',
+      }).catch(() => {})
+      continue
+    }
   }
 }
 
@@ -1051,6 +1085,7 @@ export async function runEODExit(
 
   const evaluateSwingExit=swingExitEvaluator(env,exitPositions,eodToday,cfg)
   for (const pos of exitPositions) {
+    try {
     const haltedRecord = eodHaltedMap.get(pos.symbol) ?? eodHaltedRes.confirmedHaltMeta.get(pos.symbol)
     if (haltedRecord) {
       await recordHaltedHoldingNoOrderEventOnce(env, {
@@ -1294,6 +1329,27 @@ export async function runEODExit(
       )
     } else if (decision.action === 'hold') {
       await persistExitPositionUpdate(env, eodToday, pos, decision, 'eod_exit_hold_update', cfg)
+    }
+    } catch (error) {
+      // Card #957 Condition 1 (W3): isolate per-symbol failures (including exhausted 55P03/40P01
+      // lock retries) so one symbol NEVER aborts EOD exit for remaining holdings.
+      const msg = error instanceof Error ? error.message : String(error)
+      if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
+      const isLockErr = isPgRetryableLockError(error)
+      const alertMsg = `[EODExit/W3] sell failed for ${pos.symbol} (${isLockErr ? 'lock_timeout_exhausted' : 'holding_exception'}): ${msg}; continuing remaining holdings.`
+      console.error(alertMsg)
+      void sendDiscordNotification((env as any).DISCORD_WEBHOOK_URL, alertMsg).catch(() => {})
+      await recordPaperExecutionEvent(env, {
+        tradeDate: eodToday,
+        symbol: pos.symbol,
+        side: 'sell',
+        eventType: 'paper_order',
+        status: 'error',
+        reason: isLockErr ? 'eod_exit_lock_timeout_exhausted' : 'eod_exit_holding_exception',
+        detail: { symbol: pos.symbol, error: msg, retryable_lock_error: isLockErr },
+        source: 'run_eod_exit',
+      }).catch(() => {})
+      continue
     }
   }
 
@@ -2163,19 +2219,26 @@ export async function pollIntradayStopLoss(
       await persistExitPositionUpdate(env, intradayToday, pos, decision, 'intraday_exit_hold_update', cfg)
     }
     } catch (error) {
-      // board#802 (v1.3 R0b, CR F2): isolate per-holding exceptions so one position cannot abort
-      // the remaining holdings' stop-loss checks or new-buy evaluation. Never swallow global lease/scope errors.
+      // board#802 (v1.3 R0b, CR F2) + Card #957 Condition 1 (W3): isolate per-holding exceptions
+      // (including exhausted 55P03/40P01 lock retries) so one position cannot abort remaining holdings.
       const msg = error instanceof Error ? error.message : String(error)
       if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
+      const isLockErr = isPgRetryableLockError(error)
       console.error(`[Intraday] holding exit exception for ${pos.symbol} at ${holdingStage}: ${msg}`)
+      if (isLockErr) {
+        void sendDiscordNotification(
+          env.DISCORD_WEBHOOK_URL,
+          `[Intraday/W3] sell lock timeout exhausted for ${pos.symbol} at ${holdingStage}: ${msg}; continuing remaining holdings.`,
+        ).catch(() => {})
+      }
       await recordPaperExecutionEvent(env, {
         tradeDate: intradayToday,
         symbol: pos.symbol,
         side: 'sell',
         eventType: 'paper_order',
         status: 'error',
-        reason: 'intraday_exit_holding_exception',
-        detail: { symbol: pos.symbol, stage: holdingStage, error: msg },
+        reason: isLockErr ? 'intraday_exit_lock_timeout_exhausted' : 'intraday_exit_holding_exception',
+        detail: { symbol: pos.symbol, stage: holdingStage, error: msg, retryable_lock_error: isLockErr },
         source: 'poll_intraday_stop_loss',
       }).catch(() => {})
       continue

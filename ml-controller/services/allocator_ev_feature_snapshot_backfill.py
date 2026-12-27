@@ -1152,17 +1152,23 @@ def build_allocator_ev_feature_snapshots_for_date(
                     "allocator_snapshot_staging_count_mismatch:"
                     f"run_id={run_id}:expected={candidate_total}:actual={staged_count}"
                 )
-            publish_statements = _snapshot_publish_statements(
-                run_id=run_id,
-                snapshot_date=snapshot_date,
-                expected_rows=candidate_total,
-            )
-            publish_result = writer(publish_statements)
-            _assert_complete_write(publish_result, len(publish_statements), phase="publish")
-            published_run = learning_query(
-                "SELECT status, published_rows FROM allocator_ev_snapshot_runs WHERE run_id=?",
-                [run_id],
-            )
+            from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+            with with_domain_transaction(
+                "learning",
+                [advisory_lock("learning", f"learning:allocator_ev_snapshot:{snapshot_date}")],
+            ):
+                publish_statements = _snapshot_publish_statements(
+                    run_id=run_id,
+                    snapshot_date=snapshot_date,
+                    expected_rows=candidate_total,
+                )
+                publish_result = writer(publish_statements)
+                _assert_complete_write(publish_result, len(publish_statements), phase="publish")
+                published_run = learning_query(
+                    "SELECT status, published_rows FROM allocator_ev_snapshot_runs WHERE run_id=?",
+                    [run_id],
+                )
             published = published_run[0] if published_run else {}
             if (
                 str(published.get("status") or "") != "ready"

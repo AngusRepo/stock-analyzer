@@ -86,8 +86,6 @@ DECLARE
     v_pk_expr TEXT;
     v_pk_expr_n TEXT;
     v_pk_expr_o TEXT;
-    v_pk_eq_parts TEXT[] := ARRAY[]::TEXT[];
-    v_pk_eq_expr TEXT;
     v_col TEXT;
     v_parts TEXT[] := ARRAY[]::TEXT[];
     v_parts_n TEXT[] := ARRAY[]::TEXT[];
@@ -153,7 +151,6 @@ BEGIN
         v_parts := array_append(v_parts, format('%I', v_col));
         v_parts_n := array_append(v_parts_n, format('n.%I', v_col));
         v_parts_o := array_append(v_parts_o, format('o.%I', v_col));
-        v_pk_eq_parts := array_append(v_pk_eq_parts, format('o.%I IS NOT DISTINCT FROM n.%I', v_col, v_col));
     END LOOP;
 
     IF array_length(v_pk_cols, 1) = 1 THEN
@@ -168,7 +165,6 @@ BEGIN
         v_pk_expr_o := 'json_build_array(' || array_to_string(v_parts_o, ', ') || ')::text';
     END IF;
 
-    v_pk_eq_expr := array_to_string(v_pk_eq_parts, ' AND ');
     v_cols_lit := format('%L::text[]', v_pk_cols);
 
     -- Deterministic <= 63-byte identifier base using md5 hash of schema.table.
@@ -215,6 +211,7 @@ BEGIN
         AS $body$
         DECLARE
             v_new_pks TEXT[];
+            v_old_pks TEXT[];
             v_del_pks TEXT[];
         BEGIN
             v_new_pks := ARRAY(SELECT %s FROM new_rows n);
@@ -223,14 +220,16 @@ BEGIN
                     (domain, table_name, pk_cols, pk_format, pk_rows, action)
                 VALUES (%L, %L, %s, %L, v_new_pks, 'UPDATE');
             END IF;
-            v_del_pks := ARRAY(
-                SELECT %s FROM old_rows o
-                 WHERE NOT EXISTS (SELECT 1 FROM new_rows n WHERE %s)
-            );
-            IF array_length(v_del_pks, 1) IS NOT NULL THEN
-                INSERT INTO sv_compat.p5_cutover_changelog_v1
-                    (domain, table_name, pk_cols, pk_format, pk_rows, action)
-                VALUES (%L, %L, %s, %L, v_del_pks, 'DELETE');
+            -- Fast path when PKs are unchanged (normal UPDATE): linear array equality avoids hash-EXCEPT.
+            -- When any PK changed, EXCEPT hashes both sides in O(rows) instead of O(rows^2).
+            v_old_pks := ARRAY(SELECT %s FROM old_rows o);
+            IF v_old_pks IS DISTINCT FROM v_new_pks THEN
+                v_del_pks := ARRAY(SELECT unnest(v_old_pks) EXCEPT SELECT unnest(v_new_pks));
+                IF array_length(v_del_pks, 1) IS NOT NULL THEN
+                    INSERT INTO sv_compat.p5_cutover_changelog_v1
+                        (domain, table_name, pk_cols, pk_format, pk_rows, action)
+                    VALUES (%L, %L, %s, %L, v_del_pks, 'DELETE');
+                END IF;
             END IF;
             RETURN NULL;
         END;
@@ -238,7 +237,7 @@ BEGIN
         $f$,
         v_fn_upd,
         v_pk_expr_n, p_schema, p_table, v_cols_lit, v_pk_format,
-        v_pk_expr_o, v_pk_eq_expr, p_schema, p_table, v_cols_lit, v_pk_format
+        v_pk_expr_o, p_schema, p_table, v_cols_lit, v_pk_format
     );
 
     EXECUTE format(

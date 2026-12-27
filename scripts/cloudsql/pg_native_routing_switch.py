@@ -245,7 +245,9 @@ def _verify_paper_rollback_live_fallback(
     )
 
 
-def assert_verify_receipt_is_go(receipt: Mapping[str, Any] | None, target_domains: Sequence[str]) -> None:
+def assert_verify_receipt_is_go(
+    receipt: Mapping[str, Any] | None, target_domains: Sequence[str], *, target: str = "local"
+) -> None:
     """Accept only a fresh full receipt from this checkout that covers every domain being switched."""
     problems: list[str] = []
     if not isinstance(receipt, Mapping):
@@ -264,6 +266,8 @@ def assert_verify_receipt_is_go(receipt: Mapping[str, Any] | None, target_domain
         problems.append("not_go")
     if not set(target_domains) <= set(receipt.get("domains") or ()):
         problems.append("domains")
+    if target == "prod" and receipt.get("raw_receipts_mode") is not True:
+        problems.append("hand_filled_evidence")
     if receipt.get("git_sha") in (None, "unknown") or receipt.get("git_sha") != common.git_head_sha():
         problems.append("git_sha")
     try:
@@ -570,7 +574,7 @@ def run_switch_routing(
 
     if norm_mode == "pg_only":
         if require_verify_go:
-            assert_verify_receipt_is_go(verify_receipt, target_domains)
+            assert_verify_receipt_is_go(verify_receipt, target_domains, target=target)
         elif target == "prod":
             raise CutoverGateNotGoError("REFUSED: the GO receipt check cannot be skipped for --target prod")
 
@@ -667,18 +671,47 @@ def run_switch_routing(
                     f"all target domain keys as d1_only; unset domains={missing_before_strict}"
                 )
 
+        def _write_partial(exc: Exception) -> list[str]:
+            """SA #10: every mid-way failure leaves a receipt, including one while strict is being flipped."""
+            remaining = target_domains[len(switched_records) :]
+            if out_path is not None:
+                common.atomic_write_json(
+                    out_path,
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "action": "apply",
+                        "target": target,
+                        "mode": norm_mode,
+                        "release_ref": rel_sha,
+                        "auto_rollback_attempted": False,
+                        "writers_must_remain_paused": True,
+                        "strict_requested": set_strict,
+                        "strict_readback": strict_readback,
+                        "switched_domains": switched_records,
+                        "unknown_or_not_switched_domains": remaining,
+                        "next_action": "SA #10: Keep all writers paused; M1-c decides whether to resume remaining domains or run p5_rollback_to_d1.py.",
+                        "error": common.sanitize_text(str(exc))[:200],
+                        "status": "SWITCH_INCOMPLETE",
+                    },
+                )
+            return remaining
+
         # Optionally flip db:routing:strict and verify readback with retry (CR #15).
         if set_strict is not None:
             want_strict = "true" if set_strict else "false"
-            kv_put(common.ROUTING_STRICT_KEY, want_strict)
-            after_strict, strict_attempts = _readback_with_retry(
-                kv_get,
-                common.ROUTING_STRICT_KEY,
-                lambda v: v == want_strict,
-                timeout_sec=retry_timeout,
-                interval_sec=retry_interval,
-                sleeper=sleeper,
-            )
+            try:
+                kv_put(common.ROUTING_STRICT_KEY, want_strict)
+                after_strict, strict_attempts = _readback_with_retry(
+                    kv_get,
+                    common.ROUTING_STRICT_KEY,
+                    lambda v: v == want_strict,
+                    timeout_sec=retry_timeout,
+                    interval_sec=retry_interval,
+                    sleeper=sleeper,
+                )
+            except Exception as exc:
+                _write_partial(exc)
+                raise
         else:
             after_strict = kv_get(common.ROUTING_STRICT_KEY)
             strict_attempts = 1
@@ -690,9 +723,11 @@ def run_switch_routing(
             else (after_strict in ("true", "false"))
         )
         if require_strict_true and after_strict != "true":
-            raise RoutingReadbackError(
+            strict_exc = RoutingReadbackError(
                 f"REFUSED: {common.ROUTING_STRICT_KEY} readback expected 'true', got {after_strict!r}"
             )
+            _write_partial(strict_exc)
+            raise strict_exc
 
         # SA #10: Switch each domain's single routing key + readback with retry.
         # On partial failure: NEVER auto-rollback! Keep writers paused and write SWITCH_INCOMPLETE receipt.
@@ -735,25 +770,10 @@ def run_switch_routing(
                     }
                 )
         except Exception as exc:
-            partial = {
-                "schema_version": SCHEMA_VERSION,
-                "action": "apply",
-                "target": target,
-                "mode": norm_mode,
-                "release_ref": rel_sha,
-                "auto_rollback_attempted": False,
-                "writers_must_remain_paused": True,
-                "switched_domains": switched_records,
-                "unknown_or_not_switched_domains": target_domains[len(switched_records) :],
-                "next_action": "SA #10: Keep all writers paused; M1-c decides whether to resume remaining domains or run p5_rollback_to_d1.py.",
-                "error": common.sanitize_text(str(exc))[:200],
-                "status": "SWITCH_INCOMPLETE",
-            }
-            if out_path is not None:
-                common.atomic_write_json(out_path, partial)
+            remaining = _write_partial(exc)
             raise RoutingReadbackError(
                 f"SWITCH_INCOMPLETE (SA #10 no auto-rollback): switched={[r['domain'] for r in switched_records]} "
-                f"unknown_or_not_switched={partial['unknown_or_not_switched_domains']}; keep writers frozen"
+                f"unknown_or_not_switched={remaining}; keep writers frozen"
             ) from exc
 
         if post_wait > 0:
@@ -912,8 +932,9 @@ def _build_kv_get_put(target: str, kv_store_file: Path | None) -> tuple[Callable
     if account_id and namespace_id and api_token:
         rest = CloudflareRestKVStore(account_id=account_id, namespace_id=namespace_id, api_token=api_token)
         return (
-            lambda k: (json.dumps(v, sort_keys=True, separators=(",", ":")) if isinstance((v := rest.get_json(k)), dict) else (str(v) if v is not None else None)),
-            lambda k, v: rest.put_json(k, json.loads(v) if v.startswith("{") else v),
+            # `true` is stored as the bytes `true`, never as a quoted string (readers treat `"false"` as strict ON).
+            lambda k: (v if isinstance((v := rest.get_json(k)), str) or v is None else json.dumps(v, sort_keys=True, separators=(",", ":"))),
+            lambda k, v: rest.put_json(k, json.loads(v)),
         )
     wr = WranglerKvStore()
     return wr.get, wr.put
@@ -972,6 +993,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.cmd == "switch":
+            if args.mode in PG_MODES and not args.kv_file:
+                raise CutoverGateNotGoError(
+                    "REFUSED: live switch to PG goes through `cutover` (GO receipt + strict + readback), not `switch`"
+                )
             kv = _build_kv_for_single(args)
             readback_payload: Any = None
             if args.rollback_readback_json:

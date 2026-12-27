@@ -23,6 +23,7 @@ SPEC & Claude SA Decisions:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import math
@@ -90,6 +91,10 @@ class ProdSchemaProvenanceError(RuntimeError):
 
 class PageShrinkExhaustedError(RuntimeError):
     """Raised fail-closed when auto-page-shrink reaches page_size=1 and D1 still rejects payload size."""
+
+
+class ExportWindowViolationError(RuntimeError):
+    """Raised fail-closed (CR #21) when prod export runs outside the Sat 09:30-13:30 TW whitelist (or Sun + proof)."""
 
 
 def validate_formal_target_db(formal_db: str, *, is_trial: bool) -> str:
@@ -360,11 +365,15 @@ def recapture_schemas_and_rebuild_ddl(
     for domain in capture_list:
         if prod_schema_dir is not None:
             raw_cand = prod_schema_dir / f"{domain}.json"
-            if not raw_cand.is_file():
+            capture = prod_schema_dir / f"{domain}_sqlite_master.json"  # capture_prod_schema.py output
+            if raw_cand.is_file():
+                logical = json.loads(raw_cand.read_text(encoding="utf-8"))
+            elif capture.is_file():
+                logical = schema_logical.extract_logical_from_prod(capture, domain=domain)
+            else:
                 raise ProdSchemaProvenanceError(
-                    f"Missing captured prod logical schema for {domain}: {raw_cand.name}"
+                    f"Missing captured prod schema for {domain}: {raw_cand.name} or {capture.name}"
                 )
-            logical = json.loads(raw_cand.read_text(encoding="utf-8"))
             src = str(logical.get("source") or "")
             if require_prod_source and not src.startswith("prod"):
                 raise ProdSchemaProvenanceError(
@@ -818,6 +827,37 @@ def _verify_domain_jsonl_vs_pg(
     }
 
 
+def _formal_connect_kwargs(formal_proxy_port: int, formal_db: str) -> dict[str, Any]:
+    """Same connection as `_build_formal_proxy_dsn`, in the form load_pg_domain formal mode accepts."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    kw: dict[str, Any] = dict(conninfo_to_dict(_build_formal_proxy_dsn(formal_proxy_port, formal_db)))
+    kw["port"] = int(kw["port"])
+    kw["connect_timeout"] = int(kw["connect_timeout"])
+    return kw
+
+
+def _conninfo_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def assert_formal_import_is_frozen(freeze_receipt: Mapping[str, Any] | None, domains: Sequence[str]) -> str:
+    """Loading `stockvision` while writers still run loses their rows, so a prod FROZEN_OK receipt is mandatory."""
+    fr = freeze_receipt or {}
+    if (
+        fr.get("status") != "FROZEN_OK"
+        or fr.get("target") != "prod"
+        or fr.get("mode") != "apply"
+        or not set(domains) <= set(fr.get("domains") or ())
+    ):
+        raise RuntimeError("REFUSED: importing into stockvision requires the prod FROZEN_OK --freeze-receipt")
+    t0 = common.parse_utc_iso(str(fr.get("t0_utc")))
+    age = (common.parse_utc_iso(common.utc_now_iso()) - t0).total_seconds()
+    if not 0 <= age <= 24 * 3600:
+        raise RuntimeError("REFUSED: freeze receipt is not from this cutover (t0_utc older than 24h)")
+    return str(fr["t0_utc"])
+
+
 def _build_formal_proxy_dsn(formal_proxy_port: int, formal_db: str) -> str:
     """Resolve admin credentials from Secret Manager (in memory only) for local cloud-sql-proxy."""
     if not (pg_loader.FORMAL_PROXY_PORT_MIN <= int(formal_proxy_port) <= pg_loader.FORMAL_PROXY_PORT_MAX):
@@ -846,7 +886,7 @@ def _build_formal_proxy_dsn(formal_proxy_port: int, formal_db: str) -> str:
     return (
         f"host={pg_loader.FORMAL_PROXY_HOST} port={int(formal_proxy_port)} "
         f"user={pg_loader.FORMAL_ADMIN_USER} dbname={formal_db} "
-        f"connect_timeout={pg_loader.FORMAL_CONNECT_TIMEOUT_SEC} password={pw}"
+        f"connect_timeout={pg_loader.FORMAL_CONNECT_TIMEOUT_SEC} password='{_conninfo_escape(pw)}'"
     )
 
 
@@ -869,8 +909,13 @@ def run_export_import(
     required_deny_dates: Sequence[str] = common.CUTOVER_DENY_DATES,
     require_deny_period_valid: bool = True,
     scheduler_json: Path | None = None,
+    freeze_receipt: Mapping[str, Any] | None = None,
     recreate_schema: bool = True,
     install_changelog: bool = True,
+    allow_sunday: bool = False,
+    sunday_drain_proof: Path | None = None,
+    now_tw: dt.datetime | None = None,
+    enforce_export_window: bool = True,
     prod_export_runner: Callable[..., dict[str, Any]] | None = None,
     prod_load_runner: Callable[..., dict[str, Any]] | None = None,
     prod_verify_runner: Callable[..., dict[str, Any]] | None = None,
@@ -882,8 +927,23 @@ def run_export_import(
     common.require_explicit_go(target, apply, go, "p5_export_import")
 
     effective_formal_db = formal_db or (common.TRIAL_FORMAL_DB_NAME if is_trial else common.PROD_FORMAL_DB_NAME)
+    export_window_info: dict[str, Any] = {"ok": True, "detail": "local-rehearsal", "enforced": False}
     if mode == "prod":
         validate_formal_target_db(effective_formal_db, is_trial=is_trial)
+        win_ok, win_detail = d1_exporter.check_export_window(
+            now_tw=now_tw,
+            allow_sunday=allow_sunday,
+            sunday_drain_proof=sunday_drain_proof,
+        )
+        export_window_info = {
+            "ok": bool(win_ok),
+            "detail": win_detail,
+            "enforced": bool(apply and enforce_export_window),
+        }
+        if apply and enforce_export_window and not win_ok:
+            raise ExportWindowViolationError(
+                f"REFUSED (CR #21 / E2): prod D1 export blocked outside Sat 09:30-13:30 TW whitelist: {win_detail}"
+            )
 
     ordered_domains = validate_cutover_domain_order(domains, allow_custom_order=allow_custom_order)
     t_total_start = time.monotonic()
@@ -1010,10 +1070,16 @@ def run_export_import(
                     "REFUSED (CR #1): --mode prod --apply requires --formal-proxy-port (local cloud-sql-proxy) "
                     "and --prod-schema-dir (from capture_prod_schema.py); zero work done"
                 )
+            if not is_trial:
+                assert_formal_import_is_frozen(freeze_receipt, domains)
+                if not install_changelog:
+                    raise RuntimeError("REFUSED: stockvision import without changelog triggers has no way back to D1")
             resolved_formal_dsn: str | None = None
+            formal_connect_kwargs: dict[str, Any] | None = None
             if prod_load_runner is None or prod_verify_runner is None or prod_working_set_runner is None:
                 assert formal_proxy_port is not None
                 resolved_formal_dsn = _build_formal_proxy_dsn(formal_proxy_port, effective_formal_db)
+                formal_connect_kwargs = _formal_connect_kwargs(formal_proxy_port, effective_formal_db)
 
             for domain in ordered_domains:
                 d_info = schema_refresh["domains"][domain]
@@ -1059,9 +1125,9 @@ def run_export_import(
                         exclusions=exclusions,
                     )
                 else:
-                    assert resolved_formal_dsn is not None
                     load_res = pg_loader.load_domain_to_pg(
-                        dsn=resolved_formal_dsn,
+                        dsn="",
+                        connect_kwargs=formal_connect_kwargs,
                         logical_schema=logical,
                         ddl_dir=ddl_dir,
                         data_dir=export_dir,
@@ -1146,6 +1212,8 @@ def run_export_import(
                     changelog_summary = install_cutover_changelog_triggers(
                         resolved_formal_dsn, ordered_domains, allow_formal=True
                     )
+                if changelog_summary.get("ok") is not True:
+                    raise RuntimeError(f"changelog_triggers_incomplete:{changelog_summary}")
         else:
             raise ValueError(f"Unsupported mode: {mode!r}")
     else:
@@ -1176,6 +1244,8 @@ def run_export_import(
         "is_trial": bool(is_trial),
         "formal_db": effective_formal_db if mode == "prod" else "local_test",
         "git_sha": common.git_head_sha(),
+        "completed_at_utc": common.utc_now_iso(),
+        "t0_utc": str((freeze_receipt or {}).get("t0_utc") or "") or None,
         "domains_order": ordered_domains,
         "schema_refresh": {
             "regenerated_from_rev": schema_refresh["regenerated_from_rev"],
@@ -1192,6 +1262,7 @@ def run_export_import(
             },
         },
         "maintenance_deny_period_check": deny_check,
+        "export_window_check": export_window_info,
         "maintenance_scheduler_scan": {
             "uncovered_collision_count": len(maint_collision.get("uncovered_collisions", [])),
             "covered_by_deny_count": len(maint_collision.get("covered_by_deny_period", [])),
@@ -1233,6 +1304,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-require-deny-period-valid", action="store_true")
     p.add_argument("--no-install-changelog", action="store_true")
     p.add_argument("--scheduler-json", type=Path, default=None)
+    p.add_argument("--freeze-receipt", type=Path, default=None, help="Phase 1 FROZEN_OK receipt; mandatory for stockvision")
+    p.add_argument("--allow-sunday", action="store_true", help="Allow Sun 09:30-13:30 TW export with fresh PAUSED drain proof (CR #21/#22)")
+    p.add_argument("--sunday-drain-proof", type=Path, default=None, help="Fresh (<=30m) Cloud Scheduler PAUSED JSON proof for --allow-sunday")
     p.add_argument("--out", type=Path, default=None)
     return p
 
@@ -1267,7 +1341,12 @@ def main(argv: list[str] | None = None) -> int:
             deny_periods=deny_periods,
             require_deny_period_valid=not args.no_require_deny_period_valid,
             install_changelog=not args.no_install_changelog,
+            allow_sunday=bool(args.allow_sunday),
+            sunday_drain_proof=args.sunday_drain_proof,
             scheduler_json=args.scheduler_json,
+            freeze_receipt=(
+                json.loads(args.freeze_receipt.read_text(encoding="utf-8")) if args.freeze_receipt is not None else None
+            ),
             out_path=args.out,
         )
         print(json.dumps(receipt, indent=2, ensure_ascii=False))

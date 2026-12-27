@@ -26,6 +26,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -60,6 +61,103 @@ PRIOR_DAY_SCHEMA_VERSION = "stockvision-p5-prior-day-health-v1"
 PREMARKET_LATENCY_SCHEMA_VERSION = "stockvision-p5-premarket-latency-v1"
 PREREQ_CHECKS_SCHEMA_VERSION = "stockvision-p5-infra-prereqs-v1"
 
+RECEIPT_SCHEMAS_PATH: Path = SCRIPT_DIR / "p5_receipt_schemas.json"
+_SHA256_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+# SPEC §8.2 #7: Default max-age windows (hours) for each of the 6 external receipts.
+EXTERNAL_RECEIPT_MAX_AGE_HOURS: dict[str, int] = {
+    "scope_audit_receipt": 48,
+    "registry_receipt": 48,
+    "w5_parity_receipt": 14 * 24,
+    "prior_day_receipt": 48,
+    "premarket_latency_receipt": 14 * 24,
+    "infra_prereqs_receipt": 24,
+}
+
+
+def load_external_receipt_schemas(path: Path | None = None) -> dict[str, Any]:
+    """Load machine-checkable SPEC §8.2 #7 schema contract for the 6 external receipts."""
+    schema_path = path or RECEIPT_SCHEMAS_PATH
+    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    if data.get("schema_version") != "stockvision-p5-external-receipt-contracts-v1":
+        raise ValueError(f"Invalid p5_receipt_schemas.json schema_version: {data.get('schema_version')!r}")
+    return data
+
+
+def validate_external_receipt_envelope(
+    receipt: Mapping[str, Any],
+    *,
+    receipt_name: str,
+    expected_schema_version: str,
+    max_age_hours: int | None = None,
+    require_formal_target: bool = True,
+    now_utc: dt.datetime | None = None,
+) -> list[str]:
+    """SPEC §8.2 #7 strict validator for the 6 external gate receipts.
+
+    Enforces:
+      - exact `schema_version`
+      - `git_sha` matches current checkout HEAD (valid 40-hex, not 'unknown')
+      - `started_at` and `finished_at` valid UTC ISO-8601, `started_at <= finished_at`,
+        and `finished_at` is neither stale (> max_age_hours) nor in the future
+      - `target` in ('formal', 'trial'), and strictly `'formal'` when `require_formal_target=True`
+      - `raw_output_sha256` valid 64-hex SHA-256 digest
+    Returns a list of machine-readable problem codes (empty list == valid).
+    """
+    problems: list[str] = []
+    if receipt.get("schema_version") != expected_schema_version:
+        problems.append("schema_version")
+
+    git_sha = str(receipt.get("git_sha") or "").strip()
+    head_sha = common.git_head_sha()
+    if not git_sha or git_sha == "unknown" or not _GIT_SHA_RE.fullmatch(git_sha) or git_sha != head_sha:
+        problems.append("git_sha")
+
+    started_raw = receipt.get("started_at")
+    finished_raw = receipt.get("finished_at")
+    started_dt: dt.datetime | None = None
+    finished_dt: dt.datetime | None = None
+    if not started_raw:
+        problems.append("missing_started_at")
+    else:
+        try:
+            started_dt = common.parse_utc_iso(str(started_raw))
+        except ValueError:
+            problems.append("invalid_started_at")
+    if not finished_raw:
+        problems.append("missing_finished_at")
+    else:
+        try:
+            finished_dt = common.parse_utc_iso(str(finished_raw))
+        except ValueError:
+            problems.append("invalid_finished_at")
+
+    if started_dt is not None and finished_dt is not None:
+        if started_dt > finished_dt:
+            problems.append("started_after_finished")
+        ref_now = now_utc or common.parse_utc_iso(common.utc_now_iso())
+        age_sec = (ref_now - finished_dt).total_seconds()
+        limit_hours = (
+            max_age_hours
+            if max_age_hours is not None
+            else EXTERNAL_RECEIPT_MAX_AGE_HOURS.get(receipt_name, 48)
+        )
+        if age_sec < -60.0 or age_sec > limit_hours * 3600:
+            problems.append("stale")
+
+    target_val = str(receipt.get("target") or "").strip().lower()
+    if target_val not in ("formal", "trial"):
+        problems.append("missing_or_invalid_target")
+    elif require_formal_target and target_val != "formal":
+        problems.append("non_formal_target")
+
+    raw_sha = str(receipt.get("raw_output_sha256") or "").strip().lower()
+    if not raw_sha or not _SHA256_RE.fullmatch(raw_sha):
+        problems.append("raw_output_sha256")
+
+    return problems
+
 
 def _parse_hhmm_minutes(hhmm: str) -> int:
     parts = str(hhmm or "").strip().split(":")
@@ -86,6 +184,21 @@ def _past_weekday(raw: Any, max_age_days: int) -> dt.date | None:
     except ValueError:
         return None
     return day if day.weekday() < 5 and 0 <= (_today_tw() - day).days <= max_age_days else None
+
+
+def _raw_provenance_problems(receipt: Mapping[str, Any], *, time_field: str, max_age_hours: int) -> list[str]:
+    """A gate receipt must come from this checkout, recently. (Not a signature: a determined forger still passes.)"""
+    problems: list[str] = []
+    if receipt.get("git_sha") in (None, "unknown") or receipt.get("git_sha") != common.git_head_sha():
+        problems.append("git_sha")
+    try:
+        ts = common.parse_utc_iso(str(receipt.get(time_field)))
+        age = (common.parse_utc_iso(common.utc_now_iso()) - ts).total_seconds()
+        if not 0 <= age <= max_age_hours * 3600:
+            problems.append("stale")
+    except ValueError:
+        problems.append(time_field)
+    return problems
 
 
 def load_evidence_from_raw_receipts(
@@ -240,8 +353,16 @@ def evaluate_cutover_gates(
                 and not (by_dom[d].get("sequences_behind") or [])
             )
         ]
+        provenance: list[str] = []
+        if raw_mode:
+            provenance = _raw_provenance_problems(ei, time_field="completed_at_utc", max_age_hours=24)
+            if ei.get("mode") != "prod" or ei.get("formal_db") != "stockvision":
+                provenance.append("not_formal_import")
+            if (ei.get("changelog_triggers") or {}).get("ok") is not True:
+                provenance.append("changelog_triggers")
         ok = (
-            ei.get("schema_version") == EXPORT_IMPORT_SCHEMA_VERSION
+            not provenance
+            and ei.get("schema_version") == EXPORT_IMPORT_SCHEMA_VERSION
             and ei.get("action") == "apply"
             and ei.get("status") == "EXPORT_IMPORT_OK"
             and ei.get("is_trial") is not True
@@ -256,6 +377,7 @@ def evaluate_cutover_gates(
             {
                 "source": "raw_export_import_receipt",
                 "status": ei.get("status"),
+                "provenance_problems": provenance,
                 "missing_domains": missing_doms,
                 "failing_domains": bad_doms,
             },
@@ -284,18 +406,29 @@ def evaluate_cutover_gates(
                 },
             )
 
-    # Gate 2: db_routing_scope_missing == 0 (raw receipt or scalar)
+    # Gate 2: db_routing_scope_missing == 0 (raw receipt or scalar; SPEC §8.2 #7)
     scope_rec = evidence.get("scope_audit_receipt")
     if isinstance(scope_rec, Mapping):
         scope_missing = scope_rec.get("db_routing_scope_missing")
-        scope_ok = (
-            scope_rec.get("schema_version") == SCOPE_AUDIT_SCHEMA_VERSION
-            and _is_int_zero(scope_missing)
+        scope_problems = (
+            validate_external_receipt_envelope(
+                scope_rec,
+                receipt_name="scope_audit_receipt",
+                expected_schema_version=SCOPE_AUDIT_SCHEMA_VERSION,
+            )
+            if raw_mode
+            else ([] if scope_rec.get("schema_version") == SCOPE_AUDIT_SCHEMA_VERSION else ["schema_version"])
         )
+        scope_ok = not scope_problems and _is_int_zero(scope_missing)
         _record(
             "db_routing_scope_missing",
             scope_ok,
-            {"source": "raw_scope_audit_receipt", "value": scope_missing, "required": 0},
+            {
+                "source": "raw_scope_audit_receipt",
+                "value": scope_missing,
+                "required": 0,
+                "provenance_problems": scope_problems,
+            },
         )
     elif raw_mode:
         _record("db_routing_scope_missing", False, {"reason": "missing_raw_scope_audit_receipt"})
@@ -313,7 +446,7 @@ def evaluate_cutover_gates(
             },
         )
 
-    # Gate 3: Per-domain SQL registry missing == 0
+    # Gate 3: Per-domain SQL registry missing == 0 (SPEC §8.2 #7)
     reg_rec = evidence.get("registry_receipt")
     if isinstance(reg_rec, Mapping):
         reg_map = reg_rec.get("registry_missing_by_domain")
@@ -325,11 +458,25 @@ def evaluate_cutover_gates(
                     bad_reg[d] = v
         else:
             bad_reg["*"] = "missing_map"
-        ok = reg_rec.get("schema_version") == REGISTRY_AUDIT_SCHEMA_VERSION and len(bad_reg) == 0
+        reg_problems = (
+            validate_external_receipt_envelope(
+                reg_rec,
+                receipt_name="registry_receipt",
+                expected_schema_version=REGISTRY_AUDIT_SCHEMA_VERSION,
+            )
+            if raw_mode
+            else ([] if reg_rec.get("schema_version") == REGISTRY_AUDIT_SCHEMA_VERSION else ["schema_version"])
+        )
+        ok = not reg_problems and len(bad_reg) == 0
         _record(
             "registry_missing",
             ok,
-            {"source": "raw_registry_receipt", "failing_domains": bad_reg, "checked_domains": target_domains},
+            {
+                "source": "raw_registry_receipt",
+                "failing_domains": bad_reg,
+                "checked_domains": target_domains,
+                "provenance_problems": reg_problems,
+            },
         )
     elif raw_mode:
         _record("registry_missing", False, {"reason": "missing_raw_registry_receipt"})
@@ -349,12 +496,20 @@ def evaluate_cutover_gates(
                 {"source": "evidence_json", "failing_domains": bad_reg, "checked_domains": target_domains},
             )
 
-    # Gate 4: 3-day W5 E2E parity receipt clean (unexplained_diffs == 0, >= 3 recent trading days)
+    # Gate 4: 3-day W5 E2E parity receipt clean (unexplained_diffs == 0, >= 3 recent trading days; SPEC §8.2 #7)
     w5 = evidence.get("w5_e2e_parity_3day")
     if not isinstance(w5, Mapping):
         _record("w5_e2e_parity_3day", False, {"reason": "missing_w5_3day_parity_receipt"})
     else:
-        schema_ok = (not raw_mode) or (w5.get("schema_version") == W5_PARITY_SCHEMA_VERSION)
+        w5_problems = (
+            validate_external_receipt_envelope(
+                w5,
+                receipt_name="w5_parity_receipt",
+                expected_schema_version=W5_PARITY_SCHEMA_VERSION,
+            )
+            if raw_mode
+            else []
+        )
         days = list(w5.get("trading_days") or ())
         distinct_days = sorted({d.isoformat() for d in (_past_weekday(x, 21) for x in days) if d})
         unexplained = w5.get("unexplained_diffs")
@@ -367,7 +522,7 @@ def evaluate_cutover_gates(
             if not _is_int_zero(dom_diffs.get(d))
         }
         w5_ok = (
-            schema_ok
+            not w5_problems
             and len(distinct_days) >= 3
             and _is_int_zero(unexplained)
             and len(bad_w5_doms) == 0
@@ -380,6 +535,7 @@ def evaluate_cutover_gates(
                 "trading_days": distinct_days,
                 "unexplained_diffs": unexplained,
                 "failing_domains": bad_w5_doms,
+                "provenance_problems": w5_problems,
             },
         )
 
@@ -394,7 +550,11 @@ def evaluate_cutover_gates(
         rb_reconcile_diff = rb.get("reconciliation_diff_count")
         # SA #4: If drill reports extrapolated_full_day_sec, that must ALSO be < 1800s!
         extrapolated = rb.get("extrapolated_full_day_sec")
-        extrap_ok = True
+        # A drill of a few rows proves nothing about a trading day, so raw mode requires the full-day number.
+        drill_problems = (
+            _raw_provenance_problems(rb, time_field="completed_at_utc", max_age_hours=14 * 24) if raw_mode else []
+        )
+        extrap_ok = not raw_mode
         if extrapolated is not None:
             extrap_ok = (
                 isinstance(extrapolated, (int, float))
@@ -410,6 +570,7 @@ def evaluate_cutover_gates(
             and not isinstance(rb_elapsed, bool)
             and 0.0 < float(rb_elapsed) < common.ROLLBACK_SLA_MAX_SECONDS
             and extrap_ok
+            and not drill_problems
             and _is_int_zero(rb_reconcile_diff)
         )
         _record(
@@ -420,36 +581,57 @@ def evaluate_cutover_gates(
                 "missing_domains": rb_missing_domains,
                 "rollback_wall_clock_sec": rb_elapsed,
                 "extrapolated_full_day_sec": extrapolated,
+                "provenance_problems": drill_problems,
                 "sla_max_sec": common.ROLLBACK_SLA_MAX_SECONDS,
                 "reconciliation_diff_count": rb_reconcile_diff,
             },
         )
 
-    # Gate 6: Prior trading day clean (0 failures)
+    # Gate 6: Prior trading day clean (0 failures; SPEC §8.2 #7)
     prior = evidence.get("prior_trading_day")
     if not isinstance(prior, Mapping):
         _record("prior_trading_day_clean", False, {"reason": "missing_prior_trading_day_receipt"})
     else:
-        schema_ok = (not raw_mode) or (prior.get("schema_version") == PRIOR_DAY_SCHEMA_VERSION)
+        prior_problems = (
+            validate_external_receipt_envelope(
+                prior,
+                receipt_name="prior_day_receipt",
+                expected_schema_version=PRIOR_DAY_SCHEMA_VERSION,
+            )
+            if raw_mode
+            else []
+        )
         failures = prior.get("failures")
         trading_date = str(prior.get("trading_date") or "").strip()
         prior_ok = (
-            schema_ok
+            not prior_problems
             and _past_weekday(trading_date, 14) is not None
             and _is_int_zero(failures)
         )
         _record(
             "prior_trading_day_clean",
             prior_ok,
-            {"trading_date": trading_date, "failures": failures},
+            {
+                "trading_date": trading_date,
+                "failures": failures,
+                "provenance_problems": prior_problems,
+            },
         )
 
-    # Gate 7: Pre-market PG latency within 08:45 TW deadline budget
+    # Gate 7: Pre-market PG latency within 08:45 TW deadline budget (SPEC §8.2 #7)
     pm = evidence.get("premarket_latency")
     if not isinstance(pm, Mapping):
         _record("premarket_latency_budget", False, {"reason": "missing_premarket_latency_evidence"})
     else:
-        schema_ok = (not raw_mode) or (pm.get("schema_version") == PREMARKET_LATENCY_SCHEMA_VERSION)
+        pm_problems = (
+            validate_external_receipt_envelope(
+                pm,
+                receipt_name="premarket_latency_receipt",
+                expected_schema_version=PREMARKET_LATENCY_SCHEMA_VERSION,
+            )
+            if raw_mode
+            else []
+        )
         proj_tw = str(pm.get("projected_finish_tw") or "").strip()
         deadline_tw = str(pm.get("deadline_tw") or PREMARKET_DEADLINE_HHMM).strip()
         deadline_met_flag = pm.get("deadline_met") is True
@@ -459,7 +641,7 @@ def evaluate_cutover_gates(
             time_ok = proj_min <= limit_min
         except Exception:
             time_ok = False
-        pm_ok = schema_ok and deadline_met_flag and time_ok and deadline_tw == PREMARKET_DEADLINE_HHMM
+        pm_ok = not pm_problems and deadline_met_flag and time_ok and deadline_tw == PREMARKET_DEADLINE_HHMM
         _record(
             "premarket_latency_budget",
             pm_ok,
@@ -467,10 +649,11 @@ def evaluate_cutover_gates(
                 "projected_finish_tw": proj_tw,
                 "deadline_tw": PREMARKET_DEADLINE_HHMM,
                 "deadline_met": deadline_met_flag,
+                "provenance_problems": pm_problems,
             },
         )
 
-    # Gate 8 (SA #11 + CR §3): `db:routing:strict` ENABLEABLE pre-check + infra prereqs
+    # Gate 8 (SA #11 + CR §3 + SPEC §8.2 #7): `db:routing:strict` ENABLEABLE pre-check + infra prereqs
     # (role grants, Controller DB_ROUTING_STRICT=true, both Workers Hyperdrive bindings, PG migrations, runtime KV registry)
     strict_pre = evidence.get("strict_precheck_receipt") or evidence.get("db_routing_strict_precheck")
     infra_pre = evidence.get("infra_prereqs_receipt") or evidence.get("infra_prereqs")
@@ -485,23 +668,42 @@ def evaluate_cutover_gates(
         pre_domains = set(strict_pre.get("domains") or ())
         missing_pre_doms = [d for d in target_domains if d not in pre_domains]
         pre_schema_ok = (not raw_mode) or (strict_pre.get("schema_version") == STRICT_PRECHECK_SCHEMA_VERSION)
+        pre_problems: list[str] = []
+        if raw_mode:
+            pre_problems = _raw_provenance_problems(strict_pre, time_field="evaluated_at_utc", max_age_hours=24)
+            if strict_pre.get("target") != "prod" or strict_pre.get("action") != "apply":
+                pre_problems.append("not_prod_apply")
         pre_ok = (
             pre_schema_ok
+            and not pre_problems
             and strict_pre.get("all_domain_keys_present") is True
             and strict_pre.get("strict_enableable") is True
             and not missing_pre_doms
         )
         infra_missing: list[str] = []
+        infra_provenance: list[str] = []
         if isinstance(infra_pre, Mapping):
-            if raw_mode and infra_pre.get("schema_version") != PREREQ_CHECKS_SCHEMA_VERSION:
-                infra_missing.append("infra_prereqs_schema_version")
-            for req_flag in (
+            if raw_mode:
+                infra_provenance = validate_external_receipt_envelope(
+                    infra_pre,
+                    receipt_name="infra_prereqs_receipt",
+                    expected_schema_version=PREREQ_CHECKS_SCHEMA_VERSION,
+                )
+                for p_err in infra_provenance:
+                    infra_missing.append(f"infra_provenance:{p_err}")
+            required_infra_flags: tuple[str, ...] = (
                 "role_grants_verified",
                 "controller_strict_env_enabled",
                 "main_worker_hyperdrive_bound",
                 "monitoring_worker_hyperdrive_bound",
                 "pg_migrations_clean",
-            ):
+            )
+            if raw_mode:
+                required_infra_flags = required_infra_flags + (
+                    "cloudsql_instance_ready",
+                    "cloudsql_deny_period_ok",
+                )
+            for req_flag in required_infra_flags:
                 if infra_pre.get(req_flag) is not True:
                     infra_missing.append(req_flag)
         else:
@@ -515,6 +717,8 @@ def evaluate_cutover_gates(
                 "all_domain_keys_present": strict_pre.get("all_domain_keys_present") is True,
                 "strict_enableable": strict_pre.get("strict_enableable") is True,
                 "missing_domains": missing_pre_doms,
+                "provenance_problems": pre_problems,
+                "infra_provenance_problems": infra_provenance,
                 "infra_prereq_failures": infra_missing,
                 "kv_runtime_registry_valid": registry_valid,
             },

@@ -107,7 +107,8 @@ def _make_valid_verify_evidence() -> dict[str, Any]:
 
 
 def _go_receipt() -> dict[str, Any]:
-    return verify_cutover.evaluate_cutover_gates(evidence=_make_valid_verify_evidence())
+    # These tests exercise the switch, not the gates; the raw-receipt path has its own test below.
+    return {**verify_cutover.evaluate_cutover_gates(evidence=_make_valid_verify_evidence()), "raw_receipts_mode": True}
 
 
 def _preseeded_kv() -> dict[str, str]:
@@ -423,6 +424,7 @@ def test_cr1_cr2_prod_export_import_rejects_repo_schema_and_missing_proxy_and_ru
     good_deny = [{"startDate": "2027-01-02", "endDate": "2027-01-11"}]
 
     # Without --prod-schema-dir -> refuses repo@ schema for prod apply (CR #2)!
+    sat_tw = dt.datetime(2027, 1, 9, 10, 0, tzinfo=dt.timezone(dt.timedelta(hours=8)))
     with pytest.raises(export_import.ProdSchemaProvenanceError):
         export_import.run_export_import(
             domains=("core",),
@@ -431,6 +433,7 @@ def test_cr1_cr2_prod_export_import_rejects_repo_schema_and_missing_proxy_and_ru
             go=True,
             work_dir=tmp_path / "no_prod_schema",
             deny_periods=good_deny,
+            now_tw=sat_tw,
         )
 
     # With repo@-sourced schema -> still refused!
@@ -449,6 +452,7 @@ def test_cr1_cr2_prod_export_import_rejects_repo_schema_and_missing_proxy_and_ru
             prod_schema_dir=bad_schema_dir,
             work_dir=tmp_path / "bad_src",
             deny_periods=good_deny,
+            now_tw=sat_tw,
         )
 
     # With prod-captured schema + missing proxy port -> refused (CR #1: never fake OK!)
@@ -467,6 +471,7 @@ def test_cr1_cr2_prod_export_import_rejects_repo_schema_and_missing_proxy_and_ru
             prod_schema_dir=prod_schema_dir,
             work_dir=tmp_path / "no_proxy",
             deny_periods=good_deny,
+            now_tw=sat_tw,
         )
 
     # With real prod schema + runners -> executes export/import/verify/working_set/changelog cleanly!
@@ -482,6 +487,7 @@ def test_cr1_cr2_prod_export_import_rejects_repo_schema_and_missing_proxy_and_ru
         prod_schema_dir=prod_schema_dir,
         work_dir=tmp_path / "prod_ok",
         deny_periods=good_deny,
+        now_tw=sat_tw,
         prod_export_runner=lambda **kw: (calls.append(f"exp:{kw['db_name']}"), {"table_count": 5, "total_rows": 100, "shrink_events": []})[1],
         prod_load_runner=lambda **kw: (calls.append(f"load:{kw['formal_db']}"), {"status": "LOAD_READBACK_OK"})[1],
         prod_verify_runner=lambda **kw: (calls.append("ver"), {"ok": True, "catalog_diff_count": 0, "data_mismatch_count": 0, "sequences_behind": []})[1],
@@ -531,12 +537,25 @@ def test_export_import_recaptures_ops_paper_and_checks_deny_periods(tmp_path: Pa
 def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -> None:
     rdir = tmp_path / "receipts"
     rdir.mkdir()
+    now_iso = common.utc_now_iso()
+    ext_env = {
+        "git_sha": common.git_head_sha(),
+        "started_at": now_iso,
+        "finished_at": now_iso,
+        "target": "formal",
+        "raw_output_sha256": "sha256:" + ("a" * 64),
+    }
     (rdir / "export_import_receipt.json").write_text(
         json.dumps(
             {
                 "schema_version": verify_cutover.EXPORT_IMPORT_SCHEMA_VERSION,
                 "action": "apply",
                 "status": "EXPORT_IMPORT_OK",
+                "mode": "prod",
+                "formal_db": "stockvision",
+                "git_sha": common.git_head_sha(),
+                "completed_at_utc": now_iso,
+                "changelog_triggers": {"ok": True},
                 "is_trial": False,
                 "working_set": {"total_bytes": 4096},
                 "domain_timings": [
@@ -554,12 +573,19 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
         encoding="utf-8",
     )
     (rdir / "scope_audit_receipt.json").write_text(
-        json.dumps({"schema_version": verify_cutover.SCOPE_AUDIT_SCHEMA_VERSION, "db_routing_scope_missing": 0}),
+        json.dumps(
+            {
+                **ext_env,
+                "schema_version": verify_cutover.SCOPE_AUDIT_SCHEMA_VERSION,
+                "db_routing_scope_missing": 0,
+            }
+        ),
         encoding="utf-8",
     )
     (rdir / "registry_receipt.json").write_text(
         json.dumps(
             {
+                **ext_env,
                 "schema_version": verify_cutover.REGISTRY_AUDIT_SCHEMA_VERSION,
                 "registry_missing_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
             }
@@ -569,6 +595,7 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
     (rdir / "w5_parity_receipt.json").write_text(
         json.dumps(
             {
+                **ext_env,
                 "schema_version": verify_cutover.W5_PARITY_SCHEMA_VERSION,
                 "trading_days": ["2026-12-28", "2026-12-29", "2026-12-30"],
                 "unexplained_diffs": 0,
@@ -584,6 +611,8 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
                 "action": "apply",
                 "domains": list(common.ROLLBACK_DOMAIN_ORDER),
                 "status": "PASS",
+                "git_sha": common.git_head_sha(),
+                "completed_at_utc": now_iso,
                 "rollback_wall_clock_sec": 35.0,
                 "extrapolated_full_day_sec": 420.0,
                 "reconciliation_diff_count": 0,
@@ -592,12 +621,20 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
         encoding="utf-8",
     )
     (rdir / "prior_day_receipt.json").write_text(
-        json.dumps({"schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION, "trading_date": "2027-01-08", "failures": 0}),
+        json.dumps(
+            {
+                **ext_env,
+                "schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION,
+                "trading_date": "2027-01-08",
+                "failures": 0,
+            }
+        ),
         encoding="utf-8",
     )
     (rdir / "premarket_latency_receipt.json").write_text(
         json.dumps(
             {
+                **ext_env,
                 "schema_version": verify_cutover.PREMARKET_LATENCY_SCHEMA_VERSION,
                 "projected_finish_tw": "08:38",
                 "deadline_tw": "08:45",
@@ -610,6 +647,10 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
         json.dumps(
             {
                 "schema_version": verify_cutover.STRICT_PRECHECK_SCHEMA_VERSION,
+                "target": "prod",
+                "action": "apply",
+                "git_sha": common.git_head_sha(),
+                "evaluated_at_utc": now_iso,
                 "domains": list(common.CUTOVER_DOMAIN_ORDER),
                 "all_domain_keys_present": True,
                 "strict_enableable": True,
@@ -621,7 +662,10 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
     (rdir / "infra_prereqs_receipt.json").write_text(
         json.dumps(
             {
+                **ext_env,
                 "schema_version": verify_cutover.PREREQ_CHECKS_SCHEMA_VERSION,
+                "cloudsql_instance_ready": True,
+                "cloudsql_deny_period_ok": True,
                 "role_grants_verified": True,
                 "controller_strict_env_enabled": True,
                 "main_worker_hyperdrive_bound": True,
@@ -640,6 +684,25 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
     assert rep["raw_receipts_mode"] is True
     assert rep["failing_gate_count"] == 0
     assert len(rep["gates"]) == 8
+
+    # Receipts from a local rehearsal, another commit, an old run or a drill without a full-day number are NO_GO.
+    for name, gate, patch in (
+        ("export_import_receipt", "table_parity", {"mode": "local-rehearsal", "formal_db": "local_test"}),
+        ("export_import_receipt", "table_parity", {"changelog_triggers": None}),
+        ("export_import_receipt", "table_parity", {"completed_at_utc": "2020-01-01T00:00:00Z"}),
+        ("export_import_receipt", "table_parity", {"git_sha": "0" * 40}),
+        ("rollback_drill_receipt", "rollback_drill_receipt", {"extrapolated_full_day_sec": None}),
+        ("rollback_drill_receipt", "rollback_drill_receipt", {"git_sha": "0" * 40}),
+        ("strict_precheck_receipt", "db_routing_strict_precheck", {"target": "local"}),
+        ("strict_precheck_receipt", "db_routing_strict_precheck", {"action": "plan"}),
+    ):
+        path = rdir / f"{name}.json"
+        original = path.read_text(encoding="utf-8")
+        path.write_text(json.dumps({**json.loads(original), **patch}), encoding="utf-8")
+        bad_out = tmp_path / "bad.json"
+        assert verify_cutover.main(["--receipts-dir", str(rdir), "--out", str(bad_out)]) == 2, (name, patch)
+        assert json.loads(bad_out.read_text(encoding="utf-8"))["failing_gates"] == [gate]
+        path.write_text(original, encoding="utf-8")
 
     # Mutation RED: trial import receipt MUST NOT pass Gate 1 for prod cutover!
     ei = json.loads((rdir / "export_import_receipt.json").read_text(encoding="utf-8"))
@@ -886,6 +949,7 @@ def test_switch_rejects_split_mode_partial_go_receipt_and_stale_readback(tmp_pat
     for bad_patch in (
         {"schema_version": "x"},
         {"gates": {}},
+        {"raw_receipts_mode": False},
         {"domains": ["core"]},
         {"git_sha": "0" * 40},
         {"evaluated_at_utc": "2026-01-01T00:00:00Z"},
@@ -1182,6 +1246,7 @@ def test_freeze_pauses_every_writer_and_takes_t0_after_drain(
         writer_probes={k: (lambda: 0) for k in freeze_writes.REQUIRED_WRITER_PROBES},
         inflight_probe_fn=probe,
         scheduler_state_file=tmp_path / "s.json",
+        out_path=tmp_path / "freeze.json",
     )
     if target == "local":
         rb = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))["jobs"]

@@ -103,6 +103,9 @@ def run_rollback_to_d1(
                 "REFUSED (CR #5): prod rollback requires live pg_retention_readback_fn (never fake pg_retention_disabled=true)"
             )
 
+        if out_path is None:
+            raise ValueError("REFUSED: prod rollback needs --out for its freeze and rollback receipts")
+
     t_rollback_start = time.monotonic()
     started_at_utc = common.utc_now_iso()
     step_timings: dict[str, dict[str, Any]] = {}
@@ -128,6 +131,7 @@ def run_rollback_to_d1(
             pause_fn=pause_fn,
             kv_put=kv_put,
             kv_get=kv_get,
+            out_path=out_path.with_suffix(".freeze.json") if out_path is not None else None,
         )
         if target == "local" and scheduler_state_file is not None:
             state = json.loads(scheduler_state_file.read_text(encoding="utf-8"))
@@ -278,12 +282,20 @@ def run_rollback_to_d1(
     )
     rows_per_sec = round(mutated_rows / max(s2_elapsed, 0.001), 2) if mutated_rows > 0 else 0.0
     extrapolated_full_day_sec: float | None = None
+    effective_d1_batch_latency_sec = max(
+        float(assumed_d1_batch_latency_sec), backfill_mod.D1_REST_MIN_REQUEST_INTERVAL_SEC
+    )
     if extrapolate_full_day_rows is not None and extrapolate_full_day_rows > 0:
         est_batches = (extrapolate_full_day_rows + common.D1_MAX_BATCH_STATEMENTS - 1) // common.D1_MAX_BATCH_STATEMENTS
-        # Include fixed freeze (180s) + KV flip & TTL wait (130s) + PG read/plan + D1 REST batch RTT.
+        # Each batch of keys costs three requests: read before, write, read after.
+        # Cloudflare allows 1,200 API requests per 5 minutes, so one request never costs less than 0.25s.
+        est_batches *= 3
         pg_plan_sec = (extrapolate_full_day_rows / max(rows_per_sec, 100.0)) if rows_per_sec > 0 else 60.0
-        d1_rest_sec = est_batches * assumed_d1_batch_latency_sec
+        d1_rest_sec = est_batches * effective_d1_batch_latency_sec
         extrapolated_full_day_sec = round(180.0 + 130.0 + pg_plan_sec + d1_rest_sec, 2)
+    extrapolated_sla_met = (
+        extrapolated_full_day_sec < max_rollback_sec if extrapolated_full_day_sec is not None else None
+    )
 
     step_timings["step4_post_rollback_guards_and_sla"] = {
         "start_utc": s4_start,
@@ -381,6 +393,15 @@ def run_rollback_to_d1(
         "resumed_d1_retention_jobs": resumed_d1_retention_jobs,
         "resumed_write_schedulers": resumed_write_schedulers,
         "backfill_totals": backfill_receipt["totals"],
+        "extrapolated_from_rows": extrapolate_full_day_rows,
+        "measured_d1_batch_latency_sec": effective_d1_batch_latency_sec,
+        "extrapolated_sla_met": extrapolated_sla_met,
+        "checkpoint_role": backfill_receipt.get("checkpoint_role", "log_only"),
+        "unrecorded_diff_check": backfill_receipt["unrecorded_diff_check"],
+        "unrecorded_diff_verification_modes": backfill_receipt.get("unrecorded_diff_verification_modes", {}),
+        "post_flip_full_audit_required_within_24h": bool(
+            any(d not in backfill_mod.FULL_PRE_FLIP_DOMAINS for d in ordered_domains)
+        ),
         "step_timings": step_timings,
         "status": "PASS" if apply else "PLAN_OK",
     }
@@ -413,6 +434,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--paper-rollback-readback-json", type=Path, default=None)
     p.add_argument("--trade-date", default=None)
     p.add_argument("--resume-d1-retention", action="store_true")
+    p.add_argument("--extrapolate-full-day-rows", type=int, default=None, help="Real one-trading-day changed-row count (SA #4)")
+    p.add_argument(
+        "--measured-d1-batch-latency-sec",
+        type=float,
+        default=backfill_mod.D1_REST_MIN_REQUEST_INTERVAL_SEC,
+        help="Measured non-prod D1 REST batch latency in seconds (SPEC §8.2 #6; clamped >= 0.25s)",
+    )
     p.add_argument("--max-rollback-sec", type=float, default=common.ROLLBACK_SLA_MAX_SECONDS)
     p.add_argument("--rev", default="HEAD")
     p.add_argument("--out", type=Path, default=None)
@@ -468,6 +496,9 @@ def main(argv: list[str] | None = None) -> int:
             paper_rollback_trade_date=args.trade_date,
             resume_d1_retention=bool(args.resume_d1_retention),
             max_rollback_sec=args.max_rollback_sec,
+            extrapolate_full_day_rows=args.extrapolate_full_day_rows,
+            assumed_d1_batch_latency_sec=args.measured_d1_batch_latency_sec,
+            pg_retention_readback_fn=(freeze_mod.all_retention_jobs_paused if args.target == "prod" else None),
             rev=args.rev,
             out_path=args.out,
         )

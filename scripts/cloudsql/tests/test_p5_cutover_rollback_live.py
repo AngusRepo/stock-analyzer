@@ -502,14 +502,14 @@ def test_p5_full_6_tool_cutover_and_30min_rollback_rehearsal_live(tmp_path: Path
 
 @pytest.mark.live_pg
 def test_sa1_market_trigger_write_overhead_under_10_percent_live(tmp_path: Path) -> None:
-    """SA #1 mandatory benchmark: statement-level transition-table changelog trigger write overhead
-    on the largest `market` batch MUST be < 10%!
+    """SA #1 + SPEC §8.2 #9 mandatory benchmark: statement-level transition-table changelog trigger
+    write overhead on realistic max `market` batch MUST be < 10% for ALL THREE:
+    INSERT, UPDATE, and ON CONFLICT DO UPDATE!
     """
     pg_dsn = _require_live_pg_dsn()
     sqlite_dir = tmp_path / "d1_bench"
     _seed_6_domain_sqlite_dbs(sqlite_dir)
 
-    # Import market WITHOUT changelog triggers first.
     export_import.run_export_import(
         domains=("market",),
         mode="local-rehearsal",
@@ -521,18 +521,21 @@ def test_sa1_market_trigger_write_overhead_under_10_percent_live(tmp_path: Path)
         recreate_schema=True,
         install_changelog=False,
     )
+    _reset_changelog(pg_dsn)
+    chg_info = export_import.install_cutover_changelog_triggers(pg_dsn, ("market",))
+    assert chg_info["ok"] is True
 
     n_batches = 20
     rows_per_batch = 500
-    rounds = 5
+    rounds = 7
     val_tmpl = ",".join(["(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"] * rows_per_batch)
-    batch_sql = (
+    ins_sql = (
         "INSERT INTO market.theme_signals "
         "(id, date, concept, source, score, sentiment_avg, evidence_count, "
         "symbols_json, top_titles, allowed_use, decision_effect, generated_at, created_at) VALUES "
         + val_tmpl
-        + " ON CONFLICT (date, concept, source) DO UPDATE SET score = EXCLUDED.score"
     )
+    upsert_sql = ins_sql + " ON CONFLICT (date, concept, source) DO UPDATE SET score = EXCLUDED.score, sentiment_avg = EXCLUDED.sentiment_avg"
     batches_params: list[list[Any]] = []
     for b in range(n_batches):
         params: list[Any] = []
@@ -557,48 +560,103 @@ def test_sa1_market_trigger_write_overhead_under_10_percent_live(tmp_path: Path)
             )
         batches_params.append(params)
 
-    def _run_batch(num_batches: int = n_batches) -> float:
-        # Reset table before every run so B-tree size is identical between without/with!
+    def _toggle_triggers(c: Any, enable: bool) -> None:
+        verb = "ENABLE" if enable else "DISABLE"
+        for tg in ("p5_chg_trg_ins", "p5_chg_trg_upd", "p5_chg_trg_del"):
+            c.execute(f"ALTER TABLE market.theme_signals {verb} TRIGGER {tg}")
+
+    def _prep_empty(enable_after: bool) -> None:
         with psycopg.connect(pg_dsn, autocommit=True) as c:
+            _toggle_triggers(c, False)
             c.execute("DELETE FROM market.theme_signals WHERE id >= 1000")
-            if c.execute("SELECT to_regclass('sv_compat.p5_cutover_changelog_v1') IS NOT NULL").fetchone()[0]:
-                c.execute("TRUNCATE TABLE sv_compat.p5_cutover_changelog_v1")
-        t0 = time.perf_counter()
+            c.execute("TRUNCATE TABLE sv_compat.p5_cutover_changelog_v1")
+            c.execute("VACUUM (FULL, ANALYZE) market.theme_signals")
+            c.execute("CHECKPOINT")
+            _toggle_triggers(c, enable_after)
+
+    def _prep_seeded(enable_after: bool) -> None:
+        with psycopg.connect(pg_dsn, autocommit=True) as c:
+            _toggle_triggers(c, False)
+            c.execute("DELETE FROM market.theme_signals WHERE id >= 1000")
+            c.execute("TRUNCATE TABLE sv_compat.p5_cutover_changelog_v1")
+            c.execute("VACUUM (FULL, ANALYZE) market.theme_signals")
+            with c.cursor() as cur:
+                for p in batches_params:
+                    cur.execute(ins_sql, p)
+            c.execute("VACUUM (ANALYZE) market.theme_signals")
+            c.execute("CHECKPOINT")
+            _toggle_triggers(c, enable_after)
+
+    def _run_insert(enable: bool) -> float:
+        _prep_empty(enable)
         with psycopg.connect(pg_dsn) as conn:
+            t0 = time.perf_counter()
             with conn.cursor() as cur:
-                for params in batches_params[:num_batches]:
-                    cur.execute(batch_sql, params)
+                for p in batches_params:
+                    cur.execute(ins_sql, p)
             conn.commit()
-        return time.perf_counter() - t0
+            return time.perf_counter() - t0
 
-    # Warm-up & measure WITHOUT changelog trigger
-    _run_batch(4)
-    without_times = [_run_batch(n_batches) for _ in range(rounds)]
+    def _run_update(enable: bool) -> float:
+        _prep_seeded(enable)
+        with psycopg.connect(pg_dsn) as conn:
+            t0 = time.perf_counter()
+            with conn.cursor() as cur:
+                for b in range(n_batches):
+                    lo = 10_000 + b * rows_per_batch
+                    hi = lo + rows_per_batch - 1
+                    cur.execute(
+                        "UPDATE market.theme_signals SET score = score + 0.01 WHERE id BETWEEN %s AND %s",
+                        (lo, hi),
+                    )
+            conn.commit()
+            return time.perf_counter() - t0
 
-    # Install SA #1 statement-level transition-table triggers!
-    _reset_changelog(pg_dsn)
-    chg_info = export_import.install_cutover_changelog_triggers(pg_dsn, ("market",))
-    assert chg_info["ok"] is True
+    def _run_on_conflict(enable: bool) -> float:
+        _prep_seeded(enable)
+        with psycopg.connect(pg_dsn) as conn:
+            t0 = time.perf_counter()
+            with conn.cursor() as cur:
+                for p in batches_params:
+                    cur.execute(upsert_sql, p)
+            conn.commit()
+            return time.perf_counter() - t0
 
-    # Warm-up & measure WITH changelog trigger
-    _run_batch(4)
-    with_times = [_run_batch(n_batches) for _ in range(rounds)]
+    measured: dict[str, float] = {}
+    for op_name, fn in (("INSERT", _run_insert), ("UPDATE", _run_update), ("ON_CONFLICT", _run_on_conflict)):
+        wo_times: list[float] = []
+        wi_times: list[float] = []
+        # Warm-up both modes
+        fn(False)
+        fn(True)
+        # Verify all 10,000 keys were recorded in changelog for this op!
+        with psycopg.connect(pg_dsn) as conn:
+            rec_keys = conn.execute(
+                "SELECT COALESCE(SUM(array_length(pk_rows, 1)), 0) "
+                "FROM sv_compat.p5_cutover_changelog_v1 WHERE table_name = 'theme_signals'"
+            ).fetchone()[0]
+        assert int(rec_keys) >= n_batches * rows_per_batch, f"{op_name} recorded only {rec_keys} keys"
 
-    # Confirm all 10,000 keys were recorded in changelog!
-    with psycopg.connect(pg_dsn) as conn:
-        recorded_keys = conn.execute(
-            "SELECT COALESCE(SUM(array_length(pk_rows, 1)), 0) FROM sv_compat.p5_cutover_changelog_v1 WHERE table_name = 'theme_signals'"
-        ).fetchone()[0]
-    assert int(recorded_keys) == n_batches * rows_per_batch
-
-    med_without = statistics.median(without_times)
-    med_with = statistics.median(with_times)
-    overhead_pct = ((med_with - med_without) / med_without) * 100.0 if med_without > 0 else 0.0
-    print(
-        f"\n[SA #1 BENCHMARK] market.theme_signals {n_batches * rows_per_batch}-row batch ({n_batches}x{rows_per_batch}): "
-        f"without={med_without*1000:.2f}ms, with_trigger={med_with*1000:.2f}ms, overhead={overhead_pct:.2f}%"
-    )
-    assert overhead_pct < 10.0, f"SA #1 trigger overhead {overhead_pct:.2f}% exceeded 10% budget!"
+        # Interleaved A/B rounds with identical pre-CHECKPOINT table state
+        for r in range(rounds):
+            if r % 2 == 0:
+                wo_times.append(fn(False))
+                wi_times.append(fn(True))
+            else:
+                wi_times.append(fn(True))
+                wo_times.append(fn(False))
+        with psycopg.connect(pg_dsn, autocommit=True) as c:
+            _toggle_triggers(c, True)
+        med_wo = statistics.median(wo_times)
+        med_wi = statistics.median(wi_times)
+        pct = ((med_wi - med_wo) / med_wo) * 100.0 if med_wo > 0 else 0.0
+        measured[op_name] = pct
+        print(
+            f"\n[SPEC §8.2 #9 BENCHMARK] {op_name:11s} market.theme_signals {n_batches * rows_per_batch}-row batch "
+            f"({n_batches}x{rows_per_batch}): without={med_wo*1000:.2f}ms, with_trigger={med_wi*1000:.2f}ms, overhead={pct:+.2f}%"
+        )
+        assert pct < 10.0, f"SPEC §8.2 #9 {op_name} trigger overhead {pct:.2f}% exceeded 10% budget!"
+    assert set(measured.keys()) == {"INSERT", "UPDATE", "ON_CONFLICT"}
 
 
 @pytest.mark.live_pg

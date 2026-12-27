@@ -1,0 +1,142 @@
+{
+  "schema_version": "stockvision-p5-external-receipt-contracts-v1",
+  "spec_reference": "output/cloudsql-wiring-20261227/SPEC.md §8.2 #7",
+  "common_required_fields": {
+    "schema_version": {
+      "type": "string",
+      "description": "Exact receipt schema identifier."
+    },
+    "git_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Exact 40-hex git commit SHA of the checkout that generated the receipt (must match HEAD for cutover GO)."
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO-8601 timestamp when the probe/audit started (must be <= finished_at)."
+    },
+    "finished_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO-8601 timestamp when the probe/audit finished (must not be stale or in the future)."
+    },
+    "target": {
+      "type": "string",
+      "enum": ["formal", "trial"],
+      "cutover_go_required": "formal",
+      "description": "Target environment ('formal' for prod stockvision cutover; 'trial' for sv_trial_20270102 — trial receipts are NO_GO for formal cutover)."
+    },
+    "raw_output_sha256": {
+      "type": "string",
+      "pattern": "^(?:sha256:)?[0-9a-f]{64}$",
+      "description": "SHA-256 hex digest of the raw sanitized probe/tool output file."
+    }
+  },
+  "receipts": {
+    "scope_audit_receipt": {
+      "schema_version": "stockvision-p5-scope-audit-v1",
+      "producer": "Card #990 (W4 role EXPLAIN / scope permission audit tool)",
+      "filename": "scope_audit_receipt.json",
+      "gate_id": "db_routing_scope_missing",
+      "max_age_hours": 48,
+      "required_fields": {
+        "db_routing_scope_missing": {
+          "type": "integer",
+          "const": 0
+        }
+      }
+    },
+    "registry_receipt": {
+      "schema_version": "stockvision-p5-registry-audit-v1",
+      "producer": "Card #988 / #1008 (PG SQL registry --check tool)",
+      "filename": "registry_receipt.json",
+      "gate_id": "registry_missing",
+      "max_age_hours": 48,
+      "required_fields": {
+        "registry_missing_by_domain": {
+          "type": "object",
+          "required_keys": ["core", "market", "research", "execution", "ops", "paper"],
+          "value_const": 0
+        }
+      }
+    },
+    "w5_parity_receipt": {
+      "schema_version": "stockvision-w5-e2e-parity-3day-v1",
+      "producer": "Card #991 (W5 3-day E2E D1-vs-PG flow parity tool)",
+      "filename": "w5_parity_receipt.json",
+      "gate_id": "w5_e2e_parity_3day",
+      "max_age_hours": 336,
+      "required_fields": {
+        "trading_days": {
+          "type": "array",
+          "min_items": 3,
+          "item_format": "YYYY-MM-DD recent weekday"
+        },
+        "unexplained_diffs": {
+          "type": "integer",
+          "const": 0
+        },
+        "unexplained_diffs_by_domain": {
+          "type": "object",
+          "required_keys": ["core", "market", "research", "execution", "ops", "paper"],
+          "value_const": 0
+        }
+      }
+    },
+    "prior_day_receipt": {
+      "schema_version": "stockvision-p5-prior-day-health-v1",
+      "producer": "Card #991 (prior trading day clean healthcheck tool)",
+      "filename": "prior_day_receipt.json",
+      "gate_id": "prior_trading_day_clean",
+      "max_age_hours": 48,
+      "required_fields": {
+        "trading_date": {
+          "type": "string",
+          "format": "YYYY-MM-DD recent weekday"
+        },
+        "failures": {
+          "type": "integer",
+          "const": 0
+        }
+      }
+    },
+    "premarket_latency_receipt": {
+      "schema_version": "stockvision-p5-premarket-latency-v1",
+      "producer": "Card #991 (08:45 TW pre-market latency benchmark tool)",
+      "filename": "premarket_latency_receipt.json",
+      "gate_id": "premarket_latency_budget",
+      "max_age_hours": 336,
+      "required_fields": {
+        "projected_finish_tw": {
+          "type": "string",
+          "format": "HH:MM <= 08:45"
+        },
+        "deadline_tw": {
+          "type": "string",
+          "const": "08:45"
+        },
+        "deadline_met": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "infra_prereqs_receipt": {
+      "schema_version": "stockvision-p5-infra-prereqs-v1",
+      "producer": "Card #958 (scripts/cloudsql/p5_infra_prereqs_probe.py — M1-c read-only infra probe)",
+      "filename": "infra_prereqs_receipt.json",
+      "gate_id": "db_routing_strict_precheck",
+      "max_age_hours": 24,
+      "required_fields": {
+        "role_grants_verified": {"type": "boolean", "const": true},
+        "controller_strict_env_enabled": {"type": "boolean", "const": true},
+        "main_worker_hyperdrive_bound": {"type": "boolean", "const": true},
+        "monitoring_worker_hyperdrive_bound": {"type": "boolean", "const": true},
+        "pg_migrations_clean": {"type": "boolean", "const": true},
+        "cloudsql_instance_ready": {"type": "boolean", "const": true},
+        "cloudsql_deny_period_ok": {"type": "boolean", "const": true}
+      }
+    }
+  }
+}

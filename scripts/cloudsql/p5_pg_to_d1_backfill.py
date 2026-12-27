@@ -61,7 +61,17 @@ except ImportError:  # pragma: no cover - offline CI without psycopg
 
 SCHEMA_VERSION = "stockvision-p5-pg-to-d1-backfill-v1"
 CHECKPOINT_SCHEMA_VERSION = "stockvision-p5-backfill-checkpoint-v1"
+POST_FLIP_AUDIT_SCHEMA_VERSION = "stockvision-p5-post-flip-full-audit-v1"
 STREAM_CHUNK_SIZE = 2000
+# Cloudflare API: 1,200 requests per 5 minutes per user, then every call is blocked for 5 minutes.
+D1_REST_MIN_REQUEST_INTERVAL_SEC = 0.25
+D1_REST_MAX_BATCH_BYTES = 8 * 1024 * 1024
+
+# SPEC §8.2 #4: Two-phase unrecorded-diff verification rules.
+FULL_PRE_FLIP_DOMAINS: frozenset[str] = frozenset({"execution", "paper"})
+RECENT_TRADING_DAYS_WINDOW = 5
+UNDATED_SMALL_TABLE_HASH_MAX_ROWS = 5000
+POST_FLIP_AUDIT_SLA_HOURS = 24.0
 
 DATE_COL_CANDIDATES: tuple[str, ...] = (
     "date",
@@ -70,6 +80,8 @@ DATE_COL_CANDIDATES: tuple[str, ...] = (
     "trade_date",
     "business_date",
     "created_at",
+    "timestamp",
+    "updated_at",
 )
 
 
@@ -128,7 +140,7 @@ class SqliteD1BatchWriter:
         sqlite_dir: Path,
         *,
         max_batch_size: int = common.D1_MAX_BATCH_STATEMENTS,
-        keep_foreign_keys_off: bool = True,
+        keep_foreign_keys_off: bool = False,  # D1 always enforces foreign keys
     ) -> None:
         if not (1 <= max_batch_size <= common.D1_MAX_BATCH_STATEMENTS):
             raise ValueError(f"max_batch_size must be 1..{common.D1_MAX_BATCH_STATEMENTS}")
@@ -145,8 +157,7 @@ class SqliteD1BatchWriter:
             if not db_path.exists():
                 raise FileNotFoundError(f"Missing D1/SQLite DB for domain {domain}: {db_path.name}")
             conn = sqlite3.connect(str(db_path))
-            if self.keep_foreign_keys_off:
-                conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute(f"PRAGMA foreign_keys = {'OFF' if self.keep_foreign_keys_off else 'ON'}")
             self._conns[domain] = conn
         return self._conns[domain]
 
@@ -192,6 +203,85 @@ class SqliteD1BatchWriter:
         self.statements_executed += len(statements)
         return {"batches": 1, "statements": len(statements)}
 
+    def fetch_domain_table_counts(self, domain: str, tables: Sequence[str]) -> dict[str, int]:
+        conn = self.conn_for(domain)
+        out: dict[str, int] = {}
+        for t in tables:
+            row = conn.execute(f"SELECT COUNT(*) FROM {common.qident(t)}").fetchone()
+            out[t] = int(row[0]) if row else 0
+        return out
+
+    def fetch_domain_recent_dates(
+        self,
+        domain: str,
+        table_date_cols: Sequence[tuple[str, str]],
+        limit: int = RECENT_TRADING_DAYS_WINDOW,
+    ) -> dict[str, list[str]]:
+        conn = self.conn_for(domain)
+        out: dict[str, list[str]] = {}
+        for tbl, dcol in table_date_cols:
+            rows = conn.execute(
+                f"SELECT DISTINCT substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) AS d "
+                f"FROM {common.qident(tbl)} "
+                f"WHERE {common.qident(dcol)} IS NOT NULL "
+                f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' "
+                f"ORDER BY d DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            out[tbl] = [str(r[0]) for r in rows if r and r[0]]
+        return out
+
+    def fetch_rows_for_dates(
+        self,
+        domain: str,
+        table: str,
+        cols: Sequence[str],
+        date_col: str,
+        dates: Sequence[str],
+    ) -> list[dict[str, Any]]:
+        if not dates:
+            return []
+        conn = self.conn_for(domain)
+        col_sql = ", ".join(common.qident(c) for c in cols)
+        placeholders = ", ".join("?" for _ in dates)
+        rows = conn.execute(
+            f"SELECT {col_sql} FROM {common.qident(table)} "
+            f"WHERE substr(CAST({common.qident(date_col)} AS TEXT), 1, 10) IN ({placeholders})",
+            list(dates),
+        ).fetchall()
+        return [{c: v for c, v in zip(cols, r)} for r in rows]
+
+    def fetch_table_rows_all(
+        self,
+        domain: str,
+        table: str,
+        cols: Sequence[str],
+        pk_cols: Sequence[str],
+        page_size: int = STREAM_CHUNK_SIZE,
+    ) -> list[dict[str, Any]]:
+        _ = page_size
+        conn = self.conn_for(domain)
+        col_sql = ", ".join(common.qident(c) for c in cols)
+        order_sql = ", ".join(f"{common.qident(c)} ASC" for c in pk_cols)
+        rows = conn.execute(f"SELECT {col_sql} FROM {common.qident(table)} ORDER BY {order_sql}").fetchall()
+        return [{c: v for c, v in zip(cols, r)} for r in rows]
+
+    def count_archive_run_artifacts(self) -> int:
+        conn = self.conn_for("ops")
+        ret_cls = sorted(common.ARCHIVE_RUN_ARTIFACT_RETENTION_CLASSES)
+        schemas = sorted(common.ARCHIVE_RUN_ARTIFACT_SCHEMAS)
+        ph_r = ", ".join("?" for _ in ret_cls)
+        ph_s = ", ".join("?" for _ in schemas)
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM \"run_artifacts\" "
+            f"WHERE lower(COALESCE(retention_class, '')) IN ({ph_r}) "
+            f"   OR COALESCE(schema_version, '') IN ({ph_s}) "
+            f"   OR lower(COALESCE(domain, '')) LIKE 'retention_%' "
+            f"   OR lower(COALESCE(domain, '')) LIKE 'audit_json_%'",
+            ret_cls + schemas,
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     def commit_all(self) -> None:
         for conn in self._conns.values():
             conn.commit()
@@ -223,6 +313,8 @@ class D1RestBatchWriter:
         max_batch_size: int = common.D1_MAX_BATCH_STATEMENTS,
         timeout_sec: int = 90,
         opener: Callable[..., Any] | None = None,
+        min_request_interval_sec: float = D1_REST_MIN_REQUEST_INTERVAL_SEC,
+        sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         if not (1 <= max_batch_size <= common.D1_MAX_BATCH_STATEMENTS):
             raise ValueError(f"max_batch_size must be 1..{common.D1_MAX_BATCH_STATEMENTS}")
@@ -236,6 +328,10 @@ class D1RestBatchWriter:
         self._api_token = tok
         self.max_batch_size = max_batch_size
         self.timeout_sec = timeout_sec
+        self._min_interval = min_request_interval_sec
+        self._sleeper = sleeper
+        self._last_request_at: float | None = None
+        self.requests_sent = 0
         self._opener = opener or urllib.request.urlopen
         self.database_ids: dict[str, str] = dict(database_ids or self._resolve_all_database_ids(wrangler_toml))
         self.batches_executed = 0
@@ -277,6 +373,12 @@ class D1RestBatchWriter:
             },
         )
         secrets = (self._api_token, self.account_id, db_id)
+        if self._last_request_at is not None:
+            wait = self._min_interval - (time.monotonic() - self._last_request_at)
+            if wait > 0:
+                self._sleeper(wait)
+        self._last_request_at = time.monotonic()
+        self.requests_sent += 1
         try:
             with self._opener(req, timeout=self.timeout_sec) as resp:
                 raw = resp.read().decode("utf-8")
@@ -324,6 +426,39 @@ class D1RestBatchWriter:
             return None
         return dict(rows[0])
 
+    def fetch_rows_by_pks(
+        self,
+        domain: str,
+        table: str,
+        cols: Sequence[str],
+        pk_cols: Sequence[str],
+        pk_vals_list: Sequence[Sequence[Any]],
+    ) -> list[dict[str, Any] | None]:
+        """Up to 100 single-row SELECTs per request (one request per key cannot finish inside 30 minutes)."""
+        size = min(self.max_batch_size, common.WIDE_TABLE_DEFAULT_PAGE_SIZES.get(table, self.max_batch_size))
+        col_sql = ", ".join(common.qident(c) for c in cols)
+        out: list[dict[str, Any] | None] = []
+        for i in range(0, len(pk_vals_list), size):
+            batch: list[dict[str, Any]] = []
+            for pk_vals in pk_vals_list[i : i + size]:
+                where = " AND ".join(
+                    f"{common.qident(c)} IS NULL" if v is None else f"{common.qident(c)} = ?"
+                    for c, v in zip(pk_cols, pk_vals)
+                )
+                batch.append(
+                    {
+                        "sql": f"SELECT {col_sql} FROM {common.qident(table)} WHERE {where}",
+                        "params": [_coerce_for_d1_rest_param(v) for v in pk_vals if v is not None],
+                    }
+                )
+            res = self._post_query(domain, {"batch": batch})
+            if len(res) != len(batch):
+                raise RuntimeError(f"d1_rest_batch_result_count_mismatch:{domain}:{len(res)}!={len(batch)}")
+            for entry in res:
+                rows = entry.get("results") or []
+                out.append(dict(rows[0]) if rows else None)
+        return out
+
     def execute_batch(
         self,
         domain: str,
@@ -346,6 +481,221 @@ class D1RestBatchWriter:
         self.batches_executed += 1
         self.statements_executed += len(statements)
         return {"batches": 1, "statements": len(statements)}
+
+    def fetch_domain_table_counts(self, domain: str, tables: Sequence[str]) -> dict[str, int]:
+        """Batch COUNT(*) for all tables in a domain into <= ceil(N/100) REST requests."""
+        out: dict[str, int] = {}
+        for i in range(0, len(tables), self.max_batch_size):
+            chunk = list(tables[i : i + self.max_batch_size])
+            batch = [{"sql": f"SELECT COUNT(*) AS cnt FROM {common.qident(t)}", "params": []} for t in chunk]
+            res = self._post_query(domain, {"batch": batch})
+            if len(res) != len(chunk):
+                raise RuntimeError(f"d1_rest_count_batch_mismatch:{domain}:{len(res)}!={len(chunk)}")
+            for tbl, entry in zip(chunk, res):
+                rows = entry.get("results") or []
+                if rows and isinstance(rows[0], dict):
+                    first_val = rows[0].get("cnt", next(iter(rows[0].values()), 0))
+                    out[tbl] = int(first_val or 0)
+                else:
+                    out[tbl] = 0
+        return out
+
+    def fetch_domain_recent_dates(
+        self,
+        domain: str,
+        table_date_cols: Sequence[tuple[str, str]],
+        limit: int = RECENT_TRADING_DAYS_WINDOW,
+    ) -> dict[str, list[str]]:
+        """Batch top-N distinct ISO dates for all dated tables in a domain into <= ceil(N/100) REST requests."""
+        out: dict[str, list[str]] = {}
+        for i in range(0, len(table_date_cols), self.max_batch_size):
+            chunk = list(table_date_cols[i : i + self.max_batch_size])
+            batch = [
+                {
+                    "sql": (
+                        f"SELECT DISTINCT substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) AS d "
+                        f"FROM {common.qident(tbl)} "
+                        f"WHERE {common.qident(dcol)} IS NOT NULL "
+                        f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' "
+                        f"ORDER BY d DESC LIMIT ?"
+                    ),
+                    "params": [int(limit)],
+                }
+                for tbl, dcol in chunk
+            ]
+            res = self._post_query(domain, {"batch": batch})
+            if len(res) != len(chunk):
+                raise RuntimeError(f"d1_rest_recent_dates_mismatch:{domain}:{len(res)}!={len(chunk)}")
+            for (tbl, _dcol), entry in zip(chunk, res):
+                rows = entry.get("results") or []
+                out[tbl] = [str(r["d"]) for r in rows if isinstance(r, dict) and r.get("d")]
+        return out
+
+    def fetch_rows_for_dates(
+        self,
+        domain: str,
+        table: str,
+        cols: Sequence[str],
+        date_col: str,
+        dates: Sequence[str],
+    ) -> list[dict[str, Any]]:
+        if not dates:
+            return []
+        col_sql = ", ".join(common.qident(c) for c in cols)
+        placeholders = ", ".join("?" for _ in dates)
+        page_size = min(STREAM_CHUNK_SIZE, common.WIDE_TABLE_DEFAULT_PAGE_SIZES.get(table, STREAM_CHUNK_SIZE))
+        out: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            sql = (
+                f"SELECT {col_sql} FROM {common.qident(table)} "
+                f"WHERE substr(CAST({common.qident(date_col)} AS TEXT), 1, 10) IN ({placeholders}) "
+                f"LIMIT ? OFFSET ?"
+            )
+            params = list(dates) + [int(page_size), int(offset)]
+            res = self._post_query(domain, {"sql": sql, "params": params})
+            rows = (res[0].get("results") or []) if res else []
+            for r in rows:
+                out.append(dict(r))
+            if len(rows) < page_size:
+                break
+            offset += page_size
+        return out
+
+    def fetch_table_rows_all(
+        self,
+        domain: str,
+        table: str,
+        cols: Sequence[str],
+        pk_cols: Sequence[str],
+        page_size: int = STREAM_CHUNK_SIZE,
+    ) -> list[dict[str, Any]]:
+        col_sql = ", ".join(common.qident(c) for c in cols)
+        order_sql = ", ".join(f"{common.qident(c)} ASC" for c in pk_cols)
+        eff_page = min(page_size, common.WIDE_TABLE_DEFAULT_PAGE_SIZES.get(table, page_size))
+        out: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            sql = f"SELECT {col_sql} FROM {common.qident(table)} ORDER BY {order_sql} LIMIT ? OFFSET ?"
+            res = self._post_query(domain, {"sql": sql, "params": [int(eff_page), int(offset)]})
+            rows = (res[0].get("results") or []) if res else []
+            for r in rows:
+                out.append(dict(r))
+            if len(rows) < eff_page:
+                break
+            offset += eff_page
+        return out
+
+    def count_archive_run_artifacts(self) -> int:
+        ret_cls = sorted(common.ARCHIVE_RUN_ARTIFACT_RETENTION_CLASSES)
+        schemas = sorted(common.ARCHIVE_RUN_ARTIFACT_SCHEMAS)
+        ph_r = ", ".join("?" for _ in ret_cls)
+        ph_s = ", ".join("?" for _ in schemas)
+        sql = (
+            f"SELECT COUNT(*) AS cnt FROM \"run_artifacts\" "
+            f"WHERE lower(COALESCE(retention_class, '')) IN ({ph_r}) "
+            f"   OR COALESCE(schema_version, '') IN ({ph_s}) "
+            f"   OR lower(COALESCE(domain, '')) LIKE 'retention_%' "
+            f"   OR lower(COALESCE(domain, '')) LIKE 'audit_json_%'"
+        )
+        res = self._post_query("ops", {"sql": sql, "params": ret_cls + schemas})
+        rows = (res[0].get("results") or []) if res else []
+        if rows and isinstance(rows[0], dict):
+            return int(rows[0].get("cnt", next(iter(rows[0].values()), 0)) or 0)
+        return 0
+
+
+def _fetch_d1_rows(
+    backend: Any,
+    domain: str,
+    table: str,
+    cols: Sequence[str],
+    pk_cols: Sequence[str],
+    pk_vals_list: Sequence[Sequence[Any]],
+) -> list[dict[str, Any] | None]:
+    bulk = getattr(backend, "fetch_rows_by_pks", None)
+    if bulk is not None:
+        return bulk(domain, table, cols, pk_cols, pk_vals_list)
+    return [backend.fetch_row_by_pk(domain, table, cols, pk_cols, v) for v in pk_vals_list]
+
+
+def _fetch_pg_rows(
+    p_cur: Any,
+    domain: str,
+    table: str,
+    cols: Sequence[str],
+    pk_cols: Sequence[str],
+    pk_dicts: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, ...], dict[str, Any]]:
+    """Rows still present in PG, by normalized PK. Keys containing NULL fall back to single lookups."""
+    found: dict[tuple[str, ...], dict[str, Any]] = {}
+    whole = [d for d in pk_dicts if all(d.get(c) is not None for c in pk_cols)]
+    for d in pk_dicts:
+        if any(d.get(c) is None for c in pk_cols):
+            rec = _fetch_pg_row_by_pk(p_cur, domain, table, cols, pk_cols, d)
+            if rec is not None:
+                found[_normalize_pk_tuple(rec, pk_cols)] = rec
+    if whole:
+        p_cur.execute(
+            "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute "
+            "WHERE attrelid = %s::regclass AND attname = ANY(%s)",
+            (f"{common.qident(domain)}.{common.qident(table)}", list(pk_cols)),
+        )
+        types = {str(n): str(t) for n, t in p_cur.fetchall()}
+        arrays = ", ".join(f"%s::{types[c]}[]" for c in pk_cols)
+        p_cur.execute(
+            f"SELECT {', '.join(common.qident(c) for c in cols)} "
+            f"FROM {common.qident(domain)}.{common.qident(table)} "
+            f"WHERE ({', '.join(common.qident(c) for c in pk_cols)}) IN (SELECT * FROM unnest({arrays}))",
+            [[d[c] for d in whole] for c in pk_cols],
+        )
+        for raw in p_cur.fetchall():
+            rec = {c: _coerce_pg_value_for_sqlite(v) for c, v in zip(cols, raw)}
+            found[_normalize_pk_tuple(rec, pk_cols)] = rec
+    return found
+
+
+def order_statements_for_foreign_keys(
+    logical: Mapping[str, Any], statements: Sequence[ParameterizedStatement]
+) -> list[ParameterizedStatement]:
+    """D1 enforces foreign keys and UNIQUE per statement: delete children first, then write parents first.
+
+    UPDATE goes before INSERT so a changed row releases its old unique value first.
+    """
+    parents = {
+        str(t["name"]): {str(f["ref_table"]) for f in (t.get("fks") or [])} - {str(t["name"])}
+        for t in logical.get("tables", [])
+    }
+    depth: dict[str, int] = {}
+
+    def _depth(name: str, seen: frozenset[str] = frozenset()) -> int:
+        if name in seen:
+            raise ReconciliationMismatchError(f"foreign_key_cycle:{name}")
+        if name not in depth:
+            depth[name] = 1 + max((_depth(p, seen | {name}) for p in parents.get(name, ())), default=-1)
+        return depth[name]
+
+    def _key(st: ParameterizedStatement) -> tuple[int, int, int]:
+        if st.op == "DELETE":
+            return (0, -_depth(st.table), 0)
+        return (1, _depth(st.table), 0 if st.op == "UPDATE" else 1)
+
+    return sorted(statements, key=_key)
+
+
+def _chunk_statements(
+    statements: Sequence[ParameterizedStatement], max_count: int
+) -> list[list[ParameterizedStatement]]:
+    chunks: list[list[ParameterizedStatement]] = []
+    size = 0
+    for st in statements:
+        st_bytes = len(st.sql) + sum(len(v) if isinstance(v, (str, bytes)) else 16 for v in st.params)
+        if not chunks or len(chunks[-1]) >= max_count or size + st_bytes > D1_REST_MAX_BATCH_BYTES:
+            chunks.append([])
+            size = 0
+        chunks[-1].append(st)
+        size += st_bytes
+    return chunks
 
 
 def _coerce_for_d1_rest_param(val: Any) -> Any:
@@ -963,6 +1313,284 @@ def _verify_no_unrecorded_diffs_chunked(
     return diffs
 
 
+def _verify_full_table_unrecorded_diffs_via_backend(
+    *,
+    p_cur: Any,
+    backend: Any,
+    domain: str,
+    table: str,
+    cols: Sequence[str],
+    pk_cols: Sequence[str],
+    recorded_pks: set[tuple[str, ...]],
+    archived_pks: set[tuple[str, ...]],
+    verification_mode: str = "full_table_pre_flip",
+) -> list[dict[str, Any]]:
+    """SPEC §8.2 #4: Full-table unrecorded-diff check working across BOTH local SQLite and D1 REST."""
+    if isinstance(backend, SqliteD1BatchWriter):
+        diffs = _verify_no_unrecorded_diffs_chunked(
+            p_cur=p_cur,
+            s_conn=backend.conn_for(domain),
+            domain=domain,
+            table=table,
+            cols=cols,
+            pk_cols=pk_cols,
+            recorded_pks=recorded_pks,
+            archived_pks=archived_pks,
+        )
+        for d in diffs:
+            d["verification_mode"] = verification_mode
+        return diffs
+
+    col_sql = ", ".join(common.qident(c) for c in cols)
+    order_sql = ", ".join(f"{common.qident(c)} ASC" for c in pk_cols)
+    p_cur.execute(f"SELECT {col_sql} FROM {common.qident(domain)}.{common.qident(table)} ORDER BY {order_sql}")
+    pg_map: dict[tuple[str, ...], dict[str, Any]] = {}
+    for raw in p_cur.fetchall():
+        rec = {c: _coerce_pg_value_for_sqlite(v) for c, v in zip(cols, raw)}
+        if domain == "ops" and table == "run_artifacts" and common.is_archive_class_run_artifact(rec):
+            continue
+        pk = _normalize_pk_tuple(rec, pk_cols)
+        if pk not in recorded_pks:
+            pg_map[pk] = rec
+
+    d1_rows = backend.fetch_table_rows_all(domain, table, cols, pk_cols)
+    d1_map: dict[tuple[str, ...], dict[str, Any]] = {}
+    for rec in d1_rows:
+        if domain == "ops" and table == "run_artifacts" and common.is_archive_class_run_artifact(rec):
+            continue
+        pk = _normalize_pk_tuple(rec, pk_cols)
+        if pk not in recorded_pks:
+            d1_map[pk] = rec
+
+    diffs: list[dict[str, Any]] = []
+    d1_only = [pk for pk in d1_map if pk not in pg_map and pk not in archived_pks]
+    pg_only = [pk for pk in pg_map if pk not in d1_map]
+    if d1_only:
+        diffs.append(
+            {
+                "domain": domain,
+                "table": table,
+                "verification_mode": verification_mode,
+                "unrecorded_d1_only_count": len(d1_only),
+                "reason": "pg_missing_key_unrecorded_and_not_in_r2_archive",
+                "financial_redacted": common.is_financial_table(table),
+            }
+        )
+    if pg_only:
+        diffs.append(
+            {
+                "domain": domain,
+                "table": table,
+                "verification_mode": verification_mode,
+                "unrecorded_pg_only_count": len(pg_only),
+                "reason": "pg_extra_key_not_in_changelog",
+                "financial_redacted": common.is_financial_table(table),
+            }
+        )
+    val_diffs = 0
+    for pk, pg_rec in pg_map.items():
+        d1_rec = d1_map.get(pk)
+        if d1_rec is None:
+            continue
+        for c in cols:
+            pg_v, d1_v = pg_rec.get(c), d1_rec.get(c)
+            if common.is_r2_json_pointer(pg_v) and d1_v is not None and not common.is_r2_json_pointer(d1_v):
+                continue
+            if not _values_equal(pg_v, d1_v):
+                val_diffs += 1
+                break
+    if val_diffs:
+        diffs.append(
+            {
+                "domain": domain,
+                "table": table,
+                "verification_mode": verification_mode,
+                "unrecorded_value_diff_count": val_diffs,
+                "reason": "unrecorded_value_diff",
+                "financial_redacted": common.is_financial_table(table),
+            }
+        )
+    return diffs
+
+
+def _count_pg_archive_run_artifacts(p_cur: Any) -> int:
+    ret_classes = list(common.ARCHIVE_RUN_ARTIFACT_RETENTION_CLASSES)
+    schemas = list(common.ARCHIVE_RUN_ARTIFACT_SCHEMAS)
+    p_cur.execute(
+        """
+        SELECT COUNT(*)
+          FROM ops.run_artifacts
+         WHERE lower(COALESCE(retention_class, '')) = ANY(%s)
+            OR COALESCE(schema_version, '') = ANY(%s)
+            OR lower(COALESCE(domain, '')) LIKE 'retention_%%'
+            OR lower(COALESCE(domain, '')) LIKE 'audit_json_%%'
+        """,
+        (ret_classes, schemas),
+    )
+    return int(p_cur.fetchone()[0] or 0)
+
+
+def _verify_count_and_recent_5_days_unrecorded_diffs(
+    *,
+    p_cur: Any,
+    backend: Any,
+    domain: str,
+    table: str,
+    cols: Sequence[str],
+    pk_cols: Sequence[str],
+    date_col: str | None,
+    pg_total_count: int,
+    d1_total_count: int,
+    pg_recorded_non_archive_count: int,
+    pg_archive_total_count: int,
+    d1_recorded_present_count: int,
+    d1_archive_total_count: int,
+    d1_unrecorded_arch_present_count: int,
+    recorded_pks: set[tuple[str, ...]],
+    archived_pks: set[tuple[str, ...]],
+    d1_recent_dates: Sequence[str],
+) -> tuple[list[dict[str, Any]], str]:
+    """SPEC §8.2 #4 (Phase 1 pre-flip for non-execution/non-paper domains):
+    Verify exact unrecorded row count + recent 5 trading days canonical content hash.
+    """
+    diffs: list[dict[str, Any]] = []
+    pg_unrec_cnt = pg_total_count - pg_archive_total_count - pg_recorded_non_archive_count
+    d1_unrec_cnt = d1_total_count - d1_archive_total_count - d1_recorded_present_count - d1_unrecorded_arch_present_count
+
+    mode_label = (
+        "count_and_recent_5_trading_days_hash_pre_flip"
+        if date_col is not None
+        else (
+            "count_and_full_hash_undated_pre_flip"
+            if max(pg_total_count, d1_total_count) <= UNDATED_SMALL_TABLE_HASH_MAX_ROWS
+            else "count_only_undated_pre_flip_deferred_full_24h"
+        )
+    )
+
+    if pg_unrec_cnt != d1_unrec_cnt:
+        diffs.append(
+            {
+                "domain": domain,
+                "table": table,
+                "verification_mode": mode_label,
+                "pg_unrecorded_count": pg_unrec_cnt,
+                "d1_unrecorded_count": d1_unrec_cnt,
+                "reason": "unrecorded_row_count_mismatch",
+                "financial_redacted": common.is_financial_table(table),
+            }
+        )
+
+    if pg_total_count == 0 and d1_total_count == 0:
+        return diffs, mode_label
+
+    if date_col is not None:
+        p_cur.execute(
+            f"SELECT DISTINCT left(COALESCE({common.qident(date_col)}::text, ''), 10) AS d "
+            f"FROM {common.qident(domain)}.{common.qident(table)} "
+            f"WHERE left(COALESCE({common.qident(date_col)}::text, ''), 10) ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$' "
+            f"ORDER BY d DESC LIMIT %s",
+            (RECENT_TRADING_DAYS_WINDOW,),
+        )
+        pg_dates = [str(r[0]) for r in p_cur.fetchall() if r and r[0]]
+        recent_dates = sorted(set(pg_dates) | set(d1_recent_dates), reverse=True)[:RECENT_TRADING_DAYS_WINDOW]
+        if recent_dates:
+            col_sql = ", ".join(common.qident(c) for c in cols)
+            p_cur.execute(
+                f"SELECT {col_sql} FROM {common.qident(domain)}.{common.qident(table)} "
+                f"WHERE left(COALESCE({common.qident(date_col)}::text, ''), 10) = ANY(%s)",
+                (recent_dates,),
+            )
+            pg_map: dict[tuple[str, ...], dict[str, Any]] = {}
+            for raw in p_cur.fetchall():
+                rec = {c: _coerce_pg_value_for_sqlite(v) for c, v in zip(cols, raw)}
+                if domain == "ops" and table == "run_artifacts" and common.is_archive_class_run_artifact(rec):
+                    continue
+                pk = _normalize_pk_tuple(rec, pk_cols)
+                if pk not in recorded_pks:
+                    pg_map[pk] = rec
+
+            d1_rows = backend.fetch_rows_for_dates(domain, table, cols, date_col, recent_dates)
+            d1_map: dict[tuple[str, ...], dict[str, Any]] = {}
+            for rec in d1_rows:
+                if domain == "ops" and table == "run_artifacts" and common.is_archive_class_run_artifact(rec):
+                    continue
+                pk = _normalize_pk_tuple(rec, pk_cols)
+                if pk in recorded_pks:
+                    continue
+                if pk in archived_pks and pk not in pg_map:
+                    continue
+                d1_map[pk] = rec
+
+            # Align R2 pointer columns where PG holds an R2 pointer and D1 preserves the full JSON.
+            for pk, pg_rec in pg_map.items():
+                d1_rec = d1_map.get(pk)
+                if d1_rec is None:
+                    continue
+                for c in cols:
+                    pg_v, d1_v = pg_rec.get(c), d1_rec.get(c)
+                    if common.is_r2_json_pointer(pg_v) and d1_v is not None and not common.is_r2_json_pointer(d1_v):
+                        pg_rec[c] = d1_v
+
+            pg_cnt, pg_sha = common.compute_canonical_table_digest(
+                cols, [[r.get(c) for c in cols] for r in pg_map.values()]
+            )
+            d1_cnt, d1_sha = common.compute_canonical_table_digest(
+                cols, [[r.get(c) for c in cols] for r in d1_map.values()]
+            )
+            if pg_cnt != d1_cnt or pg_sha != d1_sha:
+                diffs.append(
+                    {
+                        "domain": domain,
+                        "table": table,
+                        "verification_mode": mode_label,
+                        "recent_dates": recent_dates,
+                        "pg_recent_rows": pg_cnt,
+                        "d1_recent_rows": d1_cnt,
+                        "checksum_match": pg_sha == d1_sha,
+                        "reason": "unrecorded_recent_5_trading_days_hash_mismatch",
+                        "financial_redacted": common.is_financial_table(table),
+                    }
+                )
+            return diffs, mode_label
+
+        # Dated column exists but contains no valid YYYY-MM-DD values; fall back to full hash for small tables.
+        if max(pg_total_count, d1_total_count) <= UNDATED_SMALL_TABLE_HASH_MAX_ROWS:
+            mode_label = "count_and_full_hash_undated_pre_flip"
+            diffs.extend(
+                _verify_full_table_unrecorded_diffs_via_backend(
+                    p_cur=p_cur,
+                    backend=backend,
+                    domain=domain,
+                    table=table,
+                    cols=cols,
+                    pk_cols=pk_cols,
+                    recorded_pks=recorded_pks,
+                    archived_pks=archived_pks,
+                    verification_mode=mode_label,
+                )
+            )
+        else:
+            mode_label = "count_only_undated_pre_flip_deferred_full_24h"
+        return diffs, mode_label
+
+    # Undated table: full hash pre-flip if small, else count-only pre-flip + 24h post-flip full audit.
+    if max(pg_total_count, d1_total_count) <= UNDATED_SMALL_TABLE_HASH_MAX_ROWS:
+        diffs.extend(
+            _verify_full_table_unrecorded_diffs_via_backend(
+                p_cur=p_cur,
+                backend=backend,
+                domain=domain,
+                table=table,
+                cols=cols,
+                pk_cols=pk_cols,
+                recorded_pks=recorded_pks,
+                archived_pks=archived_pks,
+                verification_mode=mode_label,
+            )
+        )
+    return diffs, mode_label
+
+
 def _load_checkpoint(checkpoint_path: Path | None) -> dict[str, Any]:
     if checkpoint_path is None or not checkpoint_path.is_file():
         return {
@@ -1043,6 +1671,10 @@ def run_pg_to_d1_backfill(
 
     ckpt = _load_checkpoint(checkpoint_file)
     completed_key_set: set[str] = set(ckpt.get("completed_keys") or [])
+    # What D1 must hold afterwards for every key written: the row, or None when it must be gone.
+    expected_after: dict[tuple[str, str], dict[tuple[str, ...], tuple[list[Any], dict[str, Any] | None]]] = defaultdict(dict)
+    columns_of: dict[tuple[str, str], tuple[list[str], list[str]]] = {}
+    total_verified_after_write = 0
 
     total_inserted = 0
     total_updated = 0
@@ -1058,8 +1690,16 @@ def run_pg_to_d1_backfill(
     total_checkpoint_skipped = 0
     all_r2_idempotent_ok = True
     reconciliation_diffs: list[dict[str, Any]] = []
+    verification_modes_by_domain: dict[str, dict[str, str]] = {}
     per_domain_summary: dict[str, Any] = {}
     planned_statements_by_domain: dict[str, list[ParameterizedStatement]] = defaultdict(list)
+
+    def _plan(st: ParameterizedStatement, pk_cols: Sequence[str], rec: Mapping[str, Any]) -> None:
+        planned_statements_by_domain[st.domain].append(st)
+        expected_after[(st.domain, st.table)][_normalize_pk_tuple(rec, pk_cols)] = (
+            [rec.get(c) for c in pk_cols],
+            None if st.op == "DELETE" else dict(rec),
+        )
 
     changelog_active = False
     changelog_raw_entries = 0
@@ -1104,7 +1744,9 @@ def run_pg_to_d1_backfill(
                     dom_excluded_artifacts = 0
                     dom_d1_only_reconciled = 0
                     table_reports: dict[str, Any] = {}
+                    dom_verification_modes: dict[str, str] = {}
 
+                    active_tmetas: list[dict[str, Any]] = []
                     for tmeta in logical.get("tables", []):
                         tname = str(tmeta["name"])
                         if ddl_builder.is_excluded_table(domain, tname, exclusions):
@@ -1113,13 +1755,36 @@ def run_pg_to_d1_backfill(
                             dom_excluded_tables += 1
                             total_excluded_tables_skipped += 1
                             continue
+                        active_tmetas.append(tmeta)
 
+                    # SPEC §8.2 #4: Batch domain-wide D1 row counts and recent trading dates upfront
+                    # so D1 REST uses <= 2 HTTP requests per domain instead of 1 per table!
+                    d1_table_counts: dict[str, int] = {}
+                    d1_recent_dates_by_tbl: dict[str, list[str]] = {}
+                    if changelog_active and verify_unrecorded_diffs and hasattr(backend, "fetch_domain_table_counts"):
+                        d1_table_counts = backend.fetch_domain_table_counts(
+                            domain, [str(t["name"]) for t in active_tmetas]
+                        )
+                        if domain not in FULL_PRE_FLIP_DOMAINS and hasattr(backend, "fetch_domain_recent_dates"):
+                            dated_non_empty: list[tuple[str, str]] = []
+                            for tm in active_tmetas:
+                                tn = str(tm["name"])
+                                if d1_table_counts.get(tn, 0) > 0:
+                                    dc = _detect_date_column([str(c["name"]) for c in tm["columns"]])
+                                    if dc is not None:
+                                        dated_non_empty.append((tn, dc))
+                            if dated_non_empty:
+                                d1_recent_dates_by_tbl = backend.fetch_domain_recent_dates(domain, dated_non_empty)
+
+                    for tmeta in active_tmetas:
+                        tname = str(tmeta["name"])
                         cols = [str(c["name"]) for c in tmeta["columns"]]
                         pk_cols = [str(c["name"]) for c in d1_exporter.pk_columns_of(tmeta)]
                         if not pk_cols and isinstance(backend, SqliteD1BatchWriter):
                             pk_cols = common.get_sqlite_pk_columns(backend.conn_for(domain), tname)
                         if not pk_cols:
                             pk_cols = list(cols)
+                        columns_of[(domain, tname)] = (cols, pk_cols)
                         date_col = _detect_date_column(cols)
 
                         arch_rows = archived_by_table.get(tname, [])
@@ -1141,14 +1806,28 @@ def run_pg_to_d1_backfill(
                             recorded_pks_norm: set[tuple[str, ...]] = set()
                             handled_arch_pks: set[tuple[str, ...]] = set()
 
-                            for _k_sorted, entry in sorted(chg_entries.items(), key=lambda x: x[1]["seq"]):
+                            entries = [e for _k, e in sorted(chg_entries.items(), key=lambda x: x[1]["seq"])]
+                            for e in entries:
+                                if set(e["pk_dict"]) != set(pk_cols):
+                                    raise ReconciliationMismatchError(
+                                        f"changelog_key_columns_differ_from_d1:{domain}.{tname}:{sorted(e['pk_dict'])}"
+                                    )
+                            pg_rows: dict[tuple[str, ...], dict[str, Any]] = {}
+                            d1_rows: list[dict[str, Any] | None] = []
+                            for i in range(0, len(entries), STREAM_CHUNK_SIZE):
+                                part = [e["pk_dict"] for e in entries[i : i + STREAM_CHUNK_SIZE]]
+                                pg_rows.update(_fetch_pg_rows(p_cur, domain, tname, cols, pk_cols, part))
+                                d1_rows.extend(
+                                    _fetch_d1_rows(
+                                        backend, domain, tname, cols, pk_cols, [[d.get(c) for c in pk_cols] for d in part]
+                                    )
+                                )
+
+                            for entry, d1_rec in zip(entries, d1_rows):
                                 pk_dict = entry["pk_dict"]
                                 pk_norm = _normalize_pk_tuple(pk_dict, pk_cols)
                                 recorded_pks_norm.add(pk_norm)
-                                pk_vals = [pk_dict.get(c) for c in pk_cols]
-
-                                pg_rec = _fetch_pg_row_by_pk(p_cur, domain, tname, cols, pk_cols, pk_dict)
-                                d1_rec = backend.fetch_row_by_pk(domain, tname, cols, pk_cols, pk_vals)
+                                pg_rec = pg_rows.get(pk_norm)
 
                                 if pg_rec is not None:
                                     # Rule 3: Skip archive-class ops.run_artifacts
@@ -1158,8 +1837,10 @@ def run_pg_to_d1_backfill(
                                         continue
                                     if d1_rec is None:
                                         assert_backfill_write_allowed(tname, pg_rec, None)
-                                        planned_statements_by_domain[domain].append(
-                                            build_insert_statement(domain, tname, cols, pk_cols, pg_rec)
+                                        _plan(
+                                            build_insert_statement(domain, tname, cols, pk_cols, pg_rec),
+                                            pk_cols,
+                                            pg_rec,
                                         )
                                         tbl_ins += 1
                                     else:
@@ -1175,8 +1856,10 @@ def run_pg_to_d1_backfill(
                                                 changed = True
                                         if changed:
                                             assert_backfill_write_allowed(tname, merged_rec, d1_rec)
-                                            planned_statements_by_domain[domain].append(
-                                                build_update_statement(domain, tname, cols, pk_cols, merged_rec)
+                                            _plan(
+                                                build_update_statement(domain, tname, cols, pk_cols, merged_rec),
+                                                pk_cols,
+                                                merged_rec,
                                             )
                                             tbl_upd += 1
                                 else:
@@ -1190,48 +1873,120 @@ def run_pg_to_d1_backfill(
                                             arow = arch_by_pk[pk_norm]
                                             restore_rec = {c: arow.get(c) for c in cols}
                                             assert_backfill_write_allowed(tname, restore_rec, None)
-                                            planned_statements_by_domain[domain].append(
-                                                build_insert_statement(domain, tname, cols, pk_cols, restore_rec)
+                                            _plan(
+                                                build_insert_statement(domain, tname, cols, pk_cols, restore_rec),
+                                                pk_cols,
+                                                restore_rec,
                                             )
                                             tbl_rest += 1
                                     else:
                                         # SA #1 / CR #8: Recorded business DELETE -> delete from D1 if present!
                                         if d1_rec is not None:
-                                            planned_statements_by_domain[domain].append(
-                                                build_delete_statement(domain, tname, pk_cols, pk_dict)
+                                            _plan(
+                                                build_delete_statement(domain, tname, pk_cols, pk_dict),
+                                                pk_cols,
+                                                pk_dict,
                                             )
                                             tbl_biz_del += 1
 
                             # Also handle any post-T0 R2 retention archive rows not seen in changelog (e.g., Rule 5 row).
-                            for pk_norm in sorted(arch_pks - handled_arch_pks):
-                                arow = arch_by_pk[pk_norm]
-                                pk_vals = [arow.get(c) for c in pk_cols]
-                                pg_rec = _fetch_pg_row_by_pk(p_cur, domain, tname, cols, pk_cols, arow)
-                                if pg_rec is not None:
-                                    continue
-                                d1_rec = backend.fetch_row_by_pk(domain, tname, cols, pk_cols, pk_vals)
-                                reconciled_cnt += 1
-                                if d1_rec is None:
-                                    restore_rec = {c: arow.get(c) for c in cols}
-                                    assert_backfill_write_allowed(tname, restore_rec, None)
-                                    planned_statements_by_domain[domain].append(
-                                        build_insert_statement(domain, tname, cols, pk_cols, restore_rec)
-                                    )
-                                    tbl_rest += 1
-
-                            # SA #1: Verify ZERO unrecorded diffs exist via bounded chunked streaming!
-                            if verify_unrecorded_diffs and isinstance(backend, SqliteD1BatchWriter):
-                                unrec_diffs = _verify_no_unrecorded_diffs_chunked(
-                                    p_cur=p_cur,
-                                    s_conn=backend.conn_for(domain),
-                                    domain=domain,
-                                    table=tname,
-                                    cols=cols,
-                                    pk_cols=pk_cols,
-                                    recorded_pks=recorded_pks_norm,
-                                    archived_pks=arch_pks,
+                            unhandled_arch_pks = sorted(arch_pks - handled_arch_pks)
+                            d1_unrec_arch_present = 0
+                            if unhandled_arch_pks:
+                                unhandled_arows = [arch_by_pk[pk] for pk in unhandled_arch_pks]
+                                unhandled_pg = _fetch_pg_rows(p_cur, domain, tname, cols, pk_cols, unhandled_arows)
+                                unhandled_d1 = _fetch_d1_rows(
+                                    backend,
+                                    domain,
+                                    tname,
+                                    cols,
+                                    pk_cols,
+                                    [[arow.get(c) for c in pk_cols] for arow in unhandled_arows],
                                 )
-                                reconciliation_diffs.extend(unrec_diffs)
+                                for pk_norm, arow, d1_rec in zip(unhandled_arch_pks, unhandled_arows, unhandled_d1):
+                                    if pk_norm in unhandled_pg:
+                                        continue
+                                    reconciled_cnt += 1
+                                    if d1_rec is None:
+                                        restore_rec = {c: arow.get(c) for c in cols}
+                                        assert_backfill_write_allowed(tname, restore_rec, None)
+                                        _plan(
+                                            build_insert_statement(domain, tname, cols, pk_cols, restore_rec),
+                                            pk_cols,
+                                            restore_rec,
+                                        )
+                                        tbl_rest += 1
+                                    else:
+                                        d1_unrec_arch_present += 1
+
+                            # SPEC §8.2 #4 (Phase 1 pre-flip unrecorded-diff check on BOTH SQLite and D1 REST!):
+                            # - execution & paper: full-table compare before KV flip -> abort on diff.
+                            # - core, research, market, ops: row counts + recent 5 trading days content hash -> abort on diff.
+                            if verify_unrecorded_diffs and hasattr(backend, "fetch_table_rows_all"):
+                                p_cur.execute(f"SELECT COUNT(*) FROM {common.qident(domain)}.{common.qident(tname)}")
+                                pg_total_cnt = int(p_cur.fetchone()[0] or 0)
+                                d1_total_cnt = int(d1_table_counts.get(tname, 0))
+                                if domain in FULL_PRE_FLIP_DOMAINS:
+                                    dom_verification_modes[tname] = "full_table_pre_flip"
+                                    if pg_total_cnt > 0 or d1_total_cnt > 0:
+                                        unrec_diffs = _verify_full_table_unrecorded_diffs_via_backend(
+                                            p_cur=p_cur,
+                                            backend=backend,
+                                            domain=domain,
+                                            table=tname,
+                                            cols=cols,
+                                            pk_cols=pk_cols,
+                                            recorded_pks=recorded_pks_norm,
+                                            archived_pks=arch_pks,
+                                            verification_mode="full_table_pre_flip",
+                                        )
+                                        reconciliation_diffs.extend(unrec_diffs)
+                                else:
+                                    if domain == "ops" and tname == "run_artifacts":
+                                        pg_arch_tot = _count_pg_archive_run_artifacts(p_cur)
+                                        d1_arch_tot = (
+                                            backend.count_archive_run_artifacts()
+                                            if hasattr(backend, "count_archive_run_artifacts")
+                                            else 0
+                                        )
+                                        pg_rec_non_arch = sum(
+                                            1
+                                            for r in pg_rows.values()
+                                            if not common.is_archive_class_run_artifact(r)
+                                        )
+                                        d1_rec_present = sum(
+                                            1
+                                            for r in d1_rows
+                                            if r is not None and not common.is_archive_class_run_artifact(r)
+                                        )
+                                    else:
+                                        pg_arch_tot = 0
+                                        d1_arch_tot = 0
+                                        pg_rec_non_arch = len(pg_rows)
+                                        d1_rec_present = sum(1 for r in d1_rows if r is not None)
+                                    unrec_diffs, vmode = _verify_count_and_recent_5_days_unrecorded_diffs(
+                                        p_cur=p_cur,
+                                        backend=backend,
+                                        domain=domain,
+                                        table=tname,
+                                        cols=cols,
+                                        pk_cols=pk_cols,
+                                        date_col=date_col,
+                                        pg_total_count=pg_total_cnt,
+                                        d1_total_count=d1_total_cnt,
+                                        pg_recorded_non_archive_count=pg_rec_non_arch,
+                                        pg_archive_total_count=pg_arch_tot,
+                                        d1_recorded_present_count=d1_rec_present,
+                                        d1_archive_total_count=d1_arch_tot,
+                                        d1_unrecorded_arch_present_count=d1_unrec_arch_present,
+                                        recorded_pks=recorded_pks_norm,
+                                        archived_pks=arch_pks,
+                                        d1_recent_dates=d1_recent_dates_by_tbl.get(tname, ()),
+                                    )
+                                    dom_verification_modes[tname] = vmode
+                                    reconciliation_diffs.extend(unrec_diffs)
+                            else:
+                                dom_verification_modes[tname] = "not_run"
                         else:
                             # Fallback when changelog migration was not installed (legacy local test compatibility):
                             if not isinstance(backend, SqliteD1BatchWriter):
@@ -1287,8 +2042,10 @@ def run_pg_to_d1_backfill(
                                 d1_rec = d1_by_pk.get(pk)
                                 if d1_rec is None:
                                     assert_backfill_write_allowed(tname, pg_rec, None)
-                                    planned_statements_by_domain[domain].append(
-                                        build_insert_statement(domain, tname, cols, pk_cols, pg_rec)
+                                    _plan(
+                                        build_insert_statement(domain, tname, cols, pk_cols, pg_rec),
+                                        pk_cols,
+                                        pg_rec,
                                     )
                                     tbl_ins += 1
                                 else:
@@ -1303,8 +2060,10 @@ def run_pg_to_d1_backfill(
                                             changed = True
                                     if changed:
                                         assert_backfill_write_allowed(tname, merged_rec, d1_rec)
-                                        planned_statements_by_domain[domain].append(
-                                            build_update_statement(domain, tname, cols, pk_cols, merged_rec)
+                                        _plan(
+                                            build_update_statement(domain, tname, cols, pk_cols, merged_rec),
+                                            pk_cols,
+                                            merged_rec,
                                         )
                                         tbl_upd += 1
 
@@ -1312,8 +2071,10 @@ def run_pg_to_d1_backfill(
                                 arow = arch_by_pk[pk]
                                 restore_rec = {c: arow.get(c) for c in cols}
                                 assert_backfill_write_allowed(tname, restore_rec, None)
-                                planned_statements_by_domain[domain].append(
-                                    build_insert_statement(domain, tname, cols, pk_cols, restore_rec)
+                                _plan(
+                                    build_insert_statement(domain, tname, cols, pk_cols, restore_rec),
+                                    pk_cols,
+                                    restore_rec,
                                 )
                                 tbl_rest += 1
 
@@ -1356,6 +2117,7 @@ def run_pg_to_d1_backfill(
                     total_preserved_r2_json_cols += dom_preserved_json
                     total_restored_from_r2 += dom_restored_r2
                     total_d1_only_reconciled_keys += dom_d1_only_reconciled
+                    verification_modes_by_domain[domain] = dom_verification_modes
 
                     per_domain_summary[domain] = {
                         "inserted_rows": dom_inserted,
@@ -1381,19 +2143,14 @@ def run_pg_to_d1_backfill(
 
         # Phase B: Execute parameterized batches (<= 100 stmts/batch) in fixed SA #2 domain order
         # with idempotent checkpointing by (domain, table, pk_json)!
+        # The plan above was built from what D1 holds now, so a resumed run only plans what is still missing.
+        # The checkpoint is a progress log; skipping by it would drop keys that changed again since.
         if apply:
             for domain in ordered_domains:
-                stmts = planned_statements_by_domain.get(domain, [])
-                pending_stmts: list[ParameterizedStatement] = []
-                for st in stmts:
-                    ckpt_id = f"{st.domain}:{st.table}:{st.pk_key}:{st.op}"
-                    if ckpt_id in completed_key_set:
-                        total_checkpoint_skipped += 1
-                        continue
-                    pending_stmts.append(st)
-
-                for i in range(0, len(pending_stmts), max_batch_size):
-                    chunk = pending_stmts[i : i + max_batch_size]
+                pending_stmts = order_statements_for_foreign_keys(
+                    logical_by_domain[domain], planned_statements_by_domain.get(domain, [])
+                )
+                for chunk in _chunk_statements(pending_stmts, max_batch_size):
                     res = backend.execute_batch(domain, chunk)
                     total_batches_executed += int(res.get("batches", 0))
                     total_statements_executed += int(res.get("statements", 0))
@@ -1405,6 +2162,22 @@ def run_pg_to_d1_backfill(
                     if isinstance(backend, SqliteD1BatchWriter):
                         backend.commit_all()
                     _save_checkpoint(checkpoint_file, ckpt)
+
+                for (dom, tname), expected in expected_after.items():
+                    if dom != domain:
+                        continue
+                    cols, pk_cols = columns_of[(dom, tname)]
+                    items = list(expected.values())
+                    actual = _fetch_d1_rows(backend, dom, tname, cols, pk_cols, [v for v, _ in items])
+                    bad = sum(
+                        1
+                        for (_, want), got in zip(items, actual)
+                        if (want is None) != (got is None)
+                        or (want is not None and any(not _values_equal(want.get(c), got.get(c)) for c in cols))
+                    )
+                    if bad:
+                        raise ReconciliationMismatchError(f"d1_readback_mismatch:{dom}.{tname}:rows={bad}")
+                    total_verified_after_write += len(items)
 
                 if domain not in ckpt.get("completed_domains", []):
                     ckpt.setdefault("completed_domains", []).append(domain)
@@ -1450,6 +2223,17 @@ def run_pg_to_d1_backfill(
         },
         "reconciliation_diff_count": 0,
         "reconciliation_diffs": [],
+        "rows_verified_after_write": total_verified_after_write,
+        "checkpoint_role": "log_only",
+        "unrecorded_diff_check": (
+            "two_phase_pre_flip"
+            if (verify_unrecorded_diffs and changelog_active and hasattr(backend, "fetch_table_rows_all"))
+            else ("full" if (not changelog_active and isinstance(backend, SqliteD1BatchWriter)) else "not_run")
+        ),
+        "unrecorded_diff_verification_modes": verification_modes_by_domain,
+        "d1_drift_check": (
+            "full" if sqlite_dir is not None and (freeze_receipt or {}).get("baseline_table_digests") else "not_run"
+        ),
         "per_domain": per_domain_summary,
         "elapsed_sec": round(time.monotonic() - t_start, 4),
         "status": "BACKFILL_OK" if apply else "PLAN_OK",
@@ -1457,6 +2241,137 @@ def run_pg_to_d1_backfill(
     common.assert_receipt_clean(receipt)
     if out_path is not None:
         common.atomic_write_json(out_path, receipt)
+    return receipt
+
+
+def run_post_flip_full_table_audit(
+    *,
+    domains: Sequence[str] = ("core", "research", "market", "ops"),
+    t0_utc: str,
+    pg_dsn: str,
+    sqlite_dir: Path | None = None,
+    d1_backend: D1BatchBackend | None = None,
+    allow_formal_pg: bool = False,
+    r2_archive_dir: Path | None = None,
+    rollback_completed_at_utc: str | None = None,
+    now_utc: str | None = None,
+    alert_fn: Callable[[Mapping[str, Any]], None] | None = None,
+    rev: str = "HEAD",
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """SPEC §8.2 #4 (Phase 2 post-flip full-table audit within 24h):
+    Runs full-table compare across non-execution/non-paper domains AFTER KV has flipped back to `d1_only`.
+    NEVER blocks or reverts rollback; sets `alert_required=True` and invokes `alert_fn` on any diff or >24h breach.
+    """
+    if psycopg is None:
+        raise RuntimeError("psycopg is required for post-flip full-table audit")
+    if not allow_formal_pg:
+        pg_loader.assert_safe_test_dsn(pg_dsn)
+
+    t_start = time.monotonic()
+    started_at = common.utc_now_iso()
+    exclusions = ddl_builder.load_exclusions()
+
+    owns_sqlite = False
+    backend: Any
+    if d1_backend is not None:
+        backend = d1_backend
+    else:
+        if sqlite_dir is None:
+            raise ValueError("Either --sqlite-dir or a D1RestBatchWriter backend is required")
+        backend = SqliteD1BatchWriter(sqlite_dir)
+        owns_sqlite = True
+
+    diffs: list[dict[str, Any]] = []
+    verification_modes: dict[str, dict[str, str]] = {}
+    tables_checked = 0
+
+    try:
+        with psycopg.connect(pg_dsn) as p_conn:
+            with p_conn.cursor() as p_cur:
+                for domain in domains:
+                    logical = schema_logical.extract_logical_from_repo(domain, rev=rev)
+                    r2_info = load_post_t0_pg_retention_archives(
+                        p_cur=p_cur,
+                        domain=domain,
+                        t0_utc=t0_utc,
+                        r2_archive_dir=r2_archive_dir,
+                    )
+                    archived_by_table: dict[str, list[dict[str, Any]]] = r2_info["archived_rows_by_table"]
+                    dom_modes: dict[str, str] = {}
+                    for tmeta in logical.get("tables", []):
+                        tname = str(tmeta["name"])
+                        if ddl_builder.is_excluded_table(domain, tname, exclusions):
+                            continue
+                        if common.is_excluded_backfill_table(tname):
+                            continue
+                        cols = [str(c["name"]) for c in tmeta["columns"]]
+                        pk_cols = [str(c["name"]) for c in d1_exporter.pk_columns_of(tmeta)]
+                        if not pk_cols and isinstance(backend, SqliteD1BatchWriter):
+                            pk_cols = common.get_sqlite_pk_columns(backend.conn_for(domain), tname)
+                        if not pk_cols:
+                            pk_cols = list(cols)
+                        arch_pks = {_normalize_pk_tuple(ar, pk_cols) for ar in archived_by_table.get(tname, [])}
+                        tbl_diffs = _verify_full_table_unrecorded_diffs_via_backend(
+                            p_cur=p_cur,
+                            backend=backend,
+                            domain=domain,
+                            table=tname,
+                            cols=cols,
+                            pk_cols=pk_cols,
+                            recorded_pks=set(),
+                            archived_pks=arch_pks,
+                            verification_mode="full_table_post_flip",
+                        )
+                        dom_modes[tname] = "full_table_post_flip"
+                        tables_checked += 1
+                        diffs.extend(tbl_diffs)
+                    verification_modes[domain] = dom_modes
+    finally:
+        if owns_sqlite and isinstance(backend, SqliteD1BatchWriter):
+            backend.close_all()
+
+    finished_at = now_utc or common.utc_now_iso()
+    within_24h = True
+    hours_since_rollback: float | None = None
+    if rollback_completed_at_utc:
+        rb_dt = common.parse_utc_iso(rollback_completed_at_utc)
+        fin_dt = common.parse_utc_iso(finished_at)
+        hours_since_rollback = round((fin_dt - rb_dt).total_seconds() / 3600.0, 4)
+        within_24h = 0.0 <= hours_since_rollback <= POST_FLIP_AUDIT_SLA_HOURS
+
+    alert_required = len(diffs) > 0 or not within_24h
+    if len(diffs) > 0:
+        status = "ALERT_DIFF_FOUND"
+    elif not within_24h:
+        status = "DEADLINE_MISSED"
+    else:
+        status = "PASS"
+
+    receipt: dict[str, Any] = {
+        "schema_version": POST_FLIP_AUDIT_SCHEMA_VERSION,
+        "git_sha": common.git_head_sha(),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "t0_utc": t0_utc,
+        "rollback_completed_at_utc": rollback_completed_at_utc,
+        "hours_since_rollback": hours_since_rollback,
+        "within_24h": within_24h,
+        "domains": list(domains),
+        "tables_checked": tables_checked,
+        "diff_count": len(diffs),
+        "diffs": diffs,
+        "verification_modes": verification_modes,
+        "alert_required": alert_required,
+        "blocks_rollback": False,
+        "elapsed_sec": round(time.monotonic() - t_start, 4),
+        "status": status,
+    }
+    common.assert_receipt_clean(receipt)
+    if out_path is not None:
+        common.atomic_write_json(out_path, receipt)
+    if alert_required and alert_fn is not None:
+        alert_fn(receipt)
     return receipt
 
 
@@ -1477,8 +2392,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--formal-proxy-port", type=int, default=None, help="Local cloud-sql-proxy port for --target prod")
     p.add_argument("--r2-archive-dir", type=Path, default=None)
     p.add_argument("--freeze-receipt", type=Path, default=None, help="T0 freeze receipt for CR #12 D1 drift check")
-    p.add_argument("--checkpoint-file", type=Path, default=None, help="Idempotent batch resume checkpoint JSON (SA #2)")
+    p.add_argument("--checkpoint-file", type=Path, default=None, help="Log-only progress file (SA #2 / SPEC §8.2 #5)")
     p.add_argument("--max-batch-size", type=int, default=common.D1_MAX_BATCH_STATEMENTS)
+    p.add_argument(
+        "--post-flip-audit",
+        action="store_true",
+        help="Run SPEC §8.2 #4 Phase 2 post-flip 24h full-table audit across non-execution/non-paper domains (read-only)",
+    )
+    p.add_argument(
+        "--rollback-completed-at-utc",
+        default=None,
+        help="UTC ISO timestamp of rollback completion for 24h SLA tracking in --post-flip-audit",
+    )
     p.add_argument("--rev", default="HEAD")
     p.add_argument("--out", type=Path, default=None)
     return p
@@ -1488,7 +2413,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     domains = [d.strip() for d in args.domains.split(",") if d.strip()]
     try:
-        common.require_explicit_go(args.target, bool(args.apply), bool(args.go), "p5_pg_to_d1_backfill")
+        if not args.post_flip_audit:
+            common.require_explicit_go(args.target, bool(args.apply), bool(args.go), "p5_pg_to_d1_backfill")
         freeze_receipt = (
             json.loads(args.freeze_receipt.read_text(encoding="utf-8"))
             if args.freeze_receipt is not None
@@ -1508,6 +2434,23 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--pg-dsn or CLOUDSQL_TEST_PG_DSN is required")
             backend = None
             allow_formal = False
+
+        if args.post_flip_audit:
+            audit_domains = [d for d in domains if d not in FULL_PRE_FLIP_DOMAINS] or list(domains)
+            receipt = run_post_flip_full_table_audit(
+                domains=audit_domains,
+                t0_utc=args.t0_utc,
+                pg_dsn=pg_dsn,
+                sqlite_dir=args.sqlite_dir,
+                d1_backend=backend,
+                allow_formal_pg=allow_formal,
+                r2_archive_dir=args.r2_archive_dir,
+                rollback_completed_at_utc=args.rollback_completed_at_utc,
+                rev=args.rev,
+                out_path=args.out,
+            )
+            print(json.dumps(receipt, indent=2, ensure_ascii=False))
+            return 0 if receipt["status"] == "PASS" else 2
 
         receipt = run_pg_to_d1_backfill(
             domains=domains,

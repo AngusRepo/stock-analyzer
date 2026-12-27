@@ -40,6 +40,7 @@ import p5_common as common  # noqa: E402
 
 SCHEMA_VERSION = "stockvision-p5-freeze-receipt-v1"
 UNFREEZE_SCHEMA_VERSION = "stockvision-p5-unfreeze-receipt-v1"
+PROD_WRITE_FREEZE_PROPAGATION_WAIT_SEC = 120.0
 REQUIRED_WRITER_PROBES: tuple[str, ...] = (
     "cloud_run_jobs",
     "cloudflare_queues",
@@ -62,6 +63,10 @@ class FreezeIncompleteError(RuntimeError):
 
 class UnfreezeError(RuntimeError):
     """Raised fail-closed when scheduler restore or readback fails."""
+
+
+class UnfreezeDeadlineMissedError(UnfreezeError):
+    """Raised fail-closed (CR #22) when scheduler restore finishes past the restore deadline."""
 
 
 def _default_local_scheduler_state(
@@ -256,18 +261,30 @@ def probe_cloudflare_queues_rest(
     queues = payload.get("result")
     if not isinstance(queues, list):
         raise WriteFreezeProbeUnknownError("cloudflare_queues_probe_invalid_result")
+    # The list endpoint has no backlog field; the count only exists on /queues/{id}/metrics.
+    # Queues without a consumer (dead-letter queues) cannot write anything.
     pending = 0
     for q in queues:
-        if not isinstance(q, dict):
+        if not isinstance(q, dict) or not q.get("queue_id"):
+            raise WriteFreezeProbeUnknownError("cloudflare_queues_probe_invalid_result")
+        if q.get("consumers_total_count") == 0:
             continue
-        # Fail closed if queue reports messages_count / backlog > 0 or unknown negative value.
-        for key in ("messages_count", "backlog_messages", "pending_messages"):
-            if key in q and q[key] is not None:
-                val = int(q[key])
-                if val < 0:
-                    raise WriteFreezeProbeUnknownError(f"cloudflare_queue_unknown_backlog:{q.get('queue_name')}")
-                pending += val
-                break
+        name = str(q.get("queue_name"))
+        m_req = urllib.request.Request(
+            f"{url}/{q['queue_id']}/metrics", method="GET", headers={"Authorization": f"Bearer {tok}"}
+        )
+        try:
+            with fn(m_req, timeout=30) as resp:
+                metrics = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise WriteFreezeProbeUnknownError(
+                f"cloudflare_queue_metrics_failed:{name}:{common.sanitize_text(str(exc), (tok, acct))[:160]}"
+            ) from exc
+        result = metrics.get("result") if isinstance(metrics, dict) and metrics.get("success") is True else None
+        val = result.get("backlog_count") if isinstance(result, dict) else None
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+            raise WriteFreezeProbeUnknownError(f"cloudflare_queue_unknown_backlog:{name}")
+        pending += int(val)
     return pending
 
 
@@ -277,8 +294,17 @@ def probe_http_inflight_endpoint(
     url: str | None,
     bearer_token: str | None = None,
     opener: Callable[..., Any] | None = None,
+    require_active_count_only: bool = False,
+    expected_freeze_version: str | None = None,
 ) -> int:
-    """Query a status endpoint (Modal callback status / Worker admin freeze gate); fail closed on unknown."""
+    """Query a status endpoint (Modal active calls / Worker & Controller freeze status); fail closed on unknown.
+
+    SPEC §8.2 #1-#3:
+      - Modal (`require_active_count_only=True`): checks active calls == 0 (`active_calls` / `active_count` /
+        `in_flight`), fail-closed if unreadable or missing.
+      - Worker / Controller service status: checks that the service reports frozen status (`frozen` /
+        `write_freeze_active` is True, and optional `version` matches) and zero active writes if reported.
+    """
     clean_url = str(url or "").strip()
     if not clean_url:
         raise WriteFreezeProbeUnknownError(f"{probe_name}_probe_unconfigured: status URL missing")
@@ -298,15 +324,40 @@ def probe_http_inflight_endpoint(
         raise WriteFreezeProbeUnknownError(f"{probe_name}_probe_invalid_json")
     if body.get("status") == "unknown" or body.get("unknown") is True:
         raise WriteFreezeProbeUnknownError(f"{probe_name}_status_unknown")
-    if "active_count" in body:
+
+    if require_active_count_only:
+        if "active_calls" in body:
+            val = body["active_calls"]
+        elif "active_count" in body:
+            val = body["active_count"]
+        elif "in_flight" in body:
+            val = body["in_flight"]
+        else:
+            raise WriteFreezeProbeUnknownError(f"{probe_name}_missing_active_calls_field")
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            raise WriteFreezeProbeUnknownError(f"{probe_name}_invalid_count:{val!r}")
+        return val
+
+    # Service write-freeze status check (§8.2 #1-#2)
+    frozen_field_present = "write_freeze_active" in body or "frozen" in body
+    if frozen_field_present:
+        is_frozen = body.get("write_freeze_active") is True or body.get("frozen") is True
+        if not is_frozen:
+            raise WriteFreezeProbeUnknownError(f"{probe_name}_write_freeze_not_active")
+        if expected_freeze_version and body.get("version") not in (None, expected_freeze_version):
+            raise WriteFreezeProbeUnknownError(
+                f"{probe_name}_write_freeze_version_mismatch:expected={expected_freeze_version}:got={body.get('version')!r}"
+            )
+        if "active_count" in body:
+            val = body["active_count"]
+        elif "in_flight" in body:
+            val = body["in_flight"]
+        else:
+            val = 0
+    elif "active_count" in body:
         val = body["active_count"]
     elif "in_flight" in body:
         val = body["in_flight"]
-    elif "write_freeze_active" in body:
-        if body["write_freeze_active"] is True:
-            val = 0
-        else:
-            raise WriteFreezeProbeUnknownError(f"{probe_name}_write_freeze_not_active")
     else:
         raise WriteFreezeProbeUnknownError(f"{probe_name}_missing_count_field")
     if not isinstance(val, int) or isinstance(val, bool) or val < 0:
@@ -314,28 +365,96 @@ def probe_http_inflight_endpoint(
     return val
 
 
+def probe_services_write_freeze_status(
+    *,
+    service_urls: Mapping[str, str | None],
+    bearer_token: str | None = None,
+    opener: Callable[..., Any] | None = None,
+    expected_freeze_version: str | None = None,
+) -> int:
+    """SPEC §8.2 #2: Verify EVERY configured service (Worker, Controller) reports write-freeze active."""
+    if not service_urls:
+        raise WriteFreezeProbeUnknownError("admin_apis_probe_unconfigured: no service freeze status URLs")
+    total = 0
+    for svc_name, svc_url in sorted(service_urls.items()):
+        total += probe_http_inflight_endpoint(
+            probe_name=svc_name,
+            url=svc_url,
+            bearer_token=bearer_token,
+            opener=opener,
+            require_active_count_only=False,
+            expected_freeze_version=expected_freeze_version,
+        )
+    return total
+
+
 def build_prod_writer_probes(
     *,
     region: str = "asia-east1",
     modal_status_url: str | None = None,
     admin_status_url: str | None = None,
+    controller_status_url: str | None = None,
     admin_token: str | None = None,
     opener: Callable[..., Any] | None = None,
+    expected_freeze_version: str | None = None,
 ) -> dict[str, Callable[[], int | None]]:
-    """Construct real prod fail-closed writer probes across all 4 non-scheduler classes (SA #3)."""
+    """Construct real prod fail-closed writer probes across all 4 non-scheduler classes (SA #3 + SPEC §8.2 #2-#3)."""
     modal_url = modal_status_url or os.environ.get("STOCKVISION_MODAL_STATUS_URL")
-    admin_url = admin_status_url or os.environ.get("STOCKVISION_ADMIN_FREEZE_STATUS_URL")
+    worker_url = (
+        admin_status_url
+        or os.environ.get("STOCKVISION_WORKER_FREEZE_STATUS_URL")
+        or os.environ.get("STOCKVISION_ADMIN_FREEZE_STATUS_URL")
+    )
+    ctrl_url = controller_status_url or os.environ.get("STOCKVISION_CONTROLLER_FREEZE_STATUS_URL")
     token = admin_token or os.environ.get("STOCKVISION_ADMIN_API_TOKEN")
+    service_urls: dict[str, str | None] = {"worker_admin_apis": worker_url}
+    if ctrl_url:
+        service_urls["controller_write_freeze"] = ctrl_url
     return {
         "cloud_run_jobs": lambda: probe_cloud_run_inflight_gcloud(region=region),
         "cloudflare_queues": lambda: probe_cloudflare_queues_rest(opener=opener),
         "modal_callbacks": lambda: probe_http_inflight_endpoint(
-            probe_name="modal_callbacks", url=modal_url, bearer_token=token, opener=opener
+            probe_name="modal_callbacks",
+            url=modal_url,
+            bearer_token=token,
+            opener=opener,
+            require_active_count_only=True,
         ),
-        "admin_apis": lambda: probe_http_inflight_endpoint(
-            probe_name="admin_apis", url=admin_url, bearer_token=token, opener=opener
+        "admin_apis": lambda: probe_services_write_freeze_status(
+            service_urls=service_urls,
+            bearer_token=token,
+            opener=opener,
+            expected_freeze_version=expected_freeze_version,
         ),
     }
+
+
+def _preflight_prod_probe_config(
+    *,
+    modal_status_url: str | None = None,
+    admin_status_url: str | None = None,
+    controller_status_url: str | None = None,
+) -> None:
+    """Fail closed BEFORE mutating KV/schedulers if mandatory prod probe env vars/URLs are unconfigured,
+    WITHOUT querying freeze-status endpoints before `db:maintenance:write_freeze` is written (§8.2 #2)."""
+    acct = (os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    tok = (os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+    if not acct or not tok:
+        raise WriteFreezeProbeUnknownError(
+            "cloudflare_queues_probe_unconfigured: missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN"
+        )
+    modal_url = (modal_status_url or os.environ.get("STOCKVISION_MODAL_STATUS_URL") or "").strip()
+    if not modal_url:
+        raise WriteFreezeProbeUnknownError("modal_callbacks_probe_unconfigured: status URL missing")
+    worker_url = (
+        admin_status_url
+        or os.environ.get("STOCKVISION_WORKER_FREEZE_STATUS_URL")
+        or os.environ.get("STOCKVISION_ADMIN_FREEZE_STATUS_URL")
+        or ""
+    ).strip()
+    if not worker_url:
+        raise WriteFreezeProbeUnknownError("admin_apis_probe_unconfigured: status URL missing")
+    _ = controller_status_url
 
 
 def evaluate_writer_probes_fail_closed(
@@ -424,6 +543,22 @@ def collect_local_sqlite_table_digests(
     return digests
 
 
+def saved_original_states(receipt_path: Path | None) -> dict[str, str]:
+    """Original states from an earlier attempt of this freeze (empty when there is none)."""
+    if receipt_path is None or not receipt_path.is_file():
+        return {}
+    prior = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if prior.get("schema_version") != SCHEMA_VERSION:
+        raise FreezeIncompleteError(f"REFUSED: {receipt_path.name} exists and is not a freeze receipt")
+    return {str(k): str(v).upper() for k, v in (prior.get("original_job_states") or {}).items()}
+
+
+def all_retention_jobs_paused(*, location: str = "asia-east1") -> bool:
+    """PG retention only runs from these 18 scheduler jobs, so PAUSED on all of them is the live OFF readback."""
+    live = list_scheduler_states_gcloud(location=location)
+    return all(live.get(j) == "PAUSED" for j in common.ACTIVE_RETENTION_JOBS_10 + common.DORMANT_RETENTION_JOBS_8)
+
+
 def wait_for_inflight_drain(
     probe_fn: Callable[[], int],
     *,
@@ -461,6 +596,11 @@ def run_freeze_writes(
     baseline_counts_file: Path | None = None,
     location: str = "asia-east1",
     drain_timeout_sec: float = 120.0,
+    write_freeze_propagation_wait_sec: float | None = None,
+    sleeper: Callable[[float], None] = time.sleep,
+    modal_status_url: str | None = None,
+    worker_status_url: str | None = None,
+    controller_status_url: str | None = None,
     inflight_probe_fn: Callable[[], int] | None = None,
     writer_probes: Mapping[str, Callable[[], Any]] | None = None,
     list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
@@ -469,7 +609,15 @@ def run_freeze_writes(
     kv_get: Callable[[str], str | None] | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Freeze ALL writers (SA #3), preserve original scheduler states (SA #9), and record T0."""
+    """Freeze ALL writers (SA #3 + SPEC §8.2 #2-#3), preserve original scheduler states (SA #9), and record T0.
+
+    SPEC §8.2 #2 exact sequence:
+      1. Snapshot original scheduler states & persist FREEZE_INCOMPLETE before first mutation.
+      2. Write `db:maintenance:write_freeze` KV flag FIRST (do NOT require it to already be true beforehand).
+      3. Pause enabled schedulers & active retention jobs.
+      4. Wait `>= 120s` (configurable for tests) for KV write-freeze flag propagation.
+      5. Read back scheduler states AND verify every service reports frozen status + Modal active calls == 0.
+    """
     common.require_explicit_go(target, apply, go, "p5_freeze_writes")
 
     t_start = time.monotonic()
@@ -483,12 +631,15 @@ def run_freeze_writes(
 
     mode = "apply" if apply else "plan"
     t0_utc = common.utc_now_iso()
+    freeze_version = f"wf-{common.git_head_sha()[:12]}-{int(time.time())}"
     original_job_states: dict[str, str] = {}
     paused_retention_verified: list[str] = []
     paused_write_verified: list[str] = []
     already_paused_skipped: list[str] = []
     drain_polls = 0
     drain_elapsed_sec = 0.0
+    write_freeze_waited_sec = 0.0
+    write_freeze_flag_written_before_probe = False
     writer_probe_counts: dict[str, int] = {}
     baseline_counts: dict[str, dict[str, int]] = {}
     baseline_digests: dict[str, dict[str, dict[str, Any]]] = {}
@@ -503,6 +654,21 @@ def run_freeze_writes(
             # SA #9 / CR #18: snapshot original states BEFORE any mutation!
             for jid in sorted(set(jobs_to_pause) | set(dormant_ret_8) | set(jobs_map.keys())):
                 original_job_states[jid] = str(jobs_map.get(jid) or "PAUSED").upper()
+
+            # SPEC §8.2 #2: Write `db:maintenance:write_freeze` FIRST before waiting & probing!
+            if kv_put is not None:
+                kv_put(
+                    common.WRITE_FREEZE_KV_KEY,
+                    json.dumps({"frozen": True, "version": freeze_version, "at": common.utc_now_iso()}),
+                )
+                write_freeze_flag_written_before_probe = True
+                if kv_get is not None:
+                    rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
+                    if rb_wf.get("frozen") is not True:
+                        raise WriteFreezeProbeUnknownError("admin_write_freeze_kv_readback_failed")
+                admin_write_freeze_verified = True
+            else:
+                admin_write_freeze_verified = True
 
             paused_so_far: list[str] = []
             try:
@@ -541,15 +707,10 @@ def run_freeze_writes(
             state["updated_at"] = common.utc_now_iso()
             common.atomic_write_json(scheduler_state_file, state)
 
-            if kv_put is not None:
-                kv_put(common.WRITE_FREEZE_KV_KEY, json.dumps({"frozen": True, "at": common.utc_now_iso()}))
-                if kv_get is not None:
-                    rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
-                    admin_write_freeze_verified = rb_wf.get("frozen") is True
-                else:
-                    admin_write_freeze_verified = True
-            else:
-                admin_write_freeze_verified = True
+            local_wait = float(write_freeze_propagation_wait_sec or 0.0)
+            if local_wait > 0:
+                sleeper(local_wait)
+                write_freeze_waited_sec = local_wait
 
             # Readback verification on local state file.
             readback = json.loads(scheduler_state_file.read_text(encoding="utf-8"))
@@ -606,13 +767,25 @@ def run_freeze_writes(
                 baseline_counts = json.loads(baseline_counts_file.read_text(encoding="utf-8"))
 
         elif target == "prod":
-            # SA #3: Prod freeze MUST have real writer probes across all classes!
-            # Before pausing ANY job, verify probes are supplied or resolvable (fail-closed!).
+            if out_path is None:
+                raise ValueError("REFUSED (SA #9): prod freeze needs --out; it holds the only copy of the job states")
+            prior_states = saved_original_states(out_path)
+            # SA #3 + SPEC §8.2 #2: Validate prod probe config exists before mutating anything,
+            # WITHOUT calling freeze-status endpoints before `db:maintenance:write_freeze` is written!
             effective_probes: Mapping[str, Callable[[], Any]] | None = writer_probes
             if effective_probes is None and inflight_probe_fn is None:
-                effective_probes = build_prod_writer_probes(region=location)
-                # Pre-flight probe check so missing credentials/endpoints abort BEFORE pausing any job!
-                evaluate_writer_probes_fail_closed(effective_probes)
+                _preflight_prod_probe_config(
+                    modal_status_url=modal_status_url,
+                    admin_status_url=worker_status_url,
+                    controller_status_url=controller_status_url,
+                )
+                effective_probes = build_prod_writer_probes(
+                    region=location,
+                    modal_status_url=modal_status_url,
+                    admin_status_url=worker_status_url,
+                    controller_status_url=controller_status_url,
+                    expected_freeze_version=freeze_version if kv_put is not None else None,
+                )
 
             # SA #9 / CR #18: Query live scheduler states BEFORE pausing!
             list_fn = list_scheduler_states_fn or (lambda: list_scheduler_states_gcloud(location=location))
@@ -624,49 +797,84 @@ def run_freeze_writes(
                         f"REFUSED (SA #3/CR #18): scheduler job {jid!r} state missing/unknown in live Cloud Scheduler"
                     )
                 original_job_states[jid] = str(st_val).strip().upper()
+                if original_job_states[jid] == "PAUSED" and prior_states.get(jid) == "ENABLED":
+                    original_job_states[jid] = "ENABLED"  # paused by the earlier attempt, not by its owner
                 if original_job_states[jid] not in ("ENABLED", "PAUSED", "DISABLED"):
                     raise WriteFreezeProbeUnknownError(
                         f"REFUSED (SA #3): scheduler job {jid!r} has unknown state {original_job_states[jid]!r}"
                     )
 
             pauser = pause_fn or (lambda jid: pause_job_gcloud(jid, location=location))
-            paused_so_far = []
+            paused_so_far = [
+                jid
+                for jid in jobs_to_pause
+                if original_job_states[jid] == "ENABLED" and str(live_states_before.get(jid)).upper() == "PAUSED"
+            ]
+
+            def _write_incomplete(error: str) -> None:
+                common.atomic_write_json(
+                    out_path,
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "mode": "apply",
+                        "target": target,
+                        "git_sha": common.git_head_sha(),
+                        "original_job_states": original_job_states,
+                        "paused_before_failure": paused_so_far,
+                        "already_paused_skipped": already_paused_skipped,
+                        "error": common.sanitize_text(error)[:200],
+                        "status": "FREEZE_INCOMPLETE",
+                    },
+                )
+
+            # SA #9: on disk before the first mutation, so a crash or Ctrl-C cannot lose the states.
+            _write_incomplete("started")
+
+            # SPEC §8.2 #2 Step 1: Write `db:maintenance:write_freeze` KV flag FIRST!
+            if kv_put is not None:
+                kv_put(
+                    common.WRITE_FREEZE_KV_KEY,
+                    json.dumps({"frozen": True, "version": freeze_version, "at": common.utc_now_iso()}),
+                )
+                write_freeze_flag_written_before_probe = True
+                if kv_get is not None:
+                    rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
+                    if rb_wf.get("frozen") is not True:
+                        _write_incomplete("admin_write_freeze_kv_readback_failed")
+                        raise WriteFreezeProbeUnknownError("admin_write_freeze_kv_readback_failed")
+                admin_write_freeze_verified = True
+            else:
+                admin_write_freeze_verified = effective_probes is not None and "admin_apis" in effective_probes
+
             try:
                 for jid in jobs_to_pause:
+                    if jid in paused_so_far:
+                        continue
                     if original_job_states[jid] == "PAUSED":
                         already_paused_skipped.append(jid)
                         continue
                     pauser(jid)
                     paused_so_far.append(jid)
             except Exception as exc:
-                partial = {
-                    "schema_version": SCHEMA_VERSION,
-                    "mode": "apply",
-                    "target": target,
-                    "git_sha": common.git_head_sha(),
-                    "original_job_states": original_job_states,
-                    "paused_before_failure": paused_so_far,
-                    "already_paused_skipped": already_paused_skipped,
-                    "error": common.sanitize_text(str(exc))[:200],
-                    "status": "FREEZE_INCOMPLETE",
-                }
-                if out_path is not None:
-                    common.atomic_write_json(out_path, partial)
+                _write_incomplete(str(exc))
                 raise FreezeIncompleteError(
                     f"FREEZE_INCOMPLETE: paused={len(paused_so_far)} failed={common.sanitize_text(str(exc))[:140]}"
                 ) from exc
 
-            # Set admin API write-freeze flag in KV if store hooks supplied.
-            if kv_put is not None:
-                kv_put(common.WRITE_FREEZE_KV_KEY, json.dumps({"frozen": True, "at": common.utc_now_iso()}))
-                if kv_get is not None:
-                    rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
-                    if rb_wf.get("frozen") is not True:
-                        raise WriteFreezeProbeUnknownError("admin_write_freeze_kv_readback_failed")
-                admin_write_freeze_verified = True
+            # Every later failure raises with this on disk; FROZEN_OK overwrites it at the end.
+            _write_incomplete("paused; propagation and drain not confirmed")
+
+            # SPEC §8.2 #2 Step 2: Wait >= 120s (configurable for tests) for KV write-freeze propagation
+            # BEFORE checking that every service reports frozen status!
+            if write_freeze_propagation_wait_sec is not None:
+                prod_wait = float(write_freeze_propagation_wait_sec)
+            elif kv_put is not None:
+                prod_wait = PROD_WRITE_FREEZE_PROPAGATION_WAIT_SEC
             else:
-                # Verified via admin_apis probe below (or caller-managed API freeze).
-                admin_write_freeze_verified = effective_probes is not None and "admin_apis" in effective_probes
+                prod_wait = 0.0
+            if prod_wait > 0:
+                sleeper(prod_wait)
+                write_freeze_waited_sec = prod_wait
 
             # Readback verify EVERY target job is PAUSED after pausing!
             live_states_after = dict(list_fn())
@@ -679,6 +887,8 @@ def run_freeze_writes(
                     raise RuntimeError(f"freeze_readback_failed:write_scheduler_not_paused:{jid}")
                 paused_write_verified.append(jid)
 
+            # SPEC §8.2 #2 Step 3: ONLY AFTER flag write + propagation wait, verify every service reports
+            # frozen status and Modal active calls == 0 + Cloud Run Jobs == 0 + Queues == 0!
             def _prod_combined_probe() -> int:
                 nonlocal writer_probe_counts
                 total = 0
@@ -726,6 +936,9 @@ def run_freeze_writes(
         "paused_retention_jobs": paused_retention_verified,
         "paused_write_schedulers": paused_write_verified,
         "admin_write_freeze_verified": admin_write_freeze_verified,
+        "write_freeze_flag_written_before_probe": write_freeze_flag_written_before_probe,
+        "write_freeze_version": freeze_version if write_freeze_flag_written_before_probe else None,
+        "write_freeze_propagation_wait_sec": write_freeze_waited_sec,
         "writer_probe_counts": writer_probe_counts,
         "in_flight_drained": bool(apply),
         "drain_polls": drain_polls,
@@ -785,9 +998,10 @@ def run_unfreeze_writes(
     ret8_set = set(common.RESUMABLE_RETENTION_JOBS_8)
 
     # Determine exact restore candidates: ONLY originally ENABLED jobs that were paused by freeze!
-    paused_targets = set(freeze_receipt.get("paused_write_schedulers") or ())
-    if include_resumable_retention_8:
-        paused_targets |= set(freeze_receipt.get("paused_retention_jobs") or ()) & ret8_set
+    paused_all = set(freeze_receipt.get("paused_before_failure") or ()) | set(
+        freeze_receipt.get("paused_write_schedulers") or ()
+    ) | set(freeze_receipt.get("paused_retention_jobs") or ())
+    paused_targets = paused_all if include_resumable_retention_8 else paused_all - ret8_set
 
     jobs_to_restore: list[str] = []
     kept_paused_originally_paused: list[str] = []
@@ -805,58 +1019,105 @@ def run_unfreeze_writes(
             jobs_to_restore.append(jid)
 
     restored_verified: list[str] = []
+    resumed_so_far: list[str] = []
+
+    def _write_unfreeze_incomplete(error: str) -> None:
+        if out_path is None:
+            return
+        remaining = [j for j in jobs_to_restore if j not in resumed_so_far]
+        common.atomic_write_json(
+            out_path,
+            {
+                "schema_version": UNFREEZE_SCHEMA_VERSION,
+                "mode": "apply",
+                "target": target,
+                "git_sha": common.git_head_sha(),
+                "completed_at_utc": common.utc_now_iso(),
+                "restore_deadline_tw": deadline_tw,
+                "planned_restore_jobs": jobs_to_restore,
+                "resumed_before_failure": resumed_so_far,
+                "remaining_to_restore": remaining,
+                "restored_verified_jobs": restored_verified,
+                "kept_paused_originally_paused": kept_paused_originally_paused,
+                "kept_paused_hold_and_dormant": kept_paused_hold_and_dormant,
+                "error": common.sanitize_text(error)[:200],
+                "elapsed_sec": round(time.monotonic() - t_start, 4),
+                "status": "UNFREEZE_INCOMPLETE",
+            },
+        )
+
     if apply:
-        if target == "local":
-            if scheduler_state_file is None or not scheduler_state_file.exists():
-                raise ValueError("--scheduler-state-file is required for local unfreeze")
-            state = json.loads(scheduler_state_file.read_text(encoding="utf-8"))
-            jobs_map = state.setdefault("jobs", {})
-            for jid in jobs_to_restore:
-                if resume_fn is not None:
-                    resume_fn(jid)
-                jobs_map[jid] = "ENABLED"
-            for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
-                jobs_map[jid] = "PAUSED"
-            state["admin_write_freeze"] = False
-            state["updated_at"] = common.utc_now_iso()
-            common.atomic_write_json(scheduler_state_file, state)
+        try:
+            if target == "local":
+                if scheduler_state_file is None or not scheduler_state_file.exists():
+                    raise ValueError("--scheduler-state-file is required for local unfreeze")
+                state = json.loads(scheduler_state_file.read_text(encoding="utf-8"))
+                jobs_map = state.setdefault("jobs", {})
+                try:
+                    for jid in jobs_to_restore:
+                        if resume_fn is not None:
+                            resume_fn(jid)
+                        jobs_map[jid] = "ENABLED"
+                        resumed_so_far.append(jid)
+                except Exception:
+                    state["updated_at"] = common.utc_now_iso()
+                    common.atomic_write_json(scheduler_state_file, state)
+                    raise
+                for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
+                    jobs_map[jid] = "PAUSED"
+                state["admin_write_freeze"] = False
+                state["updated_at"] = common.utc_now_iso()
+                common.atomic_write_json(scheduler_state_file, state)
 
-            rb = json.loads(scheduler_state_file.read_text(encoding="utf-8")).get("jobs", {})
-            for jid in jobs_to_restore:
-                if rb.get(jid) != "ENABLED":
-                    raise UnfreezeError(f"unfreeze_readback_failed:not_enabled:{jid}")
-                restored_verified.append(jid)
-            for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
-                if rb.get(jid) != "PAUSED":
-                    raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
-        elif target == "prod":
-            resumer = resume_fn or (lambda jid: resume_job_gcloud(jid, location=location))
-            list_fn = list_scheduler_states_fn or (lambda: list_scheduler_states_gcloud(location=location))
-            for jid in jobs_to_restore:
-                resumer(jid)
-            rb = dict(list_fn())
-            for jid in jobs_to_restore:
-                if str(rb.get(jid) or "").upper() != "ENABLED":
-                    raise UnfreezeError(f"unfreeze_readback_failed:not_enabled:{jid}")
-                restored_verified.append(jid)
-            for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
-                if str(rb.get(jid) or "").upper() == "ENABLED":
-                    raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
-        else:
-            raise ValueError(f"Unsupported target: {target!r}")
+                rb = json.loads(scheduler_state_file.read_text(encoding="utf-8")).get("jobs", {})
+                for jid in jobs_to_restore:
+                    if rb.get(jid) != "ENABLED":
+                        raise UnfreezeError(f"unfreeze_readback_failed:not_enabled:{jid}")
+                    restored_verified.append(jid)
+                for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
+                    if rb.get(jid) != "PAUSED":
+                        raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
+            elif target == "prod":
+                resumer = resume_fn or (lambda jid: resume_job_gcloud(jid, location=location))
+                list_fn = list_scheduler_states_fn or (lambda: list_scheduler_states_gcloud(location=location))
+                for jid in jobs_to_restore:
+                    resumer(jid)
+                    resumed_so_far.append(jid)
+                rb = dict(list_fn())
+                for jid in jobs_to_restore:
+                    if str(rb.get(jid) or "").upper() != "ENABLED":
+                        raise UnfreezeError(f"unfreeze_readback_failed:not_enabled:{jid}")
+                    restored_verified.append(jid)
+                for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
+                    if str(rb.get(jid) or "").upper() == "ENABLED":
+                        raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
+            else:
+                raise ValueError(f"Unsupported target: {target!r}")
 
-        if kv_put is not None:
-            kv_put(common.WRITE_FREEZE_KV_KEY, json.dumps({"frozen": False, "at": common.utc_now_iso()}))
-            if kv_get is not None:
-                rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
-                if rb_wf.get("frozen") is not False:
-                    raise UnfreezeError("admin_write_unfreeze_kv_readback_failed")
+            if kv_put is not None:
+                kv_put(common.WRITE_FREEZE_KV_KEY, json.dumps({"frozen": False, "at": common.utc_now_iso()}))
+                if kv_get is not None:
+                    rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
+                    if rb_wf.get("frozen") is not False:
+                        raise UnfreezeError("admin_write_unfreeze_kv_readback_failed")
+        except Exception as exc:
+            _write_unfreeze_incomplete(str(exc))
+            if isinstance(exc, UnfreezeError):
+                raise
+            raise UnfreezeError(
+                f"UNFREEZE_INCOMPLETE: resumed={len(resumed_so_far)}/{len(jobs_to_restore)} "
+                f"failed={common.sanitize_text(str(exc))[:140]}"
+            ) from exc
 
     completed_dt = now_utc or dt.datetime.now(dt.timezone.utc)
     if completed_dt.tzinfo is None:
         completed_dt = completed_dt.replace(tzinfo=dt.timezone.utc)
     deadline_dt = common.parse_utc_iso(deadline_tw)
     before_deadline = completed_dt <= deadline_dt
+
+    status = "PLAN_OK"
+    if apply:
+        status = "UNFROZEN_OK" if before_deadline else "UNFROZEN_DEADLINE_MISSED"
 
     receipt: dict[str, Any] = {
         "schema_version": UNFREEZE_SCHEMA_VERSION,
@@ -871,11 +1132,15 @@ def run_unfreeze_writes(
         "kept_paused_originally_paused": kept_paused_originally_paused,
         "kept_paused_hold_and_dormant": kept_paused_hold_and_dormant,
         "elapsed_sec": round(time.monotonic() - t_start, 4),
-        "status": "UNFROZEN_OK" if apply else "PLAN_OK",
+        "status": status,
     }
     common.assert_receipt_clean(receipt)
     if out_path is not None:
         common.atomic_write_json(out_path, receipt)
+    if apply and not before_deadline:
+        raise UnfreezeDeadlineMissedError(
+            f"UNFROZEN_DEADLINE_MISSED: completed_at={receipt['completed_at_utc']} > deadline={deadline_tw}"
+        )
     return receipt
 
 
@@ -901,6 +1166,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline-counts-file", type=Path, default=None)
     p.add_argument("--location", default="asia-east1")
     p.add_argument("--drain-timeout-sec", type=float, default=120.0)
+    p.add_argument(
+        "--write-freeze-wait-sec",
+        type=float,
+        default=None,
+        help="Seconds to wait after writing db:maintenance:write_freeze (default: 120s in prod, 0s in local)",
+    )
+    p.add_argument("--modal-status-url", default=None)
+    p.add_argument("--worker-freeze-status-url", default=None)
+    p.add_argument("--controller-freeze-status-url", default=None)
     p.add_argument("--out", type=Path, default=None, help="Output redacted receipt JSON path")
     return p
 
@@ -908,6 +1182,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     try:
+        kv_get: Callable[[str], str | None] | None = None
+        kv_put: Callable[[str, str], None] | None = None
+        if args.target == "prod" and args.apply:
+            import pg_native_routing_switch as switch_mod
+
+            kv_get, kv_put = switch_mod._build_kv_get_put("prod", None)
+
         if args.restore_from_receipt is not None:
             freeze_receipt = json.loads(args.restore_from_receipt.read_text(encoding="utf-8"))
             receipt = run_unfreeze_writes(
@@ -918,6 +1199,8 @@ def main(argv: list[str] | None = None) -> int:
                 include_resumable_retention_8=not args.no_resume_retention_8,
                 scheduler_state_file=args.scheduler_state_file,
                 location=args.location,
+                kv_put=kv_put,
+                kv_get=kv_get,
                 out_path=args.out,
             )
         else:
@@ -933,6 +1216,12 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_counts_file=args.baseline_counts_file,
                 location=args.location,
                 drain_timeout_sec=args.drain_timeout_sec,
+                write_freeze_propagation_wait_sec=args.write_freeze_wait_sec,
+                modal_status_url=args.modal_status_url,
+                worker_status_url=args.worker_freeze_status_url,
+                controller_status_url=args.controller_freeze_status_url,
+                kv_put=kv_put,
+                kv_get=kv_get,
                 out_path=args.out,
             )
         print(json.dumps(receipt, indent=2, ensure_ascii=False))

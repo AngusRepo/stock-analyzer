@@ -2377,6 +2377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 state_path=Path(args.state_path),
                 config_path=Path(args.config_file) if args.config_file is not None else None,
                 gh_bin=gh_bin_raw,
+                board_repo=board_repo,
                 colab_bin=colab_bin_raw,
                 boot_backend=boot_backend_val,
                 gpu_type=gpu_type_val,

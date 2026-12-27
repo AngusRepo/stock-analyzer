@@ -806,6 +806,7 @@ class C3AdapterConfig:
     config_path: Path | None = None
     python_bin: str = sys.executable
     gh_bin: str = "gh"
+    board_repo: str = "AngusRepo/stockvision-board"
     colab_bin: str = "colab"
     worker_module: str = "scripts.r33_colab.poller.c3_worker"
     worker_stale_timeout_seconds: float = DEFAULT_WORKER_STALE_TIMEOUT_SECONDS
@@ -1396,6 +1397,31 @@ class DetachedC3RunnerAdapter:
                 close_fds=True,
             )
 
+    def _resolve_card_issue_number(self, run_key: str) -> int | None:
+        """Read non-secret confirmation card issue_number from poller state_path or extra_runner_config."""
+        extra_num = self._config.extra_runner_config.get("public_api_watchdog_card_issue_number")
+        if extra_num is not None:
+            try:
+                val = int(extra_num)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        state_path = self._config.state_path
+        if state_path is not None and Path(state_path).is_file():
+            try:
+                doc = json.loads(Path(state_path).read_text(encoding="utf-8"))
+                runs = doc.get("runs") if isinstance(doc, Mapping) else None
+                rec = runs.get(run_key) if isinstance(runs, Mapping) else None
+                raw_issue = rec.get("issue_number") if isinstance(rec, Mapping) else None
+                if raw_issue is not None:
+                    val = int(raw_issue)
+                    if val > 0:
+                        return val
+            except Exception:
+                pass
+        return None
+
     def _build_job_spec(
         self,
         *,
@@ -1468,6 +1494,9 @@ class DetachedC3RunnerAdapter:
                 if self._config.secrets_config_path is not None
                 else None
             ),
+            "board_repo": str(self._config.board_repo or "").strip() or None,
+            "gh_bin": str(self._config.gh_bin or "gh").strip() or "gh",
+            "card_issue_number": self._resolve_card_issue_number(request.run_key),
             "colab_bin": self._resolved_colab_bin(),
             "worker_heartbeat_interval_seconds": float(self._config.worker_heartbeat_interval_seconds),
             "c3_grant": c3_grant,
@@ -1588,6 +1617,21 @@ class DetachedC3RunnerAdapter:
                 str(self._config.secrets_config_path)
                 if self._config.secrets_config_path is not None
                 else prior_spec.get("secrets_config_path")
+            ),
+            "board_repo": (
+                str(self._config.board_repo or "").strip()
+                or prior_spec.get("board_repo")
+                or None
+            ),
+            "gh_bin": (
+                str(self._config.gh_bin or "").strip()
+                or prior_spec.get("gh_bin")
+                or "gh"
+            ),
+            "card_issue_number": (
+                self._resolve_card_issue_number(request.run_key)
+                if self._resolve_card_issue_number(request.run_key) is not None
+                else prior_spec.get("card_issue_number")
             ),
             "colab_bin": self._resolved_colab_bin(),
             "worker_heartbeat_interval_seconds": float(self._config.worker_heartbeat_interval_seconds),

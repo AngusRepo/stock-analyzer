@@ -1214,6 +1214,10 @@ class RunnerConfig:
     public_api_watchdog_launchd: bool | None = None
     public_api_watchdog_launchd_dir: Path | None = None
     public_api_watchdog_require_launchagent_ready: bool | None = None
+    public_api_watchdog_card_issue_number: int | None = None
+    public_api_watchdog_board_repo: str | None = None
+    public_api_watchdog_gh_bin: str | None = None
+    public_api_watchdog_secrets_config_path: Path | None = None
     public_api_boot_settle_window_s: float = DEFAULT_PUBLIC_API_BOOT_SETTLE_WINDOW_S
     public_api_boot_settle_interval_s: float = DEFAULT_PUBLIC_API_BOOT_SETTLE_INTERVAL_S
     public_api_preflight_usage_retries: int = DEFAULT_PUBLIC_API_PREFLIGHT_USAGE_RETRIES
@@ -6089,6 +6093,10 @@ class R33ColabRunner:
             boot_attempts_ledger=boot_ledger_path,
             card_id=boot_card_label,
             accelerator=ALLOWED_GPU_TYPE,
+            notification_card_issue_number=self.config.public_api_watchdog_card_issue_number,
+            notification_board_repo=self.config.public_api_watchdog_board_repo,
+            notification_gh_bin=self.config.public_api_watchdog_gh_bin,
+            notification_secrets_config_path=self.config.public_api_watchdog_secrets_config_path,
         )
         self._public_api_watchdog_state_path = watchdog_state_path
         self._public_api_boot_requested_mono = boot_requested_mono

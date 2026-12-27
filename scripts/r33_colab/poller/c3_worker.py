@@ -558,6 +558,17 @@ def execute_job_spec(
             candidate_cfg["public_api_max_runtime_s"] = max_runtime_s
         if spec.get("public_api_session_cu_cap") is not None and "public_api_session_cu_cap" not in extra_cfg:
             candidate_cfg["public_api_session_cu_cap"] = float(spec["public_api_session_cu_cap"])
+        if spec.get("card_issue_number") is not None and "public_api_watchdog_card_issue_number" not in extra_cfg:
+            try:
+                candidate_cfg["public_api_watchdog_card_issue_number"] = int(spec["card_issue_number"])
+            except (TypeError, ValueError):
+                pass
+        if spec.get("board_repo") and "public_api_watchdog_board_repo" not in extra_cfg:
+            candidate_cfg["public_api_watchdog_board_repo"] = str(spec["board_repo"]).strip()
+        if spec.get("gh_bin") and "public_api_watchdog_gh_bin" not in extra_cfg:
+            candidate_cfg["public_api_watchdog_gh_bin"] = str(spec["gh_bin"]).strip()
+        if secrets_config_raw and "public_api_watchdog_secrets_config_path" not in extra_cfg:
+            candidate_cfg["public_api_watchdog_secrets_config_path"] = Path(str(secrets_config_raw))
         gpu_wait_interval_s = float(spec.get("gpu_wait_poll_interval_s") or DEFAULT_GPU_WAIT_POLL_INTERVAL_S)
         gpu_wait_max_attempts = max(1, int(spec.get("gpu_wait_max_attempts") or DEFAULT_GPU_WAIT_MAX_ATTEMPTS))
         if "l4_wait_poll_interval_s" not in extra_cfg:

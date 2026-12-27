@@ -867,11 +867,11 @@ def test_legacy_cli_mode_behavior_unchanged_and_shared_boot_modules_untouched(tm
     # Pin canonical `#942` r2.1 shared boot module SHA-256s (0 bytes drift allowed in Part 1).
     runner_dir = Path(__file__).resolve().parents[1]
     # `boot_ledger.py` & `public_api.py` stay byte-exact with `#942` r2.1;
-    # `public_api_watchdog.py` includes Card #992 §5's 4-line 30h ceiling bump.
+    # `public_api_watchdog.py` includes Card #992 §5 (30h ceiling) + CR r1 Mandatory #8.
     expected_sha256 = {
         "boot_ledger.py": "ee1ae3ef151330a2ae36e24141330047b13bc36f60c2a2a840a72d47a5e12122",
         "public_api.py": "0ab47e7cbba4453c5588f6de49294a4b50f6c26a4a4edc4a3dd423fe9c17ae34",
-        "public_api_watchdog.py": "6bf7dd32c9121b28279021e508341c0bde68c9a54ed644809b5b5e1635f4304d",
+        "public_api_watchdog.py": "d39f3f61f497cb6867b50b3e13df5692f193e0a87adbb49cb2cb02e3cd4c59ee",
     }
     for fname, want in expected_sha256.items():
         got = hashlib.sha256((runner_dir / fname).read_bytes()).hexdigest()

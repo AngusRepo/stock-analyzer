@@ -545,6 +545,19 @@ sudo grep -iE "quota_project|oauth_token|ya29\.|colab\.dev" \
   /Users/r33poller/.config/stockvision/r33_colab_poller.json \
   /Library/LaunchDaemons/com.stockvision.r33-colab-poller.plist \
   && echo "LEAK_FOUND_ABORT" || echo "ZERO_SECRET_IN_CONFIG_AND_PLIST_OK"
+
+# 4. [angus 管理員] 看守程序 LaunchAgent 乾測（只載入看守、不開 Colab、0 CU，可重複執行且測完自動 bootout 卸載）
+#    - r33poller 在 LaunchDaemon 環境下沒有桌面 GUI session，看守載入會先試 gui/<uid>、失敗自動改試 user/<uid>；
+#      若兩者皆失敗，正式執行時會拒絕開機並發告警。
+#    - 看守強制關機後的通知改走「確認卡留言 + Discord」（主要通道），macOS 桌面通知僅為 best-effort 附加。
+sudo -u r33poller env HOME=/Users/r33poller \
+  PATH="/Users/r33poller/.local/bin:/usr/bin:/bin" \
+  PYTHONPATH=/Users/r33poller/stockvision-poller-wt \
+  /Users/r33poller/.venv-r33-poller/bin/python \
+  -m scripts.r33_colab.runner.public_api_watchdog --dry-load-test
+echo "watchdog_dry_load_exit=$?"
+# 預期：watchdog_dry_load_exit=0，輸出含 {"domain": "gui/<uid>" 或 "user/<uid>", "ok": true, "unloaded": true, "zero_cu": true}
+# 驗證可重跑：再執行一次上述指令仍應 exit=0 且不殘留 com.stockvision.r33-colab-watchdog.dry-load-test
 ```
 
 ---

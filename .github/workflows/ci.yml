@@ -34,7 +34,7 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: sv_test_ci
-          POSTGRES_INITDB_ARGS: --locale=C
+          POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
         ports:
           - 5432:5432
         options: >-
@@ -179,7 +179,7 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: sv_test_ci
-          POSTGRES_INITDB_ARGS: --locale=C
+          POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
         ports:
           - 5432:5432
         options: >-

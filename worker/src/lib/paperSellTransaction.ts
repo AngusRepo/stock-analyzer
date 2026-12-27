@@ -12,10 +12,14 @@ import {
 } from './pgDomainTransaction'
 
 export const SELL_RETRY_QUOTE_MAX_AGE_MS = 5_000
+/** The refresh runs while the account lock is held; the broker chain alone can take 33s, past the 13:25 close. */
+export const SELL_RETRY_QUOTE_REFRESH_TIMEOUT_MS = 2_000
 
 export interface PaperSellRefreshedPayload {
   readonly statements: D1PreparedStatement[]
   readonly proceeds: number
+  /** Called only when these statements are the ones being sold (never for a refresh that timed out). */
+  readonly apply?: () => void
 }
 
 export interface PaperSellQuoteRefreshEvent {
@@ -39,9 +43,9 @@ export interface PaperSellBatchOptions {
   /** Max quote age (ms) on retry before re-fetching quote once (default 5_000ms, SPEC §4.1 #2). */
   readonly quoteMaxAgeMs?: number
   /**
-   * SPEC §4.1 #2: Invoked ONCE after acquiring the PG lock and re-reading holdings when retrying
-   * with a quote older than `quoteMaxAgeMs` (5s). Returns rebuilt `{ statements, proceeds }`, or
-   * `null`/throws to fall back to the original quote and still sell (NEVER skips selling!).
+   * SPEC §4.1 #2: Invoked after acquiring the PG lock and re-reading holdings when retrying with a
+   * quote older than `quoteMaxAgeMs` (5s). Returns rebuilt `{ statements, proceeds }`; `null`, a throw
+   * or 2s without an answer keep the last usable quote and still sell (NEVER skips selling!).
    */
   readonly refreshSellOnRetry?: () => Promise<PaperSellRefreshedPayload | null>
   /** Optional observer for quote refresh outcome (telemetry/tests). */
@@ -62,6 +66,18 @@ export async function assertPgPositionUnchanged(env: Bindings, symbol: string, e
   if (Number(row?.shares ?? 0) !== Number(expectedShares)) throw new Error(PAPER_POSITION_CHANGED_ERROR)
 }
 
+async function withinRefreshTimeout<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('sell_quote_refresh_timeout')), SELL_RETRY_QUOTE_REFRESH_TIMEOUT_MS)
+  })
+  try {
+    return await Promise.race([work, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** The native position mutation, order and T+2 receivable are one atomic transaction.
  * The supplied statements must end in the corresponding paper_orders INSERT.
  * Card #957 Conditions 1 & 2 + SPEC §4.1 #2: in PG mode acquires `paper.l4_portfolio_head_v1 FOR UPDATE`
@@ -79,29 +95,29 @@ export async function executePaperSellBatch(env: Bindings, statements: D1Prepare
   const settlementDate=await getSettlementDate(day,env.KV)
   if(notAfterMs!=null && (!Number.isFinite(notAfterMs) || paperExecutionNow()>=notAfterMs))
     throw new Error('paper_sell_submission_window_expired')
-  let txAttempt = 0
+  // A lock timeout happens before the transaction body runs, so the body cannot count its own retries.
+  let isRetry = Boolean(options?.isRetryPass)
+  let activeStatements = statements
+  let activeProceeds = proceeds
+  let quoteFetchedAtMs = options?.quoteFetchedAtMs
   return withDomainTransaction(
     env,
     'paper',
     [paperAccountHeadLock(accountId)],
     async () => {
-      const attemptIdx = txAttempt++
       const db=paperDomainDatabase(env)
       // Step 1 (SPEC §4.1 #2): ALWAYS re-read holdings FIRST under the lock before any quote refresh.
       await assertPgPositionUnchanged(env,symbol,options?.expectedShares)
-      let activeStatements = statements
-      let activeProceeds = proceeds
       // Step 2 (SPEC §4.1 #2): On retry, if held quote is older than 5s, re-fetch once;
-      // on ANY refresh error/empty result, fall back to original quote and still sell.
-      const isRetry = Boolean(options?.isRetryPass) || attemptIdx > 0
+      // on ANY refresh error/empty result, fall back to the last usable quote and still sell.
       if (isRetry && options?.refreshSellOnRetry) {
         const maxAgeMs = Math.max(0, Number(options.quoteMaxAgeMs ?? SELL_RETRY_QUOTE_MAX_AGE_MS))
-        const quoteAgeMs = options.quoteFetchedAtMs != null
-          ? Math.max(0, paperExecutionNow() - options.quoteFetchedAtMs)
+        const quoteAgeMs = quoteFetchedAtMs != null
+          ? Math.max(0, paperExecutionNow() - quoteFetchedAtMs)
           : Infinity
         if (quoteAgeMs > maxAgeMs) {
           try {
-            const refreshed = await options.refreshSellOnRetry()
+            const refreshed = await withinRefreshTimeout(options.refreshSellOnRetry())
             if (
               refreshed &&
               Array.isArray(refreshed.statements) &&
@@ -111,6 +127,8 @@ export async function executePaperSellBatch(env: Bindings, statements: D1Prepare
             ) {
               activeStatements = refreshed.statements
               activeProceeds = refreshed.proceeds
+              quoteFetchedAtMs = paperExecutionNow()
+              refreshed.apply?.()
               options.onQuoteRefresh?.({ refreshed: true, quoteAgeMs })
             } else {
               console.warn(`[PaperSell/W3] quote refresh returned empty/unfillable for ${symbol} (age=${quoteAgeMs}ms); falling back to original quote`)
@@ -141,7 +159,10 @@ export async function executePaperSellBatch(env: Bindings, statements: D1Prepare
       maxRetries: options?.maxRetries ?? DEFAULT_SELL_LOCK_MAX_RETRIES,
       retryDelayMs: options?.retryDelayMs,
       lockTimeoutMs: options?.lockTimeoutMs,
-      onRetry: options?.onRetry,
+      onRetry: async (attempt, error) => {
+        isRetry = true
+        await options?.onRetry?.(attempt, error)
+      },
       sleep: options?.sleep,
     },
   )

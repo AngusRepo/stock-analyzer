@@ -693,18 +693,32 @@ const SELL_FAILURE_ALERT_DEDUP_TTL_SECONDS = 86_400
  * deduplicated to once per `(accountId, tradeDate, symbol)` per trading day, and
  * ALWAYS awaited so the alert is delivered before the job throws/completes.
  */
-async function sendSellFailureDiscordAlertOnce(
+export async function sendSellFailureDiscordAlertOnce(
   env: Bindings,
   tradeDate: string,
   symbol: string,
   message: string,
 ): Promise<boolean> {
   const dedupKey = `${SELL_FAILURE_ALERT_DEDUP_PREFIX}${paperAccountId()}:${tradeDate}:${symbol}`
-  const alreadySent = await env.KV?.get(dedupKey).catch(() => null)
-  if (alreadySent) return false
-  await sendDiscordNotification((env as any).DISCORD_WEBHOOK_URL, message).catch(() => {})
-  await env.KV?.put(dedupKey, '1', { expirationTtl: SELL_FAILURE_ALERT_DEDUP_TTL_SECONDS }).catch(() => {})
+  try {
+    if (await env.KV.get(dedupKey)) return false
+  } catch { /* unreadable dedup state must not hide the alert */ }
+  // Only a delivered alert uses up the day's one message; a Discord error is tried again on the next failure.
+  const delivered = await sendDiscordNotification((env as any).DISCORD_WEBHOOK_URL, message).catch(() => false)
+  if (!delivered) return false
+  try {
+    await env.KV.put(dedupKey, '1', { expirationTtl: SELL_FAILURE_ALERT_DEDUP_TTL_SECONDS })
+  } catch { /* worst case: one more alert */ }
   return true
+}
+
+/** A refreshed book is used only when it fills every share the order was built for; otherwise keep the held quote. */
+export function completeExitRefillOrNull(
+  fill: Pick<ReturnType<typeof resolvePositionExitSellFill>, 'fillable' | 'filledShares' | 'price' | 'limitPrice'>,
+  shares: number,
+): { price: number; limitPrice: number } | null {
+  if (!fill.fillable || fill.price == null || fill.limitPrice == null) return null
+  return Number(fill.filledShares) >= shares ? { price: fill.price, limitPrice: fill.limitPrice } : null
 }
 
 /** SPEC §4.1 #2: Re-fetch a single symbol's quote once on sell retry (returns null on failure). */
@@ -750,8 +764,10 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
     : { halted: new Map<string, HaltedHoldingRecord>(), confirmedHaltMeta: new Map() }
   const atrMap = await batchGetAtrByDomain(env, symbols)
   const failedSymbols: string[] = []
+  const failureAlerts: Promise<boolean>[] = []
   const pass2RetryPositions: any[] = []
   const runDayTradeCloseForPosition = async (pos: any, pass: 1 | 2): Promise<void> => {
+    let sold = false
     try {
     const haltedRecord = haltedDayTradeRes.halted.get(pos.symbol) ?? haltedDayTradeRes.confirmedHaltMeta.get(pos.symbol)
     if (haltedRecord) {
@@ -914,11 +930,15 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
         if (!freshQuote) return null
         const refreshedCalc = computeDayTradeSell(freshQuote)
         if (!refreshedCalc.fillable) return null
-        activeCalc = refreshedCalc
-        return { statements: buildDayTradeStatements(refreshedCalc), proceeds: refreshedCalc.proceeds }
+        return {
+          statements: buildDayTradeStatements(refreshedCalc),
+          proceeds: refreshedCalc.proceeds,
+          apply: () => { activeCalc = refreshedCalc },
+        }
       },
     })
 
+    sold = true
     await recordPaperExecutionEvent(env, {
       tradeDate: today,
       symbol: pos.symbol,
@@ -943,15 +963,15 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
       const msg = error instanceof Error ? error.message : String(error)
       if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
       const isLockErr = isPgRetryableLockError(error)
-      if (pass === 1 && isLockErr) {
+      if (pass === 1 && isLockErr && !sold) {
         console.warn(`[DayTrade/W3] pass 1 lock timeout for ${pos.symbol} (${msg}); deferring to pass 2 so other holdings proceed`)
         pass2RetryPositions.push(pos)
         return
       }
-      const alertMsg = `[DayTrade/W3] sell failed for ${pos.symbol} (${isLockErr ? 'lock_timeout_exhausted' : 'holding_exception'}): ${msg}; continuing remaining holdings.`
+      const alertMsg = `[DayTrade/W3] sell failed for ${pos.symbol} (${sold ? 'sold_but_followup_failed' : isLockErr ? 'lock_timeout_exhausted' : 'holding_exception'}): ${msg}; continuing remaining holdings.`
       console.error(alertMsg)
       failedSymbols.push(pos.symbol)
-      await sendSellFailureDiscordAlertOnce(env, today, pos.symbol, alertMsg)
+      failureAlerts.push(sendSellFailureDiscordAlertOnce(env, today, pos.symbol, alertMsg)) // awaited after every sell
       await recordPaperExecutionEvent(env, {
         tradeDate: today,
         symbol: pos.symbol,
@@ -967,6 +987,7 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
   // SPEC §4.1 #3: Pass 1 tries each symbol once (lock_timeout=2s); Pass 2 retries only lock-deferred symbols.
   for (const pos of sameDayPos) await runDayTradeCloseForPosition(pos, 1)
   for (const pos of pass2RetryPositions) await runDayTradeCloseForPosition(pos, 2)
+  await Promise.all(failureAlerts)
   // Every other holding was tried; the task itself must still end as an error (card #957 + SPEC §4.1 #5).
   if (failedSymbols.length) throw new Error('paper_daytrade_close_incomplete:' + failedSymbols.join(','))
 }
@@ -1172,8 +1193,10 @@ export async function runEODExit(
 
   const evaluateSwingExit=swingExitEvaluator(env,exitPositions,eodToday,cfg)
   const failedSymbols: string[] = []
+  const failureAlerts: Promise<boolean>[] = []
   const pass2RetryPositions: any[] = []
   const runEodExitForPosition = async (pos: any, pass: 1 | 2): Promise<void> => {
+    let sold = false
     try {
     const haltedRecord = eodHaltedMap.get(pos.symbol) ?? eodHaltedRes.confirmedHaltMeta.get(pos.symbol)
     if (haltedRecord) {
@@ -1216,6 +1239,8 @@ export async function runEODExit(
     decision = positionTakeProfit.decision
 
     if (decision.action !== 'hold' && !isPaperContinuousSession()) {
+      // Pass 1 started in session and could not get the lock: running out of time is a failed sell.
+      if (pass === 2) throw new Error('paper_outside_continuous_session')
       await recordPaperExecutionEvent(env, {
         tradeDate: eodToday, symbol: pos.symbol, side: 'sell', eventType: 'paper_order',
         status: 'pending', reason: 'paper_outside_continuous_session',
@@ -1343,12 +1368,16 @@ export async function runEODExit(
             if (!freshQuote) return null
             const refreshedCalc = computeEodFullSell(freshQuote)
             if (!refreshedCalc.fillable) return null
-            activeCalc = refreshedCalc
-            return { statements: buildEodFullStatements(refreshedCalc), proceeds: refreshedCalc.proceeds }
+            return {
+              statements: buildEodFullStatements(refreshedCalc),
+              proceeds: refreshedCalc.proceeds,
+              apply: () => { activeCalc = refreshedCalc },
+            }
           },
         },
       )
 
+      sold = true
       await recordPaperExecutionEvent(env, {
         tradeDate: eodToday,
         symbol: pos.symbol,
@@ -1443,11 +1472,15 @@ export async function runEODExit(
           if (!freshQuote) return null
           const refreshedCalc = computeEodPartialSell(freshQuote)
           if (!refreshedCalc.fillable) return null
-          activeCalc = refreshedCalc
-          return { statements: buildEodPartialStatements(refreshedCalc), proceeds: refreshedCalc.proceeds }
+          return {
+            statements: buildEodPartialStatements(refreshedCalc),
+            proceeds: refreshedCalc.proceeds,
+            apply: () => { activeCalc = refreshedCalc },
+          }
         },
       })
 
+      sold = true
       await recordPaperExecutionEvent(env, {
         tradeDate: eodToday,
         symbol: pos.symbol,
@@ -1475,15 +1508,15 @@ export async function runEODExit(
       const msg = error instanceof Error ? error.message : String(error)
       if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
       const isLockErr = isPgRetryableLockError(error)
-      if (pass === 1 && isLockErr) {
+      if (pass === 1 && isLockErr && !sold) {
         console.warn(`[EODExit/W3] pass 1 lock timeout for ${pos.symbol} (${msg}); deferring to pass 2 so other holdings proceed`)
         pass2RetryPositions.push(pos)
         return
       }
-      const alertMsg = `[EODExit/W3] sell failed for ${pos.symbol} (${isLockErr ? 'lock_timeout_exhausted' : 'holding_exception'}): ${msg}; continuing remaining holdings.`
+      const alertMsg = `[EODExit/W3] sell failed for ${pos.symbol} (${sold ? 'sold_but_followup_failed' : isLockErr ? 'lock_timeout_exhausted' : 'holding_exception'}): ${msg}; continuing remaining holdings.`
       console.error(alertMsg)
       failedSymbols.push(pos.symbol)
-      await sendSellFailureDiscordAlertOnce(env, eodToday, pos.symbol, alertMsg)
+      failureAlerts.push(sendSellFailureDiscordAlertOnce(env, eodToday, pos.symbol, alertMsg)) // awaited after every sell
       await recordPaperExecutionEvent(env, {
         tradeDate: eodToday,
         symbol: pos.symbol,
@@ -1499,6 +1532,7 @@ export async function runEODExit(
   // SPEC §4.1 #3: Pass 1 tries each symbol once (lock_timeout=2s); Pass 2 retries only lock-deferred symbols.
   for (const pos of exitPositions) await runEodExitForPosition(pos, 1)
   for (const pos of pass2RetryPositions) await runEodExitForPosition(pos, 2)
+  await Promise.all(failureAlerts)
 
   const missingEodQuotes = exitSymbols.filter(symbol => {
     if (eodHaltedSymbols.has(symbol)) return false
@@ -1880,6 +1914,7 @@ export async function pollIntradayStopLoss(
   const previousMarketCloseSell = await loadPreviousMarketCloseBySymbols(env, symbols, intradayToday)
   const prevCloseMapSell = new Map([...previousMarketCloseSell].map(([symbol, row]) => [symbol, row.close]))
 
+  const failureAlerts: Promise<boolean>[] = []
   for (const pos of positions) {
     let holdingStage = 'quote_lookup'
     try {
@@ -2178,15 +2213,15 @@ export async function pollIntradayStopLoss(
           quoteFetchedAtMs: executionSnapshotAtMs,
           refreshSellOnRetry: async () => {
             const refreshedBooks = await fetchFreshPositionExitBooks(pos.symbol, shares, quoteEnv)
-            const refreshedFill = resolvePositionExitSellFill(shares, refreshedBooks, {
+            const refreshedFill = completeExitRefillOrNull(resolvePositionExitSellFill(shares, refreshedBooks, {
               slippageTicks: resolveFillSlippageTicks(cfg),
               limitDown: resolveTwEquityPriceBand(Number((refreshedBooks.boardLot ?? refreshedBooks.oddLot)?.referencePrice
                 ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? 0)).limitDown,
               maxAgeMs: executionMaxAgeMs,
               sourceMaxAgeMs: exitSourceMaxAgeMs,
               nowMs: paperExecutionNow(),
-            })
-            if (!refreshedFill.fillable || refreshedFill.price == null || refreshedFill.limitPrice == null) return null
+            }), shares)
+            if (!refreshedFill) return null
             const fp = refreshedFill.price
             const txVal = fp * shares
             const comm = calcCommission(txVal, cfg, shares)
@@ -2203,12 +2238,17 @@ export async function pollIntradayStopLoss(
               order_legs: sellOrderIntent.orderLegs,
               fill_model: 'authoritative_depth_vwap',
             }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fp, shares, commission: comm, tax: txTax })
-            activeSellFillPrice = fp
-            activeCommission = comm
-            activeTax = txTax
-            activeProceeds = proc
-            activeSellNote = note
-            return { statements: buildIntradayFullStatements(fp, comm, txTax, proc, note), proceeds: proc }
+            return {
+              statements: buildIntradayFullStatements(fp, comm, txTax, proc, note),
+              proceeds: proc,
+              apply: () => {
+                activeSellFillPrice = fp
+                activeCommission = comm
+                activeTax = txTax
+                activeProceeds = proc
+                activeSellNote = note
+              },
+            }
           },
         },
       )
@@ -2403,15 +2443,15 @@ export async function pollIntradayStopLoss(
           quoteFetchedAtMs: executionSnapshotAtMs,
           refreshSellOnRetry: async () => {
             const refreshedBooks = await fetchFreshPositionExitBooks(pos.symbol, sellShares, quoteEnv)
-            const refreshedFill = resolvePositionExitSellFill(sellShares, refreshedBooks, {
+            const refreshedFill = completeExitRefillOrNull(resolvePositionExitSellFill(sellShares, refreshedBooks, {
               slippageTicks: resolveFillSlippageTicks(cfg),
               limitDown: resolveTwEquityPriceBand(Number((refreshedBooks.boardLot ?? refreshedBooks.oddLot)?.referencePrice
                 ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? 0)).limitDown,
               maxAgeMs: executionMaxAgeMs,
               sourceMaxAgeMs: exitSourceMaxAgeMs,
               nowMs: paperExecutionNow(),
-            })
-            if (!refreshedFill.fillable || refreshedFill.price == null || refreshedFill.limitPrice == null) return null
+            }), sellShares)
+            if (!refreshedFill) return null
             const fp = refreshedFill.price
             const txVal = fp * sellShares
             const comm = calcCommission(txVal, cfg, sellShares)
@@ -2428,12 +2468,17 @@ export async function pollIntradayStopLoss(
               order_legs: sellOrderIntent.orderLegs,
               fill_model: 'authoritative_depth_vwap',
             }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fp, shares: sellShares, commission: comm, tax: txTax })
-            activeFillPrice = fp
-            activeCommission = comm
-            activeTax = txTax
-            activeProceeds = proc
-            activeSellNote = note
-            return { statements: buildIntradayPartialStatements(fp, comm, txTax, proc, note), proceeds: proc }
+            return {
+              statements: buildIntradayPartialStatements(fp, comm, txTax, proc, note),
+              proceeds: proc,
+              apply: () => {
+                activeFillPrice = fp
+                activeCommission = comm
+                activeTax = txTax
+                activeProceeds = proc
+                activeSellNote = note
+              },
+            }
           },
         },
       )
@@ -2478,7 +2523,8 @@ export async function pollIntradayStopLoss(
       const alertMsg = isLockErr
         ? `[Intraday/W3] sell lock timeout exhausted for ${pos.symbol} at ${holdingStage}: ${msg}; continuing remaining holdings.`
         : `[Intraday/W3] sell failed for ${pos.symbol} at ${holdingStage} (holding_exception): ${msg}; continuing remaining holdings.`
-      await sendSellFailureDiscordAlertOnce(env, intradayToday, pos.symbol, alertMsg)
+      // A failed high-water-mark write is not a missed sell; it must not use up the symbol's one alert today.
+      if (holdingStage !== 'hold_update') failureAlerts.push(sendSellFailureDiscordAlertOnce(env, intradayToday, pos.symbol, alertMsg))
       await recordPaperExecutionEvent(env, {
         tradeDate: intradayToday,
         symbol: pos.symbol,
@@ -2492,6 +2538,7 @@ export async function pollIntradayStopLoss(
       continue
     }
   }
+  await Promise.all(failureAlerts)
 
   if (missingQuotePositions.length > 0) {
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))

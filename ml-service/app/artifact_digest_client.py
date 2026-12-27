@@ -59,6 +59,7 @@ def register(
             headers={
                 "Authorization": f"Bearer {auth_token}",
                 "Content-Type": "application/json",
+                "User-Agent": "stockvision-modal/1.0",
             },
             method="POST",
         )

@@ -20,7 +20,7 @@ MODES = {"paper", "live"}
 CAPITAL_SOURCES = {"broker_nav_authoritative_marks"}
 _HHMM = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 _TOP = {"schema_version", "mode", "capital_source", "session", "freshness", "pause"}
-_OPTIONAL_TOP = {"day_trade_eligible_account"}
+_OPTIONAL_TOP = {"day_trade_eligible_account", "auto_backfill_missed_fills_enabled"}
 _SESSION = {"timezone", "continuous_open", "continuous_close", "deferred_sell_release"}
 _FRESHNESS = {"max_packet_age_seconds": "LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS",
               "max_broker_truth_age_seconds": "LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS"}
@@ -109,6 +109,10 @@ def validate_live_config(value: Any) -> dict[str, Any]:
         if not isinstance(config["day_trade_eligible_account"], bool):
             raise LiveConfigInvalid("live_config_day_trade_eligible_account_invalid")
         out["day_trade_eligible_account"] = config["day_trade_eligible_account"]
+    if "auto_backfill_missed_fills_enabled" in config:
+        if not isinstance(config["auto_backfill_missed_fills_enabled"], bool):
+            raise LiveConfigInvalid("live_config_auto_backfill_missed_fills_enabled_invalid")
+        out["auto_backfill_missed_fills_enabled"] = config["auto_backfill_missed_fills_enabled"]
     return out
 
 
@@ -151,6 +155,18 @@ def load_live_config() -> dict[str, Any] | None:
         return validate_live_config(get_json(KEY, default=None, timeout=3.0))
     except LiveConfigInvalid:
         return None
+
+
+def is_auto_backfill_missed_fills_enabled(value: Any) -> bool | None:
+    """Return True/False from a validated live_config (default False when omitted),
+    or None (fail closed) when the config is absent or invalid."""
+    if value is None:
+        return None
+    try:
+        config = validate_live_config(value)
+    except LiveConfigInvalid:
+        return None
+    return bool(config.get("auto_backfill_missed_fills_enabled", False))
 
 
 def load_trading_fees() -> Mapping[str, Any] | None:

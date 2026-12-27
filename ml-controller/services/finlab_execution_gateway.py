@@ -19,6 +19,14 @@ from zoneinfo import ZoneInfo
 
 from services.broker_execution_contract import parse_time
 from services.broker_execution_repository import BrokerExecutionRepository
+from services.live_config import is_auto_backfill_missed_fills_enabled
+from services.live_gateway_backfill_adapter import (
+    AutoBackfillReadinessError,
+    BrokerFillConversionError,
+    REQUIRED_AUTO_BACKFILL_HOOKS,
+    sanitize_alert_record,
+    sanitize_sensitive_text,
+)
 from services.live_intake_alerts import reason_zh_label
 from services.live_position_alignment import (
     MISSED_FILL_AUTO_SOURCE,
@@ -118,7 +126,10 @@ class PersistentFinlabExecutionGateway:
         now: Callable[[], datetime] | None = None,
         clock: Callable[[], datetime] | None = None,
         fill_history_query: Callable[..., Any] | None = None,
+        intraday_trades_query: Callable[..., Any] | None = None,
+        holdings_query: Callable[..., Any] | None = None,
         alert_callback: Callable[[Mapping[str, Any]], Any] | None = None,
+        live_config_loader: Callable[[], Mapping[str, Any] | None] | None = None,
     ) -> None:
         self.repository = repository
         self.env = env or os.environ
@@ -130,7 +141,14 @@ class PersistentFinlabExecutionGateway:
         self._account: Any | None = None
         self._clock = clock or self._now
         self._fill_history_query = fill_history_query
+        self._intraday_trades_query = intraday_trades_query
+        self._holdings_query = holdings_query
         self._alert_callback = alert_callback
+        self._live_config_loader = live_config_loader
+        self._auto_backfill_enabled: bool | None = None
+        self._auto_backfill_buy_halt_reason: str | None = None
+        self._auto_backfill_startup_error: str | None = None
+        self._auto_backfill_missing_hooks: list[str] = []
         self._contracts_refreshed_at: datetime | None = None
         self._lock = threading.RLock()
         self._started = False
@@ -356,6 +374,142 @@ class PersistentFinlabExecutionGateway:
             self._unhealthy_reason = None
             self.reconcile_once()
 
+    def verify_auto_backfill_readiness(
+        self,
+        *,
+        raise_on_error: bool = False,
+        alert_callback: Callable[[Mapping[str, Any]], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Card #987 Req 3 & 4: Evaluate `trading:live_config.auto_backfill_missed_fills_enabled`
+        and fail closed when config is unreadable or any of the 4 required hooks is missing.
+
+        Fail-closed semantics:
+        - Config unreadable / missing / invalid: DO NOT auto-backfill; halt buys, keep sells running, emit alert.
+        - Toggle OFF (default): no auto-backfill, no startup hook error (legacy PR #941 behavior).
+        - Toggle ON + any of the 4 hooks missing/non-callable: flag error, halt buys, keep sells running,
+          emit alert (or critical sanitized log if alerter itself is missing). NEVER silently skip!
+        """
+        with self._lock:
+            if self._live_config_loader is None:
+                return {
+                    "ok": True,
+                    "enabled": self._fill_history_query is not None,
+                    "legacy": True,
+                    "reason": None,
+                    "missing_hooks": [],
+                    "buy_halted": self._auto_backfill_buy_halt_reason is not None,
+                    "sells_allowed": True,
+                    "alerts": [],
+                }
+
+            alerts: list[dict[str, Any]] = []
+            try:
+                raw_config = self._live_config_loader()
+                enabled = is_auto_backfill_missed_fills_enabled(raw_config)
+            except Exception as exc:
+                logger.error(
+                    "[ExecutionGateway] live_config read failed during auto-backfill check: %s",
+                    sanitize_sensitive_text(type(exc).__name__, env=self.env),
+                )
+                enabled = None
+
+            if enabled is None:
+                reason = "auto_backfill_live_config_unreadable"
+                self._auto_backfill_enabled = None
+                self._auto_backfill_startup_error = reason
+                self._auto_backfill_missing_hooks = []
+                self._auto_backfill_buy_halt_reason = reason
+                self._emit_gateway_alert(
+                    alerts,
+                    event="auto_backfill_live_config_unreadable",
+                    reason=reason,
+                    alert_callback=alert_callback,
+                )
+                if raise_on_error:
+                    raise AutoBackfillReadinessError(reason)
+                return {
+                    "ok": False,
+                    "enabled": None,
+                    "legacy": False,
+                    "reason": reason,
+                    "missing_hooks": [],
+                    "buy_halted": True,
+                    "sells_allowed": True,
+                    "alerts": alerts,
+                }
+
+            if enabled is False:
+                self._auto_backfill_enabled = False
+                self._auto_backfill_startup_error = None
+                self._auto_backfill_missing_hooks = []
+                if (self._auto_backfill_buy_halt_reason or "").startswith("auto_backfill_"):
+                    self._auto_backfill_buy_halt_reason = None
+                return {
+                    "ok": True,
+                    "enabled": False,
+                    "legacy": False,
+                    "reason": None,
+                    "missing_hooks": [],
+                    "buy_halted": self._auto_backfill_buy_halt_reason is not None,
+                    "sells_allowed": True,
+                    "alerts": [],
+                }
+
+            self._auto_backfill_enabled = True
+            active_alerter = alert_callback if alert_callback is not None else self._alert_callback
+            hook_map = {
+                "fill_history_query": self._fill_history_query,
+                "intraday_trades_query": self._intraday_trades_query,
+                "holdings_query": self._holdings_query,
+                "alert_callback": active_alerter,
+            }
+            missing = [name for name in REQUIRED_AUTO_BACKFILL_HOOKS if not callable(hook_map[name])]
+            if missing:
+                reason = f"auto_backfill_startup_hook_missing:{','.join(missing)}"
+                self._auto_backfill_missing_hooks = list(missing)
+                self._auto_backfill_startup_error = reason
+                self._auto_backfill_buy_halt_reason = reason
+                if callable(active_alerter):
+                    self._emit_gateway_alert(
+                        alerts,
+                        event="auto_backfill_startup_check_failed",
+                        reason="auto_backfill_startup_hook_missing",
+                        extra={"missing_hooks": list(missing), "detail": reason},
+                        alert_callback=alert_callback,
+                    )
+                else:
+                    logger.critical(
+                        "[ExecutionGateway] auto_backfill startup check failed missing_hooks=%s (buy_halted=True, sells_allowed=True)",
+                        ",".join(missing),
+                    )
+                if raise_on_error:
+                    raise AutoBackfillReadinessError(reason, missing_hooks=missing)
+                return {
+                    "ok": False,
+                    "enabled": True,
+                    "legacy": False,
+                    "reason": reason,
+                    "missing_hooks": list(missing),
+                    "buy_halted": True,
+                    "sells_allowed": True,
+                    "alerts": alerts,
+                }
+
+            self._auto_backfill_missing_hooks = []
+            self._auto_backfill_startup_error = None
+            if (self._auto_backfill_buy_halt_reason or "").startswith("auto_backfill_"):
+                self._auto_backfill_buy_halt_reason = None
+            return {
+                "ok": True,
+                "enabled": True,
+                "legacy": False,
+                "reason": None,
+                "missing_hooks": [],
+                "buy_halted": self._auto_backfill_buy_halt_reason is not None,
+                "sells_allowed": True,
+                "alerts": [],
+            }
+
     def ensure_started(self) -> None:
         self._runtime_guard()
         with self._lock:
@@ -372,6 +526,9 @@ class PersistentFinlabExecutionGateway:
             self._reconcile_thread = threading.Thread(target=self._reconcile_loop, name="broker-reconciler", daemon=True)
             self._reconcile_thread.start()
             self._started = True
+            # Card #987 Req 3 & 4: evaluate auto-backfill toggle & startup hook wiring BEFORE reconcile.
+            # On missing hook or unreadable config: buys are halted, sells stay running, alert/error emitted.
+            startup_readiness = self.verify_auto_backfill_readiness(raise_on_error=False)
             self.reconcile_once()
             # CR r4 F3: on startup/restart, immediately finalize any prior-day unclosed legs
             # (e.g. if gateway was offline from 13:35 through midnight).
@@ -379,10 +536,17 @@ class PersistentFinlabExecutionGateway:
                 now_tw = self._clock().astimezone(_TW)
                 today = now_tw.date().isoformat()
                 if callable(getattr(self.repository, "unclosed_legs_for_date", None)):
-                    self.reconcile_unclosed_legs_after_close(trade_date=today, include_today=False)
+                    self.reconcile_unclosed_legs_after_close(
+                        trade_date=today,
+                        include_today=False,
+                        _readiness=startup_readiness,
+                    )
                     self._last_premarket_reconcile_date = today
-            except Exception:
-                logger.exception("[ExecutionGateway] startup prior-day reconciliation failed")
+            except Exception as exc:
+                logger.error(
+                    "[ExecutionGateway] startup prior-day reconciliation failed: %s",
+                    sanitize_sensitive_text(f"{type(exc).__name__}:{exc}", env=self.env),
+                )
 
     def health(self) -> dict[str, Any]:
         return {
@@ -390,6 +554,11 @@ class PersistentFinlabExecutionGateway:
             "connected": self._connected,
             "healthy": self._started and self._connected and self._unhealthy_reason is None,
             "unhealthy_reason": self._unhealthy_reason,
+            "buy_halted": self._auto_backfill_buy_halt_reason is not None,
+            "buy_halt_reason": self._auto_backfill_buy_halt_reason,
+            "auto_backfill_enabled": self._auto_backfill_enabled,
+            "auto_backfill_startup_error": self._auto_backfill_startup_error,
+            "auto_backfill_missing_hooks": list(self._auto_backfill_missing_hooks),
             "callback_queue_depth": self._events.qsize(),
             "callback_queue_overflow": self._callback_overflow,
             "event_writer_alive": bool(self._event_thread and self._event_thread.is_alive()),
@@ -553,6 +722,35 @@ class PersistentFinlabExecutionGateway:
                 trading_date=trading_date,
             )
             raise LiveSubmissionBlocked(str(reason))
+        # Card #987 Req 3 & 4: fail-closed buy halt keeps sells/stop-losses running.
+        if self._auto_backfill_buy_halt_reason is not None and str(side or "").strip().lower() != "sell":
+            if self._auto_backfill_startup_error is not None:
+                raise LiveSubmissionBlocked(f"live_buy_halted:{self._auto_backfill_startup_error}")
+            # For prior-day uncertain-leg halts, verify against live DB whether any prior-day
+            # non-terminal leg still exists: if M1-c/Wei already resolved it via manual backfill
+            # or alignment, auto-lift the stale in-memory halt; on DB read failure, fail closed!
+            unclosed_reader = getattr(self.repository, "unclosed_legs_for_date", None)
+            still_halted = True
+            if callable(unclosed_reader):
+                try:
+                    day = str(trading_date or self._clock().astimezone(_TW).date().isoformat())
+                    try:
+                        raw_unclosed = list(unclosed_reader(day, include_today=False, include_reserved=False) or [])
+                    except TypeError:
+                        raw_unclosed = list(unclosed_reader(day) or [])
+                    remaining_prior = [
+                        lg for lg in raw_unclosed
+                        if str(lg.get("trade_date") or "") < day
+                        and str(lg.get("status") or "").upper()
+                        in {"SUBMITTING", "UNKNOWN", "ACKNOWLEDGED", "PARTIALLY_FILLED"}
+                    ]
+                    if not remaining_prior:
+                        self._auto_backfill_buy_halt_reason = None
+                        still_halted = False
+                except Exception:
+                    still_halted = True
+            if still_halted:
+                raise LiveSubmissionBlocked(f"live_buy_halted:{self._auto_backfill_buy_halt_reason}")
 
     def submit_leg(
         self,
@@ -776,9 +974,20 @@ class PersistentFinlabExecutionGateway:
         if self._account is None:
             return {"status": "not_started", "trade_count": 0, "seen_broker_order_ids": [], "seen_client_tags": []}
         with self._lock:
-            api = self._account.api
-            api.update_status(api.stock_account, timeout=2000)
-            trades = list(api.list_trades() or [])
+            if callable(self._intraday_trades_query):
+                trades = list(self._intraday_trades_query(self._account) or [])
+            elif self._auto_backfill_enabled is True:
+                return {
+                    "status": "hook_missing",
+                    "reason": "auto_backfill_startup_hook_missing:intraday_trades_query",
+                    "trade_count": 0,
+                    "seen_broker_order_ids": [],
+                    "seen_client_tags": [],
+                }
+            else:
+                api = self._account.api
+                api.update_status(api.stock_account, timeout=2000)
+                trades = list(api.list_trades() or [])
             unknown_lot = False
             seen_order_ids: set[str] = set()
             seen_client_tags: set[str] = set()
@@ -853,6 +1062,18 @@ class PersistentFinlabExecutionGateway:
                 return None, f"broker_holdings_invalid:{type(exc).__name__}"
         if self._account is None:
             return None, "execution_gateway_not_started"
+        if callable(self._holdings_query):
+            try:
+                raw_holdings = self._holdings_query(self._account)
+                if raw_holdings is None:
+                    return None, "broker_positions_empty_none"
+                return normalize_broker_holdings(raw_holdings), None
+            except Exception as exc:
+                return None, sanitize_sensitive_text(
+                    f"broker_positions_query_failed:{type(exc).__name__}", env=self.env
+                )
+        if self._auto_backfill_enabled is True:
+            return None, "auto_backfill_startup_hook_missing:holdings_query"
         api = getattr(self._account, "api", None)
         list_positions = getattr(api, "list_positions", None)
         if not callable(list_positions):
@@ -891,7 +1112,9 @@ class PersistentFinlabExecutionGateway:
                     totals[code] = totals.get(code, 0) + qty
             return totals, None
         except Exception as exc:
-            return None, f"broker_positions_query_failed:{type(exc).__name__}"
+            return None, sanitize_sensitive_text(
+                f"broker_positions_query_failed:{type(exc).__name__}", env=self.env
+            )
 
     def _emit_gateway_alert(
         self,
@@ -904,7 +1127,7 @@ class PersistentFinlabExecutionGateway:
         extra: Mapping[str, Any] | None = None,
         alert_callback: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
-        record: dict[str, Any] = {
+        raw_record: dict[str, Any] = {
             "event": event,
             "reason": reason,
             "zh_label": reason_zh_label(reason),
@@ -912,20 +1135,24 @@ class PersistentFinlabExecutionGateway:
             "shares": shares,
             **(dict(extra) if isinstance(extra, Mapping) else {}),
         }
+        record = sanitize_alert_record(raw_record, env=self.env)
         alerts.append(record)
         logger.warning(
             "[ExecutionGateway] alert event=%s reason=%s symbol=%s shares=%s",
-            event,
-            reason,
-            symbol or "-",
-            shares if shares is not None else "-",
+            record.get("event") or "-",
+            record.get("reason") or "-",
+            record.get("symbol") or "-",
+            record.get("shares") if record.get("shares") is not None else "-",
         )
         cb = alert_callback or self._alert_callback
         if callable(cb):
             try:
                 cb(record)
-            except Exception:
-                logger.exception("[ExecutionGateway] alert_callback failed")
+            except Exception as exc:
+                logger.error(
+                    "[ExecutionGateway] alert_callback failed: %s",
+                    sanitize_sensitive_text(type(exc).__name__, env=self.env),
+                )
         return record
 
     def _mark_leg_uncertain(
@@ -961,6 +1188,21 @@ class PersistentFinlabExecutionGateway:
             return query_fn(broker_order_ids=list(broker_order_ids))
         return query_fn(list(broker_order_ids), trade_date_arg)
 
+    def _resolve_hashed_account_scope(self, explicit_scope: str | None) -> str | None:
+        if explicit_scope:
+            return explicit_scope
+        if self._account is None:
+            return None
+        api = getattr(self._account, "api", None)
+        stock_account = getattr(api, "stock_account", None)
+        expected_id = str(self.env.get("SHIOAJI_ACCOUNT_ID") or "").strip()
+        broker_id = str(_field(stock_account, "broker_id", "") or "").strip()
+        if not expected_id or not broker_id:
+            return None
+        from services.live_account_snapshot import account_scope as compute_account_scope
+
+        return compute_account_scope(stock_account, expected_id)
+
     def reconcile_prior_day_fills_before_open(
         self,
         *,
@@ -969,23 +1211,60 @@ class PersistentFinlabExecutionGateway:
         broker_holdings: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
         account_scope: str | None = None,
         alert_callback: Callable[[Mapping[str, Any]], Any] | None = None,
+        _readiness: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Card #985 Req 2: Pre-open automatic broker fill-history query & idempotent backfill.
+        """Card #985 Req 2 + Card #987: Pre-open automatic broker fill-history query & idempotent backfill.
 
         Strict matching & fail-closed rules:
+        - Respects `trading:live_config.auto_backfill_missed_fills_enabled` when `live_config_loader`
+          is wired: OFF -> legacy behavior (no auto-backfill), unreadable -> halt buys + alert,
+          ON with any missing hook -> halt buys + alert (sells stay running).
         - Queries broker fill history ONLY via injectable `query_broker_fills` (or configured
           `self._fill_history_query`); never dials Shioaji without an explicit live adapter.
         - Matches strictly by `broker_order_id` (plus symbol, side, account_scope, positive
           `filled_shares <= remaining_unfilled`, positive `price`, valid `filled_at`).
         - Uses exact broker-reported `price`, `shares`, `filled_at`, and optional exact `fee`/`tax`
           (never estimates price or shares).
-        - On timeout, exception, empty return, or unmatched uncertain leg: NEVER guesses `filled=0`;
-          marks/preserves leg as `UNKNOWN`, keeps buys halted, and emits alert.
+        - On timeout, exception, conversion failure, empty return, or unmatched uncertain leg:
+          NEVER guesses `filled=0`; marks/preserves leg as `UNKNOWN`, halts buys, keeps sells
+          running, and emits sanitized alert.
         """
         day = str(trade_date or self._clock().astimezone(_TW).date().isoformat())
         with self._lock:
             now_utc = self._now().astimezone(timezone.utc)
             now_iso = now_utc.isoformat()
+            readiness: Mapping[str, Any] | None = _readiness
+            if query_broker_fills is None and self._live_config_loader is not None:
+                if readiness is None:
+                    readiness = self.verify_auto_backfill_readiness(
+                        raise_on_error=False,
+                        alert_callback=alert_callback,
+                    )
+                if readiness.get("enabled") is None:
+                    return {
+                        "status": "config_unreadable",
+                        "reason": str(readiness.get("reason") or "auto_backfill_live_config_unreadable"),
+                        "trade_date": day,
+                        "checked_legs": 0,
+                        "backfilled_legs": [],
+                        "uncertain_legs": [],
+                        "rejected_fills": [],
+                        "alerts": list(readiness.get("alerts") or []),
+                        "buys_halted": True,
+                    }
+                if readiness.get("enabled") is True and not readiness.get("ok"):
+                    return {
+                        "status": "startup_check_failed",
+                        "reason": str(readiness.get("reason") or "auto_backfill_startup_hook_missing"),
+                        "missing_hooks": list(readiness.get("missing_hooks") or []),
+                        "trade_date": day,
+                        "checked_legs": 0,
+                        "backfilled_legs": [],
+                        "uncertain_legs": [],
+                        "rejected_fills": [],
+                        "alerts": list(readiness.get("alerts") or []),
+                        "buys_halted": True,
+                    }
             unclosed_reader = getattr(self.repository, "unclosed_legs_for_date", None)
             if not callable(unclosed_reader):
                 return {
@@ -1013,6 +1292,8 @@ class PersistentFinlabExecutionGateway:
                 and str(lg.get("status") or "").upper() in {"SUBMITTING", "UNKNOWN", "ACKNOWLEDGED", "PARTIALLY_FILLED"}
             ]
             if not prior_legs:
+                if self._auto_backfill_startup_error is None:
+                    self._auto_backfill_buy_halt_reason = None
                 return {
                     "status": "ok",
                     "trade_date": day,
@@ -1021,7 +1302,7 @@ class PersistentFinlabExecutionGateway:
                     "uncertain_legs": [],
                     "rejected_fills": [],
                     "alerts": [],
-                    "buys_halted": False,
+                    "buys_halted": self._auto_backfill_buy_halt_reason is not None,
                 }
 
             holdings_map, holdings_err = self._read_broker_holdings_map(broker_holdings)
@@ -1077,7 +1358,16 @@ class PersistentFinlabExecutionGateway:
                     if lg.get("trade_date"):
                         trade_dates.add(str(lg["trade_date"]))
 
-            fill_query = query_broker_fills if query_broker_fills is not None else self._fill_history_query
+            toggle_off = (
+                query_broker_fills is None
+                and readiness is not None
+                and readiness.get("enabled") is False
+            )
+            fill_query = (
+                None
+                if toggle_off
+                else (query_broker_fills if query_broker_fills is not None else self._fill_history_query)
+            )
             if not legs_by_boid or fill_query is None:
                 for leg_id, info in uncertain_by_leg_id.items():
                     lg = info["leg"]
@@ -1115,6 +1405,10 @@ class PersistentFinlabExecutionGateway:
                         extra={"leg_id": leg_id, "broker_order_id": lg.get("broker_order_id")},
                         alert_callback=alert_callback,
                     )
+                if uncertain_legs:
+                    self._auto_backfill_buy_halt_reason = str(uncertain_legs[0]["reason"])
+                elif self._auto_backfill_startup_error is None:
+                    self._auto_backfill_buy_halt_reason = None
                 return {
                     "status": "uncertain" if uncertain_legs else "ok",
                     "trade_date": day,
@@ -1126,52 +1420,10 @@ class PersistentFinlabExecutionGateway:
                     "buys_halted": bool(uncertain_legs),
                 }
 
-            # Query broker fill history (fail-closed on timeout or error: NEVER guess filled=0!).
             try:
-                raw_fills = self._invoke_fill_history_query(
-                    fill_query,
-                    broker_order_ids=sorted(legs_by_boid.keys()),
-                    trade_dates=sorted(trade_dates) or [day],
-                )
-            except TimeoutError as exc:
-                for lg in prior_legs:
-                    leg_id = str(lg["leg_id"])
-                    if leg_id in uncertain_by_leg_id or str(lg.get("broker_order_id") or "").strip() in legs_by_boid:
-                        self._mark_leg_uncertain(
-                            lg,
-                            reason=PAST_DAY_FILL_UNCERTAIN_QUERY_FAILED_REASON,
-                            now_iso=now_iso,
-                            details={"query_error": f"TimeoutError:{exc}"},
-                        )
-                        uncertain_legs.append({
-                            "leg_id": leg_id,
-                            "broker_order_id": lg.get("broker_order_id"),
-                            "symbol": lg.get("symbol"),
-                            "side": lg.get("side"),
-                            "trade_date": lg.get("trade_date"),
-                            "reason": "broker_fill_history_query_timeout",
-                        })
-                        self._emit_gateway_alert(
-                            alerts,
-                            event="broker_fill_history_query_failed",
-                            reason="broker_fill_history_query_timeout",
-                            symbol=str(lg.get("symbol") or "") or None,
-                            shares=max(0, int(lg.get("requested_shares") or 0) - int(lg.get("filled_shares") or 0)),
-                            extra={"leg_id": leg_id, "broker_order_id": lg.get("broker_order_id")},
-                            alert_callback=alert_callback,
-                        )
-                return {
-                    "status": "query_failed",
-                    "reason": "broker_fill_history_query_timeout",
-                    "trade_date": day,
-                    "checked_legs": len(prior_legs),
-                    "backfilled_legs": [],
-                    "uncertain_legs": uncertain_legs,
-                    "rejected_fills": [],
-                    "alerts": alerts,
-                    "buys_halted": True,
-                }
+                resolved_scope = self._resolve_hashed_account_scope(account_scope)
             except Exception as exc:
+                safe_err = sanitize_sensitive_text(f"{type(exc).__name__}:{exc}", env=self.env)
                 for lg in prior_legs:
                     leg_id = str(lg["leg_id"])
                     if leg_id in uncertain_by_leg_id or str(lg.get("broker_order_id") or "").strip() in legs_by_boid:
@@ -1179,7 +1431,7 @@ class PersistentFinlabExecutionGateway:
                             lg,
                             reason=PAST_DAY_FILL_UNCERTAIN_QUERY_FAILED_REASON,
                             now_iso=now_iso,
-                            details={"query_error": f"{type(exc).__name__}:{exc}"},
+                            details={"query_error": safe_err},
                         )
                         uncertain_legs.append({
                             "leg_id": leg_id,
@@ -1198,6 +1450,135 @@ class PersistentFinlabExecutionGateway:
                             extra={"leg_id": leg_id, "broker_order_id": lg.get("broker_order_id"), "error_type": type(exc).__name__},
                             alert_callback=alert_callback,
                         )
+                self._auto_backfill_buy_halt_reason = f"broker_fill_history_query_failed:{type(exc).__name__}"
+                return {
+                    "status": "query_failed",
+                    "reason": self._auto_backfill_buy_halt_reason,
+                    "trade_date": day,
+                    "checked_legs": len(prior_legs),
+                    "backfilled_legs": [],
+                    "uncertain_legs": uncertain_legs,
+                    "rejected_fills": [],
+                    "alerts": alerts,
+                    "buys_halted": True,
+                }
+
+            # Query broker fill history (fail-closed on timeout, conversion error, or exception: NEVER guess filled=0!).
+            try:
+                raw_fills = self._invoke_fill_history_query(
+                    fill_query,
+                    broker_order_ids=sorted(legs_by_boid.keys()),
+                    trade_dates=sorted(trade_dates) or [day],
+                )
+            except TimeoutError as exc:
+                safe_err = sanitize_sensitive_text(f"TimeoutError:{exc}", env=self.env)
+                for lg in prior_legs:
+                    leg_id = str(lg["leg_id"])
+                    if leg_id in uncertain_by_leg_id or str(lg.get("broker_order_id") or "").strip() in legs_by_boid:
+                        self._mark_leg_uncertain(
+                            lg,
+                            reason=PAST_DAY_FILL_UNCERTAIN_QUERY_FAILED_REASON,
+                            now_iso=now_iso,
+                            details={"query_error": safe_err},
+                        )
+                        uncertain_legs.append({
+                            "leg_id": leg_id,
+                            "broker_order_id": lg.get("broker_order_id"),
+                            "symbol": lg.get("symbol"),
+                            "side": lg.get("side"),
+                            "trade_date": lg.get("trade_date"),
+                            "reason": "broker_fill_history_query_timeout",
+                        })
+                        self._emit_gateway_alert(
+                            alerts,
+                            event="broker_fill_history_query_failed",
+                            reason="broker_fill_history_query_timeout",
+                            symbol=str(lg.get("symbol") or "") or None,
+                            shares=max(0, int(lg.get("requested_shares") or 0) - int(lg.get("filled_shares") or 0)),
+                            extra={"leg_id": leg_id, "broker_order_id": lg.get("broker_order_id")},
+                            alert_callback=alert_callback,
+                        )
+                self._auto_backfill_buy_halt_reason = "broker_fill_history_query_timeout"
+                return {
+                    "status": "query_failed",
+                    "reason": "broker_fill_history_query_timeout",
+                    "trade_date": day,
+                    "checked_legs": len(prior_legs),
+                    "backfilled_legs": [],
+                    "uncertain_legs": uncertain_legs,
+                    "rejected_fills": [],
+                    "alerts": alerts,
+                    "buys_halted": True,
+                }
+            except BrokerFillConversionError as exc:
+                safe_reason = sanitize_sensitive_text(exc.reason, env=self.env)
+                for lg in prior_legs:
+                    leg_id = str(lg["leg_id"])
+                    if leg_id in uncertain_by_leg_id or str(lg.get("broker_order_id") or "").strip() in legs_by_boid:
+                        self._mark_leg_uncertain(
+                            lg,
+                            reason=PAST_DAY_FILL_UNCERTAIN_QUERY_FAILED_REASON,
+                            now_iso=now_iso,
+                            details={"conversion_error": safe_reason},
+                        )
+                        uncertain_legs.append({
+                            "leg_id": leg_id,
+                            "broker_order_id": lg.get("broker_order_id"),
+                            "symbol": lg.get("symbol"),
+                            "side": lg.get("side"),
+                            "trade_date": lg.get("trade_date"),
+                            "reason": safe_reason,
+                        })
+                        self._emit_gateway_alert(
+                            alerts,
+                            event="broker_fill_conversion_unreadable",
+                            reason="broker_fill_conversion_unreadable",
+                            symbol=str(lg.get("symbol") or "") or None,
+                            shares=max(0, int(lg.get("requested_shares") or 0) - int(lg.get("filled_shares") or 0)),
+                            extra={"leg_id": leg_id, "broker_order_id": lg.get("broker_order_id"), "detail": safe_reason},
+                            alert_callback=alert_callback,
+                        )
+                self._auto_backfill_buy_halt_reason = safe_reason
+                return {
+                    "status": "unreadable",
+                    "reason": safe_reason,
+                    "trade_date": day,
+                    "checked_legs": len(prior_legs),
+                    "backfilled_legs": [],
+                    "uncertain_legs": uncertain_legs,
+                    "rejected_fills": [],
+                    "alerts": alerts,
+                    "buys_halted": True,
+                }
+            except Exception as exc:
+                safe_err = sanitize_sensitive_text(f"{type(exc).__name__}:{exc}", env=self.env)
+                for lg in prior_legs:
+                    leg_id = str(lg["leg_id"])
+                    if leg_id in uncertain_by_leg_id or str(lg.get("broker_order_id") or "").strip() in legs_by_boid:
+                        self._mark_leg_uncertain(
+                            lg,
+                            reason=PAST_DAY_FILL_UNCERTAIN_QUERY_FAILED_REASON,
+                            now_iso=now_iso,
+                            details={"query_error": safe_err},
+                        )
+                        uncertain_legs.append({
+                            "leg_id": leg_id,
+                            "broker_order_id": lg.get("broker_order_id"),
+                            "symbol": lg.get("symbol"),
+                            "side": lg.get("side"),
+                            "trade_date": lg.get("trade_date"),
+                            "reason": "broker_fill_history_query_failed",
+                        })
+                        self._emit_gateway_alert(
+                            alerts,
+                            event="broker_fill_history_query_failed",
+                            reason="broker_fill_history_query_failed",
+                            symbol=str(lg.get("symbol") or "") or None,
+                            shares=max(0, int(lg.get("requested_shares") or 0) - int(lg.get("filled_shares") or 0)),
+                            extra={"leg_id": leg_id, "broker_order_id": lg.get("broker_order_id"), "error_type": type(exc).__name__},
+                            alert_callback=alert_callback,
+                        )
+                self._auto_backfill_buy_halt_reason = f"broker_fill_history_query_failed:{type(exc).__name__}"
                 return {
                     "status": "query_failed",
                     "reason": f"broker_fill_history_query_failed:{type(exc).__name__}",
@@ -1236,12 +1617,13 @@ class PersistentFinlabExecutionGateway:
 
             def _reject(boid: str, detail: str) -> None:
                 lg = legs_by_boid[boid]
-                rejected_fills.append({"broker_order_id": boid, "leg_id": str(lg["leg_id"]), "reason": detail})
+                safe_detail = sanitize_sensitive_text(detail, env=self.env)
+                rejected_fills.append({"broker_order_id": boid, "leg_id": str(lg["leg_id"]), "reason": safe_detail})
                 self._mark_leg_uncertain(
                     lg,
                     reason=PAST_DAY_FILL_UNCERTAIN_HOLDINGS_CHANGED_REASON,
                     now_iso=now_iso,
-                    details={"auto_backfill_rejected": detail},
+                    details={"auto_backfill_rejected": safe_detail},
                 )
                 uncertain_legs.append({
                     "leg_id": str(lg["leg_id"]),
@@ -1249,7 +1631,7 @@ class PersistentFinlabExecutionGateway:
                     "symbol": lg.get("symbol"),
                     "side": lg.get("side"),
                     "trade_date": lg.get("trade_date"),
-                    "reason": detail,
+                    "reason": safe_detail,
                 })
                 self._emit_gateway_alert(
                     alerts,
@@ -1257,7 +1639,7 @@ class PersistentFinlabExecutionGateway:
                     reason="missed_fill_auto_backfill_rejected",
                     symbol=str(lg.get("symbol") or "") or None,
                     shares=max(0, int(lg.get("requested_shares") or 0) - int(lg.get("filled_shares") or 0)),
-                    extra={"leg_id": str(lg["leg_id"]), "broker_order_id": boid, "detail": detail},
+                    extra={"leg_id": str(lg["leg_id"]), "broker_order_id": boid, "detail": safe_detail},
                     alert_callback=alert_callback,
                 )
 
@@ -1270,7 +1652,7 @@ class PersistentFinlabExecutionGateway:
                     leg=legs_by_boid[boid],
                     records=records,
                     source=MISSED_FILL_AUTO_SOURCE,
-                    account_scope=account_scope,
+                    account_scope=resolved_scope,
                     now=now_utc,
                 )
                 if order_err is not None:
@@ -1381,6 +1763,11 @@ class PersistentFinlabExecutionGateway:
                     alert_callback=alert_callback,
                 )
 
+            if uncertain_legs:
+                self._auto_backfill_buy_halt_reason = str(uncertain_legs[0]["reason"])
+            elif self._auto_backfill_startup_error is None:
+                self._auto_backfill_buy_halt_reason = None
+
             return {
                 "status": "uncertain" if uncertain_legs else "ok",
                 "trade_date": day,
@@ -1401,27 +1788,10 @@ class PersistentFinlabExecutionGateway:
         query_broker_fills: Callable[..., Any] | None = None,
         account_scope: str | None = None,
         alert_callback: Callable[[Mapping[str, Any]], Any] | None = None,
+        _readiness: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """CR r3 F2 + CR r4 F3 + Card #985: finalize unclosed ROD legs for today AND all prior trading days
+        """CR r3 F2 + CR r4 F3 + Card #985 + Card #987: finalize unclosed ROD legs for today AND all prior trading days
         (or strictly prior trading days when include_today=False for pre-market / startup reconcile).
-
-        1. Runs `reconcile_once()` against the broker (when connected) to persist final
-           `filled_shares` and weighted `average_fill_price` from `api.list_trades()`.
-        2. When `query_broker_fills` (or `self._fill_history_query`) is configured, runs
-           `reconcile_prior_day_fills_before_open()` first so queryable prior-day missed fills
-           are automatically backfilled with exact broker price/shares/time.
-        3. Card #985 Req 1: For ANY prior-day non-terminal leg (`leg_date < day`) with unfilled
-           shares, compares actual broker holdings against system ledger using the SINGLE shared
-           `assess_prior_day_leg_fill_uncertainty` helper (shared with PR #913 F1):
-           - If broker holdings changed in the leg's direction (or holdings query failed/unavailable):
-             DO NOT mark it `CANCELLED (filled=0)`! Mark/preserve leg as `UNKNOWN`, halt buys,
-             keep sells running, and emit an alert.
-           - Only when broker holdings confirm no matching discrepancy may a prior-day leg be
-             finalized as terminal `CANCELLED`.
-        4. Any unsubmitted RESERVED leg past its trading day (or expired after close) ->
-           records terminal `CANCELLED` with clear reason so zero unsubmitted legs linger.
-        5. Same-day SUBMITTING / UNKNOWN (or when broker list read did not succeed) is NOT
-           silently cancelled; returned in `unresolved_legs` so alerts fire loudly.
         """
         day = str(trade_date or self._clock().astimezone(_TW).date().isoformat())
         with self._lock:
@@ -1431,11 +1801,58 @@ class PersistentFinlabExecutionGateway:
                 else {"status": "not_started", "trade_count": 0, "seen_broker_order_ids": [], "seen_client_tags": []}
             )
             auto_backfill_summary: dict[str, Any] | None = None
-            active_fill_query = query_broker_fills if query_broker_fills is not None else self._fill_history_query
-            if active_fill_query is not None:
+            if query_broker_fills is not None:
                 auto_backfill_summary = self.reconcile_prior_day_fills_before_open(
                     trade_date=day,
-                    query_broker_fills=active_fill_query,
+                    query_broker_fills=query_broker_fills,
+                    broker_holdings=broker_holdings,
+                    account_scope=account_scope,
+                    alert_callback=alert_callback,
+                )
+            elif self._live_config_loader is not None:
+                readiness = (
+                    _readiness
+                    if _readiness is not None
+                    else self.verify_auto_backfill_readiness(raise_on_error=False, alert_callback=alert_callback)
+                )
+                if readiness.get("enabled") is None:
+                    auto_backfill_summary = {
+                        "status": "config_unreadable",
+                        "reason": str(readiness.get("reason") or "auto_backfill_live_config_unreadable"),
+                        "trade_date": day,
+                        "checked_legs": 0,
+                        "backfilled_legs": [],
+                        "uncertain_legs": [],
+                        "rejected_fills": [],
+                        "alerts": list(readiness.get("alerts") or []),
+                        "buys_halted": True,
+                    }
+                elif readiness.get("enabled") is True and not readiness.get("ok"):
+                    auto_backfill_summary = {
+                        "status": "startup_check_failed",
+                        "reason": str(readiness.get("reason") or "auto_backfill_startup_hook_missing"),
+                        "missing_hooks": list(readiness.get("missing_hooks") or []),
+                        "trade_date": day,
+                        "checked_legs": 0,
+                        "backfilled_legs": [],
+                        "uncertain_legs": [],
+                        "rejected_fills": [],
+                        "alerts": list(readiness.get("alerts") or []),
+                        "buys_halted": True,
+                    }
+                elif readiness.get("enabled") is True and readiness.get("ok") and self._fill_history_query is not None:
+                    auto_backfill_summary = self.reconcile_prior_day_fills_before_open(
+                        trade_date=day,
+                        query_broker_fills=self._fill_history_query,
+                        broker_holdings=broker_holdings,
+                        account_scope=account_scope,
+                        alert_callback=alert_callback,
+                        _readiness=readiness,
+                    )
+            elif self._fill_history_query is not None:
+                auto_backfill_summary = self.reconcile_prior_day_fills_before_open(
+                    trade_date=day,
+                    query_broker_fills=self._fill_history_query,
                     broker_holdings=broker_holdings,
                     account_scope=account_scope,
                     alert_callback=alert_callback,
@@ -1576,9 +1993,12 @@ class PersistentFinlabExecutionGateway:
                             broker_shares=broker_shares,
                             symbol_unfilled_shares=symbol_unfilled_by_side.get((leg_symbol, leg_side)),
                         )
-                        # The broker fill query failed in this pass: nobody confirmed "0 filled", so do not close it.
+                        # The broker fill query failed / unreadable / disabled-on-error in this pass:
+                        # nobody confirmed "0 filled", so do not close it.
                         query_failed = (
-                            (auto_backfill_summary or {}).get("status") == "query_failed" and bool(broker_order_id)
+                            (auto_backfill_summary or {}).get("status")
+                            in {"query_failed", "unreadable", "config_unreadable", "startup_check_failed"}
+                            and bool(broker_order_id)
                         )
                         if assessment["uncertain"] or query_failed:
                             g_reason = str(assessment["gateway_reason"] or PAST_DAY_FILL_UNCERTAIN_HOLDINGS_CHANGED_REASON)
@@ -1710,6 +2130,8 @@ class PersistentFinlabExecutionGateway:
                     "status": str((updated_leg or {}).get("status") or terminal_broker_status.upper()),
                     "resolution_reason": reason_text,
                 })
+            if uncertain and self._auto_backfill_startup_error is None:
+                self._auto_backfill_buy_halt_reason = str(uncertain[0].get("reason") or "prior_day_fill_uncertain")
             return {
                 "status": "ok",
                 "trade_date": day,
@@ -1719,7 +2141,7 @@ class PersistentFinlabExecutionGateway:
                 "unresolved_legs": unresolved,
                 "uncertain_legs": uncertain,
                 "alerts": alerts,
-                "buys_halted": bool(uncertain),
+                "buys_halted": bool(uncertain) or bool(self._auto_backfill_buy_halt_reason),
             }
 
     def close(self) -> None:

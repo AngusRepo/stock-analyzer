@@ -2294,6 +2294,8 @@ def plan_order_backfill(
         return {}, "missed_fill_exceeds_requested_shares"
     if history_total < recorded:
         return {}, "missed_fill_history_incomplete"
+    if int(stats["deal_shares"]) > 0 and int(stats["deal_shares"]) + new_shares > history_total:
+        return {}, "missed_fill_fill_seq_mismatch"
     return {"tranches": tranches, "added_shares": total - recorded}, None
 
 

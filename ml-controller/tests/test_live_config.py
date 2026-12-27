@@ -34,6 +34,13 @@ def test_the_seed_is_valid_and_starts_in_paper_with_pause_lines_off():
     assert validated_without_dt == without_dt
     assert validated_without_dt.get("day_trade_eligible_account", False) is False
     assert lc.validate_live_config({**SEED, "day_trade_eligible_account": True})["day_trade_eligible_account"] is True
+    # Card #987: optional auto_backfill_missed_fills_enabled defaults to False when omitted.
+    assert lc.is_auto_backfill_missed_fills_enabled(SEED) is False
+    assert lc.validate_live_config({**SEED, "auto_backfill_missed_fills_enabled": False})["auto_backfill_missed_fills_enabled"] is False
+    assert lc.validate_live_config({**SEED, "auto_backfill_missed_fills_enabled": True})["auto_backfill_missed_fills_enabled"] is True
+    assert lc.is_auto_backfill_missed_fills_enabled({**SEED, "auto_backfill_missed_fills_enabled": True}) is True
+    assert lc.is_auto_backfill_missed_fills_enabled(None) is None
+    assert lc.is_auto_backfill_missed_fills_enabled({"invalid": True}) is None
 
 
 def _with(path, value):
@@ -82,6 +89,9 @@ def _with(path, value):
     (("day_trade_eligible_account",), "true", "live_config_day_trade_eligible_account_invalid"),
     (("day_trade_eligible_account",), 1, "live_config_day_trade_eligible_account_invalid"),
     (("day_trade_eligible_account",), None, "live_config_day_trade_eligible_account_invalid"),
+    (("auto_backfill_missed_fills_enabled",), "true", "live_config_auto_backfill_missed_fills_enabled_invalid"),
+    (("auto_backfill_missed_fills_enabled",), 1, "live_config_auto_backfill_missed_fills_enabled_invalid"),
+    (("auto_backfill_missed_fills_enabled",), None, "live_config_auto_backfill_missed_fills_enabled_invalid"),
 ])
 def test_every_malformed_field_is_rejected_without_defaults(path, value, reason):
     with pytest.raises(lc.LiveConfigInvalid, match=f"^{reason}$"):

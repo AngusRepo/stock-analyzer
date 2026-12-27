@@ -2863,3 +2863,264 @@ def test_incumbent_pit_orders_query_uses_symbol_index_via_plus_account_id_hint()
     assert 'idx_paper_orders_symbol' in plan_text, f'Expected idx_paper_orders_symbol in EXPLAIN: {plan_text}'
     assert 'idx_paper_orders_account' not in plan_text, f'Unexpected idx_paper_orders_account in EXPLAIN: {plan_text}'
 
+
+def _synth_breakout_kbars(trade_date: str, breakout_end_min: int | None, fill_px: float = 101.2):
+    """Synthesize research minute kbars (end-labelled TW ISO) with optional 5m breakout ending at `breakout_end_min`."""
+    from datetime import datetime, timedelta
+    open_utc = datetime.fromisoformat(f'{trade_date}T01:00:00+00:00')
+    rows = []
+    for m in range(270):
+        if 265 <= m < 269:
+            continue
+        end_tw = open_utc + timedelta(minutes=m + 1, hours=8)
+        ts = end_tw.strftime('%Y-%m-%dT%H:%M:%S+08:00')
+        if m < 15:
+            rows.append({'ts': ts, 'open': 100.0, 'high': 101.0, 'low': 100.0, 'close': 100.2, 'volume': 100})
+        elif breakout_end_min is not None and breakout_end_min - 5 <= m < breakout_end_min:
+            rows.append({'ts': ts, 'open': 100.5, 'high': 102.0, 'low': 100.5, 'close': 101.9, 'volume': 200})
+        elif breakout_end_min is not None and m >= breakout_end_min:
+            rows.append({'ts': ts, 'open': fill_px, 'high': fill_px + 0.1, 'low': fill_px - 0.1, 'close': fill_px, 'volume': 100})
+        else:
+            rows.append({'ts': ts, 'open': 100.2, 'high': 100.8, 'low': 100.1, 'close': 100.4, 'volume': 100})
+    return rows
+
+
+def test_opb_exec_replay_backfill_cutoff_three_cases_and_off_bit_for_bit_parity(compiled_exec_cli, monkeypatch):
+    """Card #993 real-CLI Python E2E:
+    - Case 4 (OFF: backfillCutoff=None): zero backup kbar fetches, no `backfills` key, bit-for-bit identical output.
+    - Case 1 & Case 3 (ON: backfillCutoff='10:30', backup 2303 breaks out at 09:25, donor 2330 breaks out late at 11:00):
+      * Donor 2330 cancelled (`l4_in_plan_backfilled`) and MUST NOT fill at 11:00!
+      * Promoted backup 2303 fills at 10:30 (NOT 09:25), stays held during offset=1 exit replay via sealed execution_review,
+        and carries into offset=2 own-book re-solve!
+    - Case 2 (ON: backfillCutoff='10:30', no valid backup at 10:30 because 2303 breaks out at 10:35):
+      * Donor 2330 keeps waiting and fills at 11:00 identically to OFF mode!
+    """
+    from datetime import datetime, timezone
+    import services.l4_opb_arm_replay as arm_replay_mod
+    from services.l4_opb_exec_replay import invoke_exec_cli
+
+    policy = _exec_policy(arms=[{'id': 'base'}])
+    arms = arm_replay_mod._arms(policy)
+    base_d = dict(arms)['base']
+
+    signal_date = '2026-12-02'
+    entry_day = '2026-12-03'
+    offset2_day = '2026-12-04'
+    fixed_now = datetime(2026, 12, 5, 0, 0, 0, tzinfo=timezone.utc)
+    real_cli = lambda payload: invoke_exec_cli(payload, cli_path=compiled_exec_cli)
+
+    def _make_plan(sig_d: str, *, with_2303_held: bool = False):
+        if with_2303_held:
+            return {
+                'schema_version': 'l4-portfolio-plan-v1',
+                'owner': 'l4_distribution',
+                'account_id': 1,
+                'signal_date': sig_d,
+                'parent_plan_id': None,
+                'plan_id': 'a' * 64,
+                'policy_identity': 'b' * 64,
+                'model_checksum': 'c' * 64,
+                'nav_at_decision': 1_000_000.0,
+                'execution_scope': 'counterfactual',
+                'account_anchor': {
+                    'order_watermark': 0, 'cash': 900_000.0,
+                    'positions': [{'symbol': '2303', 'shares': 988}],
+                    'settlement': {'unsettledBuyAmount': 0, 'unsettledSellAmount': 0},
+                },
+                'weights': {'2303': 0.10},
+                'targets': {'2303': {'weight': 0.10, 'current_weight': 0.10, 'locked': False, 'expected_return_gross': 0.04}},
+                'constraints': {'exposure_cap': 0.45, 'name_cap': 0.12, 'min_weight': 0.03, 'max_positions': 5},
+                'proof': {'within_tolerance': True, 'absolute_objective_gap': 0, 'tolerance': 1e-8, 'evaluated_candidate_count': 1, 'preselection': False},
+                'opb': {'enabled': True, 'status': 'learned_policy', 'arm_id': 'base'},
+                'sealed_execution': {'schema_version': 'l4-sealed-execution-v1', 'rotation_mode': 'selected_ready_or_filled', 'expiry': 'retain_until_next_seal', 'exit_rules': {}},
+            }
+        return {
+            'schema_version': 'l4-portfolio-plan-v1',
+            'owner': 'l4_distribution',
+            'account_id': 1,
+            'signal_date': sig_d,
+            'parent_plan_id': None,
+            'plan_id': 'a' * 64,
+            'policy_identity': 'b' * 64,
+            'model_checksum': 'c' * 64,
+            'nav_at_decision': 1_000_000.0,
+            'execution_scope': 'counterfactual',
+            'account_anchor': {
+                'order_watermark': 0, 'cash': 1_000_000.0, 'positions': [],
+                'settlement': {'unsettledBuyAmount': 0, 'unsettledSellAmount': 0},
+            },
+            'weights': {'2330': 0.10, '2303': 0.0},
+            'targets': {
+                '2330': {'weight': 0.10, 'current_weight': 0.0, 'locked': False, 'expected_return_gross': 0.03},
+                '2303': {'weight': 0.0, 'current_weight': 0.0, 'locked': False, 'expected_return_gross': 0.04},
+            },
+            'constraints': {'exposure_cap': 0.45, 'name_cap': 0.12, 'min_weight': 0.03, 'max_positions': 5},
+            'proof': {'within_tolerance': True, 'absolute_objective_gap': 0, 'tolerance': 1e-8, 'evaluated_candidate_count': 2, 'preselection': False},
+            'opb': {'enabled': True, 'status': 'learned_policy', 'arm_id': 'base'},
+            'sealed_execution': {'schema_version': 'l4-sealed-execution-v1', 'rotation_mode': 'selected_ready_or_filled', 'expiry': 'retain_until_next_seal', 'exit_rules': {}},
+        }
+
+    fake_solved = {
+        'snapshot_id': 'snap-993',
+        'plan_id': 'p-993',
+        'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+        'nav': 1_000_000.0,
+        'solve_failed': {},
+        'consistency': 'verified',
+        'row_kind': ROW_LIVE,
+        'targets': {
+            base_d: {'weights': {'2330': 0.10}, 'current': {}, 'replay_plan_id': 'rp-b', 'effective_digest': '1' * 64, 'inert': False},
+        },
+        'plans': {base_d: _make_plan(signal_date)},
+    }
+    monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
+
+    def _run_scenario(*, backfill_cutoff: str | None, backup_2303_breakout_min: int | None, business_date: str):
+        raw_cfg = {
+            'position': {
+                'strongBreakoutMaxEntryChasePct': 0.018,
+                'minPositionValue': 30000,
+                'maxPositions': 5,
+                'swingEntry': {
+                    'orWindowMinutes': 15,
+                    'rsThreshold': 0,
+                    'atrMultiplier': 1.5,
+                    'firstSignalStart': '09:20',
+                    'orTouchToleranceTicks': 0,
+                    'rsBetaAdjusted': False,
+                    'backfillCutoff': backfill_cutoff,
+                    'signalRecheckMaxRetries': 1,
+                    'signalRecheckMaxWaitMs': 2000,
+                },
+            },
+            'exit': {'swingHardStopPct': -0.10, 'swingMaxHoldSessions': 10},
+            'l4Distribution': {**policy, 'operating_mode': 'r33_roster_isotonic_v1'},
+            'fees': {'commission': 0.001425, 'minCommission': 20, 'tax': 0.003},
+        }
+        market_conn = sqlite3.connect(':memory:')
+        market_conn.execute(
+            'CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)'
+        )
+        # 2303 closes at 105.0 on entry_day (+3.75% from 101.2 fill) and 106.0 on offset2_day;
+        # 2330 closes at 103.0 on entry_day (+1.48% from 101.5 fill) and 103.5 on offset2_day.
+        price_table = {
+            ('0050', signal_date): (100.0, 100.0), ('0050', entry_day): (100.0, 100.0), ('0050', offset2_day): (100.0, 100.0),
+            ('2330', signal_date): (100.0, 100.0), ('2330', entry_day): (100.0, 103.0), ('2330', offset2_day): (103.0, 103.5),
+            ('2303', signal_date): (100.0, 100.0), ('2303', entry_day): (100.0, 105.0), ('2303', offset2_day): (105.0, 106.0),
+        }
+        for (sym, d), (o, c) in price_table.items():
+            market_conn.execute(
+                "INSERT INTO canonical_market_daily VALUES (?,?,'finlab.price',?,?,?,?)",
+                (sym, d, o, c, o, c),
+            )
+        paper_conn = sqlite3.connect(':memory:')
+        paper_conn.executescript(PAPER_SCHEMA.read_text(encoding='utf-8'))
+        learning = _make_learning_db()
+
+        fetched_symbols: list[tuple[str, str]] = []
+        observed_offset2_holdings: list[dict[str, Any]] = []
+
+        def fake_fetch(syms, start_d, end_d):
+            out = {}
+            for sym in syms:
+                fetched_symbols.append((sym, start_d))
+                if sym == '0050':
+                    out[sym] = _synth_kbars_for_date(start_d, 100.0)
+                elif sym == '2330':
+                    # Donor 2330 has NO signal by 10:30, then breaks out strongly at 11:00 (m=120)!
+                    out[sym] = _synth_breakout_kbars(start_d, 120, fill_px=101.5) if start_d == entry_day else _synth_kbars_for_date(start_d, 103.0)
+                elif sym == '2303':
+                    out[sym] = _synth_breakout_kbars(start_d, backup_2303_breakout_min, fill_px=101.2) if start_d == entry_day else _synth_kbars_for_date(start_d, 105.0)
+                else:
+                    out[sym] = _synth_kbars_for_date(start_d, 100.0)
+            return out, len(syms) * 14_000
+
+        fake_snap = {
+            'inputs': {
+                'recommendations': [{'symbol': '2330', 'sector': 'Tech'}, {'symbol': '2303', 'sector': 'Tech'}],
+                'return_history': {'2330': [0.01] * 60, '2303': [0.01] * 60},
+                'alpha_policy': {'l4Distribution': {'runtime': {
+                    'signal_date': entry_day,
+                    'l3_identity': policy['artifact']['l3_identity'],
+                    'account': {
+                        'nav': 1_000_000.0, 'available_cash': 900_000.0, 'holdings': [],
+                        'risk_limits': {'exposure_cap': 0.45, 'name_cap': 0.12, 'max_positions': 5, 'buys_halted': False},
+                        'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+                    },
+                }}},
+            }
+        }
+
+        def fake_run(recs, pol, *, return_history, forced_arm):
+            observed_offset2_holdings.append(deepcopy(pol['runtime']['account']['holdings']))
+            return [{'_l4_portfolio_plan': _make_plan(entry_day, with_2303_held=True)}]
+
+        receipt = replay_day_exec_v3(
+            live=policy, signal_date=signal_date, business_date=business_date,
+            paper=SQLiteProxy(paper_conn), learning=learning, market=SQLiteProxy(market_conn),
+            raw_config=raw_cfg, run=fake_run, now=fixed_now,
+            research_fetch=fake_fetch, usage_fetch=lambda: {'remaining_bytes': 500_000_000},
+            cli_runner=real_cli, snapshot_loader=lambda prev_d, td: deepcopy(fake_snap),
+        )
+        rows = learning.query('SELECT * FROM l4_opb_arm_replay_v3 ORDER BY session_offset')
+        return receipt, rows, fetched_symbols, observed_offset2_holdings
+
+    # 1) Case 4 (OFF: backfillCutoff=None): zero backup kbars fetched, 2330 fills at 11:00, bit-for-bit deterministic.
+    rec_off_a, rows_off_a, fetched_off, _ = _run_scenario(
+        backfill_cutoff=None, backup_2303_breakout_min=25, business_date=offset2_day,
+    )
+    rec_off_b, rows_off_b, _, _ = _run_scenario(
+        backfill_cutoff=None, backup_2303_breakout_min=None, business_date=offset2_day,
+    )
+    assert rec_off_a['status'] == 'materialized' and len(rows_off_a) == 1
+    assert rows_off_a == rows_off_b, 'OFF mode rows must be bit-for-bit identical regardless of backup candidate data'
+    assert all(sym != '2303' for sym, _ in fetched_off), f'OFF mode must not fetch backup kbars: {fetched_off}'
+    ex_off = json.loads(rows_off_a[0]['execution_json'])
+    assert 'backfills' not in ex_off
+    assert ex_off['entries']['2330']['filled'] is True
+    assert ex_off['entries']['2330']['fill_price'] == 101.5
+
+    # 2) Case 1 + Case 3 (ON: backfillCutoff='10:30', backup 2303 breaks out at 09:25, donor 2330 breaks out late at 11:00):
+    rec_bf, rows_bf, fetched_bf, offset2_holdings = _run_scenario(
+        backfill_cutoff='10:30', backup_2303_breakout_min=25, business_date='2026-12-05',
+    )
+    assert rec_bf['status'] == 'materialized' and len(rows_bf) == 2
+    assert any(sym == '2303' for sym, _ in fetched_bf)
+    ex_o1 = json.loads(rows_bf[0]['execution_json'])
+    # Donor 2330 was backfilled out at 10:30 -> MUST NOT fill on its late 11:00 breakout!
+    assert ex_o1['entries']['2330']['filled'] is False
+    assert ex_o1['entries']['2330']['reason'] == 'l4_in_plan_backfilled'
+    # Promoted backup 2303 filled at 10:30 (NOT 09:25) and stayed held (no false l4_unconditional sell)!
+    assert ex_o1['entries']['2303']['filled'] is True
+    assert ex_o1['entries']['2303']['backfill_from'] == '2330'
+    assert ex_o1['entries']['2303']['fill_price'] == 101.2
+    assert ex_o1['entries']['2303']['fill_ms'] == int(datetime.fromisoformat(f'{entry_day}T10:30:00+08:00').timestamp() * 1000)
+    assert len(ex_o1['backfills']) == 1
+    assert ex_o1['backfills'][0]['fromSymbol'] == '2330'
+    assert ex_o1['backfills'][0]['toSymbol'] == '2303'
+    assert ex_o1['exits'] == [], f'Promoted backup 2303 must stay held on offset=1: {ex_o1["exits"]}'
+    assert abs(float(rows_bf[0]['arm_exec_exposure']) - 0.10) < 1e-9
+    # Exact PnL check for promoted backup 2303: q=round(100000/101.2)=988, close=105.0, buy_cost=0.001425
+    q_2303 = int(round((0.10 * 1_000_000.0) / 101.2))
+    expected_piece_o1 = (q_2303 * (105.0 - 101.2) - 0.001425 * q_2303 * 101.2) / 1_000_000.0
+    assert abs(float(rows_bf[0]['arm_piece']) - expected_piece_o1) < 1e-9
+    # Offset=2 own-book re-solve carries promoted backup 2303 (NOT cancelled donor 2330)!
+    assert len(offset2_holdings) == 1
+    assert [h['symbol'] for h in offset2_holdings[0]] == ['2303']
+    assert offset2_holdings[0][0]['shares'] == float(q_2303)
+    expected_piece_o2 = (q_2303 * (106.0 - 105.0)) / 1_000_000.0
+    assert abs(float(rows_bf[1]['arm_piece']) - expected_piece_o2) < 1e-9
+
+    # 3) Case 2 (ON: backfillCutoff='10:30', backup 2303 breaks out at 10:35 > 10:30 -> no reserve found):
+    # Donor 2330 keeps waiting and fills at 11:00, matching OFF mode arm_piece & entries!
+    rec_no_res, rows_no_res, _, _ = _run_scenario(
+        backfill_cutoff='10:30', backup_2303_breakout_min=95, business_date=offset2_day,
+    )
+    assert rec_no_res['status'] == 'materialized' and len(rows_no_res) == 1
+    ex_no_res = json.loads(rows_no_res[0]['execution_json'])
+    assert 'backfills' not in ex_no_res
+    assert ex_no_res['entries'] == ex_off['entries']
+    assert abs(float(rows_no_res[0]['arm_piece']) - float(rows_off_a[0]['arm_piece'])) < 1e-12
+    assert abs(float(rows_no_res[0]['arm_exec_exposure']) - float(rows_off_a[0]['arm_exec_exposure'])) < 1e-12
+
+

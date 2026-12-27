@@ -1,9 +1,22 @@
 import type { IntradayRollingBar } from './intradayTechnicalSnapshot'
-import type { L4PortfolioPlan } from './l4PortfolioPlan'
+import { WEIGHT_SUPPORT } from './l4NumericContract'
+import { validateL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { rotationCreditCoverage, type RotationCandidateEvidence } from './l4RotationGate'
 import { buildAtrPriorWarmupFromBars } from './atrPriorWarmup'
 import { atrPriorBlocksNeeded } from './paperAtrOnce'
-import { entryMinPositionGate } from './paperEntryTasks'
+import {
+  applyBackfillsToDailyReview,
+  sealDailyReview,
+  selectL4InPlanBackfills,
+  validateDailyReview,
+  type DailyPlanReview,
+  type PlanBackfillTransfer,
+} from './paperDailyPlan'
+import {
+  entryMinPositionGate,
+  isEligibleBackfillCandidate,
+  isEligibleBackfillDonor,
+} from './paperEntryTasks'
 import { parseExecutionParams, type ParsedExecutionParamsMeta } from './paperExecutionParamsDaily'
 import type { ExitDecision } from './paperExitPolicy'
 import { l4ExitShares } from './paperExitTasks'
@@ -13,6 +26,7 @@ import {
   authorizeSecondWaitingDeadline,
   recoverSecondBreakout,
   recoveryDeadline,
+  type SecondBreakoutEvidence,
 } from './paperSecondBreakout'
 import {
   SWING_LAST_ENTRY_MINUTE_FROM_OPEN,
@@ -26,7 +40,7 @@ import { stepSwingExit } from './paperSwingRuntime'
 import { buildPortfolioDeRiskPlan, type PortfolioDeRiskHolding } from './portfolioDeRisk'
 import { resolvePositionExit, type PositionExitOwner } from './positionExitArbiter'
 import { s12ResearchKbarRowToBar, type S12KbarRow } from './s12ResearchKbarParser'
-import { l4EntryDeadlineMs } from './tradingConfig'
+import { decisionFees, l4EntryDeadlineMs } from './tradingConfig'
 import { resolveTwEquityPriceBand } from './twEquityMarketContract'
 import { normalizeTwLimitPrice } from './twMarketRules'
 
@@ -175,6 +189,15 @@ export interface EntryReplayTargetInput {
   orRange?: { high: number; low: number } | null
 }
 
+export interface EntryReplayBackfillCandidateInput {
+  symbol: string
+  previousClose: number | null
+  rawPreviousClose?: number | null
+  rawKbars: S12KbarRow[]
+  beta?: number | null
+  orRange?: { high: number; low: number } | null
+}
+
 export interface EntryReplayRequest {
   mode?: 'entry'
   tradeDate: string
@@ -189,6 +212,14 @@ export interface EntryReplayRequest {
   }
   targets: EntryReplayTargetInput[]
   flatOpen?: boolean
+  /** Optional L4 portfolio plan (required when swingEntry.backfillCutoff !== null). */
+  plan?: L4PortfolioPlan | null
+  /** Optional backup candidates from plan.targets (weight <= WEIGHT_SUPPORT) for backfillCutoff evaluation. */
+  backfillCandidates?: EntryReplayBackfillCandidateInput[]
+  /** Optional active position symbols held at cutoff (defaults to plan targets with current_weight > WEIGHT_SUPPORT). */
+  activePositionSymbols?: string[]
+  /** Optional execution-blocked symbols excluded from backfill promotion. */
+  blockedSymbols?: string[]
 }
 
 export interface EntryReplayTargetResult {
@@ -212,6 +243,188 @@ export interface EntryReplayTargetResult {
 export interface EntryReplayResponse {
   meta: ParsedExecutionParamsMeta
   results: Record<string, EntryReplayTargetResult>
+  /** Present only when swingEntry.backfillCutoff !== null (omitted when OFF for bit-for-bit parity). */
+  backfills?: PlanBackfillTransfer[]
+  /** Present only when backfills is non-empty: DailyPlanReview sealed with those transfers. */
+  executionReview?: DailyPlanReview
+}
+
+function assessSecondBreakoutWithPriorWarmup(
+  evalInput: SwingEntryInput,
+  prevBars: IntradayRollingBar[],
+  previousSession: string,
+  rawPrevClose: number,
+  pc: number,
+): SecondBreakoutEvidence {
+  let ev = assessSecondBreakout(evalInput)
+  if (ev.reason === 'swing_atr_warmup_missing') {
+    const neededBlocks = atrPriorBlocksNeeded(evalInput, ev.firstSignalMs)
+    if (neededBlocks > 0) {
+      const prior = buildAtrPriorWarmupFromBars(
+        prevBars,
+        previousSession,
+        rawPrevClose,
+        pc,
+        'research_kbars',
+        neededBlocks,
+      )
+      if (prior) {
+        ev = assessSecondBreakout(evalInput, prior)
+      }
+    }
+  }
+  return ev
+}
+
+function simulateTargetExecutionFromEvidence(params: {
+  sym: string
+  tradeDate: string
+  pc: number
+  baseInput: SwingEntryInput
+  ev: SecondBreakoutEvidence
+  todayBars: IntradayRollingBar[]
+  flatOpenMinutes: number
+  unpatchedMinutes: number
+  orHigh: number
+  orLow: number
+  entryDeadlineMs: number
+  secondWaitingDeadlineFill: boolean
+  earliestFillMs: number | null
+}): EntryReplayTargetResult {
+  const {
+    sym,
+    tradeDate,
+    pc,
+    baseInput,
+    ev,
+    todayBars,
+    flatOpenMinutes,
+    unpatchedMinutes,
+    orHigh,
+    orLow,
+    entryDeadlineMs,
+    secondWaitingDeadlineFill,
+    earliestFillMs,
+  } = params
+
+  const evidenceStatus: EntryReplayTargetResult['evidenceStatus'] =
+    ev.status === 'passed' ? 'passed'
+      : ev.status === 'weak_waiting' ? 'weak_waiting'
+        : ev.status === 'unknown' ? 'rejected'
+          : 'none'
+
+  const baseOut = {
+    symbol: sym,
+    evidenceStatus,
+    firstSignalMs: ev.firstSignalMs ?? null,
+    triggerMs: ev.triggerMs ?? null,
+    triggerKind: ev.triggerKind ?? null,
+    orHigh,
+    orLow,
+    flatOpenMinutes,
+    unpatchedMinutes,
+  }
+
+  const barOpenByMs = new Map(todayBars.map((b) => [b.startMs, b.open]))
+
+  if (ev.status === 'passed' && ev.triggerMs != null) {
+    const start = earliestFillMs != null ? Math.max(ev.triggerMs, earliestFillMs) : ev.triggerMs
+    const deadline = recoveryDeadline(tradeDate, ev.triggerMs, entryDeadlineMs)
+    const auth = authorizeSecondBreakout(
+      { ...baseInput, nowMs: start + 30_000, quote: { price: pc, observedAtMs: start + 30_000 } },
+      ev,
+    )
+    if (!auth.authorization) {
+      return {
+        ...baseOut,
+        status: 'unfilled',
+        filled: false,
+        fillMs: null,
+        fillMinute: null,
+        fillPrice: null,
+        reason: 'authorization_unavailable',
+      }
+    }
+    let lastReason = 'no_minute'
+    for (let m = start; m < deadline; m += MIN) {
+      const q = barOpenByMs.get(m)
+      if (q == null) continue
+      const r = recoverSecondBreakout(auth, {
+        nowMs: m + 30_000,
+        price: q,
+        observedAtMs: m + 30_000,
+        planReady: true,
+        candidateAllowed: true,
+        quoteMaxAgeMs: 10 * MIN,
+      })
+      if (r?.action === 'pass') {
+        return {
+          ...baseOut,
+          status: 'filled',
+          filled: true,
+          fillMs: m,
+          fillMinute: formatTwMinute(m),
+          fillPrice: q,
+          reason: ev.triggerKind === 'second' ? 'second_breakout' : 'first_signal',
+        }
+      }
+      lastReason = r?.reason ?? 'null'
+    }
+    return {
+      ...baseOut,
+      status: 'unfilled',
+      filled: false,
+      fillMs: null,
+      fillMinute: null,
+      fillPrice: null,
+      reason: lastReason,
+    }
+  }
+
+  if (
+    ev.status === 'weak_waiting'
+    && secondWaitingDeadlineFill
+    && (earliestFillMs == null || entryDeadlineMs >= earliestFillMs)
+  ) {
+    const m = entryDeadlineMs
+    const q = barOpenByMs.get(m)
+    if (q != null) {
+      const d = authorizeSecondWaitingDeadline(
+        { ...baseInput, nowMs: m + 30_000, quote: { price: q, observedAtMs: m + 30_000 } },
+        ev,
+      )
+      if (d.action === 'pass') {
+        return {
+          ...baseOut,
+          status: 'filled',
+          filled: true,
+          fillMs: m,
+          fillMinute: formatTwMinute(m),
+          fillPrice: q,
+          reason: 'deadline_fill',
+        }
+      }
+      return {
+        ...baseOut,
+        status: 'unfilled',
+        filled: false,
+        fillMs: null,
+        fillMinute: null,
+        fillPrice: null,
+        reason: `deadline_${d.reason}`,
+      }
+    }
+  }
+
+  return {
+    ...baseOut,
+    status: 'unfilled',
+    filled: false,
+    fillMs: null,
+    fillMinute: null,
+    fillPrice: null,
+    reason: ev.reason,
+  }
 }
 
 export async function replayEntrySession(req: EntryReplayRequest): Promise<EntryReplayResponse> {
@@ -239,7 +452,35 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
   }
   const unsupportedReasons: string[] = []
   if (entryConfig.rsBetaAdjusted) unsupportedReasons.push('rs_beta_adjusted_unsupported')
-  if (entryConfig.backfillCutoff !== null) unsupportedReasons.push('backfill_cutoff_unsupported')
+
+  const backfillCutoff = entryConfig.backfillCutoff
+  const cutoffMs = backfillCutoff !== null ? Date.parse(`${req.tradeDate}T${backfillCutoff}:00+08:00`) : null
+  const normalizedPlan = normalizeReplayPlan(req.plan)
+  let validatedPlan: L4PortfolioPlan | null = null
+  let baseReview: DailyPlanReview | null = null
+  if (backfillCutoff !== null) {
+    if (!Number.isFinite(cutoffMs)) {
+      unsupportedReasons.push('backfill_cutoff_invalid')
+    } else if (!normalizedPlan) {
+      unsupportedReasons.push('backfill_plan_missing')
+    } else {
+      try {
+        validatedPlan = validateL4PortfolioPlan(normalizedPlan)
+        baseReview = validatedPlan.execution_review
+          ? validateDailyReview(validatedPlan, validatedPlan.execution_review)
+          : await sealDailyReview({
+              plan: validatedPlan,
+              tradeDate: req.tradeDate,
+              contextHash: '0'.repeat(64),
+              nowMs: Date.parse(`${req.tradeDate}T00:00:00+08:00`),
+              restrictions: [],
+            })
+      } catch {
+        unsupportedReasons.push('backfill_plan_invalid')
+      }
+    }
+  }
+
   const flatOpen = req.flatOpen !== false
 
   const benchParsed = (req.benchmark?.rawKbars ?? [])
@@ -255,6 +496,21 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
   } as any)
 
   const results: Record<string, EntryReplayTargetResult> = {}
+
+  interface PreparedEntryContext {
+    sym: string
+    target: EntryReplayTargetInput
+    today: { bars: IntradayRollingBar[]; flat: number; unpatched: number }
+    prev: { bars: IntradayRollingBar[]; flat: number; unpatched: number }
+    pc: number
+    rawPrevClose: number
+    orHigh: number
+    orLow: number
+    baseInput: SwingEntryInput
+  }
+
+  const preparedTargets: PreparedEntryContext[] = []
+  const donorSymbolsWithoutFirstSignal = new Set<string>()
 
   for (const target of req.targets) {
     const sym = String(target.symbol)
@@ -408,155 +664,297 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
       entryConfig,
     }
 
-    const evalInput: SwingEntryInput = {
-      ...baseInput,
-      nowMs: end + 30_000,
-      quote: { price: pc, observedAtMs: end + 30_000 },
-    }
-    let ev = assessSecondBreakout(evalInput)
-    if (ev.reason === 'swing_atr_warmup_missing') {
-      const neededBlocks = atrPriorBlocksNeeded(evalInput, ev.firstSignalMs)
-      if (neededBlocks > 0) {
-        const prior = buildAtrPriorWarmupFromBars(
-          prev.bars,
-          req.previousSession,
-          rawPrevClose,
-          pc,
-          'research_kbars',
-          neededBlocks,
-        )
-        if (prior) {
-          ev = assessSecondBreakout(evalInput, prior)
-        }
+    if (backfillCutoff === null) {
+      const evalInput: SwingEntryInput = {
+        ...baseInput,
+        nowMs: end + 30_000,
+        quote: { price: pc, observedAtMs: end + 30_000 },
       }
-    }
-
-    const evidenceStatus: EntryReplayTargetResult['evidenceStatus'] =
-      ev.status === 'passed' ? 'passed'
-        : ev.status === 'weak_waiting' ? 'weak_waiting'
-          : ev.status === 'unknown' ? 'rejected'
-            : 'none'
-
-    const baseOut = {
-      symbol: sym,
-      evidenceStatus,
-      firstSignalMs: ev.firstSignalMs ?? null,
-      triggerMs: ev.triggerMs ?? null,
-      triggerKind: ev.triggerKind ?? null,
-      orHigh,
-      orLow,
-      flatOpenMinutes: today.flat,
-      unpatchedMinutes: today.unpatched,
-    }
-
-    const barOpenByMs = new Map(today.bars.map((b) => [b.startMs, b.open]))
-
-    if (ev.status === 'passed' && ev.triggerMs != null) {
-      const start = ev.triggerMs
-      const deadline = recoveryDeadline(req.tradeDate, ev.triggerMs, entryDeadlineMs)
-      const auth = authorizeSecondBreakout(
-        { ...baseInput, nowMs: start + 30_000, quote: { price: pc, observedAtMs: start + 30_000 } },
+      const ev = assessSecondBreakoutWithPriorWarmup(evalInput, prev.bars, req.previousSession, rawPrevClose, pc)
+      results[sym] = simulateTargetExecutionFromEvidence({
+        sym,
+        tradeDate: req.tradeDate,
+        pc,
+        baseInput,
         ev,
-      )
-      if (!auth.authorization) {
-        results[sym] = {
-          ...baseOut,
-          status: 'unfilled',
-          filled: false,
-          fillMs: null,
-          fillMinute: null,
-          fillPrice: null,
-          reason: 'authorization_unavailable',
-        }
-        continue
-      }
-      let lastReason = 'no_minute'
-      let filled = false
-      for (let m = start; m < deadline; m += MIN) {
-        const q = barOpenByMs.get(m)
-        if (q == null) continue
-        const r = recoverSecondBreakout(auth, {
-          nowMs: m + 30_000,
-          price: q,
-          observedAtMs: m + 30_000,
-          planReady: true,
-          candidateAllowed: true,
-          quoteMaxAgeMs: 10 * MIN,
-        })
-        if (r?.action === 'pass') {
-          results[sym] = {
-            ...baseOut,
-            status: 'filled',
-            filled: true,
-            fillMs: m,
-            fillMinute: formatTwMinute(m),
-            fillPrice: q,
-            reason: ev.triggerKind === 'second' ? 'second_breakout' : 'first_signal',
-          }
-          filled = true
-          break
-        }
-        lastReason = r?.reason ?? 'null'
-      }
-      if (!filled) {
-        results[sym] = {
-          ...baseOut,
-          status: 'unfilled',
-          filled: false,
-          fillMs: null,
-          fillMinute: null,
-          fillPrice: null,
-          reason: lastReason,
-        }
-      }
+        todayBars: today.bars,
+        flatOpenMinutes: today.flat,
+        unpatchedMinutes: today.unpatched,
+        orHigh,
+        orLow,
+        entryDeadlineMs,
+        secondWaitingDeadlineFill: gateParams.secondWaitingDeadlineFill,
+        earliestFillMs: null,
+      })
       continue
     }
 
-    if (ev.status === 'weak_waiting' && gateParams.secondWaitingDeadlineFill) {
-      const m = entryDeadlineMs
-      const q = barOpenByMs.get(m)
-      if (q != null) {
-        const d = authorizeSecondWaitingDeadline(
-          { ...baseInput, nowMs: m + 30_000, quote: { price: q, observedAtMs: m + 30_000 } },
-          ev,
-        )
-        if (d.action === 'pass') {
-          results[sym] = {
-            ...baseOut,
-            status: 'filled',
-            filled: true,
-            fillMs: m,
-            fillMinute: formatTwMinute(m),
-            fillPrice: q,
-            reason: 'deadline_fill',
-          }
-          continue
-        }
-        results[sym] = {
-          ...baseOut,
-          status: 'unfilled',
-          filled: false,
-          fillMs: null,
-          fillMinute: null,
-          fillPrice: null,
-          reason: `deadline_${d.reason}`,
-        }
-        continue
+    preparedTargets.push({ sym, target, today, prev, pc, rawPrevClose, orHigh, orLow, baseInput })
+    if (!isAdd && target.currentWeight === 0 && target.deltaWeight > WEIGHT_SUPPORT) {
+      const cutoffInput: SwingEntryInput = {
+        ...baseInput,
+        nowMs: cutoffMs! + 30_000,
+        quote: { price: pc, observedAtMs: cutoffMs! + 30_000 },
       }
-    }
-
-    results[sym] = {
-      ...baseOut,
-      status: 'unfilled',
-      filled: false,
-      fillMs: null,
-      fillMinute: null,
-      fillPrice: null,
-      reason: ev.reason,
+      const evAtCutoff = assessSecondBreakoutWithPriorWarmup(cutoffInput, prev.bars, req.previousSession, rawPrevClose, pc)
+      if (isEligibleBackfillDonor({ action: evAtCutoff.status === 'passed' ? 'pass' : 'defer', reason: evAtCutoff.reason, policy: SWING_POLICY_VERSION, atrOnce: evAtCutoff }, null)) {
+        donorSymbolsWithoutFirstSignal.add(sym)
+      }
     }
   }
 
-  return { meta, results }
+  if (backfillCutoff === null) {
+    return { meta, results }
+  }
+
+  if (unsupportedReasons.length > 0 || !validatedPlan || !baseReview || cutoffMs === null) {
+    return { meta, results }
+  }
+
+  const feeLegs = decisionFees((req.rawTradingConfig as any).fees)
+  const roundTripCost = feeLegs.buy_cost + feeLegs.sell_cost
+  const heldSet = new Set<string>(
+    req.activePositionSymbols !== undefined
+      ? req.activePositionSymbols.map(String)
+      : Object.entries(validatedPlan.targets)
+          .filter(([, t]) => t.current_weight > WEIGHT_SUPPORT)
+          .map(([s]) => s),
+  )
+  const blockedSet = new Set<string>((req.blockedSymbols ?? []).map(String))
+
+  interface PreparedBackupContext {
+    sym: string
+    today: { bars: IntradayRollingBar[]; flat: number; unpatched: number }
+    prev: { bars: IntradayRollingBar[]; flat: number; unpatched: number }
+    pc: number
+    rawPrevClose: number
+    orHigh: number
+    orLow: number
+    baseInput: SwingEntryInput
+  }
+
+  const preparedBackups = new Map<string, PreparedBackupContext>()
+  const candidatesWithFirstSignal = new Set<string>()
+
+  if (
+    donorSymbolsWithoutFirstSignal.size > 0
+    && benchPrevClose != null
+    && Number.isFinite(benchPrevClose)
+    && benchPrevClose > 0
+    && benchToday.bars.length > 0
+  ) {
+    for (const cand of req.backfillCandidates ?? []) {
+      const sym = String(cand.symbol)
+      const planTarget = validatedPlan.targets[sym]
+      if (
+        !planTarget
+        || planTarget.locked
+        || planTarget.current_weight !== 0
+        || planTarget.weight > WEIGHT_SUPPORT
+        || (baseReview.weights[sym] ?? 0) > WEIGHT_SUPPORT
+        || heldSet.has(sym)
+        || blockedSet.has(sym)
+        || typeof planTarget.expected_return_gross !== 'number'
+        || !Number.isFinite(planTarget.expected_return_gross)
+        || planTarget.expected_return_gross <= roundTripCost
+      ) {
+        continue
+      }
+      const pc = cand.previousClose
+      const rawPrevClose = cand.rawPreviousClose ?? pc
+      if (
+        pc == null || !Number.isFinite(pc) || pc <= 0
+        || rawPrevClose == null || !Number.isFinite(rawPrevClose) || rawPrevClose <= 0
+      ) {
+        continue
+      }
+      const symParsed = (cand.rawKbars ?? [])
+        .map(s12ResearchKbarRowToBar)
+        .filter((b): b is IntradayRollingBar => b != null)
+      const today = sessionBars(symParsed, req.tradeDate, { flatOpen })
+      if (today.bars.length === 0) continue
+      const prev = sessionBars(symParsed, req.previousSession, { flatOpen })
+      const computedOr = computeOpeningRangeFromSessionBars(
+        today.bars,
+        req.tradeDate,
+        gateParams.orWindowMinutes,
+        today.flat,
+        today.unpatched,
+      )
+      if (!cand.orRange && !computedOr) continue
+      const orHigh = cand.orRange?.high ?? computedOr!.orHigh
+      const orLow = cand.orRange?.low ?? computedOr!.orLow
+      const orRange: { high: number; low: number } | undefined = cand.orRange
+        ? { high: cand.orRange.high, low: cand.orRange.low }
+        : undefined
+      const limitUp = resolveTwEquityPriceBand(pc).limitUp ?? Number.NaN
+      const maxBuyPrice = normalizeTwLimitPrice(orHigh * (1 + gateParams.strongBreakoutMaxEntryChasePct), 'buy')
+      const baseInput: SwingEntryInput = {
+        tradeDate: req.tradeDate,
+        nowMs: 0,
+        label: 'start',
+        bars: today.bars,
+        benchmarkBars: benchToday.bars,
+        previousClose: pc,
+        benchmarkPreviousClose: benchPrevClose,
+        benchmarkPriorCloses: [{ date: req.previousSession, close: benchPrevClose }],
+        previousSession: req.previousSession,
+        quote: { price: pc, observedAtMs: 0 },
+        limitUp,
+        maxBuyPrice,
+        boughtToday: false,
+        alreadyHeld: false,
+        planReady: true,
+        candidateAllowed: true,
+        orRange,
+        quoteMaxAgeMs: 10 * MIN,
+        entryDeadlineMs,
+        entryConfig,
+      }
+      const cutoffInput: SwingEntryInput = {
+        ...baseInput,
+        nowMs: cutoffMs + 30_000,
+        quote: { price: pc, observedAtMs: cutoffMs + 30_000 },
+      }
+      const evAtCutoff = assessSecondBreakoutWithPriorWarmup(cutoffInput, prev.bars, req.previousSession, rawPrevClose, pc)
+      if (isEligibleBackfillCandidate({ action: evAtCutoff.status === 'passed' ? 'pass' : 'defer', reason: evAtCutoff.reason, policy: SWING_POLICY_VERSION, atrOnce: evAtCutoff }, null, cutoffMs)) {
+        candidatesWithFirstSignal.add(sym)
+        preparedBackups.set(sym, { sym, today, prev, pc, rawPrevClose, orHigh, orLow, baseInput })
+      }
+    }
+  }
+
+  const transfers = selectL4InPlanBackfills({
+    plan: validatedPlan,
+    review: baseReview,
+    tradeDate: req.tradeDate,
+    nowMs: cutoffMs,
+    backfillCutoff,
+    roundTripCost,
+    donorSymbolsWithoutFirstSignal,
+    candidatesWithFirstSignal,
+    activePositionSymbols: heldSet,
+    blockedSymbols: blockedSet,
+    maxPositions: meta.exitParams.maxPositions,
+  })
+
+  const backfilledFromSet = new Set(transfers.map((t) => t.fromSymbol))
+
+  for (const ctx of preparedTargets) {
+    if (backfilledFromSet.has(ctx.sym)) {
+      results[ctx.sym] = {
+        symbol: ctx.sym,
+        status: 'unfilled',
+        filled: false,
+        fillMs: null,
+        fillMinute: null,
+        fillPrice: null,
+        reason: 'l4_in_plan_backfilled',
+        evidenceStatus: 'none',
+        firstSignalMs: null,
+        triggerMs: null,
+        triggerKind: null,
+        orHigh: ctx.orHigh,
+        orLow: ctx.orLow,
+        flatOpenMinutes: ctx.today.flat,
+        unpatchedMinutes: ctx.today.unpatched,
+      }
+      continue
+    }
+    const evalInput: SwingEntryInput = {
+      ...ctx.baseInput,
+      nowMs: end + 30_000,
+      quote: { price: ctx.pc, observedAtMs: end + 30_000 },
+    }
+    const ev = assessSecondBreakoutWithPriorWarmup(evalInput, ctx.prev.bars, req.previousSession, ctx.rawPrevClose, ctx.pc)
+    results[ctx.sym] = simulateTargetExecutionFromEvidence({
+      sym: ctx.sym,
+      tradeDate: req.tradeDate,
+      pc: ctx.pc,
+      baseInput: ctx.baseInput,
+      ev,
+      todayBars: ctx.today.bars,
+      flatOpenMinutes: ctx.today.flat,
+      unpatchedMinutes: ctx.today.unpatched,
+      orHigh: ctx.orHigh,
+      orLow: ctx.orLow,
+      entryDeadlineMs,
+      secondWaitingDeadlineFill: gateParams.secondWaitingDeadlineFill,
+      earliestFillMs: null,
+    })
+  }
+
+  for (const transfer of transfers) {
+    const ctx = preparedBackups.get(transfer.toSymbol)
+    if (!ctx) continue
+    const budget = transfer.weight * req.nav
+    const minGate = entryMinPositionGate({
+      txValue: budget,
+      minPositionValue: gateParams.minPositionValue,
+      authorizedL4Partial: false,
+      l4TargetContinuation: false,
+      l4DailyPlanFirstWholeLot: false,
+      authorizedTotalValue: budget,
+    })
+    if (minGate === 'below_min') {
+      results[ctx.sym] = {
+        symbol: ctx.sym,
+        status: 'unfilled',
+        filled: false,
+        fillMs: null,
+        fillMinute: null,
+        fillPrice: null,
+        reason: 'allocator_budget_below_min',
+        evidenceStatus: 'none',
+        firstSignalMs: null,
+        triggerMs: null,
+        triggerKind: null,
+        orHigh: ctx.orHigh,
+        orLow: ctx.orLow,
+        flatOpenMinutes: ctx.today.flat,
+        unpatchedMinutes: ctx.today.unpatched,
+      }
+      continue
+    }
+    const evalInput: SwingEntryInput = {
+      ...ctx.baseInput,
+      nowMs: end + 30_000,
+      quote: { price: ctx.pc, observedAtMs: end + 30_000 },
+    }
+    const ev = assessSecondBreakoutWithPriorWarmup(evalInput, ctx.prev.bars, req.previousSession, ctx.rawPrevClose, ctx.pc)
+    results[ctx.sym] = simulateTargetExecutionFromEvidence({
+      sym: ctx.sym,
+      tradeDate: req.tradeDate,
+      pc: ctx.pc,
+      baseInput: ctx.baseInput,
+      ev,
+      todayBars: ctx.today.bars,
+      flatOpenMinutes: ctx.today.flat,
+      unpatchedMinutes: ctx.today.unpatched,
+      orHigh: ctx.orHigh,
+      orLow: ctx.orLow,
+      entryDeadlineMs,
+      secondWaitingDeadlineFill: gateParams.secondWaitingDeadlineFill,
+      earliestFillMs: cutoffMs,
+    })
+  }
+
+  const executionReview = transfers.length > 0
+    ? await applyBackfillsToDailyReview({
+        plan: validatedPlan,
+        previous: baseReview,
+        tradeDate: req.tradeDate,
+        nowMs: cutoffMs,
+        transfers,
+      })
+    : undefined
+
+  return {
+    meta,
+    results,
+    backfills: transfers,
+    ...(executionReview ? { executionReview } : {}),
+  }
 }
 
 export type ExitReplayNormalizedReason =

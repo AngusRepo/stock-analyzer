@@ -46732,7 +46732,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
-      "lock_rationale": "Atomic retention delete + release receipt in ONE statement (WITH del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...) SELECT ..., CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END); serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout, aligned byte-for-byte with PR #927 retentionExactRows.ts) + ascending <key> FOR UPDATE row lock + column-by-column compare before delete."
+      "lock_rationale": "Atomic retention delete + release receipt in ONE statement (WITH del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...) SELECT ..., CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END); serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout, aligned byte-for-byte with PR #927 retentionExactRows.ts) + static fixed-allowlist ascending <key> FOR UPDATE row lock (43 PG retention-eligible tables; execution.broker_execution_*, research.strategy_mining_runs, core.* excluded fail-closed) + static FOR SHARE floor guard + column-by-column compare before delete."
     },
     {
       "statement_key": "multi_domain:read:fa31f8b5f5c5cb79",

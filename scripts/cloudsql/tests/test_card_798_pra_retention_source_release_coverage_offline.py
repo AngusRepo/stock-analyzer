@@ -150,10 +150,10 @@ class TestCard798PrACoverageOffline(unittest.TestCase):
 
         catalog_inv_keys = {s.inventory_key for s in self.dual.values()}
         self.assertEqual(catalog_inv_keys, inv_keys)
-        self.assertEqual(len(self.dual), 15)  # 1 meta_shadow + 7 select_receipt + 7 atomic_delete_receipt
+        self.assertEqual(len(self.dual), 13)  # 1 meta_shadow + 7 select_receipt + 5 atomic_delete_receipt (PG-eligible domains)
         self.assertEqual(set(self.dual.keys()), live_mod.COVERED_CASE_KEYS)
 
-    def test_02_all_15_dual_sql_pairs_semantics(self) -> None:
+    def test_02_all_13_dual_sql_pairs_semantics(self) -> None:
         errs: list[str] = []
         for spec in self.dual.values():
             errs.extend(validate_dual_sql_semantics(spec))
@@ -300,7 +300,7 @@ class TestCard798PrACoverageOffline(unittest.TestCase):
 
     def test_05_sha_lockfile_matches_live_catalog(self) -> None:
         entries = cat.build_sha_lock_entries(REPO_ROOT)
-        self.assertEqual(len(entries), 41)
+        self.assertEqual(len(entries), 90)
         errs = verify_parity_sha_lockfile(LOCKFILE_PATH, entries)
         self.assertEqual(errs, [], f"Live parity SHA lockfile drift: {errs}")
 
@@ -365,7 +365,7 @@ class TestCard798PrACoverageOffline(unittest.TestCase):
                 cat.build_live_plan_for_source(src, [{"__cursor_key": 1, "__archive_date": "2024-01-02", "id": 1}])
         # Released-date-floor tables lock out writers; other tables do not
         floor_plan = self.locks["decision_log_plan"]
-        self.assertEqual(floor_plan["tableLockSql"], 'LOCK TABLE learning."strategy_decision_log" IN SHARE ROW EXCLUSIVE MODE')
+        self.assertEqual(floor_plan["tableLockSql"], "LOCK TABLE learning.strategy_decision_log IN SHARE ROW EXCLUSIVE MODE")
         self.assertIsNone(cat.build_live_plan_for_source(base_source, [good_row])["tableLockSql"])
 
         # Safe DSN guard
@@ -374,6 +374,72 @@ class TestCard798PrACoverageOffline(unittest.TestCase):
             assert_safe_local_test_dsn("postgresql://postgres@10.0.0.5:5432/stockvision")
         with self.assertRaises(UnsafeParityDatabaseError):
             assert_safe_local_test_dsn("postgresql://postgres@127.0.0.1:55534/stockvision")
+
+    def test_07_static_allowlist_locks_and_fail_closed_rejection(self) -> None:
+        """PR #965 CR r3: fixed static allowlists for FOR UPDATE, FOR SHARE, and LOCK TABLE; non-allowlisted tables throw immediately."""
+        import scan_domain_writers as sdw
+
+        row_allowlist: dict[str, str] = self.locks["row_lock_allowlist"]
+        table_allowlist: dict[str, str] = self.locks["table_lock_allowlist"]
+        floor_allowlist: dict[str, str] = self.locks["floor_guard_share_allowlist"]
+
+        expected_targets = {
+            f"{dom}.{tbl}"
+            for dom, tbls in sdw.RETENTION_EXACT_DELETE_TABLES_BY_DOMAIN.items()
+            if dom != "execution"
+            for tbl in tbls
+        }
+        self.assertEqual(len(expected_targets), 43)
+        self.assertEqual(set(row_allowlist.keys()), expected_targets)
+        self.assertEqual(len(table_allowlist), 10)
+        self.assertEqual(set(floor_allowlist.keys()), {"learning", "market"})
+
+        # Zero dynamic interpolation in source for FOR UPDATE / FOR SHARE / LOCK TABLE
+        src_text = (REPO_ROOT / cat.TARGET_FILE).read_text(encoding="utf-8")
+        self.assertNotRegex(src_text, r"FROM\s+\$\{[^}]+\}[^\n`'\"]*FOR\s+(?:UPDATE|SHARE)")
+        self.assertNotRegex(src_text, r"LOCK\s+TABLE\s+\$\{")
+        self.assertNotIn("FROM ${qualifiedTable} WHERE ${keyIdent}", src_text)
+
+        # Every allowlisted SQL is complete & static (no ${...})
+        for target, sql in row_allowlist.items():
+            dom, tbl = target.split(".", 1)
+            self.assertNotIn("${", sql)
+            self.assertIn(f'FROM {dom}."{tbl}"', sql)
+            self.assertTrue(sql.endswith("ASC FOR UPDATE"), sql)
+        for target, sql in table_allowlist.items():
+            self.assertNotIn("${", sql)
+            self.assertEqual(sql, f"LOCK TABLE {target} IN SHARE ROW EXCLUSIVE MODE")
+        for dom, sql in floor_allowlist.items():
+            self.assertNotIn("${", sql)
+            self.assertIn(f"FROM {dom}.{dom}_retention_releases_v1", sql)
+            self.assertTrue(sql.endswith("FOR SHARE"), sql)
+
+        # Fail-closed rejection: tables outside allowlist (incl. execution.broker_execution_*, strategy_mining_runs, core.*, cross-domain)
+        rejected_cases = [
+            ("paper", "not_a_retention_table", "id"),
+            ("execution", "broker_execution_events", "legacy_rowid"),
+            ("execution", "broker_execution_legs", "legacy_rowid"),
+            ("execution", "broker_execution_intents", "legacy_rowid"),
+            ("research", "strategy_mining_runs", "legacy_rowid"),
+            ("core", "daily_recommendations", "id"),
+            ("paper", "theme_signals", "id"),
+            ("learning", "exit_shadow_log", "id"),
+        ]
+        for dom, tbl, key_col in rejected_cases:
+            with self.assertRaisesRegex(RuntimeError, "retention_source_release_table_not_allowlisted"):
+                cat.call_live_lock_builder("buildRetentionSourceReleaseRowLockPg", [dom, tbl, key_col], repo_root=REPO_ROOT)
+
+        # Wrong key column on an allowlisted table must fail closed
+        with self.assertRaisesRegex(RuntimeError, "retention_pg_key_column_invalid"):
+            cat.call_live_lock_builder("buildRetentionSourceReleaseRowLockPg", ["paper", "exit_shadow_log", "legacy_rowid"], repo_root=REPO_ROOT)
+
+        # Invalid floor-guard domain & non-floor table lock must fail closed
+        for bad_dom in ("paper", "execution", "core", "ops", "research", "bogus"):
+            with self.assertRaisesRegex(RuntimeError, "retention_source_release_floor_domain_invalid"):
+                cat.call_live_lock_builder("buildRetentionSourceReleaseFloorGuardSharePg", [bad_dom], repo_root=REPO_ROOT)
+        for dom, tbl in (("paper", "exit_shadow_log"), ("learning", "predictions"), ("execution", "broker_execution_events")):
+            with self.assertRaisesRegex(RuntimeError, "retention_source_release_table_lock_not_allowlisted"):
+                cat.call_live_lock_builder("buildRetentionSourceReleaseTableLockPg", [dom, tbl], repo_root=REPO_ROOT)
 
 
 if __name__ == "__main__":

@@ -199,9 +199,12 @@ ON CONFLICT (policy_id) DO UPDATE SET
   updated_at = ${PG_SOURCE_RELEASE_NOW_UTC_EXPR}
 `.trim()
 
-// Exact PG row-key column (`id` vs `legacy_rowid`), aligned with PR #927 `PG_RETENTION_KEY_COLUMN_BY_TABLE`.
+// Exact PG row-key column (`id` vs `legacy_rowid`) for the 43 PG retention-eligible tables
+// (aligned with `scan_domain_writers.RETENTION_EXACT_DELETE_TABLES_BY_DOMAIN`, excluding
+// `execution.broker_execution_*` which are skipped in PG mode / owned exclusively by `sv_gateway`
+// per Card #1011 & W4, and excluding archive-only `research.strategy_mining_runs` per Card #655 HC-15).
 const PG_SOURCE_RELEASE_KEY_COL_BY_TABLE: Readonly<Record<string, 'id' | 'legacy_rowid'>> = {
-  // market
+  // market (14)
   stock_prices: 'id',
   technical_indicators: 'id',
   chip_data: 'id',
@@ -216,7 +219,7 @@ const PG_SOURCE_RELEASE_KEY_COL_BY_TABLE: Readonly<Record<string, 'id' | 'legacy
   canonical_institutional_amount_daily: 'legacy_rowid',
   canonical_regime_context_daily: 'legacy_rowid',
   market_trading_sessions: 'legacy_rowid',
-  // learning
+  // learning (16)
   predictions: 'id',
   s12_replay_trade_outcomes: 'id',
   s12_structure_snapshots: 'id',
@@ -233,27 +236,153 @@ const PG_SOURCE_RELEASE_KEY_COL_BY_TABLE: Readonly<Record<string, 'id' | 'legacy
   strategy_candidate_contexts: 'legacy_rowid',
   strategy_decision_log: 'legacy_rowid',
   strategy_label_matrix_v4: 'legacy_rowid',
-  // ops
+  // ops (2)
   screener_funnel_items: 'id',
   price_horizon_projection_runs: 'legacy_rowid',
-  // execution
-  broker_execution_events: 'legacy_rowid',
-  broker_execution_legs: 'legacy_rowid',
-  broker_execution_intents: 'legacy_rowid',
-  // paper
+  // paper (6)
   exit_shadow_log: 'id',
   paper_decision_attribution: 'id',
   paper_execution_events: 'id',
   pending_buy_filter_audit: 'id',
   pending_buy_items: 'id',
   pending_buy_runs: 'id',
-  // research
+  // research (5)
   backtest_results: 'id',
   monte_carlo_results: 'id',
   pbo_results: 'id',
   analysis_runs: 'legacy_rowid',
   pbo_attempt_receipts: 'legacy_rowid',
-  strategy_mining_runs: 'legacy_rowid',
+}
+
+// Explicit static `FOR UPDATE` row-lock SQL per retention-eligible `(domain, table)` pair (43 tables).
+// Every statement is a complete static SQL literal (no dynamic table-name interpolation) so the W4
+// least-privilege grant generator (`build_w4_grants.py`) statically grants `UPDATE` on each table
+// without loosening schema-wide grants. `execution.broker_execution_*`, `research.strategy_mining_runs`,
+// and `core.*` are intentionally excluded (fail-closed).
+export const PG_SOURCE_RELEASE_ROW_LOCK_SQL_BY_TARGET: Readonly<Record<string, string>> = {
+  // market (14)
+  'market.stock_prices':
+    `SELECT "id" FROM market."stock_prices" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'market.technical_indicators':
+    `SELECT "id" FROM market."technical_indicators" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'market.chip_data':
+    `SELECT "id" FROM market."chip_data" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'market.margin_data':
+    `SELECT "id" FROM market."margin_data" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'market.sector_flow':
+    `SELECT "id" FROM market."sector_flow" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'market.sector_flow_stocks':
+    `SELECT "id" FROM market."sector_flow_stocks" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'market.stock_theme_features':
+    `SELECT "id" FROM market."stock_theme_features" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'market.theme_signals':
+    `SELECT "id" FROM market."theme_signals" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'market.canonical_broker_rank_daily':
+    `SELECT "legacy_rowid" FROM market."canonical_broker_rank_daily" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'market.canonical_fundamental_features':
+    `SELECT "legacy_rowid" FROM market."canonical_fundamental_features" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'market.canonical_futures_daily':
+    `SELECT "legacy_rowid" FROM market."canonical_futures_daily" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'market.canonical_institutional_amount_daily':
+    `SELECT "legacy_rowid" FROM market."canonical_institutional_amount_daily" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'market.canonical_regime_context_daily':
+    `SELECT "legacy_rowid" FROM market."canonical_regime_context_daily" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'market.market_trading_sessions':
+    `SELECT "legacy_rowid" FROM market."market_trading_sessions" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  // learning (16)
+  'learning.predictions':
+    `SELECT "id" FROM learning."predictions" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'learning.s12_replay_trade_outcomes':
+    `SELECT "id" FROM learning."s12_replay_trade_outcomes" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'learning.s12_structure_snapshots':
+    `SELECT "id" FROM learning."s12_structure_snapshots" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'learning.canonical_selection_labels_v4':
+    `SELECT "legacy_rowid" FROM learning."canonical_selection_labels_v4" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.canonical_selection_outcomes_v1':
+    `SELECT "legacy_rowid" FROM learning."canonical_selection_outcomes_v1" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.dataset_snapshots':
+    `SELECT "legacy_rowid" FROM learning."dataset_snapshots" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.meta_shadow_decisions':
+    `SELECT "legacy_rowid" FROM learning."meta_shadow_decisions" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.persona_opinions':
+    `SELECT "legacy_rowid" FROM learning."persona_opinions" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.pit_factor_shadow_daily_v1':
+    `SELECT "legacy_rowid" FROM learning."pit_factor_shadow_daily_v1" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.price_horizon_label_rejections_v1':
+    `SELECT "legacy_rowid" FROM learning."price_horizon_label_rejections_v1" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.price_horizon_labels_v1':
+    `SELECT "legacy_rowid" FROM learning."price_horizon_labels_v1" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.price_horizon_labels_v2':
+    `SELECT "legacy_rowid" FROM learning."price_horizon_labels_v2" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.selection_reference_snapshots_v1':
+    `SELECT "legacy_rowid" FROM learning."selection_reference_snapshots_v1" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.strategy_candidate_contexts':
+    `SELECT "legacy_rowid" FROM learning."strategy_candidate_contexts" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.strategy_decision_log':
+    `SELECT "legacy_rowid" FROM learning."strategy_decision_log" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'learning.strategy_label_matrix_v4':
+    `SELECT "legacy_rowid" FROM learning."strategy_label_matrix_v4" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  // ops (2)
+  'ops.screener_funnel_items':
+    `SELECT "id" FROM ops."screener_funnel_items" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'ops.price_horizon_projection_runs':
+    `SELECT "legacy_rowid" FROM ops."price_horizon_projection_runs" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  // paper (6)
+  'paper.exit_shadow_log':
+    `SELECT "id" FROM paper."exit_shadow_log" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'paper.paper_decision_attribution':
+    `SELECT "id" FROM paper."paper_decision_attribution" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'paper.paper_execution_events':
+    `SELECT "id" FROM paper."paper_execution_events" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'paper.pending_buy_filter_audit':
+    `SELECT "id" FROM paper."pending_buy_filter_audit" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'paper.pending_buy_items':
+    `SELECT "id" FROM paper."pending_buy_items" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'paper.pending_buy_runs':
+    `SELECT "id" FROM paper."pending_buy_runs" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  // research (5)
+  'research.backtest_results':
+    `SELECT "id" FROM research."backtest_results" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'research.monte_carlo_results':
+    `SELECT "id" FROM research."monte_carlo_results" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'research.pbo_results':
+    `SELECT "id" FROM research."pbo_results" WHERE "id" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "id" ASC FOR UPDATE`,
+  'research.analysis_runs':
+    `SELECT "legacy_rowid" FROM research."analysis_runs" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+  'research.pbo_attempt_receipts':
+    `SELECT "legacy_rowid" FROM research."pbo_attempt_receipts" WHERE "legacy_rowid" IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY "legacy_rowid" ASC FOR UPDATE`,
+}
+
+// Explicit static `LOCK TABLE` SQL for the 10 released-date-floor tables (2 learning + 8 market).
+export const PG_SOURCE_RELEASE_TABLE_LOCK_SQL_BY_TARGET: Readonly<Record<string, string>> = {
+  'learning.strategy_decision_log':
+    'LOCK TABLE learning.strategy_decision_log IN SHARE ROW EXCLUSIVE MODE',
+  'learning.price_horizon_labels_v2':
+    'LOCK TABLE learning.price_horizon_labels_v2 IN SHARE ROW EXCLUSIVE MODE',
+  'market.canonical_broker_rank_daily':
+    'LOCK TABLE market.canonical_broker_rank_daily IN SHARE ROW EXCLUSIVE MODE',
+  'market.stock_theme_features':
+    'LOCK TABLE market.stock_theme_features IN SHARE ROW EXCLUSIVE MODE',
+  'market.theme_signals':
+    'LOCK TABLE market.theme_signals IN SHARE ROW EXCLUSIVE MODE',
+  'market.sector_flow':
+    'LOCK TABLE market.sector_flow IN SHARE ROW EXCLUSIVE MODE',
+  'market.sector_flow_stocks':
+    'LOCK TABLE market.sector_flow_stocks IN SHARE ROW EXCLUSIVE MODE',
+  'market.canonical_regime_context_daily':
+    'LOCK TABLE market.canonical_regime_context_daily IN SHARE ROW EXCLUSIVE MODE',
+  'market.canonical_institutional_amount_daily':
+    'LOCK TABLE market.canonical_institutional_amount_daily IN SHARE ROW EXCLUSIVE MODE',
+  'market.canonical_futures_daily':
+    'LOCK TABLE market.canonical_futures_daily IN SHARE ROW EXCLUSIVE MODE',
+}
+
+// Explicit static `FOR SHARE` floor-guard SQL for the 2 released-date-floor domains (`learning`, `market`).
+export const PG_SOURCE_RELEASE_FLOOR_GUARD_SHARE_SQL_BY_DOMAIN: Readonly<Record<'learning' | 'market', string>> = {
+  learning:
+    'SELECT artifact_id FROM learning.learning_retention_releases_v1 WHERE dataset_id = $1 AND artifact_id >= $2 ORDER BY artifact_id ASC FOR SHARE',
+  market:
+    'SELECT artifact_id FROM market.market_retention_releases_v1 WHERE dataset_id = $1 AND artifact_id >= $2 ORDER BY artifact_id ASC FOR SHARE',
 }
 
 export interface PgRetentionSourceReleaseOptions {
@@ -322,8 +451,13 @@ function validateAndCollectPgReleaseBatch(
   }
   const deleteTable = source.deleteTable
   pgReleaseIdent(deleteTable)
-  const keyCol = opts?.pgKeyColumn ?? PG_SOURCE_RELEASE_KEY_COL_BY_TABLE[deleteTable]
-  if (keyCol !== 'id' && keyCol !== 'legacy_rowid') {
+  const targetKey = `${domain}.${deleteTable}`
+  if (!Object.prototype.hasOwnProperty.call(PG_SOURCE_RELEASE_ROW_LOCK_SQL_BY_TARGET, targetKey)) {
+    throw new Error(`retention_source_release_table_not_allowlisted:${targetKey}`)
+  }
+  const expectedKeyCol = PG_SOURCE_RELEASE_KEY_COL_BY_TABLE[deleteTable]
+  const keyCol = opts?.pgKeyColumn ?? expectedKeyCol
+  if ((keyCol !== 'id' && keyCol !== 'legacy_rowid') || keyCol !== expectedKeyCol) {
     throw new Error('retention_pg_key_column_invalid')
   }
   const columns = Object.keys(rows[0]).filter((key) => key !== '__cursor_key' && key !== '__archive_date').sort()
@@ -405,10 +539,14 @@ export function buildSelectSourceReleaseReceiptPg(domain: string): string {
 // cooperation from writers that take another advisory lock, or none (theme_signals, stock_theme_features).
 export function buildRetentionSourceReleaseTableLockPg(domain: string, deleteTable: string): string {
   sourceReleaseTable(domain)
-  return `LOCK TABLE ${domain}.${pgReleaseIdent(deleteTable)} IN SHARE ROW EXCLUSIVE MODE`
+  const targetKey = `${domain}.${deleteTable}`
+  if (!Object.prototype.hasOwnProperty.call(PG_SOURCE_RELEASE_TABLE_LOCK_SQL_BY_TARGET, targetKey)) {
+    throw new Error(`retention_source_release_table_lock_not_allowlisted:${targetKey}`)
+  }
+  return PG_SOURCE_RELEASE_TABLE_LOCK_SQL_BY_TARGET[targetKey]
 }
 
-// Step 3: ascending `<key>` row-level `FOR UPDATE` lock (aligned byte-for-byte with PR #927 `buildExactRetentionDeleteRowLockPg`).
+// Step 3: ascending `<key>` row-level `FOR UPDATE` lock via explicit fixed allowlist (no dynamic table interpolation).
 export function buildRetentionSourceReleaseRowLockPg(
   domain: string,
   deleteTable: string,
@@ -416,9 +554,13 @@ export function buildRetentionSourceReleaseRowLockPg(
 ): string {
   sourceReleaseTable(domain)
   if (keyCol !== 'id' && keyCol !== 'legacy_rowid') throw new Error('retention_pg_key_column_invalid')
-  const keyIdent = pgReleaseIdent(keyCol)
-  const qualifiedTable = `${domain}.${pgReleaseIdent(deleteTable)}`
-  return `SELECT ${keyIdent} FROM ${qualifiedTable} WHERE ${keyIdent} IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY ${keyIdent} ASC FOR UPDATE`
+  const targetKey = `${domain}.${deleteTable}`
+  if (!Object.prototype.hasOwnProperty.call(PG_SOURCE_RELEASE_ROW_LOCK_SQL_BY_TARGET, targetKey)) {
+    throw new Error(`retention_source_release_table_not_allowlisted:${targetKey}`)
+  }
+  const expectedKeyCol = PG_SOURCE_RELEASE_KEY_COL_BY_TABLE[deleteTable]
+  if (keyCol !== expectedKeyCol) throw new Error('retention_pg_key_column_invalid')
+  return PG_SOURCE_RELEASE_ROW_LOCK_SQL_BY_TARGET[targetKey]
 }
 
 // Step 4: column-by-column verification against archived payload (after `FOR UPDATE`, before cold stats & delete).
@@ -519,8 +661,10 @@ RETURNING artifact_id, checksum, dataset_id, row_count, released_at`
 
 // Step 7 helpers (aligned byte-for-byte with PR #951 `learningReleasedDateFloor.ts`).
 export function buildRetentionSourceReleaseFloorGuardSharePg(domain: 'learning' | 'market'): string {
-  const releaseTable = sourceReleaseTable(domain)
-  return `SELECT artifact_id FROM ${domain}.${releaseTable} WHERE dataset_id = $1 AND artifact_id >= $2 ORDER BY artifact_id ASC FOR SHARE`
+  if (!Object.prototype.hasOwnProperty.call(PG_SOURCE_RELEASE_FLOOR_GUARD_SHARE_SQL_BY_DOMAIN, domain)) {
+    throw new Error('retention_source_release_floor_domain_invalid')
+  }
+  return PG_SOURCE_RELEASE_FLOOR_GUARD_SHARE_SQL_BY_DOMAIN[domain]
 }
 
 export function buildRetentionSourceReleaseRaiseFloorPg(domain: 'learning' | 'market'): string {

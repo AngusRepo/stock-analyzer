@@ -45,7 +45,7 @@ LOCKFILE_PATH = CLOUDSQL_DIR / "card_798_pra_retention_source_release_parity_sha
 COVERED_CASE_KEYS: frozenset[str] = frozenset(
     {cat.INV_KEY_META_SHADOW_COLD_STATS}
     | {f"{cat.INV_KEY_SELECT_RECEIPT}:{dom}" for dom in cat.ALL_DOMAINS}
-    | {f"{cat.INV_KEY_INSERT_RECEIPT}:{dom}" for dom in cat.ALL_DOMAINS}
+    | {f"{cat.INV_KEY_INSERT_RECEIPT}:{dom}" for dom in cat.PG_DELETE_ELIGIBLE_DOMAINS}
 )
 
 
@@ -518,49 +518,16 @@ class TestCard798PrARetentionSourceReleaseLive(unittest.TestCase):
             self.assertTrue(rep.ok, rep.to_dict())
             self.assertEqual(rep.columns, ("artifact_id", "checksum", "dataset_id", "row_count", "released_at"))
 
-    def test_03_atomic_delete_and_receipt_all_7_domains_parity(self) -> None:
-        """G1 Statement 3 (`multi_domain:write:7e3f6e3a8141ef7a`): D1 exact DELETE + receipt vs PG 7-step atomic DELETE + receipt across ALL 7 domains."""
-        domain_fixtures: list[tuple[str, dict[str, Any], list[dict[str, Any]], dict[str, Any] | None, Any]] = []
+    def test_03_atomic_delete_and_receipt_all_5_eligible_domains_parity(self) -> None:
+        """G1 Statement 3 (`multi_domain:write:7e3f6e3a8141ef7a`): D1 exact DELETE + receipt vs PG 7-step atomic DELETE + receipt across ALL 5 PG-eligible domains (and fail-closed on core/execution)."""
 
-        # Helper to seed each domain's representative table identically in SQLite & PG16
+        # Helper to seed each PG-eligible domain's representative table identically in SQLite & PG16
         def seed_domain(dom: str):
             scon = self._fresh_sqlite_domain(dom)
             rel_tbl = f"{dom}_retention_releases_v1"
             _raw_exec(self.pg_conn, f"TRUNCATE {dom}.{rel_tbl} RESTART IDENTITY CASCADE")
 
-            if dom == "core":
-                scon.execute("DELETE FROM daily_recommendations")
-                _raw_exec(self.pg_conn, "TRUNCATE core.daily_recommendations RESTART IDENTITY CASCADE")
-                row = (1, "2024-01-02", "2330", "TSMC", 1, 95.5, "strong")
-                scon.execute(
-                    "INSERT INTO daily_recommendations (id, date, symbol, name, rank, score, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    row,
-                )
-                _raw_exec(
-                    self.pg_conn,
-                    "INSERT INTO core.daily_recommendations (id, date, symbol, name, rank, score, reason) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                    row,
-                )
-                archived = [{"__cursor_key": 1, "__archive_date": "2024-01-02", "id": 1, "date": "2024-01-02", "symbol": "2330", "name": "TSMC", "rank": 1, "score": 95.5, "reason": "strong"}]
-                src = {"datasetId": "daily_recommendations", "sourceDomain": "core", "fromSql": "daily_recommendations", "selectSql": "daily_recommendations.*", "keyExpression": "daily_recommendations.rowid", "dateExpression": "daily_recommendations.date", "eligibilitySql": "1=1", "deleteTable": "daily_recommendations", "deleteKeyColumn": "rowid"}
-                opts = {"pgKeyColumn": "id"}
-            elif dom == "execution":
-                scon.execute("DELETE FROM broker_execution_events")
-                _raw_exec(self.pg_conn, "TRUNCATE execution.broker_execution_events RESTART IDENTITY CASCADE")
-                row = (1, "ev-1", "SUBMIT_ACK", "ok", "2024-01-02 09:00:00", '{"ok":true}', "broker", "2024-01-02 09:00:01")
-                scon.execute(
-                    "INSERT INTO broker_execution_events (rowid, event_id, event_type, event_status, event_time, payload_json, source, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    row,
-                )
-                _raw_exec(
-                    self.pg_conn,
-                    "INSERT INTO execution.broker_execution_events (legacy_rowid, event_id, event_type, event_status, event_time, payload_json, source, received_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                    row,
-                )
-                archived = [{"__cursor_key": 1, "__archive_date": "2024-01-02", "event_id": "ev-1", "event_type": "SUBMIT_ACK", "event_status": "ok", "event_time": "2024-01-02 09:00:00", "payload_json": '{"ok":true}', "source": "broker", "received_at": "2024-01-02 09:00:01"}]
-                src = {"datasetId": "broker_execution_events", "sourceDomain": "execution", "fromSql": "broker_execution_events", "selectSql": "broker_execution_events.*", "keyExpression": "broker_execution_events.rowid", "dateExpression": "broker_execution_events.event_time", "eligibilitySql": "1=1", "deleteTable": "broker_execution_events", "deleteKeyColumn": "rowid"}
-                opts = {"pgKeyColumn": "legacy_rowid"}
-            elif dom == "learning":
+            if dom == "learning":
                 self._reset_learning_meta_shadow()
                 src, archived = self._seed_meta_shadow_pair(both=True)
                 opts = None
@@ -635,7 +602,7 @@ class TestCard798PrARetentionSourceReleaseLive(unittest.TestCase):
 
         checksum = "sha256:" + "c" * 64
         cutoff = "2025-01-01"
-        for dom in cat.ALL_DOMAINS:
+        for dom in cat.PG_DELETE_ELIGIBLE_DOMAINS:
             src, archived, opts = seed_domain(dom)
             scon = self.sqlite_by_domain[dom]
             rel_tbl = f"{dom}_retention_releases_v1"
@@ -1444,7 +1411,28 @@ class TestCard798PrARetentionSourceReleaseLive(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "Eligibility guard failed"):
             self._assert_eligibility_guard_rejects_ineligible_row(atomic_sql_override=mutated_sql)
 
-    # ── 6. Live SHA-256 Lockfile Write / Verify ──
+    # ── 6. Live Verification of ALL 55 Static Allowlist Lock SQLs + SHA-256 Lockfile ──
+
+    def test_16_all_55_static_allowlist_lock_sqls_execute_on_pg16(self) -> None:
+        """PR #965 CR r3: every single static FOR UPDATE (43), LOCK TABLE (10), and FOR SHARE (2) SQL executes cleanly on real PG16."""
+        locks = cat.load_retention_source_release_locks(REPO_ROOT)
+        row_allowlist = locks["row_lock_allowlist"]
+        table_allowlist = locks["table_lock_allowlist"]
+        floor_allowlist = locks["floor_guard_share_allowlist"]
+
+        self.assertEqual(len(row_allowlist), 43)
+        self.assertEqual(len(table_allowlist), 10)
+        self.assertEqual(len(floor_allowlist), 2)
+
+        for target, sql in sorted(row_allowlist.items()):
+            rows = _raw_exec(self.pg_conn, sql, ("[]",))
+            self.assertEqual(rows, [], target)
+        for target, sql in sorted(table_allowlist.items()):
+            _raw_exec(self.pg_conn, sql)
+        for dom, sql in sorted(floor_allowlist.items()):
+            rows = _raw_exec(self.pg_conn, sql, (f"probe_{dom}:released_floor", "released-floor:probe:2025-01-01"))
+            self.assertEqual(rows, [], dom)
+        self.pg_conn.rollback()
 
     def test_11_sha_lockfile_write_or_verify(self) -> None:
         entries = cat.build_sha_lock_entries(REPO_ROOT)

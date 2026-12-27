@@ -54,37 +54,19 @@ ALL_DOMAINS: tuple[str, ...] = (
     "research",
 )
 
-# Representative concrete tables across all 7 domains for concrete multi-domain PG builders.
+# 5 domains with Worker PG retention-delete eligibility.
+# `core` has zero retention-delete policies; `execution` (`broker_execution_*`) is skipped in PG
+# mode and exclusively owned by `sv_gateway` (Card #1011 / W4).
+PG_DELETE_ELIGIBLE_DOMAINS: tuple[str, ...] = (
+    "learning",
+    "market",
+    "ops",
+    "paper",
+    "research",
+)
+
+# Representative concrete tables across the 5 PG retention-delete-eligible domains.
 DOMAIN_SAMPLE_SPEC: dict[str, dict[str, Any]] = {
-    "core": {
-        "datasetId": "daily_recommendations",
-        "deleteTable": "daily_recommendations",
-        "pgKeyColumn": "id",
-        "dateExpression": "daily_recommendations.date",
-        "eligibilitySql": "1=1",
-        "sampleRow": {
-            "__cursor_key": 1,
-            "__archive_date": "2024-01-02",
-            "id": 1,
-            "date": "2024-01-02",
-            "symbol": "2330",
-        },
-    },
-    "execution": {
-        "datasetId": "broker_execution_events",
-        "deleteTable": "broker_execution_events",
-        "pgKeyColumn": "legacy_rowid",
-        "dateExpression": "broker_execution_events.event_time",
-        "eligibilitySql": "1=1",
-        "sampleRow": {
-            "__cursor_key": 1,
-            "__archive_date": "2024-01-02",
-            "event_id": "ev-1",
-            "event_type": "order_ack",
-            "event_status": "accepted",
-            "event_time": "2024-01-02 09:00:00",
-        },
-    },
     "learning": {
         "datasetId": "meta_shadow_decisions",
         "deleteTable": "meta_shadow_decisions",
@@ -265,13 +247,16 @@ module.registerHooks({
 
 const mod = await import(pathToFileURL(path.resolve(ROOT, 'worker/src/lib/retentionSourceRelease.ts')).href);
 
-const domains = ['core', 'execution', 'learning', 'market', 'ops', 'paper', 'research'];
+const allDomains = ['core', 'execution', 'learning', 'market', 'ops', 'paper', 'research'];
+const deleteDomains = ['learning', 'market', 'ops', 'paper', 'research'];
 const selectReceiptByDomain = {};
 const atomicDeleteByDomain = {};
 const planByDomain = {};
 
-for (const dom of domains) {
+for (const dom of allDomains) {
   selectReceiptByDomain[dom] = mod.buildSelectSourceReleaseReceiptPg(dom);
+}
+for (const dom of deleteDomains) {
   const spec = SAMPLES[dom];
   const source = {
     datasetId: spec.datasetId,
@@ -336,6 +321,9 @@ const out = {
     decisionLogTableLockSql: mod.buildRetentionSourceReleaseTableLockPg('learning', 'strategy_decision_log'),
     themeSignalsTableLockSql: mod.buildRetentionSourceReleaseTableLockPg('market', 'theme_signals'),
   },
+  rowLockAllowlist: mod.PG_SOURCE_RELEASE_ROW_LOCK_SQL_BY_TARGET,
+  tableLockAllowlist: mod.PG_SOURCE_RELEASE_TABLE_LOCK_SQL_BY_TARGET,
+  floorGuardShareAllowlist: mod.PG_SOURCE_RELEASE_FLOOR_GUARD_SHARE_SQL_BY_DOMAIN,
   metaShadowColdStatsUpsertSql: mod.META_SHADOW_COLD_STATS_UPSERT_PG_SQL,
   selectReceiptByDomain,
   atomicDeleteByDomain,
@@ -436,10 +424,67 @@ process.stdout.write(JSON.stringify(plan));
     return json.loads(proc.stdout)
 
 
+def call_live_lock_builder(
+    fn_name: str,
+    args: list[Any],
+    repo_root: Path = REPO_ROOT,
+) -> str:
+    """Invoke a live PG lock builder in `retentionSourceRelease.ts` (for fail-closed allowlist tests)."""
+    driver = r"""
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import module from 'node:module';
+
+const ROOT = process.env.CARD798_REPO_ROOT;
+const PAYLOAD = JSON.parse(process.env.CARD798_PAYLOAD_JSON);
+
+module.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && context.parentURL) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      const base = path.resolve(parentDir, specifier);
+      for (const cand of [base, base + '.ts', base + '.json', path.join(base, 'index.ts')]) {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          return { url: pathToFileURL(cand).href, shortCircuit: true };
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith('.json')) {
+      const raw = fs.readFileSync(fileURLToPath(url), 'utf8');
+      return { format: 'module', source: `export default ${raw};`, shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const mod = await import(pathToFileURL(path.resolve(ROOT, 'worker/src/lib/retentionSourceRelease.ts')).href);
+const out = mod[PAYLOAD.fn](...PAYLOAD.args);
+process.stdout.write(JSON.stringify(out));
+"""
+    env = dict(os.environ)
+    env["CARD798_REPO_ROOT"] = str(repo_root.resolve())
+    env["CARD798_PAYLOAD_JSON"] = json.dumps({"fn": fn_name, "args": args})
+    proc = subprocess.run(
+        ["node", "--experimental-transform-types", "--input-type=module", "-e", driver],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"{fn_name} failed: {proc.stderr or proc.stdout}")
+    return json.loads(proc.stdout)
+
+
 def load_all_retention_source_release_dual_sql(
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, RetentionSourceReleaseDualSql]:
-    """Load all 15 concrete dual-SQL pairs covering 100% of the 3 statements in `retentionSourceRelease.ts`."""
+    """Load all 13 concrete dual-SQL pairs covering 100% of the 3 statements in `retentionSourceRelease.ts`."""
     d1_map = extract_live_d1_statements(repo_root)
     missing = EXPECTED_INVENTORY_KEYS - set(d1_map.keys())
     if missing:
@@ -486,9 +531,9 @@ def load_all_retention_source_release_dual_sql(
             pg_sql=ts_bundle["selectReceiptByDomain"][dom],
         )
 
-    # 3. Statement 3: multi_domain:write:7e3f6e3a8141ef7a across all 7 domains (atomic DELETE + receipt)
+    # 3. Statement 3: multi_domain:write:7e3f6e3a8141ef7a across all 5 PG retention-delete-eligible domains
     w_d1 = d1_map[INV_KEY_INSERT_RECEIPT]
-    for dom in ALL_DOMAINS:
+    for dom in PG_DELETE_ELIGIBLE_DOMAINS:
         tbl = f"{dom}_retention_releases_v1"
         concrete_d1 = w_d1["raw_sql"].replace("${table}", tbl)
         case_key = f"{INV_KEY_INSERT_RECEIPT}:{dom}"
@@ -515,18 +560,21 @@ def load_retention_source_release_locks(repo_root: Path = REPO_ROOT) -> dict[str
     return {
         "tx_order": ts_bundle["txOrder"],
         "locks": ts_bundle["locks"],
+        "row_lock_allowlist": ts_bundle["rowLockAllowlist"],
+        "table_lock_allowlist": ts_bundle["tableLockAllowlist"],
+        "floor_guard_share_allowlist": ts_bundle["floorGuardShareAllowlist"],
         "row_locks_by_domain": {
-            dom: ts_bundle["atomicDeleteByDomain"][dom]["rowLockSql"] for dom in ALL_DOMAINS
+            dom: ts_bundle["atomicDeleteByDomain"][dom]["rowLockSql"] for dom in PG_DELETE_ELIGIBLE_DOMAINS
         },
         "verify_by_domain": {
-            dom: ts_bundle["planByDomain"][dom]["verifySql"] for dom in ALL_DOMAINS
+            dom: ts_bundle["planByDomain"][dom]["verifySql"] for dom in PG_DELETE_ELIGIBLE_DOMAINS
         },
         "decision_log_plan": ts_bundle["decisionLogPlan"],
     }
 
 
 def build_sha_lock_entries(repo_root: Path = REPO_ROOT) -> dict[str, tuple[str, str]]:
-    """Deterministic `(d1_sql, pg_sql)` lockfile entries covering all 15 pairs + standalone PG lock/verify/floor SQLs."""
+    """Deterministic `(d1_sql, pg_sql)` lockfile entries covering all 13 pairs + all 55 static lock SQLs."""
     dual = load_all_retention_source_release_dual_sql(repo_root)
     entries: dict[str, tuple[str, str]] = {
         k: (spec.d1_sql, spec.pg_sql) for k, spec in sorted(dual.items())
@@ -534,6 +582,12 @@ def build_sha_lock_entries(repo_root: Path = REPO_ROOT) -> dict[str, tuple[str, 
     lock_info = load_retention_source_release_locks(repo_root)
     for name, pg_sql in sorted(lock_info["locks"].items()):
         entries[f"lock:{name}"] = (f"__contract__:{name}", pg_sql)
+    for target, pg_sql in sorted(lock_info["row_lock_allowlist"].items()):
+        entries[f"row_lock_allowlist:{target}"] = (f"__contract__:row_lock_allowlist:{target}", pg_sql)
+    for target, pg_sql in sorted(lock_info["table_lock_allowlist"].items()):
+        entries[f"table_lock_allowlist:{target}"] = (f"__contract__:table_lock_allowlist:{target}", pg_sql)
+    for dom, pg_sql in sorted(lock_info["floor_guard_share_allowlist"].items()):
+        entries[f"floor_guard_share_allowlist:{dom}"] = (f"__contract__:floor_guard_share_allowlist:{dom}", pg_sql)
     for dom, pg_sql in sorted(lock_info["row_locks_by_domain"].items()):
         entries[f"row_lock:{dom}"] = (f"__contract__:row_lock:{dom}", pg_sql)
     for dom, pg_sql in sorted(lock_info["verify_by_domain"].items()):

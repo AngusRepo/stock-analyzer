@@ -58,13 +58,17 @@
         "SET LOCAL lock_timeout = '5s'",
         "RETENTION_SOURCE_RELEASE_LOCK_TIMEOUT_PG_SQL",
         "RETENTION_SOURCE_RELEASE_ADVISORY_LOCK_PG_SQL",
+        "PG_SOURCE_RELEASE_ROW_LOCK_SQL_BY_TARGET",
+        "PG_SOURCE_RELEASE_TABLE_LOCK_SQL_BY_TARGET",
+        "PG_SOURCE_RELEASE_FLOOR_GUARD_SHARE_SQL_BY_DOMAIN",
         "buildRetentionSourceReleaseTableLockPg",
         "buildRetentionSourceReleaseRowLockPg",
         "buildRetentionSourceReleaseVerifyPg",
         "buildAtomicDeleteAndReleaseReceiptPg",
-        "FOR UPDATE"
+        "FOR UPDATE",
+        "FOR SHARE"
       ],
-      "rationale": "Atomic retention delete + release receipt in ONE statement (WITH del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...) SELECT ..., CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END); serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout, aligned byte-for-byte with PR #927 retentionExactRows.ts) + ascending <key> FOR UPDATE row lock + column-by-column compare before delete."
+      "rationale": "Atomic retention delete + release receipt in ONE statement (WITH del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...) SELECT ..., CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END); serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout, aligned byte-for-byte with PR #927 retentionExactRows.ts) + static fixed-allowlist ascending <key> FOR UPDATE row lock (43 PG retention-eligible tables; execution.broker_execution_*, research.strategy_mining_runs, core.* excluded fail-closed) + static FOR SHARE floor guard + column-by-column compare before delete."
     }
   ]
 }

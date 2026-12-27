@@ -21,7 +21,6 @@ from services.paired_nav_journal import digest as journal_digest
 from test_l4_opb_v2 import v2_fixture
 
 REPO = Path(__file__).resolve().parents[2]
-LIVE_FIXTURE_DIR = Path(__file__).resolve().parent / 'fixtures' / 'd12_live'
 SAFE_CLOCK = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)  # 17:00 TW, outside all avoid windows
 GRANT_KEY = 'ml:active8:paper_runtime_approval:v1:test-repin-20261214-p1'
 OWNER_FROM = 'native-paper-v1:' + '1' * 64
@@ -37,42 +36,13 @@ def _tool():
 
 
 def _load_live_consumer(tmp_path: Path):
-    """Load live tools/live/d12_receipt.py + r4_gate_check.py + r4_gate_policy_v2.json.
-
-    When `origin/live/r17-r21` exists locally (including CI with `fetch-depth: 0`),
-    reads directly via `git show` and asserts byte-for-byte parity against
-    ml-controller/tests/fixtures/d12_live/ (synced to live/r17-r21 PR #832 / Card #901).
-    Falls back to the checked-in fixtures only in shallow/detached checkouts that
-    lack `origin/live/r17-r21`.
-    """
-    dst = tmp_path / 'live_consumer'
-    dst.mkdir(parents=True, exist_ok=True)
-    mapping = {
-        'd12_receipt.py': 'tools/live/d12_receipt.py',
-        'r4_gate_check.py': 'tools/live/r4_gate_check.py',
-        'r4_gate_policy_v2.json': 'docs/live/r4_gate_policy_v2.json',
-    }
-    used_git = True
-    for fname, git_path in mapping.items():
-        try:
-            content = subprocess.check_output(
-                ['git', '-C', str(REPO), 'show', f'origin/live/r17-r21:{git_path}'],
-                stderr=subprocess.DEVNULL,
-            )
-            fixture_bytes = (LIVE_FIXTURE_DIR / fname).read_bytes()
-            assert content == fixture_bytes, f'live fixture drift detected for {fname}'
-            (dst / fname).write_bytes(content)
-        except subprocess.CalledProcessError:
-            used_git = False
-            break
-    if not used_git:
-        for fname in mapping:
-            (dst / fname).write_bytes((LIVE_FIXTURE_DIR / fname).read_bytes())
-
-    spec = importlib.util.spec_from_file_location('live_d12_receipt', dst / 'd12_receipt.py')
+    """Load canonical tools/live/d12_receipt.py + r4_gate_check.py + docs/live/r4_gate_policy_v2.json."""
+    receipt_path = REPO / 'tools' / 'live' / 'd12_receipt.py'
+    policy_path = REPO / 'docs' / 'live' / 'r4_gate_policy_v2.json'
+    spec = importlib.util.spec_from_file_location('live_d12_receipt', receipt_path)
     receipt_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(receipt_mod)
-    return receipt_mod, receipt_mod.gate, dst / 'r4_gate_policy_v2.json'
+    return receipt_mod, receipt_mod.gate, policy_path
 
 
 def _make_world(

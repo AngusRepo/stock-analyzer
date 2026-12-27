@@ -11,27 +11,27 @@
     "shioaji-research",
     "worker/scripts"
   ],
-  "table_count": 6,
+  "table_count": 12,
   "summary": {
-    "static_writes_total": 19,
-    "static_writes_domain_db": 19,
-    "static_files_domain_db": 3,
+    "static_writes_total": 33,
+    "static_writes_domain_db": 33,
+    "static_files_domain_db": 8,
     "dynamic_writes_total": 74,
     "dynamic_writes_domain_db": 4,
     "dynamic_unresolved_count": 0,
-    "written_domain_tables_count": 6,
+    "written_domain_tables_count": 12,
     "unwritten_domain_tables_count": 0,
     "retention_write_sites_count": 2,
     "multi_row_idless_rowid_alias_count": 0
   },
   "sql_feature_summary": {
+    "insert_select": 2,
     "json_funcs": 1,
     "multi_row_values": 1,
-    "on_conflict": 4,
-    "returning": 2,
+    "on_conflict": 12,
+    "returning": 4,
     "rowid_predicate": 1,
-    "scalar_max_min_ifnull": 1,
-    "server_clock": 13,
+    "server_clock": 15,
     "with_cte": 1
   },
   "written_domain_tables": [
@@ -40,13 +40,19 @@
     "broker_execution_legs",
     "data_domain_cutover_probe_canary",
     "execution_retention_releases_v1",
+    "live_account_observations_v1",
+    "live_cash_flows_v1",
+    "live_daily_snapshots_v1",
+    "live_intake_alert_state_v1",
+    "live_intake_orders_v1",
+    "live_submission_control_v1",
     "risk_audit_log"
   ],
   "unwritten_domain_tables": [],
   "static_writers": [
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 109,
+      "line": 442,
       "verb": "INSERT INTO",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -69,7 +75,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 147,
+      "line": 480,
       "verb": "INSERT INTO",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -92,7 +98,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 177,
+      "line": 510,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -116,7 +122,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 188,
+      "line": 521,
       "verb": "UPDATE",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -139,7 +145,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 220,
+      "line": 579,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -154,7 +160,6 @@
       "is_retention": false,
       "retention_reason": null,
       "sql_features": [
-        "scalar_max_min_ifnull",
         "server_clock"
       ],
       "insert_shape": "non_insert",
@@ -163,7 +168,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 253,
+      "line": 620,
       "verb": "UPDATE",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -186,7 +191,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 267,
+      "line": 634,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -209,7 +214,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 283,
+      "line": 646,
       "verb": "UPDATE",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -232,7 +237,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 291,
+      "line": 660,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -255,7 +260,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 302,
+      "line": 671,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -278,7 +283,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 326,
+      "line": 709,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -301,7 +306,326 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 337,
+      "line": 723,
+      "verb": "UPDATE",
+      "table": "broker_execution_events",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "line": 735,
+      "verb": "INSERT INTO",
+      "table": "broker_execution_events",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/execution_submission_control.py",
+      "line": 733,
+      "verb": "INSERT INTO",
+      "table": "live_submission_control_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_account_snapshot.py",
+      "line": 132,
+      "verb": "INSERT INTO",
+      "table": "live_account_observations_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "line": 455,
+      "verb": "INSERT INTO",
+      "table": "live_intake_alert_state_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "line": 462,
+      "verb": "DELETE FROM",
+      "table": "live_intake_alert_state_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "line": 469,
+      "verb": "DELETE FROM",
+      "table": "live_intake_alert_state_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "line": 480,
+      "verb": "INSERT INTO",
+      "table": "live_intake_orders_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "returning"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "line": 492,
+      "verb": "UPDATE",
+      "table": "live_intake_orders_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "returning"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_ledger.py",
+      "line": 303,
+      "verb": "INSERT INTO",
+      "table": "live_cash_flows_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select",
+        "on_conflict"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_ledger.py",
+      "line": 317,
+      "verb": "INSERT INTO",
+      "table": "live_cash_flows_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_ledger.py",
+      "line": 417,
+      "verb": "INSERT INTO",
+      "table": "live_daily_snapshots_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select",
+        "on_conflict"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "line": 600,
+      "verb": "UPDATE",
+      "table": "broker_execution_intents",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "line": 876,
+      "verb": "UPDATE",
+      "table": "broker_execution_legs",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "line": 956,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -2285,7 +2609,9 @@
       "tables": [
         "broker_execution_events",
         "broker_execution_intents",
-        "broker_execution_legs"
+        "broker_execution_legs",
+        "live_account_observations_v1",
+        "live_submission_control_v1"
       ]
     },
     "controller:pipeline-v2": {
@@ -2426,10 +2752,14 @@
   },
   "multi_row_idless_inserts": {
     "rowid_alias_tables": {
+      "live_submission_control_v1": "sequence",
       "risk_audit_log": "id"
     },
     "rowid_alias_multi_row_idless_sites": [],
-    "non_rowid_alias_multi_row_sites_count": 0,
-    "non_rowid_alias_multi_row_tables": []
+    "non_rowid_alias_multi_row_sites_count": 2,
+    "non_rowid_alias_multi_row_tables": [
+      "live_cash_flows_v1",
+      "live_daily_snapshots_v1"
+    ]
   }
 }

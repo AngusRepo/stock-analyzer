@@ -372,8 +372,6 @@ def test_signed_quote_max_age_overrides_proxy_limit_and_enforces_hard_cap() -> N
     bad_packet = _packet("buy", quote_max_age={"book": 10_001, "l5_board": 12_000, "l5_odd_lot": 20_000})
     bad_result = revalidate_authoritative_snapshots(bad_packet, env=_env(), post_fn=post, now=NOW)
     assert bad_result["errors"] == ["execution_quote_max_age_invalid"]
-
-
 def test_odd_lot_stale_board_price_deviation_and_connection_dead_and_hub_param_forwarding() -> None:
     sent_bodies: list[dict] = []
 

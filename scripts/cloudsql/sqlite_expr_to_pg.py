@@ -507,4 +507,20 @@ def translate_expr(sql: str, ctx: dict[str, Any] | None = None) -> str:
         raise Untranslatable("Empty SQL expression")
     toks = _tokenize(sql)
     res = _translate_tokens(toks, ctx or {})
+    # Card #798 PR-C (G4): `sv_compat.json_type(x)` already validates jsonb internally and returns NULL
+    # on invalid JSON, so `(CASE WHEN sv_compat.json_valid(x) THEN sv_compat.json_type(x) END)` (or
+    # `pg_input_is_valid`) is 100% semantically identical to `sv_compat.json_type(x)` and matches PG
+    # partial-index predicates (`idx_strategy_decision_log_ref_v2_pending`) syntactically in PG16.
+    res = re.sub(
+        r"\(\s*CASE\s+WHEN\s+(?:sv_compat\.json_valid|pg_input_is_valid)\s*\(\s*([A-Za-z_][A-Za-z0-9_.\"]*)\s*(?:,\s*'jsonb'\s*)?\)\s+THEN\s+sv_compat\.json_type\s*\(\s*\1\s*\)\s+END\s*\)",
+        r"sv_compat.json_type(\1)",
+        res,
+        flags=re.IGNORECASE,
+    )
+    res = re.sub(
+        r"\bCASE\s+WHEN\s+(?:sv_compat\.json_valid|pg_input_is_valid)\s*\(\s*([A-Za-z_][A-Za-z0-9_.\"]*)\s*(?:,\s*'jsonb'\s*)?\)\s+THEN\s+sv_compat\.json_type\s*\(\s*\1\s*\)\s+END\b",
+        r"sv_compat.json_type(\1)",
+        res,
+        flags=re.IGNORECASE,
+    )
     return re.sub(r" {2,}", " ", res).strip()

@@ -99,3 +99,476 @@ export async function releaseArchivedRows(db: D1Database, source: RetentionArchi
     throw new Error('retention_source_release_count_mismatch')
   return rows.length
 }
+
+// ── Card #798 PR-A (SPEC v2 §3 G1 & §7 PR-A): PG-native SQL & lock contract (additive; D1 untouched) ──
+//
+// Fixed single-transaction execution order on PostgreSQL 16 (READ COMMITTED):
+//   1. `RETENTION_SOURCE_RELEASE_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)
+//   2. `RETENTION_SOURCE_RELEASE_ADVISORY_LOCK_PG_SQL` (`retention_exact_delete:<domain>:<table>`,
+//      aligned byte-for-byte with PR #927 `retentionExactRows.ts` & PR #937 `retentionPredictionColdStats.ts`)
+//      (Idempotency check via `buildSelectSourceReleaseReceiptPg(domain)` runs before write steps.)
+//   3. `buildRetentionSourceReleaseRowLockPg` (`ORDER BY "<key>" ASC FOR UPDATE`)
+//   4. `buildRetentionSourceReleaseVerifyPg` (column-by-column `IS NOT DISTINCT FROM` compare against archived payload)
+//   5. Cold aggregate stats rollup (e.g. `META_SHADOW_COLD_STATS_UPSERT_PG_SQL` for `meta_shadow_decisions`)
+//   6. `buildAtomicDeleteAndReleaseReceiptPg`: atomic DELETE + release receipt in ONE statement:
+//      `WITH expected ..., matched ..., del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...)
+//       SELECT $3, $4, $5, CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END RETURNING ...`
+//      When deleted row count != $6, the table's `CHECK (row_count > 0 AND row_count <= 250)` aborts and rolls back
+//      the ENTIRE transaction (matching D1's atomic batch rollback on `changes()` mismatch).
+//   7. Raise `released_before_date` floor LAST in the same transaction (`buildRetentionSourceReleaseRaiseFloorPg`,
+//      aligned byte-for-byte with PR #951 `learningReleasedDateFloor.ts` lock & SQL contract).
+
+const PG_SOURCE_RELEASE_NOW_UTC_EXPR =
+  "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+const PG_SOURCE_RELEASE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const PG_SOURCE_RELEASE_NON_TRIVIAL_D1_PREDICATE_RE =
+  /\b(?:SELECT|EXISTS|FROM|JOIN|WITH|INDEXED\s+BY)\b|(?<!legacy_)\browid\b|\+[A-Za-z_][A-Za-z0-9_]*\./i
+const PG_SOURCE_RELEASE_FORBIDDEN_PREDICATE_RE =
+  /\bINDEXED\s+BY\b|(?<!legacy_)\browid\b|\+[A-Za-z_][A-Za-z0-9_]*\./i
+
+export const RETENTION_SOURCE_RELEASE_TX_ORDER_PG = [
+  'lock_timeout',
+  'advisory_xact_lock',
+  'row_lock_for_update',
+  'column_by_column_compare',
+  'cold_aggregate_stats',
+  'atomic_delete_and_receipt',
+  'raise_released_date_floor',
+] as const
+
+export const RETENTION_SOURCE_RELEASE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+// Aligned byte-for-byte with PR #927 `RETENTION_EXACT_DELETE_ADVISORY_LOCK_PG_SQL`
+// and PR #937 `RETENTION_PREDICTION_COLD_STATS_ADVISORY_LOCK_PG_SQL`.
+export const RETENTION_SOURCE_RELEASE_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
+
+// Aligned byte-for-byte with PR #951 `LEARNING_RELEASED_FLOOR_LOCK_PG_SQL` / `MARKET_RELEASED_FLOOR_LOCK_PG_SQL`.
+export const RETENTION_SOURCE_RELEASE_LEARNING_FLOOR_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))"
+
+export const RETENTION_SOURCE_RELEASE_MARKET_FLOOR_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('market:retention_released_floor', 0))"
+
+// Standalone row-level lock for `meta_shadow_decisions` before cold rollup (aligned with PR #937).
+export const RETENTION_META_SHADOW_COLD_STATS_ROW_LOCK_PG_SQL = `
+SELECT legacy_rowid
+  FROM learning.meta_shadow_decisions
+ WHERE legacy_rowid IN (
+   SELECT value::bigint
+     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+ )
+ ORDER BY legacy_rowid ASC
+   FOR UPDATE
+`.trim()
+
+// G1 Statement 1 (`learning:write:8cc713cc4e183ac9`): PG-native `meta_shadow_cold_stats_v1` rollup.
+// `ORDER BY policy_id ASC` enforces deterministic PK lock order on `ON CONFLICT (policy_id) DO UPDATE`.
+export const META_SHADOW_COLD_STATS_UPSERT_PG_SQL = `
+INSERT INTO learning.meta_shadow_cold_stats_v1
+  (policy_id, archived_samples, reward_count, reward_sum, latest_decision_at, updated_at)
+SELECT policy_id,
+       COUNT(*)::bigint AS archived_samples,
+       COUNT(counterfactual_reward)::bigint AS reward_count,
+       COALESCE(SUM(counterfactual_reward), 0)::double precision AS reward_sum,
+       MAX(created_at) AS latest_decision_at,
+       ${PG_SOURCE_RELEASE_NOW_UTC_EXPR}
+  FROM learning.meta_shadow_decisions
+ WHERE legacy_rowid IN (
+   SELECT value::bigint
+     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+ )
+ GROUP BY policy_id
+ ORDER BY policy_id ASC
+ON CONFLICT (policy_id) DO UPDATE SET
+  archived_samples = meta_shadow_cold_stats_v1.archived_samples + EXCLUDED.archived_samples,
+  reward_count = meta_shadow_cold_stats_v1.reward_count + EXCLUDED.reward_count,
+  reward_sum = meta_shadow_cold_stats_v1.reward_sum + EXCLUDED.reward_sum,
+  latest_decision_at = CASE
+    WHEN meta_shadow_cold_stats_v1.latest_decision_at IS NULL THEN EXCLUDED.latest_decision_at
+    WHEN EXCLUDED.latest_decision_at IS NULL THEN meta_shadow_cold_stats_v1.latest_decision_at
+    WHEN EXCLUDED.latest_decision_at > meta_shadow_cold_stats_v1.latest_decision_at THEN EXCLUDED.latest_decision_at
+    ELSE meta_shadow_cold_stats_v1.latest_decision_at
+  END,
+  updated_at = ${PG_SOURCE_RELEASE_NOW_UTC_EXPR}
+`.trim()
+
+// Exact PG row-key column (`id` vs `legacy_rowid`), aligned with PR #927 `PG_RETENTION_KEY_COLUMN_BY_TABLE`.
+const PG_SOURCE_RELEASE_KEY_COL_BY_TABLE: Readonly<Record<string, 'id' | 'legacy_rowid'>> = {
+  // market
+  stock_prices: 'id',
+  technical_indicators: 'id',
+  chip_data: 'id',
+  margin_data: 'id',
+  sector_flow: 'id',
+  sector_flow_stocks: 'id',
+  stock_theme_features: 'id',
+  theme_signals: 'id',
+  canonical_broker_rank_daily: 'legacy_rowid',
+  canonical_fundamental_features: 'legacy_rowid',
+  canonical_futures_daily: 'legacy_rowid',
+  canonical_institutional_amount_daily: 'legacy_rowid',
+  canonical_regime_context_daily: 'legacy_rowid',
+  market_trading_sessions: 'legacy_rowid',
+  // learning
+  predictions: 'id',
+  s12_replay_trade_outcomes: 'id',
+  s12_structure_snapshots: 'id',
+  canonical_selection_labels_v4: 'legacy_rowid',
+  canonical_selection_outcomes_v1: 'legacy_rowid',
+  dataset_snapshots: 'legacy_rowid',
+  meta_shadow_decisions: 'legacy_rowid',
+  persona_opinions: 'legacy_rowid',
+  pit_factor_shadow_daily_v1: 'legacy_rowid',
+  price_horizon_label_rejections_v1: 'legacy_rowid',
+  price_horizon_labels_v1: 'legacy_rowid',
+  price_horizon_labels_v2: 'legacy_rowid',
+  selection_reference_snapshots_v1: 'legacy_rowid',
+  strategy_candidate_contexts: 'legacy_rowid',
+  strategy_decision_log: 'legacy_rowid',
+  strategy_label_matrix_v4: 'legacy_rowid',
+  // ops
+  screener_funnel_items: 'id',
+  price_horizon_projection_runs: 'legacy_rowid',
+  // execution
+  broker_execution_events: 'legacy_rowid',
+  broker_execution_legs: 'legacy_rowid',
+  broker_execution_intents: 'legacy_rowid',
+  // paper
+  exit_shadow_log: 'id',
+  paper_decision_attribution: 'id',
+  paper_execution_events: 'id',
+  pending_buy_filter_audit: 'id',
+  pending_buy_items: 'id',
+  pending_buy_runs: 'id',
+  // research
+  backtest_results: 'id',
+  monte_carlo_results: 'id',
+  pbo_results: 'id',
+  analysis_runs: 'legacy_rowid',
+  pbo_attempt_receipts: 'legacy_rowid',
+  strategy_mining_runs: 'legacy_rowid',
+}
+
+export interface PgRetentionSourceReleaseOptions {
+  /** PG row-key column replacing SQLite `rowid` (`id` for rowid-alias tables, `legacy_rowid` otherwise). */
+  pgKeyColumn?: 'id' | 'legacy_rowid'
+  /** Optional PG-qualified date expression override. */
+  pgDateExpression?: string
+  /** Optional PG-qualified eligibility predicate override. */
+  pgEligibilitySql?: string
+}
+
+export interface PgRetentionSourceReleasePlan {
+  txOrder: readonly string[]
+  lockTimeoutSql: string
+  advisoryLockSql: string
+  advisoryLockParams: [string, string]
+  selectReceiptSql: string
+  rowLockSql: string
+  verifySql: string
+  coldStatsSql: string | null
+  coldStatsRowidsJson: string | null
+  atomicDeleteAndReceiptSql: string
+  rowsJson: string
+  floorLockSql: string | null
+  floorGuardShareSql: string | null
+  raiseFloorSql: string | null
+}
+
+function pgReleaseIdent(value: string): string {
+  if (!PG_SOURCE_RELEASE_IDENT_RE.test(value)) throw new Error('retention_source_release_identifier_invalid')
+  return `"${value}"`
+}
+
+function qualifyPgSimpleTableRef(expr: string, tableName: string, domain: string): string {
+  const qualified = `${domain}.${pgReleaseIdent(tableName)}`
+  const quoted = pgReleaseIdent(tableName)
+  return expr
+    .replace(new RegExp(`(?<![A-Za-z0-9_.])"${tableName}"\\.`, 'g'), `${qualified}.`)
+    .replace(new RegExp(`(?<![A-Za-z0-9_.])${tableName}\\.`, 'g'), `${qualified}.`)
+    .replace(new RegExp(`^${tableName}$`), qualified)
+    .replace(new RegExp(`^${quoted}$`), qualified)
+}
+
+function validateAndCollectPgReleaseBatch(
+  source: RetentionArchiveSource,
+  rows: Record<string, unknown>[],
+  opts?: PgRetentionSourceReleaseOptions,
+): {
+  domain: string
+  releaseTable: string
+  deleteTable: string
+  keyCol: 'id' | 'legacy_rowid'
+  columns: string[]
+  pgDateExpr: string
+  pgEligibility: string
+  rowsJson: string
+  rowidsJson: string
+} {
+  const releaseTable = sourceReleaseTable(source.sourceDomain)
+  const domain = source.sourceDomain
+  if (!source.deleteTable || source.deleteKeyColumn !== 'rowid' || !rows.length || rows.length > 250) {
+    throw new Error('retention_exact_delete_contract_invalid')
+  }
+  const deleteTable = source.deleteTable
+  pgReleaseIdent(deleteTable)
+  const keyCol = opts?.pgKeyColumn ?? PG_SOURCE_RELEASE_KEY_COL_BY_TABLE[deleteTable]
+  if (keyCol !== 'id' && keyCol !== 'legacy_rowid') {
+    throw new Error('retention_pg_key_column_invalid')
+  }
+  const columns = Object.keys(rows[0]).filter((key) => key !== '__cursor_key' && key !== '__archive_date').sort()
+  if (!columns.length) throw new Error('retention_exact_delete_empty_columns')
+  for (const col of columns) pgReleaseIdent(col)
+
+  const keys = new Set<number>()
+  const rowids: number[] = []
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row.__cursor_key) || keys.has(row.__cursor_key as number)) {
+      throw new Error('retention_exact_delete_row_identity_invalid')
+    }
+    const keyNum = row.__cursor_key as number
+    keys.add(keyNum)
+    rowids.push(keyNum)
+    if (typeof row.__archive_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(row.__archive_date)) {
+      throw new Error('retention_exact_delete_date_invalid')
+    }
+    const currentColumns = Object.keys(row).filter((key) => key !== '__cursor_key' && key !== '__archive_date').sort()
+    if (JSON.stringify(columns) !== JSON.stringify(currentColumns)) {
+      throw new Error('retention_exact_delete_schema_changed')
+    }
+    for (const key of columns) {
+      const value = row[key]
+      if (
+        !(
+          value === null
+          || typeof value === 'string'
+          || (typeof value === 'number' && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)))
+        )
+      ) {
+        throw new Error('retention_exact_delete_value_unsupported')
+      }
+    }
+  }
+
+  const pgDateExpr = opts?.pgDateExpression ?? qualifyPgSimpleTableRef(source.dateExpression, deleteTable, domain)
+  if (PG_SOURCE_RELEASE_FORBIDDEN_PREDICATE_RE.test(pgDateExpr)) {
+    throw new Error('retention_pg_condition_invalid')
+  }
+
+  let pgEligibility: string
+  if (opts?.pgEligibilitySql !== undefined) {
+    if (PG_SOURCE_RELEASE_FORBIDDEN_PREDICATE_RE.test(opts.pgEligibilitySql)) {
+      throw new Error('retention_pg_condition_invalid')
+    }
+    pgEligibility = opts.pgEligibilitySql
+  } else {
+    if (PG_SOURCE_RELEASE_NON_TRIVIAL_D1_PREDICATE_RE.test(source.eligibilitySql)) {
+      throw new Error('retention_pg_condition_required')
+    }
+    pgEligibility = qualifyPgSimpleTableRef(source.eligibilitySql, deleteTable, domain)
+  }
+
+  const rowsJson = JSON.stringify(rows)
+  if (new TextEncoder().encode(rowsJson).length > 1_900_000) {
+    throw new Error('retention_exact_delete_binding_too_large')
+  }
+  return {
+    domain,
+    releaseTable,
+    deleteTable,
+    keyCol,
+    columns,
+    pgDateExpr,
+    pgEligibility,
+    rowsJson,
+    rowidsJson: JSON.stringify(rowids),
+  }
+}
+
+// G1 Statement 2 (`multi_domain:read:e13ea336a0d9a300`): explicit 5-column receipt read (never `SELECT *` -> no `legacy_rowid` leak).
+export function buildSelectSourceReleaseReceiptPg(domain: string): string {
+  const releaseTable = sourceReleaseTable(domain)
+  return `SELECT artifact_id, checksum, dataset_id, row_count, released_at FROM ${domain}.${releaseTable} WHERE artifact_id = $1`
+}
+
+// Step 3: ascending `<key>` row-level `FOR UPDATE` lock (aligned byte-for-byte with PR #927 `buildExactRetentionDeleteRowLockPg`).
+export function buildRetentionSourceReleaseRowLockPg(
+  domain: string,
+  deleteTable: string,
+  keyCol: 'id' | 'legacy_rowid',
+): string {
+  sourceReleaseTable(domain)
+  if (keyCol !== 'id' && keyCol !== 'legacy_rowid') throw new Error('retention_pg_key_column_invalid')
+  const keyIdent = pgReleaseIdent(keyCol)
+  const qualifiedTable = `${domain}.${pgReleaseIdent(deleteTable)}`
+  return `SELECT ${keyIdent} FROM ${qualifiedTable} WHERE ${keyIdent} IN (SELECT (j.value ->> '__cursor_key')::bigint FROM jsonb_array_elements($1::text::jsonb) AS j(value)) ORDER BY ${keyIdent} ASC FOR UPDATE`
+}
+
+// Step 4: column-by-column verification against archived payload (after `FOR UPDATE`, before cold stats & delete).
+export function buildRetentionSourceReleaseVerifyPg(
+  source: RetentionArchiveSource,
+  rows: Record<string, unknown>[],
+  opts?: PgRetentionSourceReleaseOptions,
+): { sql: string; rowsJson: string } {
+  const ctx = validateAndCollectPgReleaseBatch(source, rows, opts)
+  const qualifiedTable = `${ctx.domain}.${pgReleaseIdent(ctx.deleteTable)}`
+  const keyIdent = pgReleaseIdent(ctx.keyCol)
+  const matches = ctx.columns
+    .map(
+      (column) =>
+        `COALESCE(to_jsonb(${qualifiedTable}.${pgReleaseIdent(column)}), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> '${column}', 'null'::jsonb)`,
+    )
+    .join(' AND ')
+  const sql = `WITH expected AS MATERIALIZED (
+  SELECT j.value
+    FROM jsonb_array_elements($1::text::jsonb) AS j(value)
+),
+matched AS MATERIALIZED (
+  SELECT ${qualifiedTable}.${keyIdent} AS row_key
+    FROM ${qualifiedTable}
+    JOIN expected
+      ON ${qualifiedTable}.${keyIdent} = (expected.value ->> '__cursor_key')::bigint
+   WHERE ${matches}
+     AND ${ctx.pgDateExpr} < $2
+     AND (${ctx.pgEligibility})
+)
+SELECT (SELECT COUNT(*)::bigint FROM expected) AS expected_count,
+       (SELECT COUNT(*)::bigint FROM matched) AS matched_count`
+  return { sql, rowsJson: ctx.rowsJson }
+}
+
+// G1 Statement 3 (`multi_domain:write:7e3f6e3a8141ef7a`): Step 6 atomic DELETE + release receipt in ONE statement.
+// Parameters: $1=rowsJson, $2=cutoffDate, $3=artifact_id, $4=checksum, $5=dataset_id, $6=expectedRowCount (rows.length).
+// If deleted row count != $6, `ELSE -1` violates `CHECK (row_count > 0 AND row_count <= 250)` and rolls back the entire tx.
+export function buildAtomicDeleteAndReleaseReceiptPg(
+  source: RetentionArchiveSource,
+  rows: Record<string, unknown>[],
+  opts?: PgRetentionSourceReleaseOptions,
+): {
+  sql: string
+  rowsJson: string
+  lockTimeoutSql: string
+  advisoryLockSql: string
+  rowLockSql: string
+  lockParams: [string, string]
+} {
+  const ctx = validateAndCollectPgReleaseBatch(source, rows, opts)
+  const qualifiedTable = `${ctx.domain}.${pgReleaseIdent(ctx.deleteTable)}`
+  const qualifiedReleaseTable = `${ctx.domain}.${ctx.releaseTable}`
+  const keyIdent = pgReleaseIdent(ctx.keyCol)
+  const matches = ctx.columns
+    .map(
+      (column) =>
+        `COALESCE(to_jsonb(${qualifiedTable}.${pgReleaseIdent(column)}), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> '${column}', 'null'::jsonb)`,
+    )
+    .join(' AND ')
+  const rowLockSql = buildRetentionSourceReleaseRowLockPg(ctx.domain, ctx.deleteTable, ctx.keyCol)
+  const sql = `WITH expected AS MATERIALIZED (
+  SELECT j.value
+    FROM jsonb_array_elements($1::text::jsonb) AS j(value)
+),
+matched AS MATERIALIZED (
+  SELECT ${qualifiedTable}.${keyIdent} AS row_key
+    FROM ${qualifiedTable}
+    JOIN expected
+      ON ${qualifiedTable}.${keyIdent} = (expected.value ->> '__cursor_key')::bigint
+   WHERE ${matches}
+     AND ${ctx.pgDateExpr} < $2
+     AND (${ctx.pgEligibility})
+),
+del AS (
+  DELETE FROM __PG_DELETE_TARGET__
+   WHERE ${keyIdent} IN (SELECT row_key FROM matched)
+     AND (SELECT COUNT(*) FROM matched) = (SELECT COUNT(*) FROM expected)
+  RETURNING 1
+)
+INSERT INTO __PG_RELEASE_TARGET__ (artifact_id, checksum, dataset_id, row_count)
+SELECT $3,
+       $4,
+       $5,
+       CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END
+RETURNING artifact_id, checksum, dataset_id, row_count, released_at`
+    .replace('__PG_DELETE_TARGET__', qualifiedTable)
+    .replace('__PG_RELEASE_TARGET__', qualifiedReleaseTable)
+  return {
+    sql,
+    rowsJson: ctx.rowsJson,
+    lockTimeoutSql: RETENTION_SOURCE_RELEASE_LOCK_TIMEOUT_PG_SQL,
+    advisoryLockSql: RETENTION_SOURCE_RELEASE_ADVISORY_LOCK_PG_SQL,
+    rowLockSql,
+    lockParams: [ctx.domain, ctx.deleteTable],
+  }
+}
+
+// Step 7 helpers (aligned byte-for-byte with PR #951 `learningReleasedDateFloor.ts`).
+export function buildRetentionSourceReleaseFloorGuardSharePg(domain: 'learning' | 'market'): string {
+  const releaseTable = sourceReleaseTable(domain)
+  return `SELECT artifact_id FROM ${domain}.${releaseTable} WHERE dataset_id = $1 AND artifact_id >= $2 ORDER BY artifact_id ASC FOR SHARE`
+}
+
+export function buildRetentionSourceReleaseRaiseFloorPg(domain: 'learning' | 'market'): string {
+  const releaseTable = sourceReleaseTable(domain)
+  return `INSERT INTO __PG_FLOOR_TARGET__ (artifact_id, checksum, dataset_id, row_count)
+SELECT $1, $2, $3, $4
+ WHERE NOT EXISTS (
+   SELECT 1
+     FROM ${domain}.${releaseTable}
+    WHERE dataset_id = $5
+      AND artifact_id >= $6
+ )`.replace('__PG_FLOOR_TARGET__', `${domain}.${releaseTable}`)
+}
+
+// Complete fixed-order 7-step PG release transaction plan (SPEC v2 §7 PR-A).
+export function buildRetentionSourceReleasePlanPg(
+  source: RetentionArchiveSource,
+  rows: Record<string, unknown>[],
+  opts?: PgRetentionSourceReleaseOptions,
+): PgRetentionSourceReleasePlan {
+  const ctx = validateAndCollectPgReleaseBatch(source, rows, opts)
+  const selectReceiptSql = buildSelectSourceReleaseReceiptPg(ctx.domain)
+  const verify = buildRetentionSourceReleaseVerifyPg(source, rows, opts)
+  const atomic = buildAtomicDeleteAndReleaseReceiptPg(source, rows, opts)
+
+  let coldStatsSql: string | null = null
+  let coldStatsRowidsJson: string | null = null
+  if (ctx.domain === 'learning' && source.datasetId === 'meta_shadow_decisions') {
+    coldStatsSql = META_SHADOW_COLD_STATS_UPSERT_PG_SQL
+    coldStatsRowidsJson = ctx.rowidsJson
+  }
+
+  let floorLockSql: string | null = null
+  let floorGuardShareSql: string | null = null
+  let raiseFloorSql: string | null = null
+  if (source.releasedDateFloor) {
+    if (ctx.domain === 'learning' && isLearningReleasedFloorDataset(source.datasetId)) {
+      floorLockSql = RETENTION_SOURCE_RELEASE_LEARNING_FLOOR_LOCK_PG_SQL
+      floorGuardShareSql = buildRetentionSourceReleaseFloorGuardSharePg('learning')
+      raiseFloorSql = buildRetentionSourceReleaseRaiseFloorPg('learning')
+    } else if (ctx.domain === 'market' && isMarketReleasedFloorDataset(source.datasetId)) {
+      floorLockSql = RETENTION_SOURCE_RELEASE_MARKET_FLOOR_LOCK_PG_SQL
+      floorGuardShareSql = buildRetentionSourceReleaseFloorGuardSharePg('market')
+      raiseFloorSql = buildRetentionSourceReleaseRaiseFloorPg('market')
+    } else {
+      throw new Error('retention_date_floor_dataset_unsupported')
+    }
+  }
+
+  return {
+    txOrder: RETENTION_SOURCE_RELEASE_TX_ORDER_PG,
+    lockTimeoutSql: atomic.lockTimeoutSql,
+    advisoryLockSql: atomic.advisoryLockSql,
+    advisoryLockParams: atomic.lockParams,
+    selectReceiptSql,
+    rowLockSql: atomic.rowLockSql,
+    verifySql: verify.sql,
+    coldStatsSql,
+    coldStatsRowidsJson,
+    atomicDeleteAndReceiptSql: atomic.sql,
+    rowsJson: atomic.rowsJson,
+    floorLockSql,
+    floorGuardShareSql,
+    raiseFloorSql,
+  }
+}

@@ -1702,6 +1702,40 @@ def cmd_readback(
             if residual_e2e_exists:
                 failures.append(f"residual_e2e_schema_present:{E2E_TEMP_SCHEMA_NAME}")
 
+            # PR #922 r2 Suggestion #1 / Card #972 r3: Verify postgres / current admin does NOT hold
+            # residual `set_option = true` on `sv_controller` (catches SIGTERM/SIGKILL or failed e2e revoke!).
+            cur.execute(
+                """
+                SELECT mem.rolname AS member,
+                       g.rolname AS grantor,
+                       m.admin_option,
+                       m.inherit_option,
+                       m.set_option
+                  FROM pg_auth_members m
+                  JOIN pg_roles r ON r.oid = m.roleid
+                  JOIN pg_roles mem ON mem.oid = m.member
+                  JOIN pg_roles g ON g.oid = m.grantor
+                 WHERE r.rolname = 'sv_controller'
+                   AND mem.rolname IN (current_user, 'postgres')
+                   AND m.set_option = true
+                 ORDER BY mem.rolname, g.rolname
+                """
+            )
+            residual_admin_set_grants = [
+                {
+                    "member": str(mem),
+                    "grantor": str(grantor),
+                    "admin_option": bool(a_opt),
+                    "inherit_option": bool(i_opt),
+                    "set_option": bool(s_opt),
+                }
+                for mem, grantor, a_opt, i_opt, s_opt in cur.fetchall()
+            ]
+            for ginfo in residual_admin_set_grants:
+                failures.append(
+                    f"admin_residual_set_role_on_sv_controller:{ginfo['member']}:grantor={ginfo['grantor']}"
+                )
+
             # ---------------------------------------------------------------
             # Check 4: sv_compat.sqlite_datetime & sv_compat.sqlite_date (3 samples each + 0 julianday)
             # ---------------------------------------------------------------
@@ -1801,6 +1835,10 @@ def cmd_readback(
             "service_accounts": sa_status,
             "schema_structure": structure_out,
             "residual_e2e_schema_exists": residual_e2e_exists,
+            "admin_temp_set_role_grants": {
+                "count": len(residual_admin_set_grants),
+                "grants": residual_admin_set_grants,
+            },
             "sv_compat": {
                 "julianday_positions": fn_defs,
                 "sqlite_datetime_samples": dt_samples_out,

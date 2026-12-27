@@ -108,7 +108,8 @@ def restore_archives(archives, output: Path) -> dict:
             columns = [k for k in rows[0] if k not in {"__cursor_key", "__archive_date"}]
             sql = f"INSERT INTO {_ident(table)} (rowid," + ','.join(_ident(k) for k in columns) + ') VALUES (' + ','.join('?' for _ in range(len(columns)+1)) + ')'
             rowid_conflict = f"UNIQUE constraint failed: {table}.rowid"
-            has_explicit_pk = bool(re.search(r"\bPRIMARY\s+KEY\b", ddl, re.I))
+            pk_columns = [c[1] for c in db.execute(f"PRAGMA table_info({_ident(table)})") if c[5]]
+            rowids_reassigned = 0
             for row in rows:
                 values = [row[k] for k in columns]
                 try:
@@ -119,15 +120,20 @@ def restore_archives(archives, output: Path) -> dict:
                     # rowid can collide across datasets, VACUUMs, or D1/PG eras. Re-insert without an
                     # explicit rowid so SQLite allocates a fresh rowid while still failing closed on any
                     # real PRIMARY KEY / UNIQUE / NOT NULL / CHECK conflict.
-                    if not (has_explicit_pk and str(exc) == rowid_conflict):
+                    # SQLite allows NULL in a non-INTEGER PRIMARY KEY, so a row whose key is not complete
+                    # has no uniqueness of its own: a repeated chunk would be stored twice without an error.
+                    if (str(exc) != rowid_conflict or not pk_columns
+                            or any(row.get(c) is None for c in pk_columns)):
                         raise
                     insert_history_projection_row(db, table, {k: row[k] for k in columns})
+                    rowids_reassigned += 1
                     continue
                 restored = db.execute(f"SELECT " + ','.join(_ident(k) for k in columns) + f" FROM {_ident(table)} WHERE rowid=?", [row["__cursor_key"]]).fetchone()
                 if restored != tuple(values):
                     raise ValueError("retention_archive_restore_readback_mismatch")
             counts[table] = counts.get(table, 0) + len(rows)
-            receipts.append({"artifact_id": manifest.get("artifact_id"), "checksum": manifest["checksum"], "rows": len(rows)})
+            receipts.append({"artifact_id": manifest.get("artifact_id"), "checksum": manifest["checksum"], "rows": len(rows),
+                             "rowids_reassigned": rowids_reassigned})
         if not receipts:
             raise ValueError("retention_archive_restore_empty")
         if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):

@@ -275,6 +275,7 @@ def test_card_983_regime_dual_datasets_restore_individually_and_together_with_co
     assert r_combined['status'] == 'verified'
     assert r_combined['tables'] == {'canonical_regime_context_daily': 5}
     assert len(r_combined['chunks']) == 3
+    assert [c['rowids_reassigned'] for c in r_combined['chunks']] == [0, 2, 1]
     with sqlite3.connect(combined_path) as db:
         rows = db.execute(
             'SELECT date, dataset, field, value FROM canonical_regime_context_daily ORDER BY date, dataset'
@@ -377,6 +378,15 @@ def test_card_983_no_pk_table_never_silently_reassigns_rowid(tmp_path):
         restore_archives([(raw, manifest), (raw, manifest)], out)
     with sqlite3.connect(out) as db:
         assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0] == 0
+
+
+def test_card_983_null_text_pk_never_duplicates_a_repeated_chunk(tmp_path):
+    raw, manifest = archive(
+        rows=[{'__cursor_key': 1, '__archive_date': '2025-01-01', 'id': None, 'note': 'x'}],
+        source_schema_sql='CREATE TABLE samples(id TEXT PRIMARY KEY, note TEXT)',
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        restore_archives([(raw, manifest), (raw, manifest)], tmp_path / 'null_pk_dup.sqlite')
 
 
 def test_card_983_create_history_projection_table_uses_source_table():

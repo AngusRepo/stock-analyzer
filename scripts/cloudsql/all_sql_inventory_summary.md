@@ -2,10 +2,10 @@
 
 - Schema version: `stockvision-cloudsql-p0-all-sql-inventory-v2`
 - Spec: `output/cloudsql-pg-native-cutover-20261225/SPEC.md`
-- Total statements (deduplicated per statement, line-number-independent): **3377** (Reads: **2405**, Writes: **972**, Files: **563**)
-- Machine-translatable (`yes`): **2383** (70.6%)
-- Manual PG rewrite (`no`): **994**
-- PG-native migrated & parity-verified (catalog-matched): **80** (offline tool exempt: **1**, pending: **3296**)
+- Total statements (deduplicated per statement, line-number-independent): **3378** (Reads: **2406**, Writes: **972**, Files: **563**)
+- Machine-translatable (`yes`): **2383** (70.5%)
+- Manual PG rewrite (`no`): **995**
+- PG-native migrated & parity-verified (catalog-matched): **80** (offline tool exempt: **1**, pending: **3297**)
 - Allowlisted non-domain SQL (explicit rationale): **33**
 - Unclassified: **0**
 
@@ -21,13 +21,13 @@
 | `research` | 32 | 19 | 51 | 15 | 41 | 10 | 80.4% | 50 | 0 | 2 |
 | `execution` | 14 | 15 | 29 | 5 | 28 | 1 | 96.6% | 29 | 0 | 2 |
 | `multi_domain` | 73 | 19 | 92 | 37 | 0 | 92 | 0.0% | 0 | 92 | 4 |
-| `system_meta` | 85 | 2 | 87 | 52 | 0 | 87 | 0.0% | 1 | 86 | 0 |
+| `system_meta` | 86 | 2 | 88 | 52 | 0 | 88 | 0.0% | 1 | 87 | 0 |
 
 ## Top Manual-Rewrite Reasons
 
 | Reason | Count |
 |---|---:|
-| `dynamic_sql_template` | 733 |
+| `dynamic_sql_template` | 734 |
 | `sqlite_system_meta` | 65 |
 | `table_valued_function_manual_rewrite:json_each` | 31 |
 | `function_not_whitelisted` | 23 |

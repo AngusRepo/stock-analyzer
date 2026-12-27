@@ -1778,7 +1778,7 @@
     },
     {
       "file": "ml-controller/services/r33_auto_promotion.py",
-      "line": 2078,
+      "line": 2119,
       "verb": "DELETE FROM",
       "table": "active8_ensemble_artifacts_v1",
       "context": "C1/C2",
@@ -1793,7 +1793,7 @@
     },
     {
       "file": "ml-controller/services/r33_auto_promotion.py",
-      "line": 2892,
+      "line": 2948,
       "verb": "INSERT INTO",
       "table": "active8_ensemble_artifacts_v1",
       "context": "C1/C2",
@@ -2117,7 +2117,7 @@
     },
     {
       "file": "tools/r33_cutover_switch.py",
-      "line": 583,
+      "line": 553,
       "verb": "INSERT INTO",
       "table": "active8_ensemble_artifacts_v1",
       "context": "T1",
@@ -2134,7 +2134,7 @@
     },
     {
       "file": "tools/r33_cutover_switch.py",
-      "line": 719,
+      "line": 689,
       "verb": "DELETE FROM",
       "table": "active8_ensemble_artifacts_v1",
       "context": "T1",

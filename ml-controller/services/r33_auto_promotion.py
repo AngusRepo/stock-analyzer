@@ -51,6 +51,7 @@ from services.r33_cutover_io import (
     kv_read,
     kv_read_raw,
     kv_write,
+    live_bundle_serving_models,
     merged_config_readback_eventually,
     parse_auto_promotion_mode,
     snapshot_config,
@@ -1531,6 +1532,25 @@ def _run_degradation_check(
     )
 
 
+def _comparison_live_serving_models(deg_result: dict[str, Any], *, bucket: Any, live_cohort_id: str) -> list[str]:
+    """Live roster, only when the non-regression comparison itself ran against that roster and cohort.
+
+    The roster authority is the live cohort's sealed bundle (same owner as the manual cutover tool). The
+    comparison must state its own serving_models / prev_cohort_id; neither is ever filled in for it.
+    """
+    from services.alpha_model_roster import r33_slot_order
+
+    live = live_bundle_serving_models(bucket, live_cohort_id)
+    compared = deg_result.get("serving_models")
+    if not isinstance(compared, (list, tuple)) or not compared:
+        raise RuntimeError("r33_auto_promotion:nonregression_comparison_serving_models_missing")
+    if len(set(compared)) != len(compared) or list(r33_slot_order(compared)) != live:
+        raise RuntimeError("r33_auto_promotion:nonregression_comparison_serving_models_mismatch")
+    if deg_result.get("prev_cohort_id") != live_cohort_id:
+        raise RuntimeError("r33_auto_promotion:nonregression_comparison_prev_cohort_mismatch")
+    return live
+
+
 def _merged_config_matches_eventually(
     expected_config: dict[str, Any],
     deps: AutoPromotionDeps,
@@ -1786,7 +1806,12 @@ def _is_transient_platform_failure(exc: Exception) -> bool:
     if isinstance(exc, URLError):
         return True
     exc_code = getattr(exc, "code", None)
-    if type(exc_code) is int and (exc_code in (408, 429) or exc_code >= 500):
+    # google.api_core codes are http.HTTPStatus members (an int subclass); 600+ is an application code.
+    if (
+        isinstance(exc_code, int)
+        and not isinstance(exc_code, bool)
+        and (exc_code in (408, 429) or 500 <= exc_code <= 599)
+    ):
         return True
     if any(tok in msg for tok in _TRANSIENT_PLATFORM_FAILURE_TOKENS):
         return True
@@ -2903,11 +2928,32 @@ def _execute_forward_steps_and_h1(
                         probability_table_alert,
                     )
                 row = packet["ensemble_row"]
-                columns = list(row)
+                expected_cols = (
+                    "artifact_id",
+                    "cohort_id",
+                    "training_run_id",
+                    "knowledge_cutoff_date",
+                    "schema_version",
+                    "payload_json",
+                    "payload_checksum",
+                    "base_artifact_set_checksum",
+                    "validation_decision",
+                    "validation_json",
+                    "archive_uri",
+                )
+                if set(row) != set(expected_cols):
+                    raise RuntimeError("r33_ensemble_row_columns_unexpected")
                 deps.learning_execute(
-                    f"INSERT INTO active8_ensemble_artifacts_v1 ({','.join(columns)},state,production_effect) "
-                    f"VALUES ({','.join('?' for _ in columns)},'candidate',0) ON CONFLICT(artifact_id) DO NOTHING",
-                    [row[c] for c in columns],
+                    """
+                    INSERT INTO active8_ensemble_artifacts_v1 (
+                      artifact_id, cohort_id, training_run_id, knowledge_cutoff_date,
+                      schema_version, payload_json, payload_checksum,
+                      base_artifact_set_checksum, validation_decision, validation_json,
+                      archive_uri, state, production_effect
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', 0)
+                    ON CONFLICT(artifact_id) DO NOTHING
+                    """,
+                    [row[c] for c in expected_cols],
                 )
                 any_written = True
                 if r33_switch.step_states(packet, _observe_live_state(packet, deps))["r33-row"] != "done":
@@ -4379,6 +4425,10 @@ def _run_under_lock(
             degradation_status="error",
         )
 
+    # Before the write-once series is sealed: a comparison against anything but live serving never counts.
+    live_serving_models = _comparison_live_serving_models(
+        deg_result, bucket=deps.bucket, live_cohort_id=effective_live_cohort
+    )
     series_payload = deg_result["series"]
     diagnostics_payload = deg_result["diagnostics"]
     nr_path = (
@@ -4649,19 +4699,6 @@ def _run_under_lock(
     if not reused_forward_packet:
         # PR #780 / #838 (#907): Build & persist deterministic nonregression provenance binding
         # outputs.series_sha256, prev_cohort_id, and live_serving_models before r33_switch.prepare.
-        prior_cutover = prepare_prior.get("approved_r33_cutover") if isinstance(prepare_prior, dict) else None
-        if (
-            isinstance(prior_cutover, dict)
-            and isinstance(prior_cutover.get("artifacts"), dict)
-            and prior_cutover["artifacts"]
-        ):
-            live_serving_models = list(prior_cutover["artifacts"].keys())
-        elif isinstance(deg_result.get("serving_models"), list) and deg_result["serving_models"]:
-            live_serving_models = list(deg_result["serving_models"])
-        elif isinstance(live_ensemble, dict) and live_ensemble.get("model_order"):
-            live_serving_models = list(live_ensemble["model_order"])
-        else:
-            live_serving_models = sorted(bundle["artifacts"])
         nr_prov_path = (
             r33_switch.nonregression_provenance_path(cohort_id)
             if mode == "on"
@@ -4670,7 +4707,7 @@ def _run_under_lock(
         nr_prov_payload = {
             "schema_version": r33_switch.NONREGRESSION_PROVENANCE_SCHEMA,
             "new_cohort_id": cohort_id,
-            "prev_cohort_id": str(prepare_pointer.get("cohort_id") or effective_live_cohort),
+            "prev_cohort_id": deg_result["prev_cohort_id"],
             "serving_models": list(live_serving_models),
             "outputs": {
                 "series_path": nr_path,
@@ -4679,6 +4716,9 @@ def _run_under_lock(
             "inputs": deg_result.get("inputs") or {},
             "policy_checksum": policy_checksum,
         }
+        from services.r33_degradation_check import assert_provenance_sanitized
+
+        assert_provenance_sanitized(nr_prov_payload, bucket_name=getattr(deps.bucket, "name", None))
         nr_prov_raw, _ = _write_once_or_reuse_json(deps.bucket, nr_prov_path, nr_prov_payload)
 
         packet = _call_r33_switch_prepare(

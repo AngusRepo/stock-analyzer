@@ -448,7 +448,12 @@ def _make_world(
 
     # Seed min_prior_cohorts_retained=2 prior bundles in GCS (live_cohort + older_prior_cohort) for S2.
     if live_cohort != cohort_id:
-        bucket.seed_json(f"{BUNDLE_PREFIX}/{live_cohort}/bundle.json", {"cohort_id": live_cohort, "status": "sealed", "knowledge_cutoff_date": live_cutoff})
+        bucket.seed_json(f"{BUNDLE_PREFIX}/{live_cohort}/bundle.json", {
+            "cohort_id": live_cohort,
+            "status": "sealed",
+            "knowledge_cutoff_date": live_cutoff,
+            "calibration": {"model_order": list(serving_table["model_order"])},
+        })
     if older_prior_cohort and older_prior_cohort not in (cohort_id, live_cohort):
         bucket.seed_json(f"{BUNDLE_PREFIX}/{older_prior_cohort}/bundle.json", {"cohort_id": older_prior_cohort, "status": "sealed", "knowledge_cutoff_date": "2026-12-05"})
 
@@ -619,6 +624,9 @@ def _make_world(
             policy=policy,
         )
         return {
+            "new_cohort_id": new_cohort,
+            "prev_cohort_id": prior_cohort,
+            "serving_models": list(serving_table["model_order"]),
             "series": series_doc,
             "diagnostics": {
                 "schema_version": "r33-l3-nonregression-diagnostics-v1",
@@ -858,7 +866,10 @@ def test_group2_rehearsal_allowed_in_dry_run_and_rejected_in_on():
         has_auto_table=False,
         as_of="2026-12-08",
     )
-    w_dry.bucket.seed_json(f"{BUNDLE_PREFIX}/2026-11/bundle.json", {"knowledge_cutoff_date": "2026-11-05"})
+    w_dry.bucket.seed_json(f"{BUNDLE_PREFIX}/2026-11/bundle.json", {
+        "knowledge_cutoff_date": "2026-11-05",
+        "calibration": {"model_order": list(w_dry.serving_table["model_order"])},
+    })
     res = engine.run_auto_promotion(
         as_of="2026-12-08",
         rehearsal={"assume_live_cohort": "2026-11"},
@@ -2324,7 +2335,11 @@ def test_s1_s2_s3_s4_and_rehearsal_cohort_id(monkeypatch):
         has_auto_table=False,
         as_of="2026-12-08",
     )
-    w_reh.bucket.seed_json(f"{BUNDLE_PREFIX}/2026-11/bundle.json", {"cohort_id": "2026-11", "knowledge_cutoff_date": "2026-11-05"})
+    w_reh.bucket.seed_json(f"{BUNDLE_PREFIX}/2026-11/bundle.json", {
+        "cohort_id": "2026-11",
+        "knowledge_cutoff_date": "2026-11-05",
+        "calibration": {"model_order": list(w_reh.serving_table["model_order"])},
+    })
     # Insert a newer 2027-01 selection row; rehearsal.cohort_id='2026-12' must still pick 2026-12!
     w_reh.learning.selection_rows.append(
         {
@@ -2886,7 +2901,11 @@ def test_r3_f7_rehearsal_dec_archived_bundle_while_jan_is_live_with_real_sqlite_
     nov_prior = deepcopy(w.prior)
     nov_adm = deepcopy(w.old_admission)
     nov_ptr = deepcopy(w.pointer)
-    w.bucket.seed_json(f"{BUNDLE_PREFIX}/2026-11/bundle.json", {"cohort_id": "2026-11", "knowledge_cutoff_date": "2026-11-05"})
+    w.bucket.seed_json(f"{BUNDLE_PREFIX}/2026-11/bundle.json", {
+        "cohort_id": "2026-11",
+        "knowledge_cutoff_date": "2026-11-05",
+        "calibration": {"model_order": list(w.serving_table["model_order"])},
+    })
     w.bucket.seed_json(f"{BUNDLE_PREFIX}/2026-10/bundle.json", {"cohort_id": "2026-10", "knowledge_cutoff_date": "2026-10-05"})
 
     # Nest Jan -> Dec -> Nov in prior_runtime_approval chain, and set live pointer to Jan (2027-01)!
@@ -3580,3 +3599,141 @@ def test_r4_s4_unwind_without_four_places_reverted_blocks_transient_retry(monkey
     unwind_doc2 = json.loads(w2.bucket.objects[unwind_keys2[0]].decode("utf-8"))
     assert unwind_doc2["four_places_verified_reverted"] is False
     assert unwind_doc2["eligible_for_transient_retry"] is False
+
+
+# ── CR r5: provenance must state what the comparison actually used ──
+
+
+def _official_nonregression_objects(w) -> list[str]:
+    return [p for p in w.bucket.objects if p.endswith(
+        (r33_switch.NONREGRESSION_NAME, r33_switch.NONREGRESSION_PROVENANCE_NAME))]
+
+
+def _with_comparison_fields(w, **overrides):
+    orig = w.deps.degradation_runner
+
+    def _run(*a, **k):
+        out = orig(*a, **k)
+        for key, val in overrides.items():
+            if val is None:
+                out.pop(key, None)
+            else:
+                out[key] = val
+        return out
+
+    w.deps.degradation_runner = _run
+
+
+@pytest.mark.parametrize("mode", ["on", "dry_run"])
+@pytest.mark.parametrize("prior_has_cutover", [False, True])
+@pytest.mark.parametrize("case", ["other_roster", "missing", "empty", "other_prev_cohort"])
+def test_r5_comparison_not_against_live_serving_fails_closed(monkeypatch, mode, prior_has_cutover, case):
+    """prior_has_cutover=False is the usual live grant: a release re-pin carries no top-level approved_r33_cutover."""
+    monkeypatch.setattr("services.active8_paper_admission.validate_admission",
+                        lambda admission, *, artifact, now=None: deepcopy(admission))
+    monkeypatch.setattr("services.active8_paper_admission.validate_runtime_approval",
+                        lambda approval, admission, *, now=None: deepcopy(approval))
+    w = _make_world(mode=mode)
+    roster = list(w.serving_table["model_order"])
+    if prior_has_cutover:
+        w.kv_json[RUNTIME_KEY]["approved_r33_cutover"] = {"artifacts": {m: {} for m in roster}}
+    _with_comparison_fields(w, **{
+        "other_roster": {"serving_models": roster[:-1]},
+        "missing": {"serving_models": None},
+        "empty": {"serving_models": []},
+        "other_prev_cohort": {"prev_cohort_id": "2026-12"},
+    }[case])
+    pointer_before = dict(w.learning.pointer)
+    with pytest.raises(RuntimeError, match="r33_auto_promotion:nonregression_comparison_"):
+        engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert w.kv_writes == []
+    assert dict(w.learning.pointer) == pointer_before
+    # Nothing sealed: a corrected rerun must not hit a write-once conflict.
+    assert _official_nonregression_objects(w) == []
+
+
+def test_r5_live_ensemble_row_differs_from_sealed_live_bundle_fails_closed():
+    """Same authority as the manual tool: the live cohort's sealed bundle, not the D1 row the snapshot came from."""
+    w = _make_world(mode="on")
+    path = f"{BUNDLE_PREFIX}/2027-01/bundle.json"
+    live = json.loads(w.bucket.objects[path])
+    live["calibration"] = {"model_order": list(w.serving_table["model_order"])[:-1]}
+    w.bucket.seed_json(path, live)
+    with pytest.raises(RuntimeError, match="nonregression_comparison_serving_models_mismatch"):
+        engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert w.kv_writes == []
+    assert _official_nonregression_objects(w) == []
+
+
+@pytest.mark.parametrize("mode", ["on", "dry_run"])
+def test_r5_provenance_path_and_content(mode):
+    w = _make_world(mode=mode)
+    res = engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert res["status"] in ("applied_unverified", "dry_run"), res
+    official = r33_switch.nonregression_provenance_path("2027-02")
+    found = [p for p in w.bucket.objects if p.endswith(r33_switch.NONREGRESSION_PROVENANCE_NAME)]
+    if mode == "on":
+        assert found == [official]
+    else:
+        assert len(found) == 1 and found[0].startswith(engine.DRY_RUN_PREFIX) and found[0] != official
+    doc = json.loads(w.bucket.objects[found[0]])
+    assert doc["serving_models"] == list(w.serving_table["model_order"])
+    assert doc["prev_cohort_id"] == "2027-01"
+
+
+def test_r5_transient_classifier_real_gcs_errors_and_custom_codes():
+    from google.api_core import exceptions as gexc
+
+    # google.api_core codes are http.HTTPStatus members, not plain ints.
+    for cls in (gexc.InternalServerError, gexc.BadGateway, gexc.ServiceUnavailable,
+                gexc.GatewayTimeout, gexc.TooManyRequests):
+        assert engine._is_transient_platform_failure(cls("GET https://storage/o: backendError")) is True, cls
+    for cls in (gexc.Forbidden, gexc.NotFound, gexc.PreconditionFailed, gexc.BadRequest):
+        assert engine._is_transient_platform_failure(cls("GET https://storage/o: denied")) is False, cls
+
+    class _AppError(RuntimeError):
+        def __init__(self, code):
+            super().__init__("application_rejected")
+            self.code = code
+
+    for code in (600, 1001, 1101, 7500, True, "503"):
+        assert engine._is_transient_platform_failure(_AppError(code)) is False, code
+
+
+@pytest.mark.parametrize("key,val", [
+    ("recipe_bh_q", None), ("recipe_bh_q", 0.0), ("recipe_bh_q", 1.5), ("recipe_bh_q", True),
+    ("recipe_net_excess_insufficient", None), ("recipe_net_excess_insufficient", "pass"),
+])
+def test_r5_policy_v2_nonregression_fields_fail_closed(key, val):
+    policy = deepcopy(engine.load_policy()[0])
+    policy["thresholds"]["l3_monthly_nonregression"][key] = val
+    with pytest.raises(ValueError, match="l3_monthly_nonregression"):
+        engine.validate_policy(policy)
+
+
+def test_r5_live_bundle_calibration_and_artifacts_disagree_fails_closed():
+    w = _make_world(mode="on")
+    path = f"{BUNDLE_PREFIX}/2027-01/bundle.json"
+    live = json.loads(w.bucket.objects[path])
+    live["artifacts"] = {m: {} for m in live["calibration"]["model_order"][:-1]}
+    w.bucket.seed_json(path, live)
+    with pytest.raises(RuntimeError, match="live_bundle_serving_models_mismatch"):
+        engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert w.kv_writes == [] and _official_nonregression_objects(w) == []
+
+
+@pytest.mark.parametrize(
+    "bad_inputs",
+    [
+        {"bundle_uri": "gs://stockvision-models/r33/monthly_candidates/2027-02/bundle.json"},
+        {"bucket_leak": "stockvision-models/secret"},
+    ],
+)
+def test_r5_s2_provenance_sanitization_rejects_bucket_and_gs_uri(bad_inputs):
+    """CR r5 S2: Automatic provenance fails closed via assert_provenance_sanitized before writing."""
+    w = _make_world(mode="dry_run", has_auto_table=False)
+    _with_comparison_fields(w, inputs=bad_inputs)
+    with pytest.raises(ValueError, match="provenance_forbidden_"):
+        engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert w.kv_writes == []
+    assert not any(p.endswith(r33_switch.NONREGRESSION_PROVENANCE_NAME) for p in w.bucket.objects)

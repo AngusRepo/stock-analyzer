@@ -395,3 +395,38 @@ def upload_probability_table_for_packet(bucket: Any, packet: dict[str, Any]) -> 
         "probability_table": "skipped:absent",
         "alert": None,
     }
+
+
+def live_bundle_serving_models(bucket, live_cohort_id: str) -> list[str]:
+    """Fail-closed extraction of live serving model list from the live cohort's sealed bundle.json."""
+    from services.alpha_model_roster import r33_slot_order, validate_r33_roster
+    from services.r33_degradation_check import extract_serving_model_order
+    from services.r33_monthly_lifecycle import BUNDLE_PREFIX
+
+    live_bundle_path = f'{BUNDLE_PREFIX}/{live_cohort_id}/bundle.json'
+    blob = bucket.blob(live_bundle_path)
+    try:
+        if hasattr(blob, 'exists') and not blob.exists():
+            raise RuntimeError('r33_switch:live_bundle_missing:' + live_bundle_path)
+        live_bundle = json.loads(blob.download_as_bytes().decode('utf-8'))
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError('r33_switch:live_bundle_missing:' + live_bundle_path) from exc
+    if not isinstance(live_bundle, dict):
+        raise RuntimeError('r33_switch:live_bundle_serving_models_invalid')
+
+    cal_order = (live_bundle.get('calibration') or {}).get('model_order')
+    art_dict = live_bundle.get('artifacts')
+    cal_models = list(extract_serving_model_order(live_bundle)) if cal_order else None
+    art_models = (
+        list(validate_r33_roster(r33_slot_order(list(art_dict.keys()))))
+        if isinstance(art_dict, dict) and art_dict
+        else None
+    )
+    if cal_models is not None and art_models is not None and cal_models != art_models:
+        raise RuntimeError('r33_switch:live_bundle_serving_models_mismatch')
+    models = cal_models if cal_models is not None else art_models
+    if not models:
+        raise RuntimeError('r33_switch:live_bundle_serving_models_missing')
+    return models

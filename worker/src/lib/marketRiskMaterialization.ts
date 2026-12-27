@@ -5,7 +5,8 @@ import { riskPacketChecksum,canonicalRiskJson } from './riskPacketCodec'
 import { buildMarketRegimeFactorPacket,upsertMarketRegimeFactorPacket,validFactorPacketPolicy } from './marketRegimeFactorPacket'
 import { readMarketRegimeStateForDate,readMarketRegimeStateHistory } from './marketRegimeState'
 import { getRiskConfig,riskConfigUnavailable,riskScoringPolicy } from './riskConfig'
-import { marketRiskLevelPolicy,storedRiskV2Drift,storedRiskV2FromQuality } from './marketRiskStressV2'
+import { marketRiskLevelPolicy,storedRiskV2FromQuality } from './marketRiskStressV2'
+import { storedRiskV2Drift } from './marketRiskStressV2Drift'
 export const MARKET_RISK_LATEST_CACHE_KEYS = [
   'market:risk:latest',
   'market:risk:latest:v4-context',

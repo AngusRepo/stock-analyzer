@@ -111,7 +111,19 @@ def _owned_portfolio():
     if tools not in sys.path:
         sys.path.insert(0, tools)
     from risk_config_owned_fields import kv_owned_fields
-    return {path.split('.')[1]: 1 for path in kv_owned_fields() if path.startswith('portfolio.')}
+    portfolio = {}
+    for path in kv_owned_fields():
+        if not path.startswith('portfolio.'):
+            continue
+        parts = path.split('.')[1:]
+        cur = portfolio
+        for seg in parts[:-1]:
+            if not isinstance(cur.get(seg), dict):
+                cur[seg] = {}
+            cur = cur[seg]
+        if not isinstance(cur.get(parts[-1]), dict):
+            cur[parts[-1]] = 1
+    return portfolio
 
 
 def test_risk_packet_writes_only_risk_config_and_links_into_the_chain():
@@ -1809,7 +1821,7 @@ def test_require_distinct_grant_identities_compares_source_and_every_step():
             require_distinct_grant_identities(s, grants)
 
 
-# --- board#750 B1 (Train N): nested add-missing risk activation link ------------------------------
+# --- board#750 B1: nested add-missing & retired-field removal links -------------------------------
 
 def _card750_step1_world():
     """Pre-Step-1 risk_config: has storedRiskV2 (with legacy foreignNet5dTrigger='net_sell', no memberRules),
@@ -1834,31 +1846,53 @@ def _card750_step1_world():
     return raw, merged, risk, step1_fields
 
 
-def test_nested_add_link_chain_guards_and_readback():
-    """board#750 B1 (Train N): Step 1 adds nested memberRules + top-level regimeFamilyLevels/constructiveVolatile
-    preserving legacy foreignNet5dTrigger='net_sell' and all sibling fields."""
+def test_pinned_kv_owned_risk_fields_matches_single_source_of_truth():
+    """Contract: l4_policy_activation._PINNED_KV_OWNED_RISK_FIELDS equals tools/risk_config_owned_fields.kv_owned_fields()."""
+    import sys
+    tools = str(Path(__file__).resolve().parents[2] / 'tools')
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from risk_config_owned_fields import kv_owned_fields
+    from services.l4_policy_activation import _PINNED_KV_OWNED_RISK_FIELDS, _protected_kv_owned_risk_fields
+    live = kv_owned_fields()
+    assert _PINNED_KV_OWNED_RISK_FIELDS == live
+    assert _protected_kv_owned_risk_fields() == frozenset(live)
+
+
+def test_nested_add_and_retired_remove_two_step_chain_and_guards(monkeypatch):
+    """board#750 B1: Step 1 adds nested memberRules + top-level regimeFamilyLevels/constructiveVolatile
+    preserving legacy foreignNet5dTrigger='net_sell'; Step 2 deletes retired foreignNet5dTrigger."""
     from copy import deepcopy
+    from services import l4_policy_activation as lpa
     from services.l4_policy_activation import (
         LIVE_FLAGS,
         RISK_NESTED_ADD_SCHEMA,
+        RISK_RETIRED_REMOVE_SCHEMA,
         SCHEMAS,
         apply_risk_nested_fields,
+        apply_risk_retired_removals,
+        declared_removed_risk_fields,
         declared_risk_fields,
         expected_configuration,
         policy_grants,
         risk_nested_add_document,
+        risk_retired_remove_document,
         validate_activation_chain,
         verify_risk_nested_add_readback,
+        verify_risk_retired_remove_readback,
     )
     from services.l4_release_packet import (
         POLICY_PACKET_SCHEMAS,
         prepare_policy_risk_nested_add_packet,
+        prepare_policy_risk_retired_remove_packet,
     )
     from services.paired_nav_journal import digest
     tool = _tools()
 
     assert RISK_NESTED_ADD_SCHEMA in SCHEMAS
+    assert RISK_RETIRED_REMOVE_SCHEMA in SCHEMAS
     assert 'l4-policy-risk-nested-add-packet-v1' in POLICY_PACKET_SCHEMAS
+    assert 'l4-policy-risk-retired-remove-packet-v1' in POLICY_PACKET_SCHEMAS
 
     raw, merged, risk0, step1_fields = _card750_step1_world()
 
@@ -1877,6 +1911,7 @@ def test_nested_add_link_chain_guards_and_readback():
     assert risk1['portfolio']['regimeFamilyLevels'] == step1_fields['portfolio.regimeFamilyLevels']
     assert risk1['portfolio']['constructiveVolatile'] == step1_fields['portfolio.constructiveVolatile']
     assert declared_risk_fields(p1['activation']) == step1_fields
+    assert declared_removed_risk_fields(p1['activation']) == ()
     assert expected_configuration({'trading_config': merged, 'risk_config': risk0}, p1['activation']) == (merged, risk1)
 
     # Step 1 readback verification: exact match passes; tampered digest/value/sibling fails closed.
@@ -1885,6 +1920,7 @@ def test_nested_add_link_chain_guards_and_readback():
     bad_val['portfolio']['storedRiskV2']['memberRules']['vix']['otherwise'] = 0.5
     with pytest.raises(ValueError, match='risk_nested_add_readback_digest_mismatch'):
         verify_risk_nested_add_readback(risk0, risk1, bad_val, step1_fields)
+    # Even if expected_risk were mutated to match a tampered sibling, sibling integrity check still catches it.
     bad_sibling = deepcopy(risk1)
     bad_sibling['portfolio']['storedRiskV2']['foreignNet5dTrigger'] = 'mutated'
     with pytest.raises(ValueError, match='risk_nested_add_readback_siblings_changed'):
@@ -1916,7 +1952,7 @@ def test_nested_add_link_chain_guards_and_readback():
     with pytest.raises(ValueError, match='risk_nested_parent_invalid'):
         apply_risk_nested_fields(no_section, {'order.newLeaf': 1})
 
-    # Step 1 guards: malformed paths, prefix conflicts, and invalid FormalPositionRiskParams refused.
+    # Step 1 guards: malformed paths & prefix conflicts refused.
     for bad_path in ('portfolio', 'unknown.a.b', 'portfolio..a', 'portfolio.a.', '.portfolio.a', 'portfolio.a-b', ''):
         with pytest.raises(ValueError, match='risk_nested_path'):
             apply_risk_nested_fields(risk0, {bad_path: 1})
@@ -1931,34 +1967,110 @@ def test_nested_add_link_chain_guards_and_readback():
             engineering_receipt_checksum='e' * 64, source_reference='t',
         )
 
-    # Chain, step_writes, write guard, Worker effective view expectation, and validate_activation_chain.
-    chain = [p1]
+    # --- Step 2: retired-field removal packet ---
+    p2 = prepare_policy_risk_retired_remove_packet(
+        raw_config=p1['next_config'], merged_config=p1['next_merged_config'], risk_config=p1['next_risk_config'],
+        removed_paths=['portfolio.storedRiskV2.foreignNet5dTrigger'],
+        engineering_receipt={'card': 750, 'step': 2}, source_reference='board#750-step2',
+    )
+    assert p2['activation']['schema_version'] == RISK_RETIRED_REMOVE_SCHEMA
+    assert p2['activation']['removed_risk_paths'] == ['portfolio.storedRiskV2.foreignNet5dTrigger']
+    risk2 = p2['next_risk_config']
+    assert 'foreignNet5dTrigger' not in risk2['portfolio']['storedRiskV2']
+    assert risk2['portfolio']['storedRiskV2']['memberRules'] == risk1['portfolio']['storedRiskV2']['memberRules']
+    assert risk2['portfolio']['storedRiskV2']['groupCaps'] == risk1['portfolio']['storedRiskV2']['groupCaps']
+    assert risk2['portfolio']['storedRiskV2']['marginRatioPct'] == risk1['portfolio']['storedRiskV2']['marginRatioPct']
+    assert declared_risk_fields(p2['activation']) == {}
+    assert declared_removed_risk_fields(p2['activation']) == ('portfolio.storedRiskV2.foreignNet5dTrigger',)
+    assert expected_configuration({'trading_config': merged, 'risk_config': risk1}, p2['activation']) == (merged, risk2)
+
+    # Step 2 readback verification: exact match passes; leaf still present or sibling changed fails closed.
+    verify_risk_retired_remove_readback(risk1, risk2, deepcopy(risk2), ['portfolio.storedRiskV2.foreignNet5dTrigger'])
+    with pytest.raises(ValueError, match='risk_retired_remove_readback_digest_mismatch'):
+        verify_risk_retired_remove_readback(risk1, risk2, deepcopy(risk1), ['portfolio.storedRiskV2.foreignNet5dTrigger'])
+    with pytest.raises(ValueError, match='risk_retired_remove_readback_still_present'):
+        verify_risk_retired_remove_readback(risk1, deepcopy(risk1), deepcopy(risk1), ['portfolio.storedRiskV2.foreignNet5dTrigger'])
+    tampered_sibling = deepcopy(risk2)
+    tampered_sibling['portfolio']['storedRiskV2']['groupCaps']['flow'] = 99
+    with pytest.raises(ValueError, match='risk_retired_remove_readback_siblings_changed'):
+        verify_risk_retired_remove_readback(risk1, tampered_sibling, tampered_sibling, ['portfolio.storedRiskV2.foreignNet5dTrigger'])
+
+    # Step 2 guards: deleting ANY live KV-owned field (or ancestor) is ALWAYS refused with risk_retired_field_is_kv_owned,
+    # even if RISK_RETIRED_ALLOWED_FIELDS were widened (defense-in-depth).
+    for owned_path in ('portfolio.storedRiskV2.memberRules', 'portfolio.storedRiskV2',
+                       'portfolio.regimeFamilyLevels', 'portfolio.constructiveVolatile',
+                       'position.maxSingleNamePct', 'position.minCorrelationOverlap'):
+        with pytest.raises(ValueError, match='risk_retired_field_is_kv_owned'):
+            apply_risk_retired_removals(risk1, [owned_path])
+    monkeypatch.setattr(lpa, 'RISK_RETIRED_ALLOWED_FIELDS', lpa.RISK_RETIRED_ALLOWED_FIELDS | {'portfolio.storedRiskV2.memberRules'})
+    with pytest.raises(ValueError, match='risk_retired_field_is_kv_owned'):
+        apply_risk_retired_removals(risk1, ['portfolio.storedRiskV2.memberRules'])
+    monkeypatch.undo()
+
+    # Step 2 guards: non-retired live field, missing parent, non-dict parent, missing leaf, invalid paths.
+    for live_field in ('system.killSwitch', 'portfolio.storedRiskV2.groupCaps', 'portfolio.dailyPnlLossLimit'):
+        with pytest.raises(ValueError, match='risk_retired_field_not_allowed'):
+            apply_risk_retired_removals(risk1, [live_field])
+    with pytest.raises(ValueError, match='risk_retired_field_missing'):
+        apply_risk_retired_removals(risk2, ['portfolio.storedRiskV2.foreignNet5dTrigger'])
+    bad_parent_r = deepcopy(risk1)
+    bad_parent_r['portfolio']['storedRiskV2'] = 'not-a-dict'
+    with pytest.raises(ValueError, match='risk_retired_parent_invalid'):
+        apply_risk_retired_removals(bad_parent_r, ['portfolio.storedRiskV2.foreignNet5dTrigger'])
+    for bad_paths in ([], ['portfolio.storedRiskV2.foreignNet5dTrigger', 'portfolio.storedRiskV2.foreignNet5dTrigger']):
+        with pytest.raises(ValueError, match='risk_retired_paths'):
+            apply_risk_retired_removals(risk1, bad_paths)
+    with pytest.raises(ValueError, match='risk_retired_path'):
+        apply_risk_retired_removals(risk1, ['portfolio'])
+
+    # --- Full 2-step chain: chain_states, step_writes, policy_grants, validate_activation_chain, write guard ---
+    chain = [p1, p2]
     states = chain_states(chain)
-    assert len(states) == 2
+    assert len(states) == 3
     assert step_writes(chain, states[0], 1) == (0, [(R, risk0, risk1)])
-    assert step_writes(chain, states[1], 0) == (1, [(R, risk1, risk0)])
+    assert step_writes(chain, states[1], 2) == (1, [(R, risk1, risk2)])
+    assert step_writes(chain, states[2], 1) == (2, [(R, risk2, risk1)])
+    # Write guard: Step 1 forward (risk1 complete), Step 2 forward (risk2 complete), Step 2->1 rollback (risk1 complete) ALL pass!
     tool.refuse_incomplete_risk_writes([(R, risk0, risk1)], 'source->P1')
+    tool.refuse_incomplete_risk_writes([(R, risk1, risk2)], 'P1->P2')
+    tool.refuse_incomplete_risk_writes([(R, risk2, risk1)], 'P2->P1')
+    # Step 1->source rollback lacks the new KV-owned fields -> refused fail-closed!
+    with pytest.raises(RuntimeError, match='risk_config_write_refused_missing_kv_owned'):
+        tool.refuse_incomplete_risk_writes([(R, risk1, risk0)], 'P1->source')
 
+    # Worker effective view expectation (nested add forward + retired remove forward & resumed).
     d1, f1, fwd1 = tool.risk_view_expectation(chain, 0, 1)
-    assert d1 == step1_fields and f1 == () and fwd1 is True
-    assert tool.effective_risk_change_allowed(risk0, risk1, d1, forward=fwd1, free=f1)
-    assert not tool.effective_risk_change_allowed(risk0, risk0, d1, forward=fwd1, free=f1)
-    assert not tool.effective_risk_change_allowed(risk0, bad_sibling, d1, forward=fwd1, free=f1)
+    r1 = tool.risk_view_removed_expectation(chain, 0, 1)
+    assert d1 == step1_fields and f1 == () and fwd1 is True and r1 == ()
+    assert tool.effective_risk_change_allowed(risk0, risk1, d1, forward=fwd1, free=f1, removed=r1)
+    assert not tool.effective_risk_change_allowed(risk0, risk0, d1, forward=fwd1, free=f1, removed=r1)
+    assert not tool.effective_risk_change_allowed(risk0, bad_sibling, d1, forward=fwd1, free=f1, removed=r1)
 
+    d2, f2, fwd2 = tool.risk_view_expectation(chain, 1, 2)
+    r2 = tool.risk_view_removed_expectation(chain, 1, 2)
+    assert d2 == {} and f2 == () and fwd2 is True and r2 == ('portfolio.storedRiskV2.foreignNet5dTrigger',)
+    assert tool.effective_risk_change_allowed(risk1, risk2, d2, forward=fwd2, free=f2, removed=r2)
+    assert not tool.effective_risk_change_allowed(risk1, risk1, d2, forward=fwd2, free=f2, removed=r2)
+    assert not tool.effective_risk_change_allowed(risk1, tampered_sibling, d2, forward=fwd2, free=f2, removed=r2)
+
+    # Full validate_activation_chain + policy_grants over [P1, P2].
     live_vars = {flag: 'false' for flag in LIVE_FLAGS}
     before = {'trading_config': deepcopy(merged), 'risk_config': deepcopy(risk0),
               'native_execution_policy': {'variables': dict(live_vars)}}
     source_grant = {'configuration': deepcopy(before), 'approval_checksum': '0' * 64}
     grants = policy_grants(source_grant, chain)
-    assert len(grants) == 1
-    after = deepcopy(grants[0]['configuration'])
-    validate_activation_chain(before, after, [p1['activation']])
+    assert len(grants) == 2
+    after = deepcopy(grants[1]['configuration'])
+    validate_activation_chain(before, after, [p1['activation'], p2['activation']])
     assert after['risk_config'] == before['risk_config']
 
     # Tampered activation checksum, out-of-range FormalPosition, non-paper scope, and raw!=merged policy fail closed.
     with pytest.raises(ValueError, match='risk_nested_add'):
         expected_configuration({'trading_config': merged, 'risk_config': risk0},
                                {**p1['activation'], 'next_risk_config_checksum': 'f' * 64})
+    with pytest.raises(ValueError, match='risk_retired_remove'):
+        expected_configuration({'trading_config': merged, 'risk_config': risk1},
+                               {**p2['activation'], 'next_risk_config_checksum': 'f' * 64})
     # M10: expected_configuration enforces FormalPositionRiskParams ranges on added position fields.
     risk_no_mco = {**deepcopy(risk0), 'position': {k: v for k, v in risk0['position'].items() if k != 'minCorrelationOverlap'}}
     bad_next_risk = apply_risk_nested_fields(risk_no_mco, {'position.minCorrelationOverlap': 1})
@@ -1974,6 +2086,10 @@ def test_nested_add_link_chain_guards_and_readback():
     with pytest.raises(ValueError, match='risk_nested_add_source_policy'):
         risk_nested_add_document({'l4Distribution': {'scope': 'live'}}, risk0, risk_fields=step1_fields,
                                  engineering_receipt_checksum='e' * 64, source_reference='t')
+    with pytest.raises(ValueError, match='risk_retired_remove_source_policy'):
+        risk_retired_remove_document({'l4Distribution': {'scope': 'live'}}, risk1,
+                                     removed_paths=['portfolio.storedRiskV2.foreignNet5dTrigger'],
+                                     engineering_receipt_checksum='e' * 64, source_reference='t')
     live_l4 = {**deepcopy(merged['l4Distribution']), 'scope': 'live'}
     live_trading = {**deepcopy(merged), 'l4Distribution': live_l4}
     live_act = {
@@ -1992,8 +2108,12 @@ def test_nested_add_link_chain_guards_and_readback():
         )
     # M23 & M16: resumed step (start==target) expects nested added fields in risk_view_expectation
     # and verify_risk_step_readbacks rejects wrong Worker nested leaf values.
-    assert tool.risk_view_expectation(chain, 1, 1) == (step1_fields, (), True)
-    assert tool.risk_view_expectation(chain, 0, 0) == ({}, tuple(step1_fields), True)
+    assert tool.risk_view_expectation([p1], 1, 1) == (step1_fields, (), True)
+    assert tool.risk_view_expectation([p1], 0, 0) == ({}, tuple(step1_fields), True)
+    assert tool.risk_view_expectation(chain, 1, 1) == (
+        {**step1_fields, 'portfolio.storedRiskV2.foreignNet5dTrigger': 'net_sell'}, (), True,
+    )
+    assert tool.risk_view_removed_expectation(chain, 2, 2) == ('portfolio.storedRiskV2.foreignNet5dTrigger',)
     bad_worker_view = deepcopy(risk1)
     bad_worker_view['portfolio']['storedRiskV2']['memberRules']['vix']['otherwise'] = 0.99
     with pytest.raises(RuntimeError, match='worker_nested_add_readback_mismatch:portfolio.storedRiskV2.memberRules'):
@@ -2054,12 +2174,15 @@ def test_prepare_risk_nested_add_first_link_toctou_reread(tmp_path, monkeypatch)
         assert not (out_bad / 'policy-chain.json').exists()
 
 
-def test_activate_end_to_end_readback_verification_for_nested_add(tmp_path, monkeypatch):
-    """End-to-end activate_l4_policy.main() verification for nested-add link, including raw KV readback,
-    Worker effective view nested readback, and needsRepair=true rejection."""
+def test_activate_end_to_end_readback_verification_for_nested_add_and_retired_remove(tmp_path, monkeypatch):
+    """End-to-end activate_l4_policy.main() verification for both B1 links, including raw KV readback,
+    Worker effective view nested/removed readback, and needsRepair=true rejection."""
     import json
     from copy import deepcopy
-    from services.l4_release_packet import prepare_policy_risk_nested_add_packet
+    from services.l4_release_packet import (
+        prepare_policy_risk_nested_add_packet,
+        prepare_policy_risk_retired_remove_packet,
+    )
     from services.paired_nav_journal import digest
 
     raw, merged, risk0, step1_fields = _card750_step1_world()
@@ -2067,23 +2190,31 @@ def test_activate_end_to_end_readback_verification_for_nested_add(tmp_path, monk
         raw_config=raw, merged_config=merged, risk_config=risk0,
         risk_fields=step1_fields, engineering_receipt={'card': 750, 'step': 1}, source_reference='board#750-step1',
     )
+    p2 = prepare_policy_risk_retired_remove_packet(
+        raw_config=p1['next_config'], merged_config=p1['next_merged_config'], risk_config=p1['next_risk_config'],
+        removed_paths=['portfolio.storedRiskV2.foreignNet5dTrigger'],
+        engineering_receipt={'card': 750, 'step': 2}, source_reference='board#750-step2',
+    )
 
     def _run_world(sub_dir, *, at, to, worker_replies=None, tamper_kv_after_put=None):
         with monkeypatch.context() as mp:
             world = _ActivateWorld(tmp_path / sub_dir, mp, at=0)
-            chain = [p1]
+            chain = [p1, p2]
             states = chain_states(chain)
             source = {'admission': {'a': 1}, 'approval_checksum': 's' * 64,
                       'configuration': {'trading_config': merged, 'risk_config': risk0}}
             g1 = {'admission': {'a': 1}, 'approval_checksum': '1' * 64,
                   'configuration': {'trading_config': merged, 'risk_config': p1['next_risk_config']},
                   'approved_l4_execution_policy_change': {'activation_checksums': [digest(p1['activation'])]}}
-            world.chain, world.states, world.grants = chain, states, [source, g1]
-            world.kv = {'grant:s': source, 'grant:p1': g1, **deepcopy(states[at])}
+            g2 = {'admission': {'a': 1}, 'approval_checksum': '2' * 64,
+                  'configuration': {'trading_config': merged, 'risk_config': p2['next_risk_config']},
+                  'approved_l4_execution_policy_change': {'activation_checksums': [digest(p1['activation']), digest(p2['activation'])]}}
+            world.chain, world.states, world.grants = chain, states, [source, g1, g2]
+            world.kv = {'grant:s': source, 'grant:p1': g1, 'grant:p2': g2, **deepcopy(states[at])}
             (world.controller / 'services/native_execution_behavior_release.json').write_text(
-                json.dumps({'runtime_admission': 'grant:s', 'policy_runtime_admissions': ['grant:p1']}), encoding='utf-8')
+                json.dumps({'runtime_admission': 'grant:s', 'policy_runtime_admissions': ['grant:p1', 'grant:p2']}), encoding='utf-8')
             (world.out / 'policy-chain.json').write_text(json.dumps(chain), encoding='utf-8')
-            (world.out / 'policy-grants.json').write_text(json.dumps([g1]), encoding='utf-8')
+            (world.out / 'policy-grants.json').write_text(json.dumps([g1, g2]), encoding='utf-8')
             if worker_replies is not None:
                 world.script = list(worker_replies)
             if tamper_kv_after_put is not None:
@@ -2096,7 +2227,7 @@ def test_activate_end_to_end_readback_verification_for_nested_add(tmp_path, monk
 
     # 1. Step 1 (nested add-missing) succeeds with needsRepair=false after stale edge cache lags.
     w1 = _run_world('s1_ok', at=0, to='1', worker_replies=[
-        {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(risk0)}},
+        {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': True, 'effective': deepcopy(risk0)}},
         {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': True, 'effective': deepcopy(p1['next_risk_config'])}},
         {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(p1['next_risk_config'])}},
     ])
@@ -2110,7 +2241,7 @@ def test_activate_end_to_end_readback_verification_for_nested_add(tmp_path, monk
     # 3. Step 1 fails closed if Worker keeps reporting needsRepair=True after write.
     with pytest.raises(RuntimeError, match='worker_risk_config_unavailable'):
         _run_world('s1_needs_repair', at=0, to='1', worker_replies=[
-            {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(risk0)}},
+            {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': True, 'effective': deepcopy(risk0)}},
         ] + [{'http_status': 200, 'body': {'source': 'kv', 'needsRepair': True, 'effective': deepcopy(p1['next_risk_config'])}}] * 30)
 
     # 4. E2E resume (at=1, to='1'): succeeds when Worker reports needsRepair=false and matching nested values.
@@ -2133,6 +2264,25 @@ def test_activate_end_to_end_readback_verification_for_nested_add(tmp_path, monk
         _run_world('s1_resume_wrong_member_rules', at=1, to='1', worker_replies=[
             {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(wrong_worker_risk)}},
         ] + [{'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(wrong_worker_risk)}}] * 30)
+
+    # 7. Step 2 (retired-field remove) succeeds when FNT disappears from KV and Worker view with needsRepair=false.
+    w2 = _run_world('s2_ok', at=1, to='2', worker_replies=[
+        {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(p1['next_risk_config'])}},
+        {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(p1['next_risk_config'])}},
+        {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(p2['next_risk_config'])}},
+    ])
+    assert 'foreignNet5dTrigger' not in w2.kv['trading:risk_config']['portfolio']['storedRiskV2']
+    assert w2.receipt('activation-P1-P2-receipt.json')['status'] == 'config_written_readback_verified'
+
+    # 8. Step 2 fails closed if raw KV readback still has foreignNet5dTrigger.
+    with pytest.raises(ValueError, match='risk_retired_remove_readback_digest_mismatch'):
+        _run_world('s2_bad_rb', at=1, to='2', tamper_kv_after_put=lambda r: deepcopy(p1['next_risk_config']))
+
+    # 9. Step 2 fails closed if Worker effective view still carries foreignNet5dTrigger (stale never clears).
+    with pytest.raises(RuntimeError, match='worker_effective_risk_config_changed'):
+        _run_world('s2_worker_stale', at=1, to='2', worker_replies=[
+            {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(p1['next_risk_config'])}},
+        ] * 30)
 
 
 def test_card939_circuit_dead_fields_removes_bull_alignment_threshold_and_preserves_legacy_replay():

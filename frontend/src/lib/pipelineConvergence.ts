@@ -60,10 +60,28 @@ export const DROP_REASON_LABELS: Record<string, string> = {
   HOLD: '觀望（HOLD）',
   SELL: '賣出（SELL）',
   OTHER: '未決／無訊號',
-  // L4 未配置（前端由 L4 計畫 targets／forbidden_buys 算）
+  // L4 未配置（前端由 L4 計畫 targets／forbidden_buys／forbidden_buy_reasons／opb.effective_constraints 算）
   l4_held_not_kept: '既有持股，L4 未續配',
   l4_forbidden_buy: '禁買清單',
   l4_not_allocated: '未禁買，最佳化未配置',
+  l4_below_cost: 'Ê 不足成本',
+  l4_above_cost_unallocated: '過成本但未配置',
+  l4_forbidden_buys_halted: '禁買：暫停新買',
+  l4_forbidden_beta_reference_halt: '禁買：Beta 參考資料不可用',
+  l4_forbidden_halted_holding: '禁買：停牌持股',
+  l4_forbidden_held_no_add: '禁買：既有持股不加碼',
+  l4_forbidden_disposition_precursor: '禁買：處置前兆',
+  l4_forbidden_post_exit_cooldown: '禁買：出場冷卻期',
+  l4_forbidden_unfillable: '禁買：連續買不到',
+  l4_forbidden_liquidity: '禁買：流動性不足',
+  l4_forbidden_extreme_volatility: '禁買：極端波動',
+  l4_forbidden_risk_history_insufficient: '禁買：風險歷史不足',
+  l4_forbidden_beta_unavailable: '禁買：個股無法計算 Beta',
+  l4_forbidden_prediction_unavailable: '禁買：ML 證據缺漏',
+  l4_forbidden_held_outside_pool: '禁買：池外持股不加碼',
+  l4_forbidden_not_eligible: '禁買：不符合待買資格',
+  l4_forbidden_unknown_source: '禁買：來源未標',
+  l4_forbidden_veto: '禁買：風控否決',
   // 明日待買（前端由 L4 目標與待買批次比對）
   already_held: '已持有，不需新買',
   not_in_pending_batch: '未列入待買批次',
@@ -71,7 +89,9 @@ export const DROP_REASON_LABELS: Record<string, string> = {
 }
 
 export function dropReasonLabel(code: string): string {
-  return DROP_REASON_LABELS[code] ?? `其他：${code}`
+  if (DROP_REASON_LABELS[code]) return DROP_REASON_LABELS[code]
+  if (code.startsWith('l4_forbidden_')) return `禁買：${code.slice('l4_forbidden_'.length)}`
+  return `其他：${code}`
 }
 
 function finiteCount(value: unknown): number | null {
@@ -174,27 +194,69 @@ export function buildConvergenceSegments(steps: Step[]): { segments: Convergence
 }
 
 type L4PlanLike = {
-  targets: Record<string, { weight: number; current_weight: number }>
+  targets: Record<string, { weight: number; current_weight: number; expected_return_gross?: number | null }>
   forbidden_buys?: string[] | null
+  forbidden_buy_reasons?: Record<string, string> | null
+  opb?: {
+    effective_constraints?: {
+      buy_cost?: number | null
+      sell_cost?: number | null
+    } | null
+  } | null
 }
 
 export const L4_SELECTED_MIN_WEIGHT = 1e-7
 
+function planDecisionCostRate(plan: L4PlanLike): number | null {
+  const ec = plan.opb?.effective_constraints
+  if (!ec) return null
+  const buy = ec.buy_cost
+  const sell = ec.sell_cost
+  if (typeof buy !== 'number' || !Number.isFinite(buy) || buy < 0) return null
+  if (typeof sell !== 'number' || !Number.isFinite(sell) || sell < 0) return null
+  return buy + sell
+}
+
 /**
  * L4 候選池（plan.targets）中沒配置的檔、各自原因，以及配置裡有幾檔是維持既有持股。
  * 既有持股也在 forbidden_buys（不能再加碼），所以先判「既有持股未續配」再判禁買。
- * Ê 與決策成本的比較要後端給門檻，前端不寫死，先歸在「未禁買，最佳化未配置」。
+ * 有 forbidden_buy_reasons 時把禁買依原因拆開；有 opb.effective_constraints 成本率時把未禁買的拆成
+ * 「Ê 不足成本」（Ê ≤ buy_cost + sell_cost）與「過成本但未配置」（Ê > buy_cost + sell_cost）。
+ * 前端不寫死門檻；舊計畫沒有對應欄位時照現況顯示。
  */
 export function l4AllocationBreakdown(plan: L4PlanLike): { reasonCounts: Record<string, number> | null; kept: number; added: number } {
   const forbidden = Array.isArray(plan.forbidden_buys) ? new Set(plan.forbidden_buys) : null
-  const counts = { l4_held_not_kept: 0, l4_forbidden_buy: 0, l4_not_allocated: 0 }
+  const rawReasons = plan.forbidden_buy_reasons
+  const hasValidReasonMap = Boolean(
+    forbidden
+    && rawReasons
+    && typeof rawReasons === 'object'
+    && !Array.isArray(rawReasons)
+    && [...forbidden].every((symbol) => {
+      const code = rawReasons[symbol]
+      return typeof code === 'string' && code.trim().length > 0
+    }),
+  )
+  const costRate = planDecisionCostRate(plan)
+  const counts: Record<string, number> = {}
+  const bump = (key: string) => { counts[key] = (counts[key] ?? 0) + 1 }
   let kept = 0, added = 0
   for (const [symbol, target] of Object.entries(plan.targets)) {
     const held = target.current_weight > 0
     if (target.weight > L4_SELECTED_MIN_WEIGHT) { if (held) kept += 1; else added += 1; continue }
-    if (held) counts.l4_held_not_kept += 1
-    else if (forbidden?.has(symbol)) counts.l4_forbidden_buy += 1
-    else counts.l4_not_allocated += 1
+    if (held) {
+      bump('l4_held_not_kept')
+    } else if (forbidden?.has(symbol)) {
+      if (hasValidReasonMap) {
+        bump(`l4_forbidden_${rawReasons![symbol].trim()}`)
+      } else {
+        bump('l4_forbidden_buy')
+      }
+    } else if (costRate !== null && typeof target.expected_return_gross === 'number' && Number.isFinite(target.expected_return_gross)) {
+      bump(target.expected_return_gross <= costRate ? 'l4_below_cost' : 'l4_above_cost_unallocated')
+    } else {
+      bump('l4_not_allocated')
+    }
   }
   // 計畫沒帶 forbidden_buys（舊版）就分不出禁買：原因未知，不畫局部分布。
   return { reasonCounts: forbidden ? counts : null, kept, added }

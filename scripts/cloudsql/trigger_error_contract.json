@@ -1,6 +1,6 @@
 {
   "schema_version": "cloudsql-s0-3-trigger-error-contract-v2",
-  "git_rev": "d1e77e7e",
+  "git_rev": "334db902",
   "summary": {
     "domains": [
       "learning",
@@ -11,10 +11,10 @@
       "execution",
       "research"
     ],
-    "total_triggers": 160,
-    "total_trigger_tables": 64,
-    "distinct_error_messages": 44,
-    "domain_message_pairs": 51,
+    "total_triggers": 162,
+    "total_trigger_tables": 65,
+    "distinct_error_messages": 45,
+    "domain_message_pairs": 52,
     "messages_with_code_match_sites": 12,
     "messages_with_runtime_error_matchers": 2,
     "sqlite_master_audit_sites_for_stage1_rewrite": 13,
@@ -36,7 +36,7 @@
   "global_constraint_match_sites": [
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 461,
+      "line": 467,
       "surface": "worker",
       "match_kind": "regex",
       "pattern": "SQLITE_CONSTRAINT|constraint failed",
@@ -1793,7 +1793,7 @@
         },
         {
           "file": "worker/src/lib/marketScreener.ts",
-          "line": 465,
+          "line": 471,
           "surface": "worker",
           "match_kind": "regex",
           "pattern": "artifact_r2_binding_missing|artifact_delete_in_progress_or_done",
@@ -1907,6 +1907,35 @@
       "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
       "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'p5_rearm_audit_is_append_only: SQLITE_CONSTRAINT'}]",
       "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: p5_rearm_audit_is_append_only: SQLITE_CONSTRAINT",
+      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
+    },
+    {
+      "domain": "paper",
+      "message": "paper_order_sizing_v1_append_only",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paper_order_sizing_v1",
+          "trigger_name": "paper_order_sizing_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paper_order_sizing_v1",
+          "trigger_name": "paper_order_sizing_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: paper_order_sizing_v1_append_only: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
+      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 'paper_order_sizing_v1_append_only: SQLITE_CONSTRAINT'}]",
+      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: paper_order_sizing_v1_append_only: SQLITE_CONSTRAINT",
       "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
     },
     {

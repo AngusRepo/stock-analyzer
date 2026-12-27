@@ -68,8 +68,7 @@ _READ_PERMANENT_ERROR_TOKENS = (
 # move; its ancestors stay inline as objects whose other (free) pairs may still move.
 # Sources: git grep json_extract on forecast_data (ml-controller/worker/ml-service) and
 # the Worker reader audit (pendingBuyOrchestrator VOTE/MSWP, p7Streak, observabilityEvents,
-# dailyReport, metaLearningRewardLedger, adaptiveMetaPolicyReplayRunner, runtimeTeacherEvidence,
-# ml-service optuna_signal / adaptive_meta_policy_replay).
+# dailyReport, metaLearningRewardLedger, runtimeTeacherEvidence, ml-service optuna_signal).
 PINNED_PATHS: tuple[str, ...] = (
     "signal", "models", "forecasts", "alpha_context", "rank_score", "forecast_pct",
     "meta_learner_used", "arf_correction", "active_model_contract", "model_ic", "coverage",

@@ -357,6 +357,9 @@ void (async () => {
     const body = await res.json() as any
     assert(body.mode === 'read_only', 'research experiments list should be read-only')
     assert(Array.isArray(body.experiments), 'research experiments list should return array')
+    assert(!('meta_learning_tracks' in body), 'retired meta_learning_tracks must not be returned')
+    assert(!('meta_learning_evidence_matrix' in body), 'retired meta_learning_evidence_matrix must not be returned')
+    assert(!('meta_learning_decision_packet' in body), 'retired meta_learning_decision_packet must not be returned')
   }
 
   {

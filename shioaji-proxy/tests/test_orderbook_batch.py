@@ -507,7 +507,7 @@ def test_live_quote_session_confirms_unchanged_book_in_same_session(monkeypatch)
     assert payload["source_age_ms"] == 2_000
 
 
-def test_odd_lot_static_book_has_ten_second_source_limit(monkeypatch):
+def test_odd_lot_static_book_has_configurable_source_and_heartbeat_limits(monkeypatch):
     proxy = _load_proxy_main()
     proxy.api = object()
     proxy.connected = True
@@ -527,14 +527,18 @@ def test_odd_lot_static_book_has_ten_second_source_limit(monkeypatch):
     assert status_code == 200
     assert payload["confirmation_mode"] == "quote_session_static_book"
     assert payload["source_age_ms"] == 7_700
-    assert payload["static_source_max_age_ms"] == 10_000
+    assert payload["static_source_max_age_ms"] == 600_000
+    assert payload["odd_lot_connection_alive"] is True
+    assert payload["odd_lot_connection_alive_max_age_ms"] == 60_000
 
-    proxy.last_odd_bidasks[symbol]["timestamp"] = (now - proxy.timedelta(seconds=11)).isoformat()
+    # With no other stream callbacks, 61s exceeds the 60s connection-alive window -> stream_heartbeat_stale.
+    proxy.last_odd_bidasks[symbol]["timestamp"] = (now - proxy.timedelta(seconds=61)).isoformat()
     proxy.last_odd_bidasks[symbol]["updated_at"] = proxy.last_odd_bidasks[symbol]["timestamp"]
     proxy.last_odd_bidasks[symbol]["confirmed_at"] = proxy.last_odd_bidasks[symbol]["timestamp"]
     status_code, payload = proxy._orderbook_payload(symbol, lot_type="odd_lot", refresh=False)
     assert status_code == 503
     assert payload["confirmation_mode"] == "stream_heartbeat_stale"
+    assert payload["odd_lot_connection_alive"] is False
 
 
 def test_recent_odd_lot_callback_can_carry_older_broker_time(monkeypatch):

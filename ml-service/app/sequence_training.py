@@ -21,6 +21,11 @@ RANK_IC_SEMANTIC_VERSION = "same-date-average-rank-tie-neutral-spearman-v2"
 CANONICAL_ROUNDTRIP_COST_BPS = 18.0
 
 
+SERVING_CALENDAR_LOOKBACK_SESSIONS = 60
+SERVING_CALENDAR_REFERENCE_MISSING = "serving_calendar_reference_missing"
+SERVING_CALENDAR_SESSION_MISSING = "serving_calendar_session_missing"
+
+
 def canonical_session_calendar(records: list[dict[str, Any]]) -> list[str]:
     """Return the shared exchange-session calendar represented by the panel."""
 
@@ -33,6 +38,93 @@ def canonical_session_calendar(records: list[dict[str, Any]]) -> list[str]:
     minimum_observations = 1 if len(records) < 10 else 10
     threshold = max(minimum_observations, int(max_coverage * 0.20))
     return sorted(date for date, count in counts.items() if count >= threshold)
+
+
+def dropped_window_sessions(
+    *,
+    union_calendar: Iterable[str],
+    canonical_calendar: Iterable[str],
+    window_sessions: int,
+) -> list[str]:
+    """Return non-canonical sessions on or after the start of the last `window_sessions`
+    canonical trading sessions (168 for TimeXer, 60 for ALSTM).
+
+    Older low-coverage dates (e.g. from suspended stocks whose long lookback reaches years
+    back) never enter the active inference window and are excluded.
+    """
+    canonical = sorted({str(d)[:10] for d in (canonical_calendar or []) if str(d or "").strip()})
+    union = sorted({str(d)[:10] for d in (union_calendar or []) if str(d or "").strip()})
+    all_dropped = sorted(set(union) - set(canonical))
+    if not all_dropped:
+        return []
+    if not canonical:
+        return all_dropped
+    window_start = canonical[max(0, len(canonical) - max(1, int(window_sessions)))]
+    return [d for d in all_dropped if d >= window_start]
+
+
+def validate_serving_calendar(
+    *,
+    calendar: Iterable[str],
+    expected_sessions: Iterable[str] | None,
+    signal_date: str,
+    lookback_sessions: int = SERVING_CALENDAR_LOOKBACK_SESSIONS,
+) -> dict[str, Any]:
+    """Fail-closed check that serving's canonical calendar covers all recent full-market
+    trading sessions (`price_session_dates(close.parquet)` from the same sealed capture).
+
+    - Missing/empty `expected_sessions` or reference missing `signal_date` ->
+      `serving_calendar_reference_missing` (never substitute another source).
+    - Any session in the recent `lookback_sessions` (60) missing from `calendar` ->
+      `serving_calendar_session_missing` with exact `missing_sessions`.
+    """
+    sig = str(signal_date or "")[:10]
+    cal_dates = sorted({str(d)[:10] for d in (calendar or []) if str(d or "").strip()})
+    cal_set = set(cal_dates)
+    if expected_sessions is None or isinstance(expected_sessions, (str, bytes)):
+        return {
+            "ok": False,
+            "reason": SERVING_CALENDAR_REFERENCE_MISSING,
+            "missing_sessions": [],
+            "expected_window_sessions": 0,
+            "reference_signal_date_present": False,
+            "calendar_sessions": len(cal_dates),
+        }
+    expected = sorted(
+        {
+            str(d)[:10]
+            for d in expected_sessions
+            if str(d or "").strip() and (not sig or str(d)[:10] <= sig)
+        }
+    )
+    if not expected or not sig or expected[-1] != sig:
+        return {
+            "ok": False,
+            "reason": SERVING_CALENDAR_REFERENCE_MISSING,
+            "missing_sessions": [],
+            "expected_window_sessions": 0,
+            "reference_signal_date_present": False,
+            "calendar_sessions": len(cal_dates),
+        }
+    window = expected[-max(1, int(lookback_sessions)) :]
+    missing = [day for day in window if day not in cal_set]
+    if missing:
+        return {
+            "ok": False,
+            "reason": SERVING_CALENDAR_SESSION_MISSING,
+            "missing_sessions": missing,
+            "expected_window_sessions": len(window),
+            "reference_signal_date_present": True,
+            "calendar_sessions": len(cal_dates),
+        }
+    return {
+        "ok": True,
+        "reason": None,
+        "missing_sessions": [],
+        "expected_window_sessions": len(window),
+        "reference_signal_date_present": True,
+        "calendar_sessions": len(cal_dates),
+    }
 
 
 @dataclass(frozen=True)

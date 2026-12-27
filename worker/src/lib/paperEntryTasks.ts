@@ -14,7 +14,7 @@ import { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 export { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { sendDiscordNotification } from './notify'
+import { sendDiscordNotification, writeSystemLog } from './notify'
 import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, l5MinDepthLevels, resolveSltpForRegime, resolveSwingEntryConfig } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, isCallAuctionOrderbookStatus, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import { executionBookQuoteAgeMs, executionBookSourceFromLotType, executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
@@ -487,6 +487,10 @@ function shouldPersistActiveExecutionStatus(status: PendingBuyActiveExecutionSta
     status === 'quote_unavailable'
 }
 
+// Live's buy denominator. A repeat for an order is a no-op; an invalid value throws (CHECK).
+export const PAPER_ORDER_SIZING_INSERT =
+  'INSERT INTO paper_order_sizing_v1 (order_id, portfolio_value) VALUES (?, ?) ON CONFLICT(order_id) DO NOTHING'
+
 async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Promise<IntradayStopLossPollResult> {
   const paperSwingOwner = env.PAPER_INTRADAY_ENTRY_OWNER === SWING_POLICY_VERSION
   const paperOr15Owner = paperSwingOwner || String(env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim() === 'or15_vwap_v1'
@@ -751,7 +755,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // PAPER-EXEC-FILL-GAP E1/E3: one entry deadline and one set of quote ages from trading:config, read once per tick.
   const entryDeadlineMs = l4EntryDeadlineMs(today, cfg)
   const quoteMaxAgeMs = executionQuoteMaxAgeMs(cfg)
-  const sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = { boardLot: quoteMaxAgeMs.l5Board, oddLot: quoteMaxAgeMs.l5OddLot }
+  const sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = {
+    boardLot: quoteMaxAgeMs.l5Board,
+    oddLot: quoteMaxAgeMs.l5OddLot,
+    oddLotConnectionAlive: quoteMaxAgeMs.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+  }
   const minDepthLevelsCfg = l5MinDepthLevels(cfg)
   const secondWaitingDeadlineFill = l4SecondWaitingDeadlineFillEnabled(cfg)
   const swingEntryAssessor = paperSwingOwner
@@ -1943,6 +1952,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       const odd = (await batchGetExecutionOrderbooks([pending.symbol], {
         SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL, PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
         marketDataLotType: 'odd_lot',
+        oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
+        oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+        oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
       })).get(pending.symbol)
       const validated = !odd
         ? { quote: null, reason: 'no_book' as const }
@@ -2451,10 +2463,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         `limit=${limitPrice};max_buy=${or15PricePlan.maxBuyPrice}`)
       continue
     }
+    const executionLotType = currentOhlc.lotType ?? 'board_lot'
     const executionBook = (await batchGetExecutionOrderbooks([pending.symbol], {
       SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL,
       PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
-      marketDataLotType: currentOhlc.lotType ?? 'board_lot',
+      marketDataLotType: executionLotType,
+      ...(executionLotType === 'odd_lot'
+        ? {
+          oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
+          oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+          oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+        }
+        : {}),
     })).get(pending.symbol)
     if (!executionBook || executionBook.source !== 'shioaji') {
       recordActiveExecutionStatus(pending.symbol, 'quote_unavailable', 'execution_book_unavailable')
@@ -3438,6 +3458,22 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       }
     } catch (e) {
       console.warn('[L2] Decision log failed:', e)
+    }
+
+    // Live intake denominator (R33-NEW-37 §2): the portfolio value this buy was sized
+    // against. Written after every Paper write above; Paper never reads it, and a failed
+    // write only leaves that Live buy BLOCKED (paper_denominator_unavailable).
+    if (autoOrderId?.id != null) {
+      try {
+        await paperDomainDatabase(env).prepare(PAPER_ORDER_SIZING_INSERT)
+          .bind(autoOrderId.id, totalPortfolio).run()
+      } catch (error) {
+        console.warn(`[PaperEntry] paper_order_sizing_v1 write failed: order ${autoOrderId.id}`, error)
+        await writeSystemLog(opsDb, 'warn', 'paper-order-sizing',
+          'paper_order_sizing_v1 write failed', {
+            order_id: autoOrderId.id, error: error instanceof Error ? error.message : String(error),
+          })
+      }
     }
 
     const lotTag = isOddLot ? ' [odd-lot]' : ''

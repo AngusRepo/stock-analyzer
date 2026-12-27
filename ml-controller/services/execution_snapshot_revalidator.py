@@ -15,6 +15,9 @@ except ModuleNotFoundError:  # pragma: no cover
 
 from services.broker_execution_contract import (
     EXECUTION_QUOTE_MAX_AGE_BOUNDS_MS,
+    ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT,
+    ODD_LOT_SHORT_SOURCE_AGE_MS,
+    ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT,
     STREAM_HEARTBEAT_MAX_AGE_MS,
     limit_price,
     order_legs,
@@ -25,6 +28,37 @@ from services.broker_execution_contract import (
 
 PostFn = Callable[..., Any]
 TW_TZ = ZoneInfo("Asia/Taipei")
+_TW_TICK_BANDS = (
+    (0.0, 10.0, 0.01),
+    (10.0, 50.0, 0.05),
+    (50.0, 100.0, 0.1),
+    (100.0, 500.0, 0.5),
+    (500.0, 1000.0, 1.0),
+    (1000.0, float("inf"), 5.0),
+)
+
+
+def _tw_price_tick_distance(price_a: float, price_b: float) -> float:
+    if not (math.isfinite(price_a) and math.isfinite(price_b) and price_a > 0 and price_b > 0):
+        return 0.0
+    if price_a == price_b:
+        return 0.0
+    lo, hi = (price_a, price_b) if price_a < price_b else (price_b, price_a)
+    ticks = 0.0
+    for band_lo, band_hi, step in _TW_TICK_BANDS:
+        seg_lo = max(lo, band_lo)
+        seg_hi = min(hi, band_hi)
+        if seg_hi > seg_lo:
+            ticks += (seg_hi - seg_lo) / step
+    return ticks
+
+
+def _odd_lot_book_board_deviation_ticks(board_price: float, bid1: float, ask1: float) -> float:
+    if bid1 <= board_price <= ask1:
+        return 0.0
+    if board_price < bid1:
+        return _tw_price_tick_distance(board_price, bid1)
+    return _tw_price_tick_distance(ask1, board_price)
 
 
 def _finite_number(value: Any) -> float | None:
@@ -59,6 +93,34 @@ def _resolve_symbol_event_source_max_age_ms(
     if not (low <= proxy_limit <= high) or proxy_limit < book_max_age_ms:
         return None
     return proxy_limit
+
+
+def _resolve_odd_lot_connection_alive_max_age_ms(
+    quote_limits: Mapping[str, int | None],
+    observation: Mapping[str, Any],
+) -> int:
+    signed = quote_limits.get("odd_lot_connection_alive")
+    if signed is not None:
+        return signed
+    proxy_limit = _strict_int(observation.get("odd_lot_connection_alive_max_age_ms"))
+    low, high = EXECUTION_QUOTE_MAX_AGE_BOUNDS_MS["odd_lot_connection_alive"]
+    if proxy_limit is not None and low <= proxy_limit <= high:
+        return proxy_limit
+    return ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT
+
+
+def _resolve_odd_lot_stale_board_price_max_ticks(
+    quote_limits: Mapping[str, int | None],
+    observation: Mapping[str, Any],
+) -> int:
+    signed = quote_limits.get("odd_lot_stale_board_price_max_ticks")
+    if signed is not None:
+        return signed
+    proxy_limit = _strict_int(observation.get("odd_lot_stale_board_price_max_ticks"))
+    low, high = EXECUTION_QUOTE_MAX_AGE_BOUNDS_MS["odd_lot_stale_board_price_max_ticks"]
+    if proxy_limit is not None and low <= proxy_limit <= high:
+        return proxy_limit
+    return ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT
 
 
 def revalidate_authoritative_snapshots(
@@ -99,10 +161,18 @@ def revalidate_authoritative_snapshots(
     packet_snapshots = packet.get("execution_snapshots") if isinstance(packet.get("execution_snapshots"), Mapping) else {}
     for current_lot in lot_types:
         try:
+            body_json: dict[str, Any] = {"symbols": [symbol], "lot_type": current_lot}
+            if current_lot == "odd_lot":
+                if quote_limits.get("l5_odd_lot") is not None:
+                    body_json["odd_lot_book_max_age_ms"] = int(quote_limits["l5_odd_lot"])  # type: ignore[arg-type]
+                if quote_limits.get("odd_lot_connection_alive") is not None:
+                    body_json["odd_lot_connection_alive_max_age_ms"] = int(quote_limits["odd_lot_connection_alive"])  # type: ignore[arg-type]
+                if quote_limits.get("odd_lot_stale_board_price_max_ticks") is not None:
+                    body_json["odd_lot_stale_board_price_max_ticks"] = int(quote_limits["odd_lot_stale_board_price_max_ticks"])  # type: ignore[arg-type]
             response = post_fn(
                 f"{base_url}/orderbooks",
                 headers={"Authorization": f"Bearer {token}"},
-                json={"symbols": [symbol], "lot_type": current_lot},
+                json=body_json,
                 timeout=timeout,
             )
             status_code = int(getattr(response, "status_code", 0) or 0)
@@ -153,16 +223,64 @@ def revalidate_authoritative_snapshots(
         static_book = confirmation_mode == "quote_session_static_book"
         symbol_event = confirmation_mode == "symbol_event"
         confirmed_book = static_book or symbol_event
+        is_odd_lot = current_lot == "odd_lot"
+
+        if is_odd_lot and confirmed_book and observation.get("odd_lot_connection_alive") is False:
+            errors.append(f"authoritative_hub_odd_lot_connection_dead:{current_lot}")
 
         parsed_time = parse_time(observation.get("source_time"))
+        source_age_ms: float | None = None
         if parsed_time is None:
             errors.append(f"authoritative_hub_source_time_invalid:{current_lot}")
         else:
             source_age_ms = (eval_now - parsed_time).total_seconds() * 1000
-            if static_book:
-                # Worker #710 parity: unchanged same-session book is confirmed by active
-                # stream heartbeat rather than exchange source_time age, while still
-                # rejecting future timestamps and prior-session dates.
+            if is_odd_lot and confirmed_book:
+                # board#816 Rules ③ & ④ + F2 parity: single-symbol odd-lot book age is bounded
+                # by signed l5_odd_lot (or bounded pre-PR-B proxy cap) in BOTH static and symbol_event modes.
+                source_max_age_ms = _resolve_symbol_event_source_max_age_ms(
+                    current_lot, quote_limits, observation, max_age_ms
+                )
+                if source_max_age_ms is None:
+                    errors.append(f"authoritative_hub_source_max_age_unavailable:{current_lot}")
+                elif (
+                    source_age_ms < 0
+                    or source_age_ms > source_max_age_ms
+                    or parsed_time.astimezone(TW_TZ).date() != eval_tw_date
+                ):
+                    errors.append(f"authoritative_hub_source_time_stale:{current_lot}")
+                # board#816 SPEC Supplements #2 & #4 defense-in-depth parity with proxy & Worker:
+                # reject stale (>10s) odd-lot book if an eligible board-lot trade (within 10s OR
+                # same-TW-day and strictly newer than the odd-lot book) deviates > X ticks outside [bid1, ask1].
+                board_trade_price = _finite_number(observation.get("board_trade_price"))
+                raw_board_trade_time = observation.get("board_trade_source_time")
+                board_trade_eligible = True
+                if raw_board_trade_time is not None:
+                    board_trade_time = parse_time(raw_board_trade_time)
+                    if board_trade_time is None:
+                        board_trade_eligible = False
+                    else:
+                        board_trade_age_ms = (eval_now - board_trade_time).total_seconds() * 1000
+                        board_trade_eligible = (
+                            board_trade_time.astimezone(TW_TZ).date() == parsed_time.astimezone(TW_TZ).date()
+                            and board_trade_age_ms >= -5_000
+                            and (
+                                board_trade_age_ms <= ODD_LOT_SHORT_SOURCE_AGE_MS
+                                or board_trade_time > parsed_time
+                            )
+                        )
+                if (
+                    source_age_ms > ODD_LOT_SHORT_SOURCE_AGE_MS
+                    and board_trade_eligible
+                    and board_trade_price is not None
+                    and board_trade_price > 0
+                    and bid > 0
+                    and ask > 0
+                ):
+                    max_ticks = _resolve_odd_lot_stale_board_price_max_ticks(quote_limits, observation)
+                    if _odd_lot_book_board_deviation_ticks(board_trade_price, bid, ask) > max_ticks + 1e-9:
+                        errors.append(f"authoritative_hub_stale_odd_lot_board_price_deviation:{current_lot}")
+            elif static_book:
+                # Board-lot static book rules remain 100% unchanged (#710).
                 if source_age_ms < 0 or parsed_time.astimezone(TW_TZ).date() != eval_tw_date:
                     errors.append(f"authoritative_hub_source_time_stale:{current_lot}")
             elif symbol_event:
@@ -181,7 +299,17 @@ def revalidate_authoritative_snapshots(
                 if source_age_ms < 0 or source_age_ms > max_age_ms:
                     errors.append(f"authoritative_hub_source_time_stale:{current_lot}")
 
-        if static_book:
+        if is_odd_lot and confirmed_book:
+            require_hb = static_book or (source_age_ms is not None and source_age_ms > ODD_LOT_SHORT_SOURCE_AGE_MS)
+            if require_hb:
+                hb_max_age_ms = _resolve_odd_lot_connection_alive_max_age_ms(quote_limits, observation)
+                if raw_heartbeat is None:
+                    errors.append(f"authoritative_hub_stream_heartbeat_missing:{current_lot}")
+                elif heartbeat_age_ms is None or heartbeat_age_ms < 0:
+                    errors.append(f"authoritative_hub_stream_heartbeat_invalid:{current_lot}")
+                elif heartbeat_age_ms > hb_max_age_ms:
+                    errors.append(f"authoritative_hub_stream_heartbeat_stale:{current_lot}")
+        elif static_book:
             if raw_heartbeat is None:
                 errors.append(f"authoritative_hub_stream_heartbeat_missing:{current_lot}")
             elif heartbeat_age_ms is None or heartbeat_age_ms < 0:

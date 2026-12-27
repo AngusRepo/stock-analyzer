@@ -576,7 +576,7 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
             mut_small_win = json.loads(slw.DEFAULT_OVERRIDES_PATH.read_text(encoding="utf-8"))
             mut_small_win["tables"]["price_horizon_labels_v2"]["window_days"] = 35
             mut_small_win["tables"]["canonical_selection_labels_v4"]["window_days"] = 127
-            mut_small_win["tables"]["meta_shadow_decisions"]["window_days"] = 180
+            mut_small_win["tables"]["meta_shadow_decisions"]["window_days"] = 90
             p_win = Path(td) / "small_win.json"
             p_win.write_text(json.dumps(mut_small_win), encoding="utf-8")
             r_win = slw.validate_catchup_keyrange_overrides(REPO_ROOT, overrides_path=p_win)

@@ -5459,6 +5459,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
               'evaluable', 'evaluability_status', 'unavailable_reason',
               'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json',
             ],
+            extraReturningColumns: ['date'],
           }))
         }
         return { row, spec, candidate, evaluability, matched, match }

@@ -1,7 +1,7 @@
-# SQLite Schema Diff: `paper` (prod@2026-12-19 vs repo@d1e77e7e)
+# SQLite Schema Diff: `paper` (prod@2026-12-19 vs repo@PR-909)
 
 - **Snapshot**: `.claude-scratch/cloudsql-s1/prod_schema_20261219/paper_sqlite_master.json` (captured `2026-12-19T01:41:26Z` / `2026-12-19 09:41:26 TW`, prod capture `rows_read=155`, `objects=125`, `sequences=14`)
-- **Repo baseline**: `origin/main` (`d1e77e7e`, 2026-12-24)
+- **Repo baseline**: `origin/main` (`f5c6cfce4`) + PR #909 (`paper/0017_paper_order_sizing.sql`)
 - **12/19 baseline cross-check**: `repo@8136599b` — **0** prod-only non-system, **0** repo-only, **0** table/index/trigger/view diffs (100% parity at capture time)
 - **`schema_logical.py --diff --fail-on-diff` exit code**: `0`
 - **Exclusions file**: `scripts/cloudsql/s1_exclusions.json`
@@ -9,22 +9,23 @@
 
 ## Summary Counts
 
-| Metric | Prod (2026-12-19) | Repo (`d1e77e7e`) | Diff / Notes |
+| Metric | Prod (2026-12-19) | Repo (`PR #909`) | Diff / Notes |
 |---|---:|---:|---|
-| Tables (non-system / total) | 39 / 41 | 41 | +2 repo-only (post-12/19 migration `0016`) |
+| Tables (non-system / total) | 39 / 41 | 42 | +3 repo-only (post-12/19 migrations `0016`, `0017`) |
 | Indexes | 48 | 51 | +3 repo-only (post-12/19 migration `0016`) |
-| Triggers | 5 | 5 | 0 diff |
+| Triggers | 5 | 7 | +2 repo-only (post-12/19 migration `0017`) |
 | Views | 0 | 0 | 0 diff |
 | Common table / index / trigger / trigger-order diffs | — | — | `0 / 0 / 0 / 0` |
 | Prod-only objects | 4 | — | `allowed_system=4`, `excluded_by_policy=0`, `needs_sa_decision=0` |
-| Repo-only objects | — | 5 | 5 objects from post-12/19 `0016_premarket_serving_authority.sql` (NOT prod missing) |
+| Repo-only objects | — | 8 | 8 objects from post-12/19 `0016_premarket_serving_authority.sql` (5) and `0017_paper_order_sizing.sql` (3) (NOT prod missing) |
 | **Unclassified** | — | — | **0** |
 
 ## Post-12/19 Repo Migrations (Separated — NOT Prod Missing)
 
 | Migration File | Commit / Merge on `main` | Schema Impact | Notes |
 |---|---|---|---|
-| `worker/domain-migrations/paper/0016_premarket_serving_authority.sql` | `25231c608` (merged 2026-12-23 via PR #842 `d4779e289`, Card #200 Phase A) | **+2 tables, +3 indexes** | Accounts for 100% of `paper` repo-only objects. Authored explicitly as PostgreSQL-compatible DDL (no `WITHOUT ROWID`, `STRICT`, or `AUTOINCREMENT`). |
+| `worker/domain-migrations/paper/0016_premarket_serving_authority.sql` | `25231c608` (merged 2026-12-23 via PR #842 `d4779e289`, Card #200 Phase A) | **+2 tables, +3 indexes** | Authored explicitly as PostgreSQL-compatible DDL (no `WITHOUT ROWID`, `STRICT`, or `AUTOINCREMENT`). |
+| `worker/domain-migrations/paper/0017_paper_order_sizing.sql` | PR #909 (Card #879 / 832-N PR-N, scheduled for 2026-12-29 train) | **+1 table, +2 triggers** | PG-ready DDL (no `WITHOUT ROWID`, `STRICT`, `AUTOINCREMENT`, or SQLite-only `RAISE(IGNORE)` `BEFORE INSERT` trigger; duplicates handled via `ON CONFLICT(order_id) DO NOTHING`). |
 
 ## Prod-Only Objects Disposition
 
@@ -35,7 +36,7 @@
 | `table` | `sqlite_sequence` | — | `allowed_system` | **排除** | SQLite AUTOINCREMENT metadata (`s1_exclusions.json`); sequence values consumed by `50_identity_setval.sql` (A10). |
 | `index` | `sqlite_autoindex_d1_migrations_1` | `d1_migrations` | `allowed_system` | **排除** | Autoindex belonging to excluded `d1_migrations` (`s1_exclusions.json` prefix `sqlite_autoindex_`). |
 
-## Repo-Only Objects Disposition (All Post-12/19 `0016_premarket_serving_authority.sql`)
+## Repo-Only Objects Disposition (Post-12/19 `0016_premarket_serving_authority.sql` & `0017_paper_order_sizing.sql`)
 
 | Type | Object Name | Table | Origin | 處置 (Disposition) | Rationale |
 |---|---|---|---|---|---|
@@ -44,6 +45,9 @@
 | `index` | `idx_allocation_context_manifests_signal_date` | `allocation_context_manifests_v1` | Post-12/19 `paper/0016_premarket_serving_authority.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index on `allocation_context_manifests_v1(signal_date, source_run_id)`; migrates with parent table. |
 | `index` | `idx_premarket_serving_predictions_run` | `premarket_serving_predictions_v1` | Post-12/19 `paper/0016_premarket_serving_authority.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index on `premarket_serving_predictions_v1(prediction_date, producer_run_id, stock_id)`; migrates with parent table. |
 | `index` | `idx_premarket_serving_predictions_exec` | `premarket_serving_predictions_v1` | Post-12/19 `paper/0016_premarket_serving_authority.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index on `premarket_serving_predictions_v1(prediction_date, execution_checksum, stock_id)`; migrates with parent table. |
+| `table` | `paper_order_sizing_v1` | — | Post-12/19 `paper/0017_paper_order_sizing.sql` | **跟著 main 的 DDL 搬到 PG，不排除**（Claude CR r2 決定） | Active Live intake sizing denominator table (#879 / 832-N PR-N), NOT prod missing and NOT an exclusion. M1-c applies `paper/0017` on prod D1 before 12/29 Worker CD and re-runs `capture_prod_schema.py --domains paper` (or applies S0-2 DDL from `main`) before X-5 export/load. |
+| `trigger` | `paper_order_sizing_v1_no_update` | `paper_order_sizing_v1` | Post-12/19 `paper/0017_paper_order_sizing.sql` | **跟著 main 的 DDL 搬到 PG，不排除**（Claude CR r2 決定） | Append-only `BEFORE UPDATE` guard (`paper_order_sizing_v1_append_only`) on `paper_order_sizing_v1`; translates cleanly to PG16 via `translate_triggers.py` and migrates with parent table. |
+| `trigger` | `paper_order_sizing_v1_no_delete` | `paper_order_sizing_v1` | Post-12/19 `paper/0017_paper_order_sizing.sql` | **跟著 main 的 DDL 搬到 PG，不排除**（Claude CR r2 決定） | Append-only `BEFORE DELETE` guard (`paper_order_sizing_v1_append_only`) on `paper_order_sizing_v1`; translates cleanly to PG16 via `translate_triggers.py` and migrates with parent table. |
 
 ## Common Table / Index / Trigger / View Diffs
 

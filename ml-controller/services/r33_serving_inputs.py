@@ -202,3 +202,25 @@ def require_full_day_coverage(meta: dict) -> None:
     """Abort the day when any roster model scored no pool row (after the ops line)."""
     if meta["models_fully_missing"]:
         raise RuntimeError("r33_model_missing_for_day:" + ",".join(meta["models_fully_missing"]))
+
+
+# ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+def build_r33_holding_stocks_pg_sql(symbol_count: int) -> str:
+    """Build PG-native core.stocks lookup for `holding_stocks`."""
+    n = int(symbol_count)
+    if n <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, n + 1))
+    return (
+        "SELECT id, symbol, name, market "
+        "FROM core.stocks "
+        f"WHERE symbol IN ({placeholders}) "
+        "ORDER BY id ASC"
+    )
+
+
+INSERT_R33_COVERAGE_LOG_PG_SQL = """
+INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at)
+VALUES ($1, $2, $3, $4, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+""".strip()

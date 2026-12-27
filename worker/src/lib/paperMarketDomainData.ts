@@ -118,3 +118,68 @@ export async function batchGetClosingPricesByDomain(
   const marks = await batchGetClosingMarksByDomain(env, symbols, session)
   return new Map([...marks].map(([symbol, mark]) => [symbol, mark.price]))
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export function buildPaperMarketDomainIdentitiesPgSql(symbolCount: number): string {
+  const n = Math.floor(symbolCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('symbolCount must be positive')
+  const marks = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${marks}) ORDER BY id ASC`
+}
+
+export function buildBatchGetLatestPricesFromDomainsPgSql(stockIdCount: number): string {
+  const n = Math.floor(stockIdCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('stockIdCount must be positive')
+  const marks = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  return `
+    SELECT p.stock_id, p.close AS price
+      FROM market.stock_prices p
+     WHERE p.stock_id IN (${marks})
+       AND p.date <= $${n + 1}
+       AND p.close IS NOT NULL
+       AND p.date = (
+         SELECT MAX(x.date)
+           FROM market.stock_prices x
+          WHERE x.stock_id = p.stock_id
+            AND x.date <= $${n + 2}
+            AND x.close IS NOT NULL
+       )
+     ORDER BY p.stock_id ASC
+  `.trim()
+}
+
+export function buildBatchGetAtrFromDomainsPgSql(stockIdCount: number): string {
+  const n = Math.floor(stockIdCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('stockIdCount must be positive')
+  const marks = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  return `
+    SELECT t.stock_id, t.atr14
+      FROM market.technical_indicators t
+     WHERE t.stock_id IN (${marks})
+       AND t.date <= $${n + 1}
+       AND t.atr14 IS NOT NULL
+       AND t.date = (
+         SELECT MAX(x.date)
+           FROM market.technical_indicators x
+          WHERE x.stock_id = t.stock_id
+            AND x.date <= $${n + 2}
+            AND x.atr14 IS NOT NULL
+       )
+     ORDER BY t.stock_id ASC
+  `.trim()
+}
+
+export function buildBatchGetClosingMarksByDomainPgSql(stockIdCount: number): string {
+  const n = Math.floor(stockIdCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('stockIdCount must be positive')
+  const marks = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  return `
+    SELECT stock_id, close AS price, date
+      FROM market.stock_prices
+     WHERE stock_id IN (${marks})
+       AND date = $${n + 1}
+       AND close > 0
+     ORDER BY stock_id ASC
+  `.trim()
+}

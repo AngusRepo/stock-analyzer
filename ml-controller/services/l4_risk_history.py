@@ -177,3 +177,21 @@ def _load_capture_risk_payloads(*,payloads,held_payloads,signal_date,lookback,ca
             "source":"finlab.full_adjustment_capture.adj_close","as_of_date":signal_date,
             "role":"canonical_risk_only","price_capture":identity,"legacy_price_fallback":False})
     return output
+
+
+# ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+def build_load_canonical_risk_payloads_pg_sql(symbol_count: int) -> str:
+    """Build PG-native market.canonical_market_daily history query for `load_canonical_risk_payloads`."""
+    n = int(symbol_count)
+    if n <= 0:
+        raise ValueError("symbol_count must be positive")
+    marks = ",".join(f"${i}" for i in range(1, n + 1))
+    return (
+        "SELECT stock_id, date, adj_close, source "
+        "FROM market.canonical_market_daily "
+        f"WHERE stock_id IN ({marks}) "
+        f"AND date >= ${n + 1} AND date <= ${n + 2} "
+        "AND source IN ('finlab.price', 'finlab.rotc_price') "
+        "ORDER BY stock_id ASC, date ASC, source ASC"
+    )

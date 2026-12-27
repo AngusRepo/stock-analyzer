@@ -6392,3 +6392,552 @@ def merge_breeze2_reason_shadow_into_score_components(
         }
         payload["reasonVariants"] = variants
         row["score_components"] = payload
+
+
+# ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
+# Shared writers across domains / batches:
+#   - `learning.predictions`:
+#       * ml-controller/services/recommendation_service.py (955-ng): `prune_predictions_outside_universe`,
+#         `write_predictions_to_d1`, `_build_per_model_insert_sql`
+#       * ml-controller/services/learning_write_outbox.py (954-b4 / PR #946): `_replay_predictions`
+#       * worker/src/lib/retentionExactRows.ts (957-b2 / PR #927),
+#         worker/src/lib/retentionPredictionColdStats.ts (954-b3 / PR #937)
+#     Lock sequence (READ COMMITTED — aligned byte-for-byte with PR #946 & PR #927):
+#       1. RECOMMENDATION_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#       2. RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL
+#          (`retention_exact_delete:'learning':'predictions'`)
+#       3. RECOMMENDATION_PREDICTIONS_ROW_LOCK_PG_SQL / RECOMMENDATION_PREDICTIONS_ROW_LOCK_TODAY_TW_PG_SQL
+#          (`SELECT id FROM learning.predictions WHERE ... ORDER BY id ASC FOR UPDATE`)
+#       4. Read existing stock_ids (when pruning), DELETE stale/existing rows, INSERT replacement rows
+#   - `core.daily_recommendations`:
+#       * ml-controller/services/recommendation_service.py (955-ng): `_delete_stale_recommendation_rows`,
+#         `update_recommendations_in_d1`, `delete_filtered_recommendations`, `re_rank_recommendations`
+#       * worker/src/lib/marketScreener.ts (955-b3 / PR #936): seed upsert & prune
+#       * worker/src/lib/auditJsonArchive.ts (955-b3 / PR #936)
+#       * worker/src/lib/screenerSeedQuality.ts (955-b1 / PR #902)
+#     Lock sequence (aligned byte-for-byte with `marketScreener.ts` PR #936):
+#       1. RECOMMENDATION_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#       2. RECOMMENDATION_DAILY_RECS_ADVISORY_LOCK_PG_SQL (`core:daily_recommendations:date:<date>`)
+#       3. RECOMMENDATION_DAILY_RECS_ROW_LOCK_PG_SQL (`ORDER BY id ASC FOR UPDATE`)
+#       4. Read existing rows / DELETE stale / UPDATE / re-rank
+#   - `ops.screener_funnel_items`:
+#       * ml-controller/services/recommendation_service.py (955-ng): `write_layer2_timesfm_enrichment_audit`,
+#         `write_layer3_formal_gate_audit`
+#       * worker/src/lib/marketScreener.ts (955-b3 / PR #936), worker/src/lib/pitResidualFunnelEnrichment.ts
+#     Lock sequence (per `(run_id, stage)` replace):
+#       1. RECOMMENDATION_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#       2. RECOMMENDATION_FUNNEL_ITEMS_ADVISORY_LOCK_PG_SQL (`ops:screener_funnel_items:<run_id>:<stage>`)
+#       3. RECOMMENDATION_FUNNEL_ITEMS_ROW_LOCK_PG_SQL (`ORDER BY id ASC FOR UPDATE`)
+#       4. DELETE stage rows + INSERT replacement rows
+#   - `paper.premarket_serving_predictions_v1`:
+#       * ml-controller/services/recommendation_service.py (955-ng): `write_serving_predictions_to_paper`,
+#         `prune_premarket_serving_predictions`
+#     Lock sequence:
+#       1. RECOMMENDATION_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#       2. RECOMMENDATION_SERVING_PREDICTIONS_ADVISORY_LOCK_PG_SQL (`paper:premarket_serving_predictions`)
+#       3. RECOMMENDATION_SERVING_PREDICTIONS_DATE_ROW_LOCK_PG_SQL /
+#          RECOMMENDATION_SERVING_PREDICTIONS_PRUNE_ROW_LOCK_PG_SQL
+#       4. Read existing stock_ids / DELETE stale / UPSERT / DELETE expired / readback verify
+
+RECOMMENDATION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
+)
+
+RECOMMENDATION_PREDICTIONS_ROW_LOCK_PG_SQL = """
+SELECT id
+  FROM learning.predictions
+ WHERE prediction_date = $1
+ ORDER BY id ASC
+   FOR UPDATE
+""".strip()
+
+RECOMMENDATION_PREDICTIONS_ROW_LOCK_TODAY_TW_PG_SQL = """
+SELECT id
+  FROM learning.predictions
+ WHERE prediction_date = to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '8 hours', 'YYYY-MM-DD')
+ ORDER BY id ASC
+   FOR UPDATE
+""".strip()
+
+RECOMMENDATION_DAILY_RECS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
+)
+
+RECOMMENDATION_DAILY_RECS_ROW_LOCK_PG_SQL = """
+SELECT id
+  FROM core.daily_recommendations
+ WHERE date = $1
+ ORDER BY id ASC
+   FOR UPDATE
+""".strip()
+
+RECOMMENDATION_FUNNEL_ITEMS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
+)
+
+RECOMMENDATION_FUNNEL_ITEMS_ROW_LOCK_PG_SQL = """
+SELECT id
+  FROM ops.screener_funnel_items
+ WHERE run_id = $1
+   AND date = $2
+   AND stage = $3
+ ORDER BY id ASC
+   FOR UPDATE
+""".strip()
+
+RECOMMENDATION_SERVING_PREDICTIONS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('paper:premarket_serving_predictions', 0))"
+)
+
+RECOMMENDATION_SERVING_PREDICTIONS_DATE_ROW_LOCK_PG_SQL = """
+SELECT prediction_date, stock_id
+  FROM paper.premarket_serving_predictions_v1
+ WHERE prediction_date = $1
+ ORDER BY prediction_date ASC, stock_id ASC
+   FOR UPDATE
+""".strip()
+
+RECOMMENDATION_SERVING_PREDICTIONS_PRUNE_ROW_LOCK_PG_SQL = """
+SELECT prediction_date, stock_id
+  FROM paper.premarket_serving_predictions_v1
+ WHERE prediction_date < $1
+ ORDER BY prediction_date ASC, stock_id ASC
+   FOR UPDATE
+""".strip()
+
+PRUNE_PREDICTIONS_BY_DATE_PG_SQL = f"""
+DELETE FROM learning.predictions
+ WHERE {COL_PREDICTION_DATE} = $1
+""".strip()
+
+PRUNE_PREDICTIONS_EXISTING_STOCK_IDS_PG_SQL = f"""
+SELECT DISTINCT {COL_STOCK_ID} AS stock_id
+  FROM learning.predictions
+ WHERE {COL_PREDICTION_DATE} = $1
+ ORDER BY {COL_STOCK_ID} ASC
+""".strip()
+
+
+def build_prune_predictions_by_stock_ids_pg_sql(stock_id_count: int) -> str:
+    """Build PG-native learning.predictions chunked prune DELETE for `prune_predictions_outside_universe`."""
+    n = int(stock_id_count)
+    if n <= 0:
+        raise ValueError("stock_id_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(2, n + 2))
+    return (
+        f"DELETE FROM learning.predictions "
+        f"WHERE {COL_PREDICTION_DATE} = $1 AND {COL_STOCK_ID} IN ({placeholders})"
+    )
+
+
+def build_load_canonical_revenue_monthly_pg_sql(symbol_count: int) -> str:
+    """Build PG-native market.canonical_revenue_monthly query for `load_fundamental_quality_by_symbol`."""
+    n = int(symbol_count)
+    if n <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, n + 1))
+    return (
+        "SELECT stock_id, revenue_month, market_segment, revenue, mom, yoy, source, as_of_date "
+        "FROM market.canonical_revenue_monthly "
+        f"WHERE stock_id IN ({placeholders}) "
+        "ORDER BY stock_id ASC, revenue_month ASC, source ASC"
+    )
+
+
+def build_load_canonical_fundamental_features_pg_sql(symbol_count: int) -> str:
+    """Build PG-native market.canonical_fundamental_features query for `load_fundamental_quality_by_symbol`."""
+    n = int(symbol_count)
+    if n <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, n + 1))
+    return (
+        "SELECT stock_id, period, market_segment, report_date, available_date, "
+        "revenue_growth_yoy, gross_margin, operating_margin, roe, eps, "
+        "pe, pb, dividend_yield, debt_ratio, current_ratio, "
+        "operating_cash_flow, industry_quality_percentile, "
+        "roa, roa_comprehensive, roe_comprehensive, "
+        "free_cash_flow, net_margin, quick_ratio, cash_flow_ratio, "
+        "equity_to_assets, liabilities_to_equity, "
+        "gross_margin_growth, operating_income_growth, "
+        "net_income_growth, recurring_income_growth, "
+        "total_asset_turnover, receivables_turnover, "
+        "inventory_turnover, interest_expense_ratio, "
+        "source, as_of_date "
+        "FROM market.canonical_fundamental_features "
+        f"WHERE stock_id IN ({placeholders}) "
+        f"AND available_date <= ${n + 1} "
+        f"AND as_of_date <= ${n + 2} "
+        "AND source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation') "
+        "ORDER BY stock_id ASC, available_date ASC NULLS FIRST, period ASC, source ASC"
+    )
+
+
+LOAD_CANONICAL_OPB_RECOMMENDATIONS_PG_SQL = """
+WITH parsed_recs AS MATERIALIZED (
+    SELECT id, date, stock_id, symbol, rank, alpha_allocation,
+           CASE
+             WHEN sv_compat.json_valid(alpha_allocation) THEN alpha_allocation::jsonb
+             ELSE NULL
+           END AS alloc_json
+      FROM core.daily_recommendations
+     WHERE date >= $1
+       AND date < $2
+       AND alpha_allocation IS NOT NULL
+)
+SELECT date, stock_id, symbol, rank, alpha_allocation
+  FROM parsed_recs
+ WHERE alloc_json IS NOT NULL
+   AND alloc_json -> 'selected' IN ('true'::jsonb, '1'::jsonb)
+   AND alloc_json -> 'opb_controller' -> 'enabled' IN ('true'::jsonb, '1'::jsonb)
+ ORDER BY date DESC, rank ASC, id ASC
+ LIMIT $3
+""".strip()
+
+
+def build_load_canonical_opb_horizons_pg_sql(pair_count: int) -> str:
+    """Build PG-native learning.price_horizon_labels_v1 VALUES-join query for `_load_canonical_opb_reward_rows`."""
+    n = int(pair_count)
+    if n <= 0:
+        raise ValueError("pair_count must be positive")
+    values_sql = ",".join(f"(${2 * i + 1}::bigint, ${2 * i + 2}::text)" for i in range(n))
+    proj_idx = 2 * n + 1
+    return (
+        f"WITH requested(stock_id, price_date) AS (VALUES {values_sql}) "
+        "SELECT ph.stock_id, ph.price_date, ph.entry_date, "
+        "ph.entry_raw_open, ph.entry_adjustment_factor, "
+        "ph.exit_date, ph.exit_raw_close, ph.exit_adjustment_factor, "
+        "ph.outcome_known_date "
+        "FROM requested AS requested "
+        "JOIN learning.price_horizon_labels_v1 ph "
+        "ON ph.stock_id = requested.stock_id "
+        "AND ph.price_date = requested.price_date "
+        f"WHERE ph.projection_version = ${proj_idx} "
+        "ORDER BY ph.stock_id ASC, ph.price_date ASC"
+    )
+
+
+def build_load_canonical_opb_predictions_pg_sql(triple_count: int) -> str:
+    """Build PG-native learning.predictions VALUES-join query for `_load_canonical_opb_reward_rows`."""
+    n = int(triple_count)
+    if n <= 0:
+        raise ValueError("triple_count must be positive")
+    values_sql = ",".join(
+        f"(${3 * i + 1}::bigint, ${3 * i + 2}::text, ${3 * i + 3}::text)" for i in range(n)
+    )
+    return (
+        f"WITH requested(stock_id, prediction_date, entry_date) AS (VALUES {values_sql}) "
+        "SELECT stock_id, prediction_date, trade_pnl_pct, trade_pnl_r, "
+        "verified_at, verification_label_known_date "
+        "FROM ("
+        "SELECT p.stock_id, "
+        "sv_compat.sqlite_date(p.prediction_date) AS prediction_date, "
+        "p.trade_pnl_pct, p.trade_pnl_r, p.verified_at, p.verification_label_known_date, "
+        "ROW_NUMBER() OVER ("
+        "PARTITION BY p.stock_id, sv_compat.sqlite_date(p.prediction_date) "
+        "ORDER BY sv_compat.sqlite_datetime(p.generated_at) DESC NULLS LAST, p.id DESC"
+        ") AS row_number "
+        "FROM learning.predictions p "
+        "JOIN requested AS requested "
+        "ON requested.stock_id = p.stock_id "
+        "AND requested.prediction_date = sv_compat.sqlite_date(p.prediction_date) "
+        "WHERE p.model_name = 'ensemble' "
+        "AND sv_compat.sqlite_datetime(p.generated_at) < sv_compat.sqlite_datetime(requested.entry_date || ' 01:00:00')"
+        ") AS ranked "
+        "WHERE row_number = 1 "
+        "ORDER BY stock_id ASC, prediction_date ASC NULLS FIRST"
+    )
+
+
+PRUNE_PREMARKET_SERVING_PREDICTIONS_PG_SQL = """
+DELETE FROM paper.premarket_serving_predictions_v1
+ WHERE prediction_date < $1
+""".strip()
+
+SELECT_EXISTING_SERVING_PREDICTION_STOCK_IDS_PG_SQL = """
+SELECT stock_id
+  FROM paper.premarket_serving_predictions_v1
+ WHERE prediction_date = $1
+ ORDER BY stock_id ASC
+""".strip()
+
+
+def build_delete_stale_serving_predictions_pg_sql(stock_id_count: int) -> str:
+    """Build PG-native paper.premarket_serving_predictions_v1 stale delete for `write_serving_predictions_to_paper`."""
+    n = int(stock_id_count)
+    if n <= 0:
+        raise ValueError("stock_id_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(2, n + 2))
+    return (
+        "DELETE FROM paper.premarket_serving_predictions_v1 "
+        f"WHERE prediction_date = $1 AND stock_id IN ({placeholders})"
+    )
+
+
+UPSERT_PREMARKET_SERVING_PREDICTION_PG_SQL = """
+INSERT INTO paper.premarket_serving_predictions_v1 (
+    prediction_date, stock_id, producer_run_id, model_name,
+    entry_price, stop_loss, target1, target2, forecast_data, execution_checksum
+) VALUES ($1, $2, $3, 'ensemble', $4, $5, $6, $7, $8, $9)
+ON CONFLICT (prediction_date, stock_id) DO UPDATE SET
+    producer_run_id = EXCLUDED.producer_run_id,
+    model_name = EXCLUDED.model_name,
+    entry_price = EXCLUDED.entry_price,
+    stop_loss = EXCLUDED.stop_loss,
+    target1 = EXCLUDED.target1,
+    target2 = EXCLUDED.target2,
+    forecast_data = EXCLUDED.forecast_data,
+    execution_checksum = EXCLUDED.execution_checksum,
+    generated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+""".strip()
+
+DELETE_EXPIRED_PREMARKET_SERVING_PREDICTIONS_PG_SQL = """
+DELETE FROM paper.premarket_serving_predictions_v1
+ WHERE prediction_date < $1
+""".strip()
+
+READBACK_PREMARKET_SERVING_PREDICTIONS_PG_SQL = """
+SELECT stock_id, model_name, entry_price, stop_loss, target1, target2,
+       forecast_data, execution_checksum, generated_at
+  FROM paper.premarket_serving_predictions_v1
+ WHERE prediction_date = $1
+   AND producer_run_id = $2
+ ORDER BY stock_id ASC
+""".strip()
+
+
+def build_delete_ensemble_predictions_pg_sql(has_run_date: bool = True) -> str:
+    """Build PG-native learning.predictions ensemble DELETE for `write_predictions_to_d1`."""
+    date_pred = (
+        f"{COL_PREDICTION_DATE} = $2"
+        if has_run_date
+        else f"{COL_PREDICTION_DATE} = to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '8 hours', 'YYYY-MM-DD')"
+    )
+    return (
+        f"DELETE FROM learning.predictions "
+        f"WHERE {COL_STOCK_ID} = $1 AND {COL_MODEL_NAME} = 'ensemble' AND {date_pred}"
+    )
+
+
+def build_delete_non_ensemble_predictions_pg_sql(has_run_date: bool = True) -> str:
+    """Build PG-native learning.predictions non-ensemble DELETE for `write_predictions_to_d1`."""
+    date_pred = (
+        f"{COL_PREDICTION_DATE} = $2"
+        if has_run_date
+        else f"{COL_PREDICTION_DATE} = to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '8 hours', 'YYYY-MM-DD')"
+    )
+    return (
+        f"DELETE FROM learning.predictions "
+        f"WHERE {COL_STOCK_ID} = $1 AND {COL_MODEL_NAME} != 'ensemble' AND {date_pred}"
+    )
+
+
+INSERT_PER_MODEL_PREDICTION_PG_SQL = f"""
+INSERT INTO learning.predictions (
+    {COL_STOCK_ID}, {COL_MODEL_NAME}, {COL_GENERATED_AT}, {COL_PREDICTION_DATE}, {COL_HORIZON}, {COL_DIRECTION_ACCURACY},
+    {COL_FORECAST_DATA}, {COL_ENTRY_PRICE}, {COL_STOP_LOSS}, {COL_TARGET1}, {COL_TARGET2},
+    {COL_TRADE_SIGNAL}, {COL_FEATURE_VERSION}, {COL_SIGNAL_RAW}
+) VALUES ($1, $2, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+""".strip()
+
+DELETE_L2_TIMESFM_FUNNEL_ITEMS_PG_SQL = """
+DELETE FROM ops.screener_funnel_items
+ WHERE run_id = $1
+   AND date = $2
+   AND stage = 'layer2_timesfm_enrichment'
+""".strip()
+
+INSERT_L2_TIMESFM_FUNNEL_ITEM_PG_SQL = """
+INSERT INTO ops.screener_funnel_items
+  (run_id, date, symbol, name, stage, decision, reason_code,
+   score_before, score_after, rank, evidence)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+""".strip()
+
+DELETE_L3_GATE_FUNNEL_ITEMS_PG_SQL = """
+DELETE FROM ops.screener_funnel_items
+ WHERE run_id = $1
+   AND date = $2
+   AND stage = $3
+""".strip()
+
+INSERT_L3_GATE_FUNNEL_ITEM_PG_SQL = """
+INSERT INTO ops.screener_funnel_items
+  (run_id, date, symbol, name, stage, decision, reason_code,
+   score_before, score_after, rank, evidence)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+""".strip()
+
+LATEST_SCREENER_SEED_SYMBOLS_PG_SQL = """
+WITH latest_screener_run AS (
+    SELECT run_id
+      FROM ops.screener_funnel_runs
+     WHERE date = $1
+       AND status = 'success'
+     ORDER BY created_at DESC, run_id ASC
+     LIMIT 1
+)
+SELECT latest.run_id, sfi.symbol
+  FROM latest_screener_run latest
+  LEFT JOIN ops.screener_funnel_items sfi
+    ON sfi.run_id = latest.run_id
+   AND (
+        (sfi.stage = 'l1_candidate_seed_after_overlay' AND sfi.decision = 'selected')
+     OR (sfi.stage = 'final_selection' AND sfi.decision = 'selected')
+   )
+ ORDER BY sfi.id ASC NULLS FIRST
+""".strip()
+
+
+def build_existing_recommendation_seed_stock_ids_pg_sql(stock_id_count: int) -> str:
+    """Build PG-native core.daily_recommendations seed lookup for `_existing_recommendation_seed_stock_ids`."""
+    n = int(stock_id_count)
+    if n <= 0:
+        raise ValueError("stock_id_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(2, n + 2))
+    return (
+        "SELECT stock_id, symbol "
+        "FROM core.daily_recommendations "
+        f"WHERE date = $1 AND stock_id IN ({placeholders}) "
+        "ORDER BY id ASC"
+    )
+
+
+SELECT_TRADABLE_ML_RECOMMENDATIONS_PG_SQL = """
+SELECT stock_id, symbol
+  FROM core.daily_recommendations
+ WHERE date = $1
+   AND COALESCE(recommendation_lane, 'tradable') = 'tradable'
+   AND COALESCE(eligible_for_ml, 1) = 1
+ ORDER BY id ASC
+""".strip()
+
+
+def build_delete_stale_recommendation_rows_pg_sql(stock_id_count: int) -> str:
+    """Build PG-native core.daily_recommendations stale delete for `_delete_stale_recommendation_rows`."""
+    n = int(stock_id_count)
+    if n <= 0:
+        raise ValueError("stock_id_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(2, n + 2))
+    return (
+        "DELETE FROM core.daily_recommendations "
+        f"WHERE date = $1 AND stock_id IN ({placeholders})"
+    )
+
+
+UPDATE_DAILY_RECOMMENDATION_PG_SQL = """
+UPDATE core.daily_recommendations SET
+    symbol = $1,
+    name = $2,
+    sector = $3,
+    rank = $4,
+    score = $5,
+    signal = $6,
+    confidence = $7,
+    reason = $8,
+    watch_points = $9,
+    has_buy_signal = $10,
+    current_price = $11,
+    foreign_net_5d = $12,
+    trust_net_5d = $13,
+    rsi14 = $14,
+    macd_hist = $15,
+    chip_score = $16,
+    tech_score = $17,
+    momentum_score = $18,
+    ml_score = $19,
+    industry = $20,
+    market_segment = $21,
+    recommendation_lane = $22,
+    eligible_for_ml = $23,
+    eligible_for_pending_buy = $24,
+    alpha_context = $25,
+    alpha_allocation = $26,
+    ml_vote_summary = $27,
+    score_components = $28
+ WHERE date = $29 AND stock_id = $30
+""".strip()
+
+UPDATE_FILTERED_DAILY_RECOMMENDATION_PG_SQL = """
+UPDATE core.daily_recommendations
+   SET score = 0,
+       signal = 'NO_SIGNAL',
+       confidence = NULL,
+       reason = 'Formal ML gate filtered this screener seed; not allocation eligible',
+       has_buy_signal = 0,
+       eligible_for_ml = 0,
+       eligible_for_pending_buy = 0,
+       ml_score = 0,
+       ml_vote_summary = jsonb_build_object(
+         'status', 'filtered',
+         'reason', 'formal_ml_gate_filtered'
+       )::text,
+       score_components = jsonb_build_object(
+         'version', 'score_v2_filtered_v1',
+         'finalScore', 0,
+         'screenerSeedScore', score,
+         'eligibleForAllocation', 0,
+         'reason', 'formal_ml_gate_filtered'
+       )::text,
+       watch_points = (
+         SELECT CASE
+                  WHEN wp IS NULL THEN jsonb_build_array('ml_filter:preserved_screener_seed_not_buy')::text
+                  WHEN jsonb_typeof(wp) = 'array' THEN (wp || jsonb_build_array('ml_filter:preserved_screener_seed_not_buy'))::text
+                  ELSE wp::text
+                END
+           FROM (
+             SELECT CASE WHEN sv_compat.json_valid(watch_points) THEN watch_points::jsonb ELSE NULL END AS wp
+           ) AS _wp
+       ),
+       alpha_allocation = CASE WHEN $1::text IS NULL THEN NULL ELSE ($1::text::jsonb)::text END
+ WHERE date = $2 AND symbol = $3
+""".strip()
+
+SELECT_RE_RANK_RECOMMENDATIONS_PG_SQL = """
+WITH parsed_scores AS MATERIALIZED (
+    SELECT id, symbol, rank,
+           CASE
+             WHEN sv_compat.json_valid(score_components) THEN score_components::jsonb
+             ELSE NULL
+           END AS sc_json
+      FROM core.daily_recommendations
+     WHERE date = $1
+)
+SELECT symbol
+  FROM parsed_scores
+ ORDER BY rank ASC,
+          CASE
+            WHEN sc_json IS NOT NULL THEN COALESCE(
+              CASE
+                WHEN jsonb_typeof(sc_json -> 'finalScore') IN ('number', 'string')
+                  AND (sc_json ->> 'finalScore') ~ '^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$'
+                THEN (sc_json ->> 'finalScore')::double precision
+                WHEN jsonb_typeof(sc_json -> 'finalScore') = 'boolean'
+                THEN CASE WHEN (sc_json -> 'finalScore') = 'true'::jsonb THEN 1.0 ELSE 0.0 END
+                WHEN sc_json ? 'finalScore' AND jsonb_typeof(sc_json -> 'finalScore') <> 'null'
+                THEN 0.0
+                ELSE NULL
+              END,
+              CASE
+                WHEN jsonb_typeof(sc_json -> 'total') IN ('number', 'string')
+                  AND (sc_json ->> 'total') ~ '^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$'
+                THEN (sc_json ->> 'total')::double precision
+                WHEN jsonb_typeof(sc_json -> 'total') = 'boolean'
+                THEN CASE WHEN (sc_json -> 'total') = 'true'::jsonb THEN 1.0 ELSE 0.0 END
+                WHEN sc_json ? 'total' AND jsonb_typeof(sc_json -> 'total') <> 'null'
+                THEN 0.0
+                ELSE NULL
+              END,
+              0.0
+            )
+            ELSE 0.0
+          END DESC,
+          id ASC
+""".strip()
+
+UPDATE_RECOMMENDATION_RANK_PG_SQL = """
+UPDATE core.daily_recommendations
+   SET rank = $1
+ WHERE date = $2 AND symbol = $3
+""".strip()

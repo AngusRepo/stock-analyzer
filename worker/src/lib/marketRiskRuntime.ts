@@ -461,3 +461,25 @@ export async function resolveCanonicalMarketRisk(
     return blocked
   }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const RESOLVE_MARKET_RISK_LATEST_TWO_PG_SQL = `
+SELECT date, twii_close, risk_score, risk_level
+  FROM core.market_risk
+ ORDER BY date DESC
+ LIMIT 2
+`.trim()
+
+export const RESOLVE_MARKET_BREADTH_LATEST_PG_SQL = `
+SELECT date, advance_ratio, bull_alignment_pct
+  FROM market.market_breadth
+ ORDER BY date DESC
+ LIMIT 1
+`.trim()
+
+export const RESOLVE_MARKET_RISK_QUALITY_PG_SQL = `
+SELECT date, schema_version, status, known_score, upper_score, json, checksum, updated_at
+  FROM core.market_risk_quality_v1
+ WHERE date = $1
+`.trim()

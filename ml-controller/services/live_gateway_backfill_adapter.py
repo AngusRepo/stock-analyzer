@@ -202,16 +202,52 @@ def sanitize_alert_record(
     return out
 
 
-def _field(value: Any, name: str, default: Any = None) -> Any:
+def is_mapping_like(value: Any) -> bool:
+    """Return True for `Mapping` instances and dict-like objects (such as shioaji 1.7.7
+    `OrderEventDict`) that expose callable `.get()` and `.keys()` without registering
+    as `collections.abc.Mapping` or exposing attribute access."""
     if isinstance(value, Mapping):
+        return True
+    return (
+        not isinstance(value, type)
+        and callable(getattr(value, "get", None))
+        and callable(getattr(value, "keys", None))
+    )
+
+
+def mapping_like_to_dict(value: Any, *, _depth: int = 0) -> dict[str, Any]:
+    """Copy a `Mapping` or `.get()`/`.keys()` dict-like object into a plain `dict`,
+    recursively normalizing nested non-`Mapping` dict-like values."""
+    if isinstance(value, Mapping):
+        if _depth >= 8:
+            return dict(value)
+        return {
+            k: (
+                mapping_like_to_dict(v, _depth=_depth + 1)
+                if (is_mapping_like(v) and not isinstance(v, Mapping))
+                else v
+            )
+            for k, v in value.items()
+        }
+    out: dict[str, Any] = {}
+    for k in value.keys():
+        v = value.get(k)
+        if _depth < 8 and is_mapping_like(v) and not isinstance(v, Mapping):
+            out[k] = mapping_like_to_dict(v, _depth=_depth + 1)
+        else:
+            out[k] = v
+    return out
+
+
+def _field(value: Any, name: str, default: Any = None) -> Any:
+    # shioaji 1.7.7 `OrderEventDict` has get()/keys() but is not a registered Mapping and exposes no attributes.
+    if is_mapping_like(value):
         return value.get(name, default)
     return getattr(value, name, default)
 
 
 def _has_field(value: Any, name: str) -> bool:
-    if isinstance(value, Mapping):
-        return name in value and value[name] is not None
-    return getattr(value, name, None) is not None
+    return _field(value, name) is not None
 
 
 def _enum_text(value: Any) -> str:
@@ -754,12 +790,10 @@ def build_shioaji_holdings_query() -> Callable[[Any], dict[str, int]]:
             import shioaji as sj
 
             share_unit = sj.Unit.Share
-        except Exception:
-            share_unit = None
-        if share_unit is not None:
-            raw_positions = _call_with_supported_kwargs(list_positions, stock_account, unit=share_unit)
-        else:
-            raw_positions = _call_with_supported_kwargs(list_positions, stock_account)
+        except Exception as exc:
+            # The broker default unit is board lots: 1 would be read as 1 share. Never guess.
+            raise RuntimeError("broker_positions_share_unit_unavailable") from exc
+        raw_positions = _call_with_supported_kwargs(list_positions, stock_account, unit=share_unit)
         if raw_positions is None:
             raise RuntimeError("broker_positions_empty_none")
         totals: dict[str, int] = {}
@@ -827,4 +861,8 @@ def build_gateway_alert_sender(
             )
             return {"discord_sent": 0, "ops_logged": 0, "deduped": 0}
 
+    # Read by the startup check: a sender with nowhere to send is not wired.
+    emit_alert.delivery_configured = lambda: (  # type: ignore[attr-defined]
+        discord_sender is not None or bool(str(values.get("DISCORD_WEBHOOK_URL") or "").strip())
+    )
     return emit_alert

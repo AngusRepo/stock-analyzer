@@ -563,6 +563,7 @@ def test_ac2_toggle_on_removing_each_of_4_hooks_fails_closed_but_keeps_sells_run
         assert leg["status"] == "UNKNOWN"
         assert leg["filled_shares"] == 0
 
+        assert app.state.gateway.flush_alerts()
         if missing_hook != "alert_callback":
             assert len(discord_sent) >= 1
             assert any("auto_backfill_startup_hook_missing" in json.dumps(p) for p in discord_sent)
@@ -646,6 +647,7 @@ def test_ac2_unreadable_live_config_never_backfills_halts_buys_keeps_sells_and_a
         app.state.gateway.assert_live_submission_allowed(side="sell")
         assert _leg_by_boid(w, "BO-1")["status"] == "UNKNOWN"
         assert _leg_by_boid(w, "BO-1")["filled_shares"] == 0
+        assert app.state.gateway.flush_alerts()
         assert any("auto_backfill_live_config_unreadable" in json.dumps(p) for p in discord_sent)
 
 

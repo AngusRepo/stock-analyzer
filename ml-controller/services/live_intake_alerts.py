@@ -157,6 +157,7 @@ REASON_ZH_LABELS: dict[str, str] = {
     "broker_fill_history_query_failed": "開盤前查詢券商歷史成交失敗（不猜成交 0、維持停買）",
     "broker_fill_history_empty_or_unmatched": "開盤前查無對應券商委託編號之成交紀錄（維持停買，請人工補登）",
     "missed_fill_auto_backfill_rejected": "開盤前自動補登成交驗證未通過（維持停買，請人工補登）",
+    "missed_fill_auto_backfill_error": "自動補登執行失敗（維持停買、賣單照送，請人工確認）",
     "missed_fill_fill_seq_mismatch": "券商歷史成交序號與即時回報不一致（不寫帳、維持停買，請人工補登）",
     "broker_fill_conversion_unreadable": "券商成交欄位無法解析或缺失（不猜測、不寫帳、維持停買）",
     "auto_backfill_startup_hook_missing": "自動補登已啟用但閘道必要介面未接齊（停買、賣單照送）",

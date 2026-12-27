@@ -120,16 +120,23 @@ def build_execution_gateway(
         if holdings_query is _UNSET
         else holdings_query
     )
-    resolved_alert_cb = (
-        build_gateway_alert_sender(
+    if alert_callback is _UNSET:
+        send_alert = build_gateway_alert_sender(
             env=values,
             discord_sender=discord_sender,
             ops_log_writer=ops_log_writer,
             now=now or clock,
         )
-        if alert_callback is _UNSET
-        else alert_callback
-    )
+
+        def resolved_alert_cb(record: Mapping[str, Any]) -> None:
+            # Alerts are raised while the broker lock is held: queue them, never wait on HTTP or D1 there.
+            gw_inst = gateway_ref["gw"]
+            if gw_inst is None or not gw_inst._alert_dispatcher.enqueue(lambda: send_alert(record)):
+                logger.error("[ExecutionGateway] alert queue unavailable reason=%s", record.get("reason"))
+
+        resolved_alert_cb.delivery_configured = send_alert.delivery_configured  # type: ignore[attr-defined]
+    else:
+        resolved_alert_cb = alert_callback
     resolved_live_config_loader = (
         load_live_config
         if live_config_loader is _UNSET
@@ -178,13 +185,28 @@ def _auto_backfill_health_view(state: Mapping[str, Any]) -> dict[str, Any]:
     buy_halted = bool(state.get("buy_halted"))
     return {
         "enabled": state.get("auto_backfill_enabled"),
-        "ready": startup_error is None and not missing_hooks,
+        "ready": bool(state.get("started")) and startup_error is None and not missing_hooks,
         "error": startup_error,
         "missing_hooks": missing_hooks,
         "buy_halted": buy_halted,
         "buy_halt_reason": state.get("buy_halt_reason"),
         "sells_allowed": True,
     }
+
+
+INTENT_STATUS_FIELDS = (
+    "intent_id",
+    "idempotency_key",
+    "trade_date",
+    "symbol",
+    "side",
+    "status",
+    "requested_shares",
+    "limit_price",
+    "blocked_reason",
+    "created_at",
+    "updated_at",
+)
 
 
 def create_execution_gateway_app(
@@ -203,6 +225,7 @@ def create_execution_gateway_app(
     live_config_loader: Any = _UNSET,
     discord_sender: Callable[[dict[str, Any]], Any] | None = None,
     ops_log_writer: Callable[[str, str, str, Mapping[str, Any]], Any] | None = None,
+    _use_module_globals: bool = False,
 ) -> FastAPI:
     """Create a real `FastAPI` execution gateway app with all 4 auto-backfill hooks wired."""
     values = env if env is not None else os.environ
@@ -227,7 +250,21 @@ def create_execution_gateway_app(
         )
     )
 
+    def _current_repo() -> Any:
+        return globals()["repository"] if _use_module_globals else repo
+
+    def _current_gw() -> PersistentFinlabExecutionGateway:
+        return globals()["gateway"] if _use_module_globals else gw
+
+    def _current_service_role() -> str:
+        if _use_module_globals:
+            return str(globals()["SERVICE_ROLE"])
+        return str(values.get("EXECUTION_GATEWAY_SERVICE_ROLE", ""))
+
     def _check_auth(authorization: str | None) -> None:
+        if _use_module_globals:
+            _verify_service_token(authorization)
+            return
         _verify_service_token_with_values(
             authorization,
             service_role=str(values.get("EXECUTION_GATEWAY_SERVICE_ROLE", "")),
@@ -237,16 +274,17 @@ def create_execution_gateway_app(
 
     @asynccontextmanager
     async def app_lifespan(_app: FastAPI):
+        current_gw = _current_gw()
         if _should_autostart_gateway(values):
             try:
-                gw.ensure_started()
+                current_gw.ensure_started()
             except Exception as exc:
                 logger.error(
                     "[ExecutionGateway] automatic startup login/reconcile failed: %s",
                     sanitize_sensitive_text(f"{type(exc).__name__}:{exc}", env=values),
                 )
         yield
-        gw.close()
+        current_gw.close()
 
     fast_app = FastAPI(title="StockVision Execution Gateway", version="1.0.0", lifespan=app_lifespan)
     fast_app.state.repository = repo
@@ -255,13 +293,15 @@ def create_execution_gateway_app(
 
     @fast_app.get("/health")
     def app_health() -> dict[str, Any]:
-        state = gw.health()
+        state = _current_gw().health()
         return {
             "status": "ready" if state.get("healthy") else "disabled_or_not_started",
-            "service_role_ready": str(values.get("EXECUTION_GATEWAY_SERVICE_ROLE", "")) == "dedicated_execution_gateway",
+            "service_role_ready": _current_service_role() == "dedicated_execution_gateway",
             "live_submit_enabled": str(values.get("FINLAB_LIVE_SUBMIT_ENABLED") or "").lower() in {"1", "true", "yes", "enabled"},
             "execution_shadow_enabled": str(values.get("LIVE_EXECUTION_SHADOW_ENABLED") or "").lower() in {"1", "true", "yes", "enabled"},
             "shadow_broker_read_enabled": str(values.get("LIVE_EXECUTION_SHADOW_BROKER_READ_ENABLED") or "").lower() in {"1", "true", "yes", "enabled"},
+            # Baked in at build time (Dockerfile.execution-gateway); '' for an image built without a commit.
+            # deploy-controller.yml (tools/deploy_gateway.py) reads it back after every gateway deploy.
             "provenance": {"sourceSha": values.get("STOCKVISION_SOURCE_SHA", "")},
             "auto_backfill": _auto_backfill_health_view(state),
             "gateway": state,
@@ -274,14 +314,15 @@ def create_execution_gateway_app(
         x_execution_signature: str | None = Header(default=None, alias="X-Execution-Signature"),
     ) -> dict[str, Any]:
         _check_auth(authorization)
+        current_gw = _current_gw()
         return run_finlab_live_submit(
             packet=req.packet or None,
             signature=x_execution_signature,
             allow_live_submit=req.allow_live_submit,
             env=values,
-            repository=repo,
-            gateway=gw,
-            live_config_loader=gw._live_config_loader,
+            repository=_current_repo(),
+            gateway=current_gw,
+            live_config_loader=current_gw._live_config_loader,
             now=now or clock,
         )
 
@@ -292,25 +333,29 @@ def create_execution_gateway_app(
         x_execution_signature: str | None = Header(default=None, alias="X-Execution-Signature"),
     ) -> dict[str, Any]:
         _check_auth(authorization)
+        current_gw = _current_gw()
         return run_finlab_execution_shadow(
             packet=req.packet or None,
             signature=x_execution_signature,
             env=values,
-            repository=repo,
-            gateway=gw,
-            live_config_loader=gw._live_config_loader,
+            repository=_current_repo(),
+            gateway=current_gw,
+            live_config_loader=current_gw._live_config_loader,
         )
 
     @fast_app.get("/v1/control/submission-state")
     def app_submission_state(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        """R19 deploy check: the gateway's own read of the R17 chain. Never logs in to the broker."""
         _check_auth(authorization)
-        state = gw.submission_control.state()
+        current_gw = _current_gw()
+        state = current_gw.submission_control.state()  # never raises; unreadable reads paused
         flag = lambda name: str(values.get(name) or "").lower() in {"1", "true", "yes", "enabled"}  # noqa: E731
         receipt = state.get("receipt") if isinstance(state.get("receipt"), dict) else None
-        now_fn = getattr(gw.submission_control, "_now", None)
+        now_fn = getattr(current_gw.submission_control, "_now", None)
         current_now = now_fn() if callable(now_fn) else None
         trial_status = inspect_trial_authorization_status(values, service="gateway", now=current_now)
         return {
+            # Only the chain position and safe trial validation status; approval values/secrets stay out.
             "status": state.get("status"), "reason": state.get("reason"),
             "durable_pause": state.get("durable_pause"), "policy": state.get("policy"),
             "last_pause_at": state.get("last_pause_at"),
@@ -334,10 +379,11 @@ def create_execution_gateway_app(
     @fast_app.get("/v1/intents/{idempotency_key}")
     def app_intent_status(idempotency_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
         _check_auth(authorization)
-        lifecycle = repo.intent_lifecycle(idempotency_key)
+        lifecycle = _current_repo().intent_lifecycle(idempotency_key)
         if lifecycle is None:
             raise HTTPException(404, "execution intent not found")
         intent = lifecycle.get("intent") if isinstance(lifecycle.get("intent"), dict) else {}
+        # Lifecycle only: the approval scope and the stored packet (with its approval) stay out.
         return {"status": "ok", "intent": {key: intent.get(key) for key in INTENT_STATUS_FIELDS},
                 "legs": lifecycle.get("legs"), "execution_outcome": lifecycle.get("execution_outcome")}
 
@@ -347,10 +393,11 @@ def create_execution_gateway_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _check_auth(authorization)
+        current_gw = _current_gw()
         try:
             if req.persist:
-                return gw.capture_account_observation(request_id=req.request_id)
-            return gw.capture_account_observation(request_id=req.request_id, persist=False)
+                return current_gw.capture_account_observation(request_id=req.request_id)
+            return current_gw.capture_account_observation(request_id=req.request_id, persist=False)
         except ValueError as exc:
             raise HTTPException(422, "live account source rejected") from exc
         except Exception as exc:
@@ -361,9 +408,10 @@ def create_execution_gateway_app(
         req: BrokerTruthRequest,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        """Read-only contract band, exchange, cash and position for one Live packet (never places an order)."""
         _check_auth(authorization)
         try:
-            return gw.broker_truth(symbol=req.symbol)
+            return _current_gw().broker_truth(symbol=req.symbol)
         except ValueError as exc:
             raise HTTPException(422, "broker truth rejected") from exc
         except Exception as exc:
@@ -371,19 +419,27 @@ def create_execution_gateway_app(
 
     @fast_app.post("/v1/marks")
     def app_read_marks(req: MarksRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        """Read-only exchange snapshots for valuing Live holdings (never places an order)."""
         _check_auth(authorization)
         try:
-            return gw.marks(symbols=req.symbols)
+            return _current_gw().marks(symbols=req.symbols)
         except ValueError as exc:
             raise HTTPException(422, "marks rejected") from exc
         except Exception as exc:
             raise HTTPException(503, "marks unavailable") from exc
 
+    fast_app.state._lifespan = app_lifespan
+    fast_app.state._handlers = {
+        "health": app_health,
+        "execute": app_execute,
+        "validate_shadow": app_validate_shadow,
+        "submission_state": app_submission_state,
+        "intent_status": app_intent_status,
+        "capture_account_observation": app_capture_account_observation,
+        "read_broker_truth": app_read_broker_truth,
+        "read_marks": app_read_marks,
+    }
     return fast_app
-
-
-repository = D1BrokerExecutionRepository()
-gateway = build_execution_gateway(repository, env=os.environ)
 
 
 def _verify_service_token(authorization: str | None) -> None:
@@ -395,153 +451,15 @@ def _verify_service_token(authorization: str | None) -> None:
     )
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    if _should_autostart_gateway(os.environ):
-        try:
-            gateway.ensure_started()
-        except Exception as exc:
-            logger.error(
-                "[ExecutionGateway] automatic startup login/reconcile failed: %s",
-                sanitize_sensitive_text(f"{type(exc).__name__}:{exc}", env=os.environ),
-            )
-    yield
-    gateway.close()
-
-
-app = FastAPI(title="StockVision Execution Gateway", version="1.0.0", lifespan=lifespan)
-
-
-@app.get("/health")
-def health() -> dict[str, Any]:
-    state = gateway.health()
-    return {
-        "status": "ready" if state.get("healthy") else "disabled_or_not_started",
-        "service_role_ready": SERVICE_ROLE == "dedicated_execution_gateway",
-        "live_submit_enabled": str(os.environ.get("FINLAB_LIVE_SUBMIT_ENABLED") or "").lower() in {"1", "true", "yes", "enabled"},
-        "execution_shadow_enabled": str(os.environ.get("LIVE_EXECUTION_SHADOW_ENABLED") or "").lower() in {"1", "true", "yes", "enabled"},
-        "shadow_broker_read_enabled": str(os.environ.get("LIVE_EXECUTION_SHADOW_BROKER_READ_ENABLED") or "").lower() in {"1", "true", "yes", "enabled"},
-        # Baked in at build time (Dockerfile.execution-gateway); '' for an image built without a commit.
-        # deploy-controller.yml (tools/deploy_gateway.py) reads it back after every gateway deploy.
-        "provenance": {"sourceSha": os.environ.get("STOCKVISION_SOURCE_SHA", "")},
-        "auto_backfill": _auto_backfill_health_view(state),
-        "gateway": state,
-    }
-
-
-@app.post("/v1/execute")
-def execute(
-    req: ExecuteRequest,
-    authorization: str | None = Header(default=None),
-    x_execution_signature: str | None = Header(default=None, alias="X-Execution-Signature"),
-) -> dict[str, Any]:
-    _verify_service_token(authorization)
-    return run_finlab_live_submit(
-        packet=req.packet or None,
-        signature=x_execution_signature,
-        allow_live_submit=req.allow_live_submit,
-        repository=repository,
-        gateway=gateway,
-    )
-
-
-@app.post("/v1/shadow/validate")
-def validate_shadow(
-    req: ShadowRequest,
-    authorization: str | None = Header(default=None),
-    x_execution_signature: str | None = Header(default=None, alias="X-Execution-Signature"),
-) -> dict[str, Any]:
-    _verify_service_token(authorization)
-    return run_finlab_execution_shadow(
-        packet=req.packet or None,
-        signature=x_execution_signature,
-        repository=repository,
-        gateway=gateway,
-    )
-
-
-@app.get("/v1/control/submission-state")
-def submission_state(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    """R19 deploy check: the gateway's own read of the R17 chain. Never logs in to the broker."""
-    _verify_service_token(authorization)
-    state = gateway.submission_control.state()  # never raises; unreadable reads paused
-    flag = lambda name: str(os.environ.get(name) or "").lower() in {"1", "true", "yes", "enabled"}  # noqa: E731
-    receipt = state.get("receipt") if isinstance(state.get("receipt"), dict) else None
-    now_fn = getattr(gateway.submission_control, "_now", None)
-    current_now = now_fn() if callable(now_fn) else None
-    trial_status = inspect_trial_authorization_status(os.environ, service="gateway", now=current_now)
-    return {
-        # Only the chain position and safe trial validation status; approval values/secrets stay out.
-        "status": state.get("status"), "reason": state.get("reason"),
-        "durable_pause": state.get("durable_pause"), "policy": state.get("policy"),
-        "last_pause_at": state.get("last_pause_at"),
-        "receipt": None if receipt is None else {key: receipt.get(key) for key in ("sequence", "action", "sha256")},
-        "finlab_live_submit_enabled": flag("FINLAB_LIVE_SUBMIT_ENABLED"),
-        "live_trial_enabled": is_trial_enabled(os.environ),
-        "trial_authorization_present": bool(str(os.environ.get("LIVE_TRIAL_AUTHORIZATION_JSON") or "").strip()),
-        "trial_authorization": {
-            "trial_enabled": bool(trial_status.get("trial_enabled")),
-            "valid": bool(trial_status.get("valid")),
-            "reason": trial_status.get("reason"),
-            "release_sha_match": bool(trial_status.get("release_sha_match")),
-            "confirmation_code": trial_status.get("confirmation_code"),
-        },
-        "approval_values_present": {
-            name: bool(str(os.environ.get(name) or "").strip())
-            for name in ("LIVE_TRADING_APPROVAL_SCOPE", "LIVE_TRADING_APPROVAL_EXPIRES_AT", "LIVE_GATE_RECEIPT_SHA256")
-        },
-    }
-
-
-INTENT_STATUS_FIELDS = ("intent_id", "idempotency_key", "trade_date", "symbol", "side", "status",
-                        "requested_shares", "limit_price", "blocked_reason", "created_at", "updated_at")
-
-
-@app.get("/v1/intents/{idempotency_key}")
-def intent_status(idempotency_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    _verify_service_token(authorization)
-    lifecycle = repository.intent_lifecycle(idempotency_key)
-    if lifecycle is None:
-        raise HTTPException(404, "execution intent not found")
-    intent = lifecycle.get("intent") if isinstance(lifecycle.get("intent"), dict) else {}
-    # Lifecycle only: the approval scope and the stored packet (with its approval) stay out.
-    return {"status": "ok", "intent": {key: intent.get(key) for key in INTENT_STATUS_FIELDS},
-            "legs": lifecycle.get("legs"), "execution_outcome": lifecycle.get("execution_outcome")}
-
-
-@app.post("/v1/account/observations")
-def capture_account_observation(req: AccountObservationRequest,
-                                authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    _verify_service_token(authorization)
-    try:
-        if req.persist:
-            return gateway.capture_account_observation(request_id=req.request_id)
-        return gateway.capture_account_observation(request_id=req.request_id, persist=False)
-    except ValueError as exc:
-        raise HTTPException(422, "live account source rejected") from exc
-    except Exception as exc:
-        raise HTTPException(503, "live account observation unavailable") from exc
-
-
-@app.post("/v1/broker-truth")
-def read_broker_truth(req: BrokerTruthRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    """Read-only contract band, exchange, cash and position for one Live packet (never places an order)."""
-    _verify_service_token(authorization)
-    try:
-        return gateway.broker_truth(symbol=req.symbol)
-    except ValueError as exc:
-        raise HTTPException(422, "broker truth rejected") from exc
-    except Exception as exc:
-        raise HTTPException(503, "broker truth unavailable") from exc
-
-
-@app.post("/v1/marks")
-def read_marks(req: MarksRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    """Read-only exchange snapshots for valuing Live holdings (never places an order)."""
-    _verify_service_token(authorization)
-    try:
-        return gateway.marks(symbols=req.symbols)
-    except ValueError as exc:
-        raise HTTPException(422, "marks rejected") from exc
-    except Exception as exc:
-        raise HTTPException(503, "marks unavailable") from exc
+repository = D1BrokerExecutionRepository()
+gateway = build_execution_gateway(repository, env=os.environ)
+app = create_execution_gateway_app(repository=repository, gateway=gateway, _use_module_globals=True)
+lifespan = app.state._lifespan
+health = app.state._handlers["health"]
+execute = app.state._handlers["execute"]
+validate_shadow = app.state._handlers["validate_shadow"]
+submission_state = app.state._handlers["submission_state"]
+intent_status = app.state._handlers["intent_status"]
+capture_account_observation = app.state._handlers["capture_account_observation"]
+read_broker_truth = app.state._handlers["read_broker_truth"]
+read_marks = app.state._handlers["read_marks"]

@@ -24,6 +24,8 @@ from services.live_gateway_backfill_adapter import (
     AutoBackfillReadinessError,
     BrokerFillConversionError,
     REQUIRED_AUTO_BACKFILL_HOOKS,
+    is_mapping_like,
+    mapping_like_to_dict,
     sanitize_alert_record,
     sanitize_sensitive_text,
 )
@@ -65,7 +67,7 @@ def _truthy(value: Any) -> bool:
 
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
-    if isinstance(value, Mapping):
+    if is_mapping_like(value):
         return value.get(name, default)
     return getattr(value, name, default)
 
@@ -75,8 +77,11 @@ def _lot_type(value: Any) -> str:
 
 
 def _raw_payload(value: Any) -> dict[str, Any]:
-    if isinstance(value, Mapping):
-        return dict(value)
+    if is_mapping_like(value):
+        try:
+            return mapping_like_to_dict(value)
+        except Exception:
+            pass
     if hasattr(value, "dict"):
         try:
             return dict(value.dict())
@@ -328,6 +333,7 @@ class PersistentFinlabExecutionGateway:
                 # plus all prior unclosed legs.
                 now_tw = self._clock().astimezone(_TW)
                 today = now_tw.date().isoformat()
+                self._retry_unreadable_live_config()
                 if (
                     self._account is not None
                     and self._connected
@@ -373,6 +379,18 @@ class PersistentFinlabExecutionGateway:
             self._connected = True
             self._unhealthy_reason = None
             self.reconcile_once()
+
+    def _retry_unreadable_live_config(self) -> None:
+        """One failed config read must not stop buys until 13:35: once it reads again, rerun the pre-open pass,
+        which re-evaluates the toggle and lifts or keeps the halt. Runs without the broker lock, no alert."""
+        if self._auto_backfill_startup_error != "auto_backfill_live_config_unreadable" or self._live_config_loader is None:
+            return
+        try:
+            readable = is_auto_backfill_missed_fills_enabled(self._live_config_loader()) is not None
+        except Exception:
+            readable = False
+        if readable:
+            self._last_premarket_reconcile_date = None
 
     def verify_auto_backfill_readiness(
         self,
@@ -464,6 +482,10 @@ class PersistentFinlabExecutionGateway:
                 "alert_callback": active_alerter,
             }
             missing = [name for name in REQUIRED_AUTO_BACKFILL_HOOKS if not callable(hook_map[name])]
+            can_deliver = getattr(active_alerter, "delivery_configured", None)
+            if callable(can_deliver) and not can_deliver():
+                missing.append("alert_callback")
+                active_alerter = None
             if missing:
                 reason = f"auto_backfill_startup_hook_missing:{','.join(missing)}"
                 self._auto_backfill_missing_hooks = list(missing)
@@ -1662,16 +1684,20 @@ class PersistentFinlabExecutionGateway:
                 plans_by_symbol.setdefault(sym, {})[boid] = plan
 
             for sym, plans in plans_by_symbol.items():
-                if holdings_map is not None:
-                    delta = sum(
-                        p["added_shares"] * (1 if str(legs_by_boid[b].get("side") or "").lower() == "buy" else -1)
-                        for b, p in plans.items()
-                    )
-                    ledger_shares = int((all_ledgers.get(sym) or {}).get("ledger_shares") or 0)
-                    if ledger_shares + delta != holdings_map.get(sym, 0):
-                        for boid in plans:
-                            _reject(boid, "missed_fill_post_backfill_holdings_mismatch")
-                        continue
+                # Without holdings nothing proves the fill list is complete, and the write would close the leg.
+                if holdings_map is None:
+                    for boid in plans:
+                        _reject(boid, "missed_fill_broker_holdings_unavailable")
+                    continue
+                delta = sum(
+                    p["added_shares"] * (1 if str(legs_by_boid[b].get("side") or "").lower() == "buy" else -1)
+                    for b, p in plans.items()
+                )
+                ledger_shares = int((all_ledgers.get(sym) or {}).get("ledger_shares") or 0)
+                if ledger_shares + delta != holdings_map.get(sym, 0):
+                    for boid in plans:
+                        _reject(boid, "missed_fill_post_backfill_holdings_mismatch")
+                    continue
                 for boid, plan in plans.items():
                     lg = legs_by_boid[boid]
                     last_res: dict[str, Any] = {}
@@ -1779,6 +1805,50 @@ class PersistentFinlabExecutionGateway:
                 "buys_halted": bool(uncertain_legs),
             }
 
+    def _run_auto_backfill_safely(
+        self,
+        *,
+        trade_date: str,
+        query_broker_fills: Callable[..., Any],
+        broker_holdings: Mapping[str, Any] | list[Mapping[str, Any]] | None,
+        account_scope: str | None,
+        alert_callback: Callable[[Mapping[str, Any]], Any] | None,
+        _readiness: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return self.reconcile_prior_day_fills_before_open(
+                trade_date=trade_date,
+                query_broker_fills=query_broker_fills,
+                broker_holdings=broker_holdings,
+                account_scope=account_scope,
+                alert_callback=alert_callback,
+                _readiness=_readiness,
+            )
+        except Exception as exc:
+            # Any failure here halts buys and alerts; it must not reach the loop, which would
+            # mark the whole gateway unhealthy and stop sells too.
+            reason = f"missed_fill_auto_backfill_error:{type(exc).__name__}"
+            logger.error("[ExecutionGateway] %s", reason)
+            self._auto_backfill_buy_halt_reason = reason
+            backfill_alerts: list[dict[str, Any]] = []
+            self._emit_gateway_alert(
+                backfill_alerts,
+                event="missed_fill_auto_backfill_error",
+                reason=reason,
+                alert_callback=alert_callback,
+            )
+            return {
+                "status": "query_failed",
+                "reason": reason,
+                "trade_date": trade_date,
+                "checked_legs": 0,
+                "backfilled_legs": [],
+                "uncertain_legs": [],
+                "rejected_fills": [],
+                "alerts": backfill_alerts,
+                "buys_halted": True,
+            }
+
     def reconcile_unclosed_legs_after_close(
         self,
         *,
@@ -1841,7 +1911,7 @@ class PersistentFinlabExecutionGateway:
                         "buys_halted": True,
                     }
                 elif readiness.get("enabled") is True and readiness.get("ok") and self._fill_history_query is not None:
-                    auto_backfill_summary = self.reconcile_prior_day_fills_before_open(
+                    auto_backfill_summary = self._run_auto_backfill_safely(
                         trade_date=day,
                         query_broker_fills=self._fill_history_query,
                         broker_holdings=broker_holdings,

@@ -2211,6 +2211,9 @@ def record_missed_fill(
     }
 
 
+_TAIPEI = timezone(timedelta(hours=8))
+
+
 def plan_order_backfill(
     query_fn: QueryFn,
     *,
@@ -2258,6 +2261,10 @@ def plan_order_backfill(
                 raise ValueError("missed_fill_buy_rejects_tax")
         except ValueError as exc:
             return {}, str(exc)
+        # A ROD order only fills on its own trading day; another date means a wrong order id or a wrong clock.
+        leg_day = str(leg.get("trade_date") or "").strip()
+        if leg_day and datetime.fromisoformat(filled_at).astimezone(_TAIPEI).date().isoformat() != leg_day:
+            return {}, "missed_fill_filled_at_trade_date_mismatch"
         rec_symbol = item.get("symbol") or item.get("code")
         rec_side = item.get("side") or item.get("action")
         rec_scope = str(item.get("account_scope") or "").strip()

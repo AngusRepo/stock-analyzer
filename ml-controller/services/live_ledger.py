@@ -29,7 +29,9 @@ from services.live_position_alignment import (
     ALIGNMENT_EVENT_SOURCE,
     ALIGNMENT_EVENT_STATUS,
     ALIGNMENT_EVENT_TYPE,
+    MISSED_FILL_MANUAL_SOURCE,
     align_ledger_with_broker,
+    record_missed_fill,
 )
 
 
@@ -127,6 +129,42 @@ def corporate_action_confirmations_digest(records: Iterable[Mapping[str, Any]]) 
 
 def position_alignments_digest(records: Iterable[Mapping[str, Any]]) -> str:
     return events_digest(records)
+
+
+def missed_fills_digest(records: Iterable[Mapping[str, Any]]) -> str:
+    return events_digest(records)
+
+
+def filter_missed_fills_for_window(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    account_scope: str | None = None,
+    business_date: str,
+    after_date: str | None = None,
+) -> list[dict[str, Any]]:
+    """Filter manual missed-fill events belonging to (after_date, business_date]."""
+    day = _iso_day(business_date, "business_date")
+    after_day = _iso_day(after_date, "after") if after_date else None
+    matched: list[dict[str, Any]] = []
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        parsed = _parse_position_alignment_row(raw)
+        if not parsed:
+            continue
+        rec_scope = str(parsed.get("account_scope") or "").strip()
+        if account_scope and rec_scope and rec_scope != account_scope:
+            continue
+        rec_day = str(parsed.get("trade_date") or parsed.get("business_date") or "").strip()
+        if not (len(rec_day) == 10 and rec_day[4] == "-" and rec_day[7] == "-"):
+            continue
+        if after_day is not None:
+            if not (after_day < rec_day <= day):
+                continue
+        elif rec_day > day:
+            continue
+        matched.append(parsed)
+    return matched
 
 
 def _parse_position_alignment_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -667,6 +705,89 @@ class LiveLedger:
             now=self._now().astimezone(timezone.utc),
         )
 
+    def list_missed_fills(
+        self,
+        account_scope: str,
+        business_date: str,
+        *,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        after_day = _iso_day(after, "after") if after is not None else None
+        rows = self._query(
+            "SELECT event_id, event_time, exchange_sequence, payload_json "
+            "FROM broker_execution_events "
+            "WHERE event_type='DEAL_CALLBACK' AND source=? "
+            "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+            [MISSED_FILL_MANUAL_SOURCE],
+            self._read_timeout,
+        )
+        return filter_missed_fills_for_window(
+            rows,
+            account_scope=scope,
+            business_date=day,
+            after_date=after_day,
+        )
+
+    def record_missed_fill(
+        self,
+        *,
+        account_scope: str,
+        business_date: str,
+        broker_order_id: str,
+        shares: int,
+        price: float,
+        filled_at: str,
+        actor: str,
+        request_id: str | None = None,
+        fill_seq: str | None = None,
+        symbol: str | None = None,
+        side: str | None = None,
+        trade_date: str | None = None,
+        fee_twd: float | int | None = None,
+        tax_twd: float | int | None = None,
+        net_proceeds_twd: float | int | None = None,
+        evidence_sha256: str | None = None,
+        evidence_note: str | None = None,
+        wei_approval: Mapping[str, Any] | None = None,
+        broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]] | None = None,
+        finalize_partial: bool = True,
+        client_tag: str | None = None,
+        companion_fills: Iterable[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        return record_missed_fill(
+            self._query,
+            self._execute,
+            broker_order_id=broker_order_id,
+            shares=shares,
+            price=price,
+            filled_at=filled_at,
+            actor=actor,
+            source=MISSED_FILL_MANUAL_SOURCE,
+            request_id=request_id,
+            fill_seq=fill_seq,
+            symbol=symbol,
+            side=side,
+            trade_date=trade_date,
+            fee_twd=fee_twd,
+            tax_twd=tax_twd,
+            net_proceeds_twd=net_proceeds_twd,
+            evidence_sha256=evidence_sha256,
+            evidence_note=evidence_note,
+            wei_approval=wei_approval,
+            broker_holdings=broker_holdings,
+            business_date=day,
+            account_scope=scope,
+            enforce_unclosed_snapshot=True,
+            finalize_partial=finalize_partial,
+            client_tag=client_tag,
+            companion_fills=companion_fills,
+            now=self._now().astimezone(timezone.utc),
+        )
+
     def _flow(self, flow_id: str) -> dict[str, Any] | None:
         rows = self._query("SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
                            "FROM live_cash_flows_v1 WHERE flow_id=?", [flow_id], 5.0)
@@ -798,6 +919,7 @@ class LiveLedger:
         expected_commission_rebates: float = 0.0,
         expected_corporate_action_confirmations_digest: str | None = None,
         expected_position_alignments_digest: str | None = None,
+        expected_missed_fills_digest: str | None = None,
     ) -> dict[str, Any]:
         body = {key: value for key, value in snapshot.items() if key != "payload_sha256"}
         if (snapshot.get("schema_version") != SCHEMA_VERSION
@@ -818,12 +940,14 @@ class LiveLedger:
                 raise RuntimeError("live_snapshot_conflict")
             return dict(snapshot)
 
-        # CR r3 F3: Re-verify ALL FIVE concurrent-write invariants before INSERT:
+        # CR r3 F3 + Card #985: Re-verify ALL SIX concurrent-write invariants before INSERT:
         # 1. net_external_flow (deposit/withdrawal), 2. cash_dividend, 3. commission_rebate,
-        # 4. corporate action confirmations digest/count, 5. position alignments digest/count.
+        # 4. corporate action confirmations digest/count, 5. position alignments digest/count,
+        # 6. manual missed-fill backfills digest/count.
         check_events = True
         seen_total_ca_count = 0
         seen_total_align_count = 0
+        seen_total_mf_count = 0
         try:
             prev_created = None
             if after:
@@ -856,8 +980,17 @@ class LiveLedger:
                 [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
                 5.0,
             )
+            mf_rows = self._query(
+                "SELECT event_id, event_time, exchange_sequence, payload_json "
+                "FROM broker_execution_events "
+                "WHERE event_type='DEAL_CALLBACK' AND source=? "
+                "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                [MISSED_FILL_MANUAL_SOURCE],
+                5.0,
+            )
             seen_total_ca_count = len(ca_rows)
             seen_total_align_count = len(align_rows)
+            seen_total_mf_count = len(mf_rows)
             matched_ca = _filter_corporate_action_confirmations(
                 ca_rows, scope=scope, business_date=day, after_date=(after or None)
             )
@@ -867,6 +1000,12 @@ class LiveLedger:
                 business_date=day,
                 after_date=(after or None),
                 previous_created_at=prev_created,
+            )
+            matched_mf = filter_missed_fills_for_window(
+                mf_rows,
+                account_scope=scope,
+                business_date=day,
+                after_date=(after or None),
             )
             exp_ca_digest = (
                 expected_corporate_action_confirmations_digest
@@ -878,14 +1017,22 @@ class LiveLedger:
                 if expected_position_alignments_digest is not None
                 else EMPTY_EVENTS_DIGEST
             )
+            exp_mf_digest = (
+                expected_missed_fills_digest
+                if expected_missed_fills_digest is not None
+                else EMPTY_EVENTS_DIGEST
+            )
             if corporate_action_confirmations_digest(matched_ca) != exp_ca_digest:
                 raise RuntimeError("live_snapshot_flow_changed")
             if position_alignments_digest(matched_align) != exp_align_digest:
+                raise RuntimeError("live_snapshot_flow_changed")
+            if missed_fills_digest(matched_mf) != exp_mf_digest:
                 raise RuntimeError("live_snapshot_flow_changed")
         except Exception as exc:
             if (
                 expected_corporate_action_confirmations_digest is None
                 and expected_position_alignments_digest is None
+                and expected_missed_fills_digest is None
                 and "no such table" in str(exc).lower()
                 and "broker_execution_events" in str(exc).lower()
             ):
@@ -913,6 +1060,7 @@ class LiveLedger:
                 "AND event_type=? AND source=? AND event_status=?)=? "
                 "AND (SELECT COUNT(*) FROM broker_execution_events WHERE broker_order_id IS NULL AND leg_id IS NULL "
                 "AND event_type=? AND source=? AND event_status=?)=? "
+                "AND (SELECT COUNT(*) FROM broker_execution_events WHERE event_type='DEAL_CALLBACK' AND source=?)=? "
                 "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>?) "
                 "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
                 "ORDER BY business_date DESC LIMIT 1) IS ? "
@@ -930,6 +1078,8 @@ class LiveLedger:
                     ALIGNMENT_EVENT_SOURCE,
                     ALIGNMENT_EVENT_STATUS,
                     seen_total_align_count,
+                    MISSED_FILL_MANUAL_SOURCE,
+                    seen_total_mf_count,
                     scope, day,
                     scope, day, snapshot.get("previous_payload_sha256"),
                 ],
@@ -1132,6 +1282,25 @@ def compute_fills_cash_impact_and_rounding_tolerance(
                 round_lot_buys[key] = round_lot_buys.get(key, 0) + round_lot_shares
             else:
                 round_lot_sells[key] = round_lot_sells.get(key, 0) + round_lot_shares
+        explicit_fee = (
+            _finite(leg.get("fee_twd"), "fill_fee_twd")
+            if leg.get("fee_twd") is not None
+            else None
+        )
+        explicit_tax = (
+            _finite(leg.get("tax_twd"), "fill_tax_twd")
+            if leg.get("tax_twd") is not None
+            else None
+        )
+        explicit_net = (
+            _finite(leg.get("net_proceeds_twd"), "fill_net_proceeds_twd")
+            if leg.get("net_proceeds_twd") is not None
+            else None
+        )
+        if explicit_fee is not None and explicit_fee < 0:
+            raise ValueError("live_ledger_fill_invalid")
+        if explicit_tax is not None and explicit_tax < 0:
+            raise ValueError("live_ledger_fill_invalid")
         parsed_legs.append({
             "side": side,
             "shares": shares,
@@ -1141,6 +1310,9 @@ def compute_fills_cash_impact_and_rounding_tolerance(
             "round_lot_shares": round_lot_shares,
             "key": key,
             "symbol": sym,
+            "fee_twd": explicit_fee,
+            "tax_twd": explicit_tax,
+            "net_proceeds_twd": explicit_net,
         })
 
     day_trade_remaining: dict[tuple[str, str], int] = {}
@@ -1166,44 +1338,66 @@ def compute_fills_cash_impact_and_rounding_tolerance(
         price = leg["price"]
         lot_type = leg["lot_type"]
         notional = shares * price
-        min_comm = min(1.0, min_comm_cfg) if lot_type == "odd_lot" else min_comm_cfg
-        raw_comm = notional * comm_rate
-        comm_int = int(max(math.floor(raw_comm), int(round(min_comm))))
-        total_comm += comm_int
+        explicit_fee = leg.get("fee_twd")
+        explicit_tax = leg.get("tax_twd")
+        explicit_net = leg.get("net_proceeds_twd")
+
+        if explicit_net is not None and explicit_fee is None and explicit_tax is None:
+            if side == "buy":
+                gross_buy += notional
+                fills_net_cash -= explicit_net
+            else:
+                gross_sell += notional
+                fills_net_cash += explicit_net
+            continue
+
+        if explicit_fee is not None:
+            comm_val = float(explicit_fee)
+            total_comm += int(round(comm_val))
+        else:
+            min_comm = min(1.0, min_comm_cfg) if lot_type == "odd_lot" else min_comm_cfg
+            raw_comm = notional * comm_rate
+            comm_val = float(int(max(math.floor(raw_comm), int(round(min_comm)))))
+            total_comm += int(comm_val)
+            if raw_comm > min_comm and not _whole_number(raw_comm):
+                tolerance_twd += 1
 
         if not _whole_number(notional):
-            tolerance_twd += 1
-        if raw_comm > min_comm and not _whole_number(raw_comm):
             tolerance_twd += 1
 
         if side == "buy":
             gross_buy += notional
-            fills_net_cash -= (notional + comm_int)
+            fills_net_cash -= (notional + comm_val)
         else:
-            key = leg["key"]
-            if day_trade_enabled and not leg["is_odd_lot"] and leg["round_lot_shares"] > 0:
-                avail = day_trade_remaining.get(key, 0)
-                dt_shares = min(leg["round_lot_shares"], avail)
-                if dt_shares > 0:
-                    day_trade_remaining[key] = avail - dt_shares
+            if explicit_tax is not None:
+                tax_val = float(explicit_tax)
+                total_tax += int(round(tax_val))
             else:
-                dt_shares = 0
-            regular_shares = shares - dt_shares
+                key = leg["key"]
+                if day_trade_enabled and not leg["is_odd_lot"] and leg["round_lot_shares"] > 0:
+                    avail = day_trade_remaining.get(key, 0)
+                    dt_shares = min(leg["round_lot_shares"], avail)
+                    if dt_shares > 0:
+                        day_trade_remaining[key] = avail - dt_shares
+                else:
+                    dt_shares = 0
+                regular_shares = shares - dt_shares
 
-            tax_int = 0
-            if dt_shares > 0:
-                raw_dt_tax = (dt_shares * price) * day_trade_tax_rate
-                tax_int += int(math.floor(raw_dt_tax))
-                if not _whole_number(raw_dt_tax):
-                    tolerance_twd += 1
-            if regular_shares > 0:
-                raw_reg_tax = (regular_shares * price) * tax_rate
-                tax_int += int(math.floor(raw_reg_tax))
-                if not _whole_number(raw_reg_tax):
-                    tolerance_twd += 1
-            total_tax += tax_int
+                tax_int = 0
+                if dt_shares > 0:
+                    raw_dt_tax = (dt_shares * price) * day_trade_tax_rate
+                    tax_int += int(math.floor(raw_dt_tax))
+                    if not _whole_number(raw_dt_tax):
+                        tolerance_twd += 1
+                if regular_shares > 0:
+                    raw_reg_tax = (regular_shares * price) * tax_rate
+                    tax_int += int(math.floor(raw_reg_tax))
+                    if not _whole_number(raw_reg_tax):
+                        tolerance_twd += 1
+                tax_val = float(tax_int)
+                total_tax += tax_int
             gross_sell += notional
-            fills_net_cash += (notional - comm_int - tax_int)
+            fills_net_cash += (notional - comm_val - tax_val)
 
     return {
         "fills_net_cash": fills_net_cash,
@@ -2165,6 +2359,89 @@ class PgLiveLedger:
         cols = [desc[0] for desc in cur.description]
         return dict(zip(cols, row))
 
+    def list_missed_fills(
+        self,
+        account_scope: str,
+        business_date: str,
+        *,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        after_day = _iso_day(after, "after") if after is not None else None
+        rows = self._query(
+            "SELECT event_id, event_time, exchange_sequence, payload_json "
+            "FROM broker_execution_events "
+            "WHERE event_type='DEAL_CALLBACK' AND source=? "
+            "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+            [MISSED_FILL_MANUAL_SOURCE],
+            self._read_timeout,
+        )
+        return filter_missed_fills_for_window(
+            rows,
+            account_scope=scope,
+            business_date=day,
+            after_date=after_day,
+        )
+
+    def record_missed_fill(
+        self,
+        *,
+        account_scope: str,
+        business_date: str,
+        broker_order_id: str,
+        shares: int,
+        price: float,
+        filled_at: str,
+        actor: str,
+        request_id: str | None = None,
+        fill_seq: str | None = None,
+        symbol: str | None = None,
+        side: str | None = None,
+        trade_date: str | None = None,
+        fee_twd: float | int | None = None,
+        tax_twd: float | int | None = None,
+        net_proceeds_twd: float | int | None = None,
+        evidence_sha256: str | None = None,
+        evidence_note: str | None = None,
+        wei_approval: Mapping[str, Any] | None = None,
+        broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]] | None = None,
+        finalize_partial: bool = True,
+        client_tag: str | None = None,
+        companion_fills: Iterable[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        return record_missed_fill(
+            self._query,
+            self._execute,
+            broker_order_id=broker_order_id,
+            shares=shares,
+            price=price,
+            filled_at=filled_at,
+            actor=actor,
+            source=MISSED_FILL_MANUAL_SOURCE,
+            request_id=request_id,
+            fill_seq=fill_seq,
+            symbol=symbol,
+            side=side,
+            trade_date=trade_date,
+            fee_twd=fee_twd,
+            tax_twd=tax_twd,
+            net_proceeds_twd=net_proceeds_twd,
+            evidence_sha256=evidence_sha256,
+            evidence_note=evidence_note,
+            wei_approval=wei_approval,
+            broker_holdings=broker_holdings,
+            business_date=day,
+            account_scope=scope,
+            enforce_unclosed_snapshot=True,
+            finalize_partial=finalize_partial,
+            client_tag=client_tag,
+            companion_fills=companion_fills,
+            now=self._now().astimezone(timezone.utc),
+        )
+
     def _flow(self, flow_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -2491,6 +2768,110 @@ class PgLiveLedger:
                 conn.commit()
                 return res
 
+    def list_missed_fills(
+        self,
+        account_scope: str,
+        business_date: str,
+        *,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        after_day = _iso_day(after, "after") if after is not None else None
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT event_id, event_time, exchange_sequence, payload_json "
+                    "FROM broker_execution_events "
+                    "WHERE event_type='DEAL_CALLBACK' AND source=%s "
+                    "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                    (MISSED_FILL_MANUAL_SOURCE,),
+                )
+                rows = [self._row_dict(cur, row) for row in cur.fetchall()]
+                return filter_missed_fills_for_window(
+                    rows,
+                    account_scope=scope,
+                    business_date=day,
+                    after_date=after_day,
+                )
+
+    def record_missed_fill(
+        self,
+        *,
+        account_scope: str,
+        business_date: str,
+        broker_order_id: str,
+        shares: int,
+        price: float,
+        filled_at: str,
+        actor: str,
+        request_id: str | None = None,
+        fill_seq: str | None = None,
+        symbol: str | None = None,
+        side: str | None = None,
+        trade_date: str | None = None,
+        fee_twd: float | int | None = None,
+        tax_twd: float | int | None = None,
+        net_proceeds_twd: float | int | None = None,
+        evidence_sha256: str | None = None,
+        evidence_note: str | None = None,
+        wei_approval: Mapping[str, Any] | None = None,
+        broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]] | None = None,
+        finalize_partial: bool = True,
+        client_tag: str | None = None,
+        companion_fills: Iterable[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
+        """Atomic manual missed-fill backfill under pg_advisory_xact_lock(account_scope) + 5s lock_timeout (Card #985)."""
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._acquire_xact_lock(cur, scope, "record_missed_fill")
+
+                def _tx_query(sql: str, params: list[Any] | None, timeout: float) -> list[dict[str, Any]]:
+                    cur.execute(sql.replace("?", "%s"), tuple(params or ()))
+                    return [self._row_dict(cur, r) for r in cur.fetchall()]
+
+                def _tx_execute(sql: str, params: list[Any] | None, timeout: float) -> dict[str, Any]:
+                    cur.execute(sql.replace("?", "%s"), tuple(params or ()))
+                    return {"ok": True}
+
+                res = record_missed_fill(
+                    _tx_query,
+                    _tx_execute,
+                    broker_order_id=broker_order_id,
+                    shares=shares,
+                    price=price,
+                    filled_at=filled_at,
+                    actor=actor,
+                    source=MISSED_FILL_MANUAL_SOURCE,
+                    request_id=request_id,
+                    fill_seq=fill_seq,
+                    symbol=symbol,
+                    side=side,
+                    trade_date=trade_date,
+                    fee_twd=fee_twd,
+                    tax_twd=tax_twd,
+                    net_proceeds_twd=net_proceeds_twd,
+                    evidence_sha256=evidence_sha256,
+                    evidence_note=evidence_note,
+                    wei_approval=wei_approval,
+                    broker_holdings=broker_holdings,
+                    business_date=day,
+                    account_scope=scope,
+                    enforce_unclosed_snapshot=True,
+                    finalize_partial=finalize_partial,
+                    client_tag=client_tag,
+                    companion_fills=companion_fills,
+                    now=self._now().astimezone(timezone.utc),
+                )
+                if res.get("ok"):
+                    conn.commit()
+                else:
+                    conn.rollback()
+                return res
+
     def net_flow(self, account_scope: str, business_date: str, *, after: str | None) -> float:
         business_date = _iso_day(business_date, "business_date")
         if after is not None and _iso_day(after, "after") >= business_date:
@@ -2614,6 +2995,7 @@ class PgLiveLedger:
         expected_commission_rebates: float = 0.0,
         expected_corporate_action_confirmations_digest: str | None = None,
         expected_position_alignments_digest: str | None = None,
+        expected_missed_fills_digest: str | None = None,
     ) -> dict[str, Any]:
         body = {key: value for key, value in snapshot.items() if key != "payload_sha256"}
         if (
@@ -2633,6 +3015,11 @@ class PgLiveLedger:
         exp_align_digest = (
             expected_position_alignments_digest
             if expected_position_alignments_digest is not None
+            else EMPTY_EVENTS_DIGEST
+        )
+        exp_mf_digest = (
+            expected_missed_fills_digest
+            if expected_missed_fills_digest is not None
             else EMPTY_EVENTS_DIGEST
         )
         values = (
@@ -2717,6 +3104,23 @@ class PgLiveLedger:
                     previous_created_at=prev_created,
                 )
                 if position_alignments_digest(matched_align) != exp_align_digest:
+                    raise RuntimeError("live_snapshot_flow_changed")
+
+                cur.execute(
+                    "SELECT event_id, event_time, exchange_sequence, payload_json "
+                    "FROM broker_execution_events "
+                    "WHERE event_type='DEAL_CALLBACK' AND source=%s "
+                    "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                    (MISSED_FILL_MANUAL_SOURCE,),
+                )
+                mf_rows = [self._row_dict(cur, r) for r in cur.fetchall()]
+                matched_mf = filter_missed_fills_for_window(
+                    mf_rows,
+                    account_scope=scope,
+                    business_date=day,
+                    after_date=(after or None),
+                )
+                if missed_fills_digest(matched_mf) != exp_mf_digest:
                     raise RuntimeError("live_snapshot_flow_changed")
 
                 cur.execute(

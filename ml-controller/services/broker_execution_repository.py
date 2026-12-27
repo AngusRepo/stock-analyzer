@@ -727,6 +727,38 @@ class D1BrokerExecutionRepository:
             self._refresh_intent_status(str(rows[0].get("intent_id") or ""))
         self.record_broker_event("SUBMIT_UNKNOWN", {**dict(payload), "leg_id": leg_id, "error": error[:500]}, source="execution_gateway")
 
+    def mark_leg_fill_uncertain(self, leg_id: str, reason: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Mark a non-terminal leg as UNKNOWN with an explicit uncertain-fill reason (Card #985).
+
+        Never reopens an already-terminal leg (FILLED/CANCELLED/REJECTED).
+        """
+        rows = self._query("SELECT * FROM broker_execution_legs WHERE leg_id=? LIMIT 1", [leg_id], 5.0)
+        if not rows:
+            return None
+        leg = dict(rows[0])
+        if str(leg.get("status") or "").upper() in {"FILLED", "CANCELLED", "REJECTED"}:
+            return leg
+        clean_reason = str(reason or "past_trading_day_fill_uncertain_holdings_changed").strip()[:500]
+        self._execute(
+            """UPDATE broker_execution_legs
+               SET status='UNKNOWN', last_error=?, updated_at=CURRENT_TIMESTAMP
+               WHERE leg_id=? AND status NOT IN ('FILLED','CANCELLED','REJECTED')""",
+            [clean_reason, leg_id],
+            5.0,
+        )
+        self._refresh_intent_status(str(leg.get("intent_id") or ""))
+        event_payload = {
+            **dict(payload),
+            "leg_id": leg_id,
+            "broker_order_id": str(leg.get("broker_order_id") or ""),
+            "client_tag": str(leg.get("client_tag") or ""),
+            "status": "fill_uncertain",
+            "reason": clean_reason,
+            "exchange_sequence": str(payload.get("exchange_sequence") or f"uncertain:{leg_id}:{clean_reason}"),
+        }
+        self.record_broker_event("RECOVERY", event_payload, source="eod_close_reconcile")
+        return {**leg, "status": "UNKNOWN", "last_error": clean_reason}
+
     def mark_submit_rejected(self, leg_id: str, error: str, payload: Mapping[str, Any]) -> None:
         self._execute(
             """UPDATE broker_execution_legs SET status='REJECTED',last_error=?,completed_at=CURRENT_TIMESTAMP,

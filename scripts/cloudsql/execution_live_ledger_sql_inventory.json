@@ -167,6 +167,37 @@
       "rationale": "Read-only listing of append-only broker position alignments for daily close reconciliation and F3 digest verification."
     },
     {
+      "id": "execution.broker_execution_events.insert_missed_fill",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.record_missed_fill",
+      "table": "broker_execution_events",
+      "operation": "WRITE",
+      "reads_other_rows_or_tables": true,
+      "referenced_tables": [
+        "broker_execution_events",
+        "broker_execution_intents",
+        "broker_execution_legs",
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "pg_advisory_xact_lock(account_scope)",
+      "lock_key_derivation": "int64_signed_be(sha256('execution:live_ledger:' || account_scope)[0:8])",
+      "lock_timeout": "5s",
+      "rationale": "Checks NOT EXISTS on live_daily_snapshots_v1(account_scope, business_date >= trade_date) and validates broker_order_id, anti-double-fill, remaining shares, and post-backfill holdings before inserting DEAL_CALLBACK and updating broker_execution_legs/intents under pg_advisory_xact_lock(account_scope) (Card #985)."
+    },
+    {
+      "id": "execution.broker_execution_events.list_missed_fills",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.list_missed_fills",
+      "table": "broker_execution_events",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "broker_execution_events"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only listing of manual missed-fill backfill events for daily close snapshot concurrent-write digest verification (Card #985)."
+    },
+    {
       "id": "execution.live_daily_snapshots_v1.select_previous",
       "file": "ml-controller/services/live_ledger.py",
       "symbol": "PgLiveLedger.previous_snapshot",

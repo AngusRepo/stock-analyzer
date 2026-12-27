@@ -139,6 +139,7 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
                       symbol TEXT NOT NULL,
                       side TEXT NOT NULL,
                       status TEXT NOT NULL,
+                      intent_json TEXT NOT NULL DEFAULT '{{}}',
                       packet_json TEXT NOT NULL DEFAULT '{{}}',
                       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     );
@@ -146,8 +147,10 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
                       leg_id TEXT PRIMARY KEY,
                       intent_id TEXT NOT NULL,
                       client_tag TEXT,
+                      lot_type TEXT NOT NULL DEFAULT 'odd_lot',
                       requested_shares INTEGER NOT NULL,
                       filled_shares INTEGER NOT NULL DEFAULT 0,
+                      average_fill_price DOUBLE PRECISION,
                       status TEXT NOT NULL,
                       broker_order_id TEXT,
                       completed_at TEXT,
@@ -861,6 +864,279 @@ class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
                 os.environ.pop("EXECUTION_PG_CUTOVER_ACTIVE", None)
             else:
                 os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = prev_cutover
+
+    def _seed_unfilled_leg(
+        self,
+        *,
+        intent_id: str,
+        leg_id: str,
+        broker_order_id: str | None,
+        symbol: str = "2330",
+        side: str = "buy",
+        requested_shares: int = 500,
+        trade_date: str = "2026-12-14",
+        status: str = "UNKNOWN",
+    ) -> None:
+        lot_type = "board_lot" if requested_shares >= 1000 and requested_shares % 1000 == 0 else "odd_lot"
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f'INSERT INTO "{TEST_SCHEMA}".broker_execution_intents '
+                    f"(intent_id, idempotency_key, trade_date, symbol, side, status, intent_json, packet_json) "
+                    f"VALUES (%s, %s, %s, %s, %s, %s, '{{}}', '{{}}')",
+                    (intent_id, f"idem-{intent_id}", trade_date, symbol, side, status),
+                )
+                cur.execute(
+                    f'INSERT INTO "{TEST_SCHEMA}".broker_execution_legs '
+                    f"(leg_id, intent_id, client_tag, lot_type, requested_shares, filled_shares, status, broker_order_id) "
+                    f"VALUES (%s, %s, %s, %s, %s, 0, %s, %s)",
+                    (leg_id, intent_id, f"T{leg_id[-5:]}", lot_type, requested_shares, status, broker_order_id),
+                )
+
+    def test_card985_missed_fill_pg16_cli_4way_invariants_rejections_and_close(self) -> None:
+        """Card #985 PG16 E2E: CLI `--target pg --kind missed_fill` enforces 4-way consistency,
+        rejects double-fill / overfill / wrong order ID / post-backfill holdings mismatch / closed day,
+        and allows clean daily ledger close on PostgreSQL 16."""
+        import importlib.util
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from services import live_ledger_runner as runner
+
+        cli_path = REPO_ROOT / "tools" / "live" / "live_position_align.py"
+        spec = importlib.util.spec_from_file_location("live_position_align_pg985", cli_path)
+        assert spec is not None and spec.loader is not None
+        align_cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(align_cli)
+
+        # Seed Day 0 snapshot (cash=1_000_000) and Day 1 missed BUY leg (BO-PG-985, req 500, filled 300 @ 100).
+        ledger = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+        snap_d0 = _snapshot(SCOPE_A, "2026-12-11", 1_000_000.0, net_flow=0.0)
+        ledger.append_snapshot(snap_d0)
+        self._seed_unfilled_leg(
+            intent_id="intent-pg-985",
+            leg_id="leg-pg-985",
+            broker_order_id="BO-PG-985",
+            symbol="2330",
+            side="buy",
+            requested_shares=500,
+            trade_date="2026-12-14",
+            status="UNKNOWN",
+        )
+
+        prev_cutover = os.environ.get("EXECUTION_PG_CUTOVER_ACTIVE")
+        os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = "1"
+        now_d2 = datetime.fromisoformat("2026-12-15T08:50:00+08:00")
+
+        def _run_pg_cli(*extra: str):
+            return align_cli.run_cli(
+                [
+                    "--target", "pg",
+                    "--pg-dsn", self.dsn,
+                    "--pg-schema", TEST_SCHEMA,
+                    "--account-scope", SCOPE_A,
+                    "--kind", "missed_fill",
+                    "--business-date", "2026-12-15",
+                    "--evidence-note", "PG16 broker fill statement BO-PG-985",
+                    "--apply",
+                    *extra,
+                ],
+                now=now_d2,
+            )
+
+        try:
+            # 1. Unknown broker_order_id -> rejected!
+            c_bad_id, r_bad_id = _run_pg_cli(
+                "--broker-order-id", "BO-UNKNOWN", "--shares", "300", "--price", "100.0",
+                "--filled-at", "2026-12-14T10:05:00+08:00", "--broker-holdings", '{"2330": 300}',
+            )
+            self.assertEqual(c_bad_id, 1, r_bad_id)
+            self.assertEqual(r_bad_id["reason"], "missed_fill_broker_order_id_not_found")
+
+            # 2. Overfill (> requested 500) -> rejected!
+            c_over, r_over = _run_pg_cli(
+                "--broker-order-id", "BO-PG-985", "--shares", "600", "--price", "100.0",
+                "--filled-at", "2026-12-14T10:05:00+08:00", "--broker-holdings", '{"2330": 600}',
+            )
+            self.assertEqual(c_over, 1, r_over)
+            self.assertEqual(r_over["reason"], "missed_fill_exceeds_requested_shares")
+
+            # 3. Post-backfill holdings mismatch -> rejected with atomic rollback (0 rows written)!
+            c_mm, r_mm = _run_pg_cli(
+                "--broker-order-id", "BO-PG-985", "--shares", "200", "--price", "100.0",
+                "--filled-at", "2026-12-14T10:05:00+08:00", "--broker-holdings", '{"2330": 300}',
+            )
+            self.assertEqual(c_mm, 1, r_mm)
+            self.assertEqual(r_mm["reason"], "missed_fill_post_backfill_holdings_mismatch")
+
+            # 4. Valid manual backfill (300 @ 100.0, fee=42) -> SUCCEEDS!
+            c_ok, r_ok = _run_pg_cli(
+                "--broker-order-id", "BO-PG-985", "--shares", "300", "--price", "100.0",
+                "--filled-at", "2026-12-14T10:05:00+08:00", "--fee", "42",
+                "--broker-holdings", '{"2330": 300}', "--request-id", "pg-mf-1", "--fill-seq", "pg-seq-1",
+            )
+            self.assertEqual(c_ok, 0, r_ok)
+            self.assertTrue(r_ok["applied"])
+            self.assertTrue(r_ok["can_resume_buys"])
+            self.assertEqual(r_ok["leg_filled_shares"], 300)
+            self.assertEqual(r_ok["leg_status"], "CANCELLED")
+
+            # 5. Same request_id rerun -> idempotent replay!
+            c_rep, r_rep = _run_pg_cli(
+                "--broker-order-id", "BO-PG-985", "--shares", "300", "--price", "100.0",
+                "--filled-at", "2026-12-14T10:05:00+08:00", "--fee", "42",
+                "--broker-holdings", '{"2330": 300}', "--request-id", "pg-mf-1", "--fill-seq", "pg-seq-1",
+            )
+            self.assertEqual(c_rep, 0, r_rep)
+            self.assertFalse(r_rep["applied"])
+            self.assertTrue(r_rep["idempotent_replay"])
+
+            # 6. Double backfill with new request_id -> REJECTED!
+            c_dup, r_dup = _run_pg_cli(
+                "--broker-order-id", "BO-PG-985", "--shares", "300", "--price", "100.0",
+                "--filled-at", "2026-12-14T10:05:00+08:00", "--fee", "42",
+                "--broker-holdings", '{"2330": 600}', "--request-id", "pg-mf-2-dup",
+            )
+            self.assertEqual(c_dup, 1, r_dup)
+            self.assertEqual(r_dup["reason"], "missed_fill_duplicate_fill_already_recorded")
+
+            # 7. Daily ledger close on PG16 succeeds cleanly with exact cash & holdings reconciliation!
+            def _pg_exec_query(sql: str, params: list[Any] | None = None, timeout: float = 5.0) -> list[dict[str, Any]]:
+                with self._connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'SET LOCAL search_path = "{TEST_SCHEMA}", pg_catalog')
+                        cur.execute(sql.replace("?", "%s"), tuple(params or ()))
+                        cols = [d[0] for d in cur.description]
+                        return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+            obs_d1 = _seal({
+                "schema_version": "live-account-observation-v1",
+                "account_scope": SCOPE_A,
+                "request_id": "req-pg-d1",
+                "observed_at": "2026-12-14T14:00:00+08:00",
+                "bank_balance": 1_000_000.0,
+                "positions": [{"symbol": "2330", "shares": 300, "direction": "buy"}],
+                "settlements": [{"date": "2026-12-16", "net_amount": -30_042.0}],
+            })
+            marks_d1 = {"2330": {"price": 100.0, "date": "2026-12-14", "source": "shioaji_snapshot_last_trade"}}
+            live_cfg = json.loads((REPO_ROOT / "docs" / "live" / "trading_live_config_v1.seed.json").read_text(encoding="utf-8"))
+            live_cfg["mode"] = "live"
+            live_cfg["session"]["continuous_close"] = "13:30"
+            live_cfg["pause"] = {"enabled": False, "daily_loss_pct": None, "cumulative_drawdown_pct": None}
+            close_res = runner.run_live_daily_snapshot(
+                business_date="2026-12-14",
+                now=datetime.fromisoformat("2026-12-14T14:05:00+08:00"),
+                kv_json=lambda k: (
+                    live_cfg if k == "trading:live_config"
+                    else {"fees": {"commission": 0.001425, "minCommission": 20, "tax": 0.003, "dayTradeTax": 0.0015}} if k == "trading:config"
+                    else {"business_date": "2026-12-14", "covered_symbols": ["2330"], "actions": []} if k.startswith("market:corporate_actions")
+                    else None
+                ),
+                read_holiday=lambda _k: None,
+                ledger=ledger,
+                has_live_orders=lambda: True,
+                observation=obs_d1,
+                marks=marks_d1,
+                execution_query=_pg_exec_query,
+                alert_store=None,
+                alert_sender=lambda _p: True,
+            )
+            self.assertEqual(close_res["status"], "ok", close_res)
+            self.assertTrue(close_res["reconciliation"]["matched"])
+            self.assertAlmostEqual(close_res["reconciliation"]["diff_twd"], 0.0)
+
+            # 8. After Day 1 is closed, any further missed_fill on Day 1 is REJECTED (closed-day guard)!
+            c_closed, r_closed = _run_pg_cli(
+                "--broker-order-id", "BO-PG-985", "--shares", "100", "--price", "100.0",
+                "--filled-at", "2026-12-14T10:10:00+08:00", "--broker-holdings", '{"2330": 400}',
+                "--request-id", "pg-mf-after-close",
+            )
+            self.assertEqual(c_closed, 1, r_closed)
+            self.assertEqual(r_closed["reason"], "live_missed_fill_date_already_closed")
+        finally:
+            if prev_cutover is None:
+                os.environ.pop("EXECUTION_PG_CUTOVER_ACTIVE", None)
+            else:
+                os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = prev_cutover
+
+    def test_card985_missed_fill_pg16_two_legs_and_lost_ack(self) -> None:
+        """Board + odd legs need `--also-fills-file`; a leg without broker_order_id needs `--client-tag`."""
+        import importlib.util
+        import tempfile
+        from datetime import datetime
+
+        spec = importlib.util.spec_from_file_location(
+            "live_position_align_pg985b", REPO_ROOT / "tools" / "live" / "live_position_align.py"
+        )
+        assert spec is not None and spec.loader is not None
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        self._seed_unfilled_leg(intent_id="i-board", leg_id="leg-board", broker_order_id="BO-B", requested_shares=1000)
+        self._seed_unfilled_leg(intent_id="i-odd", leg_id="leg-odd", broker_order_id=None, requested_shares=500)
+        also = [{"broker_order_id": "BO-O", "shares": 500, "price": 101.0, "filled_at": "2026-12-14T10:06:00+08:00",
+                 "client_tag": "Tg-odd", "symbol": "2330", "side": "buy", "trade_date": "2026-12-14"}]
+        prev = os.environ.get("EXECUTION_PG_CUTOVER_ACTIVE")
+        os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = "1"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "also.json"
+                path.write_text(json.dumps(also), encoding="utf-8")
+                base = [
+                    "--target", "pg", "--pg-dsn", self.dsn, "--pg-schema", TEST_SCHEMA, "--account-scope", SCOPE_A,
+                    "--kind", "missed_fill", "--business-date", "2026-12-15", "--evidence-note", "statement",
+                    "--broker-order-id", "BO-B", "--shares", "1000", "--price", "100.0",
+                    "--filled-at", "2026-12-14T10:05:00+08:00", "--broker-holdings", '{"2330": 1500}', "--apply",
+                ]
+                now = datetime.fromisoformat("2026-12-15T08:50:00+08:00")
+                code, out = cli.run_cli(base, now=now)
+                self.assertEqual((code, out["reason"]), (1, "missed_fill_post_backfill_holdings_mismatch"))
+                code, out = cli.run_cli([*base, "--also-fills-file", str(path)], now=now)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out["can_resume_buys"])
+                code, out = cli.run_cli([*base, "--also-fills-file", str(path)], now=now)
+                self.assertEqual((code, out["applied"]), (0, False), out)
+        finally:
+            if prev is None:
+                os.environ.pop("EXECUTION_PG_CUTOVER_ACTIVE", None)
+            else:
+                os.environ["EXECUTION_PG_CUTOVER_ACTIVE"] = prev
+        with psycopg.connect(self.dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f'SELECT broker_order_id, filled_shares, status FROM "{TEST_SCHEMA}".broker_execution_legs ORDER BY 1')
+                self.assertEqual(cur.fetchall(), [("BO-B", 1000, "FILLED"), ("BO-O", 500, "FILLED")])
+
+    def test_card985_race_missed_fill_vs_snapshot_both_orderings(self) -> None:
+        """Card #985 PG16 2-connection READ COMMITTED race: pg_advisory_xact_lock serializes
+        record_missed_fill vs append_snapshot in BOTH orderings (never both succeed!)."""
+        for record_first in (False, True):
+            self.setUp()
+            self._seed_unfilled_leg(
+                intent_id="intent-race-mf",
+                leg_id="leg-race-mf",
+                broker_order_id="BO-RACE-MF",
+                symbol="2330",
+                side="buy",
+                requested_shares=500,
+                trade_date="2026-12-14",
+                status="UNKNOWN",
+            )
+            self._run_two_conn_race(
+                record_first=record_first,
+                run_record_fn=lambda ldg: ldg.record_missed_fill(
+                    account_scope=SCOPE_A,
+                    business_date="2026-12-14",
+                    broker_order_id="BO-RACE-MF",
+                    shares=500,
+                    price=100.0,
+                    filled_at="2026-12-14T10:05:00+08:00",
+                    actor="m1-c",
+                    request_id=f"mf-race-{record_first}",
+                    evidence_note="race test",
+                    broker_holdings={"2330": 500},
+                ),
+                expected_late_record_error="live_missed_fill_date_already_closed",
+                day="2026-12-14",
+            )
 
 
 if __name__ == "__main__":

@@ -67,6 +67,10 @@ snapshot 寫入時會檢查下面五項並發寫入不變量（D1 原子條件�
   - **配股入帳（`--kind stock_dividend`）**：`--expected-delta-shares <正整數>`；若伴隨除權配股事件，另須執行 `tools/live/live_corporate_action_confirm.py --event-type stock_dividend --apply`。
   - **減資（`--kind capital_reduction`）**：`--expected-delta-shares <負整數>`（現金減資退還股款時加填 `--net-proceeds-twd`）；若伴隨減資事件，另須執行 `tools/live/live_corporate_action_confirm.py --event-type capital_reduction --apply`。
   - **前一日委託沒結清、股數沒有差（`--kind reconciliation`）**：`--expected-delta-shares 0`、`--broker-shares <目前股數>`，不填金額；只結清前一日 leg。
+  - **券商已成交但系統漏收（`--kind missed_fill`，Card #985）**：僅限 M1-c 或 Wei 透過 CLI 執行（無 HTTP 端點、無排程、絕不自動重啟試單）。必填 `--broker-order-id`、`--shares`（`> 0`）、`--price`（`> 0`）、`--filled-at`（ISO-8601 成交時間）、`--evidence <檔案>` 或 `--evidence-note <說明>`，並提供 `--broker-shares`／`--broker-holdings` 驗證補登後持股一致（選填 `--fee`、`--tax`、`--net-proceeds`）。委託編號對不上、同筆重送新 `request_id`、超過原委託剩餘股數、已關帳日或補完後與券商持股仍不符時一律拒絕（同 `request_id` 重跑為冪等 `replay`）；補登後委託／成交／部位／現金四邊一致，當日即可正常關帳且隔日停買自動解除。
+    - 同一檔有兩筆以上漏收（整股＋零股兩張委託、或一張委託多個成交價）：主要那筆照常填，其他筆寫進 JSON 檔用 `--also-fills-file <檔案>` 一起送（欄位 `broker_order_id`、`shares`、`price`、`filled_at`，選填 `fill_seq`、`fee`、`tax`）。全部加起來要等於券商持股，任一筆不合格就一筆都不寫。
+    - 送單後沒收到回覆、系統裡沒有委託編號：加 `--client-tag <6 碼>`，並必填 `--symbol`、`--side`、`--trade-date`。
+    - 寫到一半斷線：用同一指令重跑，會把沒寫完的部分補完。`--actor` 只接受 `m1-c` 或 `wei`。
   - **實收淨額填錯**：同一指令改成正確金額、`--expected-delta-shares 0`，加 `--supersedes-alignment-id <填錯那筆的 alignment_id>`；舊紀錄保留，只有新金額進現金對帳。當天關帳後就不能再改。
   - `--target d1`／`pg` 寫入時一定要給 `--account-scope`；一張對帳單可以用在同一天賣出的多檔股票，每檔各跑一次。
   ```sh
@@ -91,6 +95,14 @@ snapshot 寫入時會檢查下面五項並發寫入不變量（D1 原子條件�
     --broker-shares 800 --business-date 2027-08-15 \
     --wei-approval-text "Wei 核准 2027-08-15 2330 減資 -200 股對齊" \
     --evidence-sha256 <64-hex> --apply
+  # 漏收成交人工補登（Card #985；預設 dry-run，加 --apply 寫入 D1 或 PG）
+  python3 tools/live/live_position_align.py \
+    --target d1 --account-scope live:sinopac:<64-hex> \
+    --kind missed_fill --broker-order-id BO-20270115-01 \
+    --shares 500 --price 600.0 --filled-at 2027-01-15T10:12:30+08:00 \
+    --fee 427 --broker-shares 500 --business-date 2027-01-16 \
+    --evidence-note "券商成交對帳單 2027-01-15 BO-20270115-01 買進 500 股 @600" \
+    --evidence /path/to/broker_fill_statement.pdf --apply
   ```
 - **配股／除權／減資／現金增資人工確認 CLI（R3 / SA 定案 #1 / SA G1）**：`tools/live/live_corporate_action_confirm.py`（預設 dry-run，加 `--apply` 寫入 append-only 確認紀錄至既有 `broker_execution_events`，不新增 migration；cutover 前同樣預設拒絕 `--target pg`，須 `EXECUTION_PG_CUTOVER_ACTIVE=1`；PG 路徑共用 `pg_advisory_xact_lock(account_scope)` + `5s` 逾時）。
   - 遇到配股、除權、減資、現金增資時，每日關帳先停在「待人工確認」（`live_ledger_corporate_action_pending_manual_confirmation`）並告警，絕不靜默卡死亦不自動猜數字；須由 M1-c 取得 Wei 核准原文後寫入確認，確認後若現金與持股亦對齊即可乾淨關帳（金額不對仍會阻擋）。

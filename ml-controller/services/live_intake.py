@@ -28,7 +28,12 @@ from services.broker_execution_repository import (
     compute_all_system_position_ledgers,
     compute_system_position_ledger,
 )
-from services.live_position_alignment import PAST_DAY_ABSENT_REASON
+from services.live_position_alignment import (
+    PAST_DAY_ABSENT_REASON,
+    PRIOR_DAY_FILL_UNCERTAIN_BROKER_BELOW_LEDGER,
+    UNCERTAIN_PRIOR_DAY_CLOSE_REASONS,
+    assess_prior_day_leg_fill_uncertainty,
+)
 from services.execution_submission_control import (
     _accepts_kwarg,
     notify_trial_degraded_sell,
@@ -2401,8 +2406,8 @@ def _inspect_prior_trim_legs(
             if st not in TERMINAL_LEG_STATES:
                 return False, 0, f"prior_day_leg_not_terminal:{st or 'unknown'}"
             last_err = str(leg.get("last_error") or "").strip()
-            if last_err == PAST_DAY_ABSENT_REASON:
-                return False, 0, f"prior_day_leg_outcome_uncertain:{PAST_DAY_ABSENT_REASON}"
+            if last_err in UNCERTAIN_PRIOR_DAY_CLOSE_REASONS:
+                return False, 0, f"prior_day_leg_outcome_uncertain:{last_err}"
             raw_filled = leg.get("filled_shares")
             if isinstance(raw_filled, bool):
                 return False, 0, "prior_day_leg_filled_shares_invalid"
@@ -2562,24 +2567,48 @@ def _trim_retry_for_symbol(
     except Exception as exc:
         alignment_state["ledger_unavailable_alerted"] = True
         return failed(trim_ref, symbol, remaining, f"system_ledger_unavailable:{type(exc).__name__}", **sources)
+    broker_held = max(0, int(account.held.get(symbol, 0)))
+    open_sells = max(0, int(ledger.get("open_sell_shares") or 0))
+    system_held = int(ledger.get("ledger_shares") or 0) if ledger.get("has_system_buy") else 0
+    uncertainty = assess_prior_day_leg_fill_uncertainty(
+        side="sell",
+        requested_shares=remaining,
+        recorded_filled_shares=0,
+        ledger_shares=system_held,
+        broker_shares=broker_held,
+    )
     if ledger.get("unreconciled_prior_day_legs"):
+        if uncertainty["uncertain"] and broker_held > 0:
+            return failed(
+                trim_ref,
+                symbol,
+                remaining,
+                str(uncertainty["reason"] or PRIOR_DAY_FILL_UNCERTAIN_BROKER_BELOW_LEDGER),
+                broker_held=broker_held,
+                system_bought_shares=system_held,
+                **sources,
+            )
         return failed(trim_ref, symbol, remaining, "prior_day_leg_unreconciled", **sources)
     if ledger.get("ledger_untrustworthy"):
         return failed(trim_ref, symbol, remaining, "ledger_untrustworthy", **sources)
     if not confirmed:
         return failed(trim_ref, symbol, remaining, reason, **sources)
 
-    broker_held = max(0, int(account.held.get(symbol, 0)))
-    open_sells = max(0, int(ledger.get("open_sell_shares") or 0))
-    system_held = int(ledger.get("ledger_shares") or 0) if ledger.get("has_system_buy") else 0
     shares = min(remaining, broker_held - open_sells, system_held - open_sells)
     if shares <= 0:
         return failed(trim_ref, symbol, remaining, "partial_trim_retry_zero_sellable_shares",
                       broker_held=broker_held, system_bought_shares=system_held, **sources)
-    if broker_held < system_held:
+    if uncertainty["uncertain"]:
         # Closing a leg records only the fills we saw. Missing shares mean yesterday's sell may have filled.
-        return failed(trim_ref, symbol, remaining, "prior_day_fill_uncertain_broker_below_ledger",
-                      broker_held=broker_held, system_bought_shares=system_held, **sources)
+        return failed(
+            trim_ref,
+            symbol,
+            remaining,
+            str(uncertainty["reason"] or PRIOR_DAY_FILL_UNCERTAIN_BROKER_BELOW_LEDGER),
+            broker_held=broker_held,
+            system_bought_shares=system_held,
+            **sources,
+        )
 
     conversion = {
         "schema_version": SCHEMA_VERSION, "kind": "partial_trim_next_day_retry", "paper_flattened": False,

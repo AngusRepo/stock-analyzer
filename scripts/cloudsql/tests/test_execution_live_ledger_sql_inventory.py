@@ -40,6 +40,7 @@ class TestExecutionLiveLedgerSqlInventory(unittest.TestCase):
                 "execution.live_daily_snapshots_v1.insert",
                 "execution.broker_execution_events.insert_corporate_action_confirmation",
                 "execution.broker_execution_events.insert_position_alignment",
+                "execution.broker_execution_events.insert_missed_fill",
             },
         )
         snap_entry = next(e for e in statements if e["id"] == "execution.live_daily_snapshots_v1.insert")
@@ -53,10 +54,11 @@ class TestExecutionLiveLedgerSqlInventory(unittest.TestCase):
         self.assertIn('LIVE_LEDGER_LOCK_TIMEOUT = "5s"', src)
         self.assertIn("SELECT pg_advisory_xact_lock(%s)", src)
         self.assertIn("SET LOCAL lock_timeout =", src)
-        # Lock must be acquired in all 4 cross-table writers under account_scope
+        # Lock must be acquired in all 5 cross-table writers under account_scope
         self.assertIn('self._acquire_xact_lock(cur, scope, "record_cash_flow")', src)
         self.assertIn('self._acquire_xact_lock(cur, scope, "record_corporate_action_confirmation")', src)
         self.assertIn('self._acquire_xact_lock(cur, scope, "record_position_alignment")', src)
+        self.assertIn('self._acquire_xact_lock(cur, scope, "record_missed_fill")', src)
         self.assertIn('self._acquire_xact_lock(cur, scope, "append_snapshot")', src)
 
 

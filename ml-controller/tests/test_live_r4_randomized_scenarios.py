@@ -1113,6 +1113,9 @@ def _run_one_trial_random_scenario(seed: int) -> None:
                 stock_account=NS(account_id="ACC-F10"),
                 update_status=lambda acct, timeout=2000: None,
                 list_trades=lambda: [],
+                list_positions=lambda acct, unit=None: [
+                    NS(code=sym, quantity=qty) for sym, qty in holdings.items() if qty > 0
+                ],
             )
         )
 

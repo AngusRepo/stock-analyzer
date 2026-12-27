@@ -2377,7 +2377,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 627,
+      "line": 633,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",
@@ -3285,6 +3285,18 @@
       "context": "C2",
       "runtime_domain_writes_possible": false,
       "tables": []
+    },
+    "controller:r33-auto-promotion": {
+      "entrypoint": "ml-controller/r33_auto_promotion_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "daily_recommendations"
+      ]
     },
     "modal:finlab_backfill": {
       "entrypoint": "ml-service/modal_app.py",

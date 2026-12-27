@@ -3719,7 +3719,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 627,
+      "line": 633,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",
@@ -4898,6 +4898,22 @@
       "context": "C2",
       "runtime_domain_writes_possible": false,
       "tables": []
+    },
+    "controller:r33-auto-promotion": {
+      "entrypoint": "ml-controller/r33_auto_promotion_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ]
     },
     "modal:finlab_backfill": {
       "entrypoint": "ml-service/modal_app.py",

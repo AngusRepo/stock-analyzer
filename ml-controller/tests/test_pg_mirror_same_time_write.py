@@ -90,7 +90,7 @@ def test_ci_ratchet_passes_with_zero_unclassified() -> None:
     assert summary["static_untranslatable_formal_row_image"] == 7
     assert summary["dynamic_formal_row_image"] == 6
     assert summary["total_formal_row_image"] == 13
-    assert summary["verified_call_sites"] == 16
+    assert summary["verified_call_sites"] == 17
     assert summary["unclassified_total"] == 0
 
 
@@ -157,9 +157,9 @@ def test_ci_ratchet_turns_red_when_any_of_16_call_site_markers_is_actually_remov
     # Confirm baseline temp repo passes 100%
     base_report = same_time_check.run_check(tmp_root)
     assert base_report["ok"] is True, f"Baseline temp repo should pass: {base_report['errors']}"
-    assert base_report["summary"]["verified_call_sites"] == 16
+    assert base_report["summary"]["verified_call_sites"] == 17
 
-    # Enumerate ALL 16 real call-site marker occurrences across the 10 files
+    # Enumerate ALL 17 real call-site marker occurrences across the 11 files
     call_occurrences: list[tuple[str, int, int, str]] = []
     for rel in site_files:
         text = (tmp_root / rel).read_text(encoding="utf-8")
@@ -172,8 +172,8 @@ def test_ci_ratchet_turns_red_when_any_of_16_call_site_markers_is_actually_remov
             line_no = text.count("\n", 0, m.start()) + 1
             call_occurrences.append((rel, m.start(), m.end(), f"{rel}:{line_no}"))
 
-    assert len(call_occurrences) == 16, (
-        f"Expected exactly 16 concrete call-site markers across 10 files, found {len(call_occurrences)}: "
+    assert len(call_occurrences) == 17, (
+        f"Expected exactly 17 concrete call-site markers across 11 files, found {len(call_occurrences)}: "
         f"{[x[3] for x in call_occurrences]}"
     )
 

@@ -351,6 +351,37 @@ void (async () => {
   assert(JSON.stringify(bothSamples.ExtraTrees) === JSON.stringify({ elapsed: 3, limit: 14 }),
     `own label_lag_sample must take precedence over peer: ${JSON.stringify(bothSamples.ExtraTrees)}`)
 
+  // Card #219 T2: daily_ic_persist summary token (`daily_ic=<n>` / `daily_ic=not_saved`), still classified as success
+  // and cleanly rendered by schedulerSummaryZh.
+  const persistedOk = summarizeRollingIc({
+    ...dec1,
+    daily_ic_persist: { status: 'ok', rows: 19, error: null },
+  }, '2026-12-23', inBound)
+  assert(classifySchedulerSummary(persistedOk) === 'success', `daily_ic=<n> keeps success: ${persistedOk}`)
+  assert(persistedOk.includes('daily_ic=19'), `summary includes daily_ic=<n>: ${persistedOk}`)
+  const persistedOkZh = schedulerSummaryZh('model-ic-rolling', persistedOk)
+  assert(persistedOkZh !== undefined && persistedOkZh.includes('每日 IC 寫入 19 列'),
+    `zh summary renders daily_ic=<n>: ${persistedOkZh}`)
+
+  const persistedZero = summarizeRollingIc({
+    ...dec1,
+    daily_ic_persist: { status: 'ok', rows: 0, error: null },
+  }, '2026-12-23', inBound)
+  assert(classifySchedulerSummary(persistedZero) === 'success' && persistedZero.includes('daily_ic=0'),
+    `daily_ic=0 keeps success: ${persistedZero}`)
+
+  const persistedFailed = summarizeRollingIc({
+    ...dec1,
+    daily_ic_persist: { status: 'failed', rows: 0, error: 'RuntimeError: D1 DB is overloaded' },
+  }, '2026-12-23', inBound)
+  assert(classifySchedulerSummary(persistedFailed) === 'success',
+    `daily_ic=not_saved MUST still classify as success: ${persistedFailed}`)
+  assert(persistedFailed.includes('daily_ic=not_saved'),
+    `summary flags failed persist as daily_ic=not_saved: ${persistedFailed}`)
+  const persistedFailedZh = schedulerSummaryZh('model-ic-rolling', persistedFailed)
+  assert(persistedFailedZh !== undefined && persistedFailedZh.includes('每日 IC 未寫入'),
+    `zh summary renders daily_ic=not_saved: ${persistedFailedZh}`)
+
   console.log('modelIcRollingSummary serving-scope tests passed')
 })().catch((error) => {
   console.error(error)

@@ -15,8 +15,8 @@ const X = '2026-11-26'
 const TABLES: Record<string, { binding: string; tables: string[] }> = {
   paper: { binding: 'PAPER_DB', tables: ['paper_daily_plan_reviews_v1', 'paper_daily_plan_heads_v1'] },
   learning: { binding: 'LEARNING_DB', tables: ['active8_ensemble_artifacts_v1', 'active8_ensemble_pointer_v1', 'predictions', 'model_champion_history',
-    'l4_opb_arm_replay_v1', 'l4_opb_arm_replay_v2', 'expected_return_forward_guard_state', 'expected_return_serving_forward_evaluations',
-    'signal_strength_bucket_daily_v1'] },
+    'model_health_daily', 'l4_opb_arm_replay_v1', 'l4_opb_arm_replay_v2', 'expected_return_forward_guard_state',
+    'expected_return_serving_forward_evaluations', 'signal_strength_bucket_daily_v1'] },
   ops: { binding: 'OPS_DB', tables: ['scheduler_execution_tickets_v1'] },
 }
 const R33 = ['LightGBM', 'ExtraTrees', 'TabM', 'GNN']
@@ -111,6 +111,23 @@ async function seedSignalBuckets(db: D1Database) {
   await insertRows(db, 'signal_strength_bucket_daily_v1', rows)
 }
 
+async function seedModelHealthDaily(db: D1Database) {
+  // 25 trading days of daily IC for active models + retired XGBoost (must be filtered out) + 50 older days outside 60d window.
+  const recentDays = weekdays(day(X, -1), 25).reverse()
+  const oldDays = weekdays(day(X, -95), 30)
+  const rows: Record<string, unknown>[] = []
+  recentDays.forEach((d, idx) => {
+    // LightGBM has all 25 days (ic = 0.01 * (idx + 1)); TabM has only 8 days (< 10 -> rolling_ic_20d must stay null).
+    rows.push({ date: d, model_name: 'LightGBM', ic_mean: Math.round((0.01 * (idx + 1)) * 1e6) / 1e6 })
+    if (idx < 8) rows.push({ date: d, model_name: 'TabM', ic_mean: 0.025 })
+    rows.push({ date: d, model_name: 'XGBoost', ic_mean: 0.99 }) // retired, not in R33 roster
+  })
+  for (const d of oldDays) {
+    rows.push({ date: d, model_name: 'LightGBM', ic_mean: -0.5 })
+  }
+  await insertRows(db, 'model_health_daily', rows)
+}
+
 let ticketSeq = 0
 const ticket = (task: string, date: string, status: string, updatedAt: string, extra: Record<string, unknown> = {}) => {
   const id = `t-${++ticketSeq}`
@@ -149,6 +166,7 @@ before(async () => {
   await seedSeal(fx.raw.PAPER_DB)
   await seedLedger(fx.raw.PAPER_DB, fx.raw.LEARNING_DB)
   await seedServing(fx.raw.LEARNING_DB)
+  await seedModelHealthDaily(fx.raw.LEARNING_DB)
   await seedSignalBuckets(fx.raw.LEARNING_DB)
   await seedTickets(fx.raw.OPS_DB)
   const keys = await accessKeys()
@@ -447,6 +465,44 @@ test('CR r2 H4/H6/H7: BUY alert checks CI90 upper (not lower), truncates to 120 
   assert.ok((mono.hold_excess_mean as number) < (mono.sell_excess_mean as number))
   assert.equal(mono.group_monotone, false, 'H7: HOLD < SELL must make group_monotone false')
   assert.equal(mono.all_buy_buckets_ge_hold_ge_sell, false)
+})
+
+test('/v1/models/rolling-ic: indexed read (<1000 rows), 20d rolling mean (<10d null), active roster filter, version switches, days cap 90', async () => {
+  const body = await endpoint('/v1/models/rolling-ic', 150, OPB_TTL_S)
+  assert.equal(body.days, 60)
+  assert.equal(body.window_days, 20)
+  assert.equal(body.min_days, 10)
+  assert.deepEqual(body.models, R33)
+  assert.ok(body.rows.every((r: any) => R33.includes(r.model_name)), 'retired XGBoost must be excluded')
+
+  const lgb = body.rows.filter((r: any) => r.model_name === 'LightGBM')
+  assert.equal(lgb.length, 25)
+  // Days 1..9 (< 10 valid days) must return rolling_ic_20d === null
+  for (let i = 0; i < 9; i += 1) {
+    assert.equal(lgb[i].valid_days, i + 1)
+    assert.equal(lgb[i].rolling_ic_20d, null)
+  }
+  // Day 10 (indices 0..9): mean(0.01..0.10) = 0.055
+  assert.equal(lgb[9].valid_days, 10)
+  assert.ok(Math.abs(lgb[9].rolling_ic_20d - 0.055) < 1e-6)
+  // Day 25 (indices 5..24, 20 values: 0.06..0.25): mean = (0.06 + 0.25) / 2 = 0.155
+  assert.equal(lgb[24].valid_days, 20)
+  assert.ok(Math.abs(lgb[24].rolling_ic_20d - 0.155) < 1e-6)
+
+  // TabM only has 8 days -> every row must have rolling_ic_20d === null
+  const tabm = body.rows.filter((r: any) => r.model_name === 'TabM')
+  assert.equal(tabm.length, 8)
+  assert.ok(tabm.every((r: any) => r.rolling_ic_20d === null))
+
+  // Version switch on 2026-11-19 (from seedServing model_champion_history) is surfaced
+  assert.ok(body.version_switches.some((s: any) => s.date === '2026-11-19' && s.models.includes('LightGBM')))
+
+  // Explicit days=90 allowed; days=91 rejected with 400
+  const maxAllowed = await call('/v1/models/rolling-ic?days=90')
+  assert.equal(maxAllowed.status, 200)
+  assert.equal(maxAllowed.body.days, 90)
+  const overCap = await call('/v1/models/rolling-ic?days=91')
+  assert.equal(overCap.status, 400)
 })
 
 test('every v6 query is read-only and EXPLAINs without a table SCAN or temp B-tree', async () => {

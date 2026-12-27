@@ -21,10 +21,12 @@ type Row = { state: string; receipt_json: string }
  * The strategy-evidence pair qualifies because the metric snapshot publishes receipt and rows in one batch and a
  * rerun returns the published receipt, while calibration rows are keyed by the artifact checksum and the head
  * upsert is monotonic by cutoff (EC-F: a dead producer on 11/2 otherwise needed manual reconciliation).
- * model-ic-rolling qualifies because /model_pool/compute_weekly_ic only reads predictions and its one write is
- * update_live_gate_from_ic's UPDATE of the selected registry rows by artifact_id (no history append since 8/27;
- * the Worker sends append_history:false). A Worker abort at the 120 s fetch limit while the controller still
- * returned 200 (11/16) otherwise left an UNCERTAIN receipt that blocked every later claim of the date.
+ * model-ic-rolling qualifies because /model_pool/compute_weekly_ic reads predictions and its only write
+ * (when persist_daily_ic:true) is an idempotent upsert into model_health_daily (ON CONFLICT(date, model_name)
+ * DO UPDATE WHERE ic_mean IS DISTINCT FROM excluded.ic_mean; no registry live-gate write since 12/1 and no
+ * history append since 8/27; the Worker sends append_history:false), so rerunning is safe. A Worker abort at
+ * the 120 s fetch limit while the controller still returned 200 (11/16) otherwise left an UNCERTAIN receipt
+ * that blocked every later claim of the date.
  * The list also releases RUNNING claims left by earlier revisions, so add a task only if every revision that could
  * have left such a claim was idempotent, or reconcile those claims first. linucb-reward-ledger no longer runs (LinUCB
  * retired 12/1) and stays listed only so a claim an earlier revision left is still released. */

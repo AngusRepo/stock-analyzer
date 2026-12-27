@@ -5099,6 +5099,200 @@
     ]
    },
    "id": 20
+  },
+  {
+   "type": "timeseries",
+   "title": "各模型 20 日滾動 IC",
+   "description": "現役名冊各模型的 20 日滾動 Spearman IC（最近 20 個有值預測日的平均，不滿 10 個有值日不畫線）。虛線為 0 參考線；空值不連線；灰白點為換版日。這裡只看趨勢有沒有變差，月訓選模與品質評估仍在 App 模型池頁。",
+   "gridPos": {
+    "x": 0,
+    "y": 64,
+    "w": 24,
+    "h": 9
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([($count(rows[rolling_ic_20d != null]) > 0 ? rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'model': model_name, 'ic': rolling_ic_20d } : [])])",
+     "columns": [
+      {
+       "selector": "time",
+       "text": "time",
+       "type": "timestamp"
+      },
+      {
+       "selector": "model",
+       "text": "model",
+       "type": "string"
+      },
+      {
+       "selector": "ic",
+       "text": "ic",
+       "type": "number"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/rolling-ic?days=60",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    },
+    {
+     "refId": "B",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([($count(rows[rolling_ic_20d != null]) > 0 ? version_switches.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'model': '換版日', 'ic': 0 } : [])])",
+     "columns": [
+      {
+       "selector": "time",
+       "text": "time",
+       "type": "timestamp"
+      },
+      {
+       "selector": "model",
+       "text": "model",
+       "type": "string"
+      },
+      {
+       "selector": "ic",
+       "text": "ic",
+       "type": "number"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/rolling-ic?days=60",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "merge",
+     "options": {}
+    },
+    {
+     "id": "partitionByValues",
+     "options": {
+      "fields": [
+       "model"
+      ],
+      "keepFields": false,
+      "naming": {
+       "asLabels": true
+      }
+     }
+    }
+   ],
+   "options": {
+    "legend": {
+     "showLegend": true,
+     "displayMode": "table",
+     "placement": "right",
+     "calcs": [
+      "lastNotNull",
+      "mean"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "displayName": "${__field.labels.model}",
+     "unit": "none",
+     "decimals": 3,
+     "noValue": "標籤累積中",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#7b808b",
+        "value": null
+       },
+       {
+        "color": "#7b808b",
+        "value": 0
+       }
+      ]
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineInterpolation": "linear",
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "auto",
+      "pointSize": 4,
+      "spanNulls": false,
+      "thresholdsStyle": {
+       "mode": "dashed"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "換版日"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#dcdfe4"
+        }
+       },
+       {
+        "id": "custom.drawStyle",
+        "value": "points"
+       },
+       {
+        "id": "custom.pointSize",
+        "value": 8
+       },
+       {
+        "id": "custom.showPoints",
+        "value": "always"
+       },
+       {
+        "id": "custom.lineWidth",
+        "value": 0
+       },
+       {
+        "id": "custom.fillOpacity",
+        "value": 0
+       }
+      ]
+     }
+    ]
+   },
+   "id": 21
   }
  ]
 }

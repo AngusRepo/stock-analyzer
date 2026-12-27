@@ -229,6 +229,42 @@
           "expected_occurrences": 1
         }
       ]
+    },
+    {
+      "id": "static_08_model_health_daily_upsert",
+      "file": "ml-controller/routers/model_pool.py",
+      "verb": "INSERT INTO",
+      "table": "model_health_daily",
+      "op": "insert",
+      "pk": [
+        "id"
+      ],
+      "columns": [
+        "date",
+        "model_name",
+        "accuracy_30d",
+        "accuracy_90d",
+        "profit_factor",
+        "expectancy",
+        "lifecycle_status",
+        "lifecycle_weight",
+        "ic_mean",
+        "drift_detected",
+        "created_at"
+      ],
+      "marker_files": [
+        "ml-controller/routers/model_pool.py"
+      ],
+      "reason": "column_not_whitelisted",
+      "conclusion": "row_image",
+      "marker_sites": [
+        {
+          "site_id": "site_08_model_health_daily_upsert",
+          "file": "ml-controller/routers/model_pool.py",
+          "call_pattern": "INSERT INTO model_health_daily \\(date, model_name, ic_mean\\)",
+          "expected_occurrences": 1
+        }
+      ]
     }
   ],
   "dynamic_sql_dispositions": [

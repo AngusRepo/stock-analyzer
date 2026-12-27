@@ -111,9 +111,9 @@ test('#807 B1: mock.mjs Cloud SQL fixtures exercise both running (up=1) and STOP
   assert.ok(connRows.some((r) => r.connections === null), 'connections fixture must include null STOPPED gaps')
 })
 
-test('#810 D: sv-model removes exact 5 Paper panels, preserves monthly selection exam + #221 signal buckets, and stays 4 desktop pages', () => {
-  // Exact 25 - 5 = 20 panels
-  assert.equal(model.panels.length, 20)
+test('#810 D + #219 OBS-IC: sv-model removes exact 5 Paper panels, preserves monthly selection exam + #221 signal buckets + #219 rolling IC, and stays 4 desktop pages', () => {
+  // Exact 25 - 5 + 1 (#219 rolling IC) = 21 panels
+  assert.equal(model.panels.length, 21)
 
   // The 5 Paper panels duplicated by /bot must be gone (and zero /v1/paper/nav targets remain)
   for (const dropped of ['Paper 報酬', '相對加權指數', '回撤', 'Paper NAV 與加權指數']) {
@@ -122,24 +122,41 @@ test('#810 D: sv-model removes exact 5 Paper panels, preserves monthly selection
   const allUrls = model.panels.flatMap((p) => (p.targets ?? []).map((t) => t.url).filter(Boolean))
   assert.equal(allUrls.some((u) => u.startsWith('/v1/paper/nav')), false, 'sv-model should no longer query /v1/paper/nav')
 
-  // Monthly selection exam (6 panels) + #221 signal buckets (2 panels) + core model ops panels preserved
+  // Monthly selection exam (6 panels) + #221 signal buckets (2 panels) + #219 rolling IC (1 panel) + core model ops panels preserved
   for (const kept of [
     'OPB reward 帳本落後', '今日正式政策', 'serving guard（T+5）', '封存紀錄（14 日）',
     'OPB', '模型', '每天選到的 OPB arm', '模型服務狀態（14 日）', 'OPB arm：樣本數 × 平均 reward',
     '模型名冊', 'KV 設定漂移（7 天）', '證據累積（距 20 日門檻）',
     '月訓選模', '每關剩幾個', '組合驗收', '各候選考試結果', '訊號關 HAC90 下界', '尾段關 HAC90 上界',
     '每天各強度的檔數（Ê／成本）', '各段 T+5 實現（pooled，附 HAC90）',
+    '各模型 20 日滾動 IC',
   ]) {
     byTitle(model, kept)
   }
+
+  // Verify #219 rolling IC timeseries panel properties
+  const rollingIc = byTitle(model, '各模型 20 日滾動 IC')
+  assert.equal(rollingIc.type, 'timeseries')
+  assert.equal(rollingIc.targets[0].url, '/v1/models/rolling-ic?days=60')
+  assert.equal(rollingIc.targets[1].url, '/v1/models/rolling-ic?days=60')
+  assert.equal(rollingIc.fieldConfig.defaults.noValue, '標籤累積中')
+  assert.equal(rollingIc.fieldConfig.defaults.custom.spanNulls, false)
+  assert.equal(rollingIc.fieldConfig.defaults.custom.thresholdsStyle.mode, 'dashed')
+  assert.ok(rollingIc.fieldConfig.defaults.thresholds.steps.some((s) => s.value === 0))
+  assert.ok(rollingIc.fieldConfig.overrides.some((o) => o.matcher?.options === '換版日'))
+  const mockIc = mockResponses('2026-12-27T08:00:00Z')['/v1/models/rolling-ic?days=60']
+  assert.ok(mockIc && Array.isArray(mockIc.rows) && mockIc.rows.length > 0)
+  assert.ok(mockIc.rows.some((r) => r.rolling_ic_20d === null), 'mock rolling-ic should include <10d null ramp/gaps')
+  assert.ok(mockIc.rows.some((r) => typeof r.rolling_ic_20d === 'number'), 'mock rolling-ic should include computed 20d values')
+  assert.ok(Array.isArray(mockIc.version_switches) && mockIc.version_switches.length >= 1)
 
   // Desktop stays 4 pages (+ mobile link = 5 header links)
   assert.equal(model.links.length, 5)
   assert.deepEqual(model.links.map((l) => l.url), ['/d/sv-today', '/d/sv-health', '/d/sv-resources', '/d/sv-model', '/d/sv-mobile'])
 
-  // Compact height (down from 74 to 64) with zero holes across 24 columns
+  // Compact height (64 + 9 = 73) with zero holes across 24 columns
   const maxY = Math.max(...model.panels.map((p) => p.gridPos.y + p.gridPos.h))
-  assert.equal(maxY, 64)
+  assert.equal(maxY, 73)
   const totalArea = model.panels.reduce((sum, p) => sum + p.gridPos.w * p.gridPos.h, 0)
   assert.equal(totalArea, 24 * maxY, 'sv-model should have zero empty grid holes')
 })

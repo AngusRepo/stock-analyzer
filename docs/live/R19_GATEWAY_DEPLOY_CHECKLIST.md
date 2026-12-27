@@ -59,6 +59,7 @@ controller 和 gateway 都會讀同一條 R17 鏈，所以兩邊都需要 execut
 - [ ] （選用）`LIVE_EXECUTION_CONTROL_READ_TIMEOUT_SECONDS`：預設 1.0 秒，程式會限制在 0.25–2 秒之間。
   - 原因：每條 leg 讀 R17 鏈的時間，必須落在 relay 的 POST 預算（`EXECUTION_GATEWAY_LIVE_TIMEOUT_SECONDS`，3.5–4.5 秒）之內。
   - 讀取逾時一律視為鎖住。
+- [ ] 每日實盤淨值排程 `live-daily-snapshot`（卡 #963）：`infra/gcp-scheduler-jobs.json` 預設 `desiredState="PAUSED"`（交易日 TW 14:00–21:00 每 30 分鐘重試，至 21:00 失敗發 Discord 告警）；M1-c 隨 gateway 上線當日獲 Wei go 後啟用並完成首日讀回；出入金補記一律由 M1-c 執行 `tools/live/live_cash_flow.py`（先 dry-run 再經 Wei go 加 `--apply`）。
 - [ ] T9（R17 實地演練）：gateway 維持 `FINLAB_LIVE_SUBMIT_ENABLED=0`，在 prod 執行一次 resume，再執行 pause。
   - 確認委託數 = 0，`submission-state` 前後變化是 paused → open → paused。
   - 收據 sha 放進 R4-gate evidence 的 `live_tests.T9`。

@@ -105,7 +105,7 @@
 2. 券商端和實盤帳本對不上。
 3. 出現對不回 Paper 委託的實盤單。
 4. 落差帶超界。帶寬在 R4-gate 時，用 20 日 Paper 的 `paper_broker_reconciliation` expected_slippage 分布算成一個獨立產物；R4-gate 收據帶它的 sha（`slippage_band.artifact_sha256`），不是人為常數。
-5. 單日和累計暫停線：欄位存在但不啟用（R_PLAN §3、`trading:live_config.pause.enabled=false`）。要啟用時，值取「修正未交割後的 Paper NAV 回放最差值」，先給 Wei 看再開。
+5. 單日和累計暫停線：欄位存在且卡 #963 已完成盤後每日快照（`live-daily-snapshot`）與買單送出前停買檢查（`evaluate_live_drawdown_pause`），但種子值仍維持停用（R_PLAN §3、`trading:live_config.pause.enabled=false`，不寫任何程式預設門檻）。啟用後（`pause.enabled=true`），當日虧損或累計回撤到線，或前一交易日快照缺失／過期／SHA 不符／讀不到時僅擋新買單（於首頁與 `/bot` 顯示原因碼），賣單與停損照常；正式暫停線數值取「修正未交割後的 Paper NAV 回放最差值」，先給 Wei 看再開。
 
 ## 6. 退回紙上與恢復
 - **退回（D-7）**：

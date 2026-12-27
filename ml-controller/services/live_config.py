@@ -20,6 +20,7 @@ MODES = {"paper", "live"}
 CAPITAL_SOURCES = {"broker_nav_authoritative_marks"}
 _HHMM = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 _TOP = {"schema_version", "mode", "capital_source", "session", "freshness", "pause"}
+_OPTIONAL_TOP = {"day_trade_eligible_account"}
 _SESSION = {"timezone", "continuous_open", "continuous_close", "deferred_sell_release"}
 _FRESHNESS = {"max_packet_age_seconds": "LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS",
               "max_broker_truth_age_seconds": "LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS"}
@@ -67,8 +68,13 @@ def _loss_line(value: Any, name: str) -> float | None:
 
 
 def validate_live_config(value: Any) -> dict[str, Any]:
-    """Return the validated config or raise LiveConfigInvalid; no field is defaulted."""
-    config = _exact_keys(value, _TOP, "root")
+    """Return the validated config or raise LiveConfigInvalid; no required field is defaulted."""
+    if not isinstance(value, Mapping):
+        raise LiveConfigInvalid("live_config_root_not_object")
+    keys = set(value)
+    if not _TOP.issubset(keys) or not keys.issubset(_TOP | _OPTIONAL_TOP):
+        raise LiveConfigInvalid("live_config_root_keys_invalid")
+    config = value
     if not all(isinstance(config[key], str) for key in ("schema_version", "mode", "capital_source")):
         raise LiveConfigInvalid("live_config_text_field_invalid")
     if config["schema_version"] != SCHEMA_VERSION:
@@ -94,12 +100,16 @@ def validate_live_config(value: Any) -> dict[str, Any]:
     pause = _exact_keys(config["pause"], _PAUSE, "pause")
     if not isinstance(pause["enabled"], bool):
         raise LiveConfigInvalid("live_config_pause_enabled_invalid")
-    for name in ("daily_loss_pct", "cumulative_drawdown_pct"):
-        _loss_line(pause[name], name)
-    if pause["enabled"]:
-        # Card #963 has not implemented runtime buy-pause enforcement yet; fail closed.
-        raise LiveConfigInvalid("live_config_pause_not_implemented")
-    return {key: (dict(config[key]) if isinstance(config[key], Mapping) else config[key]) for key in _TOP}
+    daily_loss = _loss_line(pause["daily_loss_pct"], "daily_loss_pct")
+    cumulative_dd = _loss_line(pause["cumulative_drawdown_pct"], "cumulative_drawdown_pct")
+    if pause["enabled"] and daily_loss is None and cumulative_dd is None:
+        raise LiveConfigInvalid("live_config_pause_thresholds_missing")
+    out = {key: (dict(config[key]) if isinstance(config[key], Mapping) else config[key]) for key in _TOP}
+    if "day_trade_eligible_account" in config:
+        if not isinstance(config["day_trade_eligible_account"], bool):
+            raise LiveConfigInvalid("live_config_day_trade_eligible_account_invalid")
+        out["day_trade_eligible_account"] = config["day_trade_eligible_account"]
+    return out
 
 
 def effective_freshness(config: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, int]:

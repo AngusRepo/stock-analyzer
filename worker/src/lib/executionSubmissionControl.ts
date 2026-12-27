@@ -23,6 +23,7 @@ export const RESUME_TIMEOUT_MS = 15_000
 export type ExecutionControlCommand =
   | { kind: 'state' }
   | { kind: 'trial-broker-check' }
+  | { kind: 'ledger_status' }
   | { kind: 'pause'; request_id: string; actor: string; reason: string }
   | {
     kind: 'resume'; request_id: string; actor: string; reason: string
@@ -37,7 +38,7 @@ const STATES = new Set(['live_submission_paused', 'live_submission_open'])
 const SHA256 = /^[0-9a-f]{64}$/
 
 function invalid(command: ExecutionControlCommand): boolean {
-  if (command.kind === 'state' || command.kind === 'trial-broker-check') return false
+  if (command.kind === 'state' || command.kind === 'trial-broker-check' || command.kind === 'ledger_status') return false
   const bounded = (value: string, limit: number) => !value.trim() || value.length > limit
   if (bounded(command.request_id, 128) || bounded(command.actor, 160) || bounded(command.reason, 500)) return true
   if (command.kind === 'resume') {
@@ -180,16 +181,18 @@ export async function executionSubmissionControl(
   }
 
   const { kind, ...body } = command
-  const isGet = kind === 'state' || kind === 'trial-broker-check'
+  const isGet = kind === 'state' || kind === 'trial-broker-check' || kind === 'ledger_status'
   const path = kind === 'state'
     ? 'submission-state'
     : kind === 'trial-broker-check'
       ? 'trial-broker-check'
-      : kind === 'pause'
-        ? 'return-to-paper'
-        : kind === 'resume-trial'
-          ? 'resume-trial'
-          : 'resume'
+      : kind === 'ledger_status'
+        ? 'live-ledger-status'
+        : kind === 'pause'
+          ? 'return-to-paper'
+          : kind === 'resume-trial'
+            ? 'resume-trial'
+            : 'resume'
   const timeoutMs = kind === 'trial-broker-check'
     ? BROKER_CHECK_TIMEOUT_MS
     : (kind === 'resume' || kind === 'resume-trial')
@@ -213,6 +216,10 @@ export async function executionSubmissionControl(
         reason: 'broker_holdings_unreadable',
         message: '券商讀不到：無法連線至券商或查詢逾時，請稍後重試。',
       }
+    }
+    if (kind === 'ledger_status') {
+      if (response.ok && payload && typeof payload.buy_paused === 'boolean') return payload
+      return { status: 'unknown', buy_paused: false, reason: 'live_ledger_status_unavailable' }
     }
     if (response.status === 409 || response.status === 422) {
       const detail = payload?.detail
@@ -245,6 +252,10 @@ export async function executionSubmissionControl(
   }
   return {
     status: 'unknown',
-    reason: kind === 'state' ? 'live_submission_state_unavailable' : `${kind}_unconfirmed_read_submission_state`,
+    reason: kind === 'state'
+      ? 'live_submission_state_unavailable'
+      : kind === 'ledger_status'
+        ? 'live_ledger_status_unavailable'
+        : `${kind}_unconfirmed_read_submission_state`,
   }
 }

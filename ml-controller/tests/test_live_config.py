@@ -27,6 +27,13 @@ def test_the_seed_is_valid_and_starts_in_paper_with_pause_lines_off():
     assert config["mode"] == "paper"
     assert config["capital_source"] == "broker_nav_authoritative_marks"
     assert config["pause"] == {"enabled": False, "daily_loss_pct": None, "cumulative_drawdown_pct": None}
+    assert config["day_trade_eligible_account"] is False
+    # Omitting optional day_trade_eligible_account stays valid (preserves exact keys) and defaults to False.
+    without_dt = {k: v for k, v in SEED.items() if k != "day_trade_eligible_account"}
+    validated_without_dt = lc.validate_live_config(without_dt)
+    assert validated_without_dt == without_dt
+    assert validated_without_dt.get("day_trade_eligible_account", False) is False
+    assert lc.validate_live_config({**SEED, "day_trade_eligible_account": True})["day_trade_eligible_account"] is True
 
 
 def _with(path, value):
@@ -67,22 +74,33 @@ def _with(path, value):
     (("freshness", "max_broker_truth_age_seconds"), 11, "live_config_freshness_max_broker_truth_age_seconds_out_of_bounds"),
     (("freshness", "max_broker_truth_age_seconds"), KeyError, "live_config_freshness_keys_invalid"),
     (("pause", "enabled"), "false", "live_config_pause_enabled_invalid"),
-    (("pause", "enabled"), True, "live_config_pause_not_implemented"),
+    (("pause", "enabled"), True, "live_config_pause_thresholds_missing"),
     (("pause", "daily_loss_pct"), 0.03, "live_config_pause_daily_loss_pct_invalid"),
     (("pause", "daily_loss_pct"), 0, "live_config_pause_daily_loss_pct_invalid"),
     (("pause", "cumulative_drawdown_pct"), -1, "live_config_pause_cumulative_drawdown_pct_invalid"),
     (("pause", "cumulative_drawdown_pct"), float("nan"), "live_config_pause_cumulative_drawdown_pct_invalid"),
+    (("day_trade_eligible_account",), "true", "live_config_day_trade_eligible_account_invalid"),
+    (("day_trade_eligible_account",), 1, "live_config_day_trade_eligible_account_invalid"),
+    (("day_trade_eligible_account",), None, "live_config_day_trade_eligible_account_invalid"),
 ])
 def test_every_malformed_field_is_rejected_without_defaults(path, value, reason):
     with pytest.raises(lc.LiveConfigInvalid, match=f"^{reason}$"):
         lc.validate_live_config(_with(path, value))
 
 
-def test_pause_enabled_is_unconditionally_rejected_until_card_963():
-    for daily, cumulative in ((None, None), (-0.03, None), (-0.01, -0.02)):
+def test_pause_enabled_requires_threshold_and_accepts_valid_lines_after_card_963():
+    # Card #963 W4 lifted live_config_pause_not_implemented; enabled=True requires at least one threshold.
+    empty = _with(("pause",), {"enabled": True, "daily_loss_pct": None, "cumulative_drawdown_pct": None})
+    with pytest.raises(lc.LiveConfigInvalid, match="^live_config_pause_thresholds_missing$"):
+        lc.validate_live_config(empty)
+    for daily, cumulative in ((-0.03, None), (None, -0.10), (-0.02, -0.08)):
         config = _with(("pause",), {"enabled": True, "daily_loss_pct": daily, "cumulative_drawdown_pct": cumulative})
-        with pytest.raises(lc.LiveConfigInvalid, match="^live_config_pause_not_implemented$"):
-            lc.validate_live_config(config)
+        validated = lc.validate_live_config(config)
+        assert validated["pause"] == {
+            "enabled": True,
+            "daily_loss_pct": daily,
+            "cumulative_drawdown_pct": cumulative,
+        }
     # Valid safety boundary values (1..10s, 09:00..13:30) pass when pause is off.
     at_bounds = _with(("freshness",), {"max_packet_age_seconds": 10, "max_broker_truth_age_seconds": 1})
     assert lc.validate_live_config(at_bounds)["freshness"] == {

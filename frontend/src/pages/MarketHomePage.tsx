@@ -18,6 +18,7 @@ import { DeferredRender } from '@/components/DeferredRender'
 import { GroupFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPanel'
 import { MarketRiskDetailBreakdown } from '@/components/MarketRiskDetailBreakdown'
 import { DataState } from '@/components/ui/data-state'
+import { EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS, type ExecutionSubmissionState } from '@/components/ExecutionPaperReturn'
 import { PriceChange, StatusBadge, StatusIcon } from '@/components/ui/status'
 import { marketApi, recommendationsApi } from '@/lib/api'
 import { TW_COLORS } from '@/lib/colorTokens'
@@ -1670,8 +1671,51 @@ function HomeSignInRow({ onLogin }: { onLogin: () => void }) {
   )
 }
 
+function HomeLiveDrawdownPauseBadge() {
+  const state = useQuery({
+    ...EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS,
+    queryFn: async () => {
+      const { apiGet } = await import('@/lib/apiClient')
+      return apiGet<ExecutionSubmissionState>('/admin/execution/submission-state')
+    },
+  })
+  if (state.isError) return null
+  const dp = state.data?.drawdown_pause
+  if (dp?.buy_paused === true) {
+    const reason = dp.reason ?? 'live_pause_buy_blocked'
+    return (
+      <StatusBadge
+        tone="fail"
+        title="實盤回撤／帳本檢查已暫停新買單；賣單與停損照常"
+      >
+        實盤停買中（{reason}）
+      </StatusBadge>
+    )
+  }
+  const liveActive = dp?.live_active === true
+    || (dp?.live_active !== false && (
+      state.data?.status === 'live_submission_open'
+      || state.data?.trial_authorization?.trial_enabled === true
+    ))
+  const unreadable = dp?.status === 'unavailable'
+    || dp?.status === 'unreadable'
+    || dp?.status === 'unknown'
+    || (Boolean(dp?.reason) && dp?.enabled === false)
+  if (liveActive && unreadable) {
+    return (
+      <StatusBadge
+        tone="warn"
+        title={`無法讀取實盤回撤停買設定（${dp?.reason ?? 'live_ledger_status_unavailable'}）`}
+      >
+        實盤停買狀態：讀不到
+      </StatusBadge>
+    )
+  }
+  return null
+}
+
 export default function MarketHomePage() {
-  const { isAuthenticated, loading: authLoading, login } = useAuth()
+  const { isAuthenticated, loading: authLoading, login, user } = useAuth()
   useQuery({
     queryKey: recommendationDailyKey(),
     queryFn: () => recommendationsApi.daily(undefined, { view: 'card' }),
@@ -1692,7 +1736,10 @@ export default function MarketHomePage() {
       {/* No extra min-h-screen here: AppShell's main already fills the viewport, a second one only adds dead scroll. */}
       <div className="overflow-x-clip text-slate-100">
         <main className="w-full max-w-none space-y-4 px-4 py-4 md:px-8 2xl:px-10">
-          <h1 className="text-lg font-bold text-slate-100" title="資料來源：FinLab、證交所、櫃買中心、期交所">市場總覽</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-lg font-bold text-slate-100" title="資料來源：FinLab、證交所、櫃買中心、期交所">市場總覽</h1>
+            {user?.role === 'admin' && <HomeLiveDrawdownPauseBadge />}
+          </div>
 
           <MarketOverviewBlock />
           {!isAuthenticated ? (

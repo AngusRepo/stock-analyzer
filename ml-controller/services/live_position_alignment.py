@@ -610,8 +610,15 @@ def _find_alignment_by_evidence(
     query_fn: QueryFn,
     evidence_sha256: str,
     *,
+    symbols: Iterable[str] | None = None,
     timeout: float = 5.0,
 ) -> tuple[str, dict[str, Any]] | None:
+    """Find the alignment saved for this evidence.
+
+    One broker statement may cover several stocks, so a record that only adjusted other
+    symbols (or no shares at all) is a different alignment, not a replay or conflict.
+    """
+    wanted = {str(s).strip() for s in (symbols or ()) if str(s).strip()}
     rows = query_fn(
         """SELECT event_id, payload_json
            FROM broker_execution_events
@@ -627,8 +634,71 @@ def _find_alignment_by_evidence(
         except (TypeError, ValueError):
             continue
         if isinstance(saved, Mapping) and str(saved.get("evidence_sha256") or "").strip().lower() == evidence_sha256:
+            touched = {
+                str(adj.get("symbol") or "").strip()
+                for adj in saved.get("adjustments") or []
+                if isinstance(adj, Mapping)
+            }
+            if wanted and not (wanted & touched):
+                continue
             return str(row.get("event_id") or ""), dict(saved)
     return None
+
+
+def find_latest_superseding_alignment_id(
+    query_fn: QueryFn,
+    target_alignment_id: str,
+    *,
+    exclude_alignment_id: str | None = None,
+    timeout: float = 5.0,
+) -> str | None:
+    """Return the latest active alignment_id when target_alignment_id has already been superseded.
+
+    Walks the full superseding chain (e.g. A1 -> A2 -> A3) so callers always receive the true
+    current tip alignment_id to target. Ignores exclude_alignment_id so idempotent reruns are
+    never misclassified as conflicting supersessions.
+    """
+    clean_target = str(target_alignment_id or "").strip()
+    if not clean_target:
+        return None
+    clean_exclude = str(exclude_alignment_id or "").strip() or None
+    rows = query_fn(
+        """SELECT payload_json
+           FROM broker_execution_events
+           WHERE broker_order_id IS NULL AND leg_id IS NULL
+             AND event_type = ? AND source = ? AND event_status = ?
+           ORDER BY event_time ASC, received_at ASC, event_id ASC""",
+        [ALIGNMENT_EVENT_TYPE, ALIGNMENT_EVENT_SOURCE, ALIGNMENT_EVENT_STATUS],
+        timeout,
+    )
+    children: dict[str, list[str]] = {}
+    for row in rows:
+        try:
+            saved = json.loads(str(row.get("payload_json") or "{}"))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(saved, Mapping):
+            continue
+        sup_target = str(saved.get("supersedes_alignment_id") or "").strip()
+        saved_id = str(saved.get("alignment_id") or "").strip()
+        if not sup_target or not saved_id:
+            continue
+        if clean_exclude and saved_id == clean_exclude:
+            continue
+        children.setdefault(sup_target, []).append(saved_id)
+
+    if clean_target not in children:
+        return None
+
+    current_id = children[clean_target][-1]
+    visited = {clean_target, current_id}
+    while current_id in children:
+        next_ids = [cid for cid in children[current_id] if cid not in visited]
+        if not next_ids:
+            break
+        current_id = next_ids[-1]
+        visited.add(current_id)
+    return current_id
 
 
 def align_ledger_with_broker(
@@ -646,8 +716,11 @@ def align_ledger_with_broker(
     alignment_kind: str | None = None,
     net_proceeds_twd: float | int | None = None,
     business_date: str | None = None,
+    account_scope: str | None = None,
+    enforce_unclosed_snapshot: bool = False,
     expected_deltas: Mapping[str, int] | None = None,
     resolve_prior_day_legs: bool = True,
+    supersedes_alignment_id: str | None = None,
     today: str | None = None,
     now: datetime | None = None,
     timeout: float = 5.0,
@@ -697,6 +770,14 @@ def align_ledger_with_broker(
         if len(clean_bdate) != 10 or clean_bdate[4] != "-" or clean_bdate[7] != "-":
             raise ValueError("alignment_business_date_invalid")
 
+    clean_scope: str | None = None
+    if account_scope is not None:
+        clean_scope = str(account_scope).strip()
+        if not clean_scope.startswith("live:sinopac:"):
+            raise ValueError("live_ledger_scope_invalid")
+    if enforce_unclosed_snapshot and (not clean_scope or not clean_bdate):
+        raise ValueError("alignment_closed_snapshot_guard_requires_scope_and_date")
+
     current = (now or _utc_now()).astimezone(timezone.utc)
     aligned_at = current.isoformat()
     alignment_id = str(request_id or "").strip() or (
@@ -708,12 +789,38 @@ def align_ledger_with_broker(
     broker_map = normalize_broker_holdings(broker_holdings)
     event_id = _alignment_event_id(alignment_id)
 
+    # Append-only correction of a mistyped net_proceeds_twd: the new record replaces the old amount
+    # in cash reconciliation; shares were already aligned, so it must carry zero share changes.
+    clean_supersedes = str(supersedes_alignment_id or "").strip() or None
+    if clean_supersedes is not None:
+        if clean_kind not in {"manual_sell", "capital_reduction"} or parsed_proceeds is None:
+            raise ValueError("alignment_supersedes_requires_proceeds")
+        if clean_supersedes == alignment_id:
+            raise ValueError("alignment_supersedes_self")
+        target_rows = query_fn(
+            "SELECT payload_json FROM broker_execution_events WHERE event_id = ? LIMIT 1",
+            [_alignment_event_id(clean_supersedes)],
+            timeout,
+        )
+        try:
+            target = json.loads(str(target_rows[0].get("payload_json") or "{}")) if target_rows else {}
+        except (TypeError, ValueError):
+            target = {}
+        if (
+            target.get("alignment_kind") != clean_kind
+            or target.get("account_scope") != clean_scope
+            or target.get("business_date") != clean_bdate
+        ):
+            raise ValueError("alignment_supersedes_target_invalid")
+
     def _matches_saved(saved: Mapping[str, Any]) -> bool:
         if saved.get("broker_holdings") != broker_map or saved.get("actor") != clean_actor:
             return False
         if clean_kind is not None and saved.get("alignment_kind") != clean_kind:
             return False
         if parsed_proceeds is not None and saved.get("net_proceeds_twd") != parsed_proceeds:
+            return False
+        if clean_supersedes is not None and saved.get("supersedes_alignment_id") != clean_supersedes:
             return False
         return True
 
@@ -758,9 +865,31 @@ def align_ledger_with_broker(
             "after": after,
         }
 
+    # Pre-merge guard: reject superseding a record that has already been superseded by another
+    # alignment (otherwise two active corrections would both sum in cash reconciliation).
+    # Checked AFTER request_id idempotency so rerunning an existing correction still replays cleanly.
+    if clean_supersedes is not None:
+        latest_active = find_latest_superseding_alignment_id(
+            query_fn,
+            clean_supersedes,
+            exclude_alignment_id=alignment_id,
+            timeout=timeout,
+        )
+        if latest_active is not None:
+            raise ValueError(
+                f"alignment_supersedes_target_already_superseded:latest={latest_active}"
+            )
+
     # SA 12/26 idempotency by evidence_sha256: re-applying the same evidence writes only once.
     if clean_evidence is not None:
-        ev_match = _find_alignment_by_evidence(query_fn, clean_evidence, timeout=timeout)
+        # A correction normally cites the same broker statement; request_id already makes it idempotent.
+        ev_match = (
+            None
+            if clean_supersedes is not None
+            else _find_alignment_by_evidence(
+                query_fn, clean_evidence, symbols=(expected_deltas or {}).keys(), timeout=timeout
+            )
+        )
         if ev_match is not None:
             saved_event_id, saved = ev_match
             if not _matches_saved(saved):
@@ -864,6 +993,19 @@ def align_ledger_with_broker(
                 "after": before,
             }
 
+    if clean_supersedes is not None and before["mismatches"]:
+        raise ValueError("alignment_supersedes_requires_zero_share_diff")
+
+    if enforce_unclosed_snapshot and clean_scope and clean_bdate:
+        closed_pre = query_fn(
+            "SELECT business_date FROM live_daily_snapshots_v1 "
+            "WHERE account_scope = ? AND business_date >= ? ORDER BY business_date DESC LIMIT 1",
+            [clean_scope, clean_bdate],
+            timeout,
+        )
+        if closed_pre:
+            raise ValueError("live_position_alignment_date_already_closed")
+
     # CR r4 F3(4): resolve prior-day unclosed legs (expired ROD orders from earlier trading days)
     # by transitioning them to terminal state with explicit audit trail.
     resolved_prior_day_legs: list[dict[str, Any]] = []
@@ -942,6 +1084,10 @@ def align_ledger_with_broker(
         evidence_material["net_proceeds_twd"] = parsed_proceeds
     if clean_bdate is not None:
         evidence_material["business_date"] = clean_bdate
+    if clean_scope is not None:
+        evidence_material["account_scope"] = clean_scope
+    if clean_supersedes is not None:
+        evidence_material["supersedes_alignment_id"] = clean_supersedes
     if resolved_prior_day_legs:
         evidence_material["resolved_prior_day_legs"] = resolved_prior_day_legs
     if resolved_overfilled_legs:
@@ -955,23 +1101,82 @@ def align_ledger_with_broker(
         "aligned_at": aligned_at,
     }
 
-    execute_fn(
-        """INSERT INTO broker_execution_events
-           (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
-            event_status, event_time, exchange_sequence, payload_json, source)
-           VALUES (?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(event_id) DO NOTHING""",
-        [
-            event_id,
-            ALIGNMENT_EVENT_TYPE,
-            ALIGNMENT_EVENT_STATUS,
-            aligned_at,
-            alignment_id,
-            canonical_json(record),
-            ALIGNMENT_EVENT_SOURCE,
-        ],
-        timeout,
-    )
+    if enforce_unclosed_snapshot and clean_scope and clean_bdate:
+        # D1 has no lock: two corrections of the same record may both pass the read above, so the
+        # INSERT itself refuses the second one. Empty marker (not a correction) matches nothing.
+        supersedes_marker = (
+            f'"supersedes_alignment_id":{canonical_json(clean_supersedes)}' if clean_supersedes else ""
+        )
+        execute_fn(
+            """INSERT INTO broker_execution_events
+               (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
+                event_status, event_time, exchange_sequence, payload_json, source)
+               SELECT ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope = ? AND business_date >= ?
+               ) AND NOT EXISTS (
+                 SELECT 1 FROM broker_execution_events
+                 WHERE broker_order_id IS NULL AND leg_id IS NULL
+                   AND event_type = ? AND source = ? AND event_status = ?
+                   AND REPLACE(payload_json, ?, '') <> payload_json
+               )
+               ON CONFLICT(event_id) DO NOTHING""",
+            [
+                event_id,
+                ALIGNMENT_EVENT_TYPE,
+                ALIGNMENT_EVENT_STATUS,
+                aligned_at,
+                alignment_id,
+                canonical_json(record),
+                ALIGNMENT_EVENT_SOURCE,
+                clean_scope,
+                clean_bdate,
+                ALIGNMENT_EVENT_TYPE,
+                ALIGNMENT_EVENT_SOURCE,
+                ALIGNMENT_EVENT_STATUS,
+                supersedes_marker,
+            ],
+            timeout,
+        )
+        persisted = query_fn(
+            "SELECT event_id FROM broker_execution_events WHERE event_id = ? LIMIT 1",
+            [event_id],
+            timeout,
+        )
+        if not persisted:
+            closed_rows = query_fn(
+                "SELECT business_date FROM live_daily_snapshots_v1 "
+                "WHERE account_scope = ? ORDER BY business_date DESC LIMIT 1",
+                [clean_scope],
+                timeout,
+            )
+            if closed_rows and str(closed_rows[0].get("business_date") or "") >= clean_bdate:
+                raise ValueError("live_position_alignment_date_already_closed")
+            latest_active = (
+                find_latest_superseding_alignment_id(query_fn, clean_supersedes, timeout=timeout)
+                if clean_supersedes else None
+            )
+            if latest_active is not None:
+                raise ValueError(f"alignment_supersedes_target_already_superseded:latest={latest_active}")
+            raise RuntimeError("live_position_alignment_not_persisted")
+    else:
+        execute_fn(
+            """INSERT INTO broker_execution_events
+               (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type,
+                event_status, event_time, exchange_sequence, payload_json, source)
+               VALUES (?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(event_id) DO NOTHING""",
+            [
+                event_id,
+                ALIGNMENT_EVENT_TYPE,
+                ALIGNMENT_EVENT_STATUS,
+                aligned_at,
+                alignment_id,
+                canonical_json(record),
+                ALIGNMENT_EVENT_SOURCE,
+            ],
+            timeout,
+        )
 
     after = check_broker_ledger_alignment(
         query_fn, broker_map, broker_open_orders=broker_open_orders, today=today, now=current, timeout=timeout

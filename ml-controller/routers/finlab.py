@@ -4,6 +4,7 @@ import json
 import os
 import asyncio
 import re
+import time
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -233,6 +234,13 @@ class FinLabLiveTrialResumeRequest(FinLabPaperReturnRequest):
     model_config = ConfigDict(extra="forbid")
     use_deployed_authorization: bool = True
     confirmation_code: str = Field(min_length=1, max_length=128)
+
+
+class FinLabLiveDailySnapshotRequest(BaseModel):
+    business_date: str | None = Field(default=None, max_length=10)
+    force_alert: bool = False
+
+
 class FinLabLiveSubmitRequest(BaseModel):
     packet: dict[str, Any] = Field(default_factory=dict)
     # Retained only so legacy callers receive an explicit fail-closed response.
@@ -1344,21 +1352,77 @@ def trial_preflight_status_live(*, env: Mapping[str, str] | None = None) -> dict
 
 @router.get("/execution/submission-state")
 def submission_state_route() -> dict:
+    started = time.monotonic()
     control = D1SubmissionControl()
     combined_fn = getattr(control, "state_with_trial_ui_status", None)
     if callable(combined_fn):
-        return combined_fn(
+        state = dict(
+            combined_fn(
+                timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+                max_attempts=UI_STATUS_MAX_ATTEMPTS,
+            )
+        )
+    else:
+        base = control.state(
             timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
             max_attempts=UI_STATUS_MAX_ATTEMPTS,
         )
-    base = control.state(
-        timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
-        max_attempts=UI_STATUS_MAX_ATTEMPTS,
+        ui_status_fn = getattr(control, "trial_authorization_ui_status", None)
+        state = {**base, "trial_authorization": ui_status_fn()} if callable(ui_status_fn) else dict(base)
+    # CR r2 R4 + SA #2: Total route budget <= 4.0s (ledger status capped at <= 1.0s fast-fail).
+    # Primary submission-control state is ALWAYS returned intact even if ledger status times out.
+    remaining_budget = min(1.0, max(0.0, 3.8 - (time.monotonic() - started)))
+    if remaining_budget < 0.05:
+        state["drawdown_pause"] = {
+            "status": "unavailable",
+            "enabled": False,
+            "buy_paused": False,
+            "reason": "live_ledger_status_budget_exhausted",
+            "latest_business_date": None,
+            "expected_previous_trading_date": None,
+            "daily_return": None,
+            "drawdown": None,
+            "live_active": None,
+        }
+        return state
+    try:
+        from services.live_ledger_runner import get_live_ledger_status
+
+        state["drawdown_pause"] = get_live_ledger_status(total_timeout_seconds=remaining_budget)
+    except Exception:
+        state["drawdown_pause"] = {
+            "status": "unavailable",
+            "enabled": False,
+            "buy_paused": False,
+            "reason": "live_ledger_status_unavailable",
+            "latest_business_date": None,
+            "expected_previous_trading_date": None,
+            "daily_return": None,
+            "drawdown": None,
+            "live_active": None,
+        }
+    return state
+
+
+@router.get("/execution/live-ledger-status")
+def live_ledger_status_route() -> dict:
+    """Card #963 W4: read-only live ledger & drawdown buy-pause status."""
+    from services.live_ledger_runner import get_live_ledger_status
+
+    return get_live_ledger_status()
+
+
+@router.post("/execution/live-daily-snapshot")
+async def run_live_daily_snapshot_route(req: FinLabLiveDailySnapshotRequest | None = None) -> dict:
+    """Card #963 W1/W3: daily post-close Live NAV snapshot with cash reconciliation."""
+    from services.live_ledger_runner import run_live_daily_snapshot
+
+    payload = req or FinLabLiveDailySnapshotRequest()
+    return await run_in_threadpool(
+        run_live_daily_snapshot,
+        business_date=payload.business_date,
+        force_alert=payload.force_alert,
     )
-    ui_status_fn = getattr(control, "trial_authorization_ui_status", None)
-    if callable(ui_status_fn):
-        return {**base, "trial_authorization": ui_status_fn()}
-    return base
 
 
 @router.get("/execution/live-intents/{idempotency_key}")

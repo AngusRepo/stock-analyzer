@@ -268,7 +268,9 @@ PY
       # Card #984: PG rules lint two-tree multiset diff gate (only runs full two-tree scan when SQL-relevant files change;
       # always validates exemption registry fail-closed; installs worker/node_modules for tsx-backed catalogs fail-closed).
       if [ -f tools/cloudsql/pg_rules_lint.py ]; then
-        if "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --ci-base-ref "$merge_base" --has-sql-changes; then
+        lint_rc=0
+        "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --ci-base-ref "$merge_base" --has-sql-changes || lint_rc=$?
+        if [ "$lint_rc" -eq 0 ]; then
           if [ -f worker/package-lock.json ] && [ ! -x worker/node_modules/.bin/tsx ]; then
             (cd worker && npm ci --no-audit --no-fund) || { fail "hygiene: worker npm ci for pg rules lint"; exit 0; }
           fi
@@ -291,9 +293,11 @@ PY
               fail "hygiene: pg rules lint failed"
             fi
           }
-        else
+        elif [ "$lint_rc" -eq 3 ]; then
           "$hygiene_py" tools/cloudsql/pg_rules_lint.py --repo-root "$PWD" --validate-exemptions-only \
             || fail "hygiene: pg rules lint invalid exemption registry"
+        else
+          fail "hygiene: pg rules lint could not list changed files"
         fi
       fi
     elif [ -f tools/cloudsql/pg_rules_lint.py ]; then

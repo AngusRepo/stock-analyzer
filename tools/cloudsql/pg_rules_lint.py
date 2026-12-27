@@ -2142,7 +2142,8 @@ def _analyze_select_block_pg006(
         g_items = _split_top_level_csv(group_by_part)
         g_cols: list[str] = []
         for gi in g_items:
-            refs = [r for r in _extract_col_refs_from_expr(gi) if "." not in r]
+            # sorted(): set order changes with PYTHONHASHSEED, so base and head could disagree on the same SQL
+            refs = sorted(r for r in _extract_col_refs_from_expr(gi) if "." not in r)
             if refs:
                 g_cols.append(refs[0])
         if g_cols:
@@ -2201,7 +2202,7 @@ def _analyze_select_block_pg006(
             do_items = _split_top_level_csv(select_part[do_open + 1 : do_close])
             do_cols = tuple(
                 dict.fromkeys(
-                    r for di in do_items for r in _extract_col_refs_from_expr(di) if "." not in r
+                    r for di in do_items for r in sorted(_extract_col_refs_from_expr(di)) if "." not in r
                 )
             )
             if do_cols:
@@ -2536,7 +2537,7 @@ def lint_write_locks_symmetry(
             real_sql = file_sql_maps_cache.get(rel_file, {}).get(sk, "")
             # Narrow to directly WRITTEN target table(s) when a matching sql_write_locks snippet
             # explicitly names `INSERT INTO <t>` / `UPDATE <t>` / `DELETE FROM <t>` (so a read-only
-            # `SELECT ... FROM predictions` inside `INSERT INTO prediction_cold_stats_v1` does not
+            # `SELECT ... FROM predictions` inside a `prediction_cold_stats_v1` insert does not
             # impose its lock onto unrelated `predictions` writers!).
             target_tbls = st_tables
             if snippets and len(st_tables) >= 2:
@@ -2907,28 +2908,15 @@ def lint_d1_main_drift(
             continue
 
         # Check whether `main_ref` itself moved ahead of `merge-base(main_ref, HEAD)` on this file.
-        # If `mb_sha == main_sha` (branch is already rebased onto `main_ref`), or `main_ref`'s D1 SQL
-        # on this file is identical to `mb_sha`, check only whether HEAD mutated an existing main D1 SQL
-        # (i.e. `base_set - head_set` is non-empty!). If `base_set ⊆ head_set` (no main D1 SQL was
-        # removed/changed), there is ZERO drift!
+        # Only a change made on `main_ref` after the fork is drift. A D1 SQL that this branch itself
+        # changes (together with its PG pair) is a normal edit and must pass.
         mb_cached = mb_cache.get(spec.file) if mb_sha else None
         if mb_sha and main_sha and mb_sha == main_sha:
-            # Branch is up to date with main_ref; only flag if main's D1 SQL was modified/deleted on HEAD
-            removed_from_main = {
-                s for s in (base_set - head_set)
-                if not _d1_matches_file_literals(s, head_set, head_full)
-            }
-            if not removed_from_main:
-                continue
+            continue
         elif mb_cached is not None:
             mb_set, _mb_full = mb_cached
             # D1 literals that `main_ref` removed or modified since `merge-base`!
-            main_changed_away = mb_set - base_set
-            head_removed_main = {
-                s for s in (base_set - head_set)
-                if not _d1_matches_file_literals(s, head_set, head_full)
-            }
-            if not main_changed_away and not head_removed_main:
+            if not (mb_set - base_set):
                 continue
 
         drifted_from_main = head_set - base_set
@@ -3754,6 +3742,11 @@ def _finding_multiset_key(f: dict[str, Any]) -> tuple[str, str, str, str, str]:
     )
 
 
+def _finding_rename_key(f: dict[str, Any]) -> tuple[Any, ...]:
+    """Same SQL after its function was renamed or its file moved (statement_key, file and message change)."""
+    return (f.get("rule"), tuple(f.get("tables") or ()), f.get("column"), f.get("sql_preview"))
+
+
 def _finding_dict_stable_id(f: dict[str, Any]) -> str:
     key_part = f.get("statement_key") or f"{f.get('function')}:{f.get('column') or '-'}"
     return f"pg-rules-lint:{f.get('rule')}:{f.get('file')}:{key_part}"
@@ -3794,6 +3787,7 @@ def run_ci_diff_gate(
             "sql_changed_files": 0,
             "prod_changed_files": len(prod_changed),
             "skipped_non_sql": True,
+            "bootstrap": False,
             "base_findings_count": 0,
             "head_findings_count": 0,
             "new_blocking_count": 0,
@@ -3820,6 +3814,9 @@ def run_ci_diff_gate(
                 f"Failed to create temporary git worktree at {base_ref!r}: {wt_add.stderr.strip()}"
             )
         wt_created = True
+        # First introduction: a base without this tool never enforced these rules (release train carrying the
+        # tool together with the Cloud SQL PRs). List those findings, do not block; exemption errors still block.
+        bootstrap = not (base_wt / "tools" / "cloudsql" / "pg_rules_lint.py").is_file()
 
         # Symlink worker/node_modules into base worktree so tsx-backed catalogs work identically on base
         head_worker_nm = repo_root / "worker" / "node_modules"
@@ -3870,9 +3867,10 @@ def run_ci_diff_gate(
             base_cmd.extend(["--check-main-drift", "--main-ref", main_ref])
             head_cmd.extend(["--check-main-drift", "--main-ref", main_ref])
 
-        # Run base and head full scans in parallel subprocesses
-        base_proc = subprocess.Popen(base_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        head_proc = subprocess.Popen(head_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # Run base and head full scans in parallel subprocesses (same hash seed: findings must not depend on set order)
+        scan_env = {**os.environ, "PYTHONHASHSEED": "0"}
+        base_proc = subprocess.Popen(base_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=scan_env)
+        head_proc = subprocess.Popen(head_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=scan_env)
         base_out, base_err = base_proc.communicate()
         head_out, head_err = head_proc.communicate()
 
@@ -3907,13 +3905,31 @@ def run_ci_diff_gate(
                 remaining_base[k] -= 1
                 pre_existing.append(f)
                 continue
-            is_blocking = (f.get("severity") == "error") or (
-                f.get("rule") in ("PG010", "EXEMPT_UNUSED", "EXEMPT_BROAD")
+            is_exempt_error = f.get("rule") in ("EXEMPT_UNUSED", "EXEMPT_BROAD")
+            is_blocking = is_exempt_error or (
+                not bootstrap and (f.get("severity") == "error" or f.get("rule") == "PG010")
             )
             if is_blocking:
                 new_blocking.append(f)
             else:
                 pre_existing.append(f)
+
+        # Rename / move: the base finding disappeared and the same SQL has it now under another name -> not new.
+        gone: Counter[tuple[Any, ...]] = Counter()
+        for b in base_findings:
+            k = _finding_multiset_key(b)
+            if remaining_base[k] > 0:
+                remaining_base[k] -= 1
+                gone[_finding_rename_key(b)] += 1
+        still_new: list[dict[str, Any]] = []
+        for f in new_blocking:
+            rk = _finding_rename_key(f)
+            if gone[rk] > 0:
+                gone[rk] -= 1
+                pre_existing.append(f)
+            else:
+                still_new.append(f)
+        new_blocking = still_new
 
         return {
             "schema_version": "stockvision-pg-rules-ci-diff-v2",
@@ -3922,6 +3938,7 @@ def run_ci_diff_gate(
             "sql_changed_files": len(sql_changed),
             "prod_changed_files": len(prod_changed),
             "skipped_non_sql": False,
+            "bootstrap": bootstrap,
             "base_findings_count": len(base_findings),
             "head_findings_count": len(head_findings),
             "new_blocking_count": len(new_blocking),
@@ -3999,7 +4016,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-main-drift", action="store_true", help="Run PG011 D1 SQL drift check vs --main-ref.")
     parser.add_argument("--main-ref", default="origin/main", help="Git ref for PG011 D1 drift comparison.")
     parser.add_argument("--ci-base-ref", default=None, help="CI diff-only mode: block only NEW violations vs this git ref; list existing.")
-    parser.add_argument("--has-sql-changes", action="store_true", help="With --ci-base-ref: exit 0 iff diff touches >= 1 SQL-relevant file, else exit 1.")
+    parser.add_argument("--has-sql-changes", action="store_true", help="With --ci-base-ref: exit 0 if the diff touches >= 1 SQL-relevant file, 3 if none (any other code = error).")
     parser.add_argument("--validate-exemptions-only", action="store_true", help="Validate exemption registry fail-closed and exit.")
     parser.add_argument("--check-unused-exemptions", action="store_true", help="Fail if any exemption in active scope is unused/stale.")
     parser.add_argument("--allow-unused-exemptions", action="store_true", help="Do not fail on unused exemptions.")
@@ -4016,7 +4033,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         changed = _git_changed_files(repo_root, args.ci_base_ref, include_deleted=True)
         sql_changed = [rel for rel in changed if _is_sql_relevant_path(rel)]
-        return 0 if sql_changed else 1
+        return 0 if sql_changed else 3
 
     exempt_path = args.exempt_file if args.exempt_file is not None else (repo_root / "tools" / "cloudsql" / "pg_rules_exempt.json")
     try:
@@ -4047,6 +4064,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"pg_rules_lint CI diff: base={args.ci_base_ref} changed={ci_report['changed_files']} "
                 f"sql_changed={ci_report['sql_changed_files']} skipped_non_sql={ci_report['skipped_non_sql']} "
+                f"bootstrap={ci_report['bootstrap']} "
                 f"base_findings={ci_report['base_findings_count']} head_findings={ci_report['head_findings_count']} "
                 f"new_blocking={ci_report['new_blocking_count']} pre_existing_watchlist={ci_report['pre_existing_watchlist_count']}",
                 file=sys.stderr,

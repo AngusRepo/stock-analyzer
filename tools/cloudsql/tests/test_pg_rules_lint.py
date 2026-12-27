@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -112,6 +113,7 @@ def _init_mini_repo(
     write_locks: list[dict] | None = None,
     exemptions: list[dict] | None = None,
     with_git: bool = False,
+    base_has_tool: bool = True,
 ) -> Path:
     (root / "worker" / "domain-schemas").mkdir(parents=True, exist_ok=True)
     for dom in ("core", "execution", "learning", "market", "ops", "paper", "research"):
@@ -165,6 +167,8 @@ def _init_mini_repo(
     (root / "scripts" / "cloudsql" / "sql_write_locks.json").write_text(
         json.dumps(locks_doc, indent=2), encoding="utf-8"
     )
+    if base_has_tool:
+        (root / "tools" / "cloudsql" / "pg_rules_lint.py").write_text("# marker: base already enforces the lint\n", encoding="utf-8")
     exempt_doc = {
         "schema_version": lint.EXEMPT_SCHEMA_VERSION,
         "exemptions": exemptions or [],
@@ -970,6 +974,7 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
             rc_doc, data_doc, _ = _run_main_json(["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"])
             self.assertEqual(rc_doc, 0, data_doc)
             self.assertTrue(data_doc["skipped_non_sql"])
+            self.assertEqual(lint.main(["--repo-root", str(root), "--ci-base-ref", base_sha, "--has-sql-changes"]), 3)
             self.assertEqual(data_doc["new_blocking_count"], 0)
             subprocess.run(["git", "-C", str(root), "reset", "--hard", base_sha], check=True, capture_output=True)
 
@@ -1156,6 +1161,136 @@ class TestPgRulesLintAllRulesEndToEnd(unittest.TestCase):
         self.assertEqual(lint.check_pg006_order_by(agg_ok_2, uk), [])
         agg_ok_distinct = "SELECT string_agg(DISTINCT symbol, ',' ORDER BY symbol ASC) FROM learning.predictions"
         self.assertEqual(lint.check_pg006_order_by(agg_ok_distinct, uk), [])
+
+    def test_12_findings_do_not_depend_on_hash_seed(self) -> None:
+        """Same SQL must give the same message in every process: base and head are scanned by separate processes."""
+        sql = (
+            "SELECT strategy_id, COALESCE(NULLIF(TRIM(unavailable_reason), ''), evaluability_status) AS reason, "
+            "COUNT(*)::bigint AS n FROM learning.strategy_decision_log WHERE date = $1 "
+            "GROUP BY strategy_id, COALESCE(NULLIF(TRIM(unavailable_reason), ''), evaluability_status) "
+            "ORDER BY strategy_id ASC, n DESC, reason ASC"
+        )
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import pg_rules_lint as p; "
+            "print(p.check_pg006_order_by(sys.argv[2], {'strategy_decision_log': [('id',)]}))"
+        )
+        outs = {
+            subprocess.check_output(
+                [sys.executable, "-c", code, str(REPO_ROOT / "tools" / "cloudsql"), sql],
+                text=True,
+                env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            )
+            for seed in range(8)
+        }
+        self.assertEqual(len(outs), 1, outs)
+
+    def test_13_first_introduction_lists_but_does_not_block(self) -> None:
+        """Base without the tool (release train carrying lint + Cloud SQL PRs): list findings, still block bad exemptions."""
+        bad = "export const BAD_PG = `SELECT json_extract(forecast_data, '$.a') FROM learning.predictions WHERE id = $1`;\n"
+        for base_has_tool, want_rc in ((False, 0), (True, 1)):
+            with self.subTest(base_has_tool=base_has_tool), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _init_mini_repo(root, with_git=True, base_has_tool=base_has_tool)
+                base_sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+                (root / "worker/src/lib/new_bad.ts").write_text(bad, encoding="utf-8")
+                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "new bad"], check=True)
+                args = ["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"]
+                rc, data, _ = _run_main_json(args)
+                self.assertEqual(rc, want_rc, data)
+                self.assertEqual(data["bootstrap"], not base_has_tool)
+                self.assertIn("PG002", {f["rule"] for f in data["pre_existing_watchlist"] + data["new_blocking"]})
+                if not base_has_tool:
+                    (root / "tools/cloudsql/pg_rules_exempt.json").write_text(
+                        json.dumps(
+                            {
+                                "schema_version": lint.EXEMPT_SCHEMA_VERSION,
+                                "exemptions": [
+                                    {
+                                        "rule": "PG006",
+                                        "statement_key": "learning:read:deadbeefdeadbeef",
+                                        "reason": "Stale exemption that never matches any active SQL finding.",
+                                    }
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    rc2, data2, _ = _run_main_json(args)
+                    self.assertEqual(rc2, 1, data2)
+                    self.assertEqual({f["rule"] for f in data2["new_blocking"]}, {"EXEMPT_UNUSED"})
+
+    def test_14_function_rename_keeps_old_debt_old(self) -> None:
+        """Renaming a function changes statement_key and message; its old PG009 debt must not come back as new."""
+        def stmts(fn: str, key: str) -> list[dict]:
+            common = {"file": "worker/src/lib/legacy.ts", "direction": "write", "verb": "INSERT", "tables": ["risk_audit_log"], "dynamic": False}
+            return [
+                {**common, "statement_key": "execution:write:0000000000000821", "function": "audit_backfill",
+                 "lock": "pg_advisory_xact_lock(hashtextextended('execution:audit_lock:' || $1::text, 0))"},
+                {**common, "statement_key": key, "function": fn, "lock": "single_row"},
+            ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_mini_repo(
+                root,
+                ts_files={"worker/src/lib/legacy.ts": "export const X = 1;\n"},
+                inventory_statements=stmts("audit_live", "execution:write:0000000000000822"),
+                write_locks=[{"file": "worker/src/lib/legacy.ts", "sql_contains": "INSERT INTO risk_audit_log (a) VALUES (?)", "lock": "single_row"}],
+                with_git=True,
+            )
+            base_sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+            inv_path = root / "scripts/cloudsql/all_sql_inventory.json"
+            doc = json.loads(inv_path.read_text(encoding="utf-8"))
+            doc["statements"] = stmts("audit_live_renamed", "execution:write:0000000000000899")
+            inv_path.write_text(json.dumps(doc), encoding="utf-8")
+            args = ["--repo-root", str(root), "--ci-base-ref", base_sha, "--json"]
+            rc, data, _ = _run_main_json(args)
+            self.assertEqual((rc, data["new_blocking"]), (0, []))
+            self.assertIn("PG009", {f["rule"] for f in data["pre_existing_watchlist"]})
+            # A second unlocked writer with the same SQL is still new.
+            doc["statements"].append({**doc["statements"][1], "statement_key": "execution:write:0000000000000898"})
+            inv_path.write_text(json.dumps(doc), encoding="utf-8")
+            rc2, data2, _ = _run_main_json(args)
+            self.assertEqual((rc2, data2["new_blocking_count"]), (1, 1), data2["new_blocking"])
+
+    def test_15_pg011_allows_branch_that_edits_d1_and_pg_together(self) -> None:
+        """A branch on top of main that edits a D1 SQL and its PG pair is not main drift."""
+        for main_moves_elsewhere in (False, True):
+            with self.subTest(main_moves_elsewhere=main_moves_elsewhere), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ts = "export async function f(db: any) {{\n  return db.prepare(`SELECT id FROM predictions WHERE {0} ORDER BY id`).all()\n}}\n"
+                entry = {
+                    "statement_key": "learning:read:0000000000000015",
+                    "file": "worker/src/lib/p15.ts",
+                    "function": "f",
+                    "domain": "learning",
+                    "direction": "read",
+                    "d1_sql": "SELECT id FROM predictions WHERE id = 1 ORDER BY id",
+                    "pg_sql": "SELECT id FROM learning.predictions WHERE id = 1 ORDER BY id ASC",
+                }
+                _init_mini_repo(root, ts_files={"worker/src/lib/p15.ts": ts.format("id = 1")}, catalog_entries=[entry], with_git=True)
+
+                def git(*a: str) -> None:
+                    subprocess.run(["git", "-C", str(root), *a], check=True, capture_output=True)
+
+                git("checkout", "-b", "feature")
+                if main_moves_elsewhere:
+                    git("checkout", "main")
+                    (root / "README.md").write_text("x\n", encoding="utf-8")
+                    git("add", "-A")
+                    git("commit", "-m", "main moved, other file")
+                    git("checkout", "feature")
+                (root / "worker/src/lib/p15.ts").write_text(ts.format("id = 2"), encoding="utf-8")
+                cat = root / "scripts/cloudsql/mini_test_sql_catalog.py"
+                cat.write_text(cat.read_text(encoding="utf-8").replace("id = 1", "id = 2"), encoding="utf-8")
+                git("add", "-A")
+                git("commit", "-m", "edit D1 + PG")
+                rc, data, err = _run_main_json(
+                    ["--repo-root", str(root), "--ci-base-ref", subprocess.check_output(["git", "-C", str(root), "merge-base", "main", "HEAD"], text=True).strip(),
+                     "--check-main-drift", "--main-ref", "main", "--json"]
+                )
+                self.assertEqual((rc, data.get("new_blocking")), (0, []), err)
+
 
 
 if __name__ == "__main__":

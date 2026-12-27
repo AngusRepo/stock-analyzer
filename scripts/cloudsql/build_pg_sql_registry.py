@@ -183,10 +183,7 @@ def _split_outside_quotes(sql: str) -> list[tuple[bool, str]]:
 
 _NUMBERED_PLACEHOLDER_RE = re.compile(r"\?\d")
 _PLACEHOLDER_TOKEN_RE = re.compile(r"\?(\d*)")
-_SQLITE_SYSTEM_D1_RE = re.compile(
-    r"(?:\bsqlite_(?:master|schema)\b|^\s*PRAGMA\s+|\bpragma_table_info\s*\()",
-    re.IGNORECASE,
-)
+_SQLITE_SYSTEM_D1_RE = re.compile(r"(?:\bsqlite_(?:master|schema)\b|^\s*PRAGMA\s+)", re.IGNORECASE)
 _PG_SYSTEM_CATALOG_RE = re.compile(r"\b(?:pg_catalog|information_schema)\.", re.IGNORECASE)
 _ON_CONFLICT_DO_NOTHING_RE = re.compile(
     r"^(INSERT\s+INTO\s+.+?)\s+ON\s+CONFLICT\s*(?:\(([^)]+)\)\s*)?DO\s+NOTHING\s*;?$",

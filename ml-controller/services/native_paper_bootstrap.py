@@ -10,11 +10,27 @@ import hashlib
 import re
 import sqlite3
 from datetime import date
+from pathlib import Path
 
 from services.native_paper_sandbox import PrivatePaperStore
 from services.paired_nav_journal import digest, encode
 
 IDENTIFIER = re.compile(r'^[A-Za-z_][A-Za-z_0-9]*$')
+
+
+# `sql` value of the PG list-tables query: "read the SQLite DDL from worker/domain-schemas/<domain>.sql".
+NATIVE_BOOTSTRAP_PG_SCHEMA_SOURCE = 'pg:worker/domain-schemas'
+
+
+def _domain_file_query(domain: str):
+    """`query(sql, params)` over an empty SQLite database built from the domain's schema file."""
+    roots = [parent for parent in Path(__file__).resolve().parents[1:3] if (parent / 'worker/domain-schemas').is_dir()]
+    if not roots:
+        raise ValueError('native_bootstrap_domain_schema_missing:' + domain)
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    db.executescript((roots[0] / 'worker/domain-schemas' / f'{domain}.sql').read_text(encoding='utf-8'))
+    return lambda sql, params: [dict(row) for row in db.execute(sql, params)]
 
 
 def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str], account_id: int,
@@ -34,12 +50,24 @@ def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str],
         for domain in sorted(set(ownership.values())):
             query = domain_queries[domain]
             # No row data from unrelated user/chat/research tables is copied.
-            for item in query("SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name", []):
+            on_pg = None
+            for source in (query, lambda sql, params: _domain_file_query(domain)(sql, params)):
+                tables = source("SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name", [])
+                objects = source("SELECT name,tbl_name,sql FROM sqlite_master WHERE type IN ('index','trigger') AND sql IS NOT NULL ORDER BY name", [])
+                if all(item['sql'] != NATIVE_BOOTSTRAP_PG_SCHEMA_SOURCE for item in tables):
+                    break
+                # The private store is SQLite: PG DDL cannot run in it, and a DDL rebuilt from pg_catalog has no
+                # DEFAULT / CHECK / trigger. Read the same two lists from the file both databases are built from.
+                on_pg = {item['name'] for item in tables if ownership.get(item['name']) == domain}
+            missing = sorted((on_pg or set()) - {item['name'] for item in tables})
+            if missing:
+                raise ValueError('native_bootstrap_domain_schema_table_missing:' + ','.join(missing))
+            for item in tables:
                 table = item['name']
-                if ownership.get(table) == domain:
+                if ownership.get(table) == domain and (on_pg is None or table in on_pg):
                     schema[table] = item['sql']
-            for item in query("SELECT name,tbl_name,sql FROM sqlite_master WHERE type IN ('index','trigger') AND sql IS NOT NULL ORDER BY name", []):
-                if ownership.get(item['tbl_name']) == domain:
+            for item in objects:
+                if ownership.get(item['tbl_name']) == domain and (on_pg is None or item['tbl_name'] in on_pg):
                     auxiliary.append(item)
         for required in ('paper_accounts', 'paper_positions', 'paper_orders', 'paper_settlements',
                          'paper_intraday_nav_risk_v1', 'paper_daily_snapshots', 'paper_p5_rearms_v1', 'paper_corporate_entitlements_v1', 'paper_corporate_sessions_v1',
@@ -97,6 +125,9 @@ def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str],
                 else:
                     page = query('SELECT * FROM ' + table + where + ' ORDER BY ' + ','.join(primary) + ' LIMIT ? OFFSET ?',
                                  [*args, 1000, len(copied)])
+                if page and names - set(page[0]):
+                    # On PG the column list is written in the registry; a column added later must not vanish.
+                    raise ValueError('native_bootstrap_columns_missing:' + table)
                 copied_bytes += len(encode(page).encode('utf-8'))
                 if copied_bytes > max_copy_bytes:
                     raise ValueError('native_bootstrap_copy_bytes_exceeded:' + table)
@@ -215,38 +246,11 @@ def build_native_bootstrap_list_tables_pg_sql(domain: str) -> str:
     if domain not in _NATIVE_BOOTSTRAP_ALLOWED_DOMAINS:
         raise ValueError(f"native_bootstrap_domain_invalid:{domain}")
     return f"""
-SELECT c.relname AS name,
-       'CREATE TABLE ' || c.relname || ' ('
-       || string_agg(
-            a.attname || ' '
-            || CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'INTEGER'
-                    WHEN a.atttypid IN ('float4'::regtype, 'float8'::regtype, 'numeric'::regtype) THEN 'REAL'
-                    ELSE 'TEXT' END
-            || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END,
-            ', ' ORDER BY a.attnum
-          )
-       || COALESCE(
-            ', PRIMARY KEY (' || (
-              SELECT string_agg(pa.attname, ', ' ORDER BY u.ord)
-                FROM pg_catalog.pg_index pi
-                CROSS JOIN LATERAL unnest(pi.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
-                JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.oid AND pa.attnum = u.attnum
-               WHERE pi.indrelid = c.oid
-                 AND pi.indisprimary
-                 AND u.ord <= pi.indnkeyatts
-            ) || ')',
-            ''
-          )
-       || ')' AS sql
+SELECT c.relname AS name, '{NATIVE_BOOTSTRAP_PG_SCHEMA_SOURCE}' AS sql
   FROM pg_catalog.pg_class c
   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
  WHERE n.nspname = '{domain}'
    AND c.relkind IN ('r', 'p')
-   AND a.attnum > 0
-   AND NOT a.attisdropped
-   AND a.attname <> 'legacy_rowid'
- GROUP BY c.oid, c.relname
  ORDER BY c.relname ASC
 """.strip()
 

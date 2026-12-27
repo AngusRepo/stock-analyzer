@@ -667,7 +667,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
       "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name": {
         "d1_sql": "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name",
         "d1_sha8": "6e18e214",
-        "pg_sql": "SELECT c.relname AS name, 'CREATE TABLE ' || c.relname || ' (' || string_agg( a.attname || ' ' || CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'INTEGER' WHEN a.atttypid IN ('float4'::regtype, 'float8'::regtype, 'numeric'::regtype) THEN 'REAL' ELSE 'TEXT' END || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, ', ' ORDER BY a.attnum ) || COALESCE( ', PRIMARY KEY (' || ( SELECT string_agg(pa.attname, ', ' ORDER BY u.ord) FROM pg_catalog.pg_index pi CROSS JOIN LATERAL unnest(pi.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord) JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.oid AND pa.attnum = u.attnum WHERE pi.indrelid = c.oid AND pi.indisprimary AND u.ord <= pi.indnkeyatts ) || ')', '' ) || ')' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = 'core' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'legacy_rowid' GROUP BY c.oid, c.relname ORDER BY c.relname ASC",
+        "pg_sql": "SELECT c.relname AS name, 'pg:worker/domain-schemas' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'core' AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC",
         "domain": "core",
         "direction": "read",
         "expected_params": 0
@@ -1625,7 +1625,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
       "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name": {
         "d1_sql": "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name",
         "d1_sha8": "6e18e214",
-        "pg_sql": "SELECT c.relname AS name, 'CREATE TABLE ' || c.relname || ' (' || string_agg( a.attname || ' ' || CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'INTEGER' WHEN a.atttypid IN ('float4'::regtype, 'float8'::regtype, 'numeric'::regtype) THEN 'REAL' ELSE 'TEXT' END || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, ', ' ORDER BY a.attnum ) || COALESCE( ', PRIMARY KEY (' || ( SELECT string_agg(pa.attname, ', ' ORDER BY u.ord) FROM pg_catalog.pg_index pi CROSS JOIN LATERAL unnest(pi.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord) JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.oid AND pa.attnum = u.attnum WHERE pi.indrelid = c.oid AND pi.indisprimary AND u.ord <= pi.indnkeyatts ) || ')', '' ) || ')' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = 'market' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'legacy_rowid' GROUP BY c.oid, c.relname ORDER BY c.relname ASC",
+        "pg_sql": "SELECT c.relname AS name, 'pg:worker/domain-schemas' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'market' AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC",
         "domain": "market",
         "direction": "read",
         "expected_params": 0
@@ -3185,7 +3185,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
       "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name": {
         "d1_sql": "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name",
         "d1_sha8": "6e18e214",
-        "pg_sql": "SELECT c.relname AS name, 'CREATE TABLE ' || c.relname || ' (' || string_agg( a.attname || ' ' || CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'INTEGER' WHEN a.atttypid IN ('float4'::regtype, 'float8'::regtype, 'numeric'::regtype) THEN 'REAL' ELSE 'TEXT' END || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, ', ' ORDER BY a.attnum ) || COALESCE( ', PRIMARY KEY (' || ( SELECT string_agg(pa.attname, ', ' ORDER BY u.ord) FROM pg_catalog.pg_index pi CROSS JOIN LATERAL unnest(pi.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord) JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.oid AND pa.attnum = u.attnum WHERE pi.indrelid = c.oid AND pi.indisprimary AND u.ord <= pi.indnkeyatts ) || ')', '' ) || ')' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = 'learning' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'legacy_rowid' GROUP BY c.oid, c.relname ORDER BY c.relname ASC",
+        "pg_sql": "SELECT c.relname AS name, 'pg:worker/domain-schemas' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'learning' AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC",
         "domain": "learning",
         "direction": "read",
         "expected_params": 0
@@ -4554,7 +4554,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
       "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name": {
         "d1_sql": "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name",
         "d1_sha8": "6e18e214",
-        "pg_sql": "SELECT c.relname AS name, 'CREATE TABLE ' || c.relname || ' (' || string_agg( a.attname || ' ' || CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'INTEGER' WHEN a.atttypid IN ('float4'::regtype, 'float8'::regtype, 'numeric'::regtype) THEN 'REAL' ELSE 'TEXT' END || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, ', ' ORDER BY a.attnum ) || COALESCE( ', PRIMARY KEY (' || ( SELECT string_agg(pa.attname, ', ' ORDER BY u.ord) FROM pg_catalog.pg_index pi CROSS JOIN LATERAL unnest(pi.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord) JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.oid AND pa.attnum = u.attnum WHERE pi.indrelid = c.oid AND pi.indisprimary AND u.ord <= pi.indnkeyatts ) || ')', '' ) || ')' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = 'ops' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'legacy_rowid' GROUP BY c.oid, c.relname ORDER BY c.relname ASC",
+        "pg_sql": "SELECT c.relname AS name, 'pg:worker/domain-schemas' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'ops' AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC",
         "domain": "ops",
         "direction": "read",
         "expected_params": 0
@@ -4864,7 +4864,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
       "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name": {
         "d1_sql": "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name",
         "d1_sha8": "6e18e214",
-        "pg_sql": "SELECT c.relname AS name, 'CREATE TABLE ' || c.relname || ' (' || string_agg( a.attname || ' ' || CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'INTEGER' WHEN a.atttypid IN ('float4'::regtype, 'float8'::regtype, 'numeric'::regtype) THEN 'REAL' ELSE 'TEXT' END || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, ', ' ORDER BY a.attnum ) || COALESCE( ', PRIMARY KEY (' || ( SELECT string_agg(pa.attname, ', ' ORDER BY u.ord) FROM pg_catalog.pg_index pi CROSS JOIN LATERAL unnest(pi.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord) JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.oid AND pa.attnum = u.attnum WHERE pi.indrelid = c.oid AND pi.indisprimary AND u.ord <= pi.indnkeyatts ) || ')', '' ) || ')' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = 'execution' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'legacy_rowid' GROUP BY c.oid, c.relname ORDER BY c.relname ASC",
+        "pg_sql": "SELECT c.relname AS name, 'pg:worker/domain-schemas' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'execution' AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC",
         "domain": "execution",
         "direction": "read",
         "expected_params": 0
@@ -5241,7 +5241,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
       "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name": {
         "d1_sql": "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name",
         "d1_sha8": "6e18e214",
-        "pg_sql": "SELECT c.relname AS name, 'CREATE TABLE ' || c.relname || ' (' || string_agg( a.attname || ' ' || CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'INTEGER' WHEN a.atttypid IN ('float4'::regtype, 'float8'::regtype, 'numeric'::regtype) THEN 'REAL' ELSE 'TEXT' END || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, ', ' ORDER BY a.attnum ) || COALESCE( ', PRIMARY KEY (' || ( SELECT string_agg(pa.attname, ', ' ORDER BY u.ord) FROM pg_catalog.pg_index pi CROSS JOIN LATERAL unnest(pi.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord) JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.oid AND pa.attnum = u.attnum WHERE pi.indrelid = c.oid AND pi.indisprimary AND u.ord <= pi.indnkeyatts ) || ')', '' ) || ')' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = 'paper' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'legacy_rowid' GROUP BY c.oid, c.relname ORDER BY c.relname ASC",
+        "pg_sql": "SELECT c.relname AS name, 'pg:worker/domain-schemas' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'paper' AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC",
         "domain": "paper",
         "direction": "read",
         "expected_params": 0
@@ -5811,7 +5811,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
       "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name": {
         "d1_sql": "SELECT name,sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name",
         "d1_sha8": "6e18e214",
-        "pg_sql": "SELECT c.relname AS name, 'CREATE TABLE ' || c.relname || ' (' || string_agg( a.attname || ' ' || CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'INTEGER' WHEN a.atttypid IN ('float4'::regtype, 'float8'::regtype, 'numeric'::regtype) THEN 'REAL' ELSE 'TEXT' END || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, ', ' ORDER BY a.attnum ) || COALESCE( ', PRIMARY KEY (' || ( SELECT string_agg(pa.attname, ', ' ORDER BY u.ord) FROM pg_catalog.pg_index pi CROSS JOIN LATERAL unnest(pi.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord) JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.oid AND pa.attnum = u.attnum WHERE pi.indrelid = c.oid AND pi.indisprimary AND u.ord <= pi.indnkeyatts ) || ')', '' ) || ')' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = 'research' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'legacy_rowid' GROUP BY c.oid, c.relname ORDER BY c.relname ASC",
+        "pg_sql": "SELECT c.relname AS name, 'pg:worker/domain-schemas' AS sql FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'research' AND c.relkind IN ('r', 'p') ORDER BY c.relname ASC",
         "domain": "research",
         "direction": "read",
         "expected_params": 0

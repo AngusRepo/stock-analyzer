@@ -22,7 +22,8 @@ import { loadPreviousMarketCloseBySymbols } from './stockIdentityMarketBridge'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { calcCommission, calcTax, resolveFillSlippageTicks, resolveMarketSellFill } from './paperTradeMath'
 import { buildSellOrderNote, calcRealizedPnlSnapshot } from './paperOrderAccounting'
-import { putIntradayPrice } from './paperIntradayPriceCache'
+import { getIntradayPriceMap, putIntradayPrice } from './paperIntradayPriceCache'
+import { quoteSessionDate } from './paperValuationDate'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { buildStockVisionSellOrderIntent } from './stockvisionOrderIntent'
 import { resolveTwEquityPriceBand, resolveTwLotFirstMatchGate } from './twEquityMarketContract'
@@ -32,9 +33,9 @@ import { runLiveExecutionShadow } from './liveExecutionShadow'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { resolveTwEquitySessionPhase } from './twEquityMarketContract'
 import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
-import type { CircuitBreakerState, LegacyLayerDeps } from './riskTypes'
+import type { CircuitBreakerState, LegacyLayerDeps, ValuationSubstituteEvidence } from './riskTypes'
 import { getRiskConfig } from './riskConfig'
-import { checkP9IntradayDrawdown, mergeIntradayPortfolioRisk } from './intradayPortfolioRisk'
+import { checkP9IntradayDrawdown, mergeIntradayPortfolioRisk, readP9IntradayHalt } from './intradayPortfolioRisk'
 import { buildPortfolioDeRiskPlan, type PortfolioDeRiskPlan } from './portfolioDeRisk'
 import { exitCategory } from './paperExitAttribution'
 import { checkL4RotationGate, loadIntradayRotationForbiddenBuys, summarizeRotationGateBookTelemetry } from './l4RotationGate'
@@ -849,6 +850,451 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
   }
 }
 
+export interface PortfolioExitRiskEvaluation {
+  effectivePriceMap: Map<string, number>
+  effectivePortfolioRisk: CircuitBreakerState
+  deRiskPlan: PortfolioDeRiskPlan | null
+  deRiskSymbols: Set<string>
+  deRiskEvidenceMissing: boolean
+  l4CurrentNav: number | null
+  p9Triggered: boolean
+  p9Latched: boolean
+  p9NewlyTriggered: boolean
+  lockedSymbols: Set<string>
+  substituteValuations: ValuationSubstituteEvidence[]
+  missingValuationSymbols: string[]
+  haltedResult: Awaited<ReturnType<typeof resolveConfirmedHaltedHoldings>>
+  haltedQuotePositions: any[]
+  missingQuotePositions: any[]
+}
+
+function buildPortfolioDeRiskExitDecision(params: {
+  shares: number
+  sellShares: number
+  risk: CircuitBreakerState
+  plan: PortfolioDeRiskPlan
+  p9Triggered: boolean
+  substituteValuations: ValuationSubstituteEvidence[]
+  unvaluedMissingSymbols?: string[]
+}): ExitDecision {
+  const ownerTag = params.p9Triggered ? 'owner=p9_intraday_drawdown' : 'owner=canonical_market_risk_runtime_v1'
+  const level = params.risk.marketRiskLevel ?? (params.p9Triggered ? 'p9' : 'unknown')
+  const substituteSuffix = params.substituteValuations.length > 0
+    ? ` substitute_prices=${params.substituteValuations.map((v) => `${v.symbol}:${v.source}@${v.price}`).join(',')}`
+    : ''
+  const unvaluedSuffix = params.unvaluedMissingSymbols && params.unvaluedMissingSymbols.length > 0
+    ? ` unvalued_locked=${params.unvaluedMissingSymbols.join(',')}`
+    : ''
+  return {
+    action: params.sellShares === params.shares ? 'full_sell' : 'partial_sell',
+    sellShares: params.sellShares,
+    exitIntentKind: 'risk_stop',
+    reason: `[PortfolioRisk] ${level} current=${(params.plan.currentExposure * 100).toFixed(1)}% target=${(params.plan.targetExposure * 100).toFixed(1)}% ${ownerTag}${substituteSuffix}${unvaluedSuffix}`,
+  }
+}
+
+function buildDeRiskHoldingsInput(positions: any[], priceMap: Map<string, number>) {
+  return positions.map((position: any) => ({
+    symbol: String(position.symbol),
+    shares: Number(position.shares ?? 0),
+    price: Number(priceMap.get(position.symbol) ?? 0),
+    weakness: fiveSlotHoldingWeaknessScore({
+      symbol: String(position.symbol),
+      shares: Number(position.shares ?? 0),
+      avgCost: Number(position.avg_cost ?? position.entry_price ?? 0),
+      lastPrice: Number(priceMap.get(position.symbol) ?? 0),
+      initialStop: finiteNumber(position.initial_stop),
+      trailingStop: finiteNumber(position.trailing_stop),
+      highestSinceEntry: finiteNumber(position.highest_since_entry),
+      tp1Hit: Boolean(position.tp1_hit),
+    }),
+  }))
+}
+
+/**
+ * Unified holding valuation + P9 latch/drawdown + portfolio de-risk planner shared by
+ * both intraday (`pollIntradayStopLoss`) and close (`runEODExit`) exit paths (Card #1017, SPEC §E).
+ *
+ * Rules:
+ * - E.1/E.3: Missing live-quote holdings (when at least one holding has an executable live quote)
+ *   are valued using today's last successful traded price (`intraday_last`), else yesterday's close
+ *   (`prev_close`), else prior-session halted close (Card #208). Never use limit-down or 0.
+ *   Only if none exist is the holding counted as missing valuation evidence.
+ * - E.2: Missing-quote holdings are added to `lockedSymbols` (not sold this round; retried next round)
+ *   while all other quoted holdings de-risk / liquidate normally.
+ * - E.4: P9 evaluation uses the same valuation; rounds using substitute prices explicitly record
+ *   every substitute symbol & fallback source in logs, `risk_audit_log`, `paper_execution_events`, and order notes.
+ * - E.5: Always reads today's P9 halt lock (`readP9IntradayHalt`) so once P9 triggers, every subsequent
+ *   round continues liquidating quoted holdings until cleared — even if NAV rebounds.
+ * - E.6: If ALL holdings lack live quotes, preserve fail-closed halt + alert (no E.1 substitute valuation).
+ */
+export async function evaluatePortfolioExitRisk(
+  env: Bindings,
+  params: {
+    mode: 'intraday' | 'eod'
+    sessionDate: string
+    positions: any[]
+    quoteMap: Map<string, IntradayOHLC>
+    cfg: TradingConfig
+    baseRisk: CircuitBreakerState
+    prevTradingDay?: string
+  },
+): Promise<PortfolioExitRiskEvaluation> {
+  const { mode, sessionDate, positions, quoteMap, cfg } = params
+  const hasUsableLiveQuote = (symbol: string): boolean => {
+    const quote = quoteMap.get(symbol)
+    return Boolean(quote && Number.isFinite(quote.last) && quote.last > 0)
+  }
+  const hasExecutableLiveQuote = positions.some((pos: any) => {
+    const quote = quoteMap.get(pos.symbol)
+    return Boolean(quote && Number.isFinite(quote.last) && quote.last > 0 && quote.connectionAlive !== false)
+  })
+  const rawMissingQuotePositions = positions.filter((pos: any) => !hasUsableLiveQuote(String(pos.symbol)))
+  const haltedResult = rawMissingQuotePositions.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
+      sessionDate,
+      symbols: rawMissingQuotePositions.map((pos: any) => String(pos.symbol)),
+      mode: 'intraday',
+      liveQuotes: quoteMap,
+      reuseIntradayCache: true,
+      refreshIfStale: true,
+    })
+    : {
+      sessionDate,
+      halted: new Map<string, HaltedHoldingRecord>(),
+      confirmedHaltSymbols: new Set<string>(),
+      confirmedHaltMeta: new Map(),
+      blockers: [],
+      cacheHit: false,
+    }
+  const confirmedHaltedMap = haltedResult.halted
+  const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
+  const haltedQuotePositions = rawMissingQuotePositions.filter((pos: any) => confirmedHaltedSymbols.has(String(pos.symbol)))
+  // board#816 CR r3 F1: dead-connection read-only quotes (connectionAlive === false) stay in quoteMap so
+  // stop-loss / TP / P9 / NAV still evaluate with the last same-day board trade price, while ALSO counting
+  // as missingQuotePositions so status='partial', missing_symbols, and holding_authoritative_market_data_unavailable
+  // accurately surface the disconnect. Confirmed halted holdings (Card #208) remain excluded.
+  const missingQuotePositions = positions.filter((pos: any) => {
+    const quote = quoteMap.get(pos.symbol)
+    if (!quote || !Number.isFinite(quote.last) || quote.last <= 0) {
+      return !confirmedHaltedSymbols.has(String(pos.symbol))
+    }
+    return quote.connectionAlive === false
+  })
+
+  const effectivePriceMap = new Map<string, number>()
+  const lockedSymbols = new Set<string>()
+  for (const [symbol, quote] of quoteMap) {
+    if (Number.isFinite(quote.last) && quote.last > 0) {
+      effectivePriceMap.set(symbol, Number(quote.last))
+      if (quote.connectionAlive === false) lockedSymbols.add(symbol)
+    }
+  }
+  for (const [symbol, record] of confirmedHaltedMap) {
+    effectivePriceMap.set(symbol, record.last_close)
+    lockedSymbols.add(symbol)
+  }
+  for (const pos of missingQuotePositions) {
+    lockedSymbols.add(String(pos.symbol))
+  }
+
+  const substituteValuations: ValuationSubstituteEvidence[] = []
+  const valuationCandidates = missingQuotePositions
+    .map((pos: any) => String(pos.symbol))
+    .filter((symbol) => !effectivePriceMap.has(symbol) && !haltedResult.confirmedHaltSymbols.has(symbol))
+
+  if (valuationCandidates.length > 0) {
+    if (hasExecutableLiveQuote) {
+      // E.1 Tier 1: today's last successful traded price from intraday KV cache (same sessionDate only).
+      const cachedIntraday = await getIntradayPriceMap(env.KV, valuationCandidates).catch((error) => {
+        console.warn(`[PortfolioRisk:${mode}] intraday price cache lookup failed (continuing to prev_close):`, error)
+        return new Map<string, { price: number; quote_time: string | null; as_of: string }>()
+      })
+      for (const symbol of valuationCandidates) {
+        const snap = cachedIntraday.get(symbol)
+        if (!snap) continue
+        const snapDate = snap.quote_time != null
+          ? quoteSessionDate(snap.quote_time)
+          : quoteSessionDate(snap.as_of)
+        const price = positiveNumber(snap.price)
+        if (snapDate === sessionDate && price != null) {
+          effectivePriceMap.set(symbol, price)
+          lockedSymbols.add(symbol)
+          substituteValuations.push({
+            symbol,
+            source: 'intraday_last',
+            price,
+            asOf: snap.quote_time ?? snap.as_of,
+            via: 'intraday_price_cache',
+          })
+        }
+      }
+    }
+
+    // E.1 Tier 2 (when at least one holding has an executable live quote): yesterday's close (`prev_close`),
+    // followed by Card #208 resume-day prior-session halted fallback (which also runs when no live quotes
+    // have arrived yet on a resume morning).
+    const remainingCandidates = valuationCandidates.filter((symbol) => !effectivePriceMap.has(symbol))
+    if (remainingCandidates.length > 0) {
+      try {
+        const prevTradingDay = params.prevTradingDay
+          ?? await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, sessionDate)
+        const prevCloses = await batchGetClosingPricesByDomain(env, remainingCandidates, prevTradingDay)
+          .catch(() => new Map<string, number>())
+        if (hasExecutableLiveQuote) {
+          for (const symbol of remainingCandidates) {
+            const close = positiveNumber(prevCloses.get(symbol))
+            if (close != null) {
+              effectivePriceMap.set(symbol, close)
+              lockedSymbols.add(symbol)
+              substituteValuations.push({
+                symbol,
+                source: 'prev_close',
+                price: close,
+                priceDate: prevTradingDay,
+                via: 'prev_session_close',
+              })
+            }
+          }
+        }
+        const noPrevCloseSymbols = remainingCandidates.filter(
+          (symbol) => !effectivePriceMap.has(symbol) && !prevCloses.has(symbol),
+        )
+        if (noPrevCloseSymbols.length > 0) {
+          const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
+            previousSession: prevTradingDay,
+            symbols: noPrevCloseSymbols,
+            refreshTradeDate: sessionDate,
+          })
+          for (const [symbol, record] of priorHalted) {
+            const price = positiveNumber(record.last_close)
+            if (price != null) {
+              effectivePriceMap.set(symbol, price)
+              lockedSymbols.add(symbol)
+              if (hasExecutableLiveQuote) {
+                substituteValuations.push({
+                  symbol,
+                  source: 'prev_close',
+                  price,
+                  priceDate: record.price_date,
+                  via: 'prior_session_halted_close',
+                })
+              }
+            }
+          }
+        }
+      } catch (error) {
+        console.warn(`[PortfolioRisk:${mode}] prev_close / resume-day fallback failed (fail-closed):`, error)
+      }
+    }
+  }
+
+  const missingValuationSymbols = positions
+    .map((pos: any) => String(pos.symbol))
+    .filter((symbol) => !effectivePriceMap.has(symbol))
+
+  // E.6: When NO holding has any usable price (e.g. all holdings lack live quotes), preserve halt + alert.
+  if (effectivePriceMap.size === 0) {
+    const deRiskEvidenceMissing = Boolean(params.baseRisk.deRiskExistingPositions)
+    if (mode === 'eod') {
+      const { writeAuditEntry } = await import('./riskAudit')
+      await writeAuditEntry(databaseForDataDomain(env, 'execution'), {
+        triggerEvent: 'eod_exit',
+        decision: deRiskEvidenceMissing ? 'deferred' : params.baseRisk.halt ? 'halt' : 'executed',
+        riskState: params.baseRisk,
+      })
+    }
+    return {
+      effectivePriceMap,
+      effectivePortfolioRisk: params.baseRisk,
+      deRiskPlan: null,
+      deRiskSymbols: new Set<string>(),
+      deRiskEvidenceMissing,
+      l4CurrentNav: null,
+      p9Triggered: false,
+      p9Latched: false,
+      p9NewlyTriggered: false,
+      lockedSymbols,
+      substituteValuations,
+      missingValuationSymbols,
+      haltedResult,
+      haltedQuotePositions,
+      missingQuotePositions,
+    }
+  }
+
+  // E.5: Exit path MUST read today's P9 halt lock (`readP9IntradayHalt`) so once triggered,
+  // every subsequent round continues liquidating quoted holdings even if NAV bounced.
+  const p9Deps: LegacyLayerDeps = {
+    defaults: params.baseRisk,
+    effectiveBuy: params.baseRisk.buyConfThreshold,
+    effectiveSell: params.baseRisk.sellConfThreshold,
+  }
+  const latchedP9State = await readP9IntradayHalt(
+    paperDomainDatabase(env),
+    env.KV,
+    paperAccountId(),
+    sessionDate,
+    p9Deps,
+  )
+  const p9Latched = Boolean(latchedP9State?.deRiskExistingPositions && latchedP9State.targetExposurePct === 0)
+  let effectivePortfolioRisk = mergeIntradayPortfolioRisk(params.baseRisk, latchedP9State)
+  let p9Triggered = p9Latched
+  let p9NewlyTriggered = false
+  let p9StatePresent = latchedP9State != null
+  let l4CurrentNav: number | null = null
+  let deRiskPlan: PortfolioDeRiskPlan | null = null
+  const allValued = effectivePriceMap.size === positions.length
+  const canRunLatchedP9PartialLiquidation = !allValued && p9Latched && hasExecutableLiveQuote
+  let deRiskEvidenceMissing = Boolean(
+    effectivePortfolioRisk.deRiskExistingPositions && !allValued && !canRunLatchedP9PartialLiquidation,
+  )
+
+  const shouldComputeValuation = allValued
+    ? (mode === 'intraday' || Boolean(effectivePortfolioRisk.deRiskExistingPositions && effectivePortfolioRisk.targetExposurePct != null))
+    : canRunLatchedP9PartialLiquidation
+
+  if (shouldComputeValuation) {
+    const account = await paperDomainDatabase(env).prepare(
+      'SELECT cash FROM paper_accounts WHERE id=?',
+    ).bind(paperAccountId()).first<{ cash: number }>()
+    if (!account) {
+      if (mode === 'intraday') throw new Error('paper_account_missing_for_intraday_risk')
+      deRiskEvidenceMissing = true
+    } else {
+      const valuedPositions = allValued
+        ? positions
+        : positions.filter((position: any) => effectivePriceMap.has(String(position.symbol)))
+      const positionsValue = valuedPositions.reduce((sum: number, position: any) => (
+        sum + Number(position.shares ?? 0) * Number(effectivePriceMap.get(position.symbol) ?? 0)
+      ), 0)
+      const settlement = await getUnsettledSettlementSummary(paperDomainDatabase(env), paperAccountId())
+      const corporateBounds = await corporateAccountRiskBounds(env, paperAccountId(), effectivePriceMap)
+      const totalPortfolio = computePaperTotalValue({
+        settledCash: Number(account.cash ?? 0),
+        positionsValue,
+        netUnsettledSettlement: settlement.netUnsettledSettlement,
+        corporateReceivablesValue: corporateBounds.lower,
+      })
+
+      if (allValued && mode === 'intraday') {
+        const hasNonHaltedSubstitutes = substituteValuations.some((v) => v.via !== 'prior_session_halted_close')
+        if (corporateBounds.complete && !hasNonHaltedSubstitutes) {
+          l4CurrentNav = totalPortfolio
+        }
+        const riskConfig = await getRiskConfig(env.KV)
+        const p9 = await checkP9IntradayDrawdown(
+          paperDomainDatabase(env),
+          env.KV,
+          paperAccountId(),
+          sessionDate,
+          totalPortfolio,
+          riskConfig,
+          p9Deps,
+          totalPortfolio + corporateBounds.upper - corporateBounds.lower,
+        )
+        const p9CheckTriggered = Boolean(p9.state?.deRiskExistingPositions && p9.state.targetExposurePct === 0)
+        p9StatePresent = p9StatePresent || p9.state != null
+        p9NewlyTriggered = !p9Latched && p9CheckTriggered
+        p9Triggered = p9Latched || p9CheckTriggered
+        effectivePortfolioRisk = mergeIntradayPortfolioRisk(effectivePortfolioRisk, p9.state)
+      }
+
+      if (effectivePortfolioRisk.deRiskExistingPositions && effectivePortfolioRisk.targetExposurePct != null) {
+        deRiskPlan = buildPortfolioDeRiskPlan({
+          totalPortfolio,
+          targetExposure: canRunLatchedP9PartialLiquidation ? 0 : effectivePortfolioRisk.targetExposurePct,
+          minTradeValue: cfg.position.minPositionValue,
+          lockedSymbols: lockedSymbols.size > 0 ? lockedSymbols : undefined,
+          holdings: buildDeRiskHoldingsInput(valuedPositions, effectivePriceMap),
+        })
+      }
+    }
+  }
+
+  // E.4: Explicitly record substitute price usage (and any unvalued locked symbols under latched P9).
+  const auditSubstituteNotes: string[] = substituteValuations.map(
+    (v) => `substitute_valuation:${v.symbol}=${v.source}@${v.price}${v.priceDate ? `(${v.priceDate})` : v.asOf ? `(${v.asOf})` : ''}`,
+  )
+  if (canRunLatchedP9PartialLiquidation && missingValuationSymbols.length > 0) {
+    auditSubstituteNotes.push(`p9_latched_unvalued_locked:${missingValuationSymbols.join(',')}`)
+  }
+  if (auditSubstituteNotes.length > 0) {
+    effectivePortfolioRisk = {
+      ...effectivePortfolioRisk,
+      evidenceNotes: [...(effectivePortfolioRisk.evidenceNotes ?? []), ...auditSubstituteNotes],
+      ...(substituteValuations.length > 0 ? { valuationSubstitutes: substituteValuations } : {}),
+    }
+    console.warn(
+      `[PortfolioRisk:${mode}] evaluated with substitute/partial prices: `
+      + `p9_triggered=${p9Triggered} p9_newly_triggered=${p9NewlyTriggered} p9_latched=${p9Latched} `
+      + `substitutes=${substituteValuations.map((v) => `${v.symbol}:${v.source}@${v.price}`).join(',') || 'none'}`
+      + (missingValuationSymbols.length > 0 ? ` unvalued_locked=${missingValuationSymbols.join(',')}` : ''),
+    )
+    if (p9Triggered || deRiskPlan?.required) {
+      await recordPaperExecutionEvent(env, {
+        tradeDate: sessionDate,
+        symbol: null,
+        side: 'sell',
+        eventType: 'snapshot_audit',
+        status: p9Triggered ? 'p9_substitute_valuation' : 'derisk_substitute_valuation',
+        reason: p9Triggered ? 'p9_evaluated_with_substitute_prices' : 'derisk_evaluated_with_substitute_prices',
+        detail: {
+          mode,
+          p9_triggered: p9Triggered,
+          p9_newly_triggered: p9NewlyTriggered,
+          p9_latched: p9Latched,
+          substitute_prices: substituteValuations,
+          locked_symbols: [...lockedSymbols].sort(),
+          unvalued_missing_symbols: missingValuationSymbols,
+          de_risk_required: Boolean(deRiskPlan?.required),
+          de_risk_reductions: deRiskPlan?.reductions ?? {},
+        },
+        source: mode === 'eod' ? 'run_eod_exit' : 'poll_intraday_stop_loss',
+      })
+    }
+  }
+
+  if (mode === 'eod') {
+    const { writeAuditEntry } = await import('./riskAudit')
+    await writeAuditEntry(databaseForDataDomain(env, 'execution'), {
+      triggerEvent: 'eod_exit',
+      decision: deRiskEvidenceMissing
+        ? 'deferred'
+        : deRiskPlan?.required
+          ? 'adjusted'
+          : effectivePortfolioRisk.halt ? 'halt' : 'executed',
+      riskState: effectivePortfolioRisk,
+    })
+  } else if (p9Triggered || p9StatePresent || deRiskPlan?.required) {
+    const { writeAuditEntry } = await import('./riskAudit')
+    await writeAuditEntry(databaseForDataDomain(env, 'execution'), {
+      triggerEvent: 'intraday_exit',
+      decision: deRiskPlan?.required ? 'adjusted' : effectivePortfolioRisk.halt ? 'halt' : 'executed',
+      side: 'sell',
+      riskState: effectivePortfolioRisk,
+    })
+  }
+
+  return {
+    effectivePriceMap,
+    effectivePortfolioRisk,
+    deRiskPlan,
+    deRiskSymbols: new Set(Object.keys(deRiskPlan?.reductions ?? {})),
+    deRiskEvidenceMissing,
+    l4CurrentNav,
+    p9Triggered,
+    p9Latched,
+    p9NewlyTriggered,
+    lockedSymbols,
+    substituteValuations,
+    missingValuationSymbols,
+    haltedResult,
+    haltedQuotePositions,
+    missingQuotePositions,
+  }
+}
+
 export async function runEODExit(env: Bindings): Promise<void> {
   console.log('[EODExit] Starting...')
   const cfg = await getTradingConfig(env.KV)
@@ -876,117 +1322,24 @@ export async function runEODExit(env: Bindings): Promise<void> {
     requireBrokerQuote: true,
   })
   const eodToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  const missingEodQuoteSymbols = exitSymbols.filter((symbol: string) => {
-    const quote = exitQuoteMap.get(symbol)
-    return !quote || !Number.isFinite(quote.last) || quote.last <= 0
-  })
-  const eodHaltedRes = missingEodQuoteSymbols.length > 0
-    ? await resolveConfirmedHaltedHoldings(env, {
-      sessionDate: eodToday,
-      symbols: missingEodQuoteSymbols,
-      mode: 'intraday',
-      liveQuotes: exitQuoteMap,
-      reuseIntradayCache: true,
-      refreshIfStale: true,
-    })
-    : { halted: new Map<string, HaltedHoldingRecord>(), confirmedHaltSymbols: new Set<string>(), confirmedHaltMeta: new Map() }
-  const eodHaltedMap = eodHaltedRes.halted
-  const eodHaltedSymbols = new Set<string>(eodHaltedMap.keys())
-  const eodEffectivePriceMap = new Map<string, number>()
-  for (const [symbol, quote] of exitQuoteMap) {
-    if (Number.isFinite(quote.last) && quote.last > 0) eodEffectivePriceMap.set(symbol, Number(quote.last))
-  }
-  for (const [symbol, record] of eodHaltedMap) {
-    eodEffectivePriceMap.set(symbol, record.last_close)
-  }
   const prevDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)
-  // Card #208 (r2 F2 / SPEC Appendix #12): resume-day unquoted holding valuation fallback (valuation ONLY, not locked).
-  const eodResumeCandidates = missingEodQuoteSymbols.filter(
-    (symbol: string) => !eodEffectivePriceMap.has(symbol) && !eodHaltedRes.confirmedHaltSymbols.has(symbol),
-  )
-  if (eodResumeCandidates.length > 0) {
-    try {
-      const eodPrevCloses = await batchGetClosingPricesByDomain(env, eodResumeCandidates, prevDay).catch(() => new Map<string, number>())
-      const eodNoPrevClose = eodResumeCandidates.filter((symbol: string) => !eodPrevCloses.has(symbol))
-      if (eodNoPrevClose.length > 0) {
-        const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
-          previousSession: prevDay,
-          symbols: eodNoPrevClose,
-          refreshTradeDate: eodToday,
-        })
-        for (const [symbol, record] of priorHalted) {
-          eodEffectivePriceMap.set(symbol, record.last_close)
-        }
-      }
-    } catch (error) {
-      console.warn('[EODExit] resume-day prior-session halted fallback failed (fail-closed):', error)
-    }
-  }
   const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
   const cb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
-
-  let eodDeRiskPlan: PortfolioDeRiskPlan | null = null
-  let eodDeRiskEvidenceMissing = Boolean(
-    cb.deRiskExistingPositions &&
-    !exitPositions.every((position: any) => eodEffectivePriceMap.has(position.symbol)),
-  )
-  if (
-    cb.deRiskExistingPositions &&
-    cb.targetExposurePct != null &&
-    !eodDeRiskEvidenceMissing
-  ) {
-    const account = await paperDomainDatabase(env).prepare(
-      'SELECT cash FROM paper_accounts WHERE id=?',
-    ).bind(paperAccountId()).first<{ cash: number }>()
-    if (!account) {
-      eodDeRiskEvidenceMissing = true
-    } else {
-      const positionsValue = exitPositions.reduce((sum: number, position: any) => (
-        sum + Number(position.shares ?? 0) * Number(eodEffectivePriceMap.get(position.symbol) ?? 0)
-      ), 0)
-      const settlement = await getUnsettledSettlementSummary(paperDomainDatabase(env), paperAccountId())
-      const totalPortfolio = computePaperTotalValue({
-        settledCash: Number(account.cash ?? 0),
-        positionsValue,
-        netUnsettledSettlement: settlement.netUnsettledSettlement,
-        corporateReceivablesValue: (await corporateAccountRiskBounds(env, paperAccountId(), eodEffectivePriceMap)).lower,
-      })
-      eodDeRiskPlan = buildPortfolioDeRiskPlan({
-        totalPortfolio,
-        targetExposure: cb.targetExposurePct,
-        minTradeValue: cfg.position.minPositionValue,
-        lockedSymbols: eodHaltedSymbols.size > 0 ? eodHaltedSymbols : undefined,
-        holdings: exitPositions.map((position: any) => ({
-          symbol: String(position.symbol),
-          shares: Number(position.shares ?? 0),
-          price: Number(eodEffectivePriceMap.get(position.symbol) ?? 0),
-          weakness: fiveSlotHoldingWeaknessScore({
-            symbol: String(position.symbol),
-            shares: Number(position.shares ?? 0),
-            avgCost: Number(position.avg_cost ?? position.entry_price ?? 0),
-            lastPrice: Number(eodEffectivePriceMap.get(position.symbol) ?? 0),
-            initialStop: finiteNumber(position.initial_stop),
-            trailingStop: finiteNumber(position.trailing_stop),
-            highestSinceEntry: finiteNumber(position.highest_since_entry),
-            tp1Hit: Boolean(position.tp1_hit),
-          }),
-        })),
-      })
-    }
-  }
-  const eodDeRiskSymbols = new Set(Object.keys(eodDeRiskPlan?.reductions ?? {}))
-  {
-    const { writeAuditEntry } = await import('./riskAudit')
-    await writeAuditEntry(databaseForDataDomain(env, 'execution'), {
-      triggerEvent: 'eod_exit',
-      decision: eodDeRiskEvidenceMissing
-        ? 'deferred'
-        : eodDeRiskPlan?.required
-          ? 'adjusted'
-          : cb.halt ? 'halt' : 'executed',
-      riskState: cb,
-    })
-  }
+  const eodRiskEval = await evaluatePortfolioExitRisk(env, {
+    mode: 'eod',
+    sessionDate: eodToday,
+    positions: exitPositions,
+    quoteMap: exitQuoteMap,
+    cfg,
+    baseRisk: cb,
+    prevTradingDay: prevDay,
+  })
+  const eodHaltedRes = eodRiskEval.haltedResult
+  const eodHaltedMap = eodHaltedRes.halted
+  const eodHaltedSymbols = new Set<string>(eodHaltedMap.keys())
+  const eodEffectiveRisk = eodRiskEval.effectivePortfolioRisk
+  const eodDeRiskPlan = eodRiskEval.deRiskPlan
+  const eodDeRiskSymbols = eodRiskEval.deRiskSymbols
 
   const sellRecMap = new Map<string, any>()
   if (exitSymbols.length > 0) {
@@ -1027,13 +1380,15 @@ export async function runEODExit(env: Bindings): Promise<void> {
       resolveSltpForRegime(cfg, await getCurrentSltpRegime(env.KV)),
     )
     if (eodDeRiskSymbols.has(String(pos.symbol)) && decision.action !== 'full_sell') {
-      const sellShares = eodDeRiskPlan!.reductions[String(pos.symbol)]
-      decision = {
-        action: sellShares === Number(pos.shares) ? 'full_sell' : 'partial_sell',
-        sellShares,
-        exitIntentKind: 'risk_stop',
-        reason: `[PortfolioRisk] ${cb.marketRiskLevel ?? 'unknown'} current=${((eodDeRiskPlan?.currentExposure ?? 0) * 100).toFixed(1)}% target=${((eodDeRiskPlan?.targetExposure ?? 0) * 100).toFixed(1)}% owner=canonical_market_risk_runtime_v1`,
-      }
+      decision = buildPortfolioDeRiskExitDecision({
+        shares: Number(pos.shares),
+        sellShares: eodDeRiskPlan!.reductions[String(pos.symbol)],
+        risk: eodEffectiveRisk,
+        plan: eodDeRiskPlan!,
+        p9Triggered: eodRiskEval.p9Triggered,
+        substituteValuations: eodRiskEval.substituteValuations,
+        unvaluedMissingSymbols: eodRiskEval.missingValuationSymbols,
+      })
     }
 
     const positionTakeProfit = preparePositionTakeProfit({ lifecycle: pos.trade_lifecycle_json,
@@ -1331,36 +1686,18 @@ export async function pollIntradayStopLoss(
     if (quote) quoteMap.set(pos.symbol, quote)
   }
   const intradayToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  const rawMissingQuotePositions = positions.filter((pos: any) => !quoteMap.has(pos.symbol))
-  const intradayHaltedResult = rawMissingQuotePositions.length > 0
-    ? await resolveConfirmedHaltedHoldings(env, {
-      sessionDate: intradayToday,
-      symbols: rawMissingQuotePositions.map((pos: any) => String(pos.symbol)),
-      mode: 'intraday',
-      liveQuotes: quoteMap,
-      reuseIntradayCache: true,
-      refreshIfStale: true,
-    })
-    : {
-      sessionDate: intradayToday,
-      halted: new Map<string, HaltedHoldingRecord>(),
-      confirmedHaltSymbols: new Set<string>(),
-      confirmedHaltMeta: new Map(),
-      blockers: [],
-      cacheHit: false,
-    }
-  const confirmedHaltedMap = intradayHaltedResult.halted
-  const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
-  const haltedQuotePositions = rawMissingQuotePositions.filter((pos: any) => confirmedHaltedSymbols.has(String(pos.symbol)))
-  // board#816 CR r3 F1: dead-connection read-only quotes (connectionAlive === false) stay in quoteMap so
-  // stop-loss / TP / P9 / NAV still evaluate with the last same-day board trade price, while ALSO counting
-  // as missingQuotePositions so status='partial', missing_symbols, and holding_authoritative_market_data_unavailable
-  // accurately surface the disconnect. Confirmed halted holdings (Card #208) remain excluded.
-  const missingQuotePositions = positions.filter((pos: any) => {
-    const quote = quoteMap.get(pos.symbol)
-    if (!quote) return !confirmedHaltedSymbols.has(String(pos.symbol))
-    return quote.connectionAlive === false
+  const intradayRiskEval = await evaluatePortfolioExitRisk(env, {
+    mode: 'intraday',
+    sessionDate: intradayToday,
+    positions,
+    quoteMap,
+    cfg,
+    baseRisk: effectivePortfolioRisk,
   })
+  const confirmedHaltedMap = intradayRiskEval.haltedResult.halted
+  const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
+  const haltedQuotePositions = intradayRiskEval.haltedQuotePositions
+  const missingQuotePositions = intradayRiskEval.missingQuotePositions
   if (haltedQuotePositions.length > 0) {
     await Promise.all(haltedQuotePositions.map((pos: any) => recordHaltedHoldingNoOrderEventOnce(env, {
       tradeDate: intradayToday,
@@ -1370,38 +1707,7 @@ export async function pollIntradayStopLoss(
       skippedPaths: ['intraday_stop_loss', 'intraday_l4_exit', 'intraday_p9_derisk'],
     })))
   }
-  const effectivePriceMap = new Map<string, number>()
-  for (const [symbol, quote] of quoteMap) {
-    if (Number.isFinite(quote.last) && quote.last > 0) {
-      effectivePriceMap.set(symbol, Number(quote.last))
-    }
-  }
-  for (const [symbol, record] of confirmedHaltedMap) effectivePriceMap.set(symbol, record.last_close)
-  // Card #208 (r2 F2 / SPEC Appendix #12): on a resumption day when the holding has no live quote yet
-  // and no previous-session close because it was halted yesterday, mark at prior halted last close
-  // for VALUATION / P9 ONLY (do NOT add to confirmedHaltedSymbols or emit halted_holding_no_order).
-  const resumeValuationCandidates = missingQuotePositions
-    .map((pos: any) => String(pos.symbol))
-    .filter((symbol) => !effectivePriceMap.has(symbol) && !intradayHaltedResult.confirmedHaltSymbols.has(symbol))
-  if (resumeValuationCandidates.length > 0) {
-    try {
-      const prevTradingDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, intradayToday)
-      const prevCloses = await batchGetClosingPricesByDomain(env, resumeValuationCandidates, prevTradingDay).catch(() => new Map<string, number>())
-      const noPrevCloseSymbols = resumeValuationCandidates.filter((symbol) => !prevCloses.has(symbol))
-      if (noPrevCloseSymbols.length > 0) {
-        const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
-          previousSession: prevTradingDay,
-          symbols: noPrevCloseSymbols,
-          refreshTradeDate: intradayToday,
-        })
-        for (const [symbol, record] of priorHalted) {
-          effectivePriceMap.set(symbol, record.last_close)
-        }
-      }
-    } catch (error) {
-      console.warn('[StopLoss] resume-day prior-session halted fallback failed (fail-closed):', error)
-    }
-  }
+  const effectivePriceMap = intradayRiskEval.effectivePriceMap
   const recordMissingHoldingQuote = async (pos: any): Promise<void> => {
     const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
     const recent = await paperDomainDatabase(env).prepare(`
@@ -1467,70 +1773,11 @@ export async function pollIntradayStopLoss(
     }
     return intradayForbiddenBuysPromise
   }
-  let l4CurrentNav: number | null = null
-  let intradayDeRiskPlan: PortfolioDeRiskPlan | null = null
-  let p9Triggered = false
-  if (effectivePriceMap.size === positions.length) {
-    const account = await paperDomainDatabase(env).prepare(
-      'SELECT cash FROM paper_accounts WHERE id=?',
-    ).bind(paperAccountId()).first<{ cash: number }>()
-    if (!account) throw new Error('paper_account_missing_for_intraday_risk')
-    const positionsValue = positions.reduce((sum: number, position: any) => (
-      sum + Number(position.shares ?? 0) * Number(effectivePriceMap.get(position.symbol) ?? 0)
-    ), 0)
-    const settlement = await getUnsettledSettlementSummary(paperDomainDatabase(env), paperAccountId())
-    const corporateBounds = await corporateAccountRiskBounds(env, paperAccountId(), effectivePriceMap)
-    const totalPortfolio = computePaperTotalValue({
-      settledCash: Number(account.cash ?? 0),
-      positionsValue,
-      netUnsettledSettlement: settlement.netUnsettledSettlement,
-      corporateReceivablesValue: corporateBounds.lower,
-    })
-    if (corporateBounds.complete) l4CurrentNav = totalPortfolio
-    const riskConfig = await getRiskConfig(env.KV)
-    const p9Deps: LegacyLayerDeps = {
-      defaults: effectivePortfolioRisk,
-      effectiveBuy: effectivePortfolioRisk.buyConfThreshold,
-      effectiveSell: effectivePortfolioRisk.sellConfThreshold,
-    }
-    const p9 = await checkP9IntradayDrawdown(paperDomainDatabase(env), env.KV, paperAccountId(), intradayToday, totalPortfolio, riskConfig, p9Deps,
-      totalPortfolio + corporateBounds.upper - corporateBounds.lower)
-    p9Triggered = p9.state != null
-    effectivePortfolioRisk = mergeIntradayPortfolioRisk(effectivePortfolioRisk, p9.state)
-    if (effectivePortfolioRisk.deRiskExistingPositions && effectivePortfolioRisk.targetExposurePct != null) {
-      intradayDeRiskPlan = buildPortfolioDeRiskPlan({
-        totalPortfolio,
-        targetExposure: effectivePortfolioRisk.targetExposurePct,
-        minTradeValue: cfg.position.minPositionValue,
-        lockedSymbols: confirmedHaltedSymbols.size > 0 ? confirmedHaltedSymbols : undefined,
-        holdings: positions.map((position: any) => ({
-          symbol: String(position.symbol),
-          shares: Number(position.shares ?? 0),
-          price: Number(effectivePriceMap.get(position.symbol) ?? 0),
-          weakness: fiveSlotHoldingWeaknessScore({
-            symbol: String(position.symbol),
-            shares: Number(position.shares ?? 0),
-            avgCost: Number(position.avg_cost ?? position.entry_price ?? 0),
-            lastPrice: Number(effectivePriceMap.get(position.symbol) ?? 0),
-            initialStop: finiteNumber(position.initial_stop),
-            trailingStop: finiteNumber(position.trailing_stop),
-            highestSinceEntry: finiteNumber(position.highest_since_entry),
-            tp1Hit: Boolean(position.tp1_hit),
-          }),
-        })),
-      })
-    }
-    if (p9Triggered || intradayDeRiskPlan?.required) {
-      const { writeAuditEntry } = await import('./riskAudit')
-      await writeAuditEntry(databaseForDataDomain(env, 'execution'), {
-        triggerEvent: 'intraday_exit',
-        decision: intradayDeRiskPlan?.required ? 'adjusted' : effectivePortfolioRisk.halt ? 'halt' : 'executed',
-        side: 'sell',
-        riskState: effectivePortfolioRisk,
-      })
-    }
-  }
-  const intradayDeRiskSymbols = new Set(Object.keys(intradayDeRiskPlan?.reductions ?? {}))
+  effectivePortfolioRisk = intradayRiskEval.effectivePortfolioRisk
+  const l4CurrentNav = intradayRiskEval.l4CurrentNav
+  const intradayDeRiskPlan = intradayRiskEval.deRiskPlan
+  const p9Triggered = intradayRiskEval.p9Triggered
+  const intradayDeRiskSymbols = intradayRiskEval.deRiskSymbols
 
   await Promise.allSettled(
     [...quoteMap].map(([symbol, quote]) => putIntradayPrice(env.KV, symbol, quote.last, undefined, {
@@ -1603,13 +1850,15 @@ export async function pollIntradayStopLoss(
     )
     let riskDecision: ExitDecision | null = null
     if (intradayDeRiskSymbols.has(String(pos.symbol))) {
-      const sellShares = intradayDeRiskPlan!.reductions[String(pos.symbol)]
-      riskDecision = {
-        action: sellShares === Number(pos.shares) ? 'full_sell' : 'partial_sell',
-        sellShares,
-        exitIntentKind: 'risk_stop',
-        reason: `[PortfolioRisk] ${effectivePortfolioRisk.marketRiskLevel ?? (p9Triggered ? 'p9' : 'unknown')} current=${((intradayDeRiskPlan?.currentExposure ?? 0) * 100).toFixed(1)}% target=${((intradayDeRiskPlan?.targetExposure ?? 0) * 100).toFixed(1)}% owner=${p9Triggered ? 'p9_intraday_drawdown' : 'canonical_market_risk_runtime_v1'}`,
-      }
+      riskDecision = buildPortfolioDeRiskExitDecision({
+        shares: Number(pos.shares),
+        sellShares: intradayDeRiskPlan!.reductions[String(pos.symbol)],
+        risk: effectivePortfolioRisk,
+        plan: intradayDeRiskPlan!,
+        p9Triggered,
+        substituteValuations: intradayRiskEval.substituteValuations,
+        unvaluedMissingSymbols: intradayRiskEval.missingValuationSymbols,
+      })
     }
     const positionTakeProfit = intradayDeRiskSymbols.has(String(pos.symbol))
       ? { decision, progress: null }

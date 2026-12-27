@@ -43,6 +43,10 @@ except ImportError:  # pragma: no cover
 SCHEMA_VERSION = "stockvision-p5-infra-prereqs-v1"
 CHANGELOG_HEALTH_SCHEMA_VERSION = "stockvision-p5-changelog-health-v1"
 REQUIRED_W4_ROLES: tuple[str, ...] = ("sv_trade", "sv_controller", "sv_readonly")
+MAIN_WRANGLER_TOML = common.REPO_ROOT / "worker" / "wrangler.toml"
+MONITORING_WRANGLER_TOML = common.REPO_ROOT / "worker" / "wrangler.monitoring.toml"
+# pg_migrate.py / apply_formal_sql.py ledger.
+MIGRATION_LEDGER = ("sv_mirror", "applied_sql_v1")
 DEFAULT_CHANGELOG_WARN_BYTES = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_CHANGELOG_WARN_ROWS = 500_000
 
@@ -100,7 +104,7 @@ def probe_cloudsql_instance_ro(
 
 def probe_controller_strict_env_ro(
     *,
-    service_name: str = "stockvision-controller",
+    service_name: str = "ml-controller",
     region: str = "asia-east1",
     cmd_runner: Callable[[Sequence[str]], tuple[int, str, str]] = _run_ro_command,
 ) -> dict[str, Any]:
@@ -147,82 +151,44 @@ def probe_controller_strict_env_ro(
     }
 
 
-def _check_wrangler_hyperdrive_binding(wrangler_path: Path) -> tuple[bool, list[str]]:
-    if not wrangler_path.is_file():
-        return False, []
-    cfg = tomllib.loads(wrangler_path.read_text(encoding="utf-8"))
-    hd = cfg.get("hyperdrive") or []
-    bindings: list[str] = []
-    if isinstance(hd, list):
-        for item in hd:
-            if isinstance(item, dict) and str(item.get("binding") or "").strip() and str(item.get("id") or "").strip():
-                bindings.append(str(item["binding"]).strip())
-    return len(bindings) > 0, bindings
-
-
 def probe_hyperdrive_bindings_ro(
     *,
-    main_wrangler_toml: Path | None = None,
-    monitoring_wrangler_toml: Path | None = None,
     account_id: str | None = None,
     api_token: str | None = None,
     opener: Callable[..., Any] | None = None,
-    require_live_cf_api: bool = True,
 ) -> dict[str, Any]:
-    """Read-only check that Main Worker & Monitoring Worker have Hyperdrive bindings and live CF Hyperdrive exists."""
-    main_toml = main_wrangler_toml or (common.REPO_ROOT / "worker" / "wrangler.toml")
-    mon_toml = monitoring_wrangler_toml or (common.REPO_ROOT / "monitoring-worker" / "wrangler.toml")
-
-    main_ok, main_bindings = _check_wrangler_hyperdrive_binding(main_toml)
-    mon_ok, mon_bindings = _check_wrangler_hyperdrive_binding(mon_toml)
-
-    live_config_count: int | None = None
-    live_api_ok = not require_live_cf_api
-    api_error: str | None = None
-
-    if require_live_cf_api:
-        acct = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
-        tok = (api_token or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+    """Read the Hyperdrive bindings of the two deployed Workers (GET only; a config file proves nothing live)."""
+    acct = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    tok = (api_token or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+    bindings: dict[str, list[str]] = {}
+    errors: dict[str, str] = {}
+    for label, toml_path in (("main_worker", MAIN_WRANGLER_TOML), ("monitoring_worker", MONITORING_WRANGLER_TOML)):
+        bindings[label] = []
         if not acct or not tok:
-            api_error = "missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN"
-        else:
-            url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/hyperdrive/configs"
+            errors[label] = "missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN"
+            continue
+        try:
+            script = str(tomllib.loads(toml_path.read_text(encoding="utf-8"))["name"])
             req = urllib.request.Request(
-                url,
+                f"https://api.cloudflare.com/client/v4/accounts/{acct}/workers/scripts/{script}/settings",
                 method="GET",
-                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                headers={"Authorization": f"Bearer {tok}"},
             )
-            fn = opener or urllib.request.urlopen
-            try:
-                with fn(req, timeout=30) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                if isinstance(payload, dict) and payload.get("success") is True and isinstance(payload.get("result"), list):
-                    live_config_count = len(payload["result"])
-                    live_api_ok = live_config_count > 0
-                else:
-                    api_error = "hyperdrive_api_unsuccessful"
-            except Exception as exc:
-                api_error = common.sanitize_text(str(exc), (tok, acct))[:160]
-
+            with (opener or urllib.request.urlopen)(req, timeout=30) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if payload.get("success") is not True:
+                raise RuntimeError("worker_settings_unsuccessful")
+            bindings[label] = [
+                str(b.get("name")) for b in payload["result"]["bindings"] if b.get("type") == "hyperdrive" and b.get("id")
+            ]
+        except Exception as exc:
+            errors[label] = common.sanitize_text(f"{type(exc).__name__}: {exc}", (tok, acct))[:160]
     return {
-        "main_worker_hyperdrive_bound": bool(main_ok and live_api_ok),
-        "monitoring_worker_hyperdrive_bound": bool(mon_ok and live_api_ok),
-        "main_worker_bindings": main_bindings,
-        "monitoring_worker_bindings": mon_bindings,
-        "live_hyperdrive_config_count": live_config_count,
-        "live_api_ok": live_api_ok,
-        "error": api_error,
-        "raw": json.dumps(
-            {
-                "main_ok": main_ok,
-                "mon_ok": mon_ok,
-                "main_bindings": main_bindings,
-                "mon_bindings": mon_bindings,
-                "live_config_count": live_config_count,
-                "live_api_ok": live_api_ok,
-            },
-            sort_keys=True,
-        ),
+        "main_worker_hyperdrive_bound": bool(bindings["main_worker"]),
+        "monitoring_worker_hyperdrive_bound": bool(bindings["monitoring_worker"]),
+        "live_bindings": bindings,
+        "error": errors or None,
+        "raw": json.dumps({"live_bindings": bindings, "errors": errors}, sort_keys=True),
     }
 
 
@@ -255,34 +221,24 @@ def probe_pg_roles_migrations_and_changelog_ro(
                         missing_schema_usage.append(f"{role}:{dom}:no_usage")
             role_grants_ok = len(missing_roles) == 0 and len(missing_schema_usage) == 0
 
-            # 2. Migration ledger cleanliness check (`sv_compat.pg_migrations` or `sv_compat.schema_migrations`)
-            cur.execute(
-                """
-                SELECT table_name
-                  FROM information_schema.tables
-                 WHERE table_schema = 'sv_compat'
-                   AND table_name IN ('pg_migrations', 'schema_migrations', 'pg_migrate_ledger')
-                 ORDER BY table_name
-                """
-            )
-            ledger_tables = [str(r[0]) for r in cur.fetchall()]
-            dirty_migrations = 0
+            # 2. Migration ledger: a missing or empty ledger is not "clean".
+            ledger_name = ".".join(MIGRATION_LEDGER)
             migrations_applied = 0
+            dirty_migrations: int | None = None
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (ledger_name,))
+            ledger_tables = [ledger_name] if cur.fetchone()[0] else []
             if ledger_tables:
-                ltbl = ledger_tables[0]
                 cur.execute(
-                    "SELECT column_name FROM information_schema.columns WHERE table_schema = 'sv_compat' AND table_name = %s",
-                    (ltbl,),
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_schema = %s AND table_name = %s AND column_name = 'status'",
+                    MIGRATION_LEDGER,
                 )
-                lcols = {str(r[0]) for r in cur.fetchall()}
-                cur.execute(f"SELECT COUNT(*) FROM sv_compat.{common.qident(ltbl)}")
-                migrations_applied = int(cur.fetchone()[0])
-                if "status" in lcols:
+                if cur.fetchone():
                     cur.execute(
-                        f"SELECT COUNT(*) FROM sv_compat.{common.qident(ltbl)} "
-                        "WHERE lower(COALESCE(status, '')) NOT IN ('applied', 'ok', 'success', 'baseline')"
+                        "SELECT COUNT(*), COUNT(*) FILTER (WHERE COALESCE(status, '') NOT IN ('applied', 'baseline')) "
+                        f"FROM {ledger_name}"
                     )
-                    dirty_migrations = int(cur.fetchone()[0])
+                    migrations_applied, dirty_migrations = cur.fetchone()
 
             # 3. Changelog table health & size (SPEC §8.2 #8 daily check)
             cur.execute("SELECT to_regclass('sv_compat.p5_cutover_changelog_v1') IS NOT NULL")
@@ -291,6 +247,7 @@ def probe_pg_roles_migrations_and_changelog_ro(
             chg_expanded_keys = 0
             chg_bytes = 0
             chg_triggers = 0
+            untracked: list[str] = []
             if chg_exists:
                 cur.execute(
                     "SELECT COUNT(*), COALESCE(SUM(array_length(pk_rows, 1)), 0) FROM sv_compat.p5_cutover_changelog_v1"
@@ -313,9 +270,26 @@ def probe_pg_roles_migrations_and_changelog_ro(
                     (list(domains),),
                 )
                 chg_triggers = int(cur.fetchone()[0] or 0)
+                # One table without its triggers loses writes silently, so count them per table.
+                cur.execute(
+                    """
+                    SELECT n.nspname, c.relname
+                      FROM pg_class c
+                      JOIN pg_namespace n ON n.oid = c.relnamespace
+                      LEFT JOIN pg_trigger t
+                        ON t.tgrelid = c.oid AND t.tgname LIKE 'p5_chg_trg_%%' AND t.tgenabled <> 'D'
+                     WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname = ANY(%s)
+                     GROUP BY 1, 2
+                    HAVING COUNT(t.oid) < 4
+                     ORDER BY 1, 2
+                    """,
+                    (list(domains),),
+                )
+                untracked = [f"{d}.{t}" for d, t in cur.fetchall() if not common.is_excluded_backfill_table(str(t))]
 
-            pg_migrations_clean = dirty_migrations == 0 and chg_exists and chg_triggers > 0
-            chg_alert = (not chg_exists) or chg_triggers == 0 or chg_bytes > warn_bytes or chg_rows > warn_rows
+            triggers_complete = chg_exists and chg_triggers > 0 and not untracked
+            pg_migrations_clean = dirty_migrations == 0 and migrations_applied > 0 and triggers_complete
+            chg_alert = (not triggers_complete) or chg_bytes > warn_bytes or chg_rows > warn_rows
 
     summary = {
         "role_grants_verified": role_grants_ok,
@@ -331,6 +305,7 @@ def probe_pg_roles_migrations_and_changelog_ro(
             "expanded_key_count": chg_expanded_keys,
             "total_bytes": chg_bytes,
             "trigger_count": chg_triggers,
+            "tables_without_triggers": untracked,
             "alert_required": chg_alert,
             "warn_bytes": warn_bytes,
             "warn_rows": warn_rows,
@@ -347,7 +322,7 @@ def run_infra_prereqs_probe(
     target: str = "trial",
     domains: Sequence[str] = common.CUTOVER_DOMAIN_ORDER,
     instance: str = "stockvision-pg-formal",
-    controller_service: str = "stockvision-controller",
+    controller_service: str = "ml-controller",
     region: str = "asia-east1",
     pg_dsn: str | None = None,
     kv_get: Callable[[str], str | None] | None = None,
@@ -506,7 +481,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", choices=("formal", "trial"), default="trial")
     p.add_argument("--domains", default=",".join(common.CUTOVER_DOMAIN_ORDER))
     p.add_argument("--instance", default="stockvision-pg-formal")
-    p.add_argument("--controller-service", default="stockvision-controller")
+    p.add_argument("--controller-service", default="ml-controller")
     p.add_argument("--region", default="asia-east1")
     p.add_argument("--formal-proxy-port", type=int, default=None)
     p.add_argument("--formal-db", default=None)
@@ -524,6 +499,10 @@ def main(argv: list[str] | None = None) -> int:
     domains = [d.strip() for d in args.domains.split(",") if d.strip()]
     try:
         pg_dsn = args.pg_dsn
+        if args.target == "formal" and not args.changelog_health and (pg_dsn or args.formal_proxy_port is None):
+            raise ValueError("REFUSED: a formal receipt must read the formal DB through --formal-proxy-port, not a test DSN")
+        if args.target == "formal" and args.formal_db not in (None, common.PROD_FORMAL_DB_NAME):
+            raise ValueError("REFUSED: a formal receipt must read the formal DB")
         if pg_dsn is None and args.formal_proxy_port is not None:
             import p5_export_import as exp_imp
 

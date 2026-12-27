@@ -131,6 +131,8 @@ def run_rollback_to_d1(
             pause_fn=pause_fn,
             kv_put=kv_put,
             kv_get=kv_get,
+            active_freeze_receipt=freeze_receipt,
+            sleeper=sleeper,
             out_path=out_path.with_suffix(".freeze.json") if out_path is not None else None,
         )
         if target == "local" and scheduler_state_file is not None:
@@ -339,7 +341,8 @@ def run_rollback_to_d1(
     if apply and resume_d1_retention and reconcile_diff == 0:
         s5_t0 = time.monotonic()
         s5_start = common.utc_now_iso()
-        src_freeze = freeze_receipt or rollback_freeze_receipt
+        # Prod: this run's own freeze already carries the cutover states when that freeze was never released.
+        src_freeze = rollback_freeze_receipt if target == "prod" else (freeze_receipt or rollback_freeze_receipt)
         if src_freeze is not None and src_freeze.get("original_job_states"):
             unfreeze_res = freeze_mod.run_unfreeze_writes(
                 freeze_receipt=src_freeze,
@@ -353,6 +356,8 @@ def run_rollback_to_d1(
                 resume_fn=resume_fn,
                 kv_put=kv_put,
                 kv_get=kv_get,
+                sleeper=sleeper,
+                out_path=out_path.with_suffix(".unfreeze.json") if out_path is not None else None,
             )
             ret8_set = set(common.RESUMABLE_RETENTION_JOBS_8)
             for jid in unfreeze_res["restored_verified_jobs"]:

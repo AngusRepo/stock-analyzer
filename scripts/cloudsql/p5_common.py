@@ -54,7 +54,7 @@ TRIAL_FORMAL_DB_NAME = "sv_trial_20270102"
 
 # SA Decision #1: Changelog migration & table metadata.
 CHANGELOG_MIGRATION_PATH: Path = (
-    SCRIPT_DIR / "pg_migrations" / "sv_compat" / "0003_p5_cutover_changelog_triggers.sql"
+    SCRIPT_DIR / "pg_migrations" / "sv_compat" / "0005_p5_cutover_changelog_triggers.sql"
 )
 CHANGELOG_TABLE_FQN = "sv_compat.p5_cutover_changelog_v1"
 CHANGELOG_TRIGGER_PREFIX = "p5_chg_trg_"

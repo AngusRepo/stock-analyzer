@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -93,6 +94,8 @@ def validate_external_receipt_envelope(
     max_age_hours: int | None = None,
     require_formal_target: bool = True,
     now_utc: dt.datetime | None = None,
+    raw_file_sha256: str | None = None,
+    check_raw_file: bool = False,
 ) -> list[str]:
     """SPEC §8.2 #7 strict validator for the 6 external gate receipts.
 
@@ -155,6 +158,8 @@ def validate_external_receipt_envelope(
     raw_sha = str(receipt.get("raw_output_sha256") or "").strip().lower()
     if not raw_sha or not _SHA256_RE.fullmatch(raw_sha):
         problems.append("raw_output_sha256")
+    elif check_raw_file and raw_sha.removeprefix("sha256:") != raw_file_sha256:
+        problems.append("raw_output_file_missing" if raw_file_sha256 is None else "raw_output_file_sha256")
 
     return problems
 
@@ -220,8 +225,23 @@ def load_evidence_from_raw_receipts(
             return None
         return json.loads(path.read_text(encoding="utf-8"))
 
+    # SPEC §8.2 #7: `<x>_receipt.json` ships with the tool output it was made from, `<x>_raw.json`.
+    raw_shas: dict[str, str | None] = {}
+    for name, path in (
+        ("scope_audit_receipt", scope_audit_receipt_path),
+        ("registry_receipt", registry_receipt_path),
+        ("w5_parity_receipt", w5_parity_receipt_path),
+        ("prior_day_receipt", prior_day_receipt_path),
+        ("premarket_latency_receipt", premarket_latency_receipt_path),
+        ("infra_prereqs_receipt", infra_prereqs_receipt_path),
+    ):
+        raw = path.with_name(path.name.replace("_receipt.json", "_raw.json")) if path is not None else None
+        usable = raw is not None and raw != path and raw.is_file()
+        raw_shas[name] = hashlib.sha256(raw.read_bytes()).hexdigest() if usable else None
+
     return {
         "raw_receipts_mode": True,
+        "raw_file_sha256": raw_shas,
         "export_import_receipt": _read_json(export_import_receipt_path),
         "scope_audit_receipt": _read_json(scope_audit_receipt_path),
         "registry_receipt": _read_json(registry_receipt_path),
@@ -315,6 +335,7 @@ def evaluate_cutover_gates(
     gates: dict[str, dict[str, Any]] = {}
     failing_gates: list[str] = []
     raw_mode = bool(require_raw_receipts or evidence.get("raw_receipts_mode") is True)
+    raw_shas: Mapping[str, Any] = evidence.get("raw_file_sha256") or {}
 
     def _record(gate_id: str, ok: bool, detail: dict[str, Any]) -> None:
         gates[gate_id] = {"ok": bool(ok), **detail}
@@ -414,6 +435,8 @@ def evaluate_cutover_gates(
             validate_external_receipt_envelope(
                 scope_rec,
                 receipt_name="scope_audit_receipt",
+                raw_file_sha256=raw_shas.get("scope_audit_receipt"),
+                check_raw_file=True,
                 expected_schema_version=SCOPE_AUDIT_SCHEMA_VERSION,
             )
             if raw_mode
@@ -462,6 +485,8 @@ def evaluate_cutover_gates(
             validate_external_receipt_envelope(
                 reg_rec,
                 receipt_name="registry_receipt",
+                raw_file_sha256=raw_shas.get("registry_receipt"),
+                check_raw_file=True,
                 expected_schema_version=REGISTRY_AUDIT_SCHEMA_VERSION,
             )
             if raw_mode
@@ -505,6 +530,8 @@ def evaluate_cutover_gates(
             validate_external_receipt_envelope(
                 w5,
                 receipt_name="w5_parity_receipt",
+                raw_file_sha256=raw_shas.get("w5_parity_receipt"),
+                check_raw_file=True,
                 expected_schema_version=W5_PARITY_SCHEMA_VERSION,
             )
             if raw_mode
@@ -596,6 +623,8 @@ def evaluate_cutover_gates(
             validate_external_receipt_envelope(
                 prior,
                 receipt_name="prior_day_receipt",
+                raw_file_sha256=raw_shas.get("prior_day_receipt"),
+                check_raw_file=True,
                 expected_schema_version=PRIOR_DAY_SCHEMA_VERSION,
             )
             if raw_mode
@@ -627,6 +656,8 @@ def evaluate_cutover_gates(
             validate_external_receipt_envelope(
                 pm,
                 receipt_name="premarket_latency_receipt",
+                raw_file_sha256=raw_shas.get("premarket_latency_receipt"),
+                check_raw_file=True,
                 expected_schema_version=PREMARKET_LATENCY_SCHEMA_VERSION,
             )
             if raw_mode
@@ -687,6 +718,8 @@ def evaluate_cutover_gates(
                 infra_provenance = validate_external_receipt_envelope(
                     infra_pre,
                     receipt_name="infra_prereqs_receipt",
+                    raw_file_sha256=raw_shas.get("infra_prereqs_receipt"),
+                    check_raw_file=True,
                     expected_schema_version=PREREQ_CHECKS_SCHEMA_VERSION,
                 )
                 for p_err in infra_provenance:

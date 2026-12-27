@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import hashlib
 import json
 import sqlite3
 import sys
@@ -543,8 +544,10 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
         "started_at": now_iso,
         "finished_at": now_iso,
         "target": "formal",
-        "raw_output_sha256": "sha256:" + ("a" * 64),
+        "raw_output_sha256": "sha256:" + hashlib.sha256(b"{}").hexdigest(),
     }
+    for name in ("scope_audit", "registry", "w5_parity", "prior_day", "premarket_latency", "infra_prereqs"):
+        (rdir / f"{name}_raw.json").write_text("{}", encoding="utf-8")
     (rdir / "export_import_receipt.json").write_text(
         json.dumps(
             {

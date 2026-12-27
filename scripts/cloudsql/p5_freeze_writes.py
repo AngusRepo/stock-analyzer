@@ -296,6 +296,7 @@ def probe_http_inflight_endpoint(
     opener: Callable[..., Any] | None = None,
     require_active_count_only: bool = False,
     expected_freeze_version: str | None = None,
+    auth_header: str = "Authorization",
 ) -> int:
     """Query a status endpoint (Modal active calls / Worker & Controller freeze status); fail closed on unknown.
 
@@ -310,7 +311,7 @@ def probe_http_inflight_endpoint(
         raise WriteFreezeProbeUnknownError(f"{probe_name}_probe_unconfigured: status URL missing")
     headers = {"Accept": "application/json"}
     if bearer_token:
-        headers["Authorization"] = f"Bearer {bearer_token}"
+        headers[auth_header] = f"Bearer {bearer_token}" if auth_header == "Authorization" else bearer_token
     req = urllib.request.Request(clean_url, method="GET", headers=headers)
     fn = opener or urllib.request.urlopen
     try:
@@ -344,10 +345,17 @@ def probe_http_inflight_endpoint(
         is_frozen = body.get("write_freeze_active") is True or body.get("frozen") is True
         if not is_frozen:
             raise WriteFreezeProbeUnknownError(f"{probe_name}_write_freeze_not_active")
-        if expected_freeze_version and body.get("version") not in (None, expected_freeze_version):
-            raise WriteFreezeProbeUnknownError(
-                f"{probe_name}_write_freeze_version_mismatch:expected={expected_freeze_version}:got={body.get('version')!r}"
-            )
+        if expected_freeze_version:
+            # Top-level `version` is the service's own release. The flag this service saw is `write_freeze.raw_value`.
+            flag = body.get("write_freeze")
+            try:
+                seen = json.loads(flag["raw_value"])["version"] if isinstance(flag, dict) else body.get("version")
+            except (KeyError, TypeError, ValueError):
+                seen = None
+            if seen != expected_freeze_version:
+                raise WriteFreezeProbeUnknownError(
+                    f"{probe_name}_write_freeze_version_mismatch:expected={expected_freeze_version}:got={seen!r}"
+                )
         if "active_count" in body:
             val = body["active_count"]
         elif "in_flight" in body:
@@ -371,16 +379,19 @@ def probe_services_write_freeze_status(
     bearer_token: str | None = None,
     opener: Callable[..., Any] | None = None,
     expected_freeze_version: str | None = None,
+    service_auth: Mapping[str, tuple[str, str | None]] | None = None,
 ) -> int:
-    """SPEC §8.2 #2: Verify EVERY configured service (Worker, Controller) reports write-freeze active."""
+    """SPEC §8.2 #2: every service (Worker, Controller, execution gateway) must report write-freeze active."""
     if not service_urls:
         raise WriteFreezeProbeUnknownError("admin_apis_probe_unconfigured: no service freeze status URLs")
     total = 0
     for svc_name, svc_url in sorted(service_urls.items()):
+        auth_header, token = (service_auth or {}).get(svc_name, ("Authorization", bearer_token))
         total += probe_http_inflight_endpoint(
             probe_name=svc_name,
             url=svc_url,
-            bearer_token=bearer_token,
+            bearer_token=token,
+            auth_header=auth_header,
             opener=opener,
             require_active_count_only=False,
             expected_freeze_version=expected_freeze_version,
@@ -394,6 +405,7 @@ def build_prod_writer_probes(
     modal_status_url: str | None = None,
     admin_status_url: str | None = None,
     controller_status_url: str | None = None,
+    gateway_status_url: str | None = None,
     admin_token: str | None = None,
     opener: Callable[..., Any] | None = None,
     expected_freeze_version: str | None = None,
@@ -407,9 +419,12 @@ def build_prod_writer_probes(
     )
     ctrl_url = controller_status_url or os.environ.get("STOCKVISION_CONTROLLER_FREEZE_STATUS_URL")
     token = admin_token or os.environ.get("STOCKVISION_ADMIN_API_TOKEN")
-    service_urls: dict[str, str | None] = {"worker_admin_apis": worker_url}
-    if ctrl_url:
-        service_urls["controller_write_freeze"] = ctrl_url
+    # An empty URL is refused by the probe, so no service can be left out silently.
+    service_urls: dict[str, str | None] = {
+        "worker_admin_apis": worker_url,
+        "controller_write_freeze": ctrl_url,
+        "execution_gateway": gateway_status_url or os.environ.get("STOCKVISION_GATEWAY_FREEZE_STATUS_URL"),
+    }
     return {
         "cloud_run_jobs": lambda: probe_cloud_run_inflight_gcloud(region=region),
         "cloudflare_queues": lambda: probe_cloudflare_queues_rest(opener=opener),
@@ -425,6 +440,11 @@ def build_prod_writer_probes(
             bearer_token=token,
             opener=opener,
             expected_freeze_version=expected_freeze_version,
+            service_auth={
+                "worker_admin_apis": ("Authorization", token),
+                "controller_write_freeze": ("X-Controller-Token", os.environ.get("STOCKVISION_CONTROLLER_TOKEN")),
+                "execution_gateway": ("Authorization", os.environ.get("STOCKVISION_GATEWAY_TOKEN")),
+            },
         ),
     }
 
@@ -434,6 +454,7 @@ def _preflight_prod_probe_config(
     modal_status_url: str | None = None,
     admin_status_url: str | None = None,
     controller_status_url: str | None = None,
+    gateway_status_url: str | None = None,
 ) -> None:
     """Fail closed BEFORE mutating KV/schedulers if mandatory prod probe env vars/URLs are unconfigured,
     WITHOUT querying freeze-status endpoints before `db:maintenance:write_freeze` is written (§8.2 #2)."""
@@ -454,7 +475,10 @@ def _preflight_prod_probe_config(
     ).strip()
     if not worker_url:
         raise WriteFreezeProbeUnknownError("admin_apis_probe_unconfigured: status URL missing")
-    _ = controller_status_url
+    if not (controller_status_url or os.environ.get("STOCKVISION_CONTROLLER_FREEZE_STATUS_URL") or "").strip():
+        raise WriteFreezeProbeUnknownError("controller_write_freeze_probe_unconfigured: status URL missing")
+    if not (gateway_status_url or os.environ.get("STOCKVISION_GATEWAY_FREEZE_STATUS_URL") or "").strip():
+        raise WriteFreezeProbeUnknownError("execution_gateway_probe_unconfigured: status URL missing")
 
 
 def evaluate_writer_probes_fail_closed(
@@ -553,6 +577,14 @@ def saved_original_states(receipt_path: Path | None) -> dict[str, str]:
     return {str(k): str(v).upper() for k, v in (prior.get("original_job_states") or {}).items()}
 
 
+def _flag_is_frozen(raw: str | None) -> bool:
+    try:
+        value = json.loads(raw) if raw else None
+    except ValueError:
+        return False
+    return value is True or (isinstance(value, dict) and value.get("frozen") is True)
+
+
 def all_retention_jobs_paused(*, location: str = "asia-east1") -> bool:
     """PG retention only runs from these 18 scheduler jobs, so PAUSED on all of them is the live OFF readback."""
     live = list_scheduler_states_gcloud(location=location)
@@ -601,12 +633,14 @@ def run_freeze_writes(
     modal_status_url: str | None = None,
     worker_status_url: str | None = None,
     controller_status_url: str | None = None,
+    gateway_status_url: str | None = None,
     inflight_probe_fn: Callable[[], int] | None = None,
     writer_probes: Mapping[str, Callable[[], Any]] | None = None,
     list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
     pause_fn: Callable[[str], None] | None = None,
     kv_put: Callable[[str, str], None] | None = None,
     kv_get: Callable[[str], str | None] | None = None,
+    active_freeze_receipt: Mapping[str, Any] | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
     """Freeze ALL writers (SA #3 + SPEC §8.2 #2-#3), preserve original scheduler states (SA #9), and record T0.
@@ -769,7 +803,22 @@ def run_freeze_writes(
         elif target == "prod":
             if out_path is None:
                 raise ValueError("REFUSED (SA #9): prod freeze needs --out; it holds the only copy of the job states")
+            if (
+                kv_put is not None
+                and write_freeze_propagation_wait_sec is not None
+                and write_freeze_propagation_wait_sec < PROD_WRITE_FREEZE_PROPAGATION_WAIT_SEC
+            ):
+                raise ValueError("REFUSED (SPEC §8.2 #2): prod write-freeze wait must be >= 120s")
             prior_states = saved_original_states(out_path)
+            # Flag still on = an earlier freeze was never released, so its receipt holds the real job states.
+            # Flag off = that freeze was restored; its receipt no longer describes the jobs.
+            if kv_get is not None and _flag_is_frozen(kv_get(common.WRITE_FREEZE_KV_KEY)):
+                earlier = (active_freeze_receipt or {}).get("original_job_states") or {}
+                prior_states = {**{str(k): str(v).upper() for k, v in earlier.items()}, **prior_states}
+                if not prior_states:
+                    raise WriteFreezeProbeUnknownError(
+                        "REFUSED (SA #9): writes are already frozen; pass the receipt that holds the original job states"
+                    )
             # SA #3 + SPEC §8.2 #2: Validate prod probe config exists before mutating anything,
             # WITHOUT calling freeze-status endpoints before `db:maintenance:write_freeze` is written!
             effective_probes: Mapping[str, Callable[[], Any]] | None = writer_probes
@@ -778,18 +827,27 @@ def run_freeze_writes(
                     modal_status_url=modal_status_url,
                     admin_status_url=worker_status_url,
                     controller_status_url=controller_status_url,
+                    gateway_status_url=gateway_status_url,
                 )
                 effective_probes = build_prod_writer_probes(
                     region=location,
                     modal_status_url=modal_status_url,
                     admin_status_url=worker_status_url,
                     controller_status_url=controller_status_url,
+                    gateway_status_url=gateway_status_url,
                     expected_freeze_version=freeze_version if kv_put is not None else None,
                 )
 
             # SA #9 / CR #18: Query live scheduler states BEFORE pausing!
             list_fn = list_scheduler_states_fn or (lambda: list_scheduler_states_gcloud(location=location))
             live_states_before = dict(list_fn())
+            # A job created after the repo manifest would keep writing through the whole freeze.
+            known = set(jobs_to_pause) | set(dormant_ret_8) | set(classified["readonly_monitor_jobs"])
+            unlisted = sorted(j for j, s in live_states_before.items() if str(s).upper() != "PAUSED" and j not in known)
+            if unlisted:
+                raise WriteFreezeProbeUnknownError(
+                    f"REFUSED (SA #3): live scheduler jobs missing from the manifest, may write: {unlisted}"
+                )
             for jid in sorted(set(jobs_to_pause) | set(dormant_ret_8)):
                 st_val = live_states_before.get(jid)
                 if st_val is None:
@@ -973,6 +1031,7 @@ def run_unfreeze_writes(
     resume_fn: Callable[[str], None] | None = None,
     kv_put: Callable[[str, str], None] | None = None,
     kv_get: Callable[[str], str | None] | None = None,
+    sleeper: Callable[[float], None] = time.sleep,
     now_utc: dt.datetime | None = None,
     deadline_tw: str = common.SCHEDULER_RESTORE_DEADLINE_TW,
     out_path: Path | None = None,
@@ -1001,6 +1060,9 @@ def run_unfreeze_writes(
     paused_all = set(freeze_receipt.get("paused_before_failure") or ()) | set(
         freeze_receipt.get("paused_write_schedulers") or ()
     ) | set(freeze_receipt.get("paused_retention_jobs") or ())
+    if freeze_receipt.get("status") == "FREEZE_INCOMPLETE":
+        # A killed freeze never wrote its last pauses down; resuming a running job changes nothing.
+        paused_all = set(orig_states)
     paused_targets = paused_all if include_resumable_retention_8 else paused_all - ret8_set
 
     jobs_to_restore: list[str] = []
@@ -1048,6 +1110,15 @@ def run_unfreeze_writes(
 
     if apply:
         try:
+            if kv_put is not None:
+                # Flag first: jobs resumed under a live flag are skipped by the services and lose that run.
+                kv_put(common.WRITE_FREEZE_KV_KEY, json.dumps({"frozen": False, "at": common.utc_now_iso()}))
+                if kv_get is not None:
+                    rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
+                    if rb_wf.get("frozen") is not False:
+                        raise UnfreezeError("admin_write_unfreeze_kv_readback_failed")
+                if target == "prod":
+                    sleeper(PROD_WRITE_FREEZE_PROPAGATION_WAIT_SEC)
             if target == "local":
                 if scheduler_state_file is None or not scheduler_state_file.exists():
                     raise ValueError("--scheduler-state-file is required for local unfreeze")
@@ -1093,13 +1164,6 @@ def run_unfreeze_writes(
                         raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
             else:
                 raise ValueError(f"Unsupported target: {target!r}")
-
-            if kv_put is not None:
-                kv_put(common.WRITE_FREEZE_KV_KEY, json.dumps({"frozen": False, "at": common.utc_now_iso()}))
-                if kv_get is not None:
-                    rb_wf = json.loads(kv_get(common.WRITE_FREEZE_KV_KEY) or "{}")
-                    if rb_wf.get("frozen") is not False:
-                        raise UnfreezeError("admin_write_unfreeze_kv_readback_failed")
         except Exception as exc:
             _write_unfreeze_incomplete(str(exc))
             if isinstance(exc, UnfreezeError):
@@ -1175,6 +1239,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--modal-status-url", default=None)
     p.add_argument("--worker-freeze-status-url", default=None)
     p.add_argument("--controller-freeze-status-url", default=None)
+    p.add_argument("--gateway-freeze-status-url", default=None)
     p.add_argument("--out", type=Path, default=None, help="Output redacted receipt JSON path")
     return p
 
@@ -1220,6 +1285,7 @@ def main(argv: list[str] | None = None) -> int:
                 modal_status_url=args.modal_status_url,
                 worker_status_url=args.worker_freeze_status_url,
                 controller_status_url=args.controller_freeze_status_url,
+                gateway_status_url=args.gateway_freeze_status_url,
                 kv_put=kv_put,
                 kv_get=kv_get,
                 out_path=args.out,

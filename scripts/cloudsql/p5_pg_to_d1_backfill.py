@@ -30,6 +30,7 @@ Claude SA Decisions enforced:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import os
@@ -224,9 +225,10 @@ class SqliteD1BatchWriter:
                 f"SELECT DISTINCT substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) AS d "
                 f"FROM {common.qident(tbl)} "
                 f"WHERE {common.qident(dcol)} IS NOT NULL "
+                f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) <= ? "
                 f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' "
                 f"ORDER BY d DESC LIMIT ?",
-                (int(limit),),
+                (_today_tw(), int(limit)),
             ).fetchall()
             out[tbl] = [str(r[0]) for r in rows if r and r[0]]
         return out
@@ -493,11 +495,9 @@ class D1RestBatchWriter:
                 raise RuntimeError(f"d1_rest_count_batch_mismatch:{domain}:{len(res)}!={len(chunk)}")
             for tbl, entry in zip(chunk, res):
                 rows = entry.get("results") or []
-                if rows and isinstance(rows[0], dict):
-                    first_val = rows[0].get("cnt", next(iter(rows[0].values()), 0))
-                    out[tbl] = int(first_val or 0)
-                else:
-                    out[tbl] = 0
+                if not rows or not isinstance(rows[0], dict) or not isinstance(rows[0].get("cnt"), int):
+                    raise RuntimeError(f"d1_rest_count_unreadable:{domain}.{tbl}")
+                out[tbl] = rows[0]["cnt"]
         return out
 
     def fetch_domain_recent_dates(
@@ -516,10 +516,11 @@ class D1RestBatchWriter:
                         f"SELECT DISTINCT substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) AS d "
                         f"FROM {common.qident(tbl)} "
                         f"WHERE {common.qident(dcol)} IS NOT NULL "
+                        f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) <= ? "
                         f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' "
                         f"ORDER BY d DESC LIMIT ?"
                     ),
-                    "params": [int(limit)],
+                    "params": [_today_tw(), int(limit)],
                 }
                 for tbl, dcol in chunk
             ]
@@ -770,6 +771,11 @@ def _normalize_pk_tuple(row: Mapping[str, Any], pk_cols: Sequence[str]) -> tuple
 def _pk_json_key(pk_cols: Sequence[str], row: Mapping[str, Any]) -> str:
     obj = {c: row.get(c) for c in pk_cols}
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _today_tw() -> str:
+    """Rows dated in the future (calendars, corporate actions) must not use up the recent-days window."""
+    return dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
 
 
 def _detect_date_column(columns: Sequence[str]) -> str | None:
@@ -1488,8 +1494,9 @@ def _verify_count_and_recent_5_days_unrecorded_diffs(
             f"SELECT DISTINCT left(COALESCE({common.qident(date_col)}::text, ''), 10) AS d "
             f"FROM {common.qident(domain)}.{common.qident(table)} "
             f"WHERE left(COALESCE({common.qident(date_col)}::text, ''), 10) ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$' "
+            f"  AND left({common.qident(date_col)}::text, 10) <= %s "
             f"ORDER BY d DESC LIMIT %s",
-            (RECENT_TRADING_DAYS_WINDOW,),
+            (_today_tw(), RECENT_TRADING_DAYS_WINDOW),
         )
         pg_dates = [str(r[0]) for r in p_cur.fetchall() if r and r[0]]
         recent_dates = sorted(set(pg_dates) | set(d1_recent_dates), reverse=True)[:RECENT_TRADING_DAYS_WINDOW]
@@ -2265,6 +2272,8 @@ def run_post_flip_full_table_audit(
     """
     if psycopg is None:
         raise RuntimeError("psycopg is required for post-flip full-table audit")
+    if not rollback_completed_at_utc:
+        raise ValueError("REFUSED: rollback_completed_at_utc is required; without it the 24h limit cannot be checked")
     if not allow_formal_pg:
         pg_loader.assert_safe_test_dsn(pg_dsn)
 

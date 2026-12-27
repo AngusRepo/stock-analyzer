@@ -428,8 +428,10 @@ def test_spec82_7_verify_cutover_strictly_rejects_bad_envelope_on_all_6_receipts
         "started_at": now_iso,
         "finished_at": now_iso,
         "target": "formal",
-        "raw_output_sha256": "sha256:" + ("b" * 64),
+        "raw_output_sha256": "sha256:" + hashlib.sha256(b"{}").hexdigest(),
     }
+    for name in ("scope_audit", "registry", "w5_parity", "prior_day", "premarket_latency", "infra_prereqs"):
+        (rdir / f"{name}_raw.json").write_text("{}", encoding="utf-8")
     docs = {
         "export_import_receipt.json": {
             "schema_version": verify_cutover.EXPORT_IMPORT_SCHEMA_VERSION,
@@ -707,6 +709,7 @@ def test_cr_r2_mut5_prod_rollback_enforces_paper_rollback_guard(tmp_path: Path, 
             writer_probes=QUIET,
             pg_retention_readback_fn=lambda: True,
             paper_rollback_readback_payload=None,  # Missing paper guard!
+            sleeper=lambda _s: None,
             out_path=tmp_path / "rb_prod.json",
         )
     assert json.loads(kv["db:routing:v1:paper"])["mode"] == "pg_only"

@@ -7,7 +7,7 @@ SPEC & Claude SA Decisions:
   - SPEC §8 #1: Always recapture `ops` & `paper` (plus all target domains) and rebuild fresh PG DDL
     including triggers (`40_triggers.sql`).
   - SPEC §8 #2: Exact import order `core -> market -> research -> execution -> ops -> paper`.
-  - SA #1: Install `sv_compat` statement-level transition-table changelog triggers (`0003_p5_cutover_changelog_triggers.sql`)
+  - SA #1: Install `sv_compat` statement-level transition-table changelog triggers (`0005_p5_cutover_changelog_triggers.sql`)
     right after catalog/data verification passes so post-T0 mutations are captured cleanly.
   - SA #7: 1/2 trial import MUST target `sv_trial_20270102` (NEVER prod DB `stockvision` running
     `learning` dual-write!).
@@ -535,7 +535,7 @@ def install_cutover_changelog_triggers(
     *,
     allow_formal: bool = False,
 ) -> dict[str, Any]:
-    """SA #1: Apply `sv_compat/0003_p5_cutover_changelog_triggers.sql` and install transition-table
+    """SA #1: Apply `sv_compat/0005_p5_cutover_changelog_triggers.sql` and install transition-table
     changelog triggers + BEFORE TRUNCATE guards on all loaded cutover domains.
     """
     if psycopg is None:

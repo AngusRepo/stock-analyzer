@@ -36,6 +36,12 @@ def q(sql: str, *args: Any) -> list[tuple[Any, ...]] | None:
         return cur.fetchall() if cur.description else None
 
 
+@pytest.fixture(autouse=True)
+def _cutover_monday(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The seeded rows are dated 2027-01; rows after today never count as recent trading days."""
+    monkeypatch.setattr(backfill, "_today_tw", lambda: "2027-01-11")
+
+
 @pytest.fixture(scope="module")
 def imported(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     dsn = base._require_live_pg_dsn()

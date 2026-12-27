@@ -119,6 +119,18 @@ DEFAULT_CLOSE_PATCH_RETRIES = 3
 DEFAULT_READBACK_RETRIES = 3
 DEFAULT_PROBE_RETRY_TIMEOUT_SEC = 60.0
 DEFAULT_PROBE_RETRY_INTERVAL_SEC = 2.0
+# Keep the old client cert valid this long after the swap is verified, so Hyperdrive locations that
+# still use the previous config can keep opening new connections.
+DEFAULT_ROTATE_SETTLE_SEC = 120.0
+# Cloudflare's published IPv4 ranges are /13 at the widest and ~1.5M addresses in total.
+MIN_CF_CIDR_PREFIXLEN = 12
+MAX_CF_CIDR_TOTAL_ADDRESSES = 2**22
+
+RESTART_RISK_NOTE = (
+    "RESTART_RISK: Google documents that changing sslMode needs no restart, but client certificate changes "
+    "(`prepare` / `rotate`) may restart the instance automatically and drop every connection. "
+    "Run only after market close or on a holiday, with no pipeline job running."
+)
 
 # Rule 6 + F5: Safe copy-paste recovery command (ZERO IP addresses, ZERO GCP project IDs).
 SAFE_WAIT_OPS_NOTE = (
@@ -695,7 +707,7 @@ def parse_and_validate_cf_ipv4_cidrs(
             net = ipaddress.IPv4Network(raw, strict=True)
         except ValueError:
             raise WorkerPathError("REFUSED: Cloudflare IPv4 list contains malformed or non-IPv4 CIDR entry", exit_code=EXIT_REFUSED) from None
-        if str(net) == "0.0.0.0/0" or net.prefixlen < 8:
+        if str(net) == "0.0.0.0/0" or net.prefixlen < MIN_CF_CIDR_PREFIXLEN:
             raise WorkerPathError(
                 f"REFUSED: overly broad CIDR prefix /{net.prefixlen} (0.0.0.0/0 strictly forbidden)",
                 exit_code=EXIT_REFUSED,
@@ -727,6 +739,10 @@ def parse_and_validate_cf_ipv4_cidrs(
             raise WorkerPathError("REFUSED: duplicate CIDR entry in Cloudflare IPv4 list", exit_code=EXIT_REFUSED)
         seen.add(canonical)
         validated.append(canonical)
+    if sum(ipaddress.IPv4Network(c).num_addresses for c in validated) > MAX_CF_CIDR_TOTAL_ADDRESSES:
+        raise WorkerPathError(
+            "REFUSED: Cloudflare IPv4 list covers far more addresses than Cloudflare publishes", exit_code=EXIT_REFUSED
+        )
     return tuple(validated)
 
 
@@ -1538,7 +1554,7 @@ class CloudflareApiClient:
 
     def set_hyperdrive_mtls_binding(self, cert_id: str, *, enabled: bool) -> dict[str, Any]:
         """S1: Enable/disable Hyperdrive mTLS binding (`POST .../hyperdrive/mtls/bind`) before use / before delete."""
-        body = {"certificate_id": cert_id, "enabled": bool(enabled)}
+        body = {"mtls_certificate_id": cert_id, "enabled": bool(enabled)}
         try:
             resp = self._call("POST", f"/accounts/{self._account_id}/hyperdrive/mtls/bind", json_body=body)
             return {"cert_id": cert_id, "enabled": bool(enabled), "ok": True, "result": resp.get("result")}
@@ -2085,6 +2101,32 @@ def issue_client_cert(rt: WorkerPathRuntime, *, instance: str, common_name: str,
         "expiration_time": expires_at,
         "sha1_fingerprint": sha1_fp,
     }
+
+
+def revoke_cloudsql_client_cert(rt: WorkerPathRuntime, *, instance: str, common_name: str, vault: SecretVault) -> bool:
+    """Revoke a client cert. A failed/timed-out delete counts as done only if the cert list no longer has it."""
+    try:
+        rt.run_gcloud(
+            ["sql", "ssl", "client-certs", "delete", common_name, f"--instance={instance}", "--quiet"],
+            "sql ssl client-certs delete",
+            vault=vault,
+        )
+        return True
+    except Exception:
+        pass
+    try:
+        listed = json.loads(
+            rt.run_gcloud(
+                ["sql", "ssl", "client-certs", "list", f"--instance={instance}", "--format=json"],
+                "sql ssl client-certs list",
+                vault=vault,
+            )
+        )
+        return isinstance(listed, list) and all(
+            isinstance(c, Mapping) and c.get("commonName") and c.get("commonName") != common_name for c in listed
+        )
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -2877,6 +2919,7 @@ def cmd_plan(
                 "connection_budget": budget.to_dict(),
             },
             "cert_expiry": expiry_report,
+            "restart_risk": RESTART_RISK_NOTE,
         },
         secrets=v.values(),
     )
@@ -2952,6 +2995,7 @@ def cmd_prepare(
 
     # R6: Protect existing receipt with active certs from silent overwrite!
     carried_pending: list[dict[str, Any]] = []
+    carried_revocations: list[str] = []
     if receipt_path is not None and receipt_path.is_file():
         existing = load_receipt(receipt_path)
         has_existing_certs = bool(
@@ -2964,7 +3008,17 @@ def cmd_prepare(
                 exit_code=EXIT_REFUSED,
                 error_class="receipt_has_existing_certs",
             )
+        if has_existing_certs and existing.get("hyperdrive_id") and not str(existing.get("status") or "").startswith("CLOSE_OK"):
+            raise WorkerPathError(
+                "REFUSED: this receipt belongs to a connected Hyperdrive; use `rotate` (or `close` first), "
+                "never --replace-existing-certs, or live connections would lose their cert",
+                exit_code=EXIT_REFUSED,
+                error_class="receipt_has_live_hyperdrive",
+            )
         carried_pending = list(existing.get("pending_cf_cert_deletions") or [])
+        carried_revocations = list(existing.get("pending_cloudsql_cert_revocations") or [])
+        if existing.get("cert_common_name"):
+            carried_revocations.append(str(existing["cert_common_name"]))
         for key in ("cf_client_cert_id", "cf_ca_cert_id"):
             old_id = str(existing.get(key) or "").strip()
             if old_id:
@@ -2990,6 +3044,7 @@ def cmd_prepare(
         "worker_role": worker_role,
         "cert_common_name": cn,
         "pending_cf_cert_deletions": carried_pending,
+        "pending_cloudsql_cert_revocations": carried_revocations,
     }
     _save_receipt_if_path(receipt_path, state_receipt, v)
 
@@ -3181,7 +3236,7 @@ def cmd_close(
             )
         if before_settings is not None:
             assert_only_allowed_settings_changed(before_settings, after_settings)
-    except Exception as exc:
+    except (Exception, OperationInterruptedError) as exc:
         safe_reason = sanitize_output_text(str(exc), v.values())
         existing_rcpt, _ = _try_load_receipt(receipt_path)
         fail_receipt = {
@@ -3380,6 +3435,13 @@ def cmd_open(
         )
     if prep.get("instance") != inst or prep.get("worker_role") != worker_role:
         raise WorkerPathError("REFUSED: receipt instance or worker_role does not match target", exit_code=EXIT_REFUSED)
+    if prep.get("worker_role_login_disabled") is True:
+        raise WorkerPathError(
+            "REFUSED: Worker role LOGIN was disabled by `close --disable-worker-login`; "
+            "run `prepare --replace-existing-certs` first",
+            exit_code=EXIT_REFUSED,
+            error_class="worker_login_disabled",
+        )
     cf_ca_cert_id = str(prep.get("cf_ca_cert_id") or "").strip()
     cf_client_cert_id = str(prep.get("cf_client_cert_id") or "").strip()
     cert_expires_at = str(prep.get("cert_expires_at") or "").strip()
@@ -3598,6 +3660,26 @@ def cmd_connect(
     desc = describe_instance(rt, inst, v)
     pub_ip = extract_public_ip(desc, v)
 
+    # Refuse BEFORE the auto-close block: a second `connect` must never close a database that is serving
+    # live traffic, and must never orphan the Hyperdrive that `rotate` tracks through this receipt.
+    known_hd_id = str(existing_rcpt.get("hyperdrive_id") or "")
+    if any(
+        str(h.get("name") or "") == hyperdrive_name or (known_hd_id and str(h.get("id") or "") == known_hd_id)
+        for h in cf_client.list_hyperdrive_configs()
+    ):
+        raise WorkerPathError(
+            "REFUSED: the formal Hyperdrive already exists (0 changes made, database settings untouched); "
+            "use `rotate` to change its cert, or delete it on purpose first",
+            exit_code=EXIT_REFUSED,
+            error_class="hyperdrive_already_exists",
+        )
+    if any(w.startswith(PROBE_WORKER_PREFIX) for w in cf_client.list_workers_scripts()):
+        raise WorkerPathError(
+            "REFUSED: leftover temporary probe Worker found (0 changes made); delete it, then rerun connect",
+            exit_code=EXIT_REFUSED,
+            error_class="residual_probe_workers",
+        )
+
     # R2: Install INT/TERM/HUP signal handlers for `connect` too!
     handlers_installed, prev_handlers = _install_signal_handlers(rt.install_signal_handlers)
     hd_id: str | None = None
@@ -3657,6 +3739,15 @@ def cmd_connect(
         is_interrupted = isinstance(conn_exc, OperationInterruptedError)
         _mask_signals(handlers_installed)
         hd_deleted = False
+        if hd_id is None:
+            # Create may have been applied even though we never saw the reply; the name was free before.
+            try:
+                hd_id = next(
+                    (str(h["id"]) for h in cf_client.list_hyperdrive_configs() if h.get("name") == hyperdrive_name and h.get("id")),
+                    None,
+                )
+            except Exception:
+                hd_id = None
         if hd_id is not None:
             try:
                 cf_client.delete_hyperdrive_config(hd_id)
@@ -3747,12 +3838,56 @@ def cmd_rotate(
     inst = assert_allowlisted_instance(instance)
     prev_rcpt = load_receipt(receipt_path)
 
+    hd_id = str(prev_rcpt.get("hyperdrive_id") or "").strip()
+    live_cf_cert_id = ""
+    if hd_id:
+        try:
+            live_cf_cert_id = str((cf_client.get_hyperdrive_config(hd_id).get("mtls") or {}).get("mtls_certificate_id") or "")
+        except CloudflareApiError as exc:
+            if not (resume_cleanup_only and exc.http_status == 404):
+                raise
+            hd_id = ""  # Hyperdrive already deleted: no live traffic, cleanup may continue.
+    if hd_id and live_cf_cert_id != str(prev_rcpt.get("cf_client_cert_id") or "").strip():
+        # An earlier rotate stopped after the swap. Rolling back to the receipt's cert could point live
+        # traffic at a revoked cert, so take over the cert that is really in use, or refuse.
+        cand = {**(prev_rcpt.get("preserved_new_cert") or {}), **(prev_rcpt.get("rotate_in_progress") or {})}
+        if not live_cf_cert_id or cand.get("new_cf_cert_id") != live_cf_cert_id or not cand.get("new_cert_common_name"):
+            raise WorkerPathError(
+                "REFUSED: Hyperdrive uses a client cert that this receipt does not know (0 changes made); "
+                "point Hyperdrive back to the receipt's cert or fix the receipt first",
+                exit_code=EXIT_REFUSED,
+                error_class="hyperdrive_cert_unknown",
+            )
+        prev_rcpt = {
+            **prev_rcpt,
+            "cert_common_name": cand["new_cert_common_name"],
+            "cf_client_cert_id": live_cf_cert_id,
+            "pending_cf_cert_deletions": [
+                *(prev_rcpt.get("pending_cf_cert_deletions") or []),
+                {"cert_id": prev_rcpt.get("cf_client_cert_id"), "deleted": False, "pending": True, "reason": "superseded"},
+            ],
+            "pending_cloudsql_cert_revocations": [
+                *(prev_rcpt.get("pending_cloudsql_cert_revocations") or []),
+                prev_rcpt.get("cert_common_name"),
+            ],
+        }
+        prev_rcpt.pop("rotate_in_progress", None)
+        prev_rcpt.pop("preserved_new_cert", None)
+        prev_rcpt = atomic_write_receipt(receipt_path, prev_rcpt, v)
+
+    active_cn = str(prev_rcpt.get("cert_common_name") or "").strip()
+    still_unrevoked = [
+        cn
+        for cn in dict.fromkeys(str(c) for c in (prev_rcpt.get("pending_cloudsql_cert_revocations") or []) if c)
+        if cn != active_cn and not revoke_cloudsql_client_cert(rt, instance=inst, common_name=cn, vault=v)
+    ]
+
     existing_pending = list(prev_rcpt.get("pending_cf_cert_deletions") or [])
     still_pending: list[dict[str, Any]] = []
     drained_ids: list[str] = []
     for item in existing_pending:
         cid = str(item.get("cert_id") if isinstance(item, Mapping) else item).strip()
-        if not cid:
+        if not cid or cid == live_cf_cert_id:
             continue
         res = delete_cf_cert_with_1476_retry(
             cf_client, cid, max_retries=delete_retries, backoff_sec=delete_backoff_sec, sleep_fn=rt.sleep_fn, now_fn=rt.now_fn
@@ -3761,12 +3896,13 @@ def cmd_rotate(
             drained_ids.append(cid)
         else:
             still_pending.append(res)
+    prev_rcpt = {**prev_rcpt, "pending_cloudsql_cert_revocations": still_unrevoked}
 
     if resume_cleanup_only:
         updated = {
             **prev_rcpt,
             "command": "rotate",
-            "status": "CLEANUP_OK" if not still_pending else "CLEANUP_STILL_PENDING_1476",
+            "status": "CLEANUP_OK" if not (still_pending or still_unrevoked) else "CLEANUP_STILL_PENDING_1476" if still_pending else "CLEANUP_STILL_PENDING_REVOKE",
             "timestamp": _utc_now_iso(rt.now_fn()),
             "drained_cf_cert_ids": drained_ids,
             "pending_cf_cert_deletions": still_pending,
@@ -3778,7 +3914,6 @@ def cmd_rotate(
     old_cn = str(prev_rcpt.get("cert_common_name") or "").strip()
     old_cf_cert_id = str(prev_rcpt.get("cf_client_cert_id") or "").strip()
     ca_cert_id = str(prev_rcpt.get("cf_ca_cert_id") or "").strip()
-    hd_id = str(prev_rcpt.get("hyperdrive_id") or "").strip()
     if not old_cn or not old_cf_cert_id or not ca_cert_id or not hd_id:
         raise WorkerPathError(
             "REFUSED: receipt missing required fields (cert_common_name, cf_client_cert_id, cf_ca_cert_id, hyperdrive_id)",
@@ -3871,6 +4006,7 @@ def cmd_rotate(
             expect_success=True,
             vault=v,
         )
+        rt.sleep_fn(DEFAULT_ROTATE_SETTLE_SEC)
     except BaseException as rot_exc:
         is_interrupted = isinstance(rot_exc, OperationInterruptedError)
         _mask_signals(handlers_installed)
@@ -3928,15 +4064,8 @@ def cmd_rotate(
             ) from None
 
         # Rollback CONFIRMED Hyperdrive points to old cert -> now safe to revoke new cert!
-        if new_cert_attempted:
-            try:
-                rt.run_gcloud(
-                    ["sql", "ssl", "client-certs", "delete", new_cn, f"--instance={inst}", "--quiet"],
-                    "sql ssl client-certs delete (rollback new)",
-                    vault=v,
-                )
-            except Exception:
-                pass
+        if new_cert_attempted and not revoke_cloudsql_client_cert(rt, instance=inst, common_name=new_cn, vault=v):
+            still_unrevoked.append(new_cn)
         new_cf_del: dict[str, Any] | None = None
         if new_cf_cert_id:
             try:
@@ -3961,6 +4090,7 @@ def cmd_rotate(
                 "cf_cert_delete": new_cf_del,
             },
             "pending_cf_cert_deletions": still_pending,
+            "pending_cloudsql_cert_revocations": still_unrevoked,
         }
         rollback_doc.pop("rotate_in_progress", None)
         atomic_write_receipt(receipt_path, rollback_doc, v)
@@ -3969,12 +4099,6 @@ def cmd_rotate(
 
     _mask_signals(handlers_installed)
     try:
-        rt.run_gcloud(
-            ["sql", "ssl", "client-certs", "delete", old_cn, f"--instance={inst}", "--quiet"],
-            "sql ssl client-certs delete (old)",
-            vault=v,
-        )
-
         expiry_eval = evaluate_cert_expiry(new_cert["expiration_time"], now=rt.now_fn(), warn_days=warn_days)
         base_receipt: dict[str, Any] = {
             **prev_rcpt,
@@ -3996,32 +4120,49 @@ def cmd_rotate(
             "rotated_from": {
                 "cert_common_name": old_cn,
                 "cf_client_cert_id": old_cf_cert_id,
-                "cloudsql_revoked": True,
+                "cloudsql_revoked": False,
                 "cf_cert_delete": {"cert_id": old_cf_cert_id, "deleted": False, "pending": True},
             },
             "drained_cf_cert_ids": drained_ids,
             "pending_cf_cert_deletions": [*still_pending, {"cert_id": old_cf_cert_id, "deleted": False, "pending": True}],
+            "pending_cloudsql_cert_revocations": [*still_unrevoked, old_cn],
             "probe_worker": probe_result,
         }
         base_receipt.pop("rotate_in_progress", None)
+        base_receipt.pop("preserved_new_cert", None)
+        # The receipt must name the new cert BEFORE the old one is revoked: if revocation times out or the
+        # process dies, the next rotate must never roll live traffic back to a revoked cert.
         atomic_write_receipt(receipt_path, base_receipt, v)
 
-        old_cf_delete = delete_cf_cert_with_1476_retry(
-            cf_client, old_cf_cert_id, max_retries=delete_retries, backoff_sec=delete_backoff_sec, sleep_fn=rt.sleep_fn, now_fn=rt.now_fn
-        )
+        old_revoked = revoke_cloudsql_client_cert(rt, instance=inst, common_name=old_cn, vault=v)
+        if not old_revoked:
+            still_unrevoked.append(old_cn)
+            sys.stderr.write("ROTATE_WARNING: old client cert is NOT revoked yet; rerun `rotate --resume-cleanup-only`\n")
+
+        try:
+            old_cf_delete = delete_cf_cert_with_1476_retry(
+                cf_client, old_cf_cert_id, max_retries=delete_retries, backoff_sec=delete_backoff_sec, sleep_fn=rt.sleep_fn, now_fn=rt.now_fn
+            )
+        except CloudflareApiError as exc:
+            old_cf_delete = {"cert_id": old_cf_cert_id, "deleted": False, "pending": True, "reason": _format_diag_error(exc, v)}
         if old_cf_delete.get("pending"):
             still_pending.append(old_cf_delete)
 
         receipt: dict[str, Any] = {
             **base_receipt,
-            "status": "ROTATE_OK_PENDING_CF_CERT_CLEANUP" if still_pending else "ROTATE_OK",
+            "status": (
+                "ROTATE_OK_PENDING_OLD_CERT_REVOKE"
+                if still_unrevoked
+                else "ROTATE_OK_PENDING_CF_CERT_CLEANUP" if still_pending else "ROTATE_OK"
+            ),
             "rotated_from": {
                 "cert_common_name": old_cn,
                 "cf_client_cert_id": old_cf_cert_id,
-                "cloudsql_revoked": True,
+                "cloudsql_revoked": old_revoked,
                 "cf_cert_delete": old_cf_delete,
             },
             "pending_cf_cert_deletions": still_pending,
+            "pending_cloudsql_cert_revocations": still_unrevoked,
         }
         receipt = atomic_write_receipt(receipt_path, receipt, v)
 
@@ -4152,6 +4293,8 @@ def main(
 
     cmd = args.subcommand
     mutating_cmds = {"prepare", "open", "connect", "close", "rotate"}
+    # Covers the whole command: temp key files are shredded on TERM/HUP and `close` prints the recovery line.
+    handlers_installed, prev_handlers = _install_signal_handlers(rt.install_signal_handlers and cmd in mutating_cmds)
 
     try:
         if cmd in mutating_cmds:
@@ -4170,6 +4313,8 @@ def main(
                 )
         if cmd in ("open", "connect"):
             assert_wei_go_text(getattr(args, "wei_go", None), cmd)
+        if cmd in ("prepare", "open", "rotate"):
+            sys.stderr.write(RESTART_RISK_NOTE + "\n")
 
         inst = assert_allowlisted_instance(getattr(args, "formal_instance", None))
         rcpt_path = Path(args.receipt) if args.receipt else None
@@ -4365,10 +4510,14 @@ def main(
     except RuntimeError as exc:
         msg = sanitize_output_text(str(exc), vault.values())
         sys.stderr.write(msg + "\n")
+        if cmd == "close":
+            sys.stderr.write(f"NOT_CLOSED: nothing was sent. RECOVERY_COMMAND: {SAFE_RECOVERY_COMMAND}\n")
         return EXIT_REFUSED if "REFUSED:" in msg else EXIT_ERROR
     except Exception as exc:
         sys.stderr.write(sanitize_output_text(f"ERROR: {type(exc).__name__}: {exc}", vault.values()) + "\n")
         return EXIT_ERROR
+    finally:
+        _restore_signal_handlers(handlers_installed, prev_handlers)
 
 
 if __name__ == "__main__":

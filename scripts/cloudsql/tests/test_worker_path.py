@@ -394,6 +394,9 @@ class _FakeCloudSqlEnv:
                 raise wp.WorkerPathError("cert not found", exit_code=wp.EXIT_ERROR)
             return json.dumps(self.certs[cn])
 
+        if args[:4] == ["sql", "ssl", "client-certs", "list"]:
+            return json.dumps([{"commonName": cn} for cn in self.certs])
+
         if args[:4] == ["sql", "ssl", "client-certs", "delete"]:
             cn = args[4]
             self.certs.pop(cn, None)
@@ -455,7 +458,7 @@ class _FakeCloudflareApi:
         if method == "POST" and path.endswith("/hyperdrive/mtls/bind"):
             data = json.loads(body_str)
             self.mtls_bind_calls.append(data)
-            self.timeline.append(f"cf:mtls_bind:{data.get('certificate_id')}:{data.get('enabled')}")
+            self.timeline.append(f"cf:mtls_bind:{data['mtls_certificate_id']}:{data.get('enabled')}")
             return 200, json.dumps({"success": True, "result": data, "errors": []})
 
         # mTLS certificates
@@ -2059,8 +2062,8 @@ class TestReverseMutationProofs(_OfflineTestCase):
                 helper = TestRotateSubcommand()
                 cs, cf, rt, cli, rcpt_path = helper._seed_connected_state(Path(td))
                 cf.delete_1476_countdown["cf-client-old"] = -1
-                rcpt = wp.cmd_rotate(rt, cf_client=cli, receipt_path=rcpt_path, new_cert_common_name="sv-m6", delete_retries=1, delete_backoff_sec=0.0)
-                self.assertTrue(rcpt["rotation_succeeded"])
+                res = wp.delete_cf_cert_with_1476_retry(cli, "cf-client-old", max_retries=1, backoff_sec=0.0, sleep_fn=rt.sleep_fn)
+                self.assertTrue(res["pending"])
 
         _check()
         with mock.patch.object(wp, "CF_CERT_IN_USE_ERROR_CODE", 9999):
@@ -2253,8 +2256,9 @@ class TestReverseMutationProofs(_OfflineTestCase):
             raise wp.OperationInterruptedError("simulating unhandled ops-list abort")
 
         with mock.patch.object(wp, "wait_for_no_pending_operations", _abort_wait):
-            with self.assertRaises(wp.OperationInterruptedError):
+            with self.assertRaises(wp.WorkerPathError) as ctx:
                 _check()
+            self.assertEqual(ctx.exception.exit_code, wp.EXIT_CLOSE_FAILED)
 
     def test_mutation_m19_r6_close_preserves_receipt_certs_turns_red(self) -> None:
         def _check() -> None:
@@ -2278,6 +2282,146 @@ class TestReverseMutationProofs(_OfflineTestCase):
         with mock.patch.object(wp, "load_receipt", lambda _p: {}):
             with self.assertRaises(AssertionError):
                 _check()
+
+
+class TestCrR3Regressions(_OfflineTestCase):
+    """CR r3: every case below either cut live traffic, left a key on disk, or hid the recovery command."""
+
+    ENV = {"CLOUDFLARE_ACCOUNT_ID": CANARY_CF_ACCOUNT, "CLOUDFLARE_API_TOKEN": CANARY_CF_TOKEN}
+
+    def _cli(self, argv: list[str], rt: wp.WorkerPathRuntime, **extra: str) -> tuple[int, str, str]:
+        so, se = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+            rc = wp.main(argv, runtime=rt, env=_clean_env(**self.ENV, **extra))
+        return rc, so.getvalue(), se.getvalue()
+
+    def _rotate(self, rt: wp.WorkerPathRuntime, rcpt: Path, cn: str) -> int:
+        return self._cli(["rotate", *FORMAL_ARGS, "--execute", "--receipt", str(rcpt), "--new-cert-common-name", cn], rt)[0]
+
+    def test_old_cert_revoke_timeout_never_leads_next_rollback_to_a_revoked_cert(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs, cf, rt, _cli, rcpt = TestRotateSubcommand()._seed_connected_state(Path(td))
+            inner, armed = rt.gcloud_runner, [True]
+
+            def _applied_then_timeout(args: list[str], label: str, t: float) -> str:
+                out = inner(args, label, t)
+                if armed[0] and args[:4] == ["sql", "ssl", "client-certs", "delete"]:
+                    armed[0] = False
+                    raise wp.WorkerPathError("timed out", error_class="gcloud_timeout")
+                return out
+
+            rt.gcloud_runner = _applied_then_timeout
+            self.assertEqual(self._rotate(rt, rcpt, "sv-new-b"), wp.EXIT_OK)
+            after_first = json.loads(rcpt.read_text())
+            self.assertEqual(after_first["cert_common_name"], "sv-new-b")
+            self.assertEqual(after_first["pending_cloudsql_cert_revocations"], [])
+
+            cf.fail_probe_worker_query = True
+            self.assertEqual(self._rotate(rt, rcpt, "sv-new-c"), wp.EXIT_ERROR)
+            self.assertEqual(cf.hyperdrives["hd-0001"]["mtls"]["mtls_certificate_id"], after_first["cf_client_cert_id"])
+            self.assertIn("sv-new-b", cs.certs)
+
+    def test_failed_revoke_stays_pending_and_resume_finishes_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs, _cf, rt, _cli, rcpt = TestRotateSubcommand()._seed_connected_state(Path(td))
+            inner, broken = rt.gcloud_runner, [True]
+
+            def _never_applied(args: list[str], label: str, t: float) -> str:
+                if broken[0] and args[:4] == ["sql", "ssl", "client-certs", "delete"]:
+                    raise wp.WorkerPathError("rc=1")
+                return inner(args, label, t)
+
+            rt.gcloud_runner = _never_applied
+            self.assertEqual(self._rotate(rt, rcpt, "sv-new-b"), wp.EXIT_OK)
+            self.assertEqual(json.loads(rcpt.read_text())["status"], "ROTATE_OK_PENDING_OLD_CERT_REVOKE")
+            broken[0] = False
+            rc, _, err = self._cli(["rotate", *FORMAL_ARGS, "--execute", "--receipt", str(rcpt), "--resume-cleanup-only"], rt)
+            self.assertEqual(rc, wp.EXIT_OK, err)
+            self.assertEqual(json.loads(rcpt.read_text())["status"], "CLEANUP_OK")
+            self.assertEqual(list(cs.certs), ["sv-new-b"])
+
+    def test_rotate_adopts_recorded_live_cert_and_refuses_unknown_one(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs, cf, rt, _cli, rcpt = TestRotateSubcommand()._seed_connected_state(Path(td))
+            cs.certs["sv-mid"] = dict(cs.certs["sv-worker-old"], commonName="sv-mid")
+            cf.mtls_certs["cf-client-mid"] = {"id": "cf-client-mid", "name": "mid", "ca": False}
+            cf.hyperdrives["hd-0001"]["mtls"]["mtls_certificate_id"] = "cf-client-mid"
+            self.assertEqual(self._rotate(rt, rcpt, "sv-new-x"), wp.EXIT_REFUSED)
+            self.assertNotIn("sv-new-x", cs.certs)
+
+            doc = json.loads(rcpt.read_text())
+            doc["preserved_new_cert"] = {"new_cert_common_name": "sv-mid", "new_cf_cert_id": "cf-client-mid"}
+            rcpt.write_text(json.dumps(doc))
+            self.assertEqual(self._rotate(rt, rcpt, "sv-new-b"), wp.EXIT_OK)
+            self.assertEqual(list(cs.certs), ["sv-new-b"])
+
+    def test_rollback_reported_ok_but_not_applied_keeps_new_cert(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs, cf, rt, _cli, rcpt = TestRotateSubcommand()._seed_connected_state(Path(td))
+            cf.fail_probe_worker_query = True
+            inner = cf.http_request
+
+            def _rollback_noop(m: str, u: str, h: dict[str, str], b: bytes | None, t: float) -> tuple[int, str]:
+                if m == "PATCH" and b and b"cf-client-old" in b:
+                    return 200, json.dumps({"success": True, "result": {}, "errors": []})
+                return inner(m, u, h, b, t)
+
+            rt.cf_http_request = _rollback_noop
+            self.assertEqual(self._rotate(rt, rcpt, "sv-new-b"), wp.EXIT_ROTATE_ROLLBACK_FAILED)
+            self.assertIn("sv-new-b", cs.certs)
+            self.assertIn("sv-worker-old", cs.certs)
+
+    def test_second_connect_refused_without_touching_live_database(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs, cf, rt, _cli, rcpt = TestRotateSubcommand()._seed_connected_state(Path(td))
+            before = copy.deepcopy(cs.instance)
+            rc, _, err = self._cli(["connect", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--receipt", str(rcpt)], rt)
+            self.assertEqual(rc, wp.EXIT_REFUSED, err)
+            self.assertEqual((cs.instance, cs.patch_calls, list(cf.hyperdrives)), (before, [], ["hd-0001"]))
+
+    def test_close_interrupted_or_refused_prints_recovery_command(self) -> None:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            cs = _FakeCloudSqlEnv()
+            rt = _make_runtime(cs, _FakeCloudflareApi(cs))
+            cs.on_describe_hook = lambda _env, _s=sig: os.kill(os.getpid(), _s)
+            rc, _, err = self._cli(["close", *FORMAL_ARGS, "--execute"], rt)
+            self.assertEqual(rc, wp.EXIT_CLOSE_FAILED)
+            self.assertIn(wp.SAFE_RECOVERY_COMMAND, err)
+        cs = _FakeCloudSqlEnv()
+        rc, _, err = self._cli(["close", *FORMAL_ARGS, "--execute"], _make_runtime(cs, _FakeCloudflareApi(cs)), PG_DSN="postgresql://x")
+        self.assertEqual(rc, wp.EXIT_REFUSED)
+        self.assertIn(wp.SAFE_RECOVERY_COMMAND, err)
+
+    def test_prepare_sigterm_leaves_no_private_key_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(tempfile, "tempdir", td):
+            cs = _FakeCloudSqlEnv()
+            rt = _make_runtime(cs, _FakeCloudflareApi(cs))
+            inner = rt.gcloud_runner
+
+            def _term_after_key_written(args: list[str], label: str, t: float) -> str:
+                out = inner(args, label, t)
+                if args[:4] == ["sql", "ssl", "client-certs", "create"]:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return out
+
+            rt.gcloud_runner = _term_after_key_written
+            rc, _, _ = self._cli(["prepare", *FORMAL_ARGS, "--execute", "--receipt", str(Path(td) / "r.json")], rt)
+            self.assertEqual(rc, wp.EXIT_INTERRUPTED_ROLLED_BACK)
+            self.assertEqual(list(Path(td).rglob("*.pem")), [])
+
+    def test_cidr_list_covering_most_of_ipv4_refused(self) -> None:
+        with self.assertRaises(wp.WorkerPathError):
+            wp.parse_and_validate_cf_ipv4_cidrs([f"{i}.0.0.0/8" for i in range(11, 100)])
+        with self.assertRaises(wp.WorkerPathError):
+            wp.parse_and_validate_cf_ipv4_cidrs([f"104.{i * 16}.0.0/12" for i in range(8)])
+
+    def test_restart_risk_shown_in_plan_and_before_cert_changes(self) -> None:
+        cs = _FakeCloudSqlEnv()
+        rt = _make_runtime(cs, _FakeCloudflareApi(cs))
+        self.assertIn("RESTART_RISK", wp.cmd_plan(rt)["restart_risk"])
+        with tempfile.TemporaryDirectory() as td:
+            _, _, err = self._cli(["prepare", *FORMAL_ARGS, "--execute", "--receipt", str(Path(td) / "r.json")], rt)
+        self.assertIn("RESTART_RISK", err)
 
 
 if __name__ == "__main__":

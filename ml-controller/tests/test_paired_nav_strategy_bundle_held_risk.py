@@ -474,10 +474,11 @@ def _run_node_recommend_e2e(monkeypatch, *, core, with_bundle):
             }
         },
     )
-    monkeypatch.setattr(
-        paired_nav_recommendation_path,
-        'run_and_capture_recommendation_path',
-        lambda **kw: (
+    def _stub_run_and_capture_recommendation_path(**kw):
+        synced_rec_context = deepcopy(rec_context)
+        if isinstance(kw.get('inputs'), dict) and 'payloads' in kw['inputs']:
+            synced_rec_context['inputs']['payloads'] = deepcopy(kw['inputs']['payloads'])
+        return (
             {
                 'recommendations': deepcopy(rows),
                 'sell_count': 0,
@@ -486,8 +487,13 @@ def _run_node_recommend_e2e(monkeypatch, *, core, with_bundle):
                 'layer2_count': 0,
                 'core_family_target_size': len(rows),
             },
-            deepcopy(rec_context),
-        ),
+            synced_rec_context,
+        )
+
+    monkeypatch.setattr(
+        paired_nav_recommendation_path,
+        'run_and_capture_recommendation_path',
+        _stub_run_and_capture_recommendation_path,
     )
     monkeypatch.setattr(l4_opb_arm_replay, 'refresh_before_plan', lambda *a, **kw: {'status': 'skipped'})
     monkeypatch.setattr(

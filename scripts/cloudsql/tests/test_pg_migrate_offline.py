@@ -88,7 +88,7 @@ class TestStaticClassifierAndHeaders(unittest.TestCase):
             ("add_column", "ALTER TABLE learning.t ADD COLUMN IF NOT EXISTS extra TEXT DEFAULT '';"),
             ("create_index", "CREATE INDEX IF NOT EXISTS idx_t_extra ON learning.t (extra);"),
             ("comment_with_destructive_literal", "COMMENT ON TABLE sv_mirror.applied_sql_v1 IS 'DROP TABLE TRUNCATE DELETE';"),
-            ("update_with_where", "UPDATE learning.t SET extra = 'x' WHERE id = 42;"),
+            ("update_same_file_added_col_with_where", "ALTER TABLE learning.t ADD COLUMN extra TEXT;\nUPDATE learning.t SET extra = 'x' WHERE id = 42;"),
             (
                 "drop_trigger_followed_by_recreate_same_file",
                 "DROP TRIGGER IF EXISTS trg_keep ON learning.t;\n"
@@ -327,6 +327,222 @@ class TestStaticClassifierAndHeaders(unittest.TestCase):
             with mock.patch.object(pm, "_classify_insert_or_ctas_dml", return_value=[]):
                 self.assertEqual(pm.classify_migration_sql(sql).kind, "additive")
 
+    def test_cr_r2_code_that_runs_now_is_never_additive(self) -> None:
+        """Every statement here changes data / roles / the ledger as soon as it is applied (reproduced on PG16)."""
+        cases = {
+            "cte_alias_setval": "INSERT INTO learning.d (id,v) SELECT 1, setval('learning.sq',1) AS x;",
+            "cte_alias_custom": "INSERT INTO learning.d (v,id) SELECT 'q', wipe(1) AS x;",
+            "call_with_column_arg_and_alias": "INSERT INTO learning.d (id, v) SELECT 1, wipe(id) AS b FROM learning.s;",
+            "ctas_alias_custom": "CREATE TABLE learning.z AS SELECT 1 AS a, wipe(1) AS b;",
+            "double_paren_query": "INSERT INTO learning.d ((SELECT learning.wipe(), 'x'));",
+            "ctas_cte_upsert": "CREATE TABLE learning.z AS WITH d AS (INSERT INTO learning.t(id,v) VALUES (1,'n'),(2,'n') ON CONFLICT (id) DO UPDATE SET v=NULL RETURNING id) SELECT id FROM d;",
+            "matview_custom": "CREATE MATERIALIZED VIEW learning.mv AS SELECT learning.wipe() AS n;",
+            "update_custom": "UPDATE learning.s SET v = learning.wipe()::text WHERE id = 1;",
+            "add_column_default_custom": "ALTER TABLE learning.s ADD COLUMN c int DEFAULT learning.wipe();",
+            "add_check_custom": "ALTER TABLE learning.s ADD CONSTRAINT ck CHECK (learning.wipe() > 0);",
+            "do_assign": "DO $$ DECLARE x int; BEGIN x := learning.wipe(); END $$;",
+            "do_if": "DO $$ BEGIN IF learning.wipe() > 0 THEN NULL; END IF; END $$;",
+            "do_select_into": "DO $$ DECLARE x int; BEGIN SELECT learning.wipe() INTO x; END $$;",
+            "do_execute_var_named_function": "DO $$ DECLARE function text := 'DROP TABLE learning.t'; BEGIN EXECUTE function; END $$;",
+            "do_merge_update": "DO $$ BEGIN MERGE INTO learning.t t USING learning.s s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v = NULL; END $$;",
+            "do_copy_program": "DO $$ BEGIN COPY learning.s TO PROGRAM 'cat >/dev/null'; END $$;",
+            "do_alter_role": "DO $$ BEGIN ALTER ROLE sv_x975 CREATEROLE; END $$;",
+            "do_alter_seq_restart": "DO $$ BEGIN ALTER SEQUENCE learning.sq RESTART WITH 1; END $$;",
+            "do_autovacuum_off": "DO $$ BEGIN ALTER TABLE learning.t SET (autovacuum_enabled=false); END $$;",
+            "do_disable_trigger": "DO $$ BEGIN ALTER TABLE learning.t DISABLE TRIGGER ALL; END $$;",
+            "do_create_rule": "DO $$ BEGIN CREATE RULE r AS ON INSERT TO learning.t DO INSTEAD NOTHING; END $$;",
+            "estring_continuation": "COMMENT ON TABLE learning.t IS E'a'\n'\\''; DROP TABLE learning.t; --';",
+            "non_ascii_table": "INSERT INTO \u8868 SELECT wipe(1);",
+            "create_schema_grant_public": "CREATE SCHEMA zz975 CREATE TABLE q(i int) GRANT ALL ON learning.t TO PUBLIC;",
+            "ledger_insert": "INSERT INTO sv_mirror.applied_sql_v1(filename,sha256,applied_at,status) VALUES ('pg_migrations/learning/0099_x.sql','0','x','baseline');",
+            "nextval": "INSERT INTO learning.d SELECT nextval('learning.sq');",
+            "set_config": "INSERT INTO learning.d(v) SELECT set_config('search_path','x',false);",
+            "terminate": "INSERT INTO learning.d SELECT pg_terminate_backend(1)::int;",
+            "reindex_nosp": "REINDEX(CONCURRENTLY)TABLE learning.t;",
+            "ctas_with_before_delete": "CREATE TABLE learning.z AS WITH d AS (WITH y AS (SELECT 1) DELETE FROM learning.t RETURNING id) SELECT id FROM d;",
+            "ctas_upsert_nocols": "CREATE TABLE learning.z AS WITH d AS (INSERT INTO learning.t VALUES (1,'n') ON CONFLICT (id) DO UPDATE SET v=NULL RETURNING id) SELECT id FROM d;",
+            "estr_comment": "COMMENT ON TABLE learning.t IS E'a' -- c\n  '\\''; DROP TABLE learning.t; --';",
+            "spaced": "INSERT INTO learning.d SELECT 1, learning . wipe /*x*/ () AS x;",
+            "do_decl": "DO $$ DECLARE x int := learning.wipe(); BEGIN NULL; END $$;",
+            "do_eq": "DO $$ DECLARE x int; BEGIN x = learning.wipe(); END $$;",
+            "do_for": "DO $$ DECLARE r record; BEGIN FOR r IN SELECT learning.wipe() LOOP NULL; END LOOP; END $$;",
+            "do_raise": "DO $$ BEGIN RAISE NOTICE '%', learning.wipe(); END $$;",
+            "do_exists": "DO $$ BEGIN IF EXISTS (SELECT learning.wipe()) THEN NULL; END IF; END $$;",
+            "do_set_role": "DO $$ BEGIN SET ROLE postgres; END $$;",
+            "do_set_local": "DO $$ BEGIN IF true THEN SET LOCAL search_path = x; END IF; END $$;",
+            "do_nested_dollar": "DO $a$ BEGIN EXECUTE $b$ DROP TABLE learning.t $b$; END $a$;",
+            "do_exec_using": "DO $$ DECLARE function text := 'DROP TABLE learning.t'; BEGIN EXECUTE function USING (1); END $$;",
+            "fn_exec_var": "CREATE FUNCTION learning.f(function text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE function; END $$;",
+            "sqlfn_begin_atomic": "CREATE FUNCTION learning.f() RETURNS void LANGUAGE sql BEGIN ATOMIC DELETE FROM learning.t; END;",
+            "ledger_quoted": "UPDATE \"sv_mirror\".\"applied_sql_v1\" SET status='applied' WHERE filename='x';",
+            "ledger_do": "DO $$ BEGIN INSERT INTO sv_mirror.applied_sql_v1 VALUES ('a','b','c'); END $$;",
+            "add_col_setval": "ALTER TABLE learning.t ADD COLUMN c bigint DEFAULT setval('learning.sq',1);",
+            "autovac_enabled_num": "ALTER TABLE learning.t SET (autovacuum_enabled = 0);",
+            "autovac_mix": "ALTER TABLE learning.t SET (autovacuum_vacuum_threshold = 5, fillfactor = 10);",
+            "autovac_toast": "ALTER TABLE learning.t SET (toast.autovacuum_enabled = false);",
+            "autovac_reset": "ALTER TABLE learning.t RESET (autovacuum_vacuum_threshold);",
+            "autovac_str": "ALTER TABLE learning.t SET (autovacuum_vacuum_threshold = '5');",
+            "autovac_drop": "ALTER TABLE learning.t SET (autovacuum_vacuum_threshold = 5), DROP v;",
+            "reindex_do": "DO $$ BEGIN REINDEX TABLE learning.t; END $$;",
+        }
+        for label, sql in cases.items():
+            with self.subTest(case=label):
+                res = pm.classify_migration_sql(sql)
+                self.assertFalse(res.kind == "additive" and not res.errors, res)
+
+    def test_cr_r2_common_additive_sql_is_not_blocked(self) -> None:
+        cases = {
+            "values_alias": "INSERT INTO learning.t (id,v) SELECT x.id, x.v FROM (VALUES (1,'a'),(2,'b')) AS x(id, v) ON CONFLICT DO NOTHING;",
+            "gs_alias": "INSERT INTO learning.t (id) SELECT g FROM generate_series(1,3) AS g(i);",
+            "recordset": "INSERT INTO learning.t SELECT r.a FROM jsonb_to_recordset('[]'::jsonb) AS r(a int, b text);",
+            "cte": "INSERT INTO learning.t WITH a (x) AS (SELECT 1), b(y, z) AS NOT MATERIALIZED (SELECT 1, 2), c AS MATERIALIZED (SELECT 1) SELECT x FROM a;",
+            "seed_vals": "INSERT INTO market.x (a, b) VALUES (1, now()), (2, (SELECT max(id) FROM market.y));",
+            "add_cols": "ALTER TABLE learning.t ADD COLUMN IF NOT EXISTS a numeric(10,2) DEFAULT 0, ADD COLUMN b timestamptz NOT NULL DEFAULT now(), ADD COLUMN c text CHECK (c IN ('a','b')), ADD COLUMN d int REFERENCES learning.o(id) ON DELETE CASCADE;",
+            "add_fk": "ALTER TABLE learning.t ADD CONSTRAINT fk FOREIGN KEY (a, b) REFERENCES learning.o (x, y) NOT VALID;",
+            "add_ck": "ALTER TABLE learning.t ADD CONSTRAINT ck CHECK (length(v) > 0) NOT VALID;",
+            "add_uq": "ALTER TABLE learning.t ADD CONSTRAINT u UNIQUE (a, b);",
+            "do_guard": "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck') THEN ALTER TABLE learning.t ADD CONSTRAINT ck CHECK (length(v) > 0) NOT VALID; END IF; END $$;",
+            "do_regclass": "DO $$ BEGIN IF to_regclass('learning.z') IS NULL THEN CREATE TABLE learning.z (id bigint PRIMARY KEY, v numeric(3,1)); RAISE NOTICE 'made'; END IF; END $$;",
+            "upd": "ALTER TABLE learning.t ADD COLUMN v_new TEXT;\nUPDATE learning.t SET v_new = coalesce(v, '') WHERE id IN (1, 2);",
+            "schema": "CREATE SCHEMA IF NOT EXISTS sv_compat;",
+            "schema2": "CREATE SCHEMA \"x\" AUTHORIZATION sv_owner;",
+            "mv": "CREATE MATERIALIZED VIEW learning.mv AS SELECT date_trunc('day', ts) AS d, count(*) FROM learning.t GROUP BY 1;",
+            "estr": "COMMENT ON TABLE learning.t IS E'it\\'s';",
+            "str_cont": "COMMENT ON TABLE learning.t IS 'a'\n 'b';",
+            "ledger_comment": "COMMENT ON TABLE sv_mirror.applied_sql_v1 IS 'x';",
+            "trigfn": "CREATE OR REPLACE FUNCTION learning.tf() RETURNS trigger LANGUAGE plpgsql SET search_path = learning AS $$ BEGIN INSERT INTO learning.d VALUES (NEW.id, 'x') ON CONFLICT (id) DO UPDATE SET v = 'y'; RETURN NEW; END $$;",
+            "autovac": "ALTER TABLE \"learning\".\"t\" SET (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_threshold = 500);",
+        }
+        for label, sql in cases.items():
+            with self.subTest(case=label):
+                res = pm.classify_migration_sql(sql)
+                self.assertEqual((res.kind, res.errors), ("additive", ()), res)
+
+    def test_cr_r2_ignored_header_directive_is_red(self) -> None:
+        hdr = "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n"
+        for body in (
+            "CREATE TABLE learning.u (i int);\n-- pg-migrate: baseline=run\n",
+            "/* note */\n-- pg-migrate: baseline=run\nCREATE TABLE learning.u (i int);\n",
+            "-- pg-migrate baseline=run\nCREATE TABLE learning.u (i int);\n",
+        ):
+            with self.subTest(body=body):
+                header, errs = pm.parse_migration_header(hdr + body)
+                self.assertIsNone(header)
+                self.assertTrue(errs)
+
+    def test_spec_s7_1_update_existing_vs_same_file_added_and_default_deny_do(self) -> None:
+        """SPEC §7.1 #1 & #3: UPDATE existing col -> destructive; same-file added col -> additive; DO is default-deny."""
+        destructive_cases = {
+            "update_existing_col_null": "UPDATE learning.t SET v = NULL WHERE id = 1;",
+            "update_existing_col_expr": "UPDATE learning.t SET v = coalesce(v, '') WHERE id IN (1, 2);",
+            "update_mixed_new_and_existing": (
+                "ALTER TABLE learning.t ADD COLUMN c_new TEXT;\n"
+                "UPDATE learning.t SET c_new = 'ok', v = 'overwrite' WHERE id = 1;"
+            ),
+            "update_tuple_mixed_new_and_existing": (
+                "ALTER TABLE learning.t ADD COLUMN c_new TEXT;\n"
+                "UPDATE learning.t SET (c_new, v) = ('ok', 'overwrite') WHERE id = 1;"
+            ),
+            "update_add_col_if_not_exists_bypass": (
+                "ALTER TABLE learning.t ADD COLUMN IF NOT EXISTS v TEXT;\n"
+                "UPDATE learning.t SET v = NULL WHERE id = 1;"
+            ),
+            "update_before_add_col": (
+                "UPDATE learning.t SET c_new = 'ok' WHERE id = 1;\n"
+                "ALTER TABLE learning.t ADD COLUMN c_new TEXT;"
+            ),
+            "update_different_table_added_col": (
+                "ALTER TABLE learning.other ADD COLUMN c_new TEXT;\n"
+                "UPDATE learning.t SET c_new = 'ok' WHERE id = 1;"
+            ),
+            "update_new_col_custom_fn": (
+                "ALTER TABLE learning.t ADD COLUMN c_new TEXT;\n"
+                "UPDATE learning.t SET c_new = learning.wipe()::text WHERE id = 1;"
+            ),
+            "update_new_col_subscript_lhs": (
+                "ALTER TABLE learning.t ADD COLUMN arr TEXT[];\n"
+                "UPDATE learning.t SET arr[1] = 'x' WHERE id = 1;"
+            ),
+            "update_inside_do_existing_col": "DO $$ BEGIN UPDATE learning.t SET v = NULL WHERE id = 1; END $$;",
+            "update_inside_do_conditional_add": (
+                "DO $$ BEGIN ALTER TABLE learning.t ADD COLUMN c_new TEXT; "
+                "UPDATE learning.t SET c_new = 'x' WHERE id = 1; END $$;"),
+            # SPEC §7.1 #3: default-deny inside DO blocks & tightened ALTER SEQUENCE
+            "do_discard_all": "DO $$ BEGIN DISCARD ALL; END $$;",
+            "do_prepare": "DO $$ BEGIN PREPARE p AS SELECT 1; END $$;",
+            "do_notify": "DO $$ BEGIN NOTIFY ch, 'x'; END $$;",
+            "do_listen": "DO $$ BEGIN LISTEN ch; END $$;",
+            "do_checkpoint": "DO $$ BEGIN CHECKPOINT; END $$;",
+            "do_for_delete_returning": "DO $$ DECLARE r record; BEGIN FOR r IN DELETE FROM learning.t RETURNING id LOOP NULL; END LOOP; END $$;",
+            "do_commit": "DO $$ BEGIN COMMIT; END $$;",
+            "do_grant": "DO $$ BEGIN GRANT SELECT ON learning.t TO sv_controller; END $$;",
+            "alter_seq_increment_neg": "ALTER SEQUENCE learning.sq INCREMENT BY -1;",
+            "alter_seq_owned_none": "ALTER SEQUENCE learning.sq OWNED BY NONE;",
+        }
+        for label, sql in destructive_cases.items():
+            with self.subTest(destructive=label):
+                res = pm.classify_migration_sql(sql)
+                self.assertEqual(res.kind, "destructive", f"{label} MUST be destructive, got {res}")
+                self.assertTrue(res.reasons, res)
+
+        additive_cases = {
+            "update_same_file_added_col": (
+                "ALTER TABLE learning.t ADD COLUMN note TEXT;\n"
+                "UPDATE learning.t SET note = coalesce(v, '') WHERE id IN (1, 2);"
+            ),
+            "update_same_file_added_multi_cols_tuple": (
+                "ALTER TABLE learning.t ADD COLUMN c1 TEXT, ADD COLUMN c2 INT;\n"
+                "UPDATE learning.t AS t SET (c1, c2) = (lower(t.v), 1) WHERE t.id = 1;"
+            ),
+            "update_same_file_added_quoted_col": (
+                'ALTER TABLE "learning"."t" ADD "NewCol" TEXT;\n'
+                'UPDATE "learning"."t" SET "NewCol" = \'ok\' WHERE id = 1;'
+            ),
+            "update_same_file_added_from_join": (
+                "ALTER TABLE learning.t ADD COLUMN tag TEXT;\n"
+                "UPDATE learning.t t SET tag = o.val FROM learning.other o WHERE t.id = o.id;"
+            ),
+            "update_same_file_added_col_inside_do": (
+                "ALTER TABLE learning.t ADD COLUMN note TEXT;\n"
+                "DO $$ BEGIN UPDATE learning.t SET note = 'ok' WHERE id = 1; END $$;"
+            ),
+            "alter_seq_owned_by_col": "ALTER SEQUENCE learning.sq OWNED BY learning.t.id;",
+        }
+        for label, sql in additive_cases.items():
+            with self.subTest(additive=label):
+                res = pm.classify_migration_sql(sql)
+                self.assertEqual((res.kind, res.errors), ("additive", ()), f"{label} failed: {res}")
+
+        # Unqualified bulk UPDATE even on a same-file added column stays CI-red!
+        bulk_new = pm.classify_migration_sql("ALTER TABLE learning.t ADD COLUMN note TEXT;\nUPDATE learning.t SET note = 'x';")
+        self.assertIn("unqualified_bulk_update", bulk_new.errors)
+
+        # Mutation RED proof #1 (SPEC §7.1 #1): bypassing _classify_update_statement turns existing-col UPDATE falsely additive
+        upd_sql = destructive_cases["update_existing_col_null"]
+        self.assertEqual(pm.classify_migration_sql(upd_sql).kind, "destructive")
+        with mock.patch.object(pm, "_classify_update_statement", return_value=([], [])):
+            self.assertEqual(pm.classify_migration_sql(upd_sql).kind, "additive")
+
+        # Mutation RED proof #3 (SPEC §7.1 #3): bypassing _classify_do_inner_statement turns unrecognized DO stmt falsely additive
+        do_sql = destructive_cases["do_discard_all"]
+        self.assertEqual(pm.classify_migration_sql(do_sql).kind, "destructive")
+        with mock.patch.object(pm, "_classify_do_inner_statement", return_value=([], [])):
+            self.assertEqual(pm.classify_migration_sql(do_sql).kind, "additive")
+
+    def test_spec_s7_1_running_sha_changed_blocker_offline_and_mutation_red(self) -> None:
+        """SPEC §7.1 #2: _require_no_running_sha_changed refuses changed-SHA running rows and allows unchanged-SHA."""
+        entries_changed = [
+            {"filename": "pg_migrations/learning/0001_i.sql", "plan_action": "blocked_prior_running", "sha_changed": True}
+        ]
+        with self.assertRaises(pm.PgMigrateError) as ctx:
+            pm._require_no_running_sha_changed(entries_changed)
+        self.assertEqual(ctx.exception.error_code, "prior_running_sha_changed")
+
+        entries_same = [
+            {"filename": "pg_migrations/learning/0001_i.sql", "plan_action": "blocked_prior_running", "sha_changed": False}
+        ]
+        pm._require_no_running_sha_changed(entries_same)  # must not raise (tx=off same-SHA recovery still works)
+
     def test_sa1_evaluate_plan_failed_retry_vs_blockers(self) -> None:
         """SA Decision #1: failed+new SHA -> failed_retry (non-blocking); failed+same SHA or running -> blocked."""
         with tempfile.TemporaryDirectory() as td:
@@ -514,12 +730,19 @@ class TestStaticClassifierAndHeaders(unittest.TestCase):
             self.assertTrue(any("dependency_cycle" in e for e in errs), errs)
 
     def test_mutation_red_classifier_guard(self) -> None:
-        """Mutation proof: removing _DYNAMIC_EXECUTE_RE would misclassify dynamic EXECUTE as additive."""
-        dyn_sql = "DO $$ BEGIN EXECUTE 'DROP TABLE learning.x'; END $$;"
-        self.assertEqual(pm.classify_migration_sql(dyn_sql).kind, "destructive")
+        """Mutation proof: removing _DYNAMIC_EXECUTE_RE would misclassify dynamic EXECUTE in a function as additive."""
+        dyn_fn_sql = (
+            "CREATE OR REPLACE FUNCTION learning.fn_dyn() RETURNS void LANGUAGE plpgsql AS $$ "
+            "BEGIN EXECUTE 'DROP TABLE learning.x'; END; $$;"
+        )
+        self.assertEqual(pm.classify_migration_sql(dyn_fn_sql).kind, "destructive")
         with mock.patch.object(pm, "_DYNAMIC_EXECUTE_RE", pm.re.compile(r"a^")):
-            mutated = pm.classify_migration_sql(dyn_sql)
+            mutated = pm.classify_migration_sql(dyn_fn_sql)
             self.assertEqual(mutated.kind, "additive", "Mutation must turn classifier permissive to prove guard is active")
+        # In DO blocks, default-deny provides defense-in-depth even if _DYNAMIC_EXECUTE_RE is mutated!
+        dyn_do_sql = "DO $$ BEGIN EXECUTE 'DROP TABLE learning.x'; END $$;"
+        with mock.patch.object(pm, "_DYNAMIC_EXECUTE_RE", pm.re.compile(r"a^")):
+            self.assertEqual(pm.classify_migration_sql(dyn_do_sql).kind, "destructive")
 
 
 class TestSevenDomainPairingAndRetiredDomains(unittest.TestCase):

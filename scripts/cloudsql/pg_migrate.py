@@ -87,11 +87,12 @@ VALID_TX_MODES: frozenset[str] = frozenset({"on", "off"})
 
 MIGRATION_FILENAME_RE = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
 HEADER_DIRECTIVE_RE = re.compile(r"^--\s*pg-migrate\s*:\s*(.+?)\s*$", re.IGNORECASE)
+_HEADER_LOOKALIKE_RE = re.compile(r"^--\s*pg-migrate", re.IGNORECASE)
 EXEMPT_SCHEMA_VERSION = "stockvision-pg-migrations-exempt-v1"
 _SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 # SPEC §6: session advisory lock key & timeout defaults
-PG_MIGRATE_ADVISORY_LOCK_KEY = 740020261227
+PG_MIGRATE_ADVISORY_LOCK_KEY = afs.PG_MIGRATE_ADVISORY_LOCK_KEY  # shared with apply_formal_sql.py
 DEFAULT_ADVISORY_WAIT_SEC = 600.0
 DEFAULT_ADVISORY_POLL_SEC = 0.5
 
@@ -244,16 +245,25 @@ def parse_migration_header(sql_text: str, *, context_name: str = "<sql>") -> tup
     tx: str | None = None
     after_list: list[str] = []
     baseline_run = False
+    in_header = True
 
     for lineno, raw_line in enumerate(sql_text.splitlines(), 1):
         stripped = raw_line.strip()
         if not stripped:
             continue
         if not stripped.startswith("--"):
-            # Stop scanning header directives once SQL begins
-            break
+            in_header = False
+            continue
+        if not _HEADER_LOOKALIKE_RE.match(stripped):
+            continue
+        # A directive that would be ignored (typo, or placed after SQL) must be red: a lost `baseline=run` means
+        # the baseline silently records a file that never ran.
+        if not in_header:
+            errors.append(f"{context_name}:L{lineno}: pg-migrate directive after SQL is ignored; move it to the top")
+            continue
         m = HEADER_DIRECTIVE_RE.match(stripped)
         if not m:
+            errors.append(f"{context_name}:L{lineno}: malformed pg-migrate directive (expected `-- pg-migrate: key=value`)")
             continue
         body = m.group(1).strip()
         if "=" not in body:
@@ -321,6 +331,9 @@ class _LexedStatement:
 
 # PG allows any high-bit letter in a dollar tag, and `$` inside an identifier never opens a dollar quote.
 _DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$")
+
+
+_ESCAPE_STRING_CONTINUED_RE = re.compile(r"(?:\s|--[^\n]*(?:\n|$))*'")
 
 
 def _is_ident_char(ch: str) -> bool:
@@ -393,8 +406,8 @@ def _lex_pg_statements(sql: str) -> list[_LexedStatement] | None:
                     closed = True
                     break
                 i += 1
-            if not closed:
-                return None
+            if not closed or _ESCAPE_STRING_CONTINUED_RE.match(sql, i):
+                return None  # PG keeps E'' escape rules in a '...' continued on the next line; fail closed
             clean_buf.append("'__STR__'")
             raw_buf.append(sql[start:i])
             continue
@@ -544,7 +557,7 @@ def _split_top_level_commas(text: str) -> list[str]:
     return parts
 
 
-_IDENT_PAT = r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)'
+_IDENT_PAT = r'(?:"(?:""|[^"])+"|[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_$\x80-\U0010ffff]*)'
 _QUAL_IDENT_PAT = rf"{_IDENT_PAT}(?:\s*\.\s*{_IDENT_PAT})?"
 # `\b` never matches after a closing double quote, so quoted names need an explicit end-of-identifier check.
 _IDENT_END = r"(?![A-Za-z0-9_$\x80-\U0010ffff])"
@@ -566,9 +579,9 @@ _DROP_INDEX_CONC_RE = re.compile(
     re.IGNORECASE,
 )
 _REINDEX_CONC_RE = re.compile(
-    r"^\s*REINDEX\s+(?:"
-    r"\([^)]*\bCONCURRENTLY\b[^)]*\)\s+(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\b"
-    r"|(?:\([^)]*\)\s+)?(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+CONCURRENTLY\b"
+    r"^\s*REINDEX\s*(?:"
+    r"\([^)]*\bCONCURRENTLY\b[^)]*\)\s*(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\b"
+    r"|(?:\([^)]*\)\s*)?(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+CONCURRENTLY\b"
     r")",
     re.IGNORECASE,
 )
@@ -576,7 +589,14 @@ _ANY_CONCURRENT_RE = re.compile(
     r"^\s*(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+CONCURRENTLY\b",
     re.IGNORECASE,
 )
-_DYNAMIC_EXECUTE_RE = re.compile(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)", re.IGNORECASE)
+# No exception for `EXECUTE FUNCTION`: `function` is also a legal PL/pgSQL variable name.
+_DYNAMIC_EXECUTE_RE = re.compile(r"\bEXECUTE\b", re.IGNORECASE)
+_LEDGER_WRITE_RE = re.compile(
+    r"\b(?:INTO|UPDATE|FROM|ONLY)\s+\"?sv_mirror\"?\s*\.\s*\"?applied_sql_v1\b", re.IGNORECASE
+)
+_PLAIN_CREATE_SCHEMA_RE = re.compile(
+    rf"^\s*CREATE\s+SCHEMA\s+(?:IF\s+NOT\s+EXISTS\s+)?{_IDENT_PAT}(?:\s+AUTHORIZATION\s+{_IDENT_PAT})?\s*$", re.IGNORECASE
+)
 
 
 def _extract_tx_off_target(cleaned_stmt: str) -> tuple[str, str, str] | None:
@@ -658,6 +678,8 @@ def _classify_alter_table(cleaned: str) -> tuple[str, list[str]]:
             a,
             re.IGNORECASE,
         ):
+            # A volatile DEFAULT / CHECK runs once per existing row, so the function executes right now.
+            reasons.extend(f"alter_table_custom_function_call:{fn}" for fn in _find_custom_function_calls(a))
             masked = _mask_quoted_idents(a)
             is_constraint = re.match(r"^ADD\s+(?:CONSTRAINT|CHECK|UNIQUE|FOREIGN|PRIMARY|EXCLUDE)\b", masked, re.IGNORECASE)
             if is_constraint:
@@ -684,8 +706,402 @@ def _classify_alter_table(cleaned: str) -> tuple[str, list[str]]:
     return "additive", []
 
 
-def _scan_plpgsql_body(body: str, *, is_do_block: bool) -> tuple[list[str], list[str]]:
-    """Scan a PL/pgSQL body for dynamic EXECUTE and (in DO blocks) anything that can destroy or hide work."""
+def _extract_added_table_columns(cleaned_stmt: str) -> tuple[str, set[str]] | None:
+    """Return `(norm_table, {norm_col, ...})` for columns unconditionally added by `ALTER TABLE ... ADD [COLUMN]`.
+
+    Excludes `ADD COLUMN IF NOT EXISTS` because PostgreSQL silently skips it when the column already exists,
+    so static analysis cannot guarantee a subsequent `UPDATE` will not overwrite existing column data (SPEC §7.1 #1).
+    """
+    m = re.match(
+        rf"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?P<tbl>{_QUAL_IDENT_PAT})\s+(?P<rest>.+)$",
+        cleaned_stmt,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not m:
+        return None
+    tbl = _norm_qualified_name(m.group("tbl"))
+    cols: set[str] = set()
+    for act in _split_top_level_commas(m.group("rest").strip()):
+        a = act.strip()
+        masked = _mask_quoted_idents(a)
+        if re.match(r"^ADD\s+(?:CONSTRAINT|CHECK|UNIQUE|FOREIGN|PRIMARY|EXCLUDE|GENERATED)\b", masked, re.IGNORECASE):
+            continue
+        if re.match(r"^ADD\s+(?:COLUMN\s+)?IF\s+NOT\s+EXISTS\b", masked, re.IGNORECASE):
+            continue
+        m_col = re.match(rf"^ADD\s+(?:COLUMN\s+)?(?P<col>{_IDENT_PAT}){_IDENT_END}", a, re.IGNORECASE)
+        if m_col:
+            cols.add(_norm_ident(m_col.group("col")))
+    return (tbl, cols) if cols else None
+
+
+_UPDATE_SET_END_RE = re.compile(r"(?:FROM|WHERE|RETURNING)\b", re.IGNORECASE)
+
+
+def _extract_update_set_clause(rest: str) -> str:
+    """Return the portion of an `UPDATE` statement after `SET` up to top-level `FROM` / `WHERE` / `RETURNING`."""
+    depth = 0
+    i = 0
+    n = len(rest)
+    while i < n:
+        ch = rest[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if rest[i] == '"':
+                    if i + 1 < n and rest[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if rest[i] == "'":
+                    if i + 1 < n and rest[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "([":
+            depth += 1
+            i += 1
+            continue
+        if ch in ")]":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or not _is_ident_char(rest[i - 1])):
+            if _UPDATE_SET_END_RE.match(rest, i):
+                return rest[:i].strip()
+        i += 1
+    return rest.strip()
+
+
+def _find_top_level_equals(item: str) -> int | None:
+    """Return index of the first `=` at bracket/paren depth 0 outside quotes, or None."""
+    depth = 0
+    i = 0
+    n = len(item)
+    while i < n:
+        ch = item[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if item[i] == '"':
+                    if i + 1 < n and item[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if item[i] == "'":
+                    if i + 1 < n and item[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif ch == "=" and depth == 0:
+            return i
+        i += 1
+    return None
+
+
+def _classify_update_statement(
+    cleaned: str,
+    masked: str,
+    added_columns: dict[str, set[str]] | None,
+) -> tuple[list[str], list[str]]:
+    """SPEC §7.1 #1: `UPDATE` modifying any existing column is `destructive`; only columns added in the same file stay `additive`."""
+    reasons: list[str] = []
+    errors: list[str] = []
+    if not _has_top_level_keyword(cleaned, "WHERE") or _ALWAYS_TRUE_WHERE_RE.search(masked):
+        errors.append("unqualified_bulk_update")
+    reasons.extend(f"update_custom_function_call:{fn}" for fn in _find_custom_function_calls(cleaned))
+
+    m = re.match(
+        rf"^\s*UPDATE\s+(?:ONLY\s+)?(?P<tbl>{_QUAL_IDENT_PAT})(?:\s*\*)?"
+        rf"(?:\s+(?:AS\s+{_IDENT_PAT}|(?!SET\b){_IDENT_PAT}))?\s+SET\s+(?P<rest>.+)$",
+        cleaned,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not m:
+        reasons.append("update_unparseable")
+        return reasons, errors
+
+    tbl_norm = _norm_qualified_name(m.group("tbl"))
+    allowed_cols = (added_columns or {}).get(tbl_norm, set())
+    set_slice = _extract_update_set_clause(m.group("rest"))
+    assignments = _split_top_level_commas(set_slice) if set_slice else []
+    if not assignments:
+        reasons.append("update_unparseable")
+        return reasons, errors
+
+    for item in assignments:
+        eq_idx = _find_top_level_equals(item)
+        if eq_idx is None:
+            reasons.append("update_unparseable")
+            continue
+        lhs = item[:eq_idx].strip()
+        if lhs.startswith("(") and lhs.endswith(")"):
+            col_tokens = _split_top_level_commas(lhs[1:-1].strip())
+        else:
+            col_tokens = [lhs] if lhs else []
+        if not col_tokens:
+            reasons.append("update_unparseable_lhs")
+            continue
+        for ct in col_tokens:
+            if not re.fullmatch(_IDENT_PAT, ct):
+                reasons.append("update_unparseable_lhs")
+                continue
+            col_norm = _norm_ident(ct)
+            if col_norm not in allowed_cols:
+                reasons.append(f"update_existing_column:{tbl_norm}.{col_norm}")
+    return reasons, errors
+
+
+_DO_UNSAFE_CONTROL_EXPR_RE = re.compile(
+    r"\b(?:DELETE|UPDATE|INSERT|MERGE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|SET|RESET|"
+    r"PERFORM|CALL|EXECUTE|LOCK|VACUUM|REINDEX|CLUSTER|DISCARD|PREPARE|DEALLOCATE|LISTEN|"
+    r"NOTIFY|CHECKPOINT|LOAD|COMMIT|ROLLBACK)\b",
+    re.IGNORECASE,
+)
+
+
+def _find_top_level_plpgsql_kw(text: str, keyword: str, start: int = 0) -> tuple[int, int] | None:
+    """Find `(start, end)` of the first `keyword` (`THEN` or `LOOP`) at paren depth 0 and `CASE`/`END` depth 0."""
+    target = keyword.lower()
+    depth = 0
+    case_depth = 0
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == '"':
+                    if i + 1 < n and text[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "'":
+                    if i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "([":
+            depth += 1
+            i += 1
+            continue
+        if ch in ")]":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            tok_start = i
+            i += 1
+            while i < n and _is_ident_char(text[i]):
+                i += 1
+            word = text[tok_start:i].lower()
+            if depth == 0:
+                if word == "case":
+                    case_depth += 1
+                elif word == "end" and case_depth > 0:
+                    case_depth -= 1
+                elif word == target and case_depth == 0:
+                    return (tok_start, i)
+            continue
+        i += 1
+    return None
+
+
+def _peel_do_control_wrappers(chunk: str) -> tuple[str, list[str]]:
+    """Strip leading PL/pgSQL control-flow prefixes (`BEGIN`, `IF ... THEN`, `ELSE`, `FOR ... LOOP`, etc.).
+
+    Returns `(inner_statement, reasons)`. Any unparseable control header or unsafe DML/DDL inside a control
+    condition/loop header fails closed as destructive.
+    """
+    cur = chunk.strip()
+    reasons: list[str] = []
+    while cur:
+        m_lbl = re.match(rf"^<<\s*{_IDENT_PAT}\s*>>\s*", cur)
+        if m_lbl:
+            cur = cur[m_lbl.end() :].lstrip()
+            continue
+        m_begin = re.match(r"^BEGIN\b\s*", cur, re.IGNORECASE)
+        if m_begin:
+            cur = cur[m_begin.end() :].lstrip()
+            continue
+        m_else = re.match(r"^ELSE\b\s*", cur, re.IGNORECASE)
+        if m_else:
+            cur = cur[m_else.end() :].lstrip()
+            continue
+        m_loop = re.match(r"^LOOP\b\s*", cur, re.IGNORECASE)
+        if m_loop:
+            cur = cur[m_loop.end() :].lstrip()
+            continue
+        m_if = re.match(r"^(?:IF|ELSIF|ELSEIF)\b", cur, re.IGNORECASE)
+        if m_if:
+            pos = _find_top_level_plpgsql_kw(cur, "THEN", start=m_if.end())
+            if pos is None:
+                reasons.append("do_block_unparseable_control")
+                return "", reasons
+            cond = _mask_quoted_idents(cur[m_if.end() : pos[0]])
+            if _DO_UNSAFE_CONTROL_EXPR_RE.search(cond):
+                reasons.append("do_block_unsafe_control_expr")
+            cur = cur[pos[1] :].lstrip()
+            continue
+        m_when = re.match(r"^(?:EXCEPTION\s+)?WHEN\b", cur, re.IGNORECASE)
+        if m_when:
+            pos = _find_top_level_plpgsql_kw(cur, "THEN", start=m_when.end())
+            if pos is None:
+                reasons.append("do_block_unparseable_control")
+                return "", reasons
+            cond = _mask_quoted_idents(cur[m_when.end() : pos[0]])
+            if _DO_UNSAFE_CONTROL_EXPR_RE.search(cond):
+                reasons.append("do_block_unsafe_control_expr")
+            cur = cur[pos[1] :].lstrip()
+            continue
+        m_iter = re.match(r"^(?:WHILE|FOR|FOREACH)\b", cur, re.IGNORECASE)
+        if m_iter:
+            pos = _find_top_level_plpgsql_kw(cur, "LOOP", start=m_iter.end())
+            if pos is None:
+                reasons.append("do_block_unparseable_control")
+                return "", reasons
+            hdr = _mask_quoted_idents(cur[m_iter.end() : pos[0]])
+            if _DO_UNSAFE_CONTROL_EXPR_RE.search(hdr):
+                reasons.append("do_block_unsafe_control_expr")
+            cur = cur[pos[1] :].lstrip()
+            continue
+        break
+    return cur, reasons
+
+
+def _classify_do_inner_statement(
+    inner: str,
+    added_columns: dict[str, set[str]] | None,
+) -> tuple[list[str], list[str]]:
+    """SPEC §7.1 #3 default-deny classifier for a single inner statement inside a `DO` block.
+
+    Only parsed, explicitly allowlisted additive statements return empty reasons; everything else is `destructive`.
+    """
+    reasons: list[str] = []
+    errors: list[str] = []
+    if not inner:
+        return reasons, errors
+    masked = _mask_quoted_idents(inner)
+
+    # 1. Harmless PL/pgSQL block terminators & no-ops (must precede tx-control check: END is a block terminator in PL/pgSQL)
+    if re.fullmatch(rf"END(?:\s+(?:IF|LOOP|CASE))?(?:\s+{_IDENT_PAT})?", inner, re.IGNORECASE):
+        return reasons, errors
+    if re.fullmatch(r"(?:NULL|RETURN)", inner, re.IGNORECASE):
+        return reasons, errors
+    m_exit = re.match(rf"^(?:EXIT|CONTINUE)(?:\s+{_IDENT_PAT})?(?:\s+WHEN\b(?P<cond>.+))?$", inner, re.IGNORECASE | re.DOTALL)
+    if m_exit:
+        if m_exit.group("cond") and _DO_UNSAFE_CONTROL_EXPR_RE.search(_mask_quoted_idents(m_exit.group("cond"))):
+            reasons.append("do_block_unsafe_control_expr")
+        return reasons, errors
+
+    if _TX_CONTROL_RE.match(inner):
+        errors.append("transaction_control_forbidden")
+        reasons.append("do_block_transaction_control")
+        return reasons, errors
+
+    # 2. Diagnostics & pg_sleep
+    if re.match(r"^RAISE\s+(?:DEBUG|LOG|INFO|NOTICE|WARNING|EXCEPTION)\b", inner, re.IGNORECASE):
+        return reasons, errors
+    if re.fullmatch(r"PERFORM\s+pg_sleep\s*\(\s*\d+(?:\.\d+)?\s*\)", inner, re.IGNORECASE):
+        return reasons, errors
+
+    # 3. PL/pgSQL variable assignment & read-only SELECT ... INTO
+    if not re.match(r"^(?:SET|RESET)\b", inner, re.IGNORECASE):
+        m_assign = re.match(rf"^{_IDENT_PAT}\s*(?::=|=)\s*(?P<rhs>.+)$", inner, re.IGNORECASE | re.DOTALL)
+        if m_assign:
+            if _DO_UNSAFE_CONTROL_EXPR_RE.search(_mask_quoted_idents(m_assign.group("rhs"))):
+                reasons.append("do_block_unsafe_assignment_expr")
+            return reasons, errors
+    if re.match(r"^SELECT\b", inner, re.IGNORECASE):
+        if _DO_UNSAFE_CONTROL_EXPR_RE.search(masked):
+            reasons.append("do_block_unsafe_select")
+        return reasons, errors
+
+    # 4. Shared additive SQL allowlist
+    if re.match(r"^ALTER\s+TABLE\b", inner, re.IGNORECASE):
+        reasons.extend(_classify_alter_table(inner)[1])
+        return reasons, errors
+    if re.match(r"^CREATE\s+SCHEMA\b", inner, re.IGNORECASE):
+        if not _PLAIN_CREATE_SCHEMA_RE.match(inner):
+            reasons.append("create_schema_with_elements")
+        return reasons, errors
+    if re.match(
+        r"^CREATE\s+(?:"
+        r"(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE"
+        r"|(?:UNIQUE\s+)?INDEX"
+        r"|(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW"
+        r"|SEQUENCE|TYPE|DOMAIN"
+        r")\b",
+        inner,
+        re.IGNORECASE,
+    ):
+        if re.search(r"\bCONCURRENTLY\b", masked, re.IGNORECASE):
+            reasons.append("do_block_concurrently")
+        reasons.extend(_classify_insert_or_ctas_dml(inner, masked))
+        return reasons, errors
+    if re.match(r"^INSERT\s+INTO\b", inner, re.IGNORECASE):
+        reasons.extend(_classify_insert_or_ctas_dml(inner, masked))
+        return reasons, errors
+    if re.match(r"^UPDATE\b", inner, re.IGNORECASE):
+        u_reasons, u_errors = _classify_update_statement(inner, masked, added_columns)
+        reasons.extend(u_reasons)
+        errors.extend(u_errors)
+        return reasons, errors
+    if re.match(r"^(?:COMMENT\s+ON|ANALYZE)\b", inner, re.IGNORECASE):
+        return reasons, errors
+
+    # 5. Known destructive DML with explicit CI error diagnostic
+    if re.match(r"^DELETE\b", inner, re.IGNORECASE):
+        reasons.append("do_block_delete")
+        if not _has_top_level_keyword(inner, "WHERE"):
+            errors.append("unqualified_bulk_delete")
+        return reasons, errors
+
+    # 6. Default-deny: anything else inside a DO block is destructive (SPEC §7.1 #3)
+    lead_tok = re.match(r"^([A-Za-z_]+)", inner)
+    lead = lead_tok.group(1).lower() if lead_tok else "unknown"
+    reasons.append(f"do_block_unrecognized_statement:{lead}")
+    return reasons, errors
+
+
+def _scan_plpgsql_body(
+    body: str,
+    *,
+    is_do_block: bool,
+    added_columns: dict[str, set[str]] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Scan a PL/pgSQL body for dynamic EXECUTE and (in DO blocks) enforce default-deny allowlist (SPEC §7.1 #3)."""
     reasons: list[str] = []
     errors: list[str] = []
     subs = _lex_pg_statements(body)
@@ -699,23 +1115,53 @@ def _scan_plpgsql_body(body: str, *, is_do_block: bool) -> tuple[list[str], list
     if not is_do_block:
         return reasons, errors
 
-    for label, pat in _DO_BLOCK_DESTRUCTIVE:
-        if pat.search(text):
-            reasons.append(label)
+    if not subs:
+        return ["empty_do_block"], errors
+
+    in_declare = False
     for st, s in zip(subs, stmts):
-        if re.search(r"\bDELETE\s+FROM\b", s, re.IGNORECASE) and not _has_top_level_keyword(s, "WHERE"):
-            errors.append("unqualified_bulk_delete")
-        if re.search(r"\bUPDATE\s+(?:ONLY\s+)?" + _QUAL_IDENT_PAT + r"\s+(?:(?:AS\s+)?\w+\s+)?SET\b", s, re.IGNORECASE):
-            if not _has_top_level_keyword(s, "WHERE") or _ALWAYS_TRUE_WHERE_RE.search(s):
-                errors.append("unqualified_bulk_update")
-        # PL/pgSQL sub-statements may have leading BEGIN / IF ... THEN / ELSE / LOOP before INSERT or CREATE TABLE
-        for m_dml in re.finditer(
-            r"\b(?:INSERT\s+INTO|CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE)\b",
-            st.cleaned,
-            re.IGNORECASE,
-        ):
-            frag = st.cleaned[m_dml.start() :]
-            reasons.extend(_classify_insert_or_ctas_dml(frag, _mask_quoted_idents(frag)))
+        if _NESTED_DML_RE.search(s):
+            reasons.append("nested_data_modifying_cte")
+        if _LEDGER_WRITE_RE.search(st.cleaned):
+            errors.append("ledger_write_forbidden")
+        if st.dollar_bodies:
+            reasons.append("do_block_nested_dollar_quote")
+        # Any non-allowlisted function call anywhere (DECLARE, IF, assignment, RAISE, SELECT, DML) runs immediately.
+        reasons.extend(
+            f"do_block_custom_function_call:{fn}"
+            for fn in _find_custom_function_calls(st.cleaned)
+            if fn not in _PLPGSQL_WORDS_BEFORE_PAREN
+        )
+
+        chunk = st.cleaned.strip()
+        if not chunk:
+            continue
+        if re.match(r"^DECLARE\b", chunk, re.IGNORECASE):
+            after_decl = re.sub(r"^DECLARE\b\s*", "", chunk, count=1, flags=re.IGNORECASE).lstrip()
+            if re.match(r"^BEGIN\b", after_decl, re.IGNORECASE):
+                in_declare = False
+                chunk = after_decl
+            else:
+                in_declare = True
+                if after_decl and not re.match(rf"^{_IDENT_PAT}\b", after_decl):
+                    reasons.append("do_block_unparseable_declare")
+                continue
+        elif in_declare:
+            if re.match(r"^BEGIN\b", chunk, re.IGNORECASE):
+                in_declare = False
+            else:
+                if not re.match(rf"^{_IDENT_PAT}\b", chunk):
+                    reasons.append("do_block_unparseable_declare")
+                continue
+
+        inner, wrap_reasons = _peel_do_control_wrappers(chunk)
+        reasons.extend(wrap_reasons)
+        in_reasons, in_errors = _classify_do_inner_statement(inner, added_columns)
+        reasons.extend(in_reasons)
+        errors.extend(in_errors)
+
+    if in_declare:
+        reasons.append("do_block_missing_begin")
     return reasons, errors
 
 
@@ -729,9 +1175,19 @@ _SQL_NON_FUNC_KEYWORDS_BEFORE_PAREN: frozenset[str] = frozenset(
         "like", "limit", "not", "offset", "on", "only", "or", "order", "out", "over",
         "partition", "primary", "references", "returning", "rollup", "row", "select", "set",
         "sets", "similar", "some", "table", "then", "union", "unique", "using", "values",
-        "variadic", "when", "where", "window", "with", "within",
+        "variadic", "when", "where", "window", "with", "within", "key", "materialized",
     }
 )
+
+# Words (and pg_sleep) that may precede `(` in a DO body without being a call that can change data.
+_PLPGSQL_WORDS_BEFORE_PAREN: frozenset[str] = frozenset(
+    {"if", "elsif", "elseif", "while", "return", "assert", "notice", "warning", "exception", "pg_sleep"}
+)
+# An identifier right after one of these names a relation, column alias or type, never a function call.
+_NAME_NOT_CALL_AFTER: frozenset[str] = frozenset({"as", "exists", "into", "references", "table"})
+# Only these can open the body of a CTE: `name (cols) AS [NOT] [MATERIALIZED] ( <query>`.
+_CTE_QUERY_STARTS: frozenset[str] = frozenset({"delete", "insert", "merge", "select", "table", "update", "values", "with"})
+_UPSERT_RE = re.compile(r"\bON\s+CONFLICT\b.*?\bDO\s+UPDATE\b", re.IGNORECASE | re.DOTALL)
 
 _PG_TYPE_NAMES_BEFORE_PAREN: frozenset[str] = frozenset(
     {
@@ -804,7 +1260,7 @@ _SAFE_PG_BUILTIN_FUNCTIONS: frozenset[str] = frozenset(
         "json", "jsonb", "to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery",
         "websearch_to_tsquery", "ts_rank", "ts_rank_cd", "ts_headline", "setweight", "strip",
         "version", "current_database", "current_schema", "current_schemas", "current_user",
-        "session_user",
+        "session_user", "to_regclass", "to_regtype",
     }
 )
 
@@ -856,7 +1312,7 @@ def _extract_insert_expression_body(cleaned_stmt: str) -> str | None:
         re.IGNORECASE,
     )
     if not m:
-        return None
+        return re.sub(r"^\s*INSERT\s+INTO\b", "", cleaned_stmt, count=1, flags=re.IGNORECASE)  # fail closed: scan it all
     rest = cleaned_stmt[m.end() :]
     if rest.startswith("("):
         close_idx = _find_matching_paren(rest, 0)
@@ -864,15 +1320,15 @@ def _extract_insert_expression_body(cleaned_stmt: str) -> str | None:
             return rest
         inner = rest[1:close_idx].lstrip()
         # Distinguish target column list `(a, b)` from parenthesized query `(SELECT ...)`
-        if not re.match(r"^(?:SELECT|WITH|VALUES|TABLE)\b", inner, re.IGNORECASE):
+        if not re.match(r"^[\s(]*(?:SELECT|WITH|VALUES|TABLE)\b", inner, re.IGNORECASE):
             rest = rest[close_idx + 1 :]
     return rest
 
 
 def _extract_ctas_query_body(cleaned_stmt: str) -> str | None:
-    """If `cleaned_stmt` is CREATE TABLE ... AS <query>, return `<query>`; else None."""
+    """If `cleaned_stmt` is CREATE TABLE / MATERIALIZED VIEW ... AS <query>, return `<query>`; else None."""
     if not re.match(
-        r"^\s*CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\b",
+        r"^\s*CREATE\s+(?:(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE|MATERIALIZED\s+VIEW)\b",
         cleaned_stmt,
         re.IGNORECASE,
     ):
@@ -1001,6 +1457,22 @@ def _tokenize_sql_for_calls(sql_fragment: str) -> list[_SqlCallTok]:
     return toks
 
 
+def _is_cte_column_list(toks: list[_SqlCallTok], open_idx: int) -> bool:
+    """True iff `toks[open_idx]` opens `(a, b) AS [NOT] [MATERIALIZED] (<query>`; `f(x) AS alias` is a call."""
+    j = open_idx + 1
+    n = len(toks)
+    while j < n and toks[j].kind in ("IDENT", "COMMA"):
+        j += 1
+    if j >= n or toks[j].kind != "RPAREN":
+        return False
+    words = [t.norm if t.kind == "IDENT" and not t.is_quoted else t.raw for t in toks[j + 1 : j + 6]]
+    if not words or words.pop(0) != "as":
+        return False
+    while words and words[0] in ("not", "materialized"):
+        words.pop(0)
+    return len(words) >= 2 and words[0] == "(" and words[1] in _CTE_QUERY_STARTS | {"("}
+
+
 def _find_custom_function_calls(sql_fragment: str) -> list[str]:
     """Return names of any non-builtin (custom or unsafe) function calls in `sql_fragment`."""
     toks = _tokenize_sql_for_calls(sql_fragment)
@@ -1017,7 +1489,15 @@ def _find_custom_function_calls(sql_fragment: str) -> list[str]:
             i += 2
             chain.append(toks[i])
         if i + 1 < n and toks[i + 1].kind == "LPAREN":
-            if len(chain) >= 2:
+            before = toks[start_idx - 1] if start_idx > 0 else None
+            if (
+                before is not None
+                and before.kind == "IDENT"
+                and not before.is_quoted
+                and before.norm in _NAME_NOT_CALL_AFTER
+            ):
+                pass
+            elif len(chain) >= 2:
                 if not (
                     len(chain) == 2
                     and chain[0].norm == "pg_catalog"
@@ -1026,25 +1506,13 @@ def _find_custom_function_calls(sql_fragment: str) -> list[str]:
                     custom.append(".".join(t.norm for t in chain))
             else:
                 tok = chain[0]
+                prev_t = toks[start_idx - 1] if start_idx > 0 else None
                 is_cte_cols = False
-                if not tok.is_quoted and start_idx > 0:
-                    prev_t = toks[start_idx - 1]
-                    if prev_t.kind == "COMMA" or (
-                        prev_t.kind == "IDENT" and not prev_t.is_quoted and prev_t.norm in ("with", "recursive")
-                    ):
-                        # Find matching RPAREN and check if immediately followed by `AS`
-                        depth = 0
-                        j = i + 1
-                        while j < n:
-                            if toks[j].kind == "LPAREN":
-                                depth += 1
-                            elif toks[j].kind == "RPAREN":
-                                depth -= 1
-                                if depth == 0:
-                                    break
-                            j += 1
-                        if j + 1 < n and toks[j + 1].kind == "IDENT" and not toks[j + 1].is_quoted and toks[j + 1].norm == "as":
-                            is_cte_cols = True
+                if prev_t is not None and (
+                    prev_t.kind == "COMMA"
+                    or (prev_t.kind == "IDENT" and not prev_t.is_quoted and prev_t.norm in ("with", "recursive"))
+                ):
+                    is_cte_cols = _is_cte_column_list(toks, i + 1)
                 if is_cte_cols:
                     pass
                 elif not tok.is_quoted and (
@@ -1062,9 +1530,9 @@ def _find_custom_function_calls(sql_fragment: str) -> list[str]:
 def _classify_insert_or_ctas_dml(cleaned_stmt: str, masked_stmt: str) -> list[str]:
     """SA Decision #4: classify INSERT ON CONFLICT DO UPDATE, INSERT custom_fn(), and CTAS custom_fn() as destructive."""
     reasons: list[str] = []
+    if _UPSERT_RE.search(masked_stmt):
+        reasons.append("insert_on_conflict_do_update")
     if re.match(r"^\s*INSERT\s+INTO\b", cleaned_stmt, re.IGNORECASE):
-        if re.search(r"\bON\s+CONFLICT\b.*?\bDO\s+UPDATE\b", masked_stmt, re.IGNORECASE | re.DOTALL):
-            reasons.append("insert_on_conflict_do_update")
         body = _extract_insert_expression_body(cleaned_stmt)
         if body is not None:
             for fn in _find_custom_function_calls(body):
@@ -1077,28 +1545,28 @@ def _classify_insert_or_ctas_dml(cleaned_stmt: str, masked_stmt: str) -> list[st
     return reasons
 
 
-# DO blocks run immediately, so list what is allowed to stay additive by exclusion: every DROP except
-# `DROP DEFAULT` / `DROP NOT NULL`, every DELETE except an FK `ON DELETE ...` action, and every opaque call.
-_DO_BLOCK_DESTRUCTIVE: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (label, re.compile(pat, re.IGNORECASE))
-    for label, pat in (
-        ("do_block_drop", r"\bDROP\b(?!\s+(?:DEFAULT|NOT\s+NULL)\b)"),
-        ("do_block_truncate", r"\bTRUNCATE\b"),
-        ("do_block_revoke", r"\bREVOKE\b"),
-        ("do_block_grant", r"\bGRANT\b"),
-        ("do_block_rename", r"\bRENAME\b"),
-        ("do_block_detach", r"\bDETACH\b"),
-        ("do_block_set_not_null", r"\bSET\s+NOT\s+NULL\b"),
-        ("do_block_alter_column_type", r"\bALTER\s+(?:COLUMN\s+)?" + _IDENT_PAT + r"\s+(?:SET\s+DATA\s+)?TYPE\b"),
-        ("do_block_delete", r"(?<!\bON )\bDELETE\b"),
-        ("do_block_opaque_call", r"\bPERFORM\b(?!\s+pg_sleep\s*\(\s*[\d.]+\s*\)\s*;)|\bCALL\b"),
-        ("do_block_reassign", r"\bREASSIGN\b"),
-    )
-)
 _ALWAYS_TRUE_WHERE_RE = re.compile(r"\bWHERE\s*\(?\s*(?:NOT\s+FALSE|TRUE|(\d+)\s*=\s*\1)\s*\)?\s*(?:RETURNING\b.*)?$", re.IGNORECASE | re.DOTALL)
 _TX_CONTROL_RE = re.compile(r"^\s*(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|PREPARE\s+TRANSACTION)\b", re.IGNORECASE)
 # A data-modifying CTE may sit under INSERT / UPDATE / CREATE TABLE AS; the outer verb must not hide it.
-_NESTED_DML_RE = re.compile(r"\(\s*(?:DELETE\s+FROM|UPDATE|MERGE\s+INTO)\b", re.IGNORECASE)
+_NESTED_DML_RE = re.compile(r"[()]\s*(?:DELETE\s+FROM|UPDATE|MERGE\s+INTO)\b", re.IGNORECASE)
+_ALTER_INDEX_TABLESPACE_RE = re.compile(
+    rf"^\s*ALTER\s+INDEX\s+(?:IF\s+EXISTS\s+)?{_QUAL_IDENT_PAT}\s+SET\s+TABLESPACE\s+{_IDENT_PAT}\s*$",
+    re.IGNORECASE,
+)
+_ALTER_FUNCTION_SEARCH_PATH_RE = re.compile(
+    rf"^\s*ALTER\s+FUNCTION\s+{_QUAL_IDENT_PAT}\s*\([^)]*\)\s+SET\s+search_path\s*(?:=|TO)\s*[^;]+$",
+    re.IGNORECASE,
+)
+_ALTER_SEQUENCE_ADDITIVE_RE = re.compile(
+    rf"^\s*ALTER\s+SEQUENCE\s+(?:IF\s+EXISTS\s+)?{_QUAL_IDENT_PAT}\s+"
+    rf"(?:OWNED\s+BY\s+(?!NONE\b){_IDENT_PAT}(?:\s*\.\s*{_IDENT_PAT}){{1,2}}|CACHE\s+\d+)\s*$",
+    re.IGNORECASE,
+)
+_ALTER_TYPE_ADD_VALUE_RE = re.compile(
+    rf"^\s*ALTER\s+TYPE\s+{_QUAL_IDENT_PAT}\s+ADD\s+VALUE\s+(?:IF\s+NOT\s+EXISTS\s+)?'__STR__'"
+    r"(?:\s+(?:BEFORE|AFTER)\s+'__STR__')?\s*$",
+    re.IGNORECASE,
+)
 
 
 def _grant_errors(masked: str) -> list[str]:
@@ -1141,6 +1609,8 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
     errors: list[str] = []
     # Track DROP TRIGGER / CREATE TRIGGER pairing in file order (SPEC §7 exception)
     dropped_triggers: dict[tuple[str, str], bool] = {}  # (table, trigger) -> recreated_after_drop
+    # Track unconditionally added columns per table in file order (SPEC §7.1 #1 UPDATE exception)
+    added_columns: dict[str, set[str]] = {}
 
     # Check SQLite-only dialect errors on comment-stripped text
     all_raw_no_comments = "\n".join(st.raw_no_comments for st in stmts)
@@ -1170,6 +1640,8 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
             errors.append("transaction_control_forbidden")
         if _NESTED_DML_RE.search(masked):
             reasons.append("nested_data_modifying_cte")
+        if _LEDGER_WRITE_RE.search(c):
+            errors.append("ledger_write_forbidden")  # only the runner may say what has been applied
 
         # 1. DROP TRIGGER (check same-file recreate exception)
         m_dt = _DROP_TRIGGER_RE.match(c)
@@ -1225,43 +1697,48 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
                 errors.append("unqualified_bulk_delete")
             continue
 
-        # 10. UPDATE -> additive ONLY with top-level WHERE; without WHERE -> CI RED (SPEC §6)
+        # 10. UPDATE -> destructive if modifying any existing column; additive ONLY when updating column(s)
+        # unconditionally added in the same file, with a real WHERE clause and no custom functions (SPEC §7.1 #1).
         if re.match(r"^\s*UPDATE\b", c, re.IGNORECASE):
-            if not _has_top_level_keyword(c, "WHERE") or _ALWAYS_TRUE_WHERE_RE.search(masked):
-                errors.append("unqualified_bulk_update")
+            u_reasons, u_errors = _classify_update_statement(c, masked, added_columns)
+            reasons.extend(u_reasons)
+            errors.extend(u_errors)
             continue
 
-        # 11. ALTER TABLE -> inspect sub-actions
+        # 11. ALTER TABLE -> inspect sub-actions & record unconditionally added columns for same-file UPDATEs
         if re.match(r"^\s*ALTER\s+TABLE\b", c, re.IGNORECASE):
             _, alt_reasons = _classify_alter_table(c)
             reasons.extend(alt_reasons)
+            added = _extract_added_table_columns(c)
+            if added is not None:
+                tbl_key, cols = added
+                added_columns.setdefault(tbl_key, set()).update(cols)
             continue
 
-        # 12. Any other ALTER ... -> RENAME is destructive; unrecognized ALTER is destructive (fail-closed)
+        # 12. Any other ALTER ... -> explicit allowlist only; everything else is destructive (SPEC §7.1 #3)
         if re.match(r"^\s*ALTER\b", c, re.IGNORECASE):
             if re.search(r"\bRENAME\b", c, re.IGNORECASE):
                 reasons.append("alter_rename")
-            elif re.match(r"^\s*ALTER\s+INDEX\b.*\bSET\s+TABLESPACE\b", c, re.IGNORECASE):
+            elif _ALTER_INDEX_TABLESPACE_RE.match(c):
                 pass
-            elif re.match(r"^\s*ALTER\s+FUNCTION\b.*\bSET\s+search_path\b", c, re.IGNORECASE):
+            elif _ALTER_FUNCTION_SEARCH_PATH_RE.match(c) and not re.search(r"\b(?:RESET|OWNER|SECURITY)\b", masked, re.IGNORECASE):
                 pass
-            elif re.match(r"^\s*ALTER\s+SEQUENCE\b", c, re.IGNORECASE):
-                if re.search(r"\b(?:RESTART|START|CYCLE|MINVALUE|MAXVALUE|OWNER|SET)\b", masked, re.IGNORECASE):
-                    reasons.append("alter_sequence_reset")  # can hand out ids that already exist
-            elif re.match(r"^\s*ALTER\s+TYPE\b.*\bADD\s+VALUE\b", c, re.IGNORECASE):
+            elif _ALTER_SEQUENCE_ADDITIVE_RE.match(c):
+                pass
+            elif _ALTER_TYPE_ADD_VALUE_RE.match(c):
                 pass
             else:
                 reasons.append("unrecognized_alter")
             continue
 
-        # 13. DO $$ ... $$ block
+        # 13. DO $$ ... $$ block -> default-deny allowlist (SPEC §7.1 #3)
         if re.match(r"^\s*DO\b", c, re.IGNORECASE):
             if not st.dollar_bodies:
                 # DO 'string literal' — dynamic string, fail-closed as destructive
                 reasons.append("do_block_non_dollar_body")
             else:
                 for body in st.dollar_bodies:
-                    b_reasons, b_errors = _scan_plpgsql_body(body, is_do_block=True)
+                    b_reasons, b_errors = _scan_plpgsql_body(body, is_do_block=True, added_columns=added_columns)
                     reasons.extend(b_reasons)
                     errors.extend(b_errors)
             continue
@@ -1299,6 +1776,8 @@ def classify_migration_sql(sql_text: str, *, tx_mode: str = "on") -> Classificat
             re.IGNORECASE,
         ):
             reasons.extend(_classify_insert_or_ctas_dml(c, masked))
+            if re.match(r"^\s*CREATE\s+SCHEMA\b", c, re.IGNORECASE) and not _PLAIN_CREATE_SCHEMA_RE.match(c):
+                reasons.append("create_schema_with_elements")  # may embed GRANT / CREATE TRIGGER
             continue
 
         # 16. Fail-closed: any unrecognized statement -> destructive (SPEC §7)
@@ -2277,6 +2756,17 @@ def _execute_tx_off_file(
             pass
 
 
+def _require_no_running_sha_changed(entries: Sequence[dict[str, Any]]) -> None:
+    """SPEC §7.1 #2: if any migration is `running` with a changed file SHA, `apply` must refuse directly."""
+    bad = [e["filename"] for e in entries if e.get("plan_action") == "blocked_prior_running" and e.get("sha_changed")]
+    if bad:
+        raise PgMigrateError(
+            "prior_running_sha_changed",
+            f"REFUSED: migration(s) {bad} are still marked status='running' with a changed SHA-256; inspect DB before editing or rerunning",
+            exit_code=EXIT_REFUSED,
+        )
+
+
 def cmd_apply(
     pg_spec: fpc.PgConnSpec,
     *,
@@ -2341,6 +2831,7 @@ def cmd_apply(
                 f"REFUSED: plan blocked by integrity violation(s): {'; '.join(hard_blockers)}",
                 exit_code=EXIT_REFUSED,
             )
+        _require_no_running_sha_changed(entries)
 
         by_key = {mf.ledger_key: mf for mf in ordered}
         unapplied_destructive_short: set[str] = set()
@@ -2383,6 +2874,21 @@ def cmd_apply(
                     raise PgMigrateError(
                         "prior_running_tx_on",
                         f"REFUSED: {mf.ledger_key} is still marked status='running' in ledger",
+                        exit_code=EXIT_REFUSED,
+                    )
+
+            if prior_status in ("failed", "running") and e.get("sha_changed"):
+                # The edited file may no longer name the index its earlier attempt left invalid. Recording `applied`
+                # here would hide it: the next plan has nothing pending.
+                tgt = mf.classification.tx_off_target
+                own = f"{tgt[1]}.{tgt[2]}" if tgt and tgt[0] == "create_index_concurrently" else None
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    leftover = [ix for ix in afs.query_invalid_indexes(cur) if ix != own]
+                if leftover:
+                    raise PgMigrateError(
+                        "leftover_invalid_index",
+                        f"REFUSED: {mf.ledger_key} is a retry but invalid index(es) {leftover} remain; drop them first",
                         exit_code=EXIT_REFUSED,
                     )
 
@@ -2594,13 +3100,14 @@ def cmd_apply_destructive(
         with conn.cursor() as cur:
             afs.ensure_ledger_table(cur)
             ledger = afs.fetch_ledger(cur)
-        _, hard_blockers = _evaluate_plan(ordered, ledger)
+        entries, hard_blockers = _evaluate_plan(ordered, ledger)
         if hard_blockers:
             raise PgMigrateError(
                 "plan_blocked",
                 f"REFUSED: plan blocked by integrity violation(s): {'; '.join(hard_blockers)}",
                 exit_code=EXIT_REFUSED,
             )
+        _require_no_running_sha_changed(entries)
         unmet = [
             d
             for d in mf.header.after
@@ -2614,6 +3121,12 @@ def cmd_apply_destructive(
             )
         _require_window(now_utc, allow_outside_window)
         prev = ledger.get(mf.ledger_key)
+        if prev is not None and prev.get("status") == "running":
+            raise PgMigrateError(
+                "prior_running_tx_on",
+                f"REFUSED: {mf.ledger_key} is still marked status='running' in ledger",
+                exit_code=EXIT_REFUSED,
+            )
         if prev is not None and prev.get("status") in ("applied", "baseline"):
             if not afs.ledger_sha_matches(mf.ledger_key, str(prev.get("sha256")), mf.sha256):
                 raise PgMigrateError("sha_mismatch_applied", f"REFUSED: {mf.ledger_key} SHA changed after apply", exit_code=EXIT_REFUSED)

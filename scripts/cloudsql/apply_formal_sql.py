@@ -46,6 +46,8 @@ EXIT_REFUSED = 2
 
 LEDGER_SCHEMA = "sv_mirror"
 LEDGER_TABLE = "applied_sql_v1"
+# Session/transaction advisory lock shared with pg_migrate.py, so the two runners never write at the same time.
+PG_MIGRATE_ADVISORY_LOCK_KEY = 740020261227
 
 ALLOWLIST_EXACT_FILES: frozenset[str] = frozenset(
     {
@@ -1020,6 +1022,12 @@ def _execute_batch(
     conn = pg_spec.open_connection(autocommit=False)
     try:
         with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_xact_lock(%s)", (PG_MIGRATE_ADVISORY_LOCK_KEY,))
+            if not (cur.fetchone() or [False])[0]:
+                err_msg = "REFUSED: pg_migrate_busy: another migration runner holds the advisory lock"
+                raise ApplySqlError(
+                    err_msg, exit_code=EXIT_REFUSED, receipt=_build_receipt(ok=False, error_msg=err_msg)
+                )
             existing = _fetch_existing_ledger(cur)
             to_record: list[tuple[str, str]] = []
 

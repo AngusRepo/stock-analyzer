@@ -853,7 +853,12 @@ class TestPgMigrateLivePG16(unittest.TestCase):
             f = _write_mig(mroot, "learning", "0001_i.sql", HDR_OFF + "CREATE INDEX CONCURRENTLY idx_r ON learning.t (a, b);\n")
             with self.assertRaises(pm.PgMigrateError) as ctx:
                 self._apply(root)
-            self.assertEqual(ctx.exception.error_code, "valid_index_already_exists_refused_drop")
+            self.assertEqual(ctx.exception.error_code, "prior_running_sha_changed")
+            # Even when prior status is `failed` (retry allowed), an existing valid index is still never dropped
+            self._seed_ledger(key, "0" * 64, "failed")
+            with self.assertRaises(pm.PgMigrateError) as ctx2:
+                self._apply(root)
+            self.assertEqual(ctx2.exception.error_code, "valid_index_already_exists_refused_drop")
             # DROP finished but the runner died before writing `applied`
             f.write_text(HDR_OFF + "DROP INDEX CONCURRENTLY learning.idx_gone;\n", encoding="utf-8")
             self._seed_ledger(key, afs.sha256_file(f), "running")
@@ -1061,6 +1066,52 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                 conn.execute("CREATE UNIQUE INDEX CONCURRENTLY idx_bad ON learning.t (a)")
             red("invalid_indexes_nonzero", self._apply, root=root)
 
+    def test_cr_r2_retry_that_leaves_an_invalid_index_is_not_recorded_applied(self) -> None:
+        self._reset_schemas()
+        with self._tmp_repo() as (root, mroot), self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE learning.t (a int); INSERT INTO learning.t VALUES (1), (1)")
+            f = _write_mig(mroot, "learning", "0001_i.sql", HDR_OFF + "CREATE UNIQUE INDEX CONCURRENTLY iu ON learning.t (a);\n")
+            with self.assertRaises(pm.PgMigrateError):
+                self._apply(root)
+            for fixed in (
+                HDR_ON + "CREATE INDEX IF NOT EXISTS iu ON learning.t (a);\n",
+                HDR_OFF + "CREATE INDEX CONCURRENTLY i2 ON learning.t (a);\n",
+            ):
+                f.write_text(fixed, encoding="utf-8")
+                with self.subTest(fixed=fixed), self.assertRaises(pm.PgMigrateError) as ctx:
+                    self._apply(root)
+                self.assertEqual(ctx.exception.error_code, "leftover_invalid_index")
+                self.assertEqual(pm.cmd_plan(self.pg_spec, repo_root=root)["failed_retry"], ["pg_migrations/learning/0001_i.sql"])
+            f.write_text(HDR_OFF + "CREATE INDEX CONCURRENTLY iu ON learning.t (a);\n", encoding="utf-8")
+            self.assertEqual(self._apply(root)["applied_count"], 1)
+
+    def test_cr_r2_destructive_retry_and_unfinished_must_run_stay_visible(self) -> None:
+        self._reset_schemas()
+        key = "pg_migrations/sv_compat/0001_d.sql"
+        with self._tmp_repo() as (root, mroot):
+            _write_mig(mroot, "sv_compat", "0001_d.sql", HDR_ON.replace("additive", "destructive") + "DROP TABLE IF EXISTS learning.gone;\n")
+            self._seed_ledger(key, "0" * 64, "failed")
+            plan = pm.cmd_plan(self.pg_spec, repo_root=root)
+            self.assertEqual((plan["pending_destructive"], plan["failed_retry"], plan["pending_additive"]), ([key], [key], []))
+            res = self._apply(root)
+            self.assertEqual((res["status"], res["must_run"]), ("destructive_pending", [key]))
+
+    def test_cr_r2_apply_formal_sql_refuses_while_pg_migrate_holds_the_lock(self) -> None:
+        self._reset_schemas()
+        with tempfile.TemporaryDirectory() as td, self.psycopg.connect(self.dsn, autocommit=True) as holder:
+            f = Path(td) / "x.sql"
+            f.write_text("CREATE TABLE learning.formal_x (i int);\n", encoding="utf-8")
+            item = {"filename": "pg_migrations/learning/0001_x.sql", "sha256": afs.sha256_file(f), "repeatable": False, "abs_path": f}
+            holder.execute("SELECT pg_advisory_lock(%s)", (pm.PG_MIGRATE_ADVISORY_LOCK_KEY,))
+            with self.assertRaises(afs.ApplySqlError) as ctx:
+                afs._execute_batch(self.pg_spec, repo_root=Path(td), files=[item], commit=True, git_info={})
+            self.assertIn("pg_migrate_busy", str(ctx.exception))
+            self.assertIsNone(holder.execute("SELECT to_regclass('learning.formal_x')").fetchone()[0])
+            holder.execute("SELECT pg_advisory_unlock(%s)", (pm.PG_MIGRATE_ADVISORY_LOCK_KEY,))
+            res = afs._execute_batch(self.pg_spec, repo_root=Path(td), files=[item], commit=True, git_info={})
+            self.assertEqual(res["status"], "APPLY_OK")
+            self.assertTrue(holder.execute("SELECT pg_try_advisory_lock(%s)", (pm.PG_MIGRATE_ADVISORY_LOCK_KEY,)).fetchone()[0])
+
     def test_sa_decisions_1_3_4_live_pg16(self) -> None:
         """Live PG16 verification for Claude SA Decisions #1 (failed_retry), #3 (REINDEX disabled), #4 (INSERT/CTAS)."""
         self._reset_schemas()
@@ -1083,12 +1134,19 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                 self._apply(root)
             self.assertEqual(ctx_same.exception.error_code, "prior_failed_same_sha")
 
+            self._seed_ledger(key1, afs.sha256_file(f1), "running")
+            p_run_same = pm.cmd_plan(self.pg_spec, repo_root=root)
+            self.assertEqual(p_run_same["status"], "PLAN_BLOCKED")
+            with self.assertRaises(pm.PgMigrateError) as ctx_run_same:
+                self._apply(root)
+            self.assertEqual(ctx_run_same.exception.error_code, "prior_running_tx_on")
+
             self._seed_ledger(key1, "0" * 64, "running")
             p_run = pm.cmd_plan(self.pg_spec, repo_root=root)
             self.assertEqual(p_run["status"], "PLAN_BLOCKED")
             with self.assertRaises(pm.PgMigrateError) as ctx_run:
                 self._apply(root)
-            self.assertEqual(ctx_run.exception.error_code, "prior_running_tx_on")
+            self.assertEqual(ctx_run.exception.error_code, "prior_running_sha_changed")
 
             self._seed_ledger(key1, "0" * 64, "failed")
             p_retry = pm.cmd_plan(self.pg_spec, repo_root=root)
@@ -1139,6 +1197,64 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                 conn.execute("SELECT id, lv FROM learning.z_ok ORDER BY id").fetchall(),
                 [(1, "alpha"), (2, "beta"), (3, "gamma")],
             )
+
+    def test_spec_s7_1_update_existing_col_and_running_sha_changed_live_pg16(self) -> None:
+        """Live PG16 + mutation RED proof for SPEC §7.1 #1 (UPDATE existing col) & #2 (running+changed SHA)."""
+        self._reset_schemas()
+        with self._tmp_repo() as (root, mroot), self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE learning.t (id INT PRIMARY KEY, v TEXT)")
+            conn.execute("INSERT INTO learning.t VALUES (1, 'Alpha'), (2, 'Beta')")
+
+            # SPEC §7.1 #1: UPDATE modifying existing column (direct, via ADD COLUMN IF NOT EXISTS, or in DO) -> refused!
+            for idx_n, bad_sql in enumerate(
+                (
+                    "UPDATE learning.t SET v = NULL WHERE id = 1;\n",
+                    "ALTER TABLE learning.t ADD COLUMN IF NOT EXISTS v TEXT;\nUPDATE learning.t SET v = NULL WHERE id = 1;\n",
+                    "DO $$ BEGIN UPDATE learning.t SET v = NULL WHERE id = 1; END $$;\n",
+                ),
+                start=1,
+            ):
+                f_bad = _write_mig(mroot, "learning", f"000{idx_n}_upd_bad.sql", HDR_ON + bad_sql)
+                with self.subTest(sql=bad_sql.strip()), self.assertRaises(pm.PgMigrateError) as ctx_bad:
+                    self._apply(root)
+                self.assertEqual(ctx_bad.exception.error_code, "static_check_failed")
+                self.assertIn("header_kind_mismatch", str(ctx_bad.exception))
+                f_bad.unlink()
+            self.assertEqual(conn.execute("SELECT id, v FROM learning.t ORDER BY id").fetchall(), [(1, "Alpha"), (2, "Beta")])
+
+            # SPEC §7.1 #1 positive: UPDATE targeting ONLY a column unconditionally added in the same file -> APPLY_OK!
+            _write_mig(
+                mroot,
+                "learning",
+                "0004_upd_new_col_ok.sql",
+                HDR_ON + "ALTER TABLE learning.t ADD COLUMN note TEXT;\nUPDATE learning.t SET note = lower(v) WHERE id = 1;\n",
+            )
+            r_ok = self._apply(root)
+            self.assertEqual((r_ok["status"], r_ok["applied_count"]), ("APPLY_OK", 1))
+            self.assertEqual(
+                conn.execute("SELECT id, v, note FROM learning.t ORDER BY id").fetchall(),
+                [(1, "Alpha", "alpha"), (2, "Beta", None)],
+            )
+
+            # SPEC §7.1 #2: tx=off `running` with changed SHA -> `apply` MUST refuse directly (even with recover_failed=True)!
+            key_off = "pg_migrations/learning/0005_idx_run.sql"
+            f_off = _write_mig(
+                mroot, "learning", "0005_idx_run.sql", HDR_OFF + "CREATE INDEX CONCURRENTLY idx_s71_run ON learning.t (id);\n"
+            )
+            self._seed_ledger(key_off, "0" * 64, "running")
+            self.assertEqual(pm.cmd_plan(self.pg_spec, repo_root=root)["status"], "PLAN_BLOCKED")
+            for rec in (False, True):
+                with self.subTest(recover_failed=rec), self.assertRaises(pm.PgMigrateError) as ctx_run:
+                    self._apply(root, recover_failed=rec)
+                self.assertEqual(ctx_run.exception.error_code, "prior_running_sha_changed")
+            self.assertIsNone(conn.execute("SELECT to_regclass('learning.idx_s71_run')").fetchone()[0])
+
+            # Mutation RED proof for SPEC §7.1 #2: disabling _require_no_running_sha_changed lets tx=off run & create index!
+            with mock.patch.object(pm, "_require_no_running_sha_changed", return_value=None):
+                r_mut = self._apply(root)
+            self.assertEqual((r_mut["status"], r_mut["applied_count"]), ("APPLY_OK", 1))
+            self.assertIsNotNone(conn.execute("SELECT to_regclass('learning.idx_s71_run')").fetchone()[0])
+            _ = f_off
 
     def test_8_live_cli_log_receipt_and_summary_zero_credential_or_sql_leak(self) -> None:
         self._reset_schemas()

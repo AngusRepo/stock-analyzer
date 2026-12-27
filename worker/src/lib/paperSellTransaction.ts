@@ -14,6 +14,17 @@ import {
 export const SELL_RETRY_QUOTE_MAX_AGE_MS = 5_000
 /** The refresh runs while the account lock is held; the broker chain alone can take 33s, past the 13:25 close. */
 export const SELL_RETRY_QUOTE_REFRESH_TIMEOUT_MS = 2_000
+export const PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR = 'tw_equity_limit_down_unfilled'
+
+/** Non-retryable abort raised by `refreshSellOnRetry` (e.g. confirmed limit-down with no bid). */
+export class PaperSellAbortError extends Error {
+  readonly code: string
+  constructor(code: string, message?: string) {
+    super(message ?? code)
+    this.name = 'PaperSellAbortError'
+    this.code = code
+  }
+}
 
 export interface PaperSellRefreshedPayload {
   readonly statements: D1PreparedStatement[]
@@ -43,9 +54,10 @@ export interface PaperSellBatchOptions {
   /** Max quote age (ms) on retry before re-fetching quote once (default 5_000ms, SPEC §4.1 #2). */
   readonly quoteMaxAgeMs?: number
   /**
-   * SPEC §4.1 #2: Invoked after acquiring the PG lock and re-reading holdings when retrying with a
-   * quote older than `quoteMaxAgeMs` (5s). Returns rebuilt `{ statements, proceeds }`; `null`, a throw
-   * or 2s without an answer keep the last usable quote and still sell (NEVER skips selling!).
+   * SPEC §4.1 #2 + SA §6: Invoked after acquiring the PG lock and re-reading holdings when retrying
+   * with a quote older than `quoteMaxAgeMs` (5s). Returns rebuilt `{ statements, proceeds }`; `null`,
+   * a generic throw or 2s without an answer keep the last usable quote and still sell. Raising
+   * `PaperSellAbortError` (e.g. confirmed limit-down with no bid) aborts the sell without fallback.
    */
   readonly refreshSellOnRetry?: () => Promise<PaperSellRefreshedPayload | null>
   /** Optional observer for quote refresh outcome (telemetry/tests). */
@@ -135,6 +147,10 @@ export async function executePaperSellBatch(env: Bindings, statements: D1Prepare
               options.onQuoteRefresh?.({ refreshed: false, quoteAgeMs, fallbackReason: 'empty_or_unfillable' })
             }
           } catch (refreshErr) {
+            if (refreshErr instanceof PaperSellAbortError) {
+              options.onQuoteRefresh?.({ refreshed: false, quoteAgeMs, fallbackReason: refreshErr.code })
+              throw refreshErr
+            }
             const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
             console.warn(`[PaperSell/W3] quote refresh failed for ${symbol} (age=${quoteAgeMs}ms); falling back to original quote: ${reason}`)
             options.onQuoteRefresh?.({ refreshed: false, quoteAgeMs, fallbackReason: reason })

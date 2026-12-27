@@ -8,8 +8,20 @@ import fs from 'node:fs'
 import { after, before, test } from 'node:test'
 import type { Bindings } from '../types'
 import { DATA_DOMAINS, databaseForDataDomain } from './dataDomainRegistry'
-import { completeExitRefillOrNull, forceDayTradeClose, runEODExit, sendSellFailureDiscordAlertOnce, SELL_FAILURE_ALERT_DEDUP_PREFIX } from './paperExitTasks'
-import { executePaperSellBatch, type PaperSellQuoteRefreshEvent } from './paperSellTransaction'
+import {
+  completeExitRefillOrNull,
+  forceDayTradeClose,
+  isConfirmedLimitDownNoBid,
+  runEODExit,
+  sendSellFailureDiscordAlertOnce,
+  SELL_FAILURE_ALERT_DEDUP_PREFIX,
+} from './paperExitTasks'
+import {
+  executePaperSellBatch,
+  PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR,
+  PaperSellAbortError,
+  type PaperSellQuoteRefreshEvent,
+} from './paperSellTransaction'
 import { advancePaperExecutionClock, withPaperExecutionScope } from './paperExecutionScope'
 import { createStaticPgSqlRegistry, PgD1AdapterError, registerPgSqlRegistry, runWithDbRouting } from './pgD1Adapter'
 import { PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL } from './pgDomainTransaction'
@@ -31,6 +43,8 @@ interface Scenario {
   onSell?: (symbol: string, n: number) => void | Promise<void>
   /** Changes a symbol's quote per fetch; `n` counts order-book fetches from 1. */
   quote?: (symbol: string, n: number) => Record<string, unknown>
+  /** Optional raw response override for broker quote requests after initial fetch (e.g. HTTP 503 on refresh). */
+  onRefreshFetch?: () => Response | undefined
 }
 
 function buildFixture(entryDate: string) {
@@ -112,6 +126,10 @@ async function runScenario(s: Scenario, run: (env: Bindings) => Promise<unknown>
   })
   const fetchFrozen = async (input: RequestInfo | URL): Promise<Response> => {
     if (String(input).endsWith('/orderbooks')) fetches += 1
+    if (fetches > 1) {
+      const custom = s.onRefreshFetch?.()
+      if (custom) return custom
+    }
     const data = Object.fromEntries([baseQuote('2330', 92, 100), baseQuote('2317', 46, 50)]
       .map((q) => [q.symbol, { ...q, ...(s.quote?.(q.symbol, fetches) ?? {}) }]))
     return Response.json({ status: 'ok', quotes: data, orderbooks: data, data })
@@ -174,6 +192,42 @@ for (const [name, loop] of Object.entries(loops)) {
       assert.equal(r.orders.find((o) => o.symbol === '2317')?.price, 45.95)
       assert.equal(r.filled.length, 2)
     }
+  })
+
+  test(`${name}: confirmed limit-down with no bid on refresh aborts sell, keeps position, fails task and alerts (SA §6)`, async () => {
+    const r = await runScenario({
+      ...loop,
+      onSell: (symbol, n) => {
+        if (symbol !== '2317' || n !== 1) return
+        advancePaperExecutionClock(at(loop.start) + 6_000)
+        throw lockTimeout()
+      },
+      quote: (symbol, n) => symbol === '2317' && n > 1
+        ? { last: 45, price: 45, bid: null, ask: 45, bid_prices: [], bid_volume: 0, bid_volumes: [], ask_prices: [45], ask_volumes: [500] }
+        : {},
+    }, loop.run)
+    assert.deepEqual(r.left, ['2317'], 'confirmed limit-down no-bid holding must stay in paper_positions')
+    assert.deepEqual(r.orders.map((o) => o.symbol), ['2330'], 'no order for limit-down symbol; other holdings still sell')
+    assert.deepEqual(r.settlements.map((o) => o.symbol), ['2330'])
+    assert.match(r.error, /_incomplete:2317/)
+    assert.equal(r.alerts.length, 1)
+    assert.match(r.alerts[0], /tw_equity_limit_down_unfilled/)
+  })
+
+  test(`${name}: missing/failed quote refresh falls back to original price and still sells (SA §6)`, async () => {
+    const r = await runScenario({
+      ...loop,
+      onSell: (symbol, n) => {
+        if (symbol !== '2317' || n !== 1) return
+        advancePaperExecutionClock(at(loop.start) + 6_000)
+        throw lockTimeout()
+      },
+      onRefreshFetch: () => new Response('upstream_unavailable', { status: 503 }),
+    }, loop.run)
+    assert.equal(r.error, '')
+    assert.deepEqual(r.left, [])
+    assert.equal(r.orders.find((o) => o.symbol === '2317')?.price, 45.95)
+    assert.deepEqual(r.alerts, [])
   })
 
   test(`${name}: a symbol still deferred when the session closes is a failed sell, never a silent success`, async () => {
@@ -263,6 +317,17 @@ for (const [name, loop] of Object.entries(loops)) test(`${name}: a slow Discord 
   assert.deepEqual(order, ['2317', '2330', 'alert'])
   assert.match(r.error, /_incomplete:2317/)
   assert.equal(r.alerts.length, 1, 'the task ends only after the alert was sent')
+})
+
+test('isConfirmedLimitDownNoBid distinguishes confirmed limit-down no-bid from fillable or broken quotes (SA §6)', () => {
+  assert.equal(isConfirmedLimitDownNoBid({ last: 45, referencePrice: 50, bid: undefined, ask: 45, bidVolume: 0, bidPrices: [], bidVolumes: [], askPrices: [45] }), true)
+  assert.equal(isConfirmedLimitDownNoBid({ last: 45, bid: 0, ask: 45, bidVolume: 0, bidPrices: [0], bidVolumes: [0] }, 50), true)
+  assert.equal(isConfirmedLimitDownNoBid({ last: 45, referencePrice: 50, bid: undefined, ask: undefined }, 50), false, 'degraded snapshot without book must not be treated as confirmed no-bid')
+  assert.equal(isConfirmedLimitDownNoBid({ last: 45, referencePrice: 50, bid: 45, ask: 45.05, bidVolume: 10, bidPrices: [45], bidVolumes: [10] }), false)
+  assert.equal(isConfirmedLimitDownNoBid({ last: 46, referencePrice: 50, bid: undefined, ask: 46.1, bidVolume: 0, bidPrices: [], bidVolumes: [] }), false)
+  assert.equal(isConfirmedLimitDownNoBid({ last: 0, referencePrice: 50, bid: undefined, ask: 45, bidVolume: 0 }), false)
+  assert.equal(isConfirmedLimitDownNoBid({ last: Number.NaN, referencePrice: 50, bid: undefined, ask: 45 }), false)
+  assert.equal(isConfirmedLimitDownNoBid(null, 50), false)
 })
 
 test('a refreshed book that covers only part of the shares is not used for the whole order', () => {
@@ -397,6 +462,63 @@ test('LIVE PG16: a hung quote refresh cannot hold the account lock; the original
   assert.deepEqual(r.applied, [], 'a late quote must not change what the caller reports')
   assert.match(String(r.events[0]?.fallbackReason), /sell_quote_refresh_timeout/)
   assert.ok(r.elapsedMs < 4_000, `held for ${r.elapsedMs}ms`)
+})
+
+test('LIVE PG16: confirmed limit-down no-bid abort rolls back and leaves position intact without retrying (SA §6)', { skip: SKIP_LIVE_PG }, async () => {
+  const admin = await pgClient(LIVE_PG_URL)
+  const blocker = await pgClient(LIVE_PG_URL)
+  registerPgSqlRegistry(registry())
+  const realNow = Date.now
+  const offset = Date.parse('2026-12-28T13:10:00+08:00') - realNow()
+  try {
+    await admin.query(`DROP SCHEMA IF EXISTS paper CASCADE; CREATE SCHEMA paper;
+      CREATE TABLE paper.l4_portfolio_head_v1 (account_id BIGINT PRIMARY KEY, plan_id TEXT);
+      CREATE TABLE paper.paper_positions (account_id BIGINT, symbol TEXT, shares BIGINT, PRIMARY KEY (account_id, symbol));
+      CREATE TABLE paper.paper_orders (id BIGSERIAL PRIMARY KEY, account_id BIGINT, symbol TEXT, side TEXT, price DOUBLE PRECISION, total_cost DOUBLE PRECISION);
+      CREATE TABLE paper.paper_settlements (id BIGSERIAL PRIMARY KEY, account_id BIGINT, order_id BIGINT NOT NULL, symbol TEXT, side TEXT, amount DOUBLE PRECISION, trade_date TEXT, settlement_date TEXT);
+      INSERT INTO paper.l4_portfolio_head_v1 VALUES (1, 'p'); INSERT INTO paper.paper_positions VALUES (1, '2330', 1000)`)
+    const kv = createMemoryKV()
+    for (const domain of DATA_DOMAINS) await kv.put(`db:routing:v1:${domain}`, JSON.stringify({ mode: 'pg_only' }))
+    const stub = { prepare() { throw new Error('d1_used_in_pg_mode') } } as unknown as D1Database
+    const env = { DB: stub, CORE_DB: stub, MARKET_DB: stub, LEARNING_DB: stub, OPS_DB: stub, EXECUTION_DB: stub, PAPER_DB: stub, RESEARCH_DB: stub,
+      MULTI_D1_ACTIVE_DOMAINS: DATA_DOMAINS.join(','), MULTI_D1_STRICT: 'true', KV: kv, HYPERDRIVE: { connectionString: LIVE_PG_URL } } as unknown as Bindings
+    await blocker.query('BEGIN')
+    await blocker.query(PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL.replace('$1', '1'))
+    const released = new Promise((resolve) => setTimeout(() => resolve(blocker.query('COMMIT')), 450))
+    const events: PaperSellQuoteRefreshEvent[] = []
+    let calls = 0
+    Date.now = () => realNow() + offset
+    await assert.rejects(
+      () => runWithDbRouting(env, 'twopass_live_ld', async () => {
+        const db = databaseForDataDomain(env, 'paper')
+        await executePaperSellBatch(
+          env,
+          [db.prepare(DEL).bind(1, '2330'), db.prepare(INS).bind(1, '2330', 100, 100_000)],
+          '2330',
+          100_000,
+          undefined,
+          {
+            expectedShares: 1000, lockTimeoutMs: 300, retryDelayMs: 10,
+            quoteFetchedAtMs: Date.now() - 6_000,
+            refreshSellOnRetry: async () => { calls += 1; throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR) },
+            onQuoteRefresh: (e) => { events.push(e) },
+          },
+        )
+      }),
+      /tw_equity_limit_down_unfilled/,
+    )
+    await released
+    assert.equal(calls, 1)
+    assert.equal(events[0]?.fallbackReason, PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
+    assert.equal((await admin.query('SELECT COUNT(*)::int AS c FROM paper.paper_orders')).rows[0].c, 0)
+    assert.equal((await admin.query('SELECT COUNT(*)::int AS c FROM paper.paper_settlements')).rows[0].c, 0)
+    assert.equal(Number((await admin.query("SELECT shares FROM paper.paper_positions WHERE symbol='2330'")).rows[0].shares), 1000)
+  } finally {
+    Date.now = realNow
+    registerPgSqlRegistry(null)
+    await blocker.end()
+    await admin.end()
+  }
 })
 
 test('LIVE PG16: refreshed once then rolled back again: the order and the reported price stay the same quote', { skip: SKIP_LIVE_PG }, async () => {

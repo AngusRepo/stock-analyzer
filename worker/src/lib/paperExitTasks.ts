@@ -4,7 +4,11 @@ import { swingExitRules } from './paperSwingPolicy'
 import { readSwingState, writeSwingState } from './paperSwingLifecycle'
 import { readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRuntime'
 import { resolvePositionExit, preparePositionTakeProfit, recordPositionTakeProfitFill } from './positionExitArbiter'
-import { executePaperSellBatch } from './paperSellTransaction'
+import {
+  executePaperSellBatch,
+  PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR,
+  PaperSellAbortError,
+} from './paperSellTransaction'
 import { isPaperContinuousSession } from './paperContinuousExecution'
 import {
   DEFAULT_LOCK_TIMEOUT_MS,
@@ -721,6 +725,36 @@ export function completeExitRefillOrNull(
   return Number(fill.filledShares) >= shares ? { price: fill.price, limitPrice: fill.limitPrice } : null
 }
 
+/**
+ * SA decision (PR #983 r2 §6): distinguish a confirmed limit-down lock (last <= limitDown with no
+ * usable bid) from a broken/missing quote (null, 0, NaN, timeout). Confirmed limit-down with no bid
+ * aborts the retry sell instead of falling back to the stale pre-lock quote.
+ */
+export function isConfirmedLimitDownNoBid(
+  quote: IntradayOHLC | null | undefined,
+  fallbackReferencePrice?: number | null,
+): boolean {
+  if (!quote) return false
+  const last = Number(quote.last)
+  if (!Number.isFinite(last) || last <= 0) return false
+  const ref = Number(quote.referencePrice ?? fallbackReferencePrice ?? 0)
+  const limitDown = resolveTwEquityPriceBand(ref).limitDown
+  if (limitDown == null || last > limitDown) return false
+  // Require an executable book side (ask present) so a degraded snapshot with stripped bid/ask is never mistaken for limit-down no-bid.
+  const hasAskPrice = Number.isFinite(Number(quote.ask)) && Number(quote.ask) > 0
+  const hasAskLevel = Array.isArray(quote.askPrices) && quote.askPrices.some((p) => Number.isFinite(Number(p)) && Number(p) > 0)
+  if (!hasAskPrice && !hasAskLevel) return false
+  const bestBid = Number(quote.bid)
+  const hasBidPrice = Number.isFinite(bestBid) && bestBid > 0
+  const hasBidVolume = quote.bidVolume == null ? true : Number(quote.bidVolume) > 0
+  const hasBidLevel = Array.isArray(quote.bidPrices) && quote.bidPrices.some((p, i) => {
+    const px = Number(p)
+    const vol = quote.bidVolumes?.[i]
+    return Number.isFinite(px) && px > 0 && (vol == null || Number(vol) > 0)
+  })
+  return !(hasBidPrice && hasBidVolume) && !hasBidLevel
+}
+
 /** SPEC §4.1 #2: Re-fetch a single symbol's quote once on sell retry (returns null on failure). */
 async function refreshSingleExitQuote(env: Bindings, symbol: string): Promise<IntradayOHLC | null> {
   try {
@@ -928,6 +962,9 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
       refreshSellOnRetry: async () => {
         const freshQuote = await refreshSingleExitQuote(env, pos.symbol)
         if (!freshQuote) return null
+        if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice ?? prevCloseRow?.close)) {
+          throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
+        }
         const refreshedCalc = computeDayTradeSell(freshQuote)
         if (!refreshedCalc.fillable) return null
         return {
@@ -1366,6 +1403,9 @@ export async function runEODExit(
           refreshSellOnRetry: async () => {
             const freshQuote = await refreshSingleExitQuote(env, pos.symbol)
             if (!freshQuote) return null
+            if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice)) {
+              throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
+            }
             const refreshedCalc = computeEodFullSell(freshQuote)
             if (!refreshedCalc.fillable) return null
             return {
@@ -1470,6 +1510,9 @@ export async function runEODExit(
         refreshSellOnRetry: async () => {
           const freshQuote = await refreshSingleExitQuote(env, pos.symbol)
           if (!freshQuote) return null
+          if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice)) {
+            throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
+          }
           const refreshedCalc = computeEodPartialSell(freshQuote)
           if (!refreshedCalc.fillable) return null
           return {
@@ -2213,6 +2256,13 @@ export async function pollIntradayStopLoss(
           quoteFetchedAtMs: executionSnapshotAtMs,
           refreshSellOnRetry: async () => {
             const refreshedBooks = await fetchFreshPositionExitBooks(pos.symbol, shares, quoteEnv)
+            const fallbackRef = quote.referencePrice ?? prevCloseMapSell.get(pos.symbol)
+            if (
+              isConfirmedLimitDownNoBid(refreshedBooks.boardLot, fallbackRef) ||
+              isConfirmedLimitDownNoBid(refreshedBooks.oddLot, fallbackRef)
+            ) {
+              throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
+            }
             const refreshedFill = completeExitRefillOrNull(resolvePositionExitSellFill(shares, refreshedBooks, {
               slippageTicks: resolveFillSlippageTicks(cfg),
               limitDown: resolveTwEquityPriceBand(Number((refreshedBooks.boardLot ?? refreshedBooks.oddLot)?.referencePrice
@@ -2443,6 +2493,13 @@ export async function pollIntradayStopLoss(
           quoteFetchedAtMs: executionSnapshotAtMs,
           refreshSellOnRetry: async () => {
             const refreshedBooks = await fetchFreshPositionExitBooks(pos.symbol, sellShares, quoteEnv)
+            const fallbackRef = quote.referencePrice ?? prevCloseMapSell.get(pos.symbol)
+            if (
+              isConfirmedLimitDownNoBid(refreshedBooks.boardLot, fallbackRef) ||
+              isConfirmedLimitDownNoBid(refreshedBooks.oddLot, fallbackRef)
+            ) {
+              throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
+            }
             const refreshedFill = completeExitRefillOrNull(resolvePositionExitSellFill(sellShares, refreshedBooks, {
               slippageTicks: resolveFillSlippageTicks(cfg),
               limitDown: resolveTwEquityPriceBand(Number((refreshedBooks.boardLot ?? refreshedBooks.oddLot)?.referencePrice

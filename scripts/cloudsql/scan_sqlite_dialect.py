@@ -1158,6 +1158,12 @@ def _compute_comment_flags(lines: list[str], is_py: bool) -> list[bool]:
     return flags
 
 
+_ROWID_STRING_EQ_CMP_RE = re.compile(
+    r"(?:===?|!==?)\s*['\"]rowid['\"]|['\"]rowid['\"]\s*(?:===?|!==?)",
+    re.IGNORECASE,
+)
+
+
 def _compute_sql_string_rowid_lines(text: str, is_py: bool) -> set[int]:
     """Return 1-based line numbers where `\\browid\\b` appears inside a string literal."""
     hit_lines: set[int] = set()
@@ -1170,12 +1176,32 @@ def _compute_sql_string_rowid_lines(text: str, is_py: bool) -> set[int]:
     return hit_lines
 
 
+def _compute_embedded_rowid_string_lines(text: str, is_py: bool) -> set[int]:
+    """Return 1-based line numbers where `\\browid\\b` appears inside a non-standalone string literal.
+
+    Excludes standalone `'rowid'` / `"rowid"` string literals (used by host-language equality
+    guards like `source.deleteKeyColumn !== 'rowid'`) while keeping any multi-token SQL string
+    or multi-line template containing `rowid` (e.g. `WHERE rowid = ?` or `WHERE col != 'rowid'`).
+    """
+    embedded: set[int] = set()
+    for start_ln, lit in extract_string_literals(text, is_py=is_py):
+        if not ROWID_WORD_RE.search(lit):
+            continue
+        if lit.strip().lower() == "rowid":
+            continue
+        for offset, subline in enumerate(lit.splitlines() or [""]):
+            if ROWID_WORD_RE.search(subline):
+                embedded.add(start_ln + offset)
+    return embedded
+
+
 def _is_non_sql_rowid_var_or_dict(
     line: str,
     rel_path: str,
     is_py: bool,
     line_no: int,
     rowid_in_string_lines: set[int],
+    embedded_rowid_string_lines: set[int] | None = None,
 ) -> bool:
     """Line-level check (B1): detect JS/TS/Python identifiers, comments, or non-SQL serialization keys.
 
@@ -1202,6 +1228,19 @@ def _is_non_sql_rowid_var_or_dict(
     # JS/TS/Python variable, type property, function parameter, or byte-size constant.
     if line_no not in rowid_in_string_lines:
         return True
+    # Host-language string-equality comparison against standalone `'rowid'` / `"rowid"`
+    # (e.g. `source.deleteKeyColumn !== 'rowid'`), strictly when this line contains NO
+    # embedded `rowid` inside a larger SQL string literal and no other quoted `'rowid'`.
+    if embedded_rowid_string_lines is None or line_no not in embedded_rowid_string_lines:
+        code_for_cmp = re.sub(r"#.*$", "", s) if is_py else re.sub(r"(?<!:)//.*$", "", s)
+        stripped_cmp, n_cmp = _ROWID_STRING_EQ_CMP_RE.subn(" ", code_for_cmp)
+        if n_cmp > 0 and not re.search(r"['\"]rowid['\"]", stripped_cmp, re.IGNORECASE):
+            if embedded_rowid_string_lines is not None or not re.search(
+                r"\b(?:WHERE|SELECT|ORDER\s+BY|RETURNING|FROM|JOIN|ON)\b",
+                stripped_cmp,
+                re.IGNORECASE,
+            ):
+                return True
     # Pure Python/TS dict/field/error formatting without SQL markers in mk4_large_trader_prune.py
     if rel_path == "tools/d1/mk4_large_trader_prune.py":
         sql_line_markers = (
@@ -1518,6 +1557,7 @@ def _classify_rowid_line(
     is_py: bool,
     is_comment: bool,
     rowid_in_string_lines: set[int],
+    embedded_rowid_string_lines: set[int] | None = None,
 ) -> str:
     """Classify a single `\\browid\\b` hit; falls back to `unclassified` (never silent keyset, B1)."""
     raw = lines[line_idx]
@@ -1530,7 +1570,14 @@ def _classify_rowid_line(
     if rel_path in LOCAL_SQLITE_FILES:
         return "local_sqlite"
 
-    if _is_non_sql_rowid_var_or_dict(raw, rel_path, is_py, line_no, rowid_in_string_lines):
+    if _is_non_sql_rowid_var_or_dict(
+        raw,
+        rel_path,
+        is_py,
+        line_no,
+        rowid_in_string_lines,
+        embedded_rowid_string_lines=embedded_rowid_string_lines,
+    ):
         return "comment_or_var_name"
 
     if rel_path in D1_ONLY_TOOL_FILES:
@@ -1581,9 +1628,7 @@ def _classify_rowid_line(
             return "where_rowid_lookup"
     if re.search(r"SELECT\s+protected\.rowid\b", s, re.IGNORECASE):
         return "where_rowid_lookup"
-    # Explicit delete key column guard / parameter (e.g. retentionExactRows.ts:13,92, legacyHotDataRetirement.ts:290)
-    if re.search(r"\bdeleteKeyColumn\s*!==?\s*['\"]rowid['\"]", s):
-        return "where_rowid_lookup"
+    # Explicit delete key column parameter (e.g. legacyHotDataRetirement.ts:290)
     wide_prev = " ".join(lines[max(0, line_idx - 4) : min(len(lines), line_idx + 2)])
     if re.fullmatch(r"['\"]rowid['\"],?", s) and re.search(r"delete[A-Za-z0-9_]*Rows|deleteByKeys", wide_prev):
         return "where_rowid_lookup"
@@ -1709,6 +1754,7 @@ def scan_rowid_hits(
         lines = text.splitlines()
         comment_flags = _compute_comment_flags(lines, is_py=is_py)
         rowid_in_string_lines = _compute_sql_string_rowid_lines(text, is_py=is_py)
+        embedded_rowid_string_lines = _compute_embedded_rowid_string_lines(text, is_py=is_py)
         ni_hit = classifier.is_native_identity(rel)
         cd_units = classifier.cd_units_for(rel)
 
@@ -1722,6 +1768,7 @@ def scan_rowid_hits(
                 is_py=is_py,
                 is_comment=comment_flags[idx],
                 rowid_in_string_lines=rowid_in_string_lines,
+                embedded_rowid_string_lines=embedded_rowid_string_lines,
             )
             assert category in VALID_ROWID_CATEGORIES, f"Invalid category {category}"
             target_table = (

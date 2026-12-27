@@ -348,13 +348,30 @@ test('loadMatureStrategyOofReturns binds the seek correctly', async () => {
 test('only the OOF query can use idx_strategy_label_matrix_v4_oof_hits', () => {
   assert.match(schema, /CHECK\(counterfactual_production_effect = 0\)/)
   const users: string[] = []
+  let sawRestoreSchemaRegistry = false
   for (const dir of ['src/lib', 'src/routes', 'src']) {
     for (const name of readdirSync(dir)) {
       if (!name.endsWith('.ts') || name.endsWith('.test.ts')) continue
-      const text = readFileSync(`${dir}/${name}`, 'utf8')
-      if (/counterfactual_production_effect\s*=\s*0\b/.test(text)) users.push(`${dir}/${name}`)
+      const filePath = `${dir}/${name}`
+      const text = readFileSync(filePath, 'utf8')
+      if (filePath === 'src/lib/retentionRestoreSchemaRegistry.ts') {
+        sawRestoreSchemaRegistry = true
+        // Checked-in SQLite restore DDL registry mirrors domain-schemas/*.sql CHECK constraints;
+        // assert it holds only CREATE TABLE schema definitions and has no SELECT queries.
+        const codeOnly = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+        assert.match(codeOnly, /CREATE\s*`?\s*\+\s*`?\s*TABLE|CREATE\s+TABLE/)
+        assert.match(codeOnly, /CHECK\(counterfactual_production_effect = 0\)/)
+        assert.doesNotMatch(
+          codeOnly.replace(/CHECK\(counterfactual_production_effect = 0\)/g, ''),
+          /counterfactual_production_effect\s*=\s*0\b/,
+        )
+        assert.doesNotMatch(codeOnly, /\bSELECT\b/i)
+        continue
+      }
+      if (/counterfactual_production_effect\s*=\s*0\b/.test(text)) users.push(filePath)
     }
   }
+  assert.ok(sawRestoreSchemaRegistry, 'expected src/lib/retentionRestoreSchemaRegistry.ts to be scanned')
   assert.deepEqual(users, ['src/lib/marketScreener.ts'])
   // Without the term the seek no longer reaches the index.
   const db = openDb()

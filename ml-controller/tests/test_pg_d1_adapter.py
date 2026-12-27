@@ -687,4 +687,3 @@ def test_generated_registry_is_active_and_resolves_every_statement() -> None:
         registry.resolve("ops", "SELECT 1")
     # Unified whitespace-normalized sha8 between pg_d1_adapter and pg_sql_registry_loader
     assert sql_sha8("  SELECT\n  1   FROM  t ") == sql_sha8("SELECT 1 FROM t")
-

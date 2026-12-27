@@ -94,6 +94,11 @@ export type PgSqlRegistryErrorCode =
 /**
  * Sanitized fail-closed error (SPEC §1, §2):
  * NEVER contains raw SQL, bound parameter values, or connection strings.
+ *
+ * Caller guard note (empty `IN ()`):
+ *   Dynamic `IN (?*)` templates enforce `min_arity = 1`. Passing an empty `IN ()`
+ *   fails closed with `pg_sql_missing:<sha8>` (unlike SQLite/D1 returning empty rows).
+ *   Callers MUST short-circuit empty arrays before calling `prepare(...).bind(...)`.
  */
 export class PgSqlRegistryError extends Error {
   readonly code: PgSqlRegistryErrorCode

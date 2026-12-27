@@ -991,4 +991,3 @@ test('CR r1 glue: every generated statement resolves through the adapter default
   // Unified whitespace-normalized sha8 between pgD1Adapter and pgSqlRegistry
   assert.equal(sqlSha8('  SELECT\n  1   FROM  t '), sqlSha8('SELECT 1 FROM t'))
 })
-

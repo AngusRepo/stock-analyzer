@@ -10,6 +10,9 @@ PostgreSQL:
     rendering (`IN (?*)`, multi-row `VALUES (?tuple:C*)`, `optional_where`), `param_map`
     remapping, and fail-closed sanitized errors as `worker/src/generated/pgSqlRegistry.ts`.
   - NEVER prints raw SQL, bound parameter values, or connection strings in any error.
+  - Empty `IN ()` caller guard: dynamic `IN (?*)` templates enforce `min_arity = 1`, so an
+    empty `IN ()` fails closed with `pg_sql_missing:<sha8>` (unlike SQLite/D1 returning empty
+    rows). Callers MUST short-circuit empty lists before calling the DB adapter.
 """
 from __future__ import annotations
 

@@ -440,6 +440,185 @@ def load_custom_secondary_variants(repo_root):
         self.assertTrue(reg.has_numbered_placeholders("SELECT ?1, ?1"))
         self.assertFalse(reg.has_numbered_placeholders("SELECT '?1', ?"))
 
+    def test_cr_r2_numbered_placeholders_valid_and_invalid(self) -> None:
+        valid_pair = reg.RawCatalogPair(
+            catalog_module="test_cat.py",
+            statement_id="market.test.numbered_valid",
+            inventory_key=None,
+            domain="market",
+            domains=("market",),
+            direction="read",
+            file="worker/src/lib/tradingRestrictions.ts",
+            symbol="TEST_NUM",
+            d1_sql="SELECT symbol FROM t WHERE start_date <= ?1 AND end_date >= ?1 AND source_date >= ?2",
+            pg_sql="SELECT symbol FROM market.t WHERE start_date <= $1 AND end_date >= $1 AND source_date >= $2",
+        )
+        res = reg.build_registry(REPO_ROOT, extra_pairs=[valid_pair])
+        self.assertEqual(res.errors, [])
+        hit = next(e for e in res.static_entries if "market.test.numbered_valid" in e["statement_ids"])
+        self.assertEqual(hit["expected_params"], 2)
+        self.assertNotIn("param_map", hit)
+
+        for bad_id, bad_d1, bad_pg in (
+            ("bad.zero", "SELECT ?0", "SELECT $1"),
+            ("bad.leading_zero", "SELECT ?01", "SELECT $1"),
+            ("bad.gap", "SELECT ?1, ?3", "SELECT $1, $2"),
+            ("bad.mixed", "SELECT ?, ?1", "SELECT $1, $2"),
+            ("bad.dyn_numbered", "SELECT * FROM t WHERE id IN (?, ?) AND d <= ?1", "SELECT * FROM market.t WHERE id IN ($1, $2) AND d <= $1"),
+        ):
+            bad_pair = reg.RawCatalogPair(
+                catalog_module="test_cat.py",
+                statement_id=bad_id,
+                inventory_key=None,
+                domain="market",
+                domains=("market",),
+                direction="read",
+                file="worker/src/lib/tradingRestrictions.ts",
+                symbol="BAD",
+                d1_sql=bad_d1,
+                pg_sql=bad_pg,
+            )
+            bad_res = reg.build_registry(REPO_ROOT, extra_pairs=[bad_pair])
+            self.assertTrue(
+                any(bad_id in err and "numbered_placeholder" in err for err in bad_res.errors),
+                f"Expected numbered_placeholder rejection for {bad_id}, got {bad_res.errors}",
+            )
+
+    def test_cr_r2_sqlite_system_introspection_and_strict_normal_guard(self) -> None:
+        sys_pairs = [
+            reg.RawCatalogPair(
+                catalog_module="test_cat.py",
+                statement_id="sys.list_tables",
+                inventory_key=None,
+                domain="paper",
+                domains=("paper",),
+                direction="read",
+                file="ml-controller/services/native_paper_bootstrap.py",
+                symbol="SYS_TABLES",
+                d1_sql="SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name",
+                pg_sql="SELECT c.relname AS name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1",
+            ),
+            reg.RawCatalogPair(
+                catalog_module="test_cat.py",
+                statement_id="sys.pragma_info",
+                inventory_key=None,
+                domain="core",
+                domains=("core",),
+                direction="read",
+                file="ml-controller/services/native_paper_bootstrap.py",
+                symbol="SYS_PRAGMA",
+                d1_sql="PRAGMA table_info({EXPR})",
+                pg_sql="SELECT a.attname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2",
+            ),
+        ]
+        res = reg.build_registry(REPO_ROOT, extra_pairs=sys_pairs)
+        self.assertEqual(res.errors, [])
+        tbl = next(e for e in res.static_entries if "sys.list_tables" in e["statement_ids"])
+        prg = next(e for e in res.static_entries if "sys.pragma_info" in e["statement_ids"])
+        self.assertEqual(tbl["expected_params"], 1)
+        self.assertEqual(prg["expected_params"], 2)
+
+        # Normal non-system query with mismatched param count MUST still fail closed
+        non_sys = reg.RawCatalogPair(
+            catalog_module="test_cat.py",
+            statement_id="normal.param_mismatch",
+            inventory_key=None,
+            domain="core",
+            domains=("core",),
+            direction="read",
+            file="worker/src/lib/test.ts",
+            symbol="BAD_NORMAL",
+            d1_sql="SELECT id FROM stocks WHERE active = 1",
+            pg_sql="SELECT id FROM core.stocks WHERE active = $1",
+        )
+        bad_res = reg.build_registry(REPO_ROOT, extra_pairs=[non_sys])
+        self.assertTrue(
+            any("param_count_mismatch_without_param_map:normal.param_mismatch" in e for e in bad_res.errors),
+            bad_res.errors,
+        )
+
+    def test_cr_r2_on_conflict_reconciliation_and_line_comment_rejection(self) -> None:
+        d1_ins = "INSERT OR IGNORE INTO news (stock_id, url) VALUES (?, ?)"
+        pg_bare = "INSERT INTO market.news (stock_id, url) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+        pg_explicit = "INSERT INTO market.news (stock_id, url) VALUES ($1, $2) ON CONFLICT (stock_id, url) DO NOTHING"
+        pg_other_cols = "INSERT INTO market.news (stock_id, url) VALUES ($1, $2) ON CONFLICT (url) DO NOTHING"
+
+        p_bare = reg.RawCatalogPair("c1.py", "ins.bare", None, "market", ("market",), "write", "a.ts", "A", d1_ins, pg_bare)
+        p_exp = reg.RawCatalogPair("c2.py", "ins.explicit", None, "market", ("market",), "write", "b.ts", "B", d1_ins, pg_explicit)
+        p_other = reg.RawCatalogPair("c3.py", "ins.other", None, "market", ("market",), "write", "c.ts", "C", d1_ins, pg_other_cols)
+
+        # Both orders deterministically pick explicit target
+        for order in ([p_bare, p_exp], [p_exp, p_bare]):
+            res = reg.build_registry(REPO_ROOT, extra_pairs=order)
+            self.assertEqual(res.errors, [])
+            hit = next(e for e in res.static_entries if e["canonical_d1_sql"] == d1_ins)
+            self.assertEqual(hit["pg_sql"], pg_explicit)
+
+        # Different explicit conflict targets MUST still fail closed
+        conflict_res = reg.build_registry(REPO_ROOT, extra_pairs=[p_exp, p_other])
+        self.assertTrue(any("conflicting_pg_sql_mapping:market:" in e for e in conflict_res.errors), conflict_res.errors)
+
+        # Dynamic template with `--` line comment MUST fail closed
+        commented_tpl = reg.RawCatalogPair(
+            catalog_module="c.py",
+            statement_id="tpl.line_comment",
+            inventory_key=None,
+            domain="market",
+            domains=("market",),
+            direction="read",
+            file="a.ts",
+            symbol="CMT",
+            d1_sql="SELECT id FROM t WHERE id IN (?, ?)",
+            pg_sql="SELECT id FROM market.t -- danger\n WHERE id IN ($1, $2)",
+        )
+        cmt_res = reg.build_registry(REPO_ROOT, extra_pairs=[commented_tpl])
+        self.assertTrue(any("pg_template_line_comment_forbidden:tpl.line_comment" in e for e in cmt_res.errors), cmt_res.errors)
+
+        # Quoted `'--'` inside string literal is NOT a comment
+        self.assertFalse(reg.has_sql_line_comment("SELECT '--' FROM market.t WHERE id IN ($1, $2)"))
+
+        # Empty `IN ()` fails closed with `pg_sql_missing`
+        r = loader.PgSqlRegistry.from_file(REPO_ROOT / "ml-controller" / "services" / "generated" / "pg_sql_registry.json")
+        with self.assertRaises(loader.PgSqlMissingError) as ctx:
+            r.lookup("research", "SELECT candidate_id FROM strategy_backtest_results WHERE candidate_id IN () AND run_id = ?", ["r1"])
+        self.assertRegex(str(ctx.exception), r"^pg_sql_missing:[0-9a-f]{8}$")
+
+    def test_cr_r2_embedded_constants_optional_clauses_and_drift_rejection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sv_w2_f3_") as tmp_s:
+            tmp = Path(tmp_s)
+            ts_file = tmp / "worker/src/lib/sampleF3.ts"
+            ts_file.parent.mkdir(parents=True)
+            ts_file.write_text(
+                """
+const HISTORY_MONTHS = 36
+export function q(flag: boolean, opt: boolean) {
+  const activeClause = opt ? 'AND active = 1' : ''
+  return `SELECT id FROM t WHERE 1 = 1 ${activeClause} AND ${flag ? 'event_id=?' : 'effective_at=?'} AND date >= date(?, '-${HISTORY_MONTHS} months')`
+}
+""".strip(),
+                encoding="utf-8",
+            )
+            norms = reg._extract_file_production_sql_norms(tmp, "worker/src/lib/sampleF3.ts")
+            frags = reg._extract_file_string_fragments(tmp, "worker/src/lib/sampleF3.ts")
+            self.assertEqual(
+                reg._match_prod_literal(
+                    norms, frags, "SELECT id FROM t WHERE 1 = 1 AND event_id=? AND date >= date(?, '-36 months')"
+                ),
+                "composed",
+            )
+            self.assertEqual(
+                reg._match_prod_literal(
+                    norms, frags, "SELECT id FROM t WHERE 1 = 1 AND active = 1 AND effective_at=? AND date >= date(?, '-36 months')"
+                ),
+                "composed",
+            )
+            # Drifted column MUST still fail closed (None)
+            self.assertIsNone(
+                reg._match_prod_literal(
+                    norms, frags, "SELECT id FROM t WHERE 1 = 1 AND drifted_col=? AND date >= date(?, '-36 months')"
+                )
+            )
+
     def test_split_by_domain_codegen_and_auto_threshold(self) -> None:
         res = reg.build_registry(REPO_ROOT)
         with tempfile.TemporaryDirectory(prefix="sv_w2_split_") as tmp_s:

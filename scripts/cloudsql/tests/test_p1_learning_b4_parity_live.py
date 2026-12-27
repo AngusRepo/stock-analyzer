@@ -81,6 +81,11 @@ SCHEMAS = {
     dom: load_domain_schema(dom, REPO_ROOT / f"worker/domain-schemas/{dom}.sql")
     for dom in DOMAINS
 }
+PREDICTION_REPLAY = {
+    "delete": CATALOG["learning:write:8984244722d023fd"].pg_sql,
+    "insert": CATALOG["learning:write:2c60d3c9cccf9c41"].pg_sql,
+    "manifest": CATALOG["learning:write:c319916b586b92a9"].pg_sql,
+}
 LOCKFILE_PATH = CLOUDSQL_DIR / "p1_learning_b4_parity_sha_lock.json"
 
 
@@ -1580,6 +1585,18 @@ class TestP1LearningB4LiveParity(unittest.TestCase):
                 cur.execute("ROLLBACK TO SAVEPOINT sp_drop_trig")
             pg_conn.commit()
 
+            # A disabled or replica-only trigger protects nothing: every one of the six MUST raise too.
+            for table, stem in (("paired_nav_review_records_v1", "nav_review_record"), ("paired_nav_review_parts_v1", "nav_review_part")):
+                for suffix in ("update", "delete", "replace"):
+                    for state in ("DISABLE", "ENABLE REPLICA"):
+                        with pg_conn.cursor() as cur:
+                            cur.execute(f"ALTER TABLE learning.{table} {state} TRIGGER {stem}_no_{suffix}_v1")
+                        with self.assertRaisesRegex(RuntimeError, "nav_review_immutable_guard_missing", msg=f"{stem} {suffix} {state}"):
+                            validate_pg(pg_query)
+                        pg_conn.rollback()
+            validate_pg(pg_query)
+            pg_conn.commit()
+
             # 3. Negative RED B: drop unique constraint/index -> MUST raise nav_review_uniqueness_missing
             with pg_conn.cursor() as cur:
                 cur.execute("SAVEPOINT sp_drop_uniq")
@@ -2047,6 +2064,125 @@ class TestP1LearningB4LiveParity(unittest.TestCase):
                     if cur.description is not None:
                         cur.fetchall()
             c.rollback()
+
+    def test_02b_price_rows_keep_d1_last_source_after_a_rewrite(self) -> None:
+        """The projection keeps the last row per stock; a rewritten finlab.price row must not become it."""
+        day = "2026-12-18"
+        spec = CATALOG["market:read:1828f1d09ad7a70f"]
+        with self._connect() as pg_conn:
+            scon = _bootstrap_all_five_domains(pg_conn)
+            _seed_rows(scon, pg_conn, "market", "canonical_market_daily", [
+                {"stock_id": str(stock), "date": day, "source": source, "open": price, "close": price,
+                 "adj_close": price, "lineage_json": json.dumps({"pad": "x" * 300})}
+                for stock in range(1000, 1300) for source, price in (("finlab.price", 100.0), ("finlab.rotc_price", 50.0))
+            ])
+            rewrite = "UPDATE {} SET lineage_json = '{{\"rerun\":1}}' WHERE source = 'finlab.price'"
+            scon.execute(rewrite.format("canonical_market_daily"))
+            pct, params = _to_pg_pct(spec.pg_sql, [day])
+            with pg_conn.cursor() as cur:
+                cur.execute(rewrite.format("market.canonical_market_daily"))
+                cur.execute(pct, params)
+                pg_last = {row[0]: row[4] for row in cur.fetchall()}
+            d1_last = {row[0]: row[4] for row in scon.execute(spec.d1_sql, [day]).fetchall()}
+            scon.close()
+            pg_conn.rollback()
+        self.assertEqual(len(d1_last), 300)
+        self.assertEqual(pg_last, d1_last)
+
+    def test_04b_outbox_replay_races_need_the_registered_locks(self) -> None:
+        """Two real transactions of production constants, with and without the registered locks.
+
+        predictions: two replays of one prediction_date must leave one row per stock.
+        manifest: manifest replay and orphan archive of one snapshot must exclude each other.
+        """
+        with self._connect() as setup_conn:
+            _bootstrap_all_five_domains(setup_conn).close()
+        day = "2026-12-21"
+
+        def run(cur: Any, sql: str, params: Sequence[Any] = ()) -> Any:
+            pct, p = _to_pg_pct(sql, params)
+            cur.execute(pct, p)
+            return cur
+
+        def replay(cur: Any, tag: str, locked: bool) -> None:
+            if locked:
+                run(cur, LOCKS["outbox.lock_timeout"])
+                run(cur, LOCKS["outbox.predictions_advisory_lock"], ["learning", "predictions"])
+                run(cur, LOCKS["outbox.predictions_row_lock"], [day]).fetchall()
+            run(cur, PREDICTION_REPLAY["delete"], [101, day])
+            run(cur, PREDICTION_REPLAY["insert"],
+                [101, "ensemble", f"{day} 08:00:00", day, 5, 0.5, json.dumps({"run": tag}),
+                 1.0, 1.0, 1.0, 1.0, "buy", "v4", 0.1])
+
+        def archive(cur: Any, snap: str, locked: bool) -> None:
+            if locked:
+                run(cur, LOCKS["outbox.lock_timeout"])
+                run(cur, LOCKS["outbox.frozen_parts_advisory_lock"], [snap])
+            cur.execute(
+                "INSERT INTO learning.paired_nav_orphan_archives_v1 (snapshot_id, fragment_checksum, object_key, "
+                "object_bytes, fragment_count, verified_at, retain_until, approval_id) "
+                "VALUES (%s, %s, %s, 10, 1, '2026-12-20 00:00:00', '2036-12-20', 'appr')",
+                (snap, _h64("a"), f"obj/{snap}"),
+            )
+
+        def manifest(cur: Any, snap: str, locked: bool) -> None:
+            if locked:
+                run(cur, LOCKS["outbox.lock_timeout"])
+                run(cur, LOCKS["outbox.frozen_parts_advisory_lock"], [snap])
+            run(cur, PREDICTION_REPLAY["manifest"],
+                [snap, "2026-12-18", "run", "2026-12-18 00:00:00", _h64("a"), 1, 1, "allocation_context", None])
+
+        def overlap(first: Any, second: Any) -> None:
+            """Second starts while first is uncommitted; an exclusion error on second is a valid outcome."""
+            c1, c2 = self._connect(), self._connect()
+            try:
+                with c1.cursor() as cur1:
+                    first(cur1)
+                    done = threading.Event()
+
+                    def other() -> None:
+                        try:
+                            with c2.cursor() as cur2:
+                                second(cur2)
+                            c2.commit()
+                        except Exception:
+                            c2.rollback()
+                        finally:
+                            done.set()
+
+                    th = threading.Thread(target=other)
+                    th.start()
+                    done.wait(timeout=0.4)
+                    c1.commit()
+                    th.join(timeout=10.0)
+            finally:
+                c1.close()
+                c2.close()
+
+        def scalar(sql: str) -> int:
+            with self._connect() as c, c.cursor() as cur:
+                cur.execute(sql)
+                return int(cur.fetchone()[0])
+
+        for locked, expected_rows, expected_pair in ((False, 2, 2), (True, 1, 1)):
+            snap = f"snap-race-{int(locked)}"
+            with self._connect() as c:
+                with c.cursor() as cur:
+                    cur.execute("DELETE FROM learning.predictions WHERE prediction_date = %s", (day,))
+                    replay(cur, "old", False)
+                    cur.execute(
+                        "INSERT INTO learning.paired_nav_frozen_parts_v1 (snapshot_id, part_no, payload_text) "
+                        "VALUES (%s, 0, 'x')", (snap,))
+                c.commit()
+            overlap(lambda cur: replay(cur, "A", locked), lambda cur: replay(cur, "B", locked))
+            self.assertEqual(
+                scalar(f"SELECT COUNT(*) FROM learning.predictions WHERE prediction_date = '{day}' AND stock_id = 101"),
+                expected_rows, f"predictions locked={locked}")
+            overlap(lambda cur: archive(cur, snap, locked), lambda cur: manifest(cur, snap, locked))
+            self.assertEqual(
+                scalar(f"SELECT (SELECT COUNT(*) FROM learning.paired_nav_orphan_archives_v1 WHERE snapshot_id = '{snap}')"
+                       f" + (SELECT COUNT(*) FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = '{snap}')"),
+                expected_pair, f"manifest/archive locked={locked}")
 
     def _assert_single_row(self, sql: str, expected: Any) -> None:
         with self._connect() as c:

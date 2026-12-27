@@ -1203,6 +1203,8 @@ SELECT signal_date, entry_date, exit_date, status, projection_version, updated_a
 `.trim()
 }
 
+// The projection keeps the LAST row per stock when both sources have the date.
+// D1 returns idx_canonical_market_date_stock order: stock_id, then rowid.
 export const LOAD_CANONICAL_PRICE_ROWS_PG_SQL = `
 SELECT stock_id, open, close, adj_close, source, lineage_json
   FROM market.canonical_market_daily
@@ -1211,6 +1213,7 @@ SELECT stock_id, open, close, adj_close, source, lineage_json
    AND open IS NOT NULL
    AND close IS NOT NULL
    AND adj_close IS NOT NULL
+ ORDER BY stock_id ASC, legacy_rowid ASC
 `.trim()
 
 export const LOAD_CANDIDATE_SIGNAL_DATES_PRIMARY_PG_SQL = `

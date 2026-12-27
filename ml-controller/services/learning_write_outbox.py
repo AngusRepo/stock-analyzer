@@ -993,6 +993,14 @@ def drain_pending(
 #       * worker/src/lib/retentionExactRows.ts (957-b2), worker/src/lib/retentionPredictionColdStats.ts (954-b3)
 #     Aligned via `LEARNING_OUTBOX_PREDICTIONS_ADVISORY_LOCK_PG_SQL` (`retention_exact_delete:'learning':'predictions'`)
 #     + `LEARNING_OUTBOX_PREDICTIONS_ROW_LOCK_PG_SQL` (`ORDER BY id ASC FOR UPDATE`).
+#     Lock sequence for `_replay_predictions` — all in ONE transaction, locks before the first read:
+#       1. LEARNING_OUTBOX_LOCK_TIMEOUT_PG_SQL
+#       2. LEARNING_OUTBOX_PREDICTIONS_ADVISORY_LOCK_PG_SQL
+#       3. LEARNING_OUTBOX_PREDICTIONS_ROW_LOCK_PG_SQL
+#       4. REPLAY_PREDICTIONS_READ_EXISTING_PG_SQL / REPLAY_PREDICTIONS_EXISTING_STOCK_IDS_PG_SQL
+#       5. stale + target DELETE, then INSERT_PREDICTION_EXPLICIT_TIMESTAMP_PG_SQL
+#     ml-controller/services/recommendation_service.py (not yet migrated) deletes and re-inserts the
+#     same prediction_date and must take the same two locks when its batch lands.
 
 LEARNING_OUTBOX_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 

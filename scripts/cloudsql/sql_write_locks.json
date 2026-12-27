@@ -49,6 +49,88 @@
       "rationale": "Chain-append INSERT ... SELECT WHERE NOT EXISTS (session_date > ?) AND COALESCE(prev_checksum) = ? on learning.paired_nav_daily_journal_v1; aligned byte-for-byte with paired_nav_journal.py (954-ng / PR #935) and pairedNavJournalFrontier.ts (954-b3 / PR #937) per pair_id via 64-bit learning:paired_nav_daily_journal:<pair_id> advisory lock + standalone SELECT pair_id, session_date ... ORDER BY session_date ASC FOR UPDATE row lock."
     },
     {
+      "file": "ml-controller/services/learning_write_outbox.py",
+      "sql_contains": "INSERT INTO paired_nav_frozen_manifests_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+        "LEARNING_OUTBOX_LOCK_TIMEOUT_PG_SQL",
+        "LEARNING_OUTBOX_FROZEN_PARTS_ADVISORY_LOCK_PG_SQL",
+        "REPLAY_FROZEN_MANIFEST_INSERT_PG_SQL"
+      ],
+      "rationale": "Manifest replay and orphan archive exclude each other through the paired_nav_orphan_* triggers, which cannot see the other side's uncommitted row; serialized per snapshot_id with paired_nav_journal.py (PR #935) and paired_nav_orphan_archive.py (PR #937)."
+    },
+    {
+      "file": "ml-controller/services/learning_write_outbox.py",
+      "sql_contains": "INSERT INTO paired_nav_cold_objects_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+        "LEARNING_OUTBOX_LOCK_TIMEOUT_PG_SQL",
+        "LEARNING_OUTBOX_FROZEN_PARTS_ADVISORY_LOCK_PG_SQL",
+        "REPLAY_COLD_OBJECTS_INSERT_PG_SQL"
+      ],
+      "rationale": "Cold receipt replay; same per-snapshot_id transaction and lock as the manifest replay, paired_nav_cold.py and paired_nav_journal.py (PR #935)."
+    },
+    {
+      "file": "ml-controller/services/learning_write_outbox.py",
+      "sql_contains": "INSERT INTO paired_nav_cold_views_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+        "LEARNING_OUTBOX_LOCK_TIMEOUT_PG_SQL",
+        "LEARNING_OUTBOX_FROZEN_PARTS_ADVISORY_LOCK_PG_SQL",
+        "REPLAY_COLD_VIEWS_INSERT_PG_SQL"
+      ],
+      "rationale": "Cold view replay; same per-snapshot_id transaction and lock as the manifest replay, paired_nav_cold.py and paired_nav_journal.py (PR #935)."
+    },
+    {
+      "file": "ml-controller/services/learning_write_outbox.py",
+      "sql_contains": "DELETE FROM predictions WHERE",
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+        "LEARNING_OUTBOX_LOCK_TIMEOUT_PG_SQL",
+        "LEARNING_OUTBOX_PREDICTIONS_ADVISORY_LOCK_PG_SQL",
+        "LEARNING_OUTBOX_PREDICTIONS_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Delete-then-insert replacement of one prediction_date; the stale stock_id list is read first, so the read, deletes and inserts run under retention_exact_delete:'learning':'predictions' plus SELECT id ... ORDER BY id ASC FOR UPDATE, shared with retentionExactRows.ts (957-b2) and retentionPredictionColdStats.ts (PR #937)."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceRepair.ts",
+      "sql_contains": "INSERT OR IGNORE INTO selection_reference_snapshots_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_REFERENCE_REPAIR_LOCK_TIMEOUT_PG_SQL",
+        "SELECTION_REFERENCE_REPAIR_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "Historical reconstruction shares selection_reference_snapshots_v1 with the formal cutover (selectionReferenceEvidence.ts, PR #937), which deletes and reinserts the whole producer_run_id; serialized per producer_run_id."
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceRepair.ts",
+      "sql_contains": "UPDATE selection_reference_snapshots_v1 SET stock_id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "SELECTION_REFERENCE_REPAIR_LOCK_TIMEOUT_PG_SQL",
+        "SELECTION_REFERENCE_REPAIR_ADVISORY_LOCK_PG_SQL"
+      ],
+      "rationale": "stock_id backfill shares selection_reference_snapshots_v1 with the formal cutover (selectionReferenceEvidence.ts, PR #937); serialized per producer_run_id, locks taken in ascending producer_run_id order when one batch spans several runs."
+    },
+    {
       "file": "ml-controller/services/oof_hot_archive.py",
       "sql_contains": "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE cohort_id=? ORDER BY rowid LIMIT ?)",
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))",

@@ -11041,8 +11041,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "Cold receipt replay; same per-snapshot_id transaction and lock as the manifest replay, paired_nav_cold.py and paired_nav_journal.py (PR #935)."
     },
     {
       "statement_key": "learning:write:c319916b586b92a9",
@@ -11063,8 +11063,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "Manifest replay and orphan archive exclude each other through the paired_nav_orphan_* triggers, which cannot see the other side's uncommitted row; serialized per snapshot_id with paired_nav_journal.py (PR #935) and paired_nav_orphan_archive.py (PR #937)."
     },
     {
       "statement_key": "learning:write:d9b8a3179ca3e521",
@@ -11085,8 +11085,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
+      "lock_rationale": "Cold view replay; same per-snapshot_id transaction and lock as the manifest replay, paired_nav_cold.py and paired_nav_journal.py (PR #935)."
     },
     {
       "statement_key": "learning:read:c2473b2d4f148ced",
@@ -11217,8 +11217,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Delete-then-insert replacement of one prediction_date; the stale stock_id list is read first, so the read, deletes and inserts run under retention_exact_delete:'learning':'predictions' plus SELECT id ... ORDER BY id ASC FOR UPDATE, shared with retentionExactRows.ts (957-b2) and retentionPredictionColdStats.ts (PR #937)."
     },
     {
       "statement_key": "learning:write:c00386784ef9343b",
@@ -11239,8 +11239,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Delete-then-insert replacement of one prediction_date; the stale stock_id list is read first, so the read, deletes and inserts run under retention_exact_delete:'learning':'predictions' plus SELECT id ... ORDER BY id ASC FOR UPDATE, shared with retentionExactRows.ts (957-b2) and retentionPredictionColdStats.ts (PR #937)."
     },
     {
       "statement_key": "learning:read:75cb320a637c8efd",
@@ -25082,8 +25082,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Historical reconstruction shares selection_reference_snapshots_v1 with the formal cutover (selectionReferenceEvidence.ts, PR #937), which deletes and reinserts the whole producer_run_id; serialized per producer_run_id."
     },
     {
       "statement_key": "learning:write:ebe8cd24f9bdce02",
@@ -25214,8 +25214,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "stock_id backfill shares selection_reference_snapshots_v1 with the formal cutover (selectionReferenceEvidence.ts, PR #937); serialized per producer_run_id, locks taken in ascending producer_run_id order when one batch spans several runs."
     },
     {
       "statement_key": "learning:write:e315289268dad305",

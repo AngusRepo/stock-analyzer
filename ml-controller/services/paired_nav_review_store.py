@@ -285,6 +285,7 @@ SELECT tg.tgname AS name,
  WHERE n.nspname = 'learning'
    AND t.relname = $1
    AND NOT tg.tgisinternal
+   AND tg.tgenabled IN ('O', 'A')
  ORDER BY tg.tgname ASC
 """.strip()
 

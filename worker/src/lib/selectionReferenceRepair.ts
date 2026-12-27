@@ -430,6 +430,7 @@ export async function repairSelectionReferenceStockIdentities(
 //   - worker/src/lib/selectionReferenceRepair.ts (954-b4): historical reconstruction INSERT + stock_id backfill UPDATE
 //   - worker/src/lib/selectionReferenceEvidence.ts (954-b3 / PR #937): formal selection reference writes
 //   Aligned per `producer_run_id` via `learning:selection_evidence_run:<producer_run_id>`.
+//   The identity backfill batches rows of several runs: take the locks in ascending producer_run_id order.
 
 const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 
@@ -492,8 +493,7 @@ SELECT id, run_id, stage, symbol, evidence
  WHERE run_id = $1
    AND date = $2
    AND stage = 'scoring'
-   AND sv_compat.json_valid(evidence)
-   AND evidence::jsonb ->> 'schema_version' = $3
+   AND CASE WHEN sv_compat.json_valid(evidence) THEN evidence::jsonb ->> 'schema_version' END = $3
 `.trim()
 
 export const REPAIR_HISTORICAL_EXISTING_SNAPSHOTS_PG_SQL = `

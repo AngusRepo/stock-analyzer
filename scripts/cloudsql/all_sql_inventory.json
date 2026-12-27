@@ -19,7 +19,7 @@
     "machine_translatable_no": 994,
     "pg_native_migrated_verified": 80,
     "pg_native_offline_tool_exempt": 1,
-    "pg_native_pending": 3296,
+    "pg_native_pending": 3286,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -82,7 +82,7 @@
         "writes_translatable_yes": 36,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 240,
+        "pg_native_pending": 239,
         "writes_requiring_lock": 2,
         "writes_missing_lock": 2
       },
@@ -97,9 +97,9 @@
         "writes_translatable_yes": 102,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 450,
+        "pg_native_pending": 441,
         "writes_requiring_lock": 25,
-        "writes_missing_lock": 25
+        "writes_missing_lock": 9
       },
       "research": {
         "total": 51,
@@ -999,7 +999,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -63719,7 +63719,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -63741,7 +63741,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -64072,7 +64072,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -64094,7 +64094,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -64116,7 +64116,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -64138,7 +64138,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -64160,7 +64160,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -64182,7 +64182,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -64204,7 +64204,7 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
-      "pg_native_status": "pending",
+      "pg_native_status": "local_sqlite_exempt",
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
@@ -65487,8 +65487,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Single writer file (`intradayPortfolioRisk.ts`) executing atomic single-row ON CONFLICT (account_id, trade_date) DO UPDATE with scalar MAX(a, b); does not inspect other rows or tables."
     },
     {
       "statement_key": "paper:read:3e13a0a28418df08",
@@ -65531,8 +65531,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Single writer file (`intradayPortfolioRisk.ts`) executing atomic single-row ON CONFLICT (account_id, trade_date) DO UPDATE with scalar MAX(a, b); does not inspect other rows or tables."
     },
     {
       "statement_key": "paper:read:28ea99270b2b3a82",
@@ -66194,8 +66194,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Plan activation gated on l4_portfolio_head_v1; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:558424e5258e777e",
@@ -66216,8 +66216,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Plan publication inserts into l4_portfolio_plans_v1 inside the same transaction as head swap; serialized with premarketInfraHaltRebuild/replan/order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:f13906f10a386956",
@@ -66245,8 +66245,8 @@
       "untranslatable_reason": "sum_non_bigint_unsupported",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Head CAS swap inspects l4_portfolio_plans_v1, paper_order_intents, paper_exit_intents, paper_orders, paper_accounts, paper_positions, and paper_settlements; acquires standalone FOR UPDATE on paper.l4_portfolio_head_v1 (fail closed if 0 rows)."
     },
     {
       "statement_key": "paper:read:241c65a04039d473",
@@ -66314,8 +66314,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Outbox expiration/completion/failure updates inspect l4_portfolio_plans_v1 and share l4_replan_outbox_v1 with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:9f0d91306c59af14",
@@ -66336,8 +66336,8 @@
       "untranslatable_reason": "function_not_whitelisted",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Outbox expiration/completion/failure updates inspect l4_portfolio_plans_v1 and share l4_replan_outbox_v1 with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:a8ac79b5c887ec6c",
@@ -66358,8 +66358,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Outbox expiration/completion/failure updates inspect l4_portfolio_plans_v1 and share l4_replan_outbox_v1 with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:e9cda3f3130ac9a4",
@@ -66380,8 +66380,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Outbox expiration/completion/failure updates inspect l4_portfolio_plans_v1 and share l4_replan_outbox_v1 with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:93fb7bc66667afea",
@@ -66402,8 +66402,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Shared writer on l4_replan_outbox_v1 with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:8e536a45bbe72ebd",
@@ -67287,8 +67287,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate entitlement recognition/settlement runs atomically with position/cash updates under standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:0d5d3a63abe4ec3c",
@@ -67309,8 +67309,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate entitlement recognition/settlement runs atomically with position/cash updates under standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:565af2fecf2e0475",
@@ -67331,8 +67331,8 @@
       "untranslatable_reason": "param_in_div_mod_unsupported",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate actions adjust paper_positions shares, avg_cost (NULL-propagating MAX), and stock-dividend holdings; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:891104829488e2ae",
@@ -67353,8 +67353,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate actions adjust paper_positions shares, avg_cost (NULL-propagating MAX), and stock-dividend holdings; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:983feeda8deaf3dd",
@@ -67375,8 +67375,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate session ledger marker commits atomically inside same FOR UPDATE transaction on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:a06c2e9e5f5c3587",
@@ -67397,8 +67397,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate entitlement recognition/settlement runs atomically with position/cash updates under standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:ad99586113d8f8cc",
@@ -67419,8 +67419,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate entitlement recognition/settlement runs atomically with position/cash updates under standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:b331eed0bae4d51a",
@@ -67441,8 +67441,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate entitlement recognition/settlement runs atomically with position/cash updates under standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:ceb3f1ea28e245a7",
@@ -67463,8 +67463,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate cash dividend credit mutates paper_accounts.cash in same session transaction; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:d78ca8555231d69f",
@@ -67485,8 +67485,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate actions adjust paper_positions shares, avg_cost (NULL-propagating MAX), and stock-dividend holdings; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:d7da4c0bf3cd488e",
@@ -67529,8 +67529,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate entitlement recognition/settlement runs atomically with position/cash updates under standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:ea295453ee85c819",
@@ -67573,8 +67573,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Corporate entitlement recognition/settlement runs atomically with position/cash updates under standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:60d1aa32f1113c38",
@@ -67774,8 +67774,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Daily plan head insert/CAS advance inspect paper_order_intents and paper_daily_plan_reviews_v1; serialized with buy/rebuild writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:bc88256c7c426480",
@@ -67797,8 +67797,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Daily plan review inserts inspect paper_daily_plan_heads_v1 and share table with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:d34d1caa799b3a91",
@@ -67819,8 +67819,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Daily plan review inserts inspect paper_daily_plan_heads_v1 and share table with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:dabf0b440c9c5bc7",
@@ -67843,8 +67843,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Daily plan head insert/CAS advance inspect paper_order_intents and paper_daily_plan_reviews_v1; serialized with buy/rebuild writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:de602f93974db33c",
@@ -68042,8 +68042,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Auto buy settlement shares paper_settlements with settlePaperT2, sells, and plan swaps; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:8ae493dfff35dad1",
@@ -68152,8 +68152,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Auto buy order insert shares paper_orders with plan swaps, manual routes, exits, and P5 recovery; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:c8eec34ee472ef0f",
@@ -68174,8 +68174,8 @@
       "untranslatable_reason": "invalid_float_param",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Auto buy fill mutates paper_positions from locked cash/holdings reads; serialized with all Paper account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, fail closed if 0 rows)."
     },
     {
       "statement_key": "paper:read:0d90263b57f94a22",
@@ -68460,8 +68460,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:9ebb2a6f67246a92",
@@ -68482,8 +68482,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:bf579e7647028a2c",
@@ -68504,8 +68504,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:de577e129b739b7e",
@@ -68526,8 +68526,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:e1b2659c4cd0a169",
@@ -68548,8 +68548,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:440ea3b6812e3a79",
@@ -68570,8 +68570,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:816fc0f68d9fb52e",
@@ -68703,8 +68703,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:36cf9e195b4b1704",
@@ -68725,8 +68725,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:4c93ed1e6e4d0e7d",
@@ -68747,8 +68747,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:6a96c519036d4964",
@@ -68769,8 +68769,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:aa5565a6980adc4c",
@@ -68791,8 +68791,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:d92f0733de7037e0",
@@ -68813,8 +68813,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:540e663dfa491c29",
@@ -69301,8 +69301,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Buy intent acquire/recover/complete inspect l4_portfolio_head_v1, paper_positions, paper_daily_plan_heads_v1, and paper_orders; serialized with plan swaps and order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:adb02b0d70c0d02c",
@@ -69323,8 +69323,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Buy intent acquire/recover/complete inspect l4_portfolio_head_v1, paper_positions, paper_daily_plan_heads_v1, and paper_orders; serialized with plan swaps and order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:032f8ad4e87f3ed0",
@@ -69345,8 +69345,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Buy intent acquire/recover/complete inspect l4_portfolio_head_v1, paper_positions, paper_daily_plan_heads_v1, and paper_orders; serialized with plan swaps and order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:c3994fec621b8215",
@@ -69368,8 +69368,8 @@
       "untranslatable_reason": "json_extract_table_column_unsupported",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Buy intent acquire/recover/complete inspect l4_portfolio_head_v1, paper_positions, paper_daily_plan_heads_v1, and paper_orders; serialized with plan swaps and order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:e20e4b350109d9bb",
@@ -69391,8 +69391,8 @@
       "untranslatable_reason": "insert_select_missing_identity",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "L4 buy settlement selects latest order_id from paper_orders and writes paper_settlements; serialized with plan swaps/buys/settlements via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:3e1cdc6193963325",
@@ -69590,8 +69590,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT first_signal_ms FROM paper.paper_second_breakout_state_v2 WHERE account_id = $1 AND trade_date = $2 AND symbol = $3 AND policy = $4 FOR SHARE",
+      "lock_rationale": "Signal insert checks WHERE EXISTS on paper_second_breakout_state_v2; acquires standalone FOR SHARE on the parent state row with 5s lock_timeout so the guard row cannot be mutated concurrently."
     },
     {
       "statement_key": "paper:read:771d706c0a0cec12",
@@ -69657,8 +69657,8 @@
       "untranslatable_reason": "function_not_whitelisted",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Atomic sell settlement references the just-inserted paper_orders.id via currval and writes paper_settlements; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:b0f8a7299ca2a146",
@@ -69680,8 +69680,8 @@
       "untranslatable_reason": "sum_non_bigint_unsupported",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "T+2 settlement aggregates unsettled paper_settlements into paper_accounts.cash; serialized with buys/sells/resets/plan swaps via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, ascending account_id when all accounts)."
     },
     {
       "statement_key": "paper:write:c17a5ca51dc1c870",
@@ -69703,8 +69703,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "T+2 settlement marks paper_settlements settled=1 in same transaction as cash credit; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:143d33c37e4ece81",
@@ -69946,8 +69946,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Swing lifecycle CAS updates share paper_positions with buys/exits/corporate actions/manual routes; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:c35ff33bf50a877e",
@@ -69968,8 +69968,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Swing lifecycle CAS updates share paper_positions with buys/exits/corporate actions/manual routes; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:1b67766638cba8c4",
@@ -70012,8 +70012,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Rescore sell order insert executes in same locked transaction as position reduction and paperSellTransaction settlement via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:5a770f9a6327d17b",
@@ -70034,8 +70034,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Rescore sell deletes/decrements paper_positions after reading holdings; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:bfca10aad15d8921",
@@ -70056,8 +70056,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Rescore sell deletes/decrements paper_positions after reading holdings; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:006e27fbd5a51927",
@@ -70254,8 +70254,8 @@
       "untranslatable_reason": "comment_not_allowed",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Daily snapshot upsert shares paper_daily_snapshots with routes/paper.ts reset; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:df3094051cd78d28",
@@ -70650,8 +70650,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "replacePendingBuyState supersedes and inserts pending_buy_runs shared with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:4458fe8c8c56592f",
@@ -70672,8 +70672,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Pending buy items are inserted atomically under the same paper.l4_portfolio_head_v1 FOR UPDATE lock as pending_buy_runs replacement (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:a719ca5e76f8adea",
@@ -70694,8 +70694,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "replacePendingBuyState supersedes and inserts pending_buy_runs shared with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:d86fcf89f8120a43",
@@ -70716,8 +70716,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Pending buy items are inserted atomically under the same paper.l4_portfolio_head_v1 FOR UPDATE lock as pending_buy_runs replacement (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:dcda8b04e680ea24",
@@ -70738,8 +70738,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Pending buy items are inserted atomically under the same paper.l4_portfolio_head_v1 FOR UPDATE lock as pending_buy_runs replacement (5s lock_timeout)."
     },
     {
       "statement_key": "paper:read:8f926fe95a8cb0cb",

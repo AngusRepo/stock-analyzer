@@ -800,3 +800,70 @@ export function l4HasTargetBuyGap(
   }
   return target.weight>target.current_weight+1e-7
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG plan-publication transaction MUST execute `L4_PORTFOLIO_PLAN_LOCK_TIMEOUT_PG_SQL` and
+// `L4_PORTFOLIO_PLAN_HEAD_FOR_UPDATE_PG_SQL` as standalone first statements (fail closed if 0 rows)
+// before mutating `l4_portfolio_plans_v1` / `l4_portfolio_head_v1`.
+// Multi-domain lock acquisition order: ops -> paper -> learning, ascending key within each domain.
+export const L4_PORTFOLIO_PLAN_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const L4_PORTFOLIO_PLAN_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export const L4_PORTFOLIO_PLAN_LOG_PAYLOAD_SIZE_PG_SQL =
+  'INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at) ' +
+  "VALUES ($1, $2, $3, $4, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))"
+
+export const L4_PORTFOLIO_PLAN_ACTIVATED_FOR_SIGNAL_DATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_plans_v1 ' +
+  'WHERE account_id = 1 AND signal_date = $1 AND activated = 1 ORDER BY legacy_rowid ASC, plan_id ASC LIMIT 1'
+
+export const L4_PORTFOLIO_PLAN_INSERT_PG_SQL =
+  'INSERT INTO paper.l4_portfolio_plans_v1 (plan_id, account_id, signal_date, policy_identity, allocation_snapshot_id, payload_json) ' +
+  'VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (plan_id) DO NOTHING'
+
+export const L4_PORTFOLIO_PLAN_CAS_HEAD_PG_SQL = `UPDATE paper.l4_portfolio_head_v1
+  SET plan_id = $1
+  WHERE account_id = 1 AND plan_id IS NOT DISTINCT FROM $2::text
+    AND EXISTS (SELECT 1 FROM paper.l4_portfolio_plans_v1 WHERE plan_id = $3 AND payload_json = $4 AND allocation_snapshot_id = $5)
+    AND NOT EXISTS (SELECT 1 FROM paper.paper_order_intents WHERE account_id = 1 AND status = 'running')
+    AND NOT EXISTS (SELECT 1 FROM paper.paper_exit_intents WHERE account_id = 1 AND state = 'SUBMITTING')
+    AND (SELECT COALESCE(MAX(id), 0) FROM paper.paper_orders WHERE account_id = 1) = $6
+    AND (SELECT cash FROM paper.paper_accounts WHERE id = 1) = $7
+    AND (SELECT COUNT(*) FROM paper.paper_positions WHERE account_id = 1 AND shares > 0) = sv_compat.json_array_length($8::text)
+    AND NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements($9::text::jsonb) AS j(value)
+      LEFT JOIN paper.paper_positions p ON p.account_id = 1 AND p.symbol = (j.value ->> 'symbol')
+      WHERE p.shares IS NULL OR p.shares <> CAST(j.value ->> 'shares' AS BIGINT)
+    )
+    AND (SELECT COALESCE(SUM(amount), 0.0) FROM paper.paper_settlements WHERE account_id = 1 AND settled = 0 AND side = 'buy') = $10
+    AND (SELECT COALESCE(SUM(amount), 0.0) FROM paper.paper_settlements WHERE account_id = 1 AND settled = 0 AND side = 'sell') = $11`
+
+export const L4_PORTFOLIO_PLAN_ACTIVATE_PG_SQL =
+  'UPDATE paper.l4_portfolio_plans_v1 SET activated = 1 ' +
+  'WHERE plan_id = $1 AND EXISTS (SELECT 1 FROM paper.l4_portfolio_head_v1 WHERE plan_id = $2)'
+
+export const L4_PORTFOLIO_PLAN_READ_PAYLOAD_AND_SNAPSHOT_PG_SQL =
+  'SELECT payload_json, allocation_snapshot_id FROM paper.l4_portfolio_plans_v1 WHERE plan_id = $1'
+
+export const L4_PORTFOLIO_PLAN_READ_HEAD_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = 1'
+
+export const L4_PORTFOLIO_PLAN_READ_ACTIVATED_BY_ID_PG_SQL =
+  'SELECT payload_json FROM paper.l4_portfolio_plans_v1 WHERE plan_id = $1 AND account_id = 1 AND activated = 1'
+
+export const L4_PORTFOLIO_PLAN_READ_ACTIVE_HEAD_PAYLOAD_PG_SQL =
+  'SELECT p.payload_json FROM paper.l4_portfolio_head_v1 h ' +
+  'JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = h.plan_id WHERE h.account_id = 1'
+
+export const L4_PORTFOLIO_PLAN_ACTIVE8_POINTER_PG_SQL =
+  'SELECT artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum ' +
+  'FROM learning.active8_ensemble_pointer_v1 WHERE singleton_id = 1'

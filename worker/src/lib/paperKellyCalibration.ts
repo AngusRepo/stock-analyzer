@@ -546,3 +546,52 @@ export function resolvePaperKellyPct(
     info: `artifact=${artifact.artifactId} calibrated_p=${probability.toFixed(4)} empirical_b=${payoffRatio.toFixed(4)} fractional_kelly=${artifact.fractionalKelly.toFixed(2)} cap=${pct.toFixed(4)}`,
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_KELLY_LOAD_ORDERS_BEFORE_PG_SQL =
+  'SELECT id, symbol, side, shares, price, commission, tax, source, confidence, note, created_at ' +
+  'FROM paper.paper_orders WHERE account_id = 1 AND substr(created_at, 1, 10) < $1 ORDER BY created_at ASC, id ASC'
+
+export const PAPER_KELLY_INSERT_RUN_PG_SQL = `INSERT INTO paper.paper_kelly_calibration_runs_v1
+  (run_id, artifact_version, knowledge_cutoff_date, status, confidence_semantic,
+   sample_count, date_count, train_dates_json, purge_dates_json, oos_dates_json,
+   source_checksum, artifact_checksum, gates_json, metrics_json)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+  ON CONFLICT (run_id) DO NOTHING`
+
+export const PAPER_KELLY_INSERT_ARTIFACT_PG_SQL = `INSERT INTO paper.paper_kelly_calibration_artifacts_v1
+  (artifact_id, run_id, method, knowledge_cutoff_date, trained_through_date,
+   confidence_semantic, bins_json, average_win_return, average_loss_return,
+   fractional_kelly, max_kelly_pct, source_checksum, payload_checksum)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+  ON CONFLICT (artifact_id) DO NOTHING`
+
+export const PAPER_KELLY_UPSERT_HEAD_PG_SQL = `INSERT INTO paper.paper_kelly_calibration_head_v1
+  (singleton_id, run_id, artifact_id, artifact_checksum, knowledge_cutoff_date)
+  VALUES (1, $1, $2, $3, $4)
+  ON CONFLICT (singleton_id) DO UPDATE SET
+    run_id = EXCLUDED.run_id,
+    artifact_id = EXCLUDED.artifact_id,
+    artifact_checksum = EXCLUDED.artifact_checksum,
+    knowledge_cutoff_date = EXCLUDED.knowledge_cutoff_date,
+    promoted_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  WHERE paper_kelly_calibration_head_v1.knowledge_cutoff_date <= EXCLUDED.knowledge_cutoff_date`
+
+export const PAPER_KELLY_RUN_SUMMARY_PG_SQL =
+  'SELECT r.status, r.artifact_checksum, COUNT(a.artifact_id) AS artifact_count ' +
+  'FROM paper.paper_kelly_calibration_runs_v1 r ' +
+  'LEFT JOIN paper.paper_kelly_calibration_artifacts_v1 a ON a.run_id = r.run_id ' +
+  'WHERE r.run_id = $1 GROUP BY r.run_id, r.status, r.artifact_checksum'
+
+export const PAPER_KELLY_LOAD_PROMOTED_BEFORE_PG_SQL = `SELECT
+    a.artifact_id, a.run_id, a.method, a.knowledge_cutoff_date, a.trained_through_date,
+    a.confidence_semantic, a.bins_json, a.average_win_return, a.average_loss_return,
+    a.fractional_kelly, a.max_kelly_pct, a.source_checksum, a.payload_checksum, h.artifact_checksum
+  FROM paper.paper_kelly_calibration_head_v1 h
+  JOIN paper.paper_kelly_calibration_runs_v1 r ON r.run_id = h.run_id
+  JOIN paper.paper_kelly_calibration_artifacts_v1 a ON a.artifact_id = h.artifact_id AND a.run_id = r.run_id
+  WHERE h.singleton_id = 1
+    AND r.status = 'promoted'
+    AND r.knowledge_cutoff_date < $1
+    AND r.artifact_checksum = h.artifact_checksum
+    AND a.payload_checksum = h.artifact_checksum`

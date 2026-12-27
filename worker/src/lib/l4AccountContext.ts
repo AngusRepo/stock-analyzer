@@ -233,3 +233,38 @@ export async function captureL4AccountContext(
     valuation_source:intraday?'authoritative_intraday_quotes':'canonical_signal_close',
     settlement, corporate_receivables: corporate, in_flight_orders: Number(pending?.n ?? 0) + Number(exitPending?.n ?? 0) }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & builder (additive only; D1 runtime untouched).
+export const L4_ACCOUNT_CONTEXT_HEAD_PLAN_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = 1'
+
+export const L4_ACCOUNT_CONTEXT_MAX_ORDER_ID_PG_SQL =
+  'SELECT COALESCE(MAX(id), 0) AS id FROM paper.paper_orders WHERE account_id = 1'
+
+export const L4_ACCOUNT_CONTEXT_CASH_PG_SQL =
+  'SELECT cash FROM paper.paper_accounts WHERE id = 1'
+
+export const L4_ACCOUNT_CONTEXT_POSITIONS_PG_SQL =
+  'SELECT symbol, shares FROM paper.paper_positions WHERE account_id = 1 AND shares > 0'
+
+export const L4_ACCOUNT_CONTEXT_POSITIONS_ORDERED_PG_SQL =
+  'SELECT symbol, shares FROM paper.paper_positions WHERE account_id = 1 AND shares > 0 ORDER BY symbol ASC'
+
+export const L4_ACCOUNT_CONTEXT_RUNNING_BUY_INTENTS_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS n FROM paper.paper_order_intents WHERE account_id = 1 AND status = 'running'"
+
+export const L4_ACCOUNT_CONTEXT_SUBMITTING_EXIT_INTENTS_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS n FROM paper.paper_exit_intents WHERE account_id = 1 AND state = 'SUBMITTING'"
+
+export const L4_ACCOUNT_CONTEXT_ACTIVE_REPLAN_REQUESTS_PG_SQL =
+  'SELECT o.request_json FROM paper.l4_replan_outbox_v1 o ' +
+  'JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = o.source_plan_id ' +
+  "WHERE p.signal_date = $1 AND o.status <> 'expired'"
+
+export function buildL4AccountContextStockSectorsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT symbol, sector FROM core.stocks WHERE symbol IN (${params})`
+}

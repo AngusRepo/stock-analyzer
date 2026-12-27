@@ -62,3 +62,20 @@ export async function updateRotationAudit(env:Bindings,date:string) {
      .bind(account,sale.id,date,status,JSON.stringify(payload)).run()
  }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_ROTATION_AUDIT_ORDERS_PG_SQL =
+  'SELECT id, symbol, side, shares, price, total_cost, created_at, note ' +
+  'FROM paper.paper_orders WHERE account_id = $1 ' +
+  "AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(created_at, '+8 hours')) <= $2 ORDER BY id ASC"
+
+export const PAPER_ROTATION_AUDIT_ENTITLEMENTS_PG_SQL =
+  'SELECT account_id, action_id, symbol, kind, ex_date, eligible_shares, cash_due, shares_due, ' +
+  'whole_shares_due, fractional_treatment, cash_rounding, share_cost_basis, position_basis_json, ' +
+  'rights_json, payable_date, terms_json, source_checksum, recognized_at, settled, settled_at ' +
+  'FROM paper.paper_corporate_entitlements_v1 WHERE account_id = $1'
+
+export const PAPER_ROTATION_AUDIT_UPSERT_OUTCOME_PG_SQL =
+  'INSERT INTO paper.paper_rotation_outcomes_v1 (account_id, order_id, as_of_date, status, payload_json) ' +
+  'VALUES ($1, $2, $3, $4, $5) ' +
+  'ON CONFLICT (account_id, order_id, as_of_date) DO UPDATE SET status = EXCLUDED.status, payload_json = EXCLUDED.payload_json'

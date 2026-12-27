@@ -1447,6 +1447,16 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
                 # CR r2 F3: Catalog-driven `pg_native_status` (NEVER blanket-mark by domain name!)
                 if rel == "ml-controller/scripts/backfill_research_trial_ledger.py" and domain == "research":
                     pg_native_status = "offline_tool_exempt"
+                elif rel in (
+                    "ml-controller/services/l4_private_execution.py",
+                    "ml-controller/services/paired_native_sources.py",
+                ) or (
+                    rel == "ml-controller/services/paired_native_registration.py"
+                    and domain in ("paper", "core")
+                ):
+                    # Card #957 (957-ng): These 10 statements execute exclusively against the
+                    # local in-memory SQLite `PrivatePaperStore` sandbox (never D1/Cloud SQL).
+                    pg_native_status = "local_sqlite_exempt"
                 elif _is_in_verified_catalog(rel, norm_sql, exact_catalog_pairs, catalog_by_file):
                     pg_native_status = "migrated_verified"
                 else:

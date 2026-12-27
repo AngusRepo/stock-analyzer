@@ -96,3 +96,79 @@ export async function latchDeadlineAuthorization(
   }
   return saved
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// `paper_second_breakout_state_v2` and `paper_second_breakout_signals_v2` are written exclusively by
+// `paperSecondBreakoutState.ts`. Before inserting into `paper_second_breakout_signals_v2` with a
+// `WHERE EXISTS (SELECT 1 FROM paper.paper_second_breakout_state_v2 ...)`, the PG transaction MUST
+// acquire `PAPER_SECOND_BREAKOUT_LOCK_TIMEOUT_PG_SQL` and `PAPER_SECOND_BREAKOUT_STATE_FOR_SHARE_PG_SQL`
+// as standalone first statements so the parent state row cannot be mutated mid-check; fail closed if
+// `FOR SHARE` returns 0 rows.
+export const PAPER_SECOND_BREAKOUT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_SECOND_BREAKOUT_STATE_FOR_SHARE_PG_SQL =
+  'SELECT first_signal_ms FROM paper.paper_second_breakout_state_v2 WHERE account_id = $1 AND trade_date = $2 AND symbol = $3 AND policy = $4 FOR SHARE'
+
+export const PAPER_SECOND_BREAKOUT_READ_PG_SQL =
+  'SELECT evidence_json FROM paper.paper_second_breakout_state_v2 ' +
+  'WHERE account_id = $1 AND trade_date = $2 AND symbol = $3 AND policy = $4'
+
+export const PAPER_SECOND_BREAKOUT_LATCH_STATE_PG_SQL = `INSERT INTO paper.paper_second_breakout_state_v2
+  (account_id, trade_date, symbol, policy, first_signal_ms, evaluated_ms, status, evidence_json)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+  ON CONFLICT (account_id, trade_date, symbol, policy) DO UPDATE SET
+    evaluated_ms = EXCLUDED.evaluated_ms,
+    status = EXCLUDED.status,
+    evidence_json = (
+      SELECT CASE
+        WHEN parsed.old_j -> 'deadlineAuthorization' IS NOT NULL
+          AND parsed.old_j -> 'deadlineAuthorization' <> 'null'::jsonb
+          AND (parsed.new_j -> 'deadlineAuthorization' IS NULL OR parsed.new_j -> 'deadlineAuthorization' = 'null'::jsonb)
+        THEN jsonb_set(parsed.new_j, '{deadlineAuthorization}', parsed.old_j -> 'deadlineAuthorization', true)::text
+        ELSE EXCLUDED.evidence_json
+      END
+      FROM (
+        SELECT
+          paper_second_breakout_state_v2.evidence_json::jsonb AS old_j,
+          $8::text::jsonb AS new_j
+      ) AS parsed
+    )
+  WHERE paper_second_breakout_state_v2.status <> 'passed'
+    AND paper_second_breakout_state_v2.first_signal_ms = EXCLUDED.first_signal_ms
+    AND paper_second_breakout_state_v2.evaluated_ms <= EXCLUDED.evaluated_ms`
+
+export const PAPER_SECOND_BREAKOUT_INSERT_SIGNAL_PG_SQL = `INSERT INTO paper.paper_second_breakout_signals_v2
+  (account_id, trade_date, symbol, policy, signal_ms, evidence_json)
+  SELECT $1, $2, $3, $4, $5, $6
+  WHERE EXISTS (
+    SELECT 1 FROM paper.paper_second_breakout_state_v2
+    WHERE account_id = $7 AND trade_date = $8 AND symbol = $9 AND policy = $10 AND first_signal_ms = $11
+  )
+  ON CONFLICT (account_id, trade_date, symbol, policy, signal_ms) DO NOTHING`
+
+export const PAPER_SECOND_BREAKOUT_AUTHORIZE_PG_SQL = `WITH matched AS MATERIALIZED (
+    SELECT
+      account_id, trade_date, symbol, policy,
+      CASE WHEN sv_compat.json_valid(evidence_json) THEN evidence_json::jsonb END AS ev_j
+    FROM paper.paper_second_breakout_state_v2
+    WHERE account_id = $2 AND trade_date = $3 AND symbol = $4 AND policy = $5
+      AND status = 'passed' AND first_signal_ms = $6
+  )
+  UPDATE paper.paper_second_breakout_state_v2 AS t
+  SET evidence_json = $1
+  FROM matched AS m
+  WHERE t.account_id = m.account_id
+    AND t.trade_date = m.trade_date
+    AND t.symbol = m.symbol
+    AND t.policy = m.policy
+    AND (m.ev_j IS NULL OR m.ev_j -> 'authorization' IS NULL OR m.ev_j -> 'authorization' = 'null'::jsonb)
+    AND CAST(m.ev_j ->> 'triggerMs' AS BIGINT) = $7
+    AND $8 < $9`
+
+export const PAPER_SECOND_BREAKOUT_LATCH_DEADLINE_AUTH_PG_SQL = `UPDATE paper.paper_second_breakout_state_v2
+  SET evidence_json = $1
+  WHERE account_id = $2 AND trade_date = $3 AND symbol = $4 AND policy = $5
+    AND status = 'weak_waiting'
+    AND sv_compat.json_extract(evidence_json, '$.deadlineAuthorization') IS NULL`

@@ -175,3 +175,74 @@ export function mergeIntradayPortfolioRisk(
     reason: [base.reason, overlay.reason].filter(Boolean).join(' | '),
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+// Concurrency note: `paper_intraday_nav_risk_v1` has a single writer file (`intradayPortfolioRisk.ts`);
+// both upserts are atomic single-row `ON CONFLICT (account_id, trade_date) DO UPDATE` (`single_row`).
+// Scalar SQLite `MAX(a, b)` is translated with explicit NULL propagation (SPEC PG007) instead of `GREATEST`.
+export const PAPER_P9_INTRADAY_NAV_READ_PG_SQL =
+  'SELECT account_id, trade_date, peak_nav, last_nav, halted, updated_at ' +
+  'FROM paper.paper_intraday_nav_risk_v1 WHERE account_id = $1 AND trade_date = $2'
+
+export const PAPER_P9_INTRADAY_NAV_ADOPT_UPSERT_PG_SQL = `INSERT INTO paper.paper_intraday_nav_risk_v1
+  (account_id, trade_date, peak_nav, last_nav, halted, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6)
+  ON CONFLICT (account_id, trade_date) DO UPDATE SET
+    peak_nav = CASE
+      WHEN paper_intraday_nav_risk_v1.peak_nav IS NULL OR EXCLUDED.peak_nav IS NULL THEN NULL
+      WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+      ELSE EXCLUDED.peak_nav
+    END,
+    halted = CASE
+      WHEN paper_intraday_nav_risk_v1.halted IS NULL OR EXCLUDED.halted IS NULL THEN NULL
+      WHEN paper_intraday_nav_risk_v1.halted >= EXCLUDED.halted THEN paper_intraday_nav_risk_v1.halted
+      ELSE EXCLUDED.halted
+    END
+  RETURNING account_id, trade_date, peak_nav, last_nav, halted, updated_at`
+
+export const PAPER_P9_INTRADAY_NAV_CHECK_UPSERT_PG_SQL = `INSERT INTO paper.paper_intraday_nav_risk_v1
+  (account_id, trade_date, peak_nav, last_nav, halted, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6)
+  ON CONFLICT (account_id, trade_date) DO UPDATE SET
+    peak_nav = CASE
+      WHEN paper_intraday_nav_risk_v1.peak_nav IS NULL OR EXCLUDED.peak_nav IS NULL THEN NULL
+      WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+      ELSE EXCLUDED.peak_nav
+    END,
+    last_nav = EXCLUDED.last_nav,
+    halted = CASE
+      WHEN paper_intraday_nav_risk_v1.halted IS NULL THEN NULL
+      WHEN (CASE
+        WHEN paper_intraday_nav_risk_v1.peak_nav IS NULL OR EXCLUDED.peak_nav IS NULL THEN NULL
+        WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+        ELSE EXCLUDED.peak_nav
+      END) IS NULL THEN NULL
+      WHEN paper_intraday_nav_risk_v1.halted >= (
+        CASE WHEN ((
+          CASE
+            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+            ELSE EXCLUDED.peak_nav
+          END
+        ) - EXCLUDED.last_nav) / (
+          CASE
+            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+            ELSE EXCLUDED.peak_nav
+          END
+        ) >= $7 THEN 1 ELSE 0 END
+      ) THEN paper_intraday_nav_risk_v1.halted
+      ELSE (
+        CASE WHEN ((
+          CASE
+            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+            ELSE EXCLUDED.peak_nav
+          END
+        ) - EXCLUDED.last_nav) / (
+          CASE
+            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+            ELSE EXCLUDED.peak_nav
+          END
+        ) >= $7 THEN 1 ELSE 0 END
+      )
+    END,
+    updated_at = EXCLUDED.updated_at
+  RETURNING account_id, trade_date, peak_nav, last_nav, halted, updated_at`

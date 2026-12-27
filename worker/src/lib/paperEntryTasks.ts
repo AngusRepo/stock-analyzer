@@ -3812,3 +3812,162 @@ export function formatL4HardVetoReason(reason: string, detail?: string | null): 
   }
   return cleanReason || 'execution_hard_risk_veto'
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants, builders & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG buy-fill transaction MUST:
+//   1. Execute `PAPER_ENTRY_LOCK_TIMEOUT_PG_SQL` and `PAPER_ENTRY_HEAD_FOR_UPDATE_PG_SQL` as
+//      standalone first statements inside the same PG transaction.
+//   2. Fail closed and abort if `PAPER_ENTRY_HEAD_FOR_UPDATE_PG_SQL` returns 0 rows.
+//   3. Re-read available cash (`PAPER_ENTRY_ACCOUNT_PG_SQL`), daily buy total/order count
+//      (`PAPER_ENTRY_TODAY_BUY_SPEND_PG_SQL`), and current holdings (`PAPER_ENTRY_POSITION_FOR_BUY_PG_SQL`)
+//      INSIDE the locked transaction AFTER acquiring `FOR UPDATE` (never commit stale pre-lock values).
+export const PAPER_ENTRY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_ENTRY_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export function buildIntradayTechnicalBaselinePgSql(chunkSize: number): string {
+  if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE) {
+    throw new RangeError(`invalid_intraday_technical_baseline_chunk_size:${chunkSize}`)
+  }
+  const valueRows = Array.from({ length: chunkSize }, (_, i) => `($${i + 1}::bigint)`).join(', ')
+  const dateParam = `$${chunkSize + 1}`
+  return `WITH s(id) AS (VALUES ${valueRows})
+    SELECT ti.stock_id,
+           ti.obv_temperature_60 AS "obvTemperature60",
+           ti.adaptive_rsi_upper_50 AS "adaptiveRsiUpper50"
+    FROM s
+    JOIN market.technical_indicators ti
+      ON ti.stock_id = s.id
+     AND ti.date = (
+       SELECT t2.date
+       FROM market.technical_indicators t2
+       WHERE t2.stock_id = s.id AND t2.date < ${dateParam}
+       ORDER BY t2.date DESC, t2.id DESC
+       LIMIT 1
+     )`
+}
+
+export const PAPER_ENTRY_FINLAB_L5_HISTORY_PG_SQL =
+  'SELECT detail_json, created_at FROM paper.paper_execution_events ' +
+  "WHERE trade_date = $1 AND symbol = $2 AND side = 'buy' AND event_type = 'finlab_l5_market_data' " +
+  'ORDER BY created_at DESC, id ASC LIMIT $3'
+
+export const PAPER_ENTRY_HAS_FILLED_BUY_TODAY_PG_SQL =
+  "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'buy' AND created_at >= $3 " +
+  'ORDER BY created_at DESC, id ASC LIMIT 1'
+
+export const PAPER_ENTRY_ACCOUNT_PG_SQL =
+  'SELECT cash, initial_cash FROM paper.paper_accounts WHERE id = $1'
+
+export const PAPER_ENTRY_OPEN_POSITIONS_BASIC_PG_SQL =
+  'SELECT symbol, shares FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export function buildPaperEntryStockNamesPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT symbol, name FROM core.stocks WHERE symbol IN (${params})`
+}
+
+export const PAPER_ENTRY_L4_REPLACEMENT_EVENTS_PG_SQL =
+  'SELECT symbol FROM paper.paper_execution_events ' +
+  "WHERE account_id = $1 AND event_type = 'pending_buy' AND trade_date = $2 " +
+  "AND reason = 'l4_distribution_required_for_replacement'"
+
+export const PAPER_ENTRY_UNSETTLED_RECENT_SELLS_PG_SQL =
+  "SELECT SUM(total_cost) AS unsettled FROM paper.paper_orders WHERE account_id = $1 AND side = 'sell' " +
+  "AND created_at > to_char((statement_timestamp() AT TIME ZONE 'UTC') - INTERVAL '2 days', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const PAPER_ENTRY_TODAY_BUY_SPEND_PG_SQL =
+  'SELECT COALESCE(SUM(total_cost), 0.0) AS total, ' +
+  'COUNT(DISTINCT COALESCE(CASE WHEN sv_compat.json_valid(note) ' +
+  "THEN sv_compat.json_extract(note, '$.entry_authorization.id') END, 'order:' || id::text)) AS order_count " +
+  "FROM paper.paper_orders WHERE account_id = $1 AND side = 'buy' AND created_at >= $2"
+
+export const PAPER_ENTRY_OPEN_POSITIONS_RISK_PG_SQL =
+  'SELECT symbol, shares, avg_cost, entry_date, tp1_hit, initial_stop, trailing_stop, highest_since_entry ' +
+  'FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export function buildPaperEntryStockSectorsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT symbol, sector FROM core.stocks WHERE symbol IN (${params})`
+}
+
+export const PAPER_ENTRY_OPEN_POSITIONS_WITH_NAME_PG_SQL =
+  'SELECT symbol, name, shares, avg_cost, entry_date, tp1_hit, initial_stop, trailing_stop, highest_since_entry ' +
+  'FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export const PAPER_ENTRY_OPEN_POSITIONS_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS cnt FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export const PAPER_ENTRY_SINGLE_STOCK_SECTOR_PG_SQL =
+  'SELECT sector FROM core.stocks WHERE symbol = $1'
+
+export const PAPER_ENTRY_POSITION_FOR_BUY_PG_SQL =
+  'SELECT shares, avg_cost, trade_lifecycle_json FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_ENTRY_POSITION_SHARES_PG_SQL =
+  'SELECT shares FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_ENTRY_UPSERT_POSITION_PG_SQL = `INSERT INTO paper.paper_positions
+  (account_id, symbol, name, shares, avg_cost, updated_at, entry_price, entry_date, initial_stop,
+   trailing_stop, highest_since_entry, stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares,
+   trade_lifecycle_json)
+  VALUES ($1, $2, $3, $4, $5, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+          $6, $7, $8, $9, $10, $11, $12, $13, 0, $14, $15)
+  ON CONFLICT (account_id, symbol) DO UPDATE SET
+    shares = EXCLUDED.shares,
+    avg_cost = EXCLUDED.avg_cost,
+    name = EXCLUDED.name,
+    original_shares = CASE WHEN $16 = 1 THEN paper_positions.original_shares + EXCLUDED.original_shares ELSE paper_positions.original_shares END,
+    trade_lifecycle_json = (
+      SELECT CASE
+        WHEN $17 = 1 THEN paper_positions.trade_lifecycle_json
+        WHEN parsed.old_j IS NOT NULL AND jsonb_typeof(parsed.old_j -> 'position_tp1_progress') = 'object'
+        THEN jsonb_set($15::text::jsonb, '{position_tp1_progress}', parsed.old_j -> 'position_tp1_progress', true)::text
+        ELSE EXCLUDED.trade_lifecycle_json
+      END
+      FROM (
+        SELECT CASE WHEN sv_compat.json_valid(paper_positions.trade_lifecycle_json)
+          THEN paper_positions.trade_lifecycle_json::jsonb END AS old_j
+      ) AS parsed
+    ),
+    updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`
+
+export const PAPER_ENTRY_INSERT_BUY_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
+  (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note, created_at)
+  VALUES ($1, $2, $3, 'buy', $4, $5, $6, 0, $7, 'auto_ml', $8, $9, $10,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`
+
+export const PAPER_ENTRY_LAST_BUY_ORDER_ID_PG_SQL =
+  "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'buy' ORDER BY id DESC LIMIT 1"
+
+export const PAPER_ENTRY_INSERT_BUY_SETTLEMENT_PG_SQL = `INSERT INTO paper.paper_settlements
+  (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
+  VALUES ($1, $2, $3, 'buy', $4, $5, $6)`
+
+export const PAPER_ENTRY_RECO_SCORE_COMPONENTS_PG_SQL =
+  'SELECT score_components FROM core.daily_recommendations WHERE date = $1 AND symbol = $2'
+
+export const PAPER_ENTRY_UPSERT_DECISION_LOG_PG_SQL = `INSERT INTO paper.decision_logs
+  (date, symbol, action, score_components, ml_signal, ml_confidence, market_risk, sector, entry_price)
+  VALUES ($1, $2, 'BUY', $3, $4, $5, $6, $7, $8)
+  ON CONFLICT (date, symbol, action) DO UPDATE SET
+    score_components = EXCLUDED.score_components,
+    ml_signal = EXCLUDED.ml_signal,
+    ml_confidence = EXCLUDED.ml_confidence,
+    market_risk = EXCLUDED.market_risk,
+    sector = EXCLUDED.sector,
+    entry_price = EXCLUDED.entry_price`

@@ -2384,3 +2384,179 @@ export async function evaluateL4ExitDecision(
     reason: `[L4Target] plan=${applicableL4Plan.plan_id};target=${applicableL4Plan.execution_review?.weights[args.symbol] ?? applicableL4Plan.weights[args.symbol]}`,
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants, builders & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG exit transaction mutating `paper.paper_positions` or `paper.paper_orders` MUST:
+//   1. Execute `PAPER_EXIT_LOCK_TIMEOUT_PG_SQL` and `PAPER_EXIT_HEAD_FOR_UPDATE_PG_SQL` as
+//      standalone first statements inside the same PG transaction.
+//   2. Fail closed and abort if `PAPER_EXIT_HEAD_FOR_UPDATE_PG_SQL` returns 0 rows.
+//   3. Re-read holdings (`PAPER_EXIT_POSITIONS_WITH_ENTRY_NOTE_PG_SQL`) INSIDE the locked transaction
+//      AFTER acquiring `FOR UPDATE` (buy-halt / sell-continues invariant preserved).
+export const PAPER_EXIT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_EXIT_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export const PAPER_EXIT_UPDATE_POSITION_TRAIL_PG_SQL = `UPDATE paper.paper_positions
+  SET trailing_stop = $1,
+      highest_since_entry = $2,
+      tp2_price = $3,
+      trade_lifecycle_json = COALESCE($4, trade_lifecycle_json),
+      updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  WHERE account_id = $5 AND symbol = $6`
+
+export const PAPER_EXIT_SUPERSEDE_PENDING_BY_NEW_STOP_PG_SQL = `WITH matched AS MATERIALIZED (
+    SELECT id,
+      CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb ELSE '{}'::jsonb END AS dj
+    FROM paper.paper_execution_events
+    WHERE trade_date = $3 AND symbol = $4 AND side = 'sell'
+      AND event_type = 'paper_order' AND status = 'pending'
+      AND source IN ('intraday_exit', 'intraday_tp1', 'intraday_l4_rebalance')
+  )
+  UPDATE paper.paper_execution_events AS e
+  SET status = 'superseded',
+      reason = 'exit_intent_superseded_by_new_stop_version',
+      detail_json = (m.dj || jsonb_build_object(
+        'resolved_at', $1::text,
+        'resolution_status', 'superseded',
+        'superseded_by_exit_intent_key', $2::text
+      ))::text
+  FROM matched AS m
+  WHERE e.id = m.id
+    AND (m.dj ->> 'exit_intent_key') <> $5`
+
+export const PAPER_EXIT_FIND_PENDING_INTENT_PG_SQL =
+  'SELECT id, detail_json FROM paper.paper_execution_events ' +
+  "WHERE trade_date = $1 AND symbol = $2 AND side = 'sell' AND event_type = 'paper_order' " +
+  "AND status = 'pending' AND sv_compat.json_extract(detail_json, '$.exit_intent_key') = $3 " +
+  'ORDER BY id DESC LIMIT 1'
+
+export const PAPER_EXIT_UPDATE_PENDING_INTENT_PG_SQL =
+  "UPDATE paper.paper_execution_events SET reason = $1, detail_json = $2, source = $3 WHERE id = $4 AND status = 'pending'"
+
+export const PAPER_EXIT_RESOLVE_PENDING_INTENT_PG_SQL = `WITH matched AS MATERIALIZED (
+    SELECT id,
+      CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb ELSE '{}'::jsonb END AS dj
+    FROM paper.paper_execution_events
+    WHERE trade_date = $7 AND symbol = $8 AND side = 'sell'
+      AND event_type = 'paper_order' AND status = 'pending'
+  )
+  UPDATE paper.paper_execution_events AS e
+  SET status = $1,
+      reason = $2,
+      order_id = $3,
+      detail_json = (m.dj || jsonb_build_object(
+        'resolved_at', $4::text,
+        'resolution_status', $5::text,
+        'resolution_order_id', $6::bigint
+      ))::text
+  FROM matched AS m
+  WHERE e.id = m.id
+    AND (m.dj ->> 'exit_intent_key') = $9`
+
+export const PAPER_EXIT_SUPERSEDE_PENDING_BY_RESOLUTION_PG_SQL = `WITH matched AS MATERIALIZED (
+    SELECT id,
+      CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb ELSE '{}'::jsonb END AS dj
+    FROM paper.paper_execution_events
+    WHERE trade_date = $3 AND symbol = $4 AND side = 'sell'
+      AND event_type = 'paper_order' AND status = 'pending'
+      AND source IN ('intraday_exit', 'intraday_tp1', 'intraday_l4_rebalance')
+  )
+  UPDATE paper.paper_execution_events AS e
+  SET status = 'superseded',
+      reason = 'exit_intent_superseded_by_position_resolution',
+      detail_json = (m.dj || jsonb_build_object(
+        'resolved_at', $1::text,
+        'resolution_status', 'superseded',
+        'superseded_by_exit_intent_key', $2::text
+      ))::text
+  FROM matched AS m
+  WHERE e.id = m.id
+    AND (m.dj ->> 'exit_intent_key') <> $5`
+
+export const PAPER_EXIT_DAYTRADE_POSITIONS_PG_SQL =
+  'SELECT * FROM paper.paper_positions WHERE account_id = $1 AND shares > 0 AND entry_date = $2'
+
+export const PAPER_EXIT_DELETE_POSITION_PG_SQL =
+  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_EXIT_INSERT_DAYTRADE_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
+  (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
+  VALUES ($1, $2, $3, 'sell', $4, $5, $6, $7, $8, 'daytrade_force_close', 'EXIT', $9, $10)`
+
+export const PAPER_EXIT_POSITIONS_WITH_ENTRY_NOTE_PG_SQL = `SELECT
+    symbol, shares, avg_cost, name, entry_price, entry_date, initial_stop, trailing_stop,
+    highest_since_entry, stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares,
+    trade_lifecycle_json,
+    (SELECT note FROM paper.paper_orders po
+      WHERE po.account_id = paper_positions.account_id
+        AND po.symbol = paper_positions.symbol
+        AND po.side = 'buy'
+      ORDER BY po.id DESC
+      LIMIT 1) AS entry_order_note
+  FROM paper.paper_positions
+  WHERE account_id = $1 AND shares > 0`
+
+export const PAPER_EXIT_ACCOUNT_CASH_PG_SQL =
+  'SELECT cash FROM paper.paper_accounts WHERE id = $1'
+
+export function buildPaperExitSellRecommendationsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  const confParam = `$${symbolCount + 2}`
+  return `SELECT symbol, signal, confidence FROM core.daily_recommendations
+    WHERE date = $1 AND symbol IN (${params}) AND signal IN ('SELL', 'STRONG_SELL') AND confidence >= ${confParam}`
+}
+
+export const PAPER_EXIT_INSERT_EOD_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
+  (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
+  VALUES ($1, $2, $3, 'sell', $4, $5, $6, $7, $8, 'eod_exit', $9, $10, $11)`
+
+export const PAPER_EXIT_UPDATE_POSITION_EOD_TP1_PG_SQL = `UPDATE paper.paper_positions
+  SET shares = $1,
+      tp1_hit = 1,
+      trailing_stop = CASE WHEN $2 > COALESCE(trailing_stop, 0) THEN $3 ELSE trailing_stop END,
+      trade_lifecycle_json = COALESCE($4, trade_lifecycle_json),
+      updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  WHERE account_id = $5 AND symbol = $6`
+
+export const PAPER_EXIT_INSERT_EOD_TP1_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
+  (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
+  VALUES ($1, $2, $3, 'sell', $4, $5, $6, $7, $8, 'eod_tp1', 'TP1', $9, $10)`
+
+export const PAPER_EXIT_RECENT_QUOTE_UNAVAILABLE_EVENT_PG_SQL =
+  'SELECT id FROM paper.paper_execution_events ' +
+  "WHERE account_id = $1 AND trade_date = $2 AND symbol = $3 AND event_type = 's12_intraday_structure' " +
+  "AND reason = 'holding_authoritative_market_data_unavailable' " +
+  "AND created_at >= to_char((statement_timestamp() AT TIME ZONE 'UTC') - INTERVAL '10 minutes', 'YYYY-MM-DD HH24:MI:SS') " +
+  'ORDER BY id ASC LIMIT 1'
+
+export const PAPER_EXIT_LATEST_OR15_VWAP_HOLDING_EVENT_PG_SQL =
+  'SELECT detail_json FROM paper.paper_execution_events ' +
+  "WHERE account_id = CAST($1 AS BIGINT) AND trade_date = $2 AND symbol = $3 AND source = 'or15_vwap_holding_v1' " +
+  'ORDER BY id DESC LIMIT 1'
+
+export const PAPER_EXIT_UPDATE_POSITION_INTRADAY_PARTIAL_PG_SQL = `UPDATE paper.paper_positions
+  SET shares = $1,
+      tp1_hit = $2,
+      trailing_stop = CASE WHEN $3 > COALESCE(trailing_stop, 0) THEN $4 ELSE trailing_stop END,
+      trade_lifecycle_json = COALESCE($5, trade_lifecycle_json),
+      updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  WHERE account_id = $6 AND symbol = $7`
+
+export const PAPER_EXIT_INSERT_INTRADAY_EXIT_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
+  (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
+  VALUES ($1, $2, $3, 'sell', $4, $5, $6, $7, $8, 'intraday_exit', 'EXIT', $9, $10)`
+
+export const PAPER_EXIT_INSERT_GENERIC_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
+  (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
+  VALUES ($1, $2, $3, 'sell', $4, $5, $6, $7, $8, $9, $10, $11, $12)`

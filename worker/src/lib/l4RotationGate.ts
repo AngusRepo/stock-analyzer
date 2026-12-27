@@ -870,3 +870,36 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   }
   return await applyPooledFallback(coverage, 'sealed_selected_entry_readiness', deadline, filledCoverage)
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & builder (additive only; D1 runtime untouched).
+export const L4_ROTATION_BUY_ORDERS_WINDOW_PG_SQL =
+  "SELECT symbol, shares, price, note FROM paper.paper_orders WHERE account_id = $1 AND side = 'buy' " +
+  'AND created_at >= $2 AND created_at < $3 ORDER BY id ASC'
+
+export const L4_ROTATION_EXECUTION_EVENTS_RECENT_PG_SQL =
+  'SELECT account_id, trade_date, event_type, reason, detail_json, created_at ' +
+  'FROM paper.paper_execution_events WHERE symbol = $1 AND created_at >= $2 AND trade_date = $3 ' +
+  'ORDER BY created_at DESC, id ASC LIMIT 100'
+
+export const L4_ROTATION_ACTIVE_REPLAN_REQUESTS_PG_SQL =
+  'SELECT o.request_json FROM paper.l4_replan_outbox_v1 o ' +
+  'JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = o.source_plan_id ' +
+  "WHERE p.signal_date = $1 AND o.status <> 'expired'"
+
+export const L4_ROTATION_SYMBOL_BUY_ORDERS_WINDOW_PG_SQL =
+  "SELECT shares, price, note FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'buy' " +
+  'AND created_at >= $3 AND created_at < $4 ORDER BY id ASC'
+
+export const L4_ROTATION_POOLED_BUY_SPEND_PG_SQL =
+  'SELECT COUNT(DISTINCT COALESCE(CASE WHEN sv_compat.json_valid(note) ' +
+  "THEN sv_compat.json_extract(note, '$.entry_authorization.id') END, 'order:' || id::text)) AS n, " +
+  'COALESCE(SUM(total_cost), 0.0) AS spent ' +
+  "FROM paper.paper_orders WHERE account_id = $1 AND side = 'buy' AND created_at >= $2"
+
+export function buildL4RotationStockSectorsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT symbol, sector FROM core.stocks WHERE symbol IN (${params})`
+}

@@ -11,7 +11,7 @@
     "shioaji-research",
     "worker/scripts"
   ],
-  "table_count": 38,
+  "table_count": 37,
   "summary": {
     "static_writes_total": 22,
     "static_writes_domain_db": 22,
@@ -20,7 +20,7 @@
     "dynamic_writes_domain_db": 6,
     "dynamic_unresolved_count": 0,
     "written_domain_tables_count": 37,
-    "unwritten_domain_tables_count": 1,
+    "unwritten_domain_tables_count": 0,
     "retention_write_sites_count": 2,
     "multi_row_idless_rowid_alias_count": 0
   },
@@ -76,9 +76,7 @@
     "workflow_checkpoints",
     "workflow_steps"
   ],
-  "unwritten_domain_tables": [
-    "debate_ab_log"
-  ],
+  "unwritten_domain_tables": [],
   "static_writers": [
     {
       "file": "ml-controller/services/backtest_result_store.py",
@@ -1649,7 +1647,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 627,
+      "line": 633,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",
@@ -2676,7 +2674,6 @@
     "rowid_alias_tables": {
       "active_strategy_backtest_results": "id",
       "backtest_results": "id",
-      "debate_ab_log": "id",
       "monte_carlo_results": "id",
       "pbo_results": "id",
       "strategy_backtest_results": "id",

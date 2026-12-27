@@ -195,8 +195,8 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
             "market": 51,
             "ops": 64,
             "core": 14,  # 15 tables in core.sql minus excluded stock_analysis_reports
-            "paper": 42,
-            "research": 38,
+            "paper": 41,
+            "research": 37,
             "execution": 6,
         }
         for dom, exp_cnt in expected_counts.items():

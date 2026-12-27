@@ -880,8 +880,8 @@ class TestHygieneGatesAndFormalLogin(_OfflineTestCase):
                 self.assertEqual(cloudsql.calls, [])
                 self.assertEqual(cf_api.requests, [])
 
-        # F6: open and connect ALSO require --go "<Wei approval>" (0 cloud calls if missing!)
-        for cmd in ("open", "connect"):
+        # F6 + SA r3: prepare, open, and connect ALL require --go "<Wei approval>" (0 cloud calls if missing!)
+        for cmd in ("prepare", "open", "connect"):
             with self.subTest(cmd=cmd, missing="go"):
                 se = io.StringIO()
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(se):
@@ -904,7 +904,7 @@ class TestHygieneGatesAndFormalLogin(_OfflineTestCase):
         rt = _make_runtime(cloudsql, cf_api)
         subcmds = [
             ["plan"],
-            ["prepare", "--execute"],
+            ["prepare", "--execute", "--go", WEI_GO_TEXT],
             ["open", "--execute", "--go", WEI_GO_TEXT, "--receipt", "r.json"],
             ["connect", "--execute", "--go", WEI_GO_TEXT],
             ["close", "--execute"],
@@ -995,7 +995,7 @@ class TestPrepareSubcommand(_OfflineTestCase):
             so, se = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
                 rc = wp.main(
-                    ["prepare", *FORMAL_ARGS, "--execute", "--worker-role", "sv_trade", "--receipt", str(rcpt)],
+                    ["prepare", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--worker-role", "sv_trade", "--receipt", str(rcpt)],
                     runtime=rt,
                     env=env,
                 )
@@ -1027,7 +1027,7 @@ class TestPrepareSubcommand(_OfflineTestCase):
         pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
 
         with self.assertRaises(wp.WorkerPathError):
-            wp.cmd_prepare(rt, cf_client=cf_client, pg_spec=pg_spec, worker_role="sv_trade")
+            wp.cmd_prepare(rt, cf_client=cf_client, pg_spec=pg_spec, wei_go=WEI_GO_TEXT, worker_role="sv_trade")
         self.assertEqual(cloudsql.certs, {}, "F9: zero Cloud SQL certs created when secret missing!")
         self.assertEqual(cf_api.mtls_certs, {}, "F9: zero Cloudflare certs uploaded when secret missing!")
         self.assertFalse(pg_conn.committed)
@@ -1051,7 +1051,7 @@ class TestPrepareSubcommand(_OfflineTestCase):
         with tempfile.TemporaryDirectory() as td:
             rcpt = Path(td) / "prep.json"
             with self.assertRaises(wp.CloudflareApiError):
-                wp.cmd_prepare(rt2, cf_client=cf_client2, pg_spec=pg_spec, worker_role="sv_trade", receipt_path=rcpt)
+                wp.cmd_prepare(rt2, cf_client=cf_client2, pg_spec=pg_spec, wei_go=WEI_GO_TEXT, worker_role="sv_trade", receipt_path=rcpt)
             partial = json.loads(rcpt.read_text(encoding="utf-8"))
             self.assertEqual(partial["status"], "IN_PROGRESS")
             self.assertTrue(partial["cf_ca_cert_id"].startswith("cf-ca-"))
@@ -1578,7 +1578,7 @@ class TestFullLifecycleCliCanaryScan(_OfflineTestCase):
             self.assertEqual(rc, wp.EXIT_OK, err)
 
             cloudsql.next_cert_expiry = "2027-01-15T12:00:00Z"
-            rc, out, err = _cli(["prepare", *FORMAL_ARGS, "--execute", "--worker-role", "sv_trade", "--receipt", str(rcpt)])
+            rc, out, err = _cli(["prepare", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--worker-role", "sv_trade", "--receipt", str(rcpt)])
             self.assertEqual(rc, wp.EXIT_OK, err)
             surfaces.append(rcpt.read_text(encoding="utf-8"))
 
@@ -1867,10 +1867,10 @@ class TestR1ToR7AndS1ToS3(_OfflineTestCase):
                 return rc, so.getvalue(), se.getvalue()
 
             # 1. prepare
-            rc, _, err = _cli(["prepare", *FORMAL_ARGS, "--execute", "--receipt", str(rcpt)])
+            rc, _, err = _cli(["prepare", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--receipt", str(rcpt)])
             self.assertEqual(rc, wp.EXIT_OK, err)
             # R6: re-running prepare on existing receipt WITHOUT --replace-existing-certs is REFUSED!
-            rc_dup, _, _ = _cli(["prepare", *FORMAL_ARGS, "--execute", "--receipt", str(rcpt)])
+            rc_dup, _, _ = _cli(["prepare", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--receipt", str(rcpt)])
             self.assertEqual(rc_dup, wp.EXIT_REFUSED)
             # S1: prepare called mTLS bind enable
             self.assertTrue(any(b.get("enabled") is True for b in cf.mtls_bind_calls))
@@ -2031,7 +2031,7 @@ class TestReverseMutationProofs(_OfflineTestCase):
             rt = _make_runtime(cs, cf, pg)
             cli = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf.http_request)
             with self.assertRaises(wp.WorkerPathError):
-                wp.cmd_prepare(rt, cf_client=cli, pg_spec=pg_spec, worker_role="sv_trade", worker_password=CANARY_WORKER_PASS)
+                wp.cmd_prepare(rt, cf_client=cli, pg_spec=pg_spec, wei_go=WEI_GO_TEXT, worker_role="sv_trade", worker_password=CANARY_WORKER_PASS)
             self.assertFalse(pg.committed)
 
         _check()
@@ -2405,7 +2405,7 @@ class TestCrR3Regressions(_OfflineTestCase):
                 return out
 
             rt.gcloud_runner = _term_after_key_written
-            rc, _, _ = self._cli(["prepare", *FORMAL_ARGS, "--execute", "--receipt", str(Path(td) / "r.json")], rt)
+            rc, _, _ = self._cli(["prepare", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--receipt", str(Path(td) / "r.json")], rt)
             self.assertEqual(rc, wp.EXIT_INTERRUPTED_ROLLED_BACK)
             self.assertEqual(list(Path(td).rglob("*.pem")), [])
 
@@ -2420,8 +2420,41 @@ class TestCrR3Regressions(_OfflineTestCase):
         rt = _make_runtime(cs, _FakeCloudflareApi(cs))
         self.assertIn("RESTART_RISK", wp.cmd_plan(rt)["restart_risk"])
         with tempfile.TemporaryDirectory() as td:
-            _, _, err = self._cli(["prepare", *FORMAL_ARGS, "--execute", "--receipt", str(Path(td) / "r.json")], rt)
+            _, _, err = self._cli(["prepare", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--receipt", str(Path(td) / "r.json")], rt)
         self.assertIn("RESTART_RISK", err)
+
+    def test_prepare_requires_wei_go_fails_closed_rc2_zero_cloud_calls(self) -> None:
+        """SA r3 addition: `prepare` may restart Cloud SQL via client-cert issue -> requires valid --go!"""
+        with tempfile.TemporaryDirectory() as td:
+            rcpt = Path(td) / "prep.json"
+            for bad_args in (
+                ["prepare", *FORMAL_ARGS, "--execute", "--receipt", str(rcpt)],
+                ["prepare", *FORMAL_ARGS, "--execute", "--go", "", "--receipt", str(rcpt)],
+                ["prepare", *FORMAL_ARGS, "--execute", "--go", "go", "--receipt", str(rcpt)],
+            ):
+                cs = _FakeCloudSqlEnv()
+                cf = _FakeCloudflareApi(cs)
+                pg = _FakePgConnection()
+                rt = _make_runtime(cs, cf, pg)
+                rc, _, err = self._cli(bad_args, rt)
+                self.assertEqual(rc, wp.EXIT_REFUSED, f"expected rc=2 for {bad_args}, got {rc}: {err}")
+                self.assertIn("--go", err)
+                self.assertEqual(cs.calls, [])
+                self.assertEqual(cf.requests, [])
+                self.assertFalse(pg.committed)
+                self.assertFalse(rcpt.exists())
+
+            # Direct Python caller also fails closed when wei_go is missing/invalid
+            cs = _FakeCloudSqlEnv()
+            cf = _FakeCloudflareApi(cs)
+            rt = _make_runtime(cs, cf)
+            cli = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf.http_request)
+            pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
+            with self.assertRaises(wp.WorkerPathError) as ctx:
+                wp.cmd_prepare(rt, cf_client=cli, pg_spec=pg_spec, wei_go="", worker_role="sv_trade")
+            self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+            self.assertEqual(cs.calls, [])
+            self.assertEqual(cf.requests, [])
 
 
 if __name__ == "__main__":

@@ -10,7 +10,8 @@ Subcommands (shared formal login via `formal_pg_conn.py`; M1-c executes):
                      threshold and dispatches to existing Discord operator webhook and/or
                      existing monitoring KV key (`cloudsql:worker_path:cert_expiry:v1`, 0 new
                      D1 tables).
-  - `prepare`      : Requires `--formal-target` + `--execute`. Refuses overwriting an existing
+  - `prepare`      : Requires `--formal-target` + `--execute` + `--go "<Wei approval>"` (issuing certs
+                     may trigger Cloud SQL auto-restart). Refuses overwriting an existing
                      receipt with active certs unless `--replace-existing-certs` is passed (R6).
                      Order: read-only & secret checks -> PG role LOGIN + local SCRAM-SHA-256
                      (F3) + minimal DML grants -> issue client cert -> upload CA + client cert
@@ -2973,6 +2974,7 @@ def cmd_prepare(
     *,
     cf_client: CloudflareApiClient,
     pg_spec: fpc.PgConnSpec,
+    wei_go: str,
     instance: str = FORMAL_INSTANCE,
     worker_role: str = "sv_trade",
     worker_password: str | None = None,
@@ -2989,6 +2991,7 @@ def cmd_prepare(
     vault: SecretVault | None = None,
 ) -> dict[str, Any]:
     v = vault if vault is not None else SecretVault()
+    go_recorded = assert_wei_go_text(wei_go, "prepare")
     inst = assert_allowlisted_instance(instance)
     role_spec = validate_worker_role(worker_role)
     schemas = validate_grant_schemas(grant_schemas)
@@ -3038,6 +3041,7 @@ def cmd_prepare(
         "command": "prepare",
         "status": "IN_PROGRESS",
         "timestamp": _utc_now_iso(rt.now_fn()),
+        "wei_go": go_recorded,
         "instance": inst,
         "database": FORMAL_DB,
         "network_settings_modified": False,
@@ -4228,6 +4232,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prep = sub.add_parser("prepare", help="Enable worker role LOGIN (SCRAM-SHA-256), issue client cert, upload to Cloudflare (no network change).")
     _add_common(p_prep, default_role="sv_trade", mutating=True)
+    p_prep.add_argument("--go", dest="wei_go", default=None, help="Required verbatim Wei approval text.")
     p_prep.add_argument("--cert-common-name", default=None)
     p_prep.add_argument("--grant-schemas", default="learning")
     p_prep.add_argument("--hyperdrive-pool", type=int, default=DEFAULT_HYPERDRIVE_POOL)
@@ -4311,7 +4316,7 @@ def main(
                     exit_code=EXIT_REFUSED,
                     error_class="missing_formal_target",
                 )
-        if cmd in ("open", "connect"):
+        if cmd in ("prepare", "open", "connect"):
             assert_wei_go_text(getattr(args, "wei_go", None), cmd)
         if cmd in ("prepare", "open", "rotate"):
             sys.stderr.write(RESTART_RISK_NOTE + "\n")
@@ -4405,6 +4410,7 @@ def main(
                 rt,
                 cf_client=cf_cli,
                 pg_spec=pg_spec,
+                wei_go=str(args.wei_go),
                 instance=inst,
                 worker_role=args.worker_role,
                 grant_schemas=schemas,

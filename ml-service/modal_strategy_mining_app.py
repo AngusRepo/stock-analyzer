@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
+import shlex
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
@@ -19,9 +21,130 @@ FEATURE_REGISTRY_DIR = REPO_ROOT / "data" / "feature_registry"
 FINLAB_SOURCE_CONTRACT = REPO_ROOT / "data" / "finlab_source_contract.json"
 STRATEGY_MINING_JOB = REPO_ROOT / "ml-controller" / "strategy_mining_job_main.py"
 MONTHLY_MINING_CONFIG = FEATURE_REGISTRY_DIR / "pymoo_monthly_mining_config_v1.json"
+MODAL_LOCK = REPO_ROOT / "scripts" / "r33_colab" / "env" / "lock" / "modal_lock.txt"
+MODAL_CONSTRAINTS_REMOTE = "/.modal_lock_constraints.txt"
 DEFAULT_SIMILARITY_PAIRS_REL = (
     "output/feature_universe_triage/formal137_pairwise_similarity_long_20260617.csv"
 )
+
+
+def _normalize_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _parse_exact_pins(path: Path) -> dict[str, str]:
+    pins: dict[str, str] = {}
+    if not path.exists():
+        return pins
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        match = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?==([^\s;]+)", line)
+        if match:
+            pins[_normalize_pkg_name(match.group(1))] = match.group(2)
+    return pins
+
+
+def _build_modal_lock_constraints(
+    lock_path: Path = MODAL_LOCK,
+    requirements_path: Path = SERVICE_DIR / "requirements.txt",
+) -> list[str]:
+    """Derive pip upper-bound constraints from modal_lock.txt without mutating requirements.txt.
+
+    Any package explicitly exact-pinned to a different version in requirements.txt (e.g. security
+    bumps like aiohttp/Mako) keeps requirements.txt's exact pin; all other packages (notably
+    pyarrow<=25.0.1, scipy<=1.17.1, pandas<=2.3.3) are capped at the frozen monthly-training
+    image version so NumPy 1.26.4 ABI stays intact.
+    """
+    if not lock_path.exists():
+        return []
+    req_exact = _parse_exact_pins(requirements_path)
+    constraints: list[str] = []
+    seen_pyarrow = False
+    for raw in lock_path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or "==" not in line:
+            continue
+        pkg, ver = line.split("==", 1)
+        pkg = pkg.strip()
+        ver = ver.strip()
+        norm = _normalize_pkg_name(pkg)
+        if not pkg or not ver or norm == "pip":
+            continue
+        if norm in req_exact and req_exact[norm] != ver:
+            continue
+        if norm == "pyarrow":
+            seen_pyarrow = True
+        constraints.append(f"{pkg}<={ver}")
+    if not seen_pyarrow:
+        raise RuntimeError(f"modal_lock_constraints_missing_pyarrow:{lock_path}")
+    return constraints
+
+
+def _build_constraints_write_command(
+    constraints: list[str],
+    remote_path: str = MODAL_CONSTRAINTS_REMOTE,
+) -> str:
+    quoted_target = shlex.quote(remote_path)
+    if not constraints:
+        return f": > {quoted_target}"
+    quoted_items = " ".join(shlex.quote(item) for item in constraints)
+    return f"printf '%s\\n' {quoted_items} > {quoted_target}"
+
+
+BUILD_IMPORT_VERIFY_MODULES = (
+    "numpy",
+    "pyarrow",
+    "pyarrow.compute",
+    "pandas",
+    "polars",
+    "finlab",
+    "finlab.data",
+    "finlab.backtest",
+    "scipy.stats",
+    "optuna",
+    "httpx",
+    "google.cloud.storage",
+    "pymoo.algorithms.moo.nsga3",
+    "pymoo.core.problem",
+    "pymoo.optimize",
+    "pymoo.termination",
+    "pymoo.util.ref_dirs",
+    "services.strategy_mining_evidence",
+)
+BUILD_IMPORT_VERIFY_TOOL_FILES = (
+    "tools/finlab_alpha_miner_bakeoff.py",
+    "tools/finlab_alphabuilders_factor_backtest.py",
+    "tools/finlab_strategy_spec_backtest.py",
+    "tools/feature_strategy_overlap_numeric.py",
+)
+
+
+def _build_import_verify_command() -> str:
+    script = (
+        "import importlib, importlib.util, sys; "
+        "from pathlib import Path; "
+        "sys.path.insert(0, '/root'); "
+        f"mods = {list(BUILD_IMPORT_VERIFY_MODULES)!r}; "
+        "[importlib.import_module(m) for m in mods]; "
+        "import numpy, pyarrow, pandas, polars, finlab; "
+        "arr = pyarrow.array([1, 2, 3]).to_numpy(); "
+        "tbl = pyarrow.Table.from_pandas(pandas.DataFrame({'a': [1.0, 2.0]})); "
+        "assert len(arr) == 3 and tbl.num_rows == 2; "
+        "job = importlib.import_module('strategy_mining_job_main'); "
+        "alpha = job._load_alpha_miner(); "
+        "assert callable(getattr(alpha, 'run', None)); "
+        f"tools = {list(BUILD_IMPORT_VERIFY_TOOL_FILES)!r}; "
+        "load = lambda rel: ("
+        "(spec := importlib.util.spec_from_file_location('build_verify_' + Path(rel).stem, Path('/root') / rel)), "
+        "(mod := importlib.util.module_from_spec(spec)), "
+        "sys.modules.__setitem__(spec.name, mod), "
+        "spec.loader.exec_module(mod)); "
+        "[load(rel) for rel in tools]; "
+        "print('modal_strategy_mining_build_imports_ok', numpy.__version__, pyarrow.__version__, pandas.__version__, polars.__version__, getattr(finlab, '__version__', 'unknown'))"
+    )
+    return f"python -c {shlex.quote(script)}"
 
 
 def _resolve_similarity_pairs_relpath(config_path: Path = MONTHLY_MINING_CONFIG) -> str:
@@ -44,6 +167,11 @@ SIMILARITY_PAIRS_REL = _resolve_similarity_pairs_relpath()
 SIMILARITY_PAIRS = REPO_ROOT / SIMILARITY_PAIRS_REL
 SIMILARITY_PAIRS_REMOTE = f"/root/{SIMILARITY_PAIRS_REL}"
 REQUIREMENTS = SERVICE_DIR / "requirements.txt"
+MODAL_LOCK_CONSTRAINTS = _build_modal_lock_constraints(MODAL_LOCK, REQUIREMENTS)
+MODAL_LOCK_CONSTRAINTS_CMD = _build_constraints_write_command(
+    MODAL_LOCK_CONSTRAINTS, MODAL_CONSTRAINTS_REMOTE
+)
+BUILD_IMPORT_VERIFY_CMD = _build_import_verify_command()
 
 _RELEASE_PROVENANCE_ENV = {
     key: value
@@ -61,16 +189,30 @@ _RELEASE_PROVENANCE_ENV = {
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("gcc", "g++", "libgomp1", "ocl-icd-libopencl1")
-    .pip_install("numpy==1.26.4", "Cython==0.29.37", "setuptools", "wheel")
-    .pip_install("scikit-learn-extra==0.3.0", extra_options="--no-build-isolation")
-    .pip_install_from_requirements(str(REQUIREMENTS))
+    .run_commands(MODAL_LOCK_CONSTRAINTS_CMD)
+    .pip_install(
+        "numpy==1.26.4",
+        "Cython==0.29.37",
+        "setuptools",
+        "wheel",
+        extra_options=f"-c {MODAL_CONSTRAINTS_REMOTE}",
+    )
+    .pip_install(
+        "scikit-learn-extra==0.3.0",
+        extra_options=f"--no-build-isolation -c {MODAL_CONSTRAINTS_REMOTE}",
+    )
+    .pip_install_from_requirements(
+        str(REQUIREMENTS),
+        extra_options=f"-c {MODAL_CONSTRAINTS_REMOTE}",
+    )
     .env(_RELEASE_PROVENANCE_ENV)
-    .add_local_dir(str(TOOLS_DIR), remote_path="/root/tools")
+    .add_local_dir(str(TOOLS_DIR), remote_path="/root/tools", copy=True)
+    .add_local_dir(str(CONTROLLER_SERVICES_DIR), remote_path="/root/services", copy=True)
+    .add_local_dir(str(FEATURE_REGISTRY_DIR), remote_path="/root/data/feature_registry", copy=True)
+    .add_local_file(str(STRATEGY_MINING_JOB), remote_path="/root/strategy_mining_job_main.py", copy=True)
+    .run_commands(BUILD_IMPORT_VERIFY_CMD)
     .add_local_dir(str(APP_DIR), remote_path="/root/app")
-    .add_local_dir(str(CONTROLLER_SERVICES_DIR), remote_path="/root/services")
-    .add_local_dir(str(FEATURE_REGISTRY_DIR), remote_path="/root/data/feature_registry")
     .add_local_file(str(FINLAB_SOURCE_CONTRACT), remote_path="/root/data/finlab_source_contract.json")
-    .add_local_file(str(STRATEGY_MINING_JOB), remote_path="/root/strategy_mining_job_main.py")
     .add_local_file(
         str(SIMILARITY_PAIRS),
         remote_path=SIMILARITY_PAIRS_REMOTE,
@@ -158,6 +300,7 @@ def strategy_mining_research(payload: dict) -> dict:
         exit_code = int(job.main())
         resolved_run_id = os.environ.get("STRATEGY_MINING_RUN_ID", env_updates["STRATEGY_MINING_RUN_ID"])
         canary_summary = job.get_last_canary_summary() if canary else None
+        last_error = job.get_last_error_summary() if hasattr(job, "get_last_error_summary") else None
     status = "completed" if exit_code == 0 else "error"
     result: dict = {
         "status": status,
@@ -165,6 +308,8 @@ def strategy_mining_research(payload: dict) -> dict:
         "backend": "modal",
         "run_id": resolved_run_id if canary else env_updates["STRATEGY_MINING_RUN_ID"],
     }
+    if exit_code != 0 and last_error:
+        result["error"] = last_error
     if canary:
         result["canary"] = True
         result["canary_summary"] = canary_summary

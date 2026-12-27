@@ -20,6 +20,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 import pg_native_parity as pnp  # noqa: E402
 import w5_e2e_flow_parity as w5  # noqa: E402
 import w5_external_cassette as w5c  # noqa: E402
+import w5_jsonl_to_sqlite as w5j  # noqa: E402
+import w5_loopback_bridge as w5b  # noqa: E402
 
 
 def test_cassette_roundtrip_and_secret_header_scrubbing(tmp_path: Path) -> None:
@@ -250,3 +252,260 @@ def test_compare_clock_cells_enforces_exact_format_and_skew() -> None:
         redact=True,
     )
     assert err_skew is not None and err_skew[0] == "timestamp_skew_mismatch"
+
+
+def test_kill_switch_blocks_udp_sendto() -> None:
+    with w5c.outbound_network_kill_switch():
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            with pytest.raises(w5c.OutboundNetworkBlockedError):
+                sock.sendto(b"x", ("192.0.2.1", 9))
+
+
+def test_empty_recordings_and_wrong_day_fail_closed(tmp_path: Path) -> None:
+    day = "2026-12-28"
+    dsn = "host=127.0.0.1 port=1 user=t dbname=sv_test_none"
+    empty = w5c.ExternalCassette(trade_date=day)
+    with pytest.raises(ValueError, match="w5_cassette_payload_missing"):
+        w5.run_single_day_e2e_parity(trade_date=day, snapshot_dir=tmp_path, cassette=empty, pg_dsn=dsn)
+    with pytest.raises(ValueError, match="w5_cassette_trade_date_mismatch"):
+        w5.run_single_day_e2e_parity(trade_date="2026-12-29", snapshot_dir=tmp_path, cassette=empty, pg_dsn=dsn)
+
+
+def test_same_day_three_times_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="days_must_be_distinct"):
+        w5.run_multi_day_e2e_parity(
+            days=["2026-12-28"] * 3,
+            snapshot_root=tmp_path,
+            cassette_root=tmp_path,
+            pg_dsn="host=127.0.0.1 port=1 user=t dbname=sv_test_none",
+        )
+
+
+def test_production_registry_wins_over_handwritten_pairs(tmp_path: Path) -> None:
+    domain, direction, d1_sql, _pg_sql, _rid = w5._W5_SQL_PAIRS[0]
+    path = tmp_path / "reg.json"
+    path.write_text(
+        json.dumps({"entries": [{"domain": domain, "direction": direction, "d1_sql": d1_sql, "pg_sql": "SELECT 42"}]}),
+        encoding="utf-8",
+    )
+    registry = w5.build_w5_pg_sql_registry(generated_registry_path=path)
+    assert registry.resolve(domain, d1_sql).pg_sql == "SELECT 42"
+    assert len(registry.production_hits) == 1 and not registry.handwritten_hits
+
+
+def test_pr963_v1_static_registry_shape_loads_cleanly(tmp_path: Path) -> None:
+    """F4: PR #963 `stockvision-cloudsql-pg-sql-registry-v1` static list shape loads cleanly."""
+    path = tmp_path / "pg_sql_registry.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "stockvision-cloudsql-pg-sql-registry-v1",
+                "static": [
+                    {
+                        "domain": "paper",
+                        "direction": "read",
+                        "d1_sql": "SELECT id FROM paper_accounts WHERE id = ?",
+                        "pg_sql": "SELECT id FROM paper.paper_accounts WHERE id = $1",
+                        "returns_id": False,
+                    }
+                ],
+                "templates": [],
+                "optional_where_templates": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = w5.build_w5_pg_sql_registry(generated_registry_path=path, allow_handwritten_fallback=False)
+    assert reg.production_loaded is True
+    resolved = reg.resolve("paper", "SELECT  id  FROM paper_accounts  WHERE id = ?")
+    assert resolved.pg_sql == "SELECT id FROM paper.paper_accounts WHERE id = $1"
+    assert len(reg.production_hits) == 1 and len(reg.handwritten_hits) == 0
+
+
+def test_allowlist_enforces_max_diff_count_cap() -> None:
+    """CR Minor #1: Allowlist MUST require `max_diff_count` and reject entries without it."""
+    with pytest.raises(ValueError, match="w5_allowlist_missing_or_invalid_max_diff_count"):
+        w5._parse_explained_allowlist(
+            [{"domain": "ops", "table": "system_logs", "column": "meta", "diff_code": "text_mismatch", "reason": "ok"}]
+        )
+    parsed = w5._parse_explained_allowlist(
+        [
+            {
+                "domain": "ops",
+                "table": "system_logs",
+                "column": "meta",
+                "diff_code": "text_mismatch",
+                "reason": "known benign formatting",
+                "max_diff_count": 2,
+            }
+        ]
+    )
+    entry = parsed[("ops", "system_logs", "meta", "text_mismatch")]
+    assert entry.max_diff_count == 2
+    assert entry.reason == "known benign formatting"
+
+
+def test_f11_jsonl_to_sqlite_conversion_sha256_rowcount_sentinels_and_chmod700(tmp_path: Path) -> None:
+    """F11 + SA #7/#8: Valid JSONL export converts with SHA-256, exact row-count, F7 sentinels & chmod 700."""
+    import hashlib
+    import os
+    import sqlite3
+    import stat
+
+    export_root = tmp_path / "m1c_export"
+    core_dir = export_root / "core"
+    core_dir.mkdir(parents=True)
+
+    rows = [
+        {"__d1_rowid": 1, "id": 1, "symbol": "2330", "name": "TSMC", "market": "TWSE", "sector": "semi", "in_current_watchlist": 1},
+        {"__d1_rowid": 2, "id": 2, "symbol": "2454", "name": "MediaTek", "market": "TWSE", "sector": "semi", "in_current_watchlist": 1},
+    ]
+    jsonl_bytes = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode("utf-8")
+    stocks_jsonl = core_dir / "stocks.jsonl"
+    stocks_jsonl.write_bytes(jsonl_bytes)
+    stocks_sha = hashlib.sha256(jsonl_bytes).hexdigest()
+
+    watermarks = {
+        "schema": "stockvision-cloudsql-export-watermarks-v2",
+        "domain": "core",
+        "live_sqlite_sequence": {"stocks": 25},
+        "tables": {
+            "stocks": {
+                "rows": 2,
+                "jsonl_bytes": len(jsonl_bytes),
+                "jsonl_sha256": stocks_sha,
+                "done": True,
+            }
+        },
+    }
+    wm_path = core_dir / "watermarks.json"
+    wm_bytes = json.dumps(watermarks).encode("utf-8")
+    wm_path.write_bytes(wm_bytes)
+    sha_sums = export_root / "SHA256SUMS"
+    sha_sums.write_text(
+        f"{stocks_sha}  core/stocks.jsonl\n{hashlib.sha256(wm_bytes).hexdigest()}  core/watermarks.json\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "sqlite_out"
+    rc = w5j.main(["--export-root", str(export_root), "--out-dir", str(out_dir), "--domains", "core"])
+    assert rc == 0
+
+    # SA #7: directory MUST be 0o700 and sqlite file 0o600
+    assert stat.S_IMODE(os.stat(out_dir).st_mode) == 0o700
+    db_file = out_dir / "core.sqlite"
+    assert db_file.is_file()
+    assert stat.S_IMODE(os.stat(db_file).st_mode) == 0o600
+
+    con = sqlite3.connect(str(db_file))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM stocks").fetchone()[0] == 2
+        syms = [r[0] for r in con.execute("SELECT symbol FROM stocks ORDER BY id").fetchall()]
+        assert syms == ["2330", "2454"]
+        seq_row = con.execute("SELECT seq FROM sqlite_sequence WHERE name='stocks'").fetchone()
+        assert seq_row is not None and int(seq_row[0]) == 25
+    finally:
+        con.close()
+
+    # F7 sentinel decoder verification
+    assert w5j._decode_jsonl_cell("__SV_BIGINT__:9007199254740993", "INTEGER", table="t", col="c", lineno=1) == 9007199254740993
+    assert w5j._decode_jsonl_cell("__SV_HEX__:deadbeef", "BLOB", table="t", col="c", lineno=1) == b"\xde\xad\xbe\xef"
+    assert w5j._decode_jsonl_cell("__SV_POS_INF__", "REAL", table="t", col="c", lineno=1) == float("inf")
+
+
+def test_f11_jsonl_to_sqlite_mutation_red_sha256_and_rowcount_mismatch(tmp_path: Path) -> None:
+    """F11 Mutation RED: Tampered SHA-256, tampered row count, or missing manifest MUST fail closed."""
+    import hashlib
+
+    export_root = tmp_path / "bad_export"
+    core_dir = export_root / "core"
+    core_dir.mkdir(parents=True)
+    row_bytes = (json.dumps({"id": 1, "symbol": "2330", "name": "TSMC", "market": "TWSE"}) + "\n").encode("utf-8")
+    (core_dir / "stocks.jsonl").write_bytes(row_bytes)
+    good_sha = hashlib.sha256(row_bytes).hexdigest()
+
+    # 1) Missing manifest -> FAIL RED
+    with pytest.raises(w5j.JsonlConversionError, match="missing_checksum_manifest"):
+        w5j.convert_domain_jsonl_to_sqlite("core", core_dir, tmp_path / "out1" / "core.sqlite")
+
+    # 2) Tampered SHA-256 -> FAIL RED, no partial sqlite left behind
+    (core_dir / "watermarks.json").write_text(
+        json.dumps(
+            {
+                "domain": "core",
+                "tables": {"stocks": {"rows": 1, "jsonl_bytes": len(row_bytes), "jsonl_sha256": "0" * 64, "done": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_sha = tmp_path / "out_sha" / "core.sqlite"
+    with pytest.raises(w5j.JsonlConversionError, match="sha256_mismatch"):
+        w5j.convert_domain_jsonl_to_sqlite("core", core_dir, out_sha)
+    assert not out_sha.exists()
+
+    # 3) Tampered row count -> FAIL RED via CLI (exit 2), no partial sqlite left behind
+    (core_dir / "watermarks.json").write_text(
+        json.dumps(
+            {
+                "domain": "core",
+                "tables": {"stocks": {"rows": 99, "jsonl_bytes": len(row_bytes), "jsonl_sha256": good_sha, "done": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_rc = tmp_path / "out_rc"
+    rc = w5j.main(["--export-root", str(export_root), "--out-dir", str(out_rc), "--domains", "core"])
+    assert rc == 2
+    assert not (out_rc / "core.sqlite").exists()
+
+
+def test_sa2_date_filter_flags_imprecise_tables_and_sa5_minute_bar_reconstructor(tmp_path: Path) -> None:
+    """SA #2 date-filter classifier + SA #5 1-minute bar quote reconstructor & disclosure."""
+    import sqlite3
+
+    snap_dir = tmp_path / "snap_sa"
+    w5.seed_synthetic_trading_day_snapshot(snap_dir, "2026-12-28")
+    mcon = sqlite3.connect(snap_dir / "market.sqlite")
+    mcon.executemany(
+        "INSERT INTO intraday_minute_bars (trade_date, symbol, minute_start, open, high, low, close, volume, source) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'shioaji')",
+        [
+            ("2026-12-24", "2330", "2026-12-24T09:05:00+08:00", 1040.0, 1045.0, 1038.0, 1044.0, 900),
+            ("2026-12-28", "2330", "2026-12-28T09:05:00+08:00", 1052.0, 1058.0, 1050.0, 1056.0, 1200),
+            ("2026-12-28", "2330", "2026-12-28T13:25:00+08:00", 1058.0, 1063.0, 1057.0, 1062.0, 1500),
+        ],
+    )
+    mcon.commit()
+    mcon.close()
+
+    # SA #5: reconstruct 12/28 quotes from intraday_minute_bars BEFORE filtering
+    recon = w5j.reconstruct_quotes_from_minute_bars(
+        snap_dir / "market.sqlite",
+        "2026-12-28",
+        core_sqlite_path=snap_dir / "core.sqlite",
+    )
+    assert recon["quote_source"] == "reconstructed_from_intraday_minute_bars"
+    assert w5j.QUOTE_RECONSTRUCTION_DISCLOSURE == recon["quote_source_disclosure"]
+    assert recon["minute_bar_count"] == 2
+    assert recon["eod_closes"]["prices"]["2330"] == 1062.0
+    assert any("2330.TW" in f["url"] for f in recon["http_fixtures"])
+
+    # SA #2: filter market.sqlite back to < 2026-12-28; verify 12/28 bars removed & imprecise tables flagged
+    prec = w5j.filter_baseline_before_date(snap_dir / "market.sqlite", "market", cutoff_date="2026-12-28")
+    assert prec["tables"]["intraday_minute_bars"]["rows_removed"] == 2
+    assert prec["tables"]["intraday_minute_bars"]["rows_after"] == 1
+    assert prec["tables"]["intraday_minute_bars"]["baseline_imprecise"] is False
+    # At least one non-date/mutable table in market schema is explicitly flagged imprecise
+    assert prec["imprecise_table_count"] >= 1
+    manifest_path = w5j.write_baseline_precision_manifest(snap_dir, {"market": prec})
+    assert manifest_path.is_file()
+
+
+def test_node_subprocess_outbound_network_guard_blocks_tcp_udp_and_fetch(tmp_path: Path) -> None:
+    """CR Minor #2 Mutation RED: Node child outbound fetch/TCP/UDP MUST fail with w5_outbound_network_blocked."""
+    bundle = w5b.ensure_node_flow_bundle(tmp_path / "cache")
+    for target in ("fetch", "tcp", "udp"):
+        res = w5b.run_node_network_guard_probe(bundle_path=bundle, probe_target=target)
+        assert res["blocked"] is True, f"Node guard failed to block {target}: {res}"
+        assert res["returncode"] == 2
+        assert "w5_outbound_network_blocked" in res["error"]

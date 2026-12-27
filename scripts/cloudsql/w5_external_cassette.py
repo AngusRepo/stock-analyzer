@@ -28,6 +28,7 @@ import copy
 import http.client
 import ipaddress
 import json
+import re
 import socket
 import sys
 import urllib.parse
@@ -234,6 +235,7 @@ def outbound_network_kill_switch(*, allow_loopback: bool = True) -> Iterator[Non
     """
     orig_connect = socket.socket.connect
     orig_connect_ex = socket.socket.connect_ex
+    orig_sendto = socket.socket.sendto
     orig_create_connection = socket.create_connection
     orig_http_connect = http.client.HTTPConnection.connect
     orig_https_connect = http.client.HTTPSConnection.connect
@@ -256,6 +258,10 @@ def outbound_network_kill_switch(*, allow_loopback: bool = True) -> Iterator[Non
     def _guarded_connect_ex(self: socket.socket, address: Any) -> int:
         _guard_sock_addr(self, address)
         return orig_connect_ex(self, address)
+
+    def _guarded_sendto(self: socket.socket, data: Any, *args: Any) -> int:
+        _guard_sock_addr(self, args[-1] if args else None)
+        return orig_sendto(self, data, *args)
 
     def _guarded_create_connection(address: tuple[Any, Any], *args: Any, **kwargs: Any) -> socket.socket:
         host = str(address[0] if isinstance(address, tuple) and address else "")
@@ -312,6 +318,7 @@ def outbound_network_kill_switch(*, allow_loopback: bool = True) -> Iterator[Non
 
     socket.socket.connect = _guarded_connect  # type: ignore[method-assign]
     socket.socket.connect_ex = _guarded_connect_ex  # type: ignore[method-assign]
+    socket.socket.sendto = _guarded_sendto  # type: ignore[method-assign]
     socket.create_connection = _guarded_create_connection  # type: ignore[assignment]
     http.client.HTTPConnection.connect = _guarded_http_connect  # type: ignore[method-assign]
     http.client.HTTPSConnection.connect = _guarded_https_connect  # type: ignore[method-assign]
@@ -327,6 +334,7 @@ def outbound_network_kill_switch(*, allow_loopback: bool = True) -> Iterator[Non
     finally:
         socket.socket.connect = orig_connect  # type: ignore[method-assign]
         socket.socket.connect_ex = orig_connect_ex  # type: ignore[method-assign]
+        socket.socket.sendto = orig_sendto  # type: ignore[method-assign]
         socket.create_connection = orig_create_connection  # type: ignore[assignment]
         http.client.HTTPConnection.connect = orig_http_connect  # type: ignore[method-assign]
         http.client.HTTPSConnection.connect = orig_https_connect  # type: ignore[method-assign]
@@ -336,6 +344,30 @@ def outbound_network_kill_switch(*, allow_loopback: bool = True) -> Iterator[Non
                 httpx_mod.Client.send = orig_httpx_send  # type: ignore[method-assign]
             if orig_httpx_async_send is not None:
                 httpx_mod.AsyncClient.send = orig_httpx_async_send  # type: ignore[method-assign]
+
+
+_TELEMETRY_KV_PREFIXES: tuple[str, ...] = (
+    "cron:log:",
+    "scheduler:run:",
+    "operator-alert:",
+    "market:twse_holiday_schedule_unavailable:",
+)
+_VOLATILE_TELEMETRY_FIELDS: frozenset[str] = frozenset(
+    {"duration_ms", "timestamp", "recorded_at", "checked_at", "updated_at", "sent_at", "observed_at", "started_at", "completed_at"}
+)
+_ISO_TS_VALUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+
+
+def _strip_volatile_telemetry(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _strip_volatile_telemetry(v)
+            for k, v in obj.items()
+            if k not in _VOLATILE_TELEMETRY_FIELDS
+        }
+    if isinstance(obj, list):
+        return [_strip_volatile_telemetry(v) for v in obj]
+    return obj
 
 
 class InMemoryKvStore:
@@ -394,7 +426,12 @@ class InMemoryKvStore:
     def write_count(self) -> int:
         return len(self._writes)
 
-    def diff_keys(self, other: "InMemoryKvStore") -> list[dict[str, str]]:
+    def diff_keys(
+        self,
+        other: "InMemoryKvStore",
+        *,
+        normalize_telemetry_clock: bool = False,
+    ) -> list[dict[str, str]]:
         """Return structured diff list between two KV store snapshots (redacting values)."""
         diffs: list[dict[str, str]] = []
         all_keys = sorted(set(self._data.keys()) | set(other._data.keys()))
@@ -406,11 +443,16 @@ class InMemoryKvStore:
             elif in_other and not in_self:
                 diffs.append({"key": key, "diff_code": "kv_only_in_pg"})
             elif self._data[key] != other._data[key]:
+                is_telemetry = normalize_telemetry_clock and key.startswith(_TELEMETRY_KV_PREFIXES)
+                if is_telemetry and _ISO_TS_VALUE_RE.match(self._data[key]) and _ISO_TS_VALUE_RE.match(other._data[key]):
+                    continue
                 # Compare JSON structurally if both parse as JSON
                 try:
                     j1 = json.loads(self._data[key])
                     j2 = json.loads(other._data[key])
                     if j1 == j2:
+                        continue
+                    if is_telemetry and _strip_volatile_telemetry(j1) == _strip_volatile_telemetry(j2):
                         continue
                 except Exception:
                     pass

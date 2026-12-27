@@ -1,0 +1,1090 @@
+#!/usr/bin/env python3
+"""Card #991 (W5, F11 + SA #2/#5/#7/#8): M1-c JSONL -> SQLite Baseline Converter,
+Date-Filter Precision Classifier, and 1-Minute Bar Quote Reconstructor.
+
+Responsibilities:
+  1. F11 & SA #8 (JSONL -> SQLite Converter with SHA-256 & Row-Count Verification):
+     - Reads M1-c's D1 JSONL export directory (5-DB baseline from 12/27 night:
+       `paper`, `execution`, `core`, `ops`, `research`, plus 1/1 export of `market`,
+       `learning`), validates `SHA256SUMS` and/or `watermarks.json` / `export_state.json`
+       checksums and completion flags (fail-closed RED on any mismatch or missing manifest).
+     - Builds `<domain>.sqlite` directly from `worker/domain-schemas/<domain>.sql`.
+     - Streams JSONL line-by-line via parameterized `INSERT` (5,000-row commit batches;
+       never buffers full tables in RAM), decodes `export_d1_domain.py` F7 sentinels
+       (`__SV_BIGINT__:`, `__SV_HEX__:`, `__SV_POS_INF__`, `__SV_NEG_INF__`), and restores
+       `sqlite_sequence` from `live_sqlite_sequence`.
+     - Verifies exact `SELECT COUNT(*)` per table against BOTH streamed JSONL line count
+       AND receipt `rows` (`row_count_mismatch` -> deletes staging DB and fails RED).
+  2. SA #2 (Baseline Cutoff Filter & Imprecise-Table Classifier):
+     - Filters `market`/`learning` baselines exported on `2027-01-01` by removing rows
+       with date >= `cutoff_date` (default `2026-12-28`).
+     - Explicitly flags every in-place-updated or non-date-keyed table as
+       `baseline_imprecise=True` in `baseline_precision.json` so W5 parity NEVER
+       counts an imprecise baseline table as PASS.
+  3. SA #5 (1-Minute Bar Quote Reconstructor for 12/28-12/30):
+     - Reconstructs deterministic intraday & EOD quote feeds from `market.sqlite`
+       (`intraday_minute_bars` + `stock_prices`) and stamps mandatory disclosure
+       (`quote_source = "reconstructed_from_intraday_minute_bars"`).
+  4. SA #7 (Storage & Privacy Hygiene):
+     - Enforces `chmod 0o700` on snapshot/output directories and `0o600` on SQLite and
+       receipt files; NEVER prints or writes raw financial cell text in errors/receipts.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[1]
+DOMAIN_SCHEMAS_DIR = REPO_ROOT / "worker" / "domain-schemas"
+EXCLUSIONS_PATH = SCRIPT_DIR / "s1_exclusions.json"
+
+ALL_DOMAINS: tuple[str, ...] = (
+    "core",
+    "market",
+    "learning",
+    "ops",
+    "execution",
+    "paper",
+    "research",
+)
+
+POS_INF_SENTINEL = "__SV_POS_INF__"
+NEG_INF_SENTINEL = "__SV_NEG_INF__"
+BIGINT_PREFIX = "__SV_BIGINT__:"
+HEX_BLOB_PREFIX = "__SV_HEX__:"
+_HEX_RE = re.compile(r"^[0-9A-Fa-f]*$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+
+DEFAULT_BATCH_SIZE = 5_000
+CONVERSION_RECEIPT_SCHEMA = "stockvision-cloudsql-w5-jsonl-to-sqlite-v1"
+BASELINE_PRECISION_SCHEMA = "stockvision-cloudsql-w5-baseline-precision-v1"
+QUOTE_RECONSTRUCTION_DISCLOSURE = (
+    "12/28-12/30 盤中報價未錄製，由 market.intraday_minute_bars 1 分 K 重組；"
+    "本測試比對 D1 與 PG 雙引擎在相同輸入下的執行結果是否一致，非重現當天實際成交。"
+)
+
+# Ordered preference for date-partition columns on append-only tables.
+_DATE_PARTITION_CANDIDATES: tuple[str, ...] = (
+    "trade_date",
+    "date",
+    "signal_date",
+    "as_of_date",
+    "snapshot_date",
+    "session_date",
+    "run_date",
+    "prediction_date",
+    "eval_date",
+    "bar_date",
+    "report_date",
+    "period_end_date",
+    "effective_date",
+)
+
+# Columns indicating in-place mutation where deleting date >= cutoff cannot restore pre-cutoff state.
+_IN_PLACE_MUTATION_COLUMNS: frozenset[str] = frozenset(
+    {
+        "updated_at",
+        "last_updated",
+        "modified_at",
+        "last_synced_at",
+        "verified_at",
+    }
+)
+
+
+class JsonlConversionError(RuntimeError):
+    """Fail-closed error raised on SHA-256, schema, sentinel, or row-count failure."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        self.code = code
+        super().__init__(f"{code}:{message}" if message else code)
+
+
+def _q(ident: str) -> str:
+    if not _IDENT_RE.fullmatch(ident):
+        raise JsonlConversionError("unsafe_sql_identifier", ident[:64])
+    return f'"{ident}"'
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """SA #7: Ensure directory exists with strict 0o700 permissions."""
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _chmod_private_file(path: Path) -> None:
+    if path.exists():
+        os.chmod(path, 0o600)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_exclusions() -> tuple[set[tuple[str, str]], set[str]]:
+    if not EXCLUSIONS_PATH.is_file():
+        return {("core", "stock_analysis_reports")}, {"_cf_KV", "d1_migrations", "sqlite_sequence"}
+    raw = json.loads(EXCLUSIONS_PATH.read_text(encoding="utf-8"))
+    excluded = {
+        (str(e["domain"]), str(e["table"]))
+        for e in (raw.get("excluded_tables") or [])
+        if isinstance(e, Mapping)
+    }
+    sys_tables = {str(t) for t in (raw.get("allowed_system_tables") or [])}
+    return excluded, sys_tables
+
+
+def parse_sha256sums(path: Path) -> dict[str, str]:
+    """Parse standard `sha256sum` / `shasum -a 256` file into {normalized_relpath: sha256_lower}."""
+    entries: dict[str, str] = {}
+    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _SHA256_LINE_RE.match(line)
+        if not m:
+            raise JsonlConversionError("sha256sums_parse_error", f"line={lineno}")
+        digest = m.group(1).lower()
+        rel = m.group(2).strip().lstrip("./")
+        entries[rel] = digest
+    return entries
+
+
+def _decode_jsonl_cell(val: Any, col_type: str, *, table: str, col: str, lineno: int) -> Any:
+    """Decode export_d1_domain.py F7 sentinels cleanly without leaking cell values in errors."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        if val == POS_INF_SENTINEL:
+            return float("inf")
+        if val == NEG_INF_SENTINEL:
+            return float("-inf")
+        if val.startswith(BIGINT_PREFIX):
+            raw_digits = val[len(BIGINT_PREFIX) :]
+            try:
+                return int(raw_digits)
+            except ValueError:
+                raise JsonlConversionError(
+                    "invalid_bigint_sentinel", f"table={table}:col={col}:line={lineno}"
+                ) from None
+        if val.startswith(HEX_BLOB_PREFIX):
+            hex_body = val[len(HEX_BLOB_PREFIX) :]
+            if len(hex_body) % 2 != 0 or not _HEX_RE.fullmatch(hex_body):
+                raise JsonlConversionError(
+                    "invalid_hex_blob_sentinel", f"table={table}:col={col}:line={lineno}"
+                )
+            return bytes.fromhex(hex_body)
+        return val
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, list) and "BLOB" in (col_type or "").upper():
+        if all(isinstance(b, int) and 0 <= b <= 255 for b in val):
+            return bytes(val)
+        raise JsonlConversionError("invalid_blob_array", f"table={table}:col={col}:line={lineno}")
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+    return val
+
+
+def _load_export_manifest(jsonl_dir: Path) -> tuple[str | None, dict[str, Any] | None]:
+    for name in ("watermarks.json", "export_state.json"):
+        cand = jsonl_dir / name
+        if cand.is_file():
+            try:
+                return name, json.loads(cand.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                raise JsonlConversionError("invalid_export_manifest_json", f"file={name}") from None
+    return None, None
+
+
+def _lookup_sha256sum(
+    sha_map: Mapping[str, str],
+    file_path: Path,
+    *,
+    jsonl_dir: Path,
+    sha_root: Path | None,
+) -> str | None:
+    candidates: list[str] = []
+    if sha_root is not None:
+        try:
+            candidates.append(file_path.resolve().relative_to(sha_root.resolve()).as_posix())
+        except ValueError:
+            pass
+    try:
+        candidates.append(file_path.resolve().relative_to(jsonl_dir.resolve()).as_posix())
+    except ValueError:
+        pass
+    candidates.append(file_path.name)
+    for cand in candidates:
+        norm = cand.lstrip("./")
+        if norm in sha_map:
+            return sha_map[norm]
+    return None
+
+
+def convert_domain_jsonl_to_sqlite(
+    domain: str,
+    jsonl_dir: str | Path,
+    out_sqlite: str | Path,
+    *,
+    sha256sums_path: str | Path | None = None,
+    schema_sql_path: str | Path | None = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    allow_unverified_for_test: bool = False,
+    allow_missing_optional_tables: bool = False,
+    enforce_fk_check: bool = True,
+) -> dict[str, Any]:
+    """Convert one domain's M1-c JSONL export into a verified `<domain>.sqlite` DB.
+
+    Fail-closed RED checks:
+      - Missing checksum manifest (neither `SHA256SUMS` nor `watermarks.json`/`export_state.json`)
+      - Any table with `done != True` in manifest
+      - Any SHA-256 mismatch (against `SHA256SUMS` OR `watermarks.json`/`export_state.json`)
+      - Any `jsonl_bytes` mismatch against manifest
+      - Any per-table `SELECT COUNT(*)` mismatch vs JSONL lines OR manifest `rows`
+      - Any JSON parse error or invalid F7 sentinel
+    """
+    norm_domain = str(domain or "").strip().lower()
+    if norm_domain not in ALL_DOMAINS:
+        raise JsonlConversionError("unknown_domain", norm_domain)
+
+    src_dir = Path(jsonl_dir)
+    if not src_dir.is_dir():
+        raise JsonlConversionError("missing_jsonl_dir", str(src_dir.name))
+
+    out_path = Path(out_sqlite)
+    ensure_private_dir(out_path.parent)
+
+    schema_file = Path(schema_sql_path) if schema_sql_path else (DOMAIN_SCHEMAS_DIR / f"{norm_domain}.sql")
+    if not schema_file.is_file():
+        raise JsonlConversionError("missing_domain_schema_sql", f"domain={norm_domain}")
+
+    # Load SHA256SUMS if provided or auto-discovered in jsonl_dir or parent
+    sha_file: Path | None = None
+    if sha256sums_path is not None:
+        sha_file = Path(sha256sums_path)
+        if not sha_file.is_file():
+            raise JsonlConversionError("missing_sha256sums_file", sha_file.name)
+    else:
+        for cand in (src_dir / "SHA256SUMS", src_dir.parent / "SHA256SUMS"):
+            if cand.is_file():
+                sha_file = cand
+                break
+    sha_map: dict[str, str] = parse_sha256sums(sha_file) if sha_file is not None else {}
+
+    manifest_name, manifest = _load_export_manifest(src_dir)
+    if not sha_map and manifest is None and not allow_unverified_for_test:
+        raise JsonlConversionError(
+            "missing_checksum_manifest",
+            f"domain={norm_domain}:requires SHA256SUMS or watermarks.json/export_state.json",
+        )
+
+    # Verify manifest file itself against SHA256SUMS when listed
+    if sha_file is not None and manifest_name is not None:
+        mpath = src_dir / manifest_name
+        expected_msha = _lookup_sha256sum(sha_map, mpath, jsonl_dir=src_dir, sha_root=sha_file.parent)
+        if expected_msha is not None:
+            actual_msha = _sha256_file(mpath)
+            if actual_msha != expected_msha:
+                raise JsonlConversionError("sha256_mismatch", f"domain={norm_domain}:file={manifest_name}")
+
+    manifest_tables: Mapping[str, Any] = (manifest or {}).get("tables") or {}
+    if manifest is not None and not isinstance(manifest_tables, Mapping):
+        raise JsonlConversionError("invalid_manifest_tables", f"domain={norm_domain}")
+
+    excluded, sys_tables = _load_exclusions()
+
+    # Build into staging file first; remove on ANY failure so broken DB is never left behind.
+    staging_path = out_path.parent / f".{out_path.name}.staging.{os.getpid()}"
+    if staging_path.exists():
+        staging_path.unlink()
+
+    table_receipts: dict[str, dict[str, Any]] = {}
+    excluded_seen: list[str] = []
+    fk_violations: list[dict[str, Any]] = []
+    total_rows = 0
+
+    try:
+        con = sqlite3.connect(str(staging_path))
+        try:
+            con.execute("PRAGMA foreign_keys = OFF")
+            con.execute("PRAGMA journal_mode = MEMORY")
+            con.execute("PRAGMA synchronous = OFF")
+            con.executescript(schema_file.read_text(encoding="utf-8"))
+            con.commit()
+
+            schema_tables = [
+                str(r[0])
+                for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+            ]
+            active_tables: list[str] = []
+            for tbl in schema_tables:
+                if tbl in sys_tables:
+                    continue
+                if (norm_domain, tbl) in excluded:
+                    excluded_seen.append(tbl)
+                    continue
+                active_tables.append(tbl)
+
+            # Fail closed if manifest contains any incomplete table in active scope
+            for tbl in active_tables:
+                m_entry = manifest_tables.get(tbl)
+                if m_entry is not None and isinstance(m_entry, Mapping):
+                    if m_entry.get("done") is False:
+                        raise JsonlConversionError("export_incomplete", f"domain={norm_domain}:table={tbl}")
+
+            for tbl in active_tables:
+                jsonl_path = src_dir / f"{tbl}.jsonl"
+                m_entry = manifest_tables.get(tbl) if isinstance(manifest_tables, Mapping) else None
+
+                if not jsonl_path.is_file():
+                    if m_entry is not None and int(m_entry.get("rows") or 0) > 0:
+                        raise JsonlConversionError("missing_jsonl_file", f"domain={norm_domain}:table={tbl}")
+                    if not allow_missing_optional_tables and (
+                        m_entry is not None or _lookup_sha256sum(sha_map, jsonl_path, jsonl_dir=src_dir, sha_root=sha_file.parent if sha_file else None) is not None
+                    ):
+                        raise JsonlConversionError("missing_jsonl_file", f"domain={norm_domain}:table={tbl}")
+                    # Empty table with no file (allowed only if manifest/sha doesn't require it or allow_missing_optional_tables)
+                    if not allow_missing_optional_tables and manifest is None and sha_file is not None:
+                        raise JsonlConversionError("missing_jsonl_file", f"domain={norm_domain}:table={tbl}")
+                    table_receipts[tbl] = {
+                        "rows_jsonl": 0,
+                        "rows_sqlite": 0,
+                        "rows_manifest": int(m_entry["rows"]) if isinstance(m_entry, Mapping) and "rows" in m_entry else None,
+                        "sha256": hashlib.sha256(b"").hexdigest(),
+                        "verified": True,
+                        "missing_empty_skipped": True,
+                    }
+                    continue
+
+                # 1) Verify byte size and SHA-256 BEFORE loading any rows
+                file_bytes = jsonl_path.stat().st_size
+                actual_sha = _sha256_file(jsonl_path)
+
+                sha_verified_sources: list[str] = []
+                if isinstance(m_entry, Mapping):
+                    if "jsonl_bytes" in m_entry and int(m_entry["jsonl_bytes"]) != file_bytes:
+                        raise JsonlConversionError(
+                            "jsonl_bytes_mismatch",
+                            f"domain={norm_domain}:table={tbl}:expected={m_entry['jsonl_bytes']}:actual={file_bytes}",
+                        )
+                    if "jsonl_sha256" in m_entry and str(m_entry["jsonl_sha256"]).lower() != actual_sha:
+                        raise JsonlConversionError(
+                            "sha256_mismatch",
+                            f"domain={norm_domain}:table={tbl}:source={manifest_name}",
+                        )
+                    if "jsonl_sha256" in m_entry:
+                        sha_verified_sources.append(str(manifest_name))
+
+                if sha_file is not None:
+                    expected_sum = _lookup_sha256sum(sha_map, jsonl_path, jsonl_dir=src_dir, sha_root=sha_file.parent)
+                    if expected_sum is None:
+                        raise JsonlConversionError(
+                            "sha256sums_entry_missing",
+                            f"domain={norm_domain}:table={tbl}",
+                        )
+                    if expected_sum != actual_sha:
+                        raise JsonlConversionError(
+                            "sha256_mismatch",
+                            f"domain={norm_domain}:table={tbl}:source=SHA256SUMS",
+                        )
+                    sha_verified_sources.append("SHA256SUMS")
+
+                if not sha_verified_sources and not allow_unverified_for_test:
+                    raise JsonlConversionError(
+                        "unverified_jsonl_table",
+                        f"domain={norm_domain}:table={tbl}",
+                    )
+
+                # 2) Inspect schema columns for parameterized INSERT
+                col_info = con.execute(f"PRAGMA table_info({_q(tbl)})").fetchall()
+                col_names = [str(r[1]) for r in col_info]
+                col_types = {str(r[1]): str(r[2] or "") for r in col_info}
+                if not col_names:
+                    continue
+
+                # 3) Stream JSONL line-by-line in batches (preserving schema DEFAULTs when a JSONL key is omitted)
+                jsonl_row_count = 0
+                active_cols: tuple[str, ...] | None = None
+                insert_sql = ""
+                batch: list[tuple[Any, ...]] = []
+
+                def _flush_batch(cur_sql: str, cur_batch: list[tuple[Any, ...]], cur_line: int) -> None:
+                    if not cur_batch:
+                        return
+                    try:
+                        con.executemany(cur_sql, cur_batch)
+                        con.commit()
+                    except sqlite3.Error as exc:
+                        raise JsonlConversionError(
+                            "sqlite_insert_error",
+                            f"domain={norm_domain}:table={tbl}:line={cur_line}:type={type(exc).__name__}",
+                        ) from None
+                    cur_batch.clear()
+
+                with jsonl_path.open("r", encoding="utf-8") as fh:
+                    for lineno, raw_line in enumerate(fh, start=1):
+                        stripped = raw_line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            obj = json.loads(stripped)
+                        except json.JSONDecodeError:
+                            raise JsonlConversionError(
+                                "invalid_jsonl_row", f"domain={norm_domain}:table={tbl}:line={lineno}"
+                            ) from None
+                        if not isinstance(obj, Mapping):
+                            raise JsonlConversionError(
+                                "invalid_jsonl_row_type", f"domain={norm_domain}:table={tbl}:line={lineno}"
+                            )
+                        row_cols = tuple(c for c in col_names if c in obj)
+                        if not row_cols:
+                            row_cols = tuple(col_names)
+                        if row_cols != active_cols:
+                            _flush_batch(insert_sql, batch, lineno)
+                            active_cols = row_cols
+                            col_sql = ", ".join(_q(c) for c in active_cols)
+                            placeholders = ", ".join(["?"] * len(active_cols))
+                            insert_sql = f"INSERT INTO {_q(tbl)} ({col_sql}) VALUES ({placeholders})"
+                        row_tuple = tuple(
+                            _decode_jsonl_cell(
+                                obj.get(c),
+                                col_types[c],
+                                table=tbl,
+                                col=c,
+                                lineno=lineno,
+                            )
+                            for c in active_cols
+                        )
+                        batch.append(row_tuple)
+                        jsonl_row_count += 1
+                        if len(batch) >= batch_size:
+                            _flush_batch(insert_sql, batch, lineno)
+                _flush_batch(insert_sql, batch, jsonl_row_count)
+
+                # 4) Exact row-count verification (SQLite COUNT(*) == JSONL lines == manifest rows)
+                sqlite_row_count = int(con.execute(f"SELECT COUNT(*) FROM {_q(tbl)}").fetchone()[0])
+                expected_manifest_rows = (
+                    int(m_entry["rows"])
+                    if isinstance(m_entry, Mapping) and m_entry.get("rows") is not None
+                    else None
+                )
+                if sqlite_row_count != jsonl_row_count:
+                    raise JsonlConversionError(
+                        "row_count_mismatch",
+                        f"domain={norm_domain}:table={tbl}:jsonl={jsonl_row_count}:sqlite={sqlite_row_count}",
+                    )
+                if expected_manifest_rows is not None and sqlite_row_count != expected_manifest_rows:
+                    raise JsonlConversionError(
+                        "row_count_mismatch",
+                        f"domain={norm_domain}:table={tbl}:manifest={expected_manifest_rows}:sqlite={sqlite_row_count}",
+                    )
+
+                total_rows += sqlite_row_count
+                table_receipts[tbl] = {
+                    "rows_jsonl": jsonl_row_count,
+                    "rows_sqlite": sqlite_row_count,
+                    "rows_manifest": expected_manifest_rows,
+                    "jsonl_bytes": file_bytes,
+                    "sha256": actual_sha,
+                    "sha_verified_by": sha_verified_sources,
+                    "verified": True,
+                }
+
+            # Restore sqlite_sequence highs when exported in manifest
+            live_seq = (manifest or {}).get("live_sqlite_sequence") or {}
+            if isinstance(live_seq, Mapping) and live_seq:
+                has_seq = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+                ).fetchone()
+                if has_seq:
+                    for seq_tbl, seq_val in live_seq.items():
+                        if seq_val is None or not _IDENT_RE.fullmatch(str(seq_tbl)):
+                            continue
+                        cur_row = con.execute(
+                            "SELECT seq FROM sqlite_sequence WHERE name = ?", (str(seq_tbl),)
+                        ).fetchone()
+                        target_seq = int(seq_val)
+                        if cur_row is None:
+                            con.execute(
+                                "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
+                                (str(seq_tbl), target_seq),
+                            )
+                        elif int(cur_row[0] or 0) < target_seq:
+                            con.execute(
+                                "UPDATE sqlite_sequence SET seq = ? WHERE name = ?",
+                                (target_seq, str(seq_tbl)),
+                            )
+                    con.commit()
+
+            # Check foreign keys cleanly (without leaking raw values)
+            con.execute("PRAGMA foreign_keys = ON")
+            fk_rows = con.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_rows:
+                # Aggregate counts by (table, parent_table) only — zero raw cell values!
+                counts: dict[tuple[str, str], int] = {}
+                for row in fk_rows:
+                    key = (str(row[0]), str(row[2]))
+                    counts[key] = counts.get(key, 0) + 1
+                fk_violations = [
+                    {"table": t, "parent_table": p, "violation_count": c}
+                    for (t, p), c in sorted(counts.items())
+                ]
+                if enforce_fk_check:
+                    raise JsonlConversionError(
+                        "foreign_key_check_failed",
+                        f"domain={norm_domain}:violations={sum(counts.values())}",
+                    )
+
+            con.execute("PRAGMA journal_mode = DELETE")
+            con.commit()
+        finally:
+            con.close()
+
+        # Atomically move verified SQLite DB into place with 0o600 permissions
+        os.replace(staging_path, out_path)
+        _chmod_private_file(out_path)
+    except Exception:
+        if staging_path.exists():
+            try:
+                staging_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    return {
+        "schema_version": CONVERSION_RECEIPT_SCHEMA,
+        "domain": norm_domain,
+        "sqlite_file": out_path.name,
+        "sqlite_sha256": _sha256_file(out_path),
+        "manifest_source": manifest_name,
+        "sha256sums_used": sha_file is not None,
+        "tables_converted": len(table_receipts),
+        "total_rows": total_rows,
+        "excluded_tables": excluded_seen,
+        "fk_violations": fk_violations,
+        "tables": table_receipts,
+        "status": "OK",
+    }
+
+
+def convert_export_root_to_sqlite(
+    export_root: str | Path,
+    out_dir: str | Path,
+    *,
+    domains: Sequence[str] | None = None,
+    sha256sums_path: str | Path | None = None,
+    cutoff_date_domains: Mapping[str, str] | None = None,
+    export_window_utc: tuple[str, str] | None = None,
+    allow_unverified_for_test: bool = False,
+    enforce_fk_check: bool = True,
+) -> dict[str, Any]:
+    """Convert multiple M1-c JSONL domain directories into `<out_dir>/<domain>.sqlite`.
+
+    Enforces SA #7 (`chmod 0o700` on `out_dir`, `0o600` on every output file) and
+    optionally applies SA #2 cutoff filtering (e.g. `{"market": "2026-12-28", "learning": "2026-12-28"}`).
+    """
+    src_root = Path(export_root)
+    dst_dir = ensure_private_dir(Path(out_dir))
+
+    target_domains: list[str]
+    if domains is not None:
+        target_domains = [str(d).strip().lower() for d in domains]
+    else:
+        target_domains = [d for d in ALL_DOMAINS if (src_root / d).is_dir()]
+    if not target_domains:
+        raise JsonlConversionError("no_domain_export_dirs_found", src_root.name)
+
+    root_sha = Path(sha256sums_path) if sha256sums_path else (src_root / "SHA256SUMS")
+    use_root_sha = root_sha if root_sha.is_file() else None
+
+    domain_receipts: dict[str, Any] = {}
+    precision_by_domain: dict[str, Any] = {}
+
+    for dom in target_domains:
+        dom_dir = src_root / dom
+        out_sqlite = dst_dir / f"{dom}.sqlite"
+        rec = convert_domain_jsonl_to_sqlite(
+            dom,
+            dom_dir,
+            out_sqlite,
+            sha256sums_path=use_root_sha,
+            allow_unverified_for_test=allow_unverified_for_test,
+            enforce_fk_check=enforce_fk_check,
+        )
+        domain_receipts[dom] = rec
+
+        if cutoff_date_domains and dom in cutoff_date_domains:
+            precision_by_domain[dom] = filter_baseline_before_date(
+                out_sqlite,
+                dom,
+                cutoff_date=cutoff_date_domains[dom],
+            )
+
+    summary = {
+        "schema_version": CONVERSION_RECEIPT_SCHEMA,
+        "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "domains_converted": target_domains,
+        "export_window_utc": (
+            {"start": export_window_utc[0], "end": export_window_utc[1]}
+            if export_window_utc
+            else None
+        ),
+        "domains": domain_receipts,
+        "status": "OK",
+    }
+    receipt_path = dst_dir / "conversion_receipt.json"
+    receipt_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _chmod_private_file(receipt_path)
+
+    if precision_by_domain:
+        write_baseline_precision_manifest(
+            dst_dir,
+            precision_by_domain,
+            export_window_utc=export_window_utc,
+        )
+
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# SA #2: Date-Filter Helper & Baseline-Imprecise Table Classifier
+# ---------------------------------------------------------------------------
+
+def classify_table_date_precision(
+    con: sqlite3.Connection,
+    table: str,
+) -> dict[str, Any]:
+    """Classify whether `table` can be cleanly date-filtered back to a pre-cutoff baseline.
+
+    Rules (SA #2 — strict fail-closed):
+      - A table is clean-filterable ONLY IF:
+          1. It has a recognized date partition column (`trade_date`, `date`, etc.), AND
+          2. It does NOT have in-place mutation columns (`updated_at`, `last_updated`,
+             `modified_at`, `verified_at`, ...) unless its date column is part of the
+             PRIMARY KEY / append-only per-day key.
+      - Any table with NO date column OR in-place update columns without date-scoped PK
+        is marked `baseline_imprecise = True` so W5 NEVER counts it as PASS!
+    """
+    info = con.execute(f"PRAGMA table_info({_q(table)})").fetchall()
+    cols = [str(r[1]) for r in info]
+    col_set = set(cols)
+    pk_cols = {str(r[1]) for r in info if int(r[5]) > 0}
+
+    date_col = next((c for c in _DATE_PARTITION_CANDIDATES if c in col_set), None)
+    mut_cols = sorted(col_set & _IN_PLACE_MUTATION_COLUMNS)
+
+    if date_col is None:
+        return {
+            "table": table,
+            "date_column": None,
+            "mutation_columns": mut_cols,
+            "baseline_imprecise": True,
+            "imprecise_reason": "no_date_partition_column_cannot_filter_to_cutoff",
+            "filterable": False,
+        }
+
+    # Check if the table also has a UNIQUE index containing the date column (append-only daily key)
+    date_in_unique = date_col in pk_cols
+    if not date_in_unique:
+        try:
+            for idx in con.execute(f"PRAGMA index_list({_q(table)})").fetchall():
+                if int(idx[2]) == 1:  # unique index
+                    idx_cols = {
+                        str(ic[2]) for ic in con.execute(f"PRAGMA index_info({_q(str(idx[1]))})").fetchall()
+                    }
+                    if date_col in idx_cols:
+                        date_in_unique = True
+                        break
+        except sqlite3.Error:
+            pass
+
+    if mut_cols and not date_in_unique:
+        return {
+            "table": table,
+            "date_column": date_col,
+            "mutation_columns": mut_cols,
+            "baseline_imprecise": True,
+            "imprecise_reason": f"in_place_updated_table:{','.join(mut_cols)}",
+            "filterable": True,  # Still remove >= cutoff rows, but MUST remain flagged imprecise!
+        }
+
+    return {
+        "table": table,
+        "date_column": date_col,
+        "mutation_columns": mut_cols,
+        "baseline_imprecise": False,
+        "imprecise_reason": None,
+        "filterable": True,
+    }
+
+
+def filter_baseline_before_date(
+    sqlite_path: str | Path,
+    domain: str,
+    *,
+    cutoff_date: str = "2026-12-28",
+) -> dict[str, Any]:
+    """SA #2: Filter a post-cutoff export (e.g. 1/1 `market`/`learning`) back to `< cutoff_date`.
+
+    Removes rows with `<date_col> >= cutoff_date` on filterable tables, AND explicitly flags
+    every in-place-updated or non-date-keyed table as `baseline_imprecise: True`.
+    """
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cutoff_date):
+        raise ValueError(f"invalid_cutoff_date:{cutoff_date}")
+
+    db_path = Path(sqlite_path)
+    if not db_path.is_file():
+        raise FileNotFoundError(f"missing_sqlite_for_filter:{db_path.name}")
+
+    excluded, sys_tables = _load_exclusions()
+    table_reports: dict[str, dict[str, Any]] = {}
+    imprecise_tables: list[dict[str, Any]] = []
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute("PRAGMA foreign_keys = OFF")
+        tables = [
+            str(r[0])
+            for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+            if str(r[0]) not in sys_tables and (domain, str(r[0])) not in excluded
+        ]
+        for tbl in tables:
+            cls = classify_table_date_precision(con, tbl)
+            rows_before = int(con.execute(f"SELECT COUNT(*) FROM {_q(tbl)}").fetchone()[0])
+            rows_removed = 0
+            if cls["filterable"] and cls["date_column"]:
+                dcol = cls["date_column"]
+                cur = con.execute(
+                    f"DELETE FROM {_q(tbl)} WHERE substr(CAST({_q(dcol)} AS TEXT), 1, 10) >= ?",
+                    (cutoff_date,),
+                )
+                rows_removed = max(0, int(cur.rowcount or 0))
+            rows_after = int(con.execute(f"SELECT COUNT(*) FROM {_q(tbl)}").fetchone()[0])
+            entry = {
+                **cls,
+                "cutoff_date": cutoff_date,
+                "rows_before": rows_before,
+                "rows_removed": rows_removed,
+                "rows_after": rows_after,
+            }
+            table_reports[tbl] = entry
+            if entry["baseline_imprecise"]:
+                imprecise_tables.append(
+                    {
+                        "domain": domain,
+                        "table": tbl,
+                        "reason": entry["imprecise_reason"],
+                        "rows_after": rows_after,
+                    }
+                )
+        con.commit()
+    finally:
+        con.close()
+    _chmod_private_file(db_path)
+
+    return {
+        "domain": domain,
+        "cutoff_date": cutoff_date,
+        "tables_total": len(table_reports),
+        "imprecise_table_count": len(imprecise_tables),
+        "imprecise_tables": imprecise_tables,
+        "tables": table_reports,
+    }
+
+
+def write_baseline_precision_manifest(
+    snapshot_dir: str | Path,
+    precision_by_domain: Mapping[str, Any],
+    *,
+    export_window_utc: tuple[str, str] | None = None,
+) -> Path:
+    dst = ensure_private_dir(Path(snapshot_dir))
+    imprecise_all: list[dict[str, Any]] = []
+    for dom, info in sorted(precision_by_domain.items()):
+        for item in (info.get("imprecise_tables") or []):
+            imprecise_all.append(dict(item))
+    payload = {
+        "schema_version": BASELINE_PRECISION_SCHEMA,
+        "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "export_window_utc": (
+            {"start": export_window_utc[0], "end": export_window_utc[1]}
+            if export_window_utc
+            else None
+        ),
+        "imprecise_table_count": len(imprecise_all),
+        "imprecise_tables": imprecise_all,
+        "domains": dict(precision_by_domain),
+    }
+    out = dst / "baseline_precision.json"
+    out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _chmod_private_file(out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# SA #5: 1-Minute Bar Quote Reconstructor (12/28 - 12/30)
+# ---------------------------------------------------------------------------
+
+def reconstruct_quotes_from_minute_bars(
+    market_sqlite_path: str | Path,
+    trade_date: str,
+    *,
+    symbols: Sequence[str] | None = None,
+    core_sqlite_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """SA #5: Reconstruct deterministic broker quote feed & Yahoo/Shioaji HTTP fixtures
+    from `market.intraday_minute_bars` (and `market.stock_prices` for EOD closes).
+
+    Always returns explicit `quote_source = "reconstructed_from_intraday_minute_bars"`
+    and `quote_source_disclosure` so every parity report discloses the reconstruction.
+    """
+    mpath = Path(market_sqlite_path)
+    if not mpath.is_file():
+        raise FileNotFoundError(f"missing_market_sqlite:{mpath.name}")
+
+    sym_filter = {str(s).strip() for s in symbols if str(s).strip()} if symbols else None
+    bars_out: list[dict[str, Any]] = []
+    latest_by_symbol: dict[str, dict[str, Any]] = {}
+    eod_prices: dict[str, float] = {}
+    http_fixtures: list[dict[str, Any]] = []
+
+    con = sqlite3.connect(str(mpath))
+    try:
+        has_bars = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='intraday_minute_bars'"
+        ).fetchone()
+        if has_bars:
+            if sym_filter:
+                ph = ", ".join(["?"] * len(sym_filter))
+                rows = con.execute(
+                    f"SELECT symbol, minute_start, open, high, low, close, volume "
+                    f"FROM intraday_minute_bars "
+                    f"WHERE trade_date = ? AND symbol IN ({ph}) "
+                    f"ORDER BY symbol ASC, minute_start ASC",
+                    (trade_date, *sorted(sym_filter)),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT symbol, minute_start, open, high, low, close, volume "
+                    "FROM intraday_minute_bars "
+                    "WHERE trade_date = ? "
+                    "ORDER BY symbol ASC, minute_start ASC",
+                    (trade_date,),
+                ).fetchall()
+
+            for sym, minute_start, o, h, l, c, v in rows:
+                sym_s = str(sym)
+                bar = {
+                    "symbol": sym_s,
+                    "minute_start": str(minute_start),
+                    "open": float(o) if o is not None else float(c),
+                    "high": float(h) if h is not None else float(c),
+                    "low": float(l) if l is not None else float(c),
+                    "close": float(c),
+                    "volume": int(v or 0),
+                }
+                bars_out.append(bar)
+                latest_by_symbol[sym_s] = bar
+                eod_prices[sym_s] = float(c)
+
+        # Supplement EOD closes from stock_prices when core_sqlite_path maps stock_id -> symbol
+        if core_sqlite_path and Path(core_sqlite_path).is_file():
+            has_sp = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_prices'"
+            ).fetchone()
+            if has_sp:
+                ccon = sqlite3.connect(str(core_sqlite_path))
+                try:
+                    id_to_sym = {
+                        int(r[0]): str(r[1])
+                        for r in ccon.execute("SELECT id, symbol FROM stocks").fetchall()
+                    }
+                finally:
+                    ccon.close()
+                for sid, close_val in con.execute(
+                    "SELECT stock_id, close FROM stock_prices WHERE date = ?",
+                    (trade_date,),
+                ).fetchall():
+                    sym_s = id_to_sym.get(int(sid))
+                    if sym_s and close_val is not None:
+                        if sym_filter is None or sym_s in sym_filter:
+                            eod_prices[sym_s] = float(close_val)
+    finally:
+        con.close()
+
+    # Build deterministic frozen HTTP responses matching Yahoo chart URLs used by Worker paper helpers
+    for sym_s in sorted(eod_prices.keys()):
+        bar = latest_by_symbol.get(sym_s)
+        close_px = eod_prices[sym_s]
+        open_px = bar["open"] if bar else close_px
+        high_px = bar["high"] if bar else close_px
+        low_px = bar["low"] if bar else close_px
+        vol = bar["volume"] if bar else 1000
+        yahoo_body = {
+            "chart": {
+                "result": [
+                    {
+                        "meta": {
+                            "symbol": f"{sym_s}.TW",
+                            "regularMarketPrice": close_px,
+                            "chartPreviousClose": open_px,
+                            "regularMarketDayHigh": high_px,
+                            "regularMarketDayLow": low_px,
+                            "regularMarketVolume": vol,
+                        },
+                        "timestamp": [int(dt.datetime.fromisoformat(f"{trade_date}T05:30:00+00:00").timestamp())],
+                        "indicators": {
+                            "quote": [
+                                {
+                                    "open": [open_px],
+                                    "high": [high_px],
+                                    "low": [low_px],
+                                    "close": [close_px],
+                                    "volume": [vol],
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "error": None,
+            }
+        }
+        for suffix in (".TW", ".TWO"):
+            http_fixtures.append(
+                {
+                    "method": "GET",
+                    "url": f"https://query1.finance.yahoo.com/v8/finance/chart/{sym_s}{suffix}?interval=1m&range=1d",
+                    "status_code": 200,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": yahoo_body,
+                }
+            )
+
+    return {
+        "trade_date": trade_date,
+        "quote_source": "reconstructed_from_intraday_minute_bars",
+        "quote_source_disclosure": QUOTE_RECONSTRUCTION_DISCLOSURE,
+        "symbols_reconstructed": sorted(eod_prices.keys()),
+        "minute_bar_count": len(bars_out),
+        "intraday_bars": {"bars": bars_out, "quote_source": "reconstructed_from_intraday_minute_bars"},
+        "eod_closes": {"prices": eod_prices, "quote_source": "reconstructed_from_intraday_minute_bars"},
+        "http_fixtures": http_fixtures,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="W5 F11: Convert M1-c D1 JSONL exports into verified SQLite baselines."
+    )
+    parser.add_argument("--export-root", default="", help="Root directory containing <domain>/ JSONL subdirs")
+    parser.add_argument("--out-dir", default="", help="Output directory for <domain>.sqlite (enforced chmod 700)")
+    parser.add_argument("--domains", default="", help="Comma-separated domains to convert (default: auto-detect)")
+    parser.add_argument("--domain", default="", help="Single-domain mode: domain name")
+    parser.add_argument("--jsonl-dir", default="", help="Single-domain mode: JSONL directory")
+    parser.add_argument("--out-sqlite", default="", help="Single-domain mode: output .sqlite file")
+    parser.add_argument("--sha256sums", default="", help="Optional path to SHA256SUMS manifest")
+    parser.add_argument(
+        "--cutoff-date",
+        default="",
+        help="Optional SA #2 cutoff date (YYYY-MM-DD) applied to --cutoff-domains (e.g. 2026-12-28)",
+    )
+    parser.add_argument(
+        "--cutoff-domains",
+        default="market,learning",
+        help="Comma-separated domains to apply --cutoff-date filtering to (default: market,learning)",
+    )
+    parser.add_argument("--export-window-start", default="", help="Optional export window start UTC ISO")
+    parser.add_argument("--export-window-end", default="", help="Optional export window end UTC ISO")
+    parser.add_argument(
+        "--allow-fk-skew",
+        action="store_true",
+        help="Record FK violations from multi-DB export window without aborting conversion",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        if args.domain and args.jsonl_dir and args.out_sqlite:
+            rec = convert_domain_jsonl_to_sqlite(
+                args.domain,
+                args.jsonl_dir,
+                args.out_sqlite,
+                sha256sums_path=args.sha256sums or None,
+                enforce_fk_check=not args.allow_fk_skew,
+            )
+            if args.cutoff_date:
+                prec = filter_baseline_before_date(args.out_sqlite, args.domain, cutoff_date=args.cutoff_date)
+                write_baseline_precision_manifest(Path(args.out_sqlite).parent, {args.domain: prec})
+                rec["baseline_precision"] = {
+                    "imprecise_table_count": prec["imprecise_table_count"],
+                    "cutoff_date": args.cutoff_date,
+                }
+            print(json.dumps({"status": "OK", "domain": rec["domain"], "total_rows": rec["total_rows"], "tables_converted": rec["tables_converted"]}))
+            return 0
+
+        if not args.export_root or not args.out_dir:
+            parser.error("Provide either (--export-root and --out-dir) or (--domain, --jsonl-dir, --out-sqlite)")
+
+        dom_list = [d.strip() for d in args.domains.split(",") if d.strip()] if args.domains else None
+        cutoff_map: dict[str, str] | None = None
+        if args.cutoff_date:
+            cutoff_map = {
+                d.strip().lower(): args.cutoff_date.strip()
+                for d in args.cutoff_domains.split(",")
+                if d.strip()
+            }
+        window = (
+            (args.export_window_start.strip(), args.export_window_end.strip())
+            if args.export_window_start and args.export_window_end
+            else None
+        )
+        summary = convert_export_root_to_sqlite(
+            args.export_root,
+            args.out_dir,
+            domains=dom_list,
+            sha256sums_path=args.sha256sums or None,
+            cutoff_date_domains=cutoff_map,
+            export_window_utc=window,
+            enforce_fk_check=not args.allow_fk_skew,
+        )
+        print(
+            json.dumps(
+                {
+                    "status": "OK",
+                    "domains_converted": summary["domains_converted"],
+                    "total_rows": sum(d["total_rows"] for d in summary["domains"].values()),
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+    except JsonlConversionError as exc:
+        print(json.dumps({"status": "FAILED", "error_code": exc.code, "detail": str(exc)[:240]}, sort_keys=True))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

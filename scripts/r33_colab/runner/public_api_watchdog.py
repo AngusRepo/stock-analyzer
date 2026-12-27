@@ -750,6 +750,8 @@ def install_launchd_plist(
             "PYTHONPATH": str(cwd_path),
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
         },
+        # Without "Background", `launchctl bootstrap user/<uid>` fails (rc=5) and headless `r33poller` has no watchdog.
+        "LimitLoadToSessionType": ["Aqua", "Background"],
         "RunAtLoad": True,
         "StartInterval": 60,
         "StandardOutPath": str(log_path.resolve()),

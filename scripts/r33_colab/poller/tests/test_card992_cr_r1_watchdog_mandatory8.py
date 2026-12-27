@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import types
@@ -72,10 +73,18 @@ def _make_fake_launchctl(
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if action == "bootstrap":
             if target.startswith("gui/"):
+                # Real macOS: a "Background"-only plist cannot load into `gui/<uid>` (rc=5).
+                sessions = plistlib.loads(Path(cmd[3]).read_bytes()).get("LimitLoadToSessionType", "Aqua")
+                if "Aqua" not in sessions:
+                    return subprocess.CompletedProcess(cmd, 5, "", "Bootstrap failed: 5: Input/output error")
                 return subprocess.CompletedProcess(
                     cmd, gui_bootstrap_rc, "", "" if gui_bootstrap_rc == 0 else "Bootstrap failed: 125: Domain does not support specified action"
                 )
             if target.startswith("user/"):
+                # Real macOS: a plist without the "Background" session type cannot load into `user/<uid>` (rc=5).
+                sessions = plistlib.loads(Path(cmd[3]).read_bytes()).get("LimitLoadToSessionType", "Aqua")
+                if "Background" not in sessions:
+                    return subprocess.CompletedProcess(cmd, 5, "", "Bootstrap failed: 5: Input/output error")
                 return subprocess.CompletedProcess(
                     cmd, user_bootstrap_rc, "", "" if user_bootstrap_rc == 0 else "Bootstrap failed: 5: Input/output error"
                 )

@@ -871,7 +871,7 @@ def test_legacy_cli_mode_behavior_unchanged_and_shared_boot_modules_untouched(tm
     expected_sha256 = {
         "boot_ledger.py": "ee1ae3ef151330a2ae36e24141330047b13bc36f60c2a2a840a72d47a5e12122",
         "public_api.py": "0ab47e7cbba4453c5588f6de49294a4b50f6c26a4a4edc4a3dd423fe9c17ae34",
-        "public_api_watchdog.py": "d39f3f61f497cb6867b50b3e13df5692f193e0a87adbb49cb2cb02e3cd4c59ee",
+        "public_api_watchdog.py": "7b8bd5b04408becda265cb0075834c721870c0dcd57c056865c95da5de899bab",
     }
     for fname, want in expected_sha256.items():
         got = hashlib.sha256((runner_dir / fname).read_bytes()).hexdigest()

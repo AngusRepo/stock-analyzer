@@ -667,3 +667,24 @@ def test_s1_live_pg16_pooled_queries_stay_unnamed_after_10_runs() -> None:
         assert adapter.pg_query("ops", "prep_count", pool=pool, registry=registry) == [{"cnt": 0}]
     finally:
         pool.close_all()
+
+
+def test_generated_registry_is_active_and_resolves_every_statement() -> None:
+    from services import pg_d1_adapter as adapter
+
+    adapter.register_pg_sql_registry(None)
+    registry = adapter.get_active_pg_sql_registry()
+    payload = json.loads(adapter._DEFAULT_GENERATED_REGISTRY_PATH.read_text(encoding="utf-8"))
+    assert len(payload["static"]) > 0
+    assert len(registry._exact) == len(payload["static"])  # base-class index is filled too (PR #980 needs it)
+    for entry in payload["static"]:
+        params = (None,) * entry["expected_params"]
+        if "advisory" in (entry.get("lock") or ""):
+            with pytest.raises(PgExecutionError, match="pg_lock_required"):
+                registry.resolve(entry["domain"], entry["d1_sql"], params)
+        else:
+            assert registry.resolve(entry["domain"], entry["d1_sql"], params).pg_sql == entry["pg_sql"]
+    with pytest.raises(PgSqlMissingError, match=r"^pg_sql_missing:[0-9a-f]{8}$"):
+        registry.resolve("ops", "SELECT 1")
+    # Unified whitespace-normalized sha8 between pg_d1_adapter and pg_sql_registry_loader
+    assert sql_sha8("  SELECT\n  1   FROM  t ") == sql_sha8("SELECT 1 FROM t")

@@ -30,9 +30,9 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { createHash } from 'node:crypto'
 import type { Bindings } from '../types'
 import type { DataDomain } from './dataDomainRegistry'
+import { d1SqlSha8, lookupPgSql, PgSqlRegistryError } from '../generated/pgSqlRegistry'
 import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { scopedPaperAccountId } from './paperExecutionScope'
 import {
@@ -231,7 +231,7 @@ export class DbRoutingScopeMissingError extends Error {
 // ─── SQL SHA8 & Pluggable Registry ────────────────────────────────────────────
 
 export function sqlSha8(sql: string): string {
-  return createHash('sha256').update(String(sql ?? ''), 'utf8').digest('hex').slice(0, 8)
+  return d1SqlSha8(String(sql ?? ''))
 }
 
 /**
@@ -330,15 +330,31 @@ export function createStaticPgSqlRegistry(
   }
 }
 
-const EMPTY_PG_SQL_REGISTRY: PgSqlRegistryLookup = Object.freeze({
-  resolve: () => null,
+/** `worker/src/generated/pgSqlRegistry.ts` (W2) in the shape the adapter reads. Active in every entrypoint. */
+export const GENERATED_PG_SQL_REGISTRY: PgSqlRegistryLookup = Object.freeze({
+  resolve(domain: DataDomain, d1Sql: string, params: readonly unknown[]): PgResolvedSql {
+    try {
+      const hit = lookupPgSql(domain, d1Sql, params)
+      return {
+        pgSql: hit.pgSql,
+        params: hit.params ?? params,
+        direction: hit.direction,
+        locks: hit.lock ? [hit.lock] : undefined,
+        sha8: hit.d1Sha8,
+      }
+    } catch (err) {
+      if (!(err instanceof PgSqlRegistryError)) throw err
+      if (err.code === 'pg_sql_missing') throw new PgSqlMissingError(domain, err.d1Sha8)
+      throw new PgD1AdapterError(err.code, domain, err.d1Sha8)
+    }
+  },
 })
 
-let _activeRegistry: PgSqlRegistryLookup = EMPTY_PG_SQL_REGISTRY
+let _activeRegistry: PgSqlRegistryLookup = GENERATED_PG_SQL_REGISTRY
 
-/** Register the generated SQL registry (W2 plugs `worker/src/generated/pgSqlRegistry.ts` here). */
+/** Override the generated SQL registry (tests); `null` restores it. */
 export function registerPgSqlRegistry(registry: PgSqlRegistryLookup | null): void {
-  _activeRegistry = registry ?? EMPTY_PG_SQL_REGISTRY
+  _activeRegistry = registry ?? GENERATED_PG_SQL_REGISTRY
 }
 
 export function getActivePgSqlRegistry(): PgSqlRegistryLookup {

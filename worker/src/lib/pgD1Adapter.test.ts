@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import type { Bindings } from '../types'
 import { DATA_DOMAINS, databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
@@ -962,4 +963,31 @@ test('S1 Live PG16: repeated PgD1Adapter queries remain unnamed (0 pg_prepared_s
     }
     assert.equal(await db.prepare('prep_count').first<number>('cnt'), 0)
   }, { registry })
+})
+
+test('CR r1 glue: every generated statement resolves through the adapter default registry, in its own domain only', async () => {
+  registerPgSqlRegistry(null)
+  const payload = JSON.parse(readFileSync(new URL('../../../ml-controller/services/generated/pg_sql_registry.json', import.meta.url), 'utf8')) as {
+    static: Array<{ domain: 'execution' | 'research'; d1_sql: string; pg_sql: string; expected_params: number; lock?: string }>
+  }
+  assert.ok(payload.static.length > 0)
+  const kv = createMemoryKV()
+  for (const domain of DATA_DOMAINS) await kv.put(`db:routing:v1:${domain}`, '{"mode":"pg_only"}')
+  const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
+  const log: string[] = []
+  await runWithDbRouting(env, 'fetch', async () => {
+    for (const entry of payload.static) {
+      const values = Array.from({ length: entry.expected_params }, () => null)
+      const run = databaseForDataDomain(env, entry.domain).prepare(entry.d1_sql).bind(...values).all()
+      if (/advisory/.test(entry.lock ?? '')) {
+        await assert.rejects(run, /pg_lock_required/)
+        continue
+      }
+      await run
+      assert.equal(log.at(-1), entry.pg_sql)
+      await assert.rejects(databaseForDataDomain(env, 'ops').prepare(entry.d1_sql).bind(...values).all(), /^PgSqlMissingError: pg_sql_missing:[0-9a-f]{8}$/)
+    }
+  }, { clientFactory: countingClient(log) })
+  // Unified whitespace-normalized sha8 between pgD1Adapter and pgSqlRegistry
+  assert.equal(sqlSha8('  SELECT\n  1   FROM  t '), sqlSha8('SELECT 1 FROM t'))
 })

@@ -132,3 +132,11 @@ def test_gateway_control_plane_reads_import_inside_image_layout(tmp_path: Path) 
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+def test_gateway_image_copies_pg_sql_registry_data_file():
+    """The adapter silently runs with an empty registry when this file is absent, so the import closure cannot catch it."""
+    dockerfile = (ROOT / "Dockerfile.execution-gateway").read_text(encoding="utf-8")
+    name = "services/generated/pg_sql_registry.json"
+    assert (ROOT / "ml-controller" / name).is_file()
+    assert re.search(rf"^COPY .*ml-controller/{re.escape(name)} /app/{re.escape(name)}$", dockerfile, re.M)

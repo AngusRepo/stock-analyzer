@@ -29,7 +29,6 @@ import asyncio
 import contextlib
 import datetime as _dt
 import decimal
-import hashlib
 import json
 import logging
 import os
@@ -58,6 +57,8 @@ from services.pg_native_routing import (
     routing_kv_key,
     set_default_pg_transport_resolver,
 )
+
+from services.pg_sql_registry_loader import d1_sql_sha8
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,7 @@ class PgSqlMissingError(RuntimeError):
 
 
 def sql_sha8(sql: str) -> str:
-    return hashlib.sha256(str(sql or "").encode("utf-8")).hexdigest()[:8]
+    return d1_sql_sha8(str(sql or ""))
 
 
 def normalize_dynamic_sql_pattern(sql: str) -> str:
@@ -321,6 +322,45 @@ class PgSqlRegistry:
         raise PgSqlMissingError(norm, sha8)
 
 
+class GeneratedPgSqlRegistry(PgSqlRegistry):
+    """`generated/pg_sql_registry.json` (W2) through its own loader, in the shape this adapter reads."""
+
+    def __init__(self, path: Path) -> None:
+        from services.pg_sql_registry_loader import PgSqlRegistry as _Loader
+
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        # The base class indexes these too (PR #980 looks statements up by their PG text).
+        super().__init__([
+            PgSqlRegistryEntry(
+                d1_sql=item["d1_sql"], pg_sql=item["pg_sql"], domain=item["domain"], direction=item["direction"],
+                locks=(item["lock"],) if item.get("lock") else (),
+            )
+            for item in payload.get("static", ())
+        ])
+        self._loader = _Loader(payload)
+        if self._loader.static_count + self._loader.template_count == 0:
+            raise ValueError("pg_sql_registry_empty")
+
+    def _resolve(self, domain: str, d1_sql: str, params: Sequence[Any] = ()) -> PgResolvedSql:
+        from services import pg_sql_registry_loader as loader
+
+        norm = str(domain or "").strip().lower()
+        try:
+            hit = self._loader.lookup(norm, d1_sql, tuple(params))
+        except loader.PgSqlMissingError as exc:
+            raise PgSqlMissingError(norm, exc.d1_sha8) from None
+        except loader.PgSqlRegistryError as exc:
+            raise PgExecutionError(exc.code, norm, exc.d1_sha8) from None
+        return PgResolvedSql(
+            pg_sql=hit.pg_sql,
+            params=tuple(hit.params if hit.params is not None else params),
+            direction=hit.direction,
+            locks=(hit.lock,) if hit.lock else (),
+            returns_id=False,
+            sha8=hit.d1_sha8,
+        )
+
+
 _REGISTRY_LOCK = threading.Lock()
 _ACTIVE_REGISTRY: PgSqlRegistry | None = None
 
@@ -337,7 +377,7 @@ def get_active_pg_sql_registry() -> PgSqlRegistry:
     global _ACTIVE_REGISTRY
     with _REGISTRY_LOCK:
         if _ACTIVE_REGISTRY is None:
-            _ACTIVE_REGISTRY = PgSqlRegistry.from_json_file(_DEFAULT_GENERATED_REGISTRY_PATH)
+            _ACTIVE_REGISTRY = GeneratedPgSqlRegistry(_DEFAULT_GENERATED_REGISTRY_PATH)
         return _ACTIVE_REGISTRY
 
 

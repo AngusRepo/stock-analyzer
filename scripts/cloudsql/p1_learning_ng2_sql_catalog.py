@@ -865,4 +865,10 @@ def load_ng2_lock_sql(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
 
 def build_ng2_sha_lock_entries(repo_root: Path = REPO_ROOT) -> dict[str, tuple[str, str]]:
     items = [*load_all_ng2_dual_sql(repo_root), *load_ng2_secondary_variants(repo_root)]
-    return {item.statement_key: (item.d1_sql, item.pg_sql) for item in items}
+    entries = {item.statement_key: (item.d1_sql, item.pg_sql) for item in items}
+    # Every per-file lock constant / lock plan is pinned too, so a dropped FOR SHARE / FOR UPDATE fails offline.
+    for caller, values in load_ng2_lock_sql(repo_root).items():
+        for name, value in values.items():
+            text = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+            entries[f"lock:{caller}:{name}"] = ("", text)
+    return entries

@@ -528,6 +528,16 @@ class TestP1LearningNg2ParityLive(unittest.TestCase):
         self._assert_read_parity("learning:read:0c347b1e225ead4c", expected_min_rows=1)
         self._assert_read_parity("learning:read:6ebd7717cb96f330", expected_min_rows=1)
 
+        # Pointer / artifact checksum mismatch must stay visible (published_model_order() relies on it)
+        for value in ("e" * 64, "a" * 64):
+            self.sconn.execute("UPDATE active8_ensemble_pointer_v1 SET payload_checksum=? WHERE singleton_id=1", [value])
+            self.sconn.commit()
+            with self.pg_conn.cursor() as cur:
+                cur.execute("UPDATE learning.active8_ensemble_pointer_v1 SET payload_checksum=%s WHERE singleton_id=1", [value])
+            self.pg_conn.commit()
+            for key in ("learning:read:0c347b1e225ead4c", "learning:read:6ebd7717cb96f330"):
+                self._assert_read_parity(key, expected_min_rows=1)
+
         # Verify real published_model_order() executes cleanly against live PG16
         sys.path.insert(0, str(REPO_ROOT / "ml-controller"))
         from services.alpha_model_roster import (  # type: ignore[import-not-found]
@@ -719,107 +729,138 @@ class TestP1LearningNg2ParityLive(unittest.TestCase):
         self.assertNotEqual([r[1] for r in flipped_parts], [r[1] for r in d1_rows])
 
     def test_03_item1_load_decision_grid_two_conn_race(self) -> None:
-        """Card #954 Item 1: Real 2-connection PG16 race on `loadDecisionGrid`
-        (`strategy_label_matrix_v4` + `selection_reference_snapshots_v1`) in BOTH A->B and B->A
-        orderings. Proves split-brain corruption WITHOUT lock vs exact consistency WITH lock."""
+        """Card #954 Item 1: projection (header -> matrix -> references) vs an evidence publisher that writes the
+        SAME rows in the opposite order (references -> header, the order of `selectionReferenceEvidence.ts`).
+        The two flows are identical with and without lock: without it PG16 raises `DeadlockDetected`, with it
+        both commit one after the other, whichever starts first."""
         import psycopg  # type: ignore[import-not-found]
 
         locks = cat.load_ng2_lock_sql()["strategy_learning_v5_projection"]
         update_matrix_sql = CATALOG_BY_KEY["learning:write:432a6492c9c358fb"].pg_sql
         update_ref_sql = CATALOG_BY_KEY["learning:write:a9df8884cc9f99c8"].pg_sql
+        header_sql = "UPDATE learning.strategy_label_matrix_runs_v4 SET summary_version = NULL WHERE producer_run_id = $1 AND signal_date = $2"
+        run, day = "run-grid-1", "2026-12-24"
 
-        def _run_two_conn(order: tuple[str, str], use_lock: bool) -> tuple[bool, set[str], set[str]]:
+        flows: dict[str, dict[str, list[tuple[str, list[Any]]]]] = {
+            "projection": {
+                "lock": [
+                    (locks["timeout"], []),
+                    (locks["advisory"], [run]),
+                    (locks["row_lock_header"], [run, day]),
+                    (locks["row_lock_matrix_cells"], [day, run, "strat_a", "v1"]),
+                    (locks["row_lock_references"], [day, run]),
+                ],
+                "writes": [
+                    (header_sql, [run, day]),
+                    (update_matrix_sql, [1, 70.0, "projection", day, run, "strat_a", "v1"]),
+                    (update_ref_sql, ["projection", day, run]),
+                ],
+            },
+            "publisher": {
+                "lock": [(locks["timeout"], []), (locks["advisory"], [run])],
+                "writes": [(update_ref_sql, ["publisher", day, run]), (header_sql, [run, day])],
+            },
+        }
+
+        def _exec(conn: Any, steps: Sequence[tuple[str, list[Any]]]) -> None:
+            with conn.cursor() as cur:
+                for sql, params in steps:
+                    _pg_exec_dollar(cur, sql, params)
+
+        def _race(first: str, second: str, use_lock: bool) -> tuple[list[BaseException], bool]:
             self._seed_base_learning_fixtures()
-            ver_first, ver_second = order
             errors: list[BaseException] = []
-
-            def _acquire(conn: Any) -> None:
-                with conn.cursor() as cur:
-                    _pg_exec_dollar(cur, locks["timeout"])
-                    if use_lock:
-                        _pg_exec_dollar(cur, locks["advisory"], ["run-grid-1"])
-                        _pg_exec_dollar(cur, locks["row_lock_header"], ["run-grid-1", "2026-12-24"])
-                        _pg_exec_dollar(cur, locks["row_lock_matrix_cells"], ["2026-12-24", "run-grid-1", "strat_a", "v1"])
-                        _pg_exec_dollar(cur, locks["row_lock_references"], ["2026-12-24", "run-grid-1"])
-
+            second_started = threading.Event()
             with psycopg.connect(self.dsn) as c1, psycopg.connect(self.dsn) as c2:
-                # Conn 1 acquires locks and performs step 1 (matrix update), pausing before reference update
-                _acquire(c1)
-                with c1.cursor() as cur:
-                    _pg_exec_dollar(cur, update_matrix_sql, [1, 70.0, ver_first, "2026-12-24", "run-grid-1", "strat_a", "v1"])
+                if use_lock:
+                    _exec(c1, flows[first]["lock"])
+                _exec(c1, flows[first]["writes"][:1])
 
-                # Conn 2 runs full competing projection (matrix + reference update)
-                def _conn2() -> None:
+                def _run_second() -> None:
                     try:
-                        _acquire(c2)
-                        with c2.cursor() as cur:
-                            if not use_lock:
-                                # Competing writer updates reference snapshot FIRST (different row set from c1's matrix lock)
-                                # simulating selectionReferenceEvidence / cutoverContinuity / concurrent projection
-                                _pg_exec_dollar(cur, update_ref_sql, [ver_second, "2026-12-24", "run-grid-1"])
-                            else:
-                                _pg_exec_dollar(cur, update_matrix_sql, [1, 80.0, ver_second, "2026-12-24", "run-grid-1", "strat_a", "v1"])
-                                _pg_exec_dollar(cur, update_ref_sql, [ver_second, "2026-12-24", "run-grid-1"])
+                        if use_lock:
+                            second_started.set()
+                            _exec(c2, flows[second]["lock"])
+                        _exec(c2, flows[second]["writes"][:1])
+                        second_started.set()
+                        _exec(c2, flows[second]["writes"][1:])
                         c2.commit()
                     except BaseException as exc:  # noqa: BLE001
                         errors.append(exc)
                         c2.rollback()
 
-                t = threading.Thread(target=_conn2)
+                t = threading.Thread(target=_run_second)
                 t.start()
-                t.join(timeout=0.5)
+                self.assertTrue(second_started.wait(5.0))
+                t.join(timeout=0.4)
                 waited = t.is_alive()
-
-                # Conn 1 finishes step 2 (reference snapshot update) and commits
-                with c1.cursor() as cur:
-                    if not use_lock:
-                        # Under READ COMMITTED without lock, c2 already committed ref=ver_second; c1 now overwrites ref=ver_first
-                        # while if c2 was the competing reference writer, matrix and ref diverge!
-                        _pg_exec_dollar(cur, update_ref_sql, [ver_first, "2026-12-24", "run-grid-1"])
-                    else:
-                        _pg_exec_dollar(cur, update_ref_sql, [ver_first, "2026-12-24", "run-grid-1"])
-                c1.commit()
+                try:
+                    _exec(c1, flows[first]["writes"][1:])
+                    c1.commit()
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                    c1.rollback()
                 t.join(timeout=10.0)
                 self.assertFalse(t.is_alive())
+            return errors, waited
 
-            self.assertEqual(errors, [])
+        for first, second in (("projection", "publisher"), ("publisher", "projection")):
+            errors, _ = _race(first, second, use_lock=False)
+            self.assertTrue(
+                any(isinstance(e, psycopg.errors.DeadlockDetected) for e in errors),
+                f"{first}->{second} without lock must deadlock, got {errors}",
+            )
+            errors, waited = _race(first, second, use_lock=True)
+            self.assertEqual(errors, [], f"{first}->{second} with lock")
+            self.assertTrue(waited, f"{first}->{second}: second writer must wait")
             with self.pg_conn.cursor() as cur:
-                cur.execute("SELECT DISTINCT challenger_affinity_version FROM learning.strategy_label_matrix_v4 WHERE producer_run_id='run-grid-1'")
-                mat_vers = {r[0] for r in cur.fetchall()}
-                cur.execute("SELECT DISTINCT strategy_challenger_affinity_version FROM learning.selection_reference_snapshots_v1 WHERE producer_run_id='run-grid-1'")
-                ref_vers = {r[0] for r in cur.fetchall()}
+                cur.execute("SELECT DISTINCT strategy_challenger_affinity_version FROM learning.selection_reference_snapshots_v1 WHERE producer_run_id=%s", [run])
+                self.assertEqual(cur.fetchall(), [(second,)])
+                cur.execute("SELECT DISTINCT challenger_affinity_version FROM learning.strategy_label_matrix_v4 WHERE producer_run_id=%s", [run])
+                self.assertEqual(cur.fetchall(), [("projection",)])
             self.pg_conn.commit()
-            return waited, mat_vers, ref_vers
 
-        # Both A->B and B->A WITH lock: strictly serialized and matrix_ver == ref_ver == second writer
-        for order in (("proj-A", "proj-B"), ("proj-B", "proj-A")):
-            waited, mat_vers, ref_vers = _run_two_conn(order, use_lock=True)
-            self.assertTrue(waited, f"Second writer must wait under lock for order={order}")
-            self.assertEqual(mat_vers, {order[1]})
-            self.assertEqual(ref_vers, {order[1]})
-
-        # Lock-drop negative (WITHOUT lock): Conn 2 commits WITHOUT waiting on selection_reference_snapshots_v1
-        # and Conn 1 + Conn 2 corrupt cross-table invariant (or Conn 2 runs concurrently on ref while Conn 1 holds matrix!)
-        # Let's prove direct cross-table split-brain corruption WITHOUT lock:
-        # Conn 1 updates selection_reference_snapshots_v1='proj-A', Conn 2 runs full projection 'proj-B' on matrix while Conn 1 hasn't finished -> split-brain!
+    def _seed_champion_race_rows(self) -> None:
         self._seed_base_learning_fixtures()
-        with psycopg.connect(self.dsn) as c1, psycopg.connect(self.dsn) as c2:
-            with c1.cursor() as cur:
-                _pg_exec_dollar(cur, update_ref_sql, ["proj-A", "2026-12-24", "run-grid-1"])
-            # Without advisory lock, c2 updates matrix to 'proj-B' and commits without waiting!
-            with c2.cursor() as cur:
-                _pg_exec_dollar(cur, update_matrix_sql, [1, 80.0, "proj-B", "2026-12-24", "run-grid-1", "strat_a", "v1"])
-            c2.commit()
-            c1.commit()
+        # Add candidate artifacts ready for promotion + strategy/route tables
         with self.pg_conn.cursor() as cur:
-            cur.execute("SELECT DISTINCT challenger_affinity_version FROM learning.strategy_label_matrix_v4 WHERE producer_run_id='run-grid-1'")
-            mat_corrupt = {r[0] for r in cur.fetchall()}
-            cur.execute("SELECT DISTINCT strategy_challenger_affinity_version FROM learning.selection_reference_snapshots_v1 WHERE producer_run_id='run-grid-1'")
-            ref_corrupt = {r[0] for r in cur.fetchall()}
+            cur.execute("DELETE FROM learning.strategy_atomic_nav_adoptions_v1")
+            cur.execute("DELETE FROM learning.strategy_spec_registry")
+            cur.execute("DELETE FROM learning.strategy_route_calibration_head_v1")
+            cur.execute("DELETE FROM learning.strategy_route_calibration_runs_v1")
+            cur.execute("""
+                INSERT INTO learning.model_artifact_registry (
+                  artifact_id, model_name, version, candidate_type, state, checksum,
+                  source_run_date, is_monthly, offline_gate_status, offline_gate_decision,
+                  offline_gate_failed_gates, offline_evidence_json, live_gate_status,
+                  live_evidence_json, promotion_decision, approval_state, created_at, updated_at
+                ) VALUES
+                  ('l4_alpha_ev:v2','l4_alpha_ev','v2','l4_alpha_ev_refresh','offline_passed','1111111111111111111111111111111111111111111111111111111111111111','2026-12-24',0,'passed','PASS','[]','{}','not_started','{}','not_evaluated','not_required','2026-12-24 08:00:00','2026-12-24 08:00:00'),
+                  ('allocator_ev_fusion:v2','allocator_ev_fusion','v2','allocator_ev_fusion_refresh','offline_passed','2222222222222222222222222222222222222222222222222222222222222222','2026-12-24',0,'passed','PASS','[]','{}','not_started','{}','not_evaluated','not_required','2026-12-24 08:00:00','2026-12-24 08:00:00'),
+                  ('opb_arm_prior:v2','opb_arm_prior','v2','opb_arm_prior_refresh','offline_passed','3333333333333333333333333333333333333333333333333333333333333333','2026-12-24',0,'passed','PASS','[]','{}','not_started','{}','not_evaluated','not_required','2026-12-24 08:00:00','2026-12-24 08:00:00'),
+                  ('LightGBM:v2','LightGBM','v2','oof_full_fit_release','offline_passed','4444444444444444444444444444444444444444444444444444444444444444','2026-12-24',1,'passed','PASS','[]','{}','not_started','{}','not_evaluated','not_required','2026-12-24 08:00:00','2026-12-24 08:00:00')
+            """)
+            cur.execute("""
+                INSERT INTO learning.strategy_spec_registry (
+                  strategy_id, version, name, status, owner, alpha_bucket, family_id, variant_id,
+                  owner_type, promotion_status, supported_regimes_json, thesis, thresholds_json,
+                  risk_notes_json, source_refs_json, created_by, created_at, updated_at
+                ) VALUES
+                  ('s_inc','v1','Incumbent','active','strategy','mom','fam','v1','strategy','production','["all"]','t','{}','[]','[]','test','2026-12-20 08:00:00','2026-12-20 08:00:00'),
+                  ('s_cand','v2','Candidate','candidate','strategy','mom','fam','v2','strategy','candidate','["all"]','t','{}','[]','[]','test','2026-12-24 08:00:00','2026-12-24 08:00:00')
+            """)
+            cur.execute("""
+                INSERT INTO learning.strategy_route_calibration_runs_v1 (
+                  run_id, artifact_version, as_of_date, status, candidate_route_version,
+                  route_floor, sample_count, date_count, gate_json
+                ) VALUES ('route-run-0','strategy-route-nav-adoption-v1','2026-12-20','promoted','v1',NULL,10,10,'{}')
+            """)
+            cur.execute("""
+                INSERT INTO learning.strategy_route_calibration_head_v1 (
+                  singleton_id, run_id, artifact_version, candidate_route_version, route_floor, promoted_at
+                ) VALUES (1,'route-run-0','strategy-route-nav-adoption-v1','v1',NULL,'2026-12-20T08:00:00Z')
+            """)
         self.pg_conn.commit()
-        self.assertNotEqual(mat_corrupt, ref_corrupt, "Without lock, matrix and reference snapshot versions diverged!")
-        self.assertEqual(mat_corrupt, {"proj-B"})
-        self.assertEqual(ref_corrupt, {"proj-A"})
 
     def test_04_item2_deadlock_reproduction_and_unified_lock_fix_matrix(self) -> None:
         """Card #954 Item 2:
@@ -845,51 +886,9 @@ class TestP1LearningNg2ParityLive(unittest.TestCase):
                 for _, sql, params in plan:
                     _pg_exec_dollar(cur, sql, params)
 
-        def _seed_champion_race_rows() -> None:
-            self._seed_base_learning_fixtures()
-            # Add candidate artifacts ready for promotion + strategy/route tables
-            with self.pg_conn.cursor() as cur:
-                cur.execute("DELETE FROM learning.strategy_atomic_nav_adoptions_v1")
-                cur.execute("DELETE FROM learning.strategy_spec_registry")
-                cur.execute("DELETE FROM learning.strategy_route_calibration_head_v1")
-                cur.execute("DELETE FROM learning.strategy_route_calibration_runs_v1")
-                cur.execute("""
-                    INSERT INTO learning.model_artifact_registry (
-                      artifact_id, model_name, version, candidate_type, state, checksum,
-                      source_run_date, is_monthly, offline_gate_status, offline_gate_decision,
-                      offline_gate_failed_gates, offline_evidence_json, live_gate_status,
-                      live_evidence_json, promotion_decision, approval_state, created_at, updated_at
-                    ) VALUES
-                      ('l4_alpha_ev:v2','l4_alpha_ev','v2','l4_alpha_ev_refresh','offline_passed','1111111111111111111111111111111111111111111111111111111111111111','2026-12-24',0,'passed','PASS','[]','{}','not_started','{}','not_evaluated','not_required','2026-12-24 08:00:00','2026-12-24 08:00:00'),
-                      ('allocator_ev_fusion:v2','allocator_ev_fusion','v2','allocator_ev_fusion_refresh','offline_passed','2222222222222222222222222222222222222222222222222222222222222222','2026-12-24',0,'passed','PASS','[]','{}','not_started','{}','not_evaluated','not_required','2026-12-24 08:00:00','2026-12-24 08:00:00'),
-                      ('opb_arm_prior:v2','opb_arm_prior','v2','opb_arm_prior_refresh','offline_passed','3333333333333333333333333333333333333333333333333333333333333333','2026-12-24',0,'passed','PASS','[]','{}','not_started','{}','not_evaluated','not_required','2026-12-24 08:00:00','2026-12-24 08:00:00'),
-                      ('LightGBM:v2','LightGBM','v2','oof_full_fit_release','offline_passed','4444444444444444444444444444444444444444444444444444444444444444','2026-12-24',1,'passed','PASS','[]','{}','not_started','{}','not_evaluated','not_required','2026-12-24 08:00:00','2026-12-24 08:00:00')
-                """)
-                cur.execute("""
-                    INSERT INTO learning.strategy_spec_registry (
-                      strategy_id, version, name, status, owner, alpha_bucket, family_id, variant_id,
-                      owner_type, promotion_status, supported_regimes_json, thesis, thresholds_json,
-                      risk_notes_json, source_refs_json, created_by, created_at, updated_at
-                    ) VALUES
-                      ('s_inc','v1','Incumbent','active','strategy','mom','fam','v1','strategy','production','["all"]','t','{}','[]','[]','test','2026-12-20 08:00:00','2026-12-20 08:00:00'),
-                      ('s_cand','v2','Candidate','candidate','strategy','mom','fam','v2','strategy','candidate','["all"]','t','{}','[]','[]','test','2026-12-24 08:00:00','2026-12-24 08:00:00')
-                """)
-                cur.execute("""
-                    INSERT INTO learning.strategy_route_calibration_runs_v1 (
-                      run_id, artifact_version, as_of_date, status, candidate_route_version,
-                      route_floor, sample_count, date_count, gate_json
-                    ) VALUES ('route-run-0','strategy-route-nav-adoption-v1','2026-12-20','promoted','v1',NULL,10,10,'{}')
-                """)
-                cur.execute("""
-                    INSERT INTO learning.strategy_route_calibration_head_v1 (
-                      singleton_id, run_id, artifact_version, candidate_route_version, route_floor, promoted_at
-                    ) VALUES (1,'route-run-0','strategy-route-nav-adoption-v1','v1',NULL,'2026-12-20T08:00:00Z')
-                """)
-            self.pg_conn.commit()
-
         # ── PART A: Reproduce REAL `DeadlockDetected` under old `FOR SHARE`-only protocol ──
         def _reproduce_deadlock(name: str, tx1_fn: Callable[[Any, threading.Barrier], None], tx2_fn: Callable[[Any, threading.Barrier], None]) -> None:
-            _seed_champion_race_rows()
+            self._seed_champion_race_rows()
             barrier = threading.Barrier(2, timeout=5.0)
             caught: list[BaseException] = []
 
@@ -1085,7 +1084,7 @@ class TestP1LearningNg2ParityLive(unittest.TestCase):
 
         for a_name, b_name in caller_pairs:
             for first_name, second_name in ((a_name, b_name), (b_name, a_name)):
-                _seed_champion_race_rows()
+                self._seed_champion_race_rows()
                 first_fn = _make_caller(first_name)
                 second_fn = _make_caller(second_name)
                 errors: list[BaseException] = []
@@ -1121,7 +1120,7 @@ class TestP1LearningNg2ParityLive(unittest.TestCase):
                 )
 
         # Also test active8_nav_adoption population guard (FOR SHARE) + concurrent manifest insert
-        _seed_champion_race_rows()
+        self._seed_champion_race_rows()
         pop_guard_sql = CATALOG_BY_KEY["learning:read:f5281522faf3aa18"].pg_sql
         with psycopg.connect(self.dsn) as c1, psycopg.connect(self.dsn) as c2:
             # Conn 1 checks count (=2), then Conn 2 inserts a 3rd manifest before Conn 1 runs population guard
@@ -1140,6 +1139,92 @@ class TestP1LearningNg2ParityLive(unittest.TestCase):
                     _pg_exec_dollar(cur, pop_guard_sql, ["2026-12-24", 2])
                 self.assertIn("active8_nav_population_changed", str(exc_ctx.exception))
             c1.rollback()
+
+    def test_06_every_row_lock_constant_locks_exactly_the_declared_rows(self) -> None:
+        """Execute every production `*_FOR_SHARE_*` / `*_ROW_LOCK_*` constant and ask a second connection
+        (`SKIP LOCKED`) which rows are really held, and in which mode."""
+        import psycopg  # type: ignore[import-not-found]
+
+        self._seed_champion_race_rows()
+        with self.pg_conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO learning.model_champion_history (event_id, model_name, version, artifact_id, effective_at, retired_at, source, evidence_grade, evidence_json)
+                VALUES ('opb-nav:evt-0','opb_arm_prior','v0','opb_arm_prior:v0','2026-12-01 08:00:00','2026-12-20 08:00:00','model_champion_history','exact','{}')
+            """)
+            cur.execute("""
+                INSERT INTO learning.model_artifact_registry (
+                  artifact_id, model_name, version, candidate_type, state, checksum, source_run_date, is_monthly, offline_gate_status,
+                  offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, live_gate_status, live_evidence_json,
+                  promotion_decision, approval_state, created_at, updated_at)
+                SELECT 'opb_arm_prior:v0', model_name, 'v0', candidate_type, 'archived', checksum, source_run_date, is_monthly, offline_gate_status,
+                       offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, live_gate_status, live_evidence_json,
+                       promotion_decision, approval_state, created_at, updated_at
+                  FROM learning.model_artifact_registry WHERE artifact_id = 'opb_arm_prior:v1'
+            """)
+            cur.execute("UPDATE learning.strategy_spec_registry SET status = 'retired' WHERE strategy_id = 's_inc'")
+        self.pg_conn.commit()
+
+        locks = cat.load_ng2_lock_sql()
+        ptr, champ = ("active8_ensemble_pointer_v1", "singleton_id"), ("model_champion_pointers", "model_name")
+        reg, hist = ("model_artifact_registry", "artifact_id"), ("model_champion_history", "event_id")
+        day, run = "2026-12-24", "run-grid-1"
+        opb3 = {"allocator_ev_fusion", "l4_alpha_ev", "opb_arm_prior"}
+        cases: list[tuple[str, str, tuple[str, str], list[Any], set[Any]]] = [
+            ("active8_nav_adoption", "active8_share", ptr, [], {1}),
+            ("active8_nav_adoption", "review_record_share", ("paired_nav_review_records_v1", "record_id"), ["rec-1"], {"rec-1"}),
+            ("active8_nav_adoption", "manifests_share", ("paired_nav_frozen_manifests_v1", "snapshot_id"), ["2026-12-23"], {"snap-1"}),
+            ("active8_nav_adoption", "closures_share", ("paired_nav_lifecycle_closures_v1", "pair_id"), [], {"pair-closed-1"}),
+            ("model_artifact_registry", "row_lock_active8_pointer", ptr, [], {1}),
+            ("model_artifact_registry", "row_lock_registry", reg, ["opb_arm_prior", "opb_arm_prior:v2"], {"opb_arm_prior:v1", "opb_arm_prior:v2"}),
+            ("model_artifact_registry", "row_lock_history", hist, ["opb_arm_prior"], {"opb-nav:evt-1"}),
+            ("expected_return_serving", "active8_share", ptr, [], {1}),
+            ("expected_return_serving", "pointers_share", champ, ["allocator_ev_fusion"], {"allocator_ev_fusion", "l4_alpha_ev"}),
+            ("opb_nav_publication", "active8_share", ptr, [], {1}),
+            ("opb_nav_publication", "pointers_share", champ, [], opb3),
+            ("opb_nav_publication", "row_lock_registry", reg, ["opb_arm_prior", "opb_arm_prior:v2"], {"opb_arm_prior:v1", "opb_arm_prior:v2"}),
+            ("opb_nav_publication", "row_lock_history", hist, ["opb_arm_prior"], {"opb-nav:evt-1"}),
+            ("opb_nav_retirement", "active8_share", ptr, [], {1}),
+            ("opb_nav_retirement", "pointers_share", champ, [], opb3),
+            ("opb_nav_retirement", "row_lock_registry", reg, ["opb_arm_prior:v1"], {"opb_arm_prior:v1"}),
+            ("opb_nav_retirement", "row_lock_history", hist, ["opb_arm_prior"], {"opb-nav:evt-1"}),
+            ("strategy_atomic_nav_adoption", "active8_share", ptr, [], {1}),
+            ("strategy_atomic_nav_adoption", "pointers_share", champ, [], {"l4_alpha_ev"}),
+            ("strategy_atomic_nav_adoption", "row_lock_registry", ("strategy_spec_registry", "strategy_id"), [], {"s_cand"}),
+            ("strategy_route_nav_adoption", "active8_share", ptr, [], {1}),
+            ("strategy_route_nav_adoption", "pointers_share", champ, [], {"l4_alpha_ev"}),
+            ("strategy_route_nav_adoption", "row_lock_head", ("strategy_route_calibration_head_v1", "singleton_id"), [], {1}),
+            ("strategy_learning_v5_projection", "row_lock_header", ("strategy_label_matrix_runs_v4", "producer_run_id"), [run, day], {run}),
+            ("strategy_learning_v5_projection", "row_lock_matrix_cells", ("strategy_label_matrix_v4", "symbol"), [day, run, "strat_a", "v1"], {"2317", "2330"}),
+            ("strategy_learning_v5_projection", "row_lock_references", ("selection_reference_snapshots_v1", "symbol"), [day, run], {"2317", "2330"}),
+        ]
+        declared = {
+            (caller, name)
+            for caller, values in locks.items()
+            for name, value in values.items()
+            if isinstance(value, str) and re.search(r"\bFOR (?:SHARE|UPDATE)\b", value)
+            and caller != "paired_nav_promotion_ssot"
+        }
+        self.assertEqual({(c, n) for c, n, *_ in cases}, declared, "every row-lock constant needs a case here")
+
+        with psycopg.connect(self.dsn) as c1, psycopg.connect(self.dsn) as c2:
+            def _free(table: str, pk: str, mode: str) -> set[Any]:
+                with c2.cursor() as cur:
+                    cur.execute(f"SELECT {pk} FROM learning.{table} FOR {mode} SKIP LOCKED")
+                    rows = {r[0] for r in cur.fetchall()}
+                c2.rollback()
+                return rows
+
+            for caller, name, (table, pk), params, expected in cases:
+                with self.subTest(caller=caller, name=name):
+                    everything = _free(table, pk, "UPDATE")
+                    with c1.cursor() as cur:
+                        _pg_exec_dollar(cur, locks[caller][name], params)
+                        returned = cur.rowcount
+                    self.assertEqual(returned, len(expected))
+                    self.assertEqual(everything - _free(table, pk, "UPDATE"), expected)
+                    exclusive = name.startswith("row_lock_")
+                    self.assertEqual(everything - _free(table, pk, "SHARE"), expected if exclusive else set())
+                    c1.rollback()
 
     def test_05_spec_rule_7_parity_sha_lockfile(self) -> None:
         pairs = cat.build_ng2_sha_lock_entries(REPO_ROOT)

@@ -288,6 +288,53 @@ class TestP1LearningNg2CoverageOffline(unittest.TestCase):
         ts_bundle = [s["step"] for s in ssot["plans"]["active8_bundle_promotion"] if not s["step"].startswith("for_share_")]
         self.assertEqual(py_bundle, ts_bundle)
 
+        # Each caller file's owner keys equal the advisory owner keys of its SSOT plan
+        for plan_name, keys in {
+            "expected_return_l4": locks["expected_return_serving"]["owner_keys_l4"],
+            "expected_return_fusion": locks["expected_return_serving"]["owner_keys_fusion"],
+            "opb_nav_publication": locks["opb_nav_publication"]["owner_keys"],
+            "opb_nav_retirement": locks["opb_nav_retirement"]["owner_keys"],
+            "strategy_atomic_nav_adoption": locks["strategy_atomic_nav_adoption"]["owner_keys"],
+            "strategy_route_nav_adoption": locks["strategy_route_nav_adoption"]["owner_keys"],
+        }.items():
+            plan_keys = [s["params"][0] for s in ssot["plans"][plan_name] if s["step"].startswith("advisory_model_champion_pointer:")]
+            self.assertEqual(plan_keys, keys, plan_name)
+            share = next(s for s in ssot["plans"][plan_name] if s["step"] == "for_share_champion_pointers")
+            self.assertEqual(share["params"], keys, plan_name)
+
+    def test_lock_ledger_covers_every_write_of_the_promotion_transactions(self) -> None:
+        inv_doc = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8"))
+        promotion_functions = {
+            "worker/src/lib/expectedReturnServingRegistry.ts": 7,
+            "worker/src/lib/opbNavPublication.ts": 5,
+            "worker/src/lib/opbNavRetirement.ts": 4,
+            "worker/src/lib/strategyAtomicNavAdoption.ts": 3,
+            "worker/src/lib/strategyRouteNavAdoption.ts": 2,
+            "ml-controller/services/model_artifact_registry.py": 13,
+        }
+        for rel, count in promotion_functions.items():
+            writes = [
+                s for s in inv_doc["statements"]
+                if s["file"] == rel and s["direction"] == "write" and s["function"] != "upsert_artifact_record"
+            ]
+            self.assertGreaterEqual(len(writes), count, rel)
+            for s in writes:
+                self.assertEqual(
+                    s["lock"],
+                    "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+                    f"{rel} {s['statement_key']} {s['tables']}",
+                )
+
+    def test_two_rules_with_different_locks_for_one_statement_fail(self) -> None:
+        import inventory_all_sql as inv
+
+        rules = json.loads((CLOUDSQL_DIR / "sql_write_locks.json").read_text(encoding="utf-8"))["rules"]
+        rel = "worker/src/lib/strategyLearning.ts"
+        sql = "UPDATE strategy_label_matrix_v4 SET production_owner=?, challenger_affinity=0"
+        self.assertEqual(inv._conflicting_write_locks(rel, sql, rules), [])
+        old = {"file": rel, "sql_contains": "UPDATE strategy_label_matrix_v4 SET production_owner=?", "lock": "single_row"}
+        self.assertEqual(len(inv._conflicting_write_locks(rel, sql, [old, *rules])), 2)
+
     def test_spec_rule_7_sha_lockfile_matches_catalog(self) -> None:
         pairs = cat.build_ng2_sha_lock_entries(REPO_ROOT)
         errs = verify_parity_sha_lockfile(LOCKFILE_PATH, pairs)

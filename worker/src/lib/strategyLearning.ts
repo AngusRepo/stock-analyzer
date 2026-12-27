@@ -6179,7 +6179,8 @@ export async function runStrategyLearningClosure(
 //
 // Merge note with PR #930 (`954-b2`): PR #930 defines `STRATEGY_V5_REBUILD_PROJECT_MATRIX_CELLS_PG_SQL` and
 // `STRATEGY_V5_REBUILD_UPDATE_REFERENCE_CHALLENGER_PG_SQL`; the constants below use distinct `954-ng-2` names
-// for zero merge conflict and govern the exact same two `loadDecisionGrid` UPDATE statements.
+// for zero merge conflict and govern the exact same two `loadDecisionGrid` UPDATE statements. The PG text is
+// byte-for-byte identical to PR #930 so the D1 -> PG registry never sees two PG versions of one D1 statement.
 
 export const STRATEGY_LEARNING_V5_PROJECTION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
@@ -6224,15 +6225,12 @@ UPDATE learning.strategy_label_matrix_v4
          ELSE 0.0::double precision
        END,
        challenger_affinity_version = $3
- WHERE signal_date = $4
-   AND producer_run_id = $5
-   AND strategy_id = $6
-   AND strategy_version = $7
+ WHERE signal_date = $4 AND producer_run_id = $5
+   AND strategy_id = $6 AND strategy_version = $7
 `.trim()
 
 export const STRATEGY_LEARNING_V5_PROJECTION_UPDATE_REFERENCES_PG_SQL = `
 UPDATE learning.selection_reference_snapshots_v1
    SET strategy_challenger_affinity_version = $1
- WHERE signal_date = $2
-   AND producer_run_id = $3
+ WHERE signal_date = $2 AND producer_run_id = $3
 `.trim()

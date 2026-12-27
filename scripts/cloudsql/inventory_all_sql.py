@@ -1104,6 +1104,20 @@ def _load_write_lock_rules(lock_path: Path = WRITE_LOCKS_PATH) -> list[dict[str,
     return [r for r in rules if isinstance(r, dict)]
 
 
+def _conflicting_write_locks(
+    rel_path: str,
+    norm_sql: str,
+    lock_rules: list[dict[str, str]],
+) -> list[str]:
+    """Distinct locks of all rules matching one statement; >1 means first-match-wins would hide a rule."""
+    locks = {
+        str(rule.get("lock") or "").strip()
+        for rule in lock_rules
+        if rule.get("file") == rel_path and rule.get("sql_contains", "") in norm_sql
+    }
+    return sorted(locks) if len(locks) > 1 else []
+
+
 def _resolve_write_lock(
     rel_path: str,
     direction: str,
@@ -1406,6 +1420,7 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
     allowlisted_non_domain_count = 0
     zero_row_ratchet_failures: list[str] = []
     missing_lock_failures: list[str] = []
+    lock_rule_conflicts: list[str] = []
 
     for sr in SCAN_ROOTS:
         root_dir = repo_root / sr
@@ -1471,6 +1486,10 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
                     continue
                 seen_keys.add(stmt_key)
                 file_emitted_count += 1
+
+                conflicting = _conflicting_write_locks(rel, norm_sql, lock_rules)
+                if conflicting:
+                    lock_rule_conflicts.append(f"{stmt_key} ({rel}::{fn_name}): {conflicting}")
 
                 if pg_native_status == "migrated_verified" and requires_lock and not lock_val:
                     missing_lock_failures.append(f"{stmt_key} ({rel}::{fn_name})")
@@ -1553,6 +1572,7 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
             "allowlisted_non_domain_count": allowlisted_non_domain_count,
             "zero_row_ratchet_failures": zero_row_ratchet_failures,
             "migrated_missing_lock_failures": missing_lock_failures,
+            "write_lock_rule_conflicts": lock_rule_conflicts,
             "by_domain": by_domain,
             "top_untranslatable_reasons": dict(reason_counts.most_common(25)),
         },
@@ -1649,6 +1669,11 @@ def check_inventory_ratchet(repo_root: Path, committed_path: Path) -> dict[str, 
         errors.append(
             f"migrated_missing_lock_failures({len(live['summary']['migrated_missing_lock_failures'])}): "
             f"{live['summary']['migrated_missing_lock_failures'][:10]}"
+        )
+    if live["summary"]["write_lock_rule_conflicts"]:
+        errors.append(
+            f"write_lock_rule_conflicts({len(live['summary']['write_lock_rule_conflicts'])}): "
+            f"{live['summary']['write_lock_rule_conflicts']}"
         )
     if not committed_path.is_file():
         errors.append(f"committed_inventory_missing:{committed_path}")

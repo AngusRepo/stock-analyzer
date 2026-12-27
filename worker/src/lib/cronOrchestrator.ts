@@ -13,6 +13,7 @@ import { isTwIntradayTradingMinute } from './twMarketSession'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { settlePaperT2 } from './paperSettlementTasks'
 import { runIntradayRescore } from './paperRescoreTasks'
+import { maybeKeepWarmExecutionGateway } from './executionGatewayKeepWarm'
 export { settlePaperT2 } from './paperSettlementTasks'
 
 function twNow() {
@@ -130,6 +131,13 @@ export async function runPreMarketWarmup(env: Bindings, phase: 'all' | 'setup' |
     }
   }
 
+  if (phase !== 'setup') {
+    const gatewayWarm = await maybeKeepWarmExecutionGateway(env, { phase: 'premarket', force: true }).catch(() => null)
+    if (gatewayWarm && gatewayWarm.status !== 'skipped') {
+      results.push(`Gateway:${gatewayWarm.status === 'ok' ? 'ok' : `degraded(${gatewayWarm.reason})`}`)
+    }
+  }
+
   const summary = results.join(', ') || 'no warm targets'
   const hasDrift = results.some((item) => item.includes(':fail(') || item.includes(':error(') || item.includes('=missing'))
   return hasDrift ? `ERROR: control-plane drift ${summary}` : summary
@@ -162,6 +170,7 @@ async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twToda
     const before = beforeRow?.cnt ?? 0
 
     const intradayLock = await env.KV.get('cron:intraday-lock')
+    ctx.waitUntil(maybeKeepWarmExecutionGateway(env, { phase: 'intraday' }).catch(() => {}))
     if (intradayLock) {
       await logCronResult(env.KV, 'intraday-check', {
         status: 'running',

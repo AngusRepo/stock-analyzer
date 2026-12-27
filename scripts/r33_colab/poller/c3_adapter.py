@@ -41,8 +41,10 @@ from .keychain import (
     DEFAULT_BUCKET_NAME_ACCOUNT,
     DEFAULT_KEYCHAIN_SERVICE,
     PrivateFileIsolationError,
+    load_poller_secrets_config,
     open_verified_private_file_fd,
     read_verified_private_json,
+    resolve_public_api_quota_project,
     validate_executable_isolation,
     validate_runtime_user_isolation,
     validate_shared_boot_ledger_permissions,
@@ -90,6 +92,10 @@ def get_runner_lock_filename() -> str:
     except Exception:
         pass
     return DEFAULT_RUNNER_LOCK_FILENAME
+
+
+class SessionStopUnverifiedError(RuntimeError):
+    """Raised by ``stop_session`` when a Public API VM is not confirmed gone (may still burn CU)."""
 
 
 class RunnerLockProbeError(RuntimeError):
@@ -839,6 +845,8 @@ class C3AdapterConfig:
                     errors.append(f"invalid_public_api_max_runtime_s:{self.public_api_max_runtime_s}")
             except (TypeError, ValueError):
                 errors.append(f"invalid_public_api_max_runtime_s:{self.public_api_max_runtime_s}")
+        if str(self.boot_backend or "").strip().lower() == "public_api":
+            errors.extend(self._public_api_preflight_errors())
         if self.boot_attempts_ledger is not None:
             errors.extend(
                 validate_shared_boot_ledger_permissions(
@@ -864,6 +872,28 @@ class C3AdapterConfig:
                 errors.append("producer_source_sha_missing")
         if resolve_colab_bin(self.colab_bin, home_dir=home_dir, which_fn=which_fn) is None:
             errors.append("colab_bin_not_found")
+        return errors
+
+
+    def _public_api_preflight_errors(self) -> list[str]:
+        """Fail closed BEFORE TOTP on settings that would split the ledger or fail in the worker."""
+        errors: list[str] = []
+        if self.boot_attempts_ledger is None:
+            errors.append("public_api_boot_attempts_ledger_required")
+        runner_mod = importlib.import_module("scripts.r33_colab.runner.runner")
+        hard_cap = float(runner_mod.HARD_PUBLIC_API_SESSION_CU_CAP)
+        cap = (
+            float(self.public_api_session_cu_cap)
+            if self.public_api_session_cu_cap is not None
+            else float(runner_mod.DEFAULT_PUBLIC_API_SESSION_CU_CAP)
+        )
+        if not 0.0 < cap <= hard_cap:
+            errors.append(f"invalid_public_api_session_cu_cap:{cap}:hard_cap={hard_cap}")
+        # The runner stops the VM at the CU cap; a runtime budget it cannot pay for is a config error.
+        runtime_h = float(self.public_api_max_runtime_s or runner_mod.DEFAULT_PUBLIC_API_MAX_RUNTIME_S) / 3600.0
+        min_cu = runtime_h * float(runner_mod.L4_CU_PER_HOUR)  # L4 is the cheapest allowed GPU
+        if cap < min_cu:
+            errors.append(f"public_api_session_cu_cap_below_runtime:cap={cap}:min_cu={round(min_cu, 2)}")
         return errors
 
 
@@ -1974,7 +2004,11 @@ class DetachedC3RunnerAdapter:
         session_id: str,
         request: ExternalRequest,
     ) -> None:
-        """Stop detached worker (if genuinely alive or stale-heartbeat) and remote Colab session (S6)."""
+        """Stop detached worker (if genuinely alive or stale-heartbeat) and remote Colab session (S6).
+
+        Public API VMs must be verified gone; otherwise raises ``SessionStopUnverifiedError`` after
+        recording ``abandoned_stop_unverified`` (never reports a possibly-billing VM as stopped).
+        """
         status_path = self._status_path(request.run_key, session_id)
         data = self._read_status_file(status_path)
         if data is not None:
@@ -1992,8 +2026,10 @@ class DetachedC3RunnerAdapter:
         target_session = session_id
         active_backend = normalize_boot_backend(self._config.boot_backend)
         active_runtime_id = ""
-        if isinstance(c3_state, dict) and isinstance(c3_state.get("active_session"), Mapping):
-            active_sess = c3_state["active_session"]
+        active_sess: Any = None
+        if isinstance(c3_state, dict):
+            active_sess = c3_state.get("active_session") or c3_state.get("pending_session")
+        if isinstance(active_sess, Mapping):
             active_name = str(active_sess.get("session_name") or "").strip()
             if active_name:
                 target_session = active_name
@@ -2006,13 +2042,11 @@ class DetachedC3RunnerAdapter:
                 active_sess.get("runtime_id") or active_sess.get("endpoint") or ""
             ).strip()
 
+        stop_error: str | None = None
         if active_backend == "public_api" and active_runtime_id:
-            try:
-                pub_mod = importlib.import_module("scripts.r33_colab.runner.public_api")
-                client = pub_mod.ColabPublicApiClient()
-                client.delete_runtime(active_runtime_id)
-            except Exception:
-                pass
+            stop_error = self._delete_public_api_runtime_verified(
+                active_runtime_id, card_id=str(request.run_key)
+            )
         elif active_backend != "public_api":
             colab_bin = self._resolved_colab_bin()
             try:
@@ -2023,14 +2057,61 @@ class DetachedC3RunnerAdapter:
         if data is not None:
             stopped_status = dict(data)
             stopped_status["status"] = "failed"
-            stopped_status["c3_status"] = "abandoned_stopped"
-            stopped_status["detail"] = "session_stopped_due_to_external_abandon"
+            stopped_status["c3_status"] = (
+                "abandoned_stopped" if stop_error is None else "abandoned_stop_unverified"
+            )
+            stopped_status["detail"] = (
+                "session_stopped_due_to_external_abandon"
+                if stop_error is None
+                else f"vm_not_confirmed_deleted:{stop_error}"
+            )
             stopped_status["updated_at"] = _utc_now_iso(self._now_fn)
             try:
                 atomic_write_json_0600(status_path, stopped_status)
             except OSError:
                 pass
         cleanup_run_stage_inputs(self._config.runs_root, request.run_key)
+        if stop_error is not None:
+            raise SessionStopUnverifiedError(f"vm_not_confirmed_deleted:{stop_error}")
+
+    def _delete_public_api_runtime_verified(self, runtime_id: str, *, card_id: str) -> str | None:
+        """DELETE + verify gone (GET 404 and absent from list). Returns None, or a redacted error."""
+        quota_project = ""
+        try:
+            pub_mod = importlib.import_module("scripts.r33_colab.runner.public_api")
+            ledger_mod = importlib.import_module("scripts.r33_colab.runner.boot_ledger")
+            secrets_path = self._config.secrets_config_path
+            secrets_cfg = load_poller_secrets_config(secrets_path) if secrets_path is not None else None
+            # Never fall back to `gcloud` here: its default path is writable by the main account.
+            quota_project = resolve_public_api_quota_project(secrets_cfg) or ""
+            if not quota_project:
+                return "public_api_quota_project_missing"
+            client = pub_mod.ColabPublicApiClient(quota_project=quota_project)
+            result = client.delete_runtime_verified(runtime_id)
+            if result.get("verified") is not True:
+                return redact_sensitive_text(
+                    str(result.get("last_error") or "delete_not_verified"),
+                    extra_secrets=(quota_project,),
+                    bucket_names=self._bucket_names,
+                )
+        except Exception as exc:
+            return redact_sensitive_text(
+                f"{type(exc).__name__}:{exc}",
+                extra_secrets=(quota_project,) if quota_project else (),
+                bucket_names=self._bucket_names,
+            )
+        try:
+            ledger_mod.record_machine_stopped(
+                ledger_mod.resolve_boot_attempts_ledger_path(self._config.boot_attempts_ledger),
+                attempt_id="poller-stop",
+                runtime_id=runtime_id,
+                card_id=card_id,
+                accelerator=normalize_gpu_type(self._config.gpu_type),
+                transport="public_api",
+            )
+        except Exception as exc:
+            return f"vm_deleted_but_boot_ledger_not_updated:{type(exc).__name__}"
+        return None
 
 
 class ColabCliCuBalanceProvider:

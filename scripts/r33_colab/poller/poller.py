@@ -1676,6 +1676,7 @@ class ColabPoller:
         request: ExternalRequest | None = None,
     ) -> None:
         """Stop active session if running (S6), mark abandoned, and move confirmation card to Done."""
+        stop_warning = ""
         if record.status == "running" and record.active_session_id:
             req_obj = request or ExternalRequest(
                 cohort_id=record.cohort_id,
@@ -1694,6 +1695,10 @@ class ColabPoller:
                     record.run_key,
                     self._redact(f"{type(exc).__name__}:{exc}"),
                 )
+                stop_warning = (
+                    f"\n⚠️ 機器沒有確認關掉，可能還在扣 CU，請到 Colab 手動關機"
+                    f"（run_key=`{record.run_key}`，{type(exc).__name__}:{exc}）。"
+                )
             if record.active_grant_id:
                 self._auth_store.mark_session_stopped(record.active_grant_id)
 
@@ -1702,7 +1707,7 @@ class ColabPoller:
         report.cards_abandoned_closed.append(record.run_key)
         msg = (
             f"[R33 Colab] 請求已由外部終止或放棄（run_key=`{record.run_key}` / "
-            f"reason=`{close_reason}`），確認卡將移至 Done。"
+            f"reason=`{close_reason}`），確認卡將移至 Done。{stop_warning}"
         )
         self._safe_post_card_comment(record.issue_number, msg)
         self._safe_mark_issue_done(

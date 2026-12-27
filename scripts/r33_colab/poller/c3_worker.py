@@ -759,6 +759,12 @@ def execute_job_spec(
             )
             terminal_status = "interrupted"
             c3_status_val = "unconfirmed_vm"
+        elif "reconnect_public_api_transient_error" in safe_msg and mode == "reconnect":
+            # Network/API outage while reattaching: the VM is still running and `active_session` is kept.
+            # Stay `running` so the next poll reattaches (bounded by max_reconnect_attempts).
+            logger.warning("Detached C3 worker will reattach later (%s): %s", type(exc).__name__, safe_msg)
+            terminal_status = "running"
+            c3_status_val = "reconnect_transient_error"
         elif "reconnect_no_active_session_recorded" in safe_msg:
             logger.error("Detached C3 worker failed (%s): %s", type(exc).__name__, safe_msg)
             terminal_status = "interrupted"

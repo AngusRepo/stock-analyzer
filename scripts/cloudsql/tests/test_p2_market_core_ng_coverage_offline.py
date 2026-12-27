@@ -240,7 +240,7 @@ class TestP2MarketCoreBatchNgCoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(len(self.inventory_ng_keys), 178)
         self.assertEqual(len(cat_keys), 167)
         self.assertEqual(len(exempt_keys), 11)
-        self.assertEqual(len(self.catalog), 186)
+        self.assertEqual(len(self.catalog), 254)
 
     def test_02_100_percent_live_parity_coverage_declared_and_invoked(self) -> None:
         cat_ids = set(self.catalog.keys())

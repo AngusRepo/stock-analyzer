@@ -178,8 +178,8 @@
       }
     },
     "top_untranslatable_reasons": {
-      "dynamic_sql_template": 733,
-      "sqlite_system_meta": 65,
+      "dynamic_sql_template": 732,
+      "sqlite_system_meta": 66,
       "table_valued_function_manual_rewrite:json_each": 31,
       "function_not_whitelisted": 23,
       "multi_domain_shared_sql": 17,
@@ -74438,18 +74438,20 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "system_meta:read:942c79810464bfc9",
+      "statement_key": "system_meta:read:aaafc434cbc98ce6",
       "file": "ml-controller/services/native_paper_bootstrap.py",
       "function": "capture_native_bootstrap.collect",
       "runtime": "controller",
       "domain": "system_meta",
       "domains": [],
       "direction": "read",
-      "verb": "PRAGMA",
-      "tables": [],
-      "dynamic": true,
+      "verb": "SELECT",
+      "tables": [
+        "pragma_table_info"
+      ],
+      "dynamic": false,
       "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
+      "untranslatable_reason": "sqlite_system_meta",
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,

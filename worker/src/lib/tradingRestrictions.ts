@@ -1288,6 +1288,9 @@ export function buildConsecutiveAttentionBySymbolsSql(
   symbolCount: number,
   market: AttentionMarketFilter,
 ): string {
+  if (!Number.isSafeInteger(symbolCount) || symbolCount < 1) {
+    throw new RangeError(`invalid_consecutive_attention_symbol_count:${symbolCount}`)
+  }
   const placeholders = Array.from({ length: symbolCount }, () => '?').join(', ')
   const sourceClause = market === 'OTC'
     ? `AND source = 'official.tpex_notice'`

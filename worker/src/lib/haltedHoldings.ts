@@ -1785,3 +1785,176 @@ export async function resolvePriorSessionHaltedValuationFallback(
   })
   return resolved.halted
 }
+
+// ── Card #955 Closure Item A (P2 market+core + uncovered paper stmts in haltedHoldings.ts):
+//    PG-native SQL constants & builders (purely additive; D1 runtime untouched) ──
+
+/**
+ * PG-native equivalent of `buildActiveHaltLookupSql` on `market.canonical_trading_restrictions`.
+ * Tie-breaker `source ASC` matches SQLite PRIMARY KEY `(symbol, restriction_type, source, source_date)`
+ * scan order when both `official.twse_halt` and `official.tpex_halt` exist for the same `(symbol, source_date)`.
+ */
+export function buildActiveHaltLookupPgSql(
+  symbolCount: number,
+  options: { includeInactive?: boolean } = {},
+): string {
+  if (!Number.isSafeInteger(symbolCount) || symbolCount < 1 || symbolCount > HALT_QUERY_CHUNK_SIZE) {
+    throw new RangeError(`invalid_halt_lookup_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 1}`).join(', ')
+  const startParam = `$${symbolCount + 1}`
+  const endParam = `$${symbolCount + 2}`
+  const activeClause = options.includeInactive ? '' : '\n       AND active = 1'
+  return `
+    SELECT symbol, restriction_type, market_segment, start_date, end_date, source, source_date
+      FROM market.canonical_trading_restrictions
+     WHERE symbol IN (${placeholders})
+       AND restriction_type = 'halted'
+       AND source IN ('official.twse_halt', 'official.tpex_halt')${activeClause}
+       AND start_date IS NOT NULL
+       AND start_date <= ${startParam}
+       AND (end_date IS NULL OR end_date >= ${endParam})
+     ORDER BY symbol ASC, source_date DESC, source ASC
+  `
+}
+
+export const HALTED_HOLDINGS_SESSION_STOCK_PRICE_PG_SQL = `
+  SELECT close, volume
+    FROM market.stock_prices
+   WHERE stock_id = $1
+     AND date = $2
+   ORDER BY id ASC
+   LIMIT 1
+`
+
+export const HALTED_HOLDINGS_SESSION_CANONICAL_PRICE_PG_SQL = `
+  SELECT close, volume
+    FROM market.canonical_market_daily
+   WHERE stock_id = $1
+     AND date = $2
+     AND ((close IS NOT NULL AND close > 0) OR (volume IS NOT NULL AND volume > 0))
+   ORDER BY source ASC
+   LIMIT 1
+`
+
+export const HALTED_HOLDINGS_ANY_SESSION_CLOSE_PG_SQL = `
+  SELECT 1 AS present
+    FROM market.stock_prices
+   WHERE date = $1
+     AND close IS NOT NULL
+     AND close > 0
+     AND volume IS NOT NULL
+     AND volume > 0
+   ORDER BY stock_id ASC
+   LIMIT 1
+`
+
+/**
+ * PG-native equivalent of `hasMarketSessionCloseWritten` `core.stocks` sample query
+ * (`listing_market` + `market` are always present on PG `core.stocks`; `in_current_universe`
+ * was a legacy pre-cutover fallback column absent from prod `worker/domain-schemas/core.sql`).
+ */
+export const HALTED_HOLDINGS_MARKET_CLOSE_SAMPLE_CORE_PG_SQL = `
+  SELECT id
+    FROM core.stocks
+   WHERE UPPER(COALESCE(listing_market, market, '')) IN ($1, $2)
+   ORDER BY id ASC
+   LIMIT 60
+`
+
+export const HALTED_HOLDINGS_MARKET_CLOSE_SAMPLE_CORE_LEGACY_MARKET_PG_SQL = `
+  SELECT id
+    FROM core.stocks
+   WHERE UPPER(COALESCE(market, '')) IN ($1, $2)
+   ORDER BY id ASC
+   LIMIT 60
+`
+
+export function buildHaltedHoldingsMarketCloseCountPgSql(stockIdCount: number): string {
+  if (!Number.isSafeInteger(stockIdCount) || stockIdCount < 1 || stockIdCount > MARKET_CLOSE_SAMPLE_LIMIT) {
+    throw new RangeError(`invalid_market_close_sample_count:${stockIdCount}`)
+  }
+  const placeholders = Array.from({ length: stockIdCount }, (_, idx) => `$${idx + 2}`).join(', ')
+  return `
+    SELECT COUNT(*) AS cnt
+      FROM market.stock_prices
+     WHERE date = $1
+       AND stock_id IN (${placeholders})
+       AND close IS NOT NULL
+       AND close > 0
+       AND volume IS NOT NULL
+       AND volume > 0
+  `
+}
+
+export const HALTED_HOLDINGS_PRIOR_LAST_CLOSE_PG_SQL = `
+  SELECT date, close, volume
+    FROM market.stock_prices
+   WHERE stock_id = $1
+     AND date < $2
+     AND close IS NOT NULL
+     AND close > 0
+     AND volume IS NOT NULL
+     AND volume > 0
+   ORDER BY date DESC, id DESC
+   LIMIT 1
+`
+
+export function buildHaltedHoldingsShareConversionsPgSql(symbolCount: number): string {
+  if (!Number.isSafeInteger(symbolCount) || symbolCount < 1) {
+    throw new RangeError(`invalid_share_conversion_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 2}`).join(', ')
+  const dateParam = `$${symbolCount + 2}`
+  return `
+    SELECT id, trade_date, symbol, detail_json
+      FROM paper.paper_execution_events
+     WHERE account_id = CAST($1 AS BIGINT)
+       AND event_type = 'corporate_share_conversion'
+       AND symbol IN (${placeholders})
+       AND trade_date <= ${dateParam}
+     ORDER BY trade_date ASC, id ASC
+  `
+}
+
+export const HALTED_HOLDINGS_OPENING_BASIS_PG_SQL = `
+  SELECT detail_json
+    FROM paper.paper_execution_events
+   WHERE account_id = CAST($1 AS BIGINT)
+     AND trade_date = $2
+     AND event_type = 'corporate_opening_basis'
+   ORDER BY id DESC
+   LIMIT 1
+`
+
+export const HALTED_HOLDINGS_CORPORATE_ENTITLEMENTS_PG_SQL = `
+  SELECT action_id, kind, ex_date
+    FROM paper.paper_corporate_entitlements_v1
+   WHERE account_id = $1
+     AND symbol = $2
+     AND ex_date > $3
+     AND ex_date <= $4
+   ORDER BY ex_date ASC, action_id ASC
+`
+
+export const HALTED_HOLDINGS_SUSPENSION_CONVERSIONS_PG_SQL = `
+  SELECT trade_date, reason
+    FROM paper.paper_execution_events
+   WHERE account_id = CAST($1 AS BIGINT)
+     AND symbol = $2
+     AND event_type = 'corporate_share_conversion'
+     AND trade_date > $3
+     AND trade_date <= $4
+   ORDER BY trade_date ASC, id ASC
+`
+
+export const HALTED_HOLDINGS_NO_ORDER_DEDUP_LOOKUP_PG_SQL = `
+  SELECT id
+    FROM paper.paper_execution_events
+   WHERE account_id = CAST($1 AS BIGINT)
+     AND trade_date = $2
+     AND symbol = $3
+     AND reason = $4
+   ORDER BY id ASC
+   LIMIT 1
+`

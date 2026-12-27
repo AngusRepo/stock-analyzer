@@ -1088,3 +1088,44 @@ def run_verify_pipeline(lookback_days: int = 5, limit: int = 200) -> dict:
         "verification_pages": workset["pages"],
         "verification_workset_truncated": workset["truncated"],
     }
+
+
+# ── Card #955 Closure Item D: Shared `learning.predictions` PG concurrency lock contract ──
+# All writers mutating existing `learning.predictions` rows MUST serialize under the shared
+# table-level advisory lock + ascending `id` row lock in ONE transaction (5s lock_timeout):
+#   Shared writers on `learning.predictions`:
+#     - worker/src/lib/retentionExactRows.ts (PR #927): `buildExactRetentionDeletePg`
+#     - worker/src/lib/retentionPredictionColdStats.ts (PR #937): `predictionColdStatsStatement`
+#     - ml-controller/services/learning_write_outbox.py (PR #946): `_replay_predictions`
+#     - ml-controller/services/recommendation_service.py (PR #952): `prune_predictions_outside_universe`, `write_predictions_to_d1`
+#     - ml-controller/services/verify_service.py (PR #951 + Card #955 Item D): `clear_verification_labels`, `write_verified_predictions`
+#   Disjoint writer (proven in 2-conn PG16 test):
+#     - worker/src/routes/other.ts (PR #929): `OTHER_ML_INSERT_MANUAL_PREDICTION_PG_SQL` is an
+#       append-only INSERT with surrogate `id`, `model_name='Ensemble'`, `prediction_date=NULL`,
+#       and cannot collide with `prediction_date`-scoped or existing-`id`-scoped writers.
+#
+# Lock sequence for `clear_verification_labels` / `write_verified_predictions` (in ONE PG transaction):
+#   1. `VERIFY_PREDICTIONS_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)
+#   2. `VERIFY_PREDICTIONS_ADVISORY_LOCK_PG_SQL` with params `('learning', 'predictions')`
+#   3. `build_verify_predictions_row_lock_pg_sql(len(ids))` (`SELECT id ... ORDER BY id ASC FOR UPDATE`)
+#   4. Execute `VERIFY_CLEAR_VERIFICATION_LABELS_PG_SQL` / `UPDATE_VERIFY_PG_SQL`
+
+VERIFY_PREDICTIONS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+VERIFY_PREDICTIONS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
+)
+
+
+def build_verify_predictions_row_lock_pg_sql(id_count: int) -> str:
+    """Standalone ascending `id` FOR UPDATE row lock for `learning.predictions` verification batches."""
+    if not isinstance(id_count, int) or isinstance(id_count, bool) or id_count < 1:
+        raise ValueError(f"verify_predictions_invalid_id_count:{id_count}")
+    placeholders = ", ".join(f"${i}" for i in range(1, id_count + 1))
+    return (
+        "SELECT id\n"
+        "  FROM learning.predictions\n"
+        f" WHERE id IN ({placeholders})\n"
+        " ORDER BY id ASC\n"
+        "   FOR UPDATE"
+    )

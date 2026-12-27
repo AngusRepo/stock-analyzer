@@ -10,15 +10,7 @@
       "ref": "board#646"
     }
   ],
-  "excluded_indexes": [
-    {
-      "domain": "learning",
-      "table": "strategy_decision_log",
-      "index": "idx_strategy_decision_log_ref_v2_pending",
-      "reason": "ref_v2_move drain index is not migrated to Cloud SQL; replaced by monthly partitioning (B5 / A10)",
-      "ref": "migration-guardrails.md#A10"
-    }
-  ],
+  "excluded_indexes": [],
   "allowed_system_tables": [
     "d1_migrations",
     "sqlite_sequence",

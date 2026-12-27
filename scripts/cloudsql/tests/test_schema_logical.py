@@ -188,7 +188,8 @@ class TestSchemaLogical(unittest.TestCase):
         self.assertTrue(
             any(e["domain"] == "core" and e["table"] == "stock_analysis_reports" for e in excl["excluded_tables"])
         )
-        self.assertTrue(
+        # Card #798 PR-C (G4): idx_strategy_decision_log_ref_v2_pending removed from excluded_indexes
+        self.assertFalse(
             any(
                 e["domain"] == "learning" and e["index"] == "idx_strategy_decision_log_ref_v2_pending"
                 for e in excl["excluded_indexes"]

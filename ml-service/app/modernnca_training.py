@@ -78,7 +78,7 @@ def load_prep_matrix(
         raw = read_bytes(path)
         if _sha(raw) != str(output_checksums.get(path) or ""):
             raise ValueError(f"modernnca_prep_batch_checksum_mismatch:{path}")
-        z = load_oof_npz(raw, legacy=True)
+        z = load_oof_npz(raw, legacy=True, keys=ROW_KEYS)
         bx = np.asarray(z["X"], dtype=np.float32)
         if bx.ndim != 2 or bx.shape[0] != expected_rows or bx.shape[1] != len(feature_names):
             raise ValueError(f"modernnca_prep_batch_shape_mismatch:{path}")

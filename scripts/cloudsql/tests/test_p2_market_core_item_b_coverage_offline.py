@@ -67,9 +67,9 @@ class TestP2MarketCoreItemBCoverageOffline(unittest.TestCase):
         migrated_keys = {p.inventory_key for p in pairs.values()}
         exempt_keys = set(EXEMPT_ITEM_B_NON_PG_STATEMENTS.keys())
 
-        self.assertEqual(len(pairs), 124)
-        self.assertEqual(len(migrated_keys), 116)
-        self.assertEqual(len(exempt_keys), 82)
+        self.assertEqual(len(pairs), 138)
+        self.assertEqual(len(migrated_keys), 122)
+        self.assertEqual(len(exempt_keys), 76)
         self.assertEqual(len(inv_keys), 198)
         self.assertEqual(migrated_keys & exempt_keys, set(), "Overlap between migrated and non-PG keys!")
         self.assertEqual(migrated_keys | exempt_keys, inv_keys, "Item B inventory accounting mismatch!")
@@ -79,6 +79,13 @@ class TestP2MarketCoreItemBCoverageOffline(unittest.TestCase):
         self.assertEqual(by_batch["955-wait"]["statements"], 68)
         self.assertEqual(by_batch["955-tool"]["statements"], 106)
         self.assertEqual(by_batch["955-D1only"]["statements"], 24)
+        self.assertEqual(by_batch["955-tool"]["tool_retire_candidate"], 38)
+        self.assertEqual(by_batch["955-tool"]["local_sqlite_exempt"], 6)
+
+        # SA Decision #5: dataDomainShadowManifest.ts marked "after cutover, admin endpoint must return disabled" (Card #1010)
+        ddsm = next(f for f in disp["files"] if f["file"] == "worker/src/lib/dataDomainShadowManifest.ts")
+        self.assertIn("after cutover, admin endpoint must return disabled", ddsm.get("post_cutover_action", ""))
+        self.assertIn("1010", ddsm.get("post_cutover_action", ""))
 
         # Every non-PG disposition must have a concrete non-empty reason (>= 30 chars)
         for sk, meta in EXEMPT_ITEM_B_NON_PG_STATEMENTS.items():
@@ -137,10 +144,10 @@ class TestP2MarketCoreItemBCoverageOffline(unittest.TestCase):
         locks = json.loads((CLOUDSQL_DIR / "sql_write_locks.json").read_text(encoding="utf-8-sig"))
         rules = locks["rules"]
 
-        # Zero unregistered writes in all 7 migrated files
+        # Zero unregistered writes in all 10 migrated files (39 prod writes + 2 local replay inserts = 41)
         migrated_set = set(ITEM_B_MIGRATED_FILES)
         writes = [s for s in inv["statements"] if s["file"] in migrated_set and s["direction"] == "write"]
-        self.assertEqual(len(writes), 39)
+        self.assertEqual(len(writes), 41)
         for w in writes:
             self.assertTrue(w.get("lock"), f"Missing lock on {w['file']}::{w['statement_key']}")
             self.assertTrue(w.get("lock_rationale"), f"Missing lock_rationale on {w['file']}::{w['statement_key']}")
@@ -188,10 +195,13 @@ class TestP2MarketCoreItemBCoverageOffline(unittest.TestCase):
                 self.assertIn(mk, src, f"Missing lock marker {mk!r} in {r['file']}")
 
     def test_06_local_sqlite_exempt_d1only_deleted_untouched_and_phase1_non_wiring(self) -> None:
-        # 1. tools/finlab_rights_adjustment.py AST proves zero D1/PG/network imports & uses sqlite3
+        # 1. tools/finlab_rights_adjustment.py AST proves zero D1/PG/network imports, uses sqlite3 for replay(),
+        #    and exposes PG16 SQL emitter functions + --dialect d1|pg (SA Decision #3).
         for rel in ITEM_B_LOCAL_SQLITE_EXEMPT_FILES:
             src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
-            self.assertNotRegex(src, r"\b[A-Z][A-Z0-9_]*_PG_SQL\b", f"PG SQL symbol leaked into {rel}")
+            self.assertIn("def first_stored_pg_sql(", src)
+            self.assertIn("def build_rights_adjustment_pg_sql(", src)
+            self.assertIn("--dialect", src)
             tree = ast.parse(src, filename=rel)
             imported: set[str] = set()
             for node in ast.walk(tree):
@@ -201,14 +211,14 @@ class TestP2MarketCoreItemBCoverageOffline(unittest.TestCase):
                     imported.add(node.module)
             self.assertIn("sqlite3", imported)
             for bad in ("psycopg", "psycopg2", "asyncpg", "services.d1_domain_client", "services.d1_client", "httpx"):
-                self.assertNotIn(bad, imported, f"Forbidden import {bad} in local-sqlite exempt {rel}")
+                self.assertNotIn(bad, imported, f"Forbidden import {bad} in {rel}")
 
         # 2. D1-only and deleted-on-main files have ZERO PG_SQL symbols (untouched per SPEC)
         for rel in (*ITEM_B_D1ONLY_FILES, *ITEM_B_DELETED_ON_MAIN_FILES):
             src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
             self.assertNotRegex(src, r"\b[A-Z][A-Z0-9_]*_PG_SQL\b", f"Untouched file {rel} contains PG SQL")
 
-        # 3. Phase 1 non-wiring: none of the 7 migrated files import pgNativeRouting / pg_native_routing
+        # 3. Phase 1 non-wiring: none of the 10 migrated files import pgNativeRouting / pg_native_routing
         for rel in ITEM_B_MIGRATED_FILES:
             src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
             self.assertNotIn("pgNativeRouting", src, f"Phase 1 non-wiring violated in {rel}")

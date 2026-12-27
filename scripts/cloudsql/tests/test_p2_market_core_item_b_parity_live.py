@@ -483,6 +483,31 @@ def _seed_all_domains(sq: dict[str, sqlite3.Connection], pg_cur: psycopg.Cursor[
             ("rb-run-2", "ev-2", "2026-12-24", "2026-12-20", "applied", 8, 4, 4, 80, 80, '["2026-12-19"]', '[]', '["2317"]', "2026-12-24 12:00:00", None),
         ])
 
+    # paper.l4_portfolio_plans_v1 (for d12_allocator_replay.py & r13_allocator_archive_replay.py; SA #4)
+    _dual_insert(sq, pg_cur, "paper", "l4_portfolio_plans_v1",
+        ["plan_id", "account_id", "signal_date", "policy_identity", "activated", "allocation_snapshot_id", "payload_json"],
+        [
+            ("plan-1", 1, "2026-12-23", "pid-1", 1, "snap-1", '{"weights":{"2330":0.5}}'),
+            ("plan-2", 1, "2026-12-23", "pid-1", 1, "snap-2", '{"weights":{"2330":0.5}}'),  # duplicate date tests DISTINCT
+            ("plan-3", 1, "2026-12-24", "pid-1", 0, "snap-3", '{"weights":{"2330":0.5}}'),  # activated=0 excluded
+            ("plan-4", 1, "2026-12-25", "pid-1", 1, "snap-4", '{"weights":{"2330":0.5}}'),
+        ])
+    # market.canonical_market_daily + stock_prices for rights_adj catalog pairs (symbol 3149, stock_id 42; SA #3)
+    ra_dates = ["2026-07-13", "2026-07-14", "2026-07-15", "2026-07-16", "2026-07-17", "2026-07-20"]
+    ra_closes = [92.0, 93.0, 92.5, 93.5, 79.6, 80.0]
+    _dual_insert(sq, pg_cur, "market", "canonical_market_daily",
+        ["stock_id", "date", "open", "high", "low", "close", "adj_open", "adj_high", "adj_low", "adj_close", "volume", "source", "lineage_json", "as_of_date"],
+        [
+            ("3149", d, c, c, c, c, c * 1.3 * 0.99, c * 1.3, c * 1.3, c * 1.3, 1000.0, "finlab.price", "{}", "2026-07-20")
+            for d, c in zip(ra_dates, ra_closes)
+        ])
+    _dual_insert(sq, pg_cur, "market", "stock_prices",
+        ["id", "stock_id", "date", "open", "high", "low", "close", "adj_close", "volume"],
+        [
+            (4200 + i, 42, d, c, c, c, c, c * 1.3, 1000)
+            for i, (d, c) in enumerate(zip(ra_dates, ra_closes))
+        ])
+
     # Advance PG serial/identity sequences past explicitly seeded IDs so subsequent INSERTs never collide
     for dom, tbl in (
         ("core", "stocks"), ("core", "market_risk"), ("core", "daily_recommendations"),
@@ -514,7 +539,7 @@ class TestP2MarketCoreItemBParityLive(unittest.TestCase):
             conn.commit()
         return sq_map, pg_conn
 
-    def test_01_all_124_item_b_pairs_sqlite_vs_pg_parity(self) -> None:
+    def test_01_all_138_item_b_pairs_sqlite_vs_pg_parity(self) -> None:
         sq, pg_conn = self._fresh_dual_env()
         try:
             covered: set[str] = set()
@@ -851,6 +876,49 @@ class TestP2MarketCoreItemBParityLive(unittest.TestCase):
                     ["rb-run-5"],
                 ], normalize_now_cols={"created_at", "applied_at", "event_closed_at"})
 
+                # ── 8. tools/d12_allocator_replay.py (2; SA #4) ──
+                r_d12_sd, _ = check_read("d12_replay.signal_dates", ["2026-12-20", "2026-12-26"])
+                self.assertEqual([r["signal_date"] for r in r_d12_sd], ["2026-12-23", "2026-12-25"])
+                r_d12_ns, _ = check_read("d12_replay.market_next_session", ["2026-12-24"])
+                self.assertEqual(r_d12_ns, [{"entry": "2026-12-25"}])
+                r_d12_ns_none, _ = check_read("d12_replay.market_next_session", ["2026-12-26"])
+                self.assertEqual(r_d12_ns_none, [{"entry": None}])
+
+                # ── 9. tools/r13_allocator_archive_replay.py (2; SA #4) ──
+                r_r13_ns, _ = check_read("r13_replay.market_next_session", ["2026-12-24"])
+                self.assertEqual(r_r13_ns, [{"entry": "2026-12-25"}])
+                r_r13_sd, _ = check_read("r13_replay.signal_dates", ["2026-12-20", "2026-12-26"])
+                self.assertEqual([r["signal_date"] for r in r_r13_sd], ["2026-12-23", "2026-12-25"])
+
+                # ── 10. tools/finlab_rights_adjustment.py (10; SA #3) ──
+                r_fs_c, _ = check_read("rights_adj.first_stored_canonical", [])
+                self.assertEqual(r_fs_c, [{"tbl": "canonical_market_daily", "symbol": "3149", "first_date": "2026-07-13"}])
+                r_fs_s, _ = check_read("rights_adj.first_stored_stock_prices", [])
+                self.assertEqual(r_fs_s, [{"tbl": "stock_prices", "symbol": "3149", "first_date": "2026-07-13"}])
+                r_pv_c, _ = check_read("rights_adj.preview_canonical", [])
+                self.assertEqual(r_pv_c[0]["state"], "pending")
+                r_pv_s, _ = check_read("rights_adj.preview_stock_prices", [])
+                self.assertEqual(r_pv_s[0]["state"], "pending")
+                # explain pairs execute cleanly on both SQLite and PG16
+                for exp_sid in ("rights_adj.explain_canonical", "rights_adj.explain_stock_prices"):
+                    p_exp = self.pairs[exp_sid]
+                    covered.add(exp_sid)
+                    self.assertTrue(len(_sq_exec(sq["market"], p_exp.d1_sql, [])) >= 1)
+                    self.assertTrue(len(_pg_exec(pg_cur, p_exp.pg_sql, [])) >= 1)
+                # apply -> preview shows applied -> rollback -> preview shows pending (full-table parity!)
+                check_write("rights_adj.apply_canonical", "canonical_market_daily", [[]], normalize_now_cols={"created_at"})
+                check_write("rights_adj.apply_stock_prices", "stock_prices", [[]], normalize_now_cols={"created_at"})
+                r_pv_c2, _ = check_read("rights_adj.preview_canonical", [])
+                self.assertEqual(r_pv_c2[0]["state"], "applied")
+                r_pv_s2, _ = check_read("rights_adj.preview_stock_prices", [])
+                self.assertEqual(r_pv_s2[0]["state"], "applied")
+                check_write("rights_adj.rollback_canonical", "canonical_market_daily", [[]], normalize_now_cols={"created_at"})
+                check_write("rights_adj.rollback_stock_prices", "stock_prices", [[]], normalize_now_cols={"created_at"})
+                r_pv_c3, _ = check_read("rights_adj.preview_canonical", [])
+                self.assertEqual(r_pv_c3[0]["state"], "pending")
+                r_pv_s3, _ = check_read("rights_adj.preview_stock_prices", [])
+                self.assertEqual(r_pv_s3[0]["state"], "pending")
+
             self.assertEqual(covered, set(self.pairs.keys()), f"Uncovered pairs: {set(self.pairs.keys()) - covered}")
         finally:
             pg_conn.close()
@@ -1142,6 +1210,383 @@ class TestP2MarketCoreItemBParityLive(unittest.TestCase):
         # WITH shared lock (both orderings): 0 errors!
         self.assertEqual(run_restrictions_race(use_lock=True, swap=False), [])
         self.assertEqual(run_restrictions_race(use_lock=True, swap=True), [])
+
+    def test_06_backfill_run_rerun_becomes_latest_like_insert_or_replace(self) -> None:
+        sq, pg_conn = self._fresh_dual_env()
+        try:
+            old = "2026-12-24 00:00:00"
+            pair = self.pairs["finlab_bf.backfill_runs_upsert"]
+            with pg_conn.cursor() as cur:
+                cols = ["run_id", "generated_at", "checksum", "created_at"]
+                _dual_insert(sq, cur, "ops", "finlab_backfill_runs", cols, [
+                    ("rerun-a", "2026-12-24T00:00:00Z", "c", old), ("rerun-b", "2026-12-24T00:00:00Z", "c", old)])
+                params = ["rerun-a", "2026-12-25T00:00:00Z", 5, 1, 1, 0, 0, "c2", "ready", "{}"]
+                sq["ops"].execute(pair.d1_sql, params)
+                _pg_exec(cur, pair.pg_sql, params)
+                q = "SELECT run_id FROM {t} WHERE {r} = (SELECT MAX({r}) FROM {t})"
+                self.assertEqual(_sq_exec(sq["ops"], q.format(t="finlab_backfill_runs", r="rowid")), [{"run_id": "rerun-a"}])
+                self.assertEqual(_pg_exec(cur, q.format(t="ops.finlab_backfill_runs", r="legacy_rowid")), [{"run_id": "rerun-a"}])
+                for rows in (_sq_exec(sq["ops"], "SELECT created_at FROM finlab_backfill_runs WHERE run_id='rerun-a'"),
+                             _pg_exec(cur, "SELECT created_at FROM ops.finlab_backfill_runs WHERE run_id='rerun-a'")):
+                    self.assertGreater(rows[0]["created_at"], old)
+        finally:
+            pg_conn.close()
+            for conn in sq.values():
+                conn.close()
+
+    def test_07_two_finlab_sources_same_key_keep_d1_order(self) -> None:
+        """Both reads feed ON CONFLICT upserts row by row, so the last row wins: order is part of the result."""
+        sq, pg_conn = self._fresh_dual_env()
+        try:
+            with pg_conn.cursor() as cur:
+                px = ["stock_id", "date", "open", "high", "low", "close", "volume", "source", "lineage_json", "as_of_date"]
+                rv = ["stock_id", "revenue_month", "revenue", "yoy", "mom", "source", "lineage_json", "as_of_date"]
+                for i, src in enumerate(("finlab.price", "finlab.rotc_price")):
+                    _dual_insert(sq, cur, "market", "canonical_market_daily", px,
+                        [("7777", "2026-12-25", 1.0, 1.0, 1.0, 50.0 + i, 1, src, "{}", "2026-12-25")])
+                for i, src in enumerate(("finlab.monthly_revenue", "finlab.rotc_monthly_revenue")):
+                    _dual_insert(sq, cur, "market", "canonical_revenue_monthly", rv,
+                        [("7777", "2026-12-10", 5.0 + i, 1.0, 1.0, src, "{}", "2026-12-10")])
+                # Move the first source to the end of the heap.
+                cur.execute("UPDATE market.canonical_market_daily SET close=close WHERE stock_id='7777' AND source='finlab.price'")
+                cur.execute("UPDATE market.canonical_revenue_monthly SET revenue=revenue WHERE stock_id='7777' AND source='finlab.monthly_revenue'")
+                for sid, params in (("uo.sync_legacy_canonical_prices", ["2026-12-25"]),
+                                    ("uo.sync_legacy_revenue_read_2sym", ["7777", "2317", "2026-12-25", "2026-12-25"])):
+                    pair = self.pairs[sid]
+                    d1 = [r for r in _sq_exec(sq["market"], pair.d1_sql, params) if r["stock_id"] == "7777"]
+                    cur.execute("BEGIN")
+                    cur.execute("SET LOCAL enable_indexscan = off")
+                    cur.execute("SET LOCAL enable_bitmapscan = off")
+                    pg = [r for r in _pg_exec(cur, pair.pg_sql, params) if r["stock_id"] == "7777"]
+                    cur.execute("COMMIT")
+                    self.assertEqual(len(d1), 2)
+                    self.assertEqual(_norm_rows(d1), _norm_rows(pg), sid)
+        finally:
+            pg_conn.close()
+            for conn in sq.values():
+                conn.close()
+
+    def test_08_financials_batch_lock_has_no_deadlock_in_opposite_source_order(self) -> None:
+        sq, pg_conn = self._fresh_dual_env()
+        for conn in sq.values():
+            conn.close()
+        consts = extract_ts_constants("worker/src/lib/updateOrchestrator.ts", REPO_ROOT)
+
+        def race(*, batch_lock: bool) -> list[str]:
+            pg_conn.execute("DELETE FROM market.financials WHERE stock_id IN (98, 99)")
+            barrier = threading.Barrier(2)
+            outcome: list[str] = []
+
+            def flow(order: list[int]) -> None:
+                with psycopg.connect(PG_DSN) as conn, conn.cursor() as cur:
+                    try:
+                        cur.execute(consts["UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL"])
+                        if batch_lock:
+                            barrier.wait(timeout=5)
+                            _pg_exec(cur, consts["UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL"], [json.dumps(order)])
+                        for i, stock_id in enumerate(order):
+                            if not batch_lock:
+                                _pg_exec(cur, consts["UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL"], [stock_id])
+                                if i == 0:
+                                    barrier.wait(timeout=5)
+                            _pg_exec(cur, consts["OFFICIAL_FINANCIALS_VALUATION_INSERT_IF_MISSING_PG_SQL"],
+                                     [stock_id, "2026Q4", 1.0, 1.0, 1.0, stock_id])
+                        conn.commit()
+                        outcome.append("ok")
+                    except psycopg.Error as exc:
+                        conn.rollback()
+                        outcome.append(str(exc.sqlstate))
+
+            threads = [threading.Thread(target=flow, args=(o,)) for o in ([98, 99], [99, 98])]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            return sorted(outcome)
+
+        try:
+            self.assertEqual(race(batch_lock=False), ["40P01", "ok"])
+            self.assertEqual(race(batch_lock=True), ["ok", "ok"])
+            self.assertEqual(pg_conn.execute("SELECT stock_id FROM market.financials WHERE stock_id IN (98, 99) ORDER BY 1").fetchall(), [(98,), (99,)])
+            # The batch key equals the per-stock key: one side using either form still blocks the other.
+            with psycopg.connect(PG_DSN) as a, psycopg.connect(PG_DSN) as b, a.cursor() as ca, b.cursor() as cb:
+                _pg_exec(ca, consts["UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL"], ["[98, 99]"])
+                cb.execute("SET LOCAL lock_timeout = '200ms'")
+                with self.assertRaises(pg_errors.LockNotAvailable):
+                    _pg_exec(cb, consts["UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL"], [99])
+        finally:
+            pg_conn.close()
+
+    def test_09_schema_guards_reject_hollow_trigger_and_wrong_index(self) -> None:
+        sq, pg_conn = self._fresh_dual_env()
+        for conn in sq.values():
+            conn.close()
+        try:
+            verify = _load_python_pg_namespace("tools/finlab_v4_remote_backfill.py", REPO_ROOT)["verify_stocks_listing_capture_conflict_pg_trigger"]
+            probe = self.pairs["finlab_bf.core_stocks_listing_trigger_probe"].pg_sql
+            live = pg_conn.execute(probe).fetchall()
+            self.assertTrue(verify(live[0][0]))
+            function_sql = live[0][0][live[0][0].index("CREATE OR REPLACE FUNCTION"):]
+            pg_conn.execute(re.sub(r"RAISE EXCEPTION[^;]*;", "NULL;", function_sql))
+            self.assertFalse(verify(pg_conn.execute(probe).fetchall()[0][0]))
+            pg_conn.execute(function_sql)
+            pg_conn.execute("ALTER TABLE core.stocks DISABLE TRIGGER stocks_listing_capture_conflict")
+            self.assertEqual(pg_conn.execute(probe).fetchall(), [])
+
+            js = re.search(r"export function isValidAllocatorForecastIndexPgDef[\s\S]+?\n\}",
+                           (REPO_ROOT / "scripts/deploy_worker_with_provenance.mjs").read_text(encoding="utf-8-sig"))
+            assert js is not None
+            index_probe = self.pairs["deploy_preflight.ops_allocator_index"].pg_sql
+            name = "idx_allocator_forecast_active_refs_v1"
+            definitions = [pg_conn.execute(index_probe).fetchall()[0][0]]
+            for where in ("active = 10", "active = 1 AND artifact_id <> 'x'"):
+                pg_conn.execute(f"DROP INDEX ops.{name}")
+                pg_conn.execute(f"CREATE INDEX {name} ON ops.artifact_hard_references (owner_id, artifact_id) "
+                                f"WHERE owner_type = 'allocator_ev_forecast_run' AND {where}")
+                definitions.append(pg_conn.execute(index_probe).fetchall()[0][0])
+            out = subprocess.run(["node", "-e", js.group(0).replace("export ", "")
+                                  + f"\nconsole.log(JSON.stringify({json.dumps(definitions)}.map(isValidAllocatorForecastIndexPgDef)))"],
+                                 capture_output=True, text=True)
+            self.assertEqual(json.loads(out.stdout), [True, False, False])
+        finally:
+            pg_conn.close()
+
+    def test_10_boundary_rows_match_d1(self) -> None:
+        """Rows exactly on, just before and just after each limit; the happy-path seed cannot tell `<=` from `<`."""
+        sq, pg_conn = self._fresh_dual_env()
+        now = {"updated_at", "created_at", "applied_at", "event_closed_at"}
+        try:
+            with pg_conn.cursor() as cur:
+                def seed(domain: str, table: str, cols: str, rows: list[tuple[Any, ...]]) -> None:
+                    _dual_insert(sq, cur, domain, table, cols.split(), rows)
+
+                def read(sid: str, params: list[Any], expected_rows: int) -> None:
+                    p = self.pairs[sid]
+                    d1 = _norm_rows(_sq_exec(sq[p.domain], p.d1_sql, params), unordered=True)
+                    pg = _norm_rows(_pg_exec(cur, p.pg_sql, params), unordered=True)
+                    self.assertEqual(d1, pg, f"{sid} {params}")
+                    self.assertEqual(len(d1), expected_rows, f"{sid} {params}")
+
+                def write(sid: str, table: str, params: list[Any], expected_changes: int) -> None:
+                    p = self.pairs[sid]
+                    self.assertEqual(sq[p.domain].execute(p.d1_sql, params).rowcount, expected_changes, f"{sid} {params}")
+                    _pg_exec(cur, p.pg_sql, params)
+                    self.assertEqual(cur.rowcount, expected_changes, f"{sid} {params}")
+                    d1, pg = _dump_full_table(sq[p.domain], cur, p.domain, table, normalize_now_cols=now)
+                    self.assertEqual(d1, pg, f"{sid} {params}")
+
+                # start of month - 18 months from 2026-12-25 is 2025-06-01.
+                seed("market", "canonical_revenue_monthly", "stock_id revenue_month revenue yoy mom source lineage_json as_of_date",
+                     [("8888", d, 1.0, None, None, "finlab.monthly_revenue", "{}", d) for d in ("2025-05-31", "2025-06-01", "2026-12-25", "2026-12-26")])
+                read("uo.sync_legacy_revenue_read_2sym", ["8888", "x", "2026-12-25", "2026-12-25"], 2)
+
+                seed("market", "stock_prices", "id stock_id date open high low close volume",
+                     [(9000 + sid * 100 + i, sid, f"2026-11-{i:02d}", 1.0, 1.0, 1.0, 1.0, 1) for sid, n in ((71, 19), (72, 20)) for i in range(1, n + 1)])
+                read("uo.watchlist_price_depth_probe", [71], 0)
+                read("uo.watchlist_price_depth_probe", [72], 1)
+
+                seed("learning", "model_accuracy", "id stock_id model_name period total_count accuracy",
+                     [(900 + n, 71, f"m{n}", "30d", n, 0.5) for n in (4, 5, 6)])
+                read("payload.model_accuracy_2id", [71, 72], 2)
+
+                seed("market", "canonical_fundamental_features", "stock_id period available_date as_of_date source lineage_json pe",
+                     [("8888", period, "2026-12-25", as_of, "finlab.daily_valuation", "{}", 1.0)
+                      for period, as_of in (("2026Q1", "2026-12-24"), ("2026Q2", "2026-12-25"), ("2026Q3", "2026-12-26"))])
+                read("payload.canonical_fundamentals_2sym", ["8888", "x", "2026-12-25", "2026-12-25"], 2)
+                read("uo.finlab_legacy_valuation_mirror_2sym", ["8888", "x", "2026-12-25", "2026-12-25"], 2)
+
+                seed("market", "canonical_chip_daily", "stock_id date market_segment short_balance source lineage_json as_of_date",
+                     [("8888", "2026-12-25", "LISTED_OTC", n, f"finlab.chip{n}", "{}", "2026-12-25") for n in (3, 9)])
+                read("uo.sync_legacy_canonical_chips", ["2026-12-25"], 3)
+
+                # Between the two released floors (12-12 and 12-18): only MIN() keeps this row.
+                seed("market", "canonical_regime_context_daily", "date dataset field category value source lineage_json as_of_date",
+                     [("2026-12-13", "d", "f", "c", 1.0, "s", "{}", "2026-12-13")])
+                p = self.pairs["finlab_bf.count_canonical_regime_context"]
+                for since in ("2026-12-01", "2026-12-15"):
+                    d1_n = _norm_rows(_sq_exec(sq["market"], p.d1_sql, [since]))
+                    self.assertEqual(d1_n, _norm_rows(_pg_exec(cur, p.pg_sql, [since])), since)
+
+                key_cols = ("target_date lane field api_key source canonical_dataset required status rows target_rows "
+                            "last_run_id attempt_count generated_at updated_at metadata_json")
+                seed("ops", "source_key_report", key_cols,
+                     [("2026-12-25", "edge", f"f{i}", "k", "finlab", "d", 1, "ok", rows, target, "r", 1, "g", "u", "{}")
+                      for i, (rows, target) in enumerate(((5, 0), (5, 1), (0, 5), (0, 0)))])
+                p = self.pairs["finlab_bf.read_ready_source_key_artifacts_2fields"]
+                for fields, n in ((["f0", "f1"], 1), (["f2", "f3"], 1)):
+                    read(p.statement_id, ["2026-12-25", "edge", *fields], n)
+
+                lock = "2026-12-25T10:30:00Z"
+                seed("ops", "scheduler_locks", "lock_key owner run_date run_id created_at expires_at",
+                     [(k, "o1", "2026-12-25", "r", "2026-12-25T10:00:00Z", lock) for k in ("edge-a", "edge-b")])
+                write("uo.acquire_finalize_lock", "scheduler_locks", ["edge-a", "o2", "2026-12-25", "r", lock, "2026-12-25T11:00:00Z"], 1)
+                write("uo.take_over_finalize_lock", "scheduler_locks", ["o3", "x", "edge-b", "o1", "2026-12-25", "r", lock], 0)
+                write("uo.renew_finalize_lock", "scheduler_locks", ["x", "edge-b", "o1", "2026-12-25", "r", lock], 0)
+
+                seed("ops", "pipeline_stage_runs", "business_date stage canonical_run_id status cursor_key lease_owner lease_expires_at",
+                     [("2026-12-26", "s", "r", "running", "start", "o", "2020-01-01 00:00:00")])
+                write("uo.post_screener_guard_cursor_update", "pipeline_stage_runs", ["moved", "2026-12-26", "s", "r", "o"], 0)
+
+                for conn in (sq["ops"], cur):
+                    prefix = "ops." if conn is cur else ""
+                    conn.execute(f"UPDATE {prefix}canonical_adjusted_rebase_repairs_v1 SET applied_at='2026-12-24 13:00:00', "
+                                 "labels_done_at='2026-12-24 14:00:00', event_closed_at='2026-12-24 15:00:00' WHERE run_id='rb-run-1'")
+                write("finlab_bf.rebase_plan_upsert", "canonical_adjusted_rebase_repairs_v1",
+                      ["rb-run-1", "ev-1", "2026-12-25", "2026-12-21", 2, 2, 0, 40, 0, "[]", "[]", "[]"], 1)
+        finally:
+            pg_conn.close()
+            for conn in sq.values():
+                conn.close()
+
+    def test_11_finlab_rights_adjustment_d1_vs_pg_full_parity(self) -> None:
+        """SA Decision #3: generated D1 SQL on SQLite and generated PG SQL on PG16 produce identical rows
+        across two events, both tables, apply/idempotency/rollback, rebased/allowed-rebase, inconsistent, and no_rows."""
+        from p2_market_core_item_b_sql_catalog import _MiniPlanFrame, _load_rights_adjustment_stdlib_namespaces
+
+        sq, pg_conn = self._fresh_dual_env()
+        try:
+            d1_ns, pg_ns = _load_rights_adjustment_stdlib_namespaces("tools/finlab_rights_adjustment.py", REPO_ROOT)
+            two_dates = [
+                "2026-07-06", "2026-07-07", "2026-07-08", "2026-07-09", "2026-07-10",
+                "2026-07-13", "2026-07-14", "2026-07-15", "2026-07-16",
+            ]
+            closes = [100.0, 101.0, 92.0, 92.5, 93.0, 93.5, 94.0, 85.0, 85.5]
+            m1 = ((101.0 + 0.2 * 60.0) / 1.2) / 101.0
+            m2 = ((94.0 + 0.25 * 60.0) / 1.25) / 94.0
+            plan = _MiniPlanFrame([
+                {"symbol": "4130", "ex_date": "2026-07-08", "prev_date": "2026-07-07", "status": "applied",
+                 "adj_prev": 101.0 * 1.3, "adj_ex": 92.0 * 1.3, "m": m1},
+                {"symbol": "4130", "ex_date": "2026-07-15", "prev_date": "2026-07-14", "status": "applied",
+                 "adj_prev": 94.0 * 1.3, "adj_ex": 85.0 * 1.3, "m": m2},
+            ])
+            stock_ids = {"4130": 43}
+            anchor_rows = {
+                "canonical_market_daily": {"4130": ("2026-07-06", 100.0 * 1.3)},
+                "stock_prices": {"4130": ("2026-07-06", 100.0 * 1.3)},
+            }
+
+            with pg_conn.cursor() as cur:
+                _dual_insert(
+                    sq, cur, "market", "canonical_market_daily",
+                    ["stock_id", "date", "open", "high", "low", "close", "adj_open", "adj_high", "adj_low", "adj_close",
+                     "volume", "source", "lineage_json", "as_of_date"],
+                    [("4130", d, c, c, c, c, c * 1.3 * 0.99, c * 1.3, c * 1.3, c * 1.3, 1000.0, "finlab.price", "{}", "2026-07-16")
+                     for d, c in zip(two_dates, closes)],
+                )
+                _dual_insert(
+                    sq, cur, "market", "stock_prices",
+                    ["id", "stock_id", "date", "open", "high", "low", "close", "adj_close", "volume"],
+                    [(4300 + i, 43, d, c, c, c, c, c * 1.3, 1000) for i, (d, c) in enumerate(zip(two_dates, closes))],
+                )
+                sq["market"].commit()
+
+                def strip_tag(sql: str) -> str:
+                    return sql.split("\n", 1)[1] if sql.startswith("-- ") and "\n" in sql else sql
+
+                def assert_tables_equal(label: str) -> None:
+                    for tbl in ("canonical_market_daily", "stock_prices"):
+                        d1_t, pg_t = _dump_full_table(sq["market"], cur, "market", tbl, normalize_now_cols={"created_at"})
+                        self.assertEqual(d1_t, pg_t, f"{label}: table mismatch on {tbl}")
+
+                # 1. first_stored parity
+                d1_fs = d1_ns["first_stored_statements"](plan, stock_ids)
+                pg_fs = pg_ns["first_stored_pg_sql"](plan, stock_ids)
+                self.assertEqual(len(d1_fs), len(pg_fs))
+                for s_d1, s_pg in zip(d1_fs, pg_fs):
+                    self.assertEqual(_norm_rows(_sq_exec(sq["market"], s_d1)), _norm_rows(_pg_exec(cur, s_pg)))
+
+                # 2. preview + apply (reverse order) + idempotent re-apply + rollback parity
+                d1_st = d1_ns["d1_statements"](plan, stock_ids, (), anchor_rows)
+                pg_st = pg_ns["build_rights_adjustment_pg_sql"](plan, stock_ids, (), anchor_rows)
+                self.assertEqual(d1_st["keys"], pg_st["keys"])
+                self.assertEqual(len(d1_st["apply"]), 4)
+
+                def check_previews(d1_s: dict[str, list], pg_s: dict[str, list], expected_states: list[str]) -> None:
+                    got_states = []
+                    for s_d1, s_pg in zip(d1_s["preview"], pg_s["preview"]):
+                        r_d1 = _norm_rows(_sq_exec(sq["market"], s_d1))
+                        r_pg = _norm_rows(_pg_exec(cur, s_pg))
+                        self.assertEqual(r_d1, r_pg)
+                        got_states.append(r_d1[0]["state"])
+                    self.assertEqual(got_states, expected_states)
+
+                check_previews(d1_st, pg_st, ["pending"] * 4)
+
+                # Apply in reverse order -> identical rowcount (18) & identical tables
+                order = [3, 2, 1, 0]
+                rc_d1 = sum(sq["market"].execute(strip_tag(d1_st["apply"][i])).rowcount for i in order)
+                rc_pg = 0
+                for i in order:
+                    cur.execute(strip_tag(pg_st["apply"][i]))
+                    rc_pg += cur.rowcount
+                sq["market"].commit()
+                self.assertEqual(rc_d1, 18)
+                self.assertEqual(rc_pg, 18)
+                assert_tables_equal("after_apply")
+                check_previews(d1_st, pg_st, ["applied"] * 4)
+
+                # Idempotent re-apply -> 0 changes on both
+                self.assertEqual(sum(sq["market"].execute(strip_tag(s)).rowcount for s in d1_st["apply"]), 0)
+                pg_again = 0
+                for s in pg_st["apply"]:
+                    cur.execute(strip_tag(s))
+                    pg_again += cur.rowcount
+                self.assertEqual(pg_again, 0)
+                assert_tables_equal("after_reapply")
+
+                # Rollback -> identical rowcount (18) & restores exact original rows
+                rb_d1 = sum(sq["market"].execute(strip_tag(s)).rowcount for s in reversed(d1_st["rollback"]))
+                rb_pg = 0
+                for s in reversed(pg_st["rollback"]):
+                    cur.execute(strip_tag(s))
+                    rb_pg += cur.rowcount
+                sq["market"].commit()
+                self.assertEqual(rb_d1, 18)
+                self.assertEqual(rb_pg, 18)
+                assert_tables_equal("after_rollback")
+                check_previews(d1_st, pg_st, ["pending"] * 4)
+
+                # 3. Rebased lineage blocks both; allow_rebase_runs unblocks both identically
+                rebase_json = '{"adjusted_rebase_repair":{"run_id":"daily-1205"}}'
+                sq["market"].execute(
+                    "UPDATE canonical_market_daily SET lineage_json=? WHERE stock_id='4130' AND date < '2026-07-08'",
+                    [rebase_json],
+                )
+                cur.execute(
+                    "UPDATE market.canonical_market_daily SET lineage_json=%s WHERE stock_id='4130' AND date < '2026-07-08'",
+                    [rebase_json],
+                )
+                sq["market"].commit()
+                check_previews(d1_st, pg_st, ["rebased"] * 4)
+                # Verify apply blocked on both
+                self.assertEqual(sum(sq["market"].execute(strip_tag(s)).rowcount for s in d1_st["apply"]), 0)
+                for s in pg_st["apply"]:
+                    cur.execute(strip_tag(s))
+                    self.assertEqual(cur.rowcount, 0)
+                # With allow_rebase_runs=("daily-1205",) -> both return pending & identical rebase_runs="daily-1205"
+                d1_allow = d1_ns["d1_statements"](plan, stock_ids, ("daily-1205",), anchor_rows)
+                pg_allow = pg_ns["build_rights_adjustment_pg_sql"](plan, stock_ids, ("daily-1205",), anchor_rows)
+                check_previews(d1_allow, pg_allow, ["pending"] * 4)
+                # Reset lineage_json
+                sq["market"].execute("UPDATE canonical_market_daily SET lineage_json='{}' WHERE stock_id='4130'")
+                cur.execute("UPDATE market.canonical_market_daily SET lineage_json='{}' WHERE stock_id='4130'")
+                sq["market"].commit()
+
+                # 4. Inconsistent state (partial rebase on stock_prices) -> both read inconsistent on stock_prices only
+                sq["market"].execute("UPDATE stock_prices SET adj_close = adj_close * ? WHERE stock_id=43 AND date='2026-07-06'", [m1 * m2])
+                cur.execute("UPDATE market.stock_prices SET adj_close = adj_close * %s WHERE stock_id=43 AND date='2026-07-06'", [m1 * m2])
+                sq["market"].commit()
+                check_previews(d1_st, pg_st, ["pending", "pending", "inconsistent", "inconsistent"])
+
+                # 5. no_rows state when rows before ex_date are deleted
+                sq["market"].execute("DELETE FROM stock_prices WHERE stock_id=43 AND date < '2026-07-15'")
+                cur.execute("DELETE FROM market.stock_prices WHERE stock_id=43 AND date < '2026-07-15'")
+                sq["market"].commit()
+                check_previews(d1_st, pg_st, ["pending", "pending", "no_rows", "no_rows"])
+        finally:
+            pg_conn.close()
+            for conn in sq.values():
+                conn.close()
 
     def test_05_sha_lockfile_verify(self) -> None:
         entries = {sid: (p.d1_sql, p.pg_sql) for sid, p in sorted(self.pairs.items())}

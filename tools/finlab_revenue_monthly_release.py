@@ -398,10 +398,6 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if manifest["backfill_status"] == "ready" else 2
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-
-
 # ============================================================================
 # Card #955 Item B (955-tool active prod) — Additive PG-Native SQL Constants
 # ============================================================================
@@ -410,3 +406,7 @@ D1_GATE_PG_SQL = (
     "SELECT revenue_month, source, COUNT(*) AS n FROM market.canonical_revenue_monthly "
     "WHERE revenue_month IN ($1, $2) GROUP BY revenue_month, source"
 )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

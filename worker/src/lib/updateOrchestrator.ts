@@ -6299,12 +6299,23 @@ export async function processUpdateBatch(
 //   - market.financials (sole repo writer): all 4 writes acquire
 //     UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL + UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL($stock_id)
 //     (and standalone UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL before MAX(period)/NOT EXISTS writes).
+//   - runMarketStatements() puts 50 statements (several stocks) in one transaction, in source order. Take every
+//     stock's lock first with UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL($1 = JSON array of stock ids);
+//     locking per statement deadlocks when two runs list the stocks in a different order (40P01).
+//   - The lock parameter is the stock id. It is NOT $1 of the UPDATE (there it is the 4th bind).
 // ============================================================================
 
 export const UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
 export const UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL =
   "SELECT pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
+
+export const UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL = `
+SELECT pg_advisory_xact_lock(hashtextextended('market:financials:' || ids.stock_id::text, 0))
+  FROM (SELECT DISTINCT value::bigint AS stock_id
+          FROM jsonb_array_elements_text($1::jsonb)
+         ORDER BY 1 ASC) AS ids
+`.trim()
 
 export const UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL = `
 SELECT id, period
@@ -6427,6 +6438,7 @@ SELECT stock_id, date, open, high, low, close, adj_close, volume, avg_price
  WHERE date = $1
    AND source IN ('finlab.price', 'finlab.rotc_price')
    AND close IS NOT NULL
+ ORDER BY stock_id ASC, source ASC
 `.trim()
 
 export const SYNC_LEGACY_MARKET_CANONICAL_CHIPS_PG_SQL = `
@@ -6527,6 +6539,7 @@ export function buildSyncLegacyRevenueReadPgSql(symbolCount: number): string {
        WHERE stock_id IN (${placeholders}) AND source LIKE 'finlab.%'
          AND revenue_month >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(sv_compat.sqlite_datetime(${pLo}, 'start of month'), '-18 months'))
          AND revenue_month <= sv_compat.sqlite_date(${pHi}) AND revenue IS NOT NULL
+       ORDER BY stock_id ASC, revenue_month ASC, source ASC
     `
 }
 

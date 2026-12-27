@@ -5718,10 +5718,6 @@ def main() -> int:
     return 0 if manifest.get("backfill_status") == "ready" else 2
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-
-
 # ============================================================================
 # Card #955 Item B (955-tool active prod) — Additive PG-Native SQL Constants & Builders
 # (0 deleted lines; D1 execution path untouched byte-for-byte)
@@ -5833,6 +5829,8 @@ D1_COUNT_CANONICAL_BROKER_RANK_PG_SQL = (
     "WHERE dataset_id = 'canonical_broker_rank_daily:released_floor'), '') END"
 )
 
+# D1 is INSERT OR REPLACE: a rerun of the same run_id gets a new created_at and a new rowid, and the
+# monitoring "latest run" read takes MAX(rowid). EXCLUDED carries the column defaults for both.
 FINLAB_BACKFILL_RUNS_UPSERT_PG_SQL = """
 INSERT INTO ops.finlab_backfill_runs (
   run_id, generated_at, lookback_years, dataset_count, finlab_rows,
@@ -5847,7 +5845,9 @@ ON CONFLICT(run_id) DO UPDATE SET
   value_conflicts=EXCLUDED.value_conflicts,
   checksum=EXCLUDED.checksum,
   status=EXCLUDED.status,
-  metadata_json=EXCLUDED.metadata_json
+  metadata_json=EXCLUDED.metadata_json,
+  created_at=EXCLUDED.created_at,
+  legacy_rowid=EXCLUDED.legacy_rowid
 """.strip()
 
 FINLAB_SOURCE_DIFF_REPORT_INSERT_PG_SQL = """
@@ -6088,6 +6088,7 @@ SELECT pg_catalog.pg_get_triggerdef(t.oid) || E'\n' || pg_catalog.pg_get_functio
  WHERE n.nspname = 'core'
    AND c.relname = 'stocks'
    AND NOT t.tgisinternal
+   AND t.tgenabled IN ('O', 'A')
    AND t.tgname = 'stocks_listing_capture_conflict'
 """.strip()
 
@@ -6100,7 +6101,8 @@ def verify_stocks_listing_capture_conflict_pg_trigger(sql_text: str) -> bool:
             "before update of listing_observed_at, listing_checksum on core.stocks",
             "new.listing_observed_at = old.listing_observed_at",
             "new.listing_checksum is distinct from old.listing_checksum",
-            "stocks_listing_capture_conflict",
+            # The trigger name alone does not prove the abort: the function body must raise.
+            "begin raise exception using errcode = 'p0001', message = 'stocks_listing_capture_conflict';",
         )
     )
 
@@ -6148,3 +6150,7 @@ REBASE_MARK_WRITE_FAILED_PG_SQL = (
     "UPDATE ops.canonical_adjusted_rebase_repairs_v1 "
     "SET status = 'write_failed' WHERE run_id = $1"
 )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

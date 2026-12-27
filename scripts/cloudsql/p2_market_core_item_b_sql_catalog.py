@@ -4,7 +4,7 @@ Single-source, stdlib-only loader for ALL Item B PG-native SQL constants & build
 alongside their untouched production D1 SQL literals (ZERO copy-pasted SQL in catalog or tests).
 
 Scope (100% accounting of all 27 files / 198 inventory statements):
-  - 7 active production / CI-CD files migrated with additive PG-native SQL + live PG16 parity:
+  - 10 active production / CI-CD / release-gate files migrated with additive PG-native SQL + live PG16 parity:
       1. `worker/src/lib/schedulerPolicy.ts` (1 stmt -> 1 live parity pair)
       2. `ml-controller/services/payload_builder.py` (14 stmts -> 14 live parity pairs)
       3. `worker/src/lib/updateOrchestrator.ts` (48 stmts -> 54 live parity pairs)
@@ -13,15 +13,22 @@ Scope (100% accounting of all 27 files / 198 inventory statements):
       6. `scripts/deploy_worker_with_provenance.mjs` (8 stmts -> 10 live parity pairs)
       7. `tools/finlab_v4_remote_backfill.py` (42 real SQL stmts -> 42 live parity pairs
          + 2 non-SQL regex pattern strings `r'INSERT INTO stocks\\b'` in `EXEMPT_ITEM_B_NON_PG_STATEMENTS`)
-    => 116 migrated SQL inventory keys (124 live parity pairs) + 2 regex non-SQL keys = 118 keys.
-  - 20 non-PG files (80 inventory keys) recorded explicitly in `p2_market_core_item_b_dispositions.json`
-    and `EXEMPT_ITEM_B_NON_PG_STATEMENTS` with concrete caller/cron/AST/git-main evidence:
+      8. `tools/d12_allocator_replay.py` (2 stmts -> 2 live parity pairs; SA Decision #4)
+      9. `tools/r13_allocator_archive_replay.py` (2 stmts -> 2 live parity pairs; SA Decision #4)
+     10. `tools/finlab_rights_adjustment.py` (2 production SQL-emitter stmts -> 10 live parity pairs
+         across `canonical_market_daily` + `stock_prices` for `first_stored`/`preview`/`apply`/`rollback`/`explain`;
+         remaining 6 `replay()` `:memory:` SQLite verification stmts stay `local_sqlite_exempt`; SA Decision #3)
+    => 122 migrated SQL inventory keys (138 live parity pairs) + 8 non-PG keys in migrated files = 130 keys.
+  - 17 non-PG files (68 inventory keys) + 8 non-PG keys in migrated files = 76 non-PG keys recorded
+    explicitly in `p2_market_core_item_b_dispositions.json` and `EXEMPT_ITEM_B_NON_PG_STATEMENTS`:
       * `955-wait` (2 files, 5 stmts): deleted on `origin/main` in PR #888 (`38102f093`, Card #830)
-      * `955-tool` (14 files, 51 stmts):
-          - 1 `local_sqlite_exempt` file (8 stmts: `tools/finlab_rights_adjustment.py`)
+      * `955-tool` (11 non-PG files + 2 partial migrated files, 47 non-PG stmts):
+          - 2 `non_sql_regex_pattern` stmts in `tools/finlab_v4_remote_backfill.py`
+          - 6 `local_sqlite_exempt` `replay()` stmts in `tools/finlab_rights_adjustment.py`
           - 1 `retired_deleted_on_main` file (1 stmt: `ml-service/scripts/adaptive_meta_policy_replay.py`, PR #888)
-          - 12 `tool_retire_candidate` files (42 stmts: 0 live prod/cron/Cloud Run/CI callers)
-      * `955-D1only` (4 files, 24 stmts): `d1_only_retire_candidate` (per SPEC: DO NOT translate)
+          - 10 `tool_retire_candidate` files (38 stmts: 0 live prod/cron/Cloud Run/CI/runbook callers)
+      * `955-D1only` (4 files, 24 stmts): `d1_only_retire_candidate` (per SPEC: DO NOT translate;
+        `dataDomainShadowManifest.ts` marked "after cutover, admin endpoint must return disabled", Card #1010)
 """
 from __future__ import annotations
 
@@ -50,6 +57,9 @@ ITEM_B_MIGRATED_FILES: tuple[str, ...] = (
     "tools/finlab_revenue_monthly_release.py",
     "scripts/deploy_worker_with_provenance.mjs",
     "tools/finlab_v4_remote_backfill.py",
+    "tools/d12_allocator_replay.py",
+    "tools/r13_allocator_archive_replay.py",
+    "tools/finlab_rights_adjustment.py",
 )
 
 ITEM_B_LOCAL_SQLITE_EXEMPT_FILES: tuple[str, ...] = (
@@ -103,6 +113,8 @@ class ItemBSqlPair:
     direction: str  # "read" | "write"
     d1_sql: str
     pg_sql: str
+    # True: not one executed D1 statement (production sends it inside a longer string); kept out of the runtime registry.
+    is_fragment: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -757,6 +769,7 @@ def load_all_item_b_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, ItemBSql
             pg_symbol=pg_sym, direction="read",
             d1_sql=s12_parts[idx],
             pg_sql=dw_pg[pg_sym],
+            is_fragment=True,
         ))
 
     # ── 7. tools/finlab_v4_remote_backfill.py (955-tool active prod, 42 SQL stmts -> 42 pairs) ──
@@ -861,7 +874,188 @@ def load_all_item_b_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, ItemBSql
         pg_sql=fb_ns["build_rebase_core_identities_pg_sql"](2),
     ))
 
+    # ── 8. tools/d12_allocator_replay.py (955-tool active R4 gate D-12 receipt, 2 stmts -> 2 pairs; SA #4) ──
+    d12_file = "tools/d12_allocator_replay.py"
+    d12_d1 = _extract_d1_by_inventory_key(d12_file, repo_root)
+    d12_ns = _load_python_pg_namespace(d12_file, repo_root)
+    _add(ItemBSqlPair(
+        statement_id="d12_replay.signal_dates",
+        inventory_key="paper:read:223949ea85f55f15",
+        batch="955-tool", domain="paper", domains=("paper",), file=d12_file,
+        pg_symbol="SIGNAL_DATES_PG_SQL", direction="read",
+        d1_sql=d12_d1["paper:read:223949ea85f55f15"],
+        pg_sql=d12_ns["SIGNAL_DATES_PG_SQL"],
+    ))
+    _add(ItemBSqlPair(
+        statement_id="d12_replay.market_next_session",
+        inventory_key="market:read:7c3bff45033d178f",
+        batch="955-tool", domain="market", domains=("market",), file=d12_file,
+        pg_symbol="MARKET_NEXT_SESSION_PG_SQL", direction="read",
+        d1_sql=d12_d1["market:read:7c3bff45033d178f"],
+        pg_sql=d12_ns["MARKET_NEXT_SESSION_PG_SQL"],
+    ))
+
+    # ── 9. tools/r13_allocator_archive_replay.py (955-tool active, imported by d12, 2 stmts -> 2 pairs; SA #4) ──
+    r13_file = "tools/r13_allocator_archive_replay.py"
+    r13_d1 = _extract_d1_by_inventory_key(r13_file, repo_root)
+    r13_ns = _load_python_pg_namespace(r13_file, repo_root)
+    _add(ItemBSqlPair(
+        statement_id="r13_replay.market_next_session",
+        inventory_key="market:read:f14d6e51c9a94d6e",
+        batch="955-tool", domain="market", domains=("market",), file=r13_file,
+        pg_symbol="R13_MARKET_NEXT_SESSION_PG_SQL", direction="read",
+        d1_sql=r13_d1["market:read:f14d6e51c9a94d6e"],
+        pg_sql=r13_ns["R13_MARKET_NEXT_SESSION_PG_SQL"],
+    ))
+    _add(ItemBSqlPair(
+        statement_id="r13_replay.signal_dates",
+        inventory_key="paper:read:b5d7a3859dbf201b",
+        batch="955-tool", domain="paper", domains=("paper",), file=r13_file,
+        pg_symbol="R13_SIGNAL_DATES_PG_SQL", direction="read",
+        d1_sql=r13_d1["paper:read:b5d7a3859dbf201b"],
+        pg_sql=r13_ns["R13_SIGNAL_DATES_PG_SQL"],
+    ))
+
+    # ── 10. tools/finlab_rights_adjustment.py (955-tool active SQL emitter, 2 emitter stmts -> 10 pairs; SA #3) ──
+    ra_file = "tools/finlab_rights_adjustment.py"
+    ra_d1_ns, ra_pg_ns = _load_rights_adjustment_stdlib_namespaces(ra_file, repo_root)
+    ra_plan = _MiniPlanFrame([
+        {
+            "symbol": "3149",
+            "ex_date": "2026-07-17",
+            "prev_date": "2026-07-16",
+            "status": "applied",
+            "adj_prev": 121.55,
+            "adj_ex": 103.48,
+            "m": 0.9304812834224598,
+        },
+    ])
+    ra_stock_ids = {"3149": 42}
+    ra_anchors = {
+        "canonical_market_daily": {"3149": ("2026-07-13", 119.6)},
+        "stock_prices": {"3149": ("2026-07-13", 119.6)},
+    }
+    ra_d1_first = ra_d1_ns["first_stored_statements"](ra_plan, ra_stock_ids)
+    ra_pg_first = ra_pg_ns["first_stored_pg_sql"](ra_plan, ra_stock_ids)
+    for idx, tbl_sfx in enumerate(("canonical", "stock_prices")):
+        _add(ItemBSqlPair(
+            statement_id=f"rights_adj.first_stored_{tbl_sfx}",
+            inventory_key="market:read:ea91379c22e00380",
+            batch="955-tool", domain="market", domains=("market",), file=ra_file,
+            pg_symbol="first_stored_pg_sql", direction="read",
+            d1_sql=ra_d1_first[idx],
+            pg_sql=ra_pg_first[idx],
+            is_fragment=True,
+        ))
+    ra_d1_stmts = ra_d1_ns["d1_statements"](ra_plan, ra_stock_ids, (), ra_anchors)
+    ra_pg_stmts = ra_pg_ns["build_rights_adjustment_pg_sql"](ra_plan, ra_stock_ids, (), ra_anchors)
+    for kind, direction in (("preview", "read"), ("apply", "write"), ("rollback", "write"), ("explain", "read")):
+        for idx, tbl_sfx in enumerate(("canonical", "stock_prices")):
+            d1_txt = ra_d1_stmts[kind][idx]
+            pg_txt = ra_pg_stmts[kind][idx]
+            if "\n" in d1_txt and d1_txt.startswith("-- "):
+                d1_txt = d1_txt.split("\n", 1)[1]
+            if "\n" in pg_txt and pg_txt.startswith("-- "):
+                pg_txt = pg_txt.split("\n", 1)[1]
+            _add(ItemBSqlPair(
+                statement_id=f"rights_adj.{kind}_{tbl_sfx}",
+                inventory_key="market:read:a2ca347fa75d5781",
+                batch="955-tool", domain="market", domains=("market",), file=ra_file,
+                pg_symbol="build_rights_adjustment_pg_sql", direction=direction,
+                d1_sql=d1_txt,
+                pg_sql=pg_txt,
+                is_fragment=True,
+            ))
+
     return pairs
+
+
+class _MiniSeries(list):
+    def __eq__(self, other: Any) -> list[bool]:  # type: ignore[override]
+        return [x == other for x in self]
+
+    def __ge__(self, other: Any) -> list[bool]:
+        return [x >= other for x in self]
+
+
+class _MiniLoc:
+    def __init__(self, frame: "_MiniPlanFrame") -> None:
+        self._frame = frame
+
+    def __getitem__(self, key: tuple[list[bool], str]) -> list[Any]:
+        mask, col = key
+        return [row[col] for row, keep in zip(self._frame._rows, mask) if keep]
+
+
+class _MiniIloc:
+    def __init__(self, frame: "_MiniPlanFrame") -> None:
+        self._frame = frame
+
+    def __getitem__(self, sl: slice) -> "_MiniPlanFrame":
+        return _MiniPlanFrame(self._frame._rows[sl])
+
+
+class _MiniPlanFrame:
+    """Stdlib-only minimal DataFrame shim for executing live rights_adjustment SQL emitters in offline CI."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = list(rows)
+        self.loc = _MiniLoc(self)
+        self.iloc = _MiniIloc(self)
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, str):
+            return _MiniSeries(r[key] for r in self._rows)
+        if isinstance(key, list):
+            return _MiniPlanFrame([r for r, keep in zip(self._rows, key) if keep])
+        raise TypeError(f"Unsupported _MiniPlanFrame key: {type(key)}")
+
+    def sort_values(self, cols: list[str]) -> "_MiniPlanFrame":
+        return _MiniPlanFrame(sorted(self._rows, key=lambda r: tuple(r[c] for c in cols)))
+
+    def groupby(self, col: str, sort: bool = True) -> list[tuple[Any, "_MiniPlanFrame"]]:
+        buckets: dict[Any, list[dict[str, Any]]] = {}
+        for r in self._rows:
+            buckets.setdefault(r[col], []).append(r)
+        keys = sorted(buckets) if sort else list(buckets)
+        return [(k, _MiniPlanFrame(buckets[k])) for k in keys]
+
+    def itertuples(self, index: bool = False) -> list[Any]:
+        from types import SimpleNamespace
+        return [SimpleNamespace(**r) for r in self._rows]
+
+
+def _load_rights_adjustment_stdlib_namespaces(
+    rel_path: str,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Stdlib-only AST loader for both live D1 and live PG SQL emitters in `tools/finlab_rights_adjustment.py`."""
+    import ast
+
+    full = repo_root / rel_path
+    src = full.read_text(encoding="utf-8-sig")
+    tree = ast.parse(src, filename=str(full))
+    d1_names = {
+        "ADJUSTED_FIELDS", "D1_RATIO_TOL", "REBASE_LINEAGE", "TABLES",
+        "_lit", "_adj", "_adj_ratio", "_near", "_rebased", "_consistent",
+        "first_stored_statements", "d1_statements",
+    }
+    d1_nodes: list[ast.stmt] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if any(n in d1_names for n in names):
+                d1_nodes.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name in d1_names:
+            d1_nodes.append(node)
+    # `from __future__ import annotations` keeps type annotations strings (no pandas import at runtime)
+    future_import = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations", asname=None)], level=0)
+    mod_ast = ast.Module(body=[future_import, *d1_nodes], type_ignores=[])
+    ast.fix_missing_locations(mod_ast)
+    d1_ns: dict[str, Any] = {}
+    exec(compile(mod_ast, str(full), "exec"), d1_ns)
+    pg_ns = _load_python_pg_namespace(rel_path, repo_root)
+    return d1_ns, pg_ns
 
 
 def compute_pair_sha256(pair: ItemBSqlPair) -> dict[str, str]:

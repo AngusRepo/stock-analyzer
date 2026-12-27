@@ -248,10 +248,6 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 # ============================================================================
 # Card #955 Item B (955-tool active prod) — Additive PG-Native SQL Constants
 # ============================================================================
@@ -282,3 +278,7 @@ ON CONFLICT(date, dataset, field, category, source) DO UPDATE SET
   lineage_json=EXCLUDED.lineage_json,
   as_of_date=EXCLUDED.as_of_date
 """.strip()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

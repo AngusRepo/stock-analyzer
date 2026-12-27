@@ -152,12 +152,14 @@ SELECT pg_catalog.pg_get_indexdef(i.indexrelid) AS sql
  WHERE n.nspname = 'ops'
    AND tc.relname = 'artifact_hard_references'
    AND ic.relname = 'idx_allocator_forecast_active_refs_v1'
+   AND i.indisvalid
 `.trim()
 
 export function isValidAllocatorForecastIndexPgDef(indexdef) {
   const normalized = String(indexdef ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
-  return normalized.includes('on ops.artifact_hard_references')
-    && normalized.includes('(owner_id, artifact_id)')
-    && normalized.includes("owner_type = 'allocator_ev_forecast_run'")
-    && normalized.includes('active = 1')
+  // Exact tail, like the D1 check: an extra predicate or `active = 10` is a different partial index.
+  return normalized.startsWith('create index idx_allocator_forecast_active_refs_v1 on ops.artifact_hard_references ')
+    && normalized.endsWith(
+      "(owner_id, artifact_id) where ((owner_type = 'allocator_ev_forecast_run'::text) and (active = 1))",
+    )
 }

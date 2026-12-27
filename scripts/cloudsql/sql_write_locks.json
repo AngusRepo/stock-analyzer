@@ -42,10 +42,11 @@
         "SET LOCAL lock_timeout = '5s'",
         "UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL",
         "UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL",
         "UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL",
         "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
       ],
-      "rationale": "Reads MAX(period) across market.financials rows for stock_id before upserting valuation columns; serialized per stock_id with shared market:financials advisory xact lock + ORDER BY period ASC, id ASC FOR UPDATE under 5s lock_timeout."
+      "rationale": "Reads MAX(period) across market.financials rows for stock_id before upserting valuation columns; serialized per stock_id with shared market:financials advisory xact lock (batch-locked in ascending stock_id order via UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL for multi-stock transactions) + ORDER BY period ASC, id ASC FOR UPDATE under 5s lock_timeout (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
@@ -56,10 +57,11 @@
         "SET LOCAL lock_timeout = '5s'",
         "UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL",
         "UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL",
         "UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL",
         "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
       ],
-      "rationale": "Selects MAX(period) from market.financials for stock_id to target latest quarterly row; serialized per stock_id with shared market:financials advisory xact lock + FOR UPDATE row lock under 5s lock_timeout."
+      "rationale": "Selects MAX(period) from market.financials for stock_id to target latest quarterly row; serialized per stock_id with shared market:financials advisory xact lock (batch-locked in ascending stock_id order via UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL for multi-stock transactions; lock param is stock_id, 4th bind of UPDATE) + FOR UPDATE row lock under 5s lock_timeout (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
@@ -70,10 +72,11 @@
         "SET LOCAL lock_timeout = '5s'",
         "UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL",
         "UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL",
         "UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL",
         "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
       ],
-      "rationale": "NOT EXISTS guard on market.financials quarterly rows for stock_id; without shared market:financials per-stock advisory lock, concurrent READ COMMITTED transactions race between quarterly insert and valuation fallback insert."
+      "rationale": "NOT EXISTS guard on market.financials quarterly rows for stock_id; without shared market:financials per-stock advisory lock (batch-locked in ascending stock_id order via UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL for multi-stock transactions), concurrent READ COMMITTED transactions race between quarterly insert and valuation fallback insert (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
@@ -84,9 +87,10 @@
         "SET LOCAL lock_timeout = '5s'",
         "UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL",
         "UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL",
         "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
       ],
-      "rationale": "Quarterly financial upsert on market.financials creates/updates quarterly periods inspected by MAX(period) and NOT EXISTS valuation writes in the same sole-writer file; shares per-stock market:financials advisory xact lock under 5s lock_timeout (SPEC 12/26 #2 & PG009 symmetry)."
+      "rationale": "Quarterly financial upsert on market.financials creates/updates quarterly periods inspected by MAX(period) and NOT EXISTS valuation writes in the same sole-writer file; shares per-stock market:financials advisory xact lock (batch-locked in ascending stock_id order via UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL for multi-stock transactions) under 5s lock_timeout (SPEC 12/26 #2, PG009 symmetry; transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
@@ -159,7 +163,7 @@
         "FINLAB_EXTERNAL_EVIDENCE_ADVISORY_LOCK_PG_SQL",
         "market:external_evidence_items:upsert"
       ],
-      "rationale": "Aligned verbatim with PR #902 (tools/materialize_external_evidence_once.py): market.external_evidence_items lacks UNIQUE(source_id, source_url, published_at), so concurrent NOT EXISTS inserts must acquire pg_advisory_xact_lock(hashtext('market:external_evidence_items:upsert')) under 5s lock_timeout."
+      "rationale": "Aligned verbatim with PR #902 (tools/materialize_external_evidence_once.py): market.external_evidence_items lacks UNIQUE(source_id, source_url, published_at), so concurrent NOT EXISTS inserts (primary + fallback) must acquire pg_advisory_xact_lock(hashtext('market:external_evidence_items:upsert')) under 5s lock_timeout (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
@@ -172,7 +176,7 @@
         "FINLAB_TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL",
         "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))"
       ],
-      "rationale": "Aligned verbatim with PR #952 (worker/src/lib/tradingRestrictions.ts): shares per-source 'market:canonical_trading_restrictions:' advisory xact lock under 5s lock_timeout across all writers of market.canonical_trading_restrictions."
+      "rationale": "Aligned verbatim with PR #952 (worker/src/lib/tradingRestrictions.ts): shares per-source 'market:canonical_trading_restrictions:' advisory xact lock under 5s lock_timeout across all writers of market.canonical_trading_restrictions (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
@@ -186,7 +190,7 @@
         "FINLAB_TRADING_RESTRICTIONS_CLEANUP_ROW_LOCK_PG_SQL",
         "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))"
       ],
-      "rationale": "Aligned verbatim with PR #952 (worker/src/lib/tradingRestrictions.ts): acquires shared per-source 'market:canonical_trading_restrictions:' advisory xact lock + standalone ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE row lock before pruning old rows."
+      "rationale": "Aligned verbatim with PR #952 (worker/src/lib/tradingRestrictions.ts): acquires shared per-source 'market:canonical_trading_restrictions:' advisory xact lock + standalone ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE row lock before pruning old rows (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",

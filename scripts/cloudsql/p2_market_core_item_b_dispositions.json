@@ -6,8 +6,8 @@
   "summary": {
     "total_files": 27,
     "total_statements": 198,
-    "migrated_pg_native_statements": 116,
-    "non_pg_statements_count": 82,
+    "migrated_pg_native_statements": 122,
+    "non_pg_statements_count": 76,
     "by_batch": {
       "955-wait": {
         "files": 5,
@@ -18,10 +18,10 @@
       "955-tool": {
         "files": 18,
         "statements": 106,
-        "migrated_pg_native": 53,
+        "migrated_pg_native": 59,
         "non_sql_regex_pattern": 2,
-        "tool_retire_candidate": 42,
-        "local_sqlite_exempt": 8,
+        "tool_retire_candidate": 38,
+        "local_sqlite_exempt": 6,
         "retired_deleted_on_main": 1
       },
       "955-D1only": {
@@ -31,11 +31,11 @@
       }
     },
     "by_disposition": {
-      "migrated_pg_native": 116,
+      "migrated_pg_native": 122,
       "retired_deleted_on_main": 6,
       "non_sql_regex_pattern": 2,
-      "tool_retire_candidate": 42,
-      "local_sqlite_exempt": 8,
+      "tool_retire_candidate": 38,
+      "local_sqlite_exempt": 6,
       "d1_only_retire_candidate": 24
     }
   },
@@ -269,7 +269,7 @@
       "used_after_cutover": true,
       "origin_main_status": "active_unchanged",
       "callers_evidence": "CI/CD ACTIVE: invoked on every Worker deploy by .github/workflows/deploy-cloudflare.yml:176 and tools/deploy_units.py:39.",
-      "rationale": "All 8 inventory statements (10 live PG16 parity pairs, including pg_catalog.pg_indexes partial-index check + verifier helper for idx_allocator_forecast_active_refs_v1) migrated with additive PG-native SQL constants.",
+      "rationale": "All 8 inventory statements (10 live PG16 parity pairs, including tightened pg_catalog.pg_index indisvalid + exact partial-index tail check for idx_allocator_forecast_active_refs_v1) migrated with additive PG-native SQL constants. Actual cutover wiring to PG is tracked in Card #74 P2 (Claude SA Decision #2).",
       "statement_keys": [
         "core:read:55e120e3ecb8e01a",
         "learning:read:5ab898da593283c9",
@@ -307,13 +307,13 @@
       "file": "tools/finlab_rights_adjustment.py",
       "batch": "955-tool",
       "statement_count": 8,
-      "migrated_count": 0,
-      "non_pg_count": 8,
-      "disposition": "local_sqlite_exempt",
+      "migrated_count": 2,
+      "non_pg_count": 6,
+      "disposition": "migrated_pg_native",
       "used_after_cutover": true,
       "origin_main_status": "active_unchanged",
-      "callers_evidence": "Production caller tools/finlab_v4_remote_backfill.py:1658 only imports capture_rights() (pure in-memory pandas). CLI docstring: 'local files only, no network, no D1'. replay() executes strictly in sqlite3.connect(':memory:'); d1_statements()/first_stored_statements() only emit local .sql text files.",
-      "rationale": "Zero D1/PG network imports or connections (verified statically via Python AST + sqlite3-only). Per SPEC Rule #3 & PG010, local SQLite / offline SQL-emitting helper is NOT translated to PG.",
+      "callers_evidence": "Production caller tools/finlab_v4_remote_backfill.py:1658 imports capture_rights() (pure in-memory pandas); operator CLI emits production DB SQL files (first_stored.sql, preview.sql, explain.sql, apply.sql, rollback.sql, apply_pending.sql, rollback_pending.sql) via --dialect d1|pg (default d1).",
+      "rationale": "Per Claude SA Decision #3: added --dialect d1|pg (default d1 unchanged) + PG16 SQL generators (first_stored_pg_sql, build_rights_adjustment_pg_sql) covering the 2 production SQL-emitter inventory keys (10 live PG16 parity pairs across canonical_market_daily + stock_prices). Remaining 6 inventory keys are strictly inside replay() executing against local sqlite3.connect(':memory:') and remain local_sqlite_exempt.",
       "statement_keys": [
         "market:read:a2ca347fa75d5781",
         "market:read:ea91379c22e00380",
@@ -432,13 +432,13 @@
       "file": "tools/d12_allocator_replay.py",
       "batch": "955-tool",
       "statement_count": 2,
-      "migrated_count": 0,
-      "non_pg_count": 2,
-      "disposition": "tool_retire_candidate",
-      "used_after_cutover": false,
-      "origin_main_status": "unchanged_manual_cli",
-      "callers_evidence": "0 prod/cron/Cloud Run/CI callers (self-reference only).",
-      "rationale": "Completed historical D-12 allocator archive replay study CLI; 0 prod/cron/CI callers. Candidate for retirement.",
+      "migrated_count": 2,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_r4_gate_d12_receipt (updated on main in PR #894 on 12/22)",
+      "callers_evidence": "RELEASE-GATE ACTIVE: referenced in origin/live/r17-r21 docs/live/R4_GATE_M12.md:112 (--tool tools/d12_allocator_replay.py) to generate D-12 allocator day-pairs receipt whenever allocator decision identity changes; read-only via CountingQueryOnly.",
+      "rationale": "Per Claude CR 必改 #7 & SA Decision #4: moved from tool_retire_candidate to active; both read-only inventory statements migrated with additive PG-native SQL constants (SIGNAL_DATES_PG_SQL, MARKET_NEXT_SESSION_PG_SQL) + live PG16 parity.",
       "statement_keys": [
         "market:read:7c3bff45033d178f",
         "paper:read:223949ea85f55f15"
@@ -464,13 +464,13 @@
       "file": "tools/r13_allocator_archive_replay.py",
       "batch": "955-tool",
       "statement_count": 2,
-      "migrated_count": 0,
-      "non_pg_count": 2,
-      "disposition": "tool_retire_candidate",
-      "used_after_cutover": false,
-      "origin_main_status": "unchanged_manual_cli",
-      "callers_evidence": "0 prod/cron/Cloud Run/CI callers; only imported by offline study tools/d12_allocator_replay.py.",
-      "rationale": "Completed historical R13 allocator archive replay study helper; 0 prod/cron/CI callers. Candidate for retirement.",
+      "migrated_count": 2,
+      "non_pg_count": 0,
+      "disposition": "migrated_pg_native",
+      "used_after_cutover": true,
+      "origin_main_status": "active_r4_gate_dependency (imported by tools/d12_allocator_replay.py)",
+      "callers_evidence": "RELEASE-GATE ACTIVE: imported directly by tools/d12_allocator_replay.py:30 for R4_GATE_M12.md D-12 receipt generation; read-only via QueryOnly.",
+      "rationale": "Per Claude CR 必改 #7 & SA Decision #4: moved from tool_retire_candidate to active; both read-only inventory statements migrated with additive PG-native SQL constants (R13_MARKET_NEXT_SESSION_PG_SQL, R13_SIGNAL_DATES_PG_SQL) + live PG16 parity.",
       "statement_keys": [
         "market:read:f14d6e51c9a94d6e",
         "paper:read:b5d7a3859dbf201b"
@@ -611,10 +611,11 @@
       "used_after_cutover": false,
       "origin_main_status": "unchanged_d1_only",
       "callers_evidence": "0 cron/scheduled callers (infra/gcp-scheduler-jobs.json hits=0). Only SQL caller boundedDataDomainTableManifest(db: D1Database) is invoked exclusively by D1-to-D1 domain-split migration helpers dataDomainControlTableParity.ts (956-D1only) and dataDomainShadowBackfill.ts (956-D1only), reachable only via admin read/backfill endpoints.",
-      "rationale": "Per SPEC D1only rule: DO NOT translate. D1-to-D1 legacy domain-split shadow backfill manifest helper (takes D1Database); will not be called after PG cutover once D1 domain-split retirement closes. Hand to Claude/Wei for retirement.",
+      "rationale": "Per SPEC D1only rule & Claude SA Decision #5: DO NOT translate and DO NOT delete yet. D1-to-D1 legacy domain-split shadow backfill manifest helper (takes D1Database) is still reachable from an admin endpoint: after cutover, admin endpoint must return disabled (tracked in Card #1010). Hand retire-candidate list to Claude/Wei for post-cutover retirement.",
       "statement_keys": [
         "multi_domain:read:740c3823a25c36f7"
-      ]
+      ],
+      "post_cutover_action": "after cutover, admin endpoint must return disabled (tracked in Card #1010; Claude SA Decision #5)"
     }
   ],
   "migrated_statement_keys": [
@@ -659,6 +660,7 @@
     "market:read:705f95e929f116d0",
     "market:read:735edc1d7511aafb",
     "market:read:7c2a1c8898e51230",
+    "market:read:7c3bff45033d178f",
     "market:read:820a4debda070f4a",
     "market:read:8cf7e8d63e980d16",
     "market:read:936d1c09d20a64bf",
@@ -667,6 +669,7 @@
     "market:read:992b2c5611402d7b",
     "market:read:9bbd3961f7af0228",
     "market:read:9ec0c516a43e6424",
+    "market:read:a2ca347fa75d5781",
     "market:read:a7694ac2b8050cd7",
     "market:read:ab1a420d4cc2ff3c",
     "market:read:afd0aa36eef44645",
@@ -678,7 +681,9 @@
     "market:read:daac8b051f3ba6b7",
     "market:read:ea1ade6a0651fee5",
     "market:read:ea70f78374f5ee13",
+    "market:read:ea91379c22e00380",
     "market:read:ecec8960c65e7b57",
+    "market:read:f14d6e51c9a94d6e",
     "market:read:f5b629e41d5cceac",
     "market:read:faed9896ef2cf3d9",
     "market:read:fd3355743fb2b003",
@@ -731,6 +736,8 @@
     "ops:write:da0ebcb692dcbab4",
     "ops:write:edbcbda04a7cdee8",
     "ops:write:f0e945e48190983f",
+    "paper:read:223949ea85f55f15",
+    "paper:read:b5d7a3859dbf201b",
     "paper:read:f5cd2c6fd871221c",
     "system_meta:read:42ff56b35896386b",
     "system_meta:read:d5f61d9bae1d490d"
@@ -910,7 +917,7 @@
       "function": "replay",
       "direction": "read",
       "disposition": "local_sqlite_exempt",
-      "reason": "[local_sqlite_exempt] Zero D1/PG network imports or connections (verified statically via Python AST + sqlite3-only). Per SPEC Rule #3 & PG010, local SQLite / offline SQL-emitting helper is NOT translated to PG."
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
     },
     "market:read:15a63a406aed8d5f": {
       "file": "tools/opb_v3_offline_replay.py",
@@ -976,14 +983,6 @@
       "disposition": "d1_only_retire_candidate",
       "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. One-time historical D1 migration 0014 backfill tool; will not be called after PG cutover. Candidate for retirement."
     },
-    "market:read:7c3bff45033d178f": {
-      "file": "tools/d12_allocator_replay.py",
-      "batch": "955-tool",
-      "function": "<module>",
-      "direction": "read",
-      "disposition": "tool_retire_candidate",
-      "reason": "[tool_retire_candidate] Completed historical D-12 allocator archive replay study CLI; 0 prod/cron/CI callers. Candidate for retirement."
-    },
     "market:read:7fe60232d74aba70": {
       "file": "tools/opb_v3_offline_replay.py",
       "batch": "955-tool",
@@ -1014,15 +1013,7 @@
       "function": "replay",
       "direction": "read",
       "disposition": "local_sqlite_exempt",
-      "reason": "[local_sqlite_exempt] Zero D1/PG network imports or connections (verified statically via Python AST + sqlite3-only). Per SPEC Rule #3 & PG010, local SQLite / offline SQL-emitting helper is NOT translated to PG."
-    },
-    "market:read:a2ca347fa75d5781": {
-      "file": "tools/finlab_rights_adjustment.py",
-      "batch": "955-tool",
-      "function": "d1_statements",
-      "direction": "read",
-      "disposition": "local_sqlite_exempt",
-      "reason": "[local_sqlite_exempt] Zero D1/PG network imports or connections (verified statically via Python AST + sqlite3-only). Per SPEC Rule #3 & PG010, local SQLite / offline SQL-emitting helper is NOT translated to PG."
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
     },
     "market:read:a3c3b767638bdd0b": {
       "file": "tools/d1/mk4_large_trader_prune.py",
@@ -1118,7 +1109,7 @@
       "function": "replay",
       "direction": "read",
       "disposition": "local_sqlite_exempt",
-      "reason": "[local_sqlite_exempt] Zero D1/PG network imports or connections (verified statically via Python AST + sqlite3-only). Per SPEC Rule #3 & PG010, local SQLite / offline SQL-emitting helper is NOT translated to PG."
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
     },
     "market:read:e8df2d0b572aa36b": {
       "file": "scripts/backfill.ts",
@@ -1127,14 +1118,6 @@
       "direction": "read",
       "disposition": "tool_retire_candidate",
       "reason": "[tool_retire_candidate] Initial-launch one-time FinMind-to-single-D1 backfill script superseded by FinLab V4 canonical pipeline; never called in prod/cron/CI. Candidate for retirement after PG cutover."
-    },
-    "market:read:ea91379c22e00380": {
-      "file": "tools/finlab_rights_adjustment.py",
-      "batch": "955-tool",
-      "function": "first_stored_statements",
-      "direction": "read",
-      "disposition": "local_sqlite_exempt",
-      "reason": "[local_sqlite_exempt] Zero D1/PG network imports or connections (verified statically via Python AST + sqlite3-only). Per SPEC Rule #3 & PG010, local SQLite / offline SQL-emitting helper is NOT translated to PG."
     },
     "market:read:eb60e36d2470e56a": {
       "file": "tools/opb_v3_offline_replay.py",
@@ -1152,21 +1135,13 @@
       "disposition": "tool_retire_candidate",
       "reason": "[tool_retire_candidate] Unreferenced legacy duplicate of ml-controller/optuna_scripts/optuna_barrier.py (already covered in 955-b3); also writes local JSON instead of /api/admin/optuna-push. Candidate for retirement."
     },
-    "market:read:f14d6e51c9a94d6e": {
-      "file": "tools/r13_allocator_archive_replay.py",
-      "batch": "955-tool",
-      "function": "replay_date",
-      "direction": "read",
-      "disposition": "tool_retire_candidate",
-      "reason": "[tool_retire_candidate] Completed historical R13 allocator archive replay study helper; 0 prod/cron/CI callers. Candidate for retirement."
-    },
     "market:read:fb4dc183c396faa8": {
       "file": "tools/finlab_rights_adjustment.py",
       "batch": "955-tool",
       "function": "replay",
       "direction": "read",
       "disposition": "local_sqlite_exempt",
-      "reason": "[local_sqlite_exempt] Zero D1/PG network imports or connections (verified statically via Python AST + sqlite3-only). Per SPEC Rule #3 & PG010, local SQLite / offline SQL-emitting helper is NOT translated to PG."
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
     },
     "market:write:0f2520185837458a": {
       "file": "scripts/backfill.ts",
@@ -1190,7 +1165,7 @@
       "function": "replay",
       "direction": "write",
       "disposition": "local_sqlite_exempt",
-      "reason": "[local_sqlite_exempt] Zero D1/PG network imports or connections (verified statically via Python AST + sqlite3-only). Per SPEC Rule #3 & PG010, local SQLite / offline SQL-emitting helper is NOT translated to PG."
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
     },
     "market:write:2de5a2a52cef98cd": {
       "file": "tools/finlab_paper_benchmark_backfill.py",
@@ -1270,7 +1245,7 @@
       "function": "replay",
       "direction": "write",
       "disposition": "local_sqlite_exempt",
-      "reason": "[local_sqlite_exempt] Zero D1/PG network imports or connections (verified statically via Python AST + sqlite3-only). Per SPEC Rule #3 & PG010, local SQLite / offline SQL-emitting helper is NOT translated to PG."
+      "reason": "[local_sqlite_exempt] Strictly inside replay() executing against local sqlite3.connect(':memory:') for offline verification; production SQL-emitting functions (first_stored_statements, d1_statements) are migrated to PG via --dialect d1|pg (Claude SA Decision #3)."
     },
     "market:write:f1f5e0e47cecda01": {
       "file": "tools/d1/backfill_momentum_pool_definition.py",
@@ -1294,7 +1269,8 @@
       "function": "boundedDataDomainTableManifest",
       "direction": "read",
       "disposition": "d1_only_retire_candidate",
-      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule: DO NOT translate. D1-to-D1 legacy domain-split shadow backfill manifest helper (takes D1Database); will not be called after PG cutover once D1 domain-split retirement closes. Hand to Claude/Wei for retirement."
+      "reason": "[d1_only_retire_candidate] Per SPEC D1only rule & Claude SA Decision #5: DO NOT translate. Admin endpoint still reaches this D1-only helper: after cutover, admin endpoint must return disabled (tracked in Card #1010).",
+      "post_cutover_action": "after cutover, admin endpoint must return disabled (tracked in Card #1010)"
     },
     "multi_domain:read:9f373318da60946d": {
       "file": "ml-service/scripts/adaptive_meta_policy_replay.py",
@@ -1320,14 +1296,6 @@
       "disposition": "tool_retire_candidate",
       "reason": "[tool_retire_candidate] One-time manual historical paper benchmark backfill script calling Cloudflare D1 REST API directly; 0 scheduled or runtime callers. Candidate for retirement after PG cutover."
     },
-    "paper:read:223949ea85f55f15": {
-      "file": "tools/d12_allocator_replay.py",
-      "batch": "955-tool",
-      "function": "<module>",
-      "direction": "read",
-      "disposition": "tool_retire_candidate",
-      "reason": "[tool_retire_candidate] Completed historical D-12 allocator archive replay study CLI; 0 prod/cron/CI callers. Candidate for retirement."
-    },
     "paper:read:a92dae62b0a54914": {
       "file": "tools/opb_v3_offline_replay.py",
       "batch": "955-tool",
@@ -1335,14 +1303,6 @@
       "direction": "read",
       "disposition": "tool_retire_candidate",
       "reason": "[tool_retire_candidate] Completed offline OPB v3 evidence replay study CLI; 0 prod/cron/CI callers. Candidate for retirement or on-demand PG port only if re-run post-cutover."
-    },
-    "paper:read:b5d7a3859dbf201b": {
-      "file": "tools/r13_allocator_archive_replay.py",
-      "batch": "955-tool",
-      "function": "main",
-      "direction": "read",
-      "disposition": "tool_retire_candidate",
-      "reason": "[tool_retire_candidate] Completed historical R13 allocator archive replay study helper; 0 prod/cron/CI callers. Candidate for retirement."
     },
     "paper:read:c5ba147d8ef8761b": {
       "file": "tools/opb_v3_offline_replay.py",

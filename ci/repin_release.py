@@ -26,13 +26,14 @@ import tempfile
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
-for _entry in (str(ROOT / 'tools'), str(ROOT / 'tools' / 'release')):
+for _entry in (str(ROOT / 'ci'), str(ROOT / 'tools'), str(ROOT / 'tools' / 'release')):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
 import release  # noqa: E402
 import release_admission as admission  # noqa: E402
 import release_rollout as rollout  # noqa: E402
+import repin_static  # noqa: E402
 
 REPO_SLUG = 'AngusRepo/stock-analyzer'
 ACTIVE_RUN_STATUSES = frozenset({'queued', 'in_progress', 'waiting', 'pending', 'requested'})
@@ -123,7 +124,8 @@ class Deps:
     pr_body: Callable[[int], str] = default_pr_body
     esbuild_exec: Callable[[list[str], Path], subprocess.CompletedProcess[str]] = default_esbuild_exec
     bundle: Callable[[Path, Path], Path] | None = None
-    classify: Callable[[Path, str, str], dict[str, Any]] = admission.classify
+    classify: Callable[..., dict[str, Any]] = admission.classify
+    static_identities: Callable[[Path, str], dict[str, dict[str, str]]] = repin_static.static_source_identities
     live_sha: Callable[[], str] = release.live_controller_sha
     controller_runs_active: Callable[[], list[dict[str, Any]]] = default_controller_runs_active
     remote_main_sha: Callable[[Path], str] = default_remote_main_sha
@@ -556,11 +558,12 @@ def _render_pr_section(
 def _run_bundle(source: Path, out: Path, deps: Deps) -> Path:
     if deps.bundle is not None:
         return deps.bundle(source, out)
+    donor = None if os.environ.get('REPIN_SANDBOX') == '1' else deps.node_modules_donor
     return build_native_bundle(
         source,
         out,
         esbuild_exec=deps.esbuild_exec,
-        node_modules_donor=deps.node_modules_donor,
+        node_modules_donor=donor,
     )
 
 
@@ -907,7 +910,7 @@ def _board_header_patterns() -> tuple[re.Pattern[str], re.Pattern[str]]:
     return mark_live.BOARD_HEADER_LINE, mark_live.STANDALONE_BOARD_REF_LINE
 
 
-def parse_pr_fields(body: str | None, source: Path) -> dict[str, str]:
+def parse_pr_fields(body: str | None, source: Path, *, head: str = 'HEAD') -> dict[str, str]:
     """Parse Release-Id / Review / optional Policy-Chain-Sha256 from PR opening header block.
 
     Directly imports `BOARD_HEADER_LINE` and `STANDALONE_BOARD_REF_LINE` from `ci/board/mark_live.py`
@@ -915,6 +918,9 @@ def parse_pr_fields(body: str | None, source: Path) -> dict[str, str]:
     `stockvision-board#N`) is skipped cleanly, and requires any Board line to precede
     `Release-Id`/`Review`/`Policy-Chain-Sha256` (else `pr_fields_missing:board_header_order`) so
     `mark_live._header_board_refs` never stops before reaching the Board header.
+
+    G1: validates `Review` existence purely against git objects (`git cat-file -e` + regular blob
+    mode via `ls-tree`) at `head` without requiring a checked-out PR worktree.
     """
     board_header_re, standalone_board_re = _board_header_patterns()
     fields: dict[str, str] = {}
@@ -951,8 +957,7 @@ def parse_pr_fields(body: str | None, source: Path) -> dict[str, str]:
     review = fields.get('review', '')
     if not review or review.startswith('/') or '\\' in review or '..' in Path(review).parts:
         raise RepinError('pr_fields_missing:review')
-    review_path = (source.resolve() / review).resolve()
-    if source.resolve() not in review_path.parents or not review_path.is_file():
+    if not repin_static.git_path_is_regular_blob(source, head, review):
         raise RepinError('pr_fields_missing:review')
 
     chain_sha = fields.get('policy-chain-sha256', '')
@@ -996,7 +1001,12 @@ def run_detect(
     if not live:
         raise RepinError('live_sha_unavailable')
 
-    decision = deps.classify(source, live, head)
+    try:
+        identities = deps.static_identities(source, head)
+    except repin_static.StaticIdentityError as exc:
+        raise RepinError(exc.code, exc.detail) from None
+
+    decision = deps.classify(source, live, head, identities)
     mode = str(decision.get('mode') or '')
     if mode == 'reuse':
         result = {
@@ -1027,7 +1037,7 @@ def run_detect(
         return result
 
     pr_body_text = body if body is not None else deps.pr_body(pr_number)
-    parsed = parse_pr_fields(pr_body_text, source)
+    parsed = parse_pr_fields(pr_body_text, source, head=head)
     result = {
         'mode': 'new-grant',
         'pr_number': str(pr_number),

@@ -1,4 +1,4 @@
-"""Contract tests for .github/workflows/repin.yml and ci/requirements-repin.lock (Card #192 PR-1)."""
+"""Contract tests for .github/workflows/repin.yml, ci/requirements-repin.lock, and §5.2 approval guard (Card #192 PR A)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -16,6 +16,7 @@ if str(ROOT / 'ci') not in sys.path:
     sys.path.insert(0, str(ROOT / 'ci'))
 
 import check_repin_lock  # noqa: E402
+import check_repo_hygiene  # noqa: E402
 
 USES_PIN_RE = re.compile(r'^[^@]+@[0-9a-f]{40}$')
 
@@ -45,6 +46,9 @@ def test_repin_workflow_trigger_permissions_and_isolation_contract() -> None:
     assert set(on_block.keys()) == {'workflow_run'}
     assert on_block['workflow_run'] == {'workflows': ['ci'], 'types': ['requested']}
 
+    # SPEC §5.1: run-name binds workflow run to PR head SHA
+    assert wf.get('run-name') == 'repin ${{ github.event.workflow_run.head_sha }}'
+
     # Top-level permissions must be empty {}
     assert wf.get('permissions') == {}
 
@@ -52,16 +56,45 @@ def test_repin_workflow_trigger_permissions_and_isolation_contract() -> None:
     assert 'upload-artifact' not in raw
     assert 'secrets.' not in raw
 
+    # SPEC §5.3: workflow must never provide copy-paste authorization templates or prompts
+    for forbidden_prompt in ('請貼上', '範本', 'paste this', 'template'):
+        assert forbidden_prompt not in raw.lower()
+
     jobs = wf['jobs']
     assert set(jobs.keys()) == {'detect', 'repin'}
+
+    # SPEC §5.4: NO job may request `actions: write`, `deployments: write`, or `write-all`
+    for job_name, job in jobs.items():
+        perms = job.get('permissions')
+        assert perms != 'write-all', f'{job_name}: write-all forbidden'
+        if isinstance(perms, dict):
+            assert perms.get('actions') != 'write', f'{job_name}: actions: write forbidden'
+            assert perms.get('deployments') != 'write', f'{job_name}: deployments: write forbidden'
 
     detect = jobs['detect']
     detect_perms = detect.get('permissions') or {}
     assert 'id-token' not in detect_perms
     detect_if = str(detect.get('if') or '')
-    assert 'vars.CD_REPIN_ENABLED' in detect_if
+    # Toggle MUST default OFF (inert unless vars.CD_REPIN_ENABLED == 'true')
+    assert "vars.CD_REPIN_ENABLED == 'true'" in detect_if
     assert 'head_repository.full_name == github.repository' in detect_if
     assert "event == 'pull_request'" in detect_if
+
+    # SPEC §3 (G1): detect outputs MUST NOT include bundle_sha256
+    detect_outputs = detect.get('outputs') or {}
+    assert 'bundle_sha256' not in detect_outputs
+
+    # SPEC §3 (G1): detect job MUST NOT contain pip, npm, node, worktree add, or id-token
+    detect_yaml_str = yaml.safe_dump(detect)
+    detect_exec = '\n'.join(_strip_shell_comments(step.get('run', '')) for step in detect['steps'])
+    assert 'id-token' not in detect_yaml_str
+    assert 'setup-node' not in detect_yaml_str
+    for forbidden_tok in ('pip', 'npm', 'node', 'worktree add'):
+        assert forbidden_tok not in detect_exec.lower(), f'detect executable code must not contain {forbidden_tok!r}'
+    # detect still refuses tracked symlinks on the fetched PR git object
+    assert 'git -C main ls-tree -r "$HEAD_SHA"' in detect_exec
+    assert '120000' in detect_exec and 'pr_symlink_forbidden' in detect_exec
+    assert '--source main' in detect_exec
 
     repin = jobs['repin']
     assert repin.get('environment') == 'new-grant'
@@ -80,27 +113,27 @@ def test_repin_workflow_trigger_permissions_and_isolation_contract() -> None:
                     f'{job_name} step {step.get("name")}: must include a comment after set -e'
                 )
 
-    # CR r2 N1 layer 1: BOTH detect and repin jobs MUST refuse tracked symlinks (120000) and pre-existing pr/worker/node_modules
-    for job_name, job in (('detect', detect), ('repin', repin)):
-        job_code = '\n'.join(_strip_shell_comments(step.get('run', '')) for step in job['steps'])
-        assert 'git -C pr ls-files -s' in job_code, f'{job_name}: missing tracked symlink check'
-        assert '120000' in job_code and 'pr_symlink_forbidden' in job_code, f'{job_name}: missing pr_symlink_forbidden check'
-        assert '[ -e pr/worker/node_modules ]' in job_code and '[ -L pr/worker/node_modules ]' in job_code, (
-            f'{job_name}: missing pre-existing pr/worker/node_modules check'
-        )
-        assert 'pr_node_modules_forbidden' in job_code, f'{job_name}: missing pr_node_modules_forbidden error'
+    # CR r2 N1 layer 1: repin job MUST refuse tracked symlinks (120000) and pre-existing pr/worker/node_modules
+    repin_runs = '\n'.join(_strip_shell_comments(step.get('run', '')) for step in repin['steps'])
+    assert 'git -C pr ls-files -s' in repin_runs
+    assert '120000' in repin_runs and 'pr_symlink_forbidden' in repin_runs
+    assert '[ -e pr/worker/node_modules ]' in repin_runs and '[ -L pr/worker/node_modules ]' in repin_runs
+    assert 'pr_node_modules_forbidden' in repin_runs
 
     # CR r2 S1: repin job MUST bind head_sha/head_branch directly from github.event.workflow_run (never detect outputs)
     # and MUST reject head_branch == default_branch.
     repin_yaml_str = yaml.safe_dump(repin)
     assert 'needs.detect.outputs.head_sha' not in repin_yaml_str
     assert 'needs.detect.outputs.head_branch' not in repin_yaml_str
+    assert 'needs.detect.outputs.bundle_sha256' not in repin_yaml_str
     assert 'github.event.workflow_run.head_sha' in repin_yaml_str
     assert 'github.event.workflow_run.head_branch' in repin_yaml_str
     assert 'github.event.repository.default_branch' in repin_yaml_str
 
+    # SPEC §5.3: approval read step must require --release-id
+    assert '--release-id "$RELEASE_ID"' in repin_runs
+
     # repin job must NEVER execute pr/ python or node binaries directly; push must never use --force
-    repin_runs = '\n'.join(_strip_shell_comments(step.get('run', '')) for step in repin['steps'])
     assert not re.search(r'(?:python3?|node)\s+pr/', repin_runs)
     assert not re.search(r'\bpr/[^\s]*\.(?:py|js|mjs|cjs|ts)\b', repin_runs)
     assert '--force' not in repin_runs
@@ -124,7 +157,7 @@ def test_repin_workflow_trigger_permissions_and_isolation_contract() -> None:
     conc_group = str((wf.get('concurrency') or {}).get('group') or '')
     assert 'head_repository.full_name' in conc_group
 
-    # F5: detect job executes PR code so it MUST NOT write to default-branch pip cache
+    # detect setup-python must not write to default-branch pip cache
     for step in detect['steps']:
         if str(step.get('uses') or '').startswith('actions/setup-python@'):
             assert 'cache' not in (step.get('with') or {}), 'detect setup-python must not use pip cache'
@@ -160,12 +193,20 @@ def test_repin_workflow_trigger_permissions_and_isolation_contract() -> None:
             assert 'pgrep -u repin-sandbox' in run_code
     assert npm_indices, 'expected npm sandbox step in repin job'
 
-    # CR r2 N1 layer 5: selftest MUST run AFTER npm step and BEFORE auth, passing --venv
+    # CR r2 N1 layer 5 + G1: selftest MUST run AFTER npm step, followed by sandbox_bundle, all BEFORE auth
     step_ids_and_names = [(s.get('id'), s.get('name', '')) for s in repin['steps']]
     selftest_idx = next(i for i, (_, name) in enumerate(step_ids_and_names) if 'selftest' in name.lower())
-    assert max(npm_indices) < selftest_idx < auth_idx
+    sandbox_bundle_idx = next(i for i, (sid, _) in enumerate(step_ids_and_names) if sid == 'sandbox_bundle')
+    assert max(npm_indices) < selftest_idx < sandbox_bundle_idx < auth_idx
     selftest_code = _strip_shell_comments(repin['steps'][selftest_idx]['run'])
     assert '--venv "$RUNNER_TEMP/venv"' in selftest_code
+    bundle_code = _strip_shell_comments(repin['steps'][sandbox_bundle_idx]['run'])
+    assert 'main/ci/repin_snapshot.py bundle' in bundle_code
+
+    # G1: repin_run must consume EXPECT_BUNDLE_SHA256 from steps.sandbox_bundle.outputs.bundle_sha256
+    repin_run_idx = next(i for i, (sid, _) in enumerate(step_ids_and_names) if sid == 'repin_run')
+    repin_run_env = repin['steps'][repin_run_idx].get('env') or {}
+    assert repin_run_env.get('EXPECT_BUNDLE_SHA256') == '${{ steps.sandbox_bundle.outputs.bundle_sha256 }}'
 
     # F3 + N1 layer 4: push step MUST NOT embed PAT in URL/argv; must pass via GIT_CONFIG extraheader env,
     # disable hooks (`-c core.hooksPath=/dev/null`), and strip env via `env -i`.
@@ -179,7 +220,6 @@ def test_repin_workflow_trigger_permissions_and_isolation_contract() -> None:
 
     # F4(5): real gha-creds-*.json unreadable check MUST run after auth and before repin_run
     real_creds_idx = next(i for i, (_, name) in enumerate(step_ids_and_names) if 'real gha-creds' in name.lower())
-    repin_run_idx = next(i for i, (sid, _) in enumerate(step_ids_and_names) if sid == 'repin_run')
     assert auth_idx < real_creds_idx < repin_run_idx
     real_creds_run = _strip_shell_comments(repin['steps'][real_creds_idx]['run'])
     assert 'sudo -u repin-sandbox test -r' in real_creds_run
@@ -198,3 +238,10 @@ def test_requirements_repin_lock_matches_constraints_1_to_1_with_hashes() -> Non
     got, hash_errors = check_repin_lock.parse_lock(LOCK_PATH)
     assert hash_errors == []
     assert len(got) >= 150
+
+
+def test_no_github_approval_automation_across_ci_tools_scripts_and_workflows() -> None:
+    """SPEC §5.2: ci/, tools/, scripts/, .github/ must NEVER call GitHub approval APIs/CLIs."""
+    all_files = check_repo_hygiene.list_repo_files(ROOT)
+    findings = check_repo_hygiene.check_no_github_approval_automation(ROOT, all_files)
+    assert findings == [], '\n'.join(findings)

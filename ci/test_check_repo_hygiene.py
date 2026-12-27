@@ -614,6 +614,28 @@ class RepoHygieneTests(unittest.TestCase):
                 f"Expected allowlisted file proxy call to fail, got: {findings_allowlisted_proxy}",
             )
 
+    def test_github_approval_api_guard_blocks_programmatic_approvals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "AGENTS.md", "# Router\n")
+            _write(root, "ci/benign.py", "print('hello')\n")
+            _write(root, "ml-controller/tests/test_example.py", "url = '/actions/runs/1/pending_deployments'\n")
+            self.assertEqual(hygiene.run_all_checks(root), [])
+
+            _write(root, "ci/bad_deploy.py", "url = '/repos/o/r/actions/runs/1/pending_deployments'\n")
+            _write(root, "tools/bad_cli.sh", "gh run review 123 --approve\n")
+            _write(root, "scripts/bad_pr.sh", "gh pr review 42 --approve\n")
+            _write(root, ".github/workflows/bad.yml", "run: gh api /repos/o/r/pulls/5/reviews -f event=APPROVE\n")
+
+            findings = hygiene.run_all_checks(root)
+            joined = "\n".join(findings)
+            self.assertIn("github-approval-api-forbidden: ci/bad_deploy.py references pending_deployments", joined)
+            self.assertIn("github-approval-api-forbidden: tools/bad_cli.sh references gh run review", joined)
+            self.assertIn("github-approval-api-forbidden: scripts/bad_pr.sh references gh pr review --approve", joined)
+            self.assertIn("github-approval-api-forbidden: .github/workflows/bad.yml references /pulls/.../reviews", joined)
+            self.assertNotIn("ci/benign.py", joined)
+            self.assertNotIn("ml-controller/tests/test_example.py", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

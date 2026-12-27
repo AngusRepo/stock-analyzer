@@ -7,7 +7,6 @@ import { ROUTE_NAV_ARTIFACT_VERSION, readRouteNavReceipt, routeReceiptHash } fro
 import { observeRouteCanonicalUse } from './navScreenerObservation'
 import { inspectAllocatorEvMaturityCoverage } from './allocatorEvDailyLifecycle'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import type { IpoShadowReadModel } from './ipoShadowReadModel'
 import { readPairedNav, type PairedNavReadModel } from './pairedNavReadModel'
 import {
   adaptExpectedReturnCandidate,
@@ -237,7 +236,6 @@ export interface StrategyRouteBundleMaturity {
 export interface PipelineDecisionMaturityPacket {
   l4_distribution?: { operating_mode?: string; residual_model?: string; status: string; plan?: unknown; daily_review?: { trade_date: string; revision: number; checksum: string; finalized_at: string; weights: Record<string, number>; reasons: Record<string, string[]> } | null; symbol_names?: Record<string, string>; reason?: string; efficacy_status?: string; acceptance_mode?: string }
   active_ml_ensemble?: ActiveMlEnsembleVersion
-  ipo_shadow?: IpoShadowReadModel
   paired_nav_shadow?: PairedNavReadModel
   schema_version: 'pipeline-decision-maturity-v2'
   requested_date: string

@@ -28,7 +28,7 @@ from services.modal_client import batch_predict_contract
 from services.trading_config_loader import DEFAULT_REQUIRED_CONFIG
 from routers import paper_corporate, paired_nav, research_validation, news, deploy_consistency, pg_mirror_ops
 
-from routers import predict, retrain_trigger, retrain_followup, verify, recommend, risk, status, sector_flow, backtest, pipeline, audit, adversarial, regime, walk_forward, model_pool, config_pool, admin, research_benchmark, dataset_snapshots, meta_learning, paper_challenger, breeze2, finlab, external_evidence, strategy_similarity, strategy_mining, screener, l4_alpha_ev, allocator_ev_fusion, opb_arm_prior, s12_structure, mops_openapi_archive
+from routers import predict, retrain_trigger, retrain_followup, verify, recommend, risk, status, sector_flow, backtest, pipeline, audit, adversarial, regime, regime_shadow, walk_forward, model_pool, config_pool, admin, research_benchmark, dataset_snapshots, paper_challenger, breeze2, finlab, external_evidence, strategy_similarity, strategy_mining, screener, l4_alpha_ev, allocator_ev_fusion, opb_arm_prior, s12_structure, mops_openapi_archive
 # 2026-04-07 Phase 1.6: Optuna routes 從 Modal 移到 Cloud Run
 try:
     from routers import optuna as optuna_router
@@ -110,6 +110,8 @@ app.include_router(audit.router,       dependencies=[Depends(verify_token)])
 app.include_router(adversarial.router, dependencies=[Depends(verify_token)])
 # 2026-04-17 #30: HMM regime → ml:regime KV (Sprint 4-2 revisit)
 app.include_router(regime.router,   dependencies=[Depends(verify_token)])
+# 2026-12-21 #733: HMM v4 shadow dual-run (GCS-only; isolated from v2 serving)
+app.include_router(regime_shadow.router, dependencies=[Depends(verify_token)])
 # 2026-04-17 #32: Sprint 6b walk-forward ML retrain orchestrator
 app.include_router(walk_forward.router, dependencies=[Depends(verify_token)])
 app.include_router(news.router, dependencies=[Depends(verify_token)])
@@ -122,7 +124,6 @@ app.include_router(research_validation.router, dependencies=[Depends(verify_toke
 app.include_router(admin.router,        dependencies=[Depends(verify_token)])
 app.include_router(research_benchmark.router, dependencies=[Depends(verify_token)])
 app.include_router(dataset_snapshots.router, dependencies=[Depends(verify_token)])
-app.include_router(meta_learning.router, dependencies=[Depends(verify_token)])
 app.include_router(paper_challenger.router, dependencies=[Depends(verify_token)])
 app.include_router(paper_corporate.router, dependencies=[Depends(verify_token)])
 app.include_router(paired_nav.router, dependencies=[Depends(verify_token)])

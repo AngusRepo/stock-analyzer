@@ -2370,6 +2370,7 @@ export async function runStrategyNeutralRelabelForDate(
       'evaluable', 'evaluability_status', 'unavailable_reason',
       'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json',
     ],
+    extraReturningColumns: ['date'],
   }))
   let decisionLogUpdated = 0
   for (let offset = 0; offset < decisionStatements.length; offset += D1_DECISION_UPDATE_BATCH_SIZE) {

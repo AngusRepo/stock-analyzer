@@ -226,7 +226,13 @@ def test_1221_1216_four_odd_lot_static_book_replays_transition_from_blocked_to_p
             "market_reference": {"reference_price": 80.5, "limit_up": 88.5, "limit_down": 72.5},
         }
         if with_header:
-            pkt["execution_quote_max_age_ms"] = {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}
+            pkt["execution_quote_max_age_ms"] = {
+                "book": 1500,
+                "l5_board": 3000,
+                "l5_odd_lot": 600_000,
+                "odd_lot_connection_alive": 60_000,
+                "odd_lot_stale_board_price_max_ticks": 5,
+            }
 
         class HubResp:
             status_code = 200
@@ -247,6 +253,7 @@ def test_1221_1216_four_odd_lot_static_book_replays_transition_from_blocked_to_p
                             "confirmed_at": (replay_now - timedelta(milliseconds=quote_age_ms)).isoformat(),
                             "confirmation_mode": "quote_session_static_book",
                             "stream_heartbeat_age_ms": heartbeat_ms,
+                            "static_source_max_age_ms": 600_000,
                             "session_epoch": 3,
                         }
                     },

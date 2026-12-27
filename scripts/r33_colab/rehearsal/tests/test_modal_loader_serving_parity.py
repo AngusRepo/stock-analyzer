@@ -293,12 +293,14 @@ def test_parity_gnn_pt_applies_standardization_and_real_graph_zero_diff() -> Non
 
 def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -> None:
     """CR r2 F1: ALSTM MUST call `app.alstm_family.predict_payloads` with checkpoint `input_normalization` (0 diff)."""
-    _require_deps("torch", "scipy")
+    _require_deps("torch", "scipy", "polars")
     from datetime import date, timedelta
+    import polars as pl
     import torch
 
     from app import alstm_family as fam
     from app import serving_resolver
+    from services.training_session_calendar import price_session_dates
 
     torch.manual_seed(11)
     rng = np.random.default_rng(105)
@@ -307,6 +309,14 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
     start = date(2026, 9, 1)
     cal_days = [(start + timedelta(days=i)).isoformat() for i in range(n_days)]
     signal_date = cal_days[-1]
+    # Full-market reference calendar via training_session_calendar.price_session_dates(close.parquet) (Card #649 F1+F3)
+    market_close_buf = io.BytesIO()
+    pl.DataFrame({
+        "date": cal_days,
+        **{f"{1000 + i:04d}": [100.0 + i * 0.1] * n_days for i in range(105)},
+    }).write_parquet(market_close_buf)
+    expected_sessions = price_session_dates(market_close_buf.getvalue())
+    assert expected_sessions == cal_days
 
     payloads: list[dict[str, Any]] = []
     for sym_i, sym in enumerate(symbols):
@@ -366,12 +376,16 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
     art_bytes = buf.getvalue()
     meta["checksum"] = _sha256_prefixed(art_bytes)
 
-    expected_rows, _ = fam.predict_payloads(model, norm_stats, payloads, signal_date=signal_date, device="cpu")
+    expected_rows, _ = fam.predict_payloads(
+        model, norm_stats, payloads, signal_date=signal_date, expected_sessions=expected_sessions, device="cpu"
+    )
     expected = np.asarray([float(r["raw_score"]) for r in expected_rows], dtype=np.float64)
 
     # Sanity check: wrong (identity) normalization changes output significantly.
     id_norm = {"median": [0.0] * 360, "scale": [1.0] * 360}
-    unnorm_rows, _ = fam.predict_payloads(model, id_norm, payloads, signal_date=signal_date, device="cpu")
+    unnorm_rows, _ = fam.predict_payloads(
+        model, id_norm, payloads, signal_date=signal_date, expected_sessions=expected_sessions, device="cpu"
+    )
     unnorm = np.asarray([float(r["raw_score"]) for r in unnorm_rows], dtype=np.float64)
     assert float(np.max(np.abs(unnorm - expected))) > 1e-3
 
@@ -389,6 +403,7 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
                     "signal_date": signal_date,
                     "symbols": symbols,
                     "payloads": payloads,
+                    "expected_sessions": expected_sessions,
                 }
             },
         },
@@ -426,6 +441,7 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
                     "signal_date": signal_date,
                     "symbols": symbols,
                     "payloads": payloads,
+                    "expected_sessions": expected_sessions,
                 }
             },
         },
@@ -438,6 +454,25 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
         expected_image_id=expected_image_id,
     )
     assert any(e.startswith("serving_artifact_blocked:artifact_target_semantic_missing") for e in errs_no_tsv)
+
+    # Card #649 F1 negative check: fixture omitting expected_sessions MUST fail explicitly (never synthesize from payloads).
+    for bad_fx in (
+        {"signal_date": signal_date, "symbols": symbols, "payloads": payloads},
+        {"signal_date": signal_date, "symbols": symbols, "payloads": payloads, "expected_sessions": []},
+    ):
+        with pytest.raises(RuntimeError, match="alstm_serving_fixture_expected_sessions_missing"):
+            _load_serving_in_modal_container({
+                "alias": "ALSTM",
+                "base_family": "ALSTM",
+                "artifact_filename": "ALSTM.pt",
+                "artifact_bytes": art_bytes,
+                "metadata_bytes": json.dumps(meta).encode("utf-8"),
+                "fixture_payload": {
+                    "as_of": signal_date,
+                    "symbols": symbols,
+                    "by_alias": {"ALSTM": bad_fx},
+                },
+            })
 
 
 @pytest.mark.parametrize("model_name", ["PatchTST", "iTransformer"])

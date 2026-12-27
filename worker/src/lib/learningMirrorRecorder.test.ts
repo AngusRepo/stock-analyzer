@@ -4569,3 +4569,455 @@ test('Card #952 CR r2 S2: markRowImageStatement called BEFORE .bind() preserves 
     rawSqlite.close()
   }
 })
+
+// ── 48. Card #961 #1: Batch-atomic chunking never splits a D1 batch across flushes; oversized single group warns + alerts ──
+
+test('Card #961 #1: chunk splitting respects D1 batch group boundaries at entry #200 and byte cap, and alerts on oversized single group', async () => {
+  // (A) Entry #200 falls right between DELETE and receipt inside a single D1 batch (group 200) -> MUST stay intact!
+  const flushedA: LearningMirrorFlushPayload[] = []
+  const warnsA: string[] = []
+  const splitAlertsA: Array<{ group: number; entryCount: number }> = []
+  const recorderA = new LearningMirrorRecorder({
+    source: 'worker',
+    maxBufferEntries: 200,
+    logger: { warn: (m) => { warnsA.push(m) }, error: () => {} },
+    sink: {
+      async sendFlush(payload) {
+        flushedA.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onOversizedGroupSplit(info) {
+        splitAlertsA.push({ group: info.group, entryCount: info.entryCount })
+      },
+    },
+  })
+
+  for (let i = 1; i <= 199; i += 1) {
+    recorderA.recordSingle(
+      'INSERT INTO predictions (id, stock_id) VALUES (?, ?)',
+      [i, 2330],
+      { changes: 1, last_row_id: i },
+    )
+  }
+  // Batch #200: entry #200 is DELETE, entry #201 is receipt using changes() -> MUST NEVER be split!
+  recorderA.recordBatch([
+    {
+      sql: 'DELETE FROM predictions WHERE prediction_date < ?',
+      params: ['2025-01-01'],
+      d1Meta: { changes: 12, last_row_id: null },
+    },
+    {
+      sql: 'INSERT INTO learning_retention_releases_v1 (artifact_id, dataset_id, rows_deleted) VALUES (?, ?, changes())',
+      params: ['art-200', 'predictions'],
+      d1Meta: { changes: 1, last_row_id: 200 },
+    },
+  ])
+  await recorderA.finishInvocation()
+
+  assert.equal(flushedA.length, 2, `expected 2 chunks (199 singles + 2-stmt batch), got ${flushedA.length}`)
+  assert.equal(flushedA[0].entries.length, 199, 'chunk 1 must stop before group 200 instead of cutting at index 200')
+  assert.equal(flushedA[1].entries.length, 2, 'chunk 2 must keep the entire 2-statement batch intact')
+  assert.equal(flushedA[1].entries[0].group, flushedA[1].entries[1].group, 'DELETE and receipt must share group in chunk 2')
+  assert.ok(
+    flushedA[1].entries[0].type !== 'row_image' && flushedA[1].entries[0].sql.startsWith('DELETE FROM predictions'),
+  )
+  assert.ok(
+    flushedA[1].entries[1].type !== 'row_image' && flushedA[1].entries[1].sql.includes('learning_retention_releases_v1'),
+  )
+  assert.equal(splitAlertsA.length, 0, 'normal group boundary split must NOT emit oversized-group alert')
+  assert.equal(warnsA.filter((w) => w.includes('batch_group_split_exceeded_cap')).length, 0)
+
+  // (B) Byte-cap boundary falls mid-batch -> flush BEFORE the batch so batch stays intact in next chunk!
+  const flushedB: LearningMirrorFlushPayload[] = []
+  const splitAlertsB: number[] = []
+  const recorderB = new LearningMirrorRecorder({
+    source: 'worker',
+    maxBufferEntries: 200,
+    maxBufferBytes: 700,
+    logger: { warn: () => {}, error: () => {} },
+    sink: {
+      async sendFlush(payload) {
+        flushedB.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onOversizedGroupSplit(info) {
+        splitAlertsB.push(info.group)
+      },
+    },
+  })
+  recorderB.recordSingle(
+    'INSERT INTO predictions (id, stock_id) VALUES (?, ?)',
+    [1, 'x'.repeat(220)],
+    { changes: 1, last_row_id: 1 },
+  )
+  recorderB.recordBatch([
+    {
+      sql: 'DELETE FROM predictions WHERE prediction_date = ?',
+      params: ['2026-12-20'],
+      d1Meta: { changes: 5, last_row_id: null },
+    },
+    {
+      sql: 'INSERT INTO learning_retention_releases_v1 (artifact_id, rows_deleted) VALUES (?, changes())',
+      params: ['art-bytes'],
+      d1Meta: { changes: 1, last_row_id: 2 },
+    },
+  ])
+  await recorderB.finishInvocation()
+
+  assert.equal(flushedB.length, 2, `byte-cap split must yield 2 chunks, got ${flushedB.length}`)
+  assert.equal(flushedB[0].entries.length, 1)
+  assert.equal(flushedB[1].entries.length, 2)
+  assert.equal(flushedB[1].entries[0].group, flushedB[1].entries[1].group)
+  assert.equal(splitAlertsB.length, 0)
+
+  // (C1) Card #961 CR r1 F2: single 250-entry batch under 2 MiB (e.g. strategyLearning.ts:529)
+  // MUST flush intact as 1 chunk with 0 oversized alerts!
+  const flushedC1: LearningMirrorFlushPayload[] = []
+  const warnsC1: string[] = []
+  const alertsC1: Array<{ event: string; summary: string }> = []
+  const recorderC1 = new LearningMirrorRecorder({
+    source: 'worker',
+    maxBufferEntries: 200,
+    maxBufferBytes: 2 * 1024 * 1024,
+    logger: { warn: (m) => { warnsC1.push(m) }, error: () => {} },
+    sink: {
+      async sendFlush(payload) {
+        flushedC1.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onOversizedGroupSplit(info) {
+        alertsC1.push({ event: 'batch_group_split_exceeded_cap', summary: `entry_count=${info.entryCount}` })
+      },
+    },
+  })
+  recorderC1.recordBatch(
+    Array.from({ length: 250 }, (_, idx) => ({
+      sql: 'INSERT INTO predictions (id, stock_id) VALUES (?, ?)',
+      params: [idx + 1, 2330],
+      d1Meta: { changes: 1, last_row_id: idx + 1 },
+    })),
+  )
+  await recorderC1.finishInvocation()
+
+  assert.equal(flushedC1.length, 1, `single 250-entry batch under 2 MiB must flush as 1 intact chunk, got ${flushedC1.length}`)
+  assert.equal(flushedC1[0].entries.length, 250)
+  assert.equal(alertsC1.length, 0, '250-entry batch under 2 MiB must emit 0 oversized alerts')
+  assert.equal(warnsC1.filter((w) => w.includes('batch_group_split_exceeded_cap')).length, 0)
+
+  // (C2) Card #961 CR r1 F2: single 201-entry batch (200 DELETEs + receipt at #201, under 2 MiB)
+  // MUST flush intact as 1 chunk so receipt is NEVER separated from DELETEs, with 0 alerts!
+  const flushedC2: LearningMirrorFlushPayload[] = []
+  const alertsC2: number[] = []
+  const recorderC2 = new LearningMirrorRecorder({
+    source: 'worker',
+    maxBufferEntries: 200,
+    maxBufferBytes: 2 * 1024 * 1024,
+    logger: { warn: () => {}, error: () => {} },
+    sink: {
+      async sendFlush(payload) {
+        flushedC2.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onOversizedGroupSplit(info) {
+        alertsC2.push(info.group)
+      },
+    },
+  })
+  recorderC2.recordBatch([
+    ...Array.from({ length: 200 }, (_, idx) => ({
+      sql: 'DELETE FROM predictions WHERE id = ?',
+      params: [idx + 1],
+      d1Meta: { changes: 1, last_row_id: null },
+    })),
+    {
+      sql: 'INSERT INTO learning_retention_releases_v1 (artifact_id, dataset_id, rows_deleted) VALUES (?, ?, changes())',
+      params: ['art-201', 'predictions'],
+      d1Meta: { changes: 1, last_row_id: 201 },
+    },
+  ])
+  await recorderC2.finishInvocation()
+
+  assert.equal(flushedC2.length, 1, `single 201-entry batch under 2 MiB must flush as 1 intact chunk, got ${flushedC2.length}`)
+  assert.equal(flushedC2[0].entries.length, 201)
+  assert.equal(flushedC2[0].entries[199].group, flushedC2[0].entries[200].group)
+  assert.ok(
+    flushedC2[0].entries[200].type !== 'row_image' &&
+      flushedC2[0].entries[200].sql.includes('learning_retention_releases_v1'),
+  )
+  assert.equal(alertsC2.length, 0)
+
+  // (D) Single group itself exceeds maxBufferBytes -> splits mid-group AND emits warning + sink onAlert!
+  const alertsD: Array<{ event: string; summary: string }> = []
+  const warnsD: string[] = []
+  const sentBodiesD: LearningMirrorFlushPayload[] = []
+  const kvD = createFakeKv({})
+  const opsDbD = createFakeOpsD1()
+  const sinkD = createWorkerHttpMirrorSink({
+    env: {
+      KV: kvD.kv,
+      OPS_DB: opsDbD.db,
+      ML_CONTROLLER_URL: 'https://controller.example',
+      PG_MIRROR_HMAC_KEY: 'test-hmac-secret',
+    },
+    source: 'worker',
+    logger: { warn: (m) => { warnsD.push(m) }, error: () => {} },
+    onAlert: (event, summary) => { alertsD.push({ event, summary }) },
+    fetchImpl: (async (_url, init) => {
+      sentBodiesD.push(JSON.parse(String(init?.body ?? '{}')) as LearningMirrorFlushPayload)
+      return new Response(JSON.stringify({ status: 'applied' }), { status: 200 })
+    }) as typeof fetch,
+  })
+  const recorderD = new LearningMirrorRecorder({
+    source: 'worker',
+    maxBufferEntries: 200,
+    maxBufferBytes: 900,
+    logger: { warn: (m) => { warnsD.push(m) }, error: () => {} },
+    sink: sinkD,
+  })
+  recorderD.recordBatch(
+    Array.from({ length: 5 }, (_, idx) => ({
+      sql: 'INSERT INTO predictions (id, stock_id) VALUES (?, ?)',
+      params: [idx + 1, 'p'.repeat(180)],
+      d1Meta: { changes: 1, last_row_id: idx + 1 },
+    })),
+  )
+  await recorderD.finishInvocation()
+
+  assert.ok(sentBodiesD.length >= 2, `5-entry single group exceeding maxBufferBytes must split into >=2 chunks, got ${sentBodiesD.length}`)
+  assert.equal(
+    sentBodiesD.reduce((sum, p) => sum + p.entries.length, 0),
+    5,
+    'all 5 entries of oversized byte-split group must still be delivered in order',
+  )
+  assert.ok(
+    warnsD.some((w) => w.includes('batch_group_split_exceeded_cap') && w.includes('entry_count=5')),
+    `expected batch_group_split_exceeded_cap warning, got ${JSON.stringify(warnsD)}`,
+  )
+  assert.ok(
+    alertsD.some((a) => a.event === 'batch_group_split_exceeded_cap' && a.summary.includes('entry_count=5')),
+    `expected batch_group_split_exceeded_cap onAlert, got ${JSON.stringify(alertsD)}`,
+  )
+})
+
+// ── 49. Card #961 #3: row_image meta.changes vs returned row count mismatch writes table_dirty + alert ──
+
+test('Card #961 #3: row_image meta.changes !== RETURNING row count writes table_dirty and emits alert across run/all/batch', async () => {
+  const alerts: Array<{ event: string; summary: string }> = []
+  const warns: string[] = []
+  const opsDb = createFakeOpsD1()
+  const kv = createFakeKv({})
+  const sink = createWorkerHttpMirrorSink({
+    env: {
+      KV: kv.kv,
+      OPS_DB: opsDb.db,
+      ML_CONTROLLER_URL: 'https://controller.example',
+      PG_MIRROR_HMAC_KEY: 'test-hmac-secret',
+    },
+    source: 'worker',
+    logger: { warn: (m) => { warns.push(m) }, error: () => {} },
+    onAlert: (event, summary) => { alerts.push({ event, summary }) },
+    fetchImpl: (async () => new Response(JSON.stringify({ status: 'applied' }), { status: 200 })) as typeof fetch,
+  })
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    logger: { warn: (m) => { warns.push(m) }, error: () => {} },
+    sink,
+  })
+
+  let scriptedChanges = 3
+  let scriptedRows: Record<string, unknown>[] = [{ decision_id: 'd1', date: '2026-12-20', evaluable: 1 }]
+  const mockDb = {
+    prepare(_sql: string) {
+      const makeStmt = (): D1PreparedStatement => ({
+        bind() { return makeStmt() },
+        async run<T>() {
+          return {
+            success: true,
+            results: scriptedRows as unknown as T[],
+            meta: { changes: scriptedChanges, last_row_id: 0 },
+          } as D1Result<T>
+        },
+        async all<T>() {
+          return {
+            success: true,
+            results: scriptedRows as unknown as T[],
+            meta: { changes: scriptedChanges, last_row_id: 0 },
+          } as D1Result<T>
+        },
+        async first<T>() { return null as T | null },
+        async raw<T>() { return [] as T[] },
+      } as unknown as D1PreparedStatement)
+      return makeStmt()
+    },
+    async batch<T>(stmts: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      const out: D1Result<T>[] = []
+      for (const s of stmts) out.push(await s.run<T>())
+      return out
+    },
+  } as unknown as D1Database
+
+  const spec = {
+    op: 'update' as const,
+    table: 'strategy_decision_log',
+    pk: ['decision_id'],
+    columns: ['evaluable'],
+    extraReturningColumns: ['date'],
+  }
+
+  try {
+    const mirrorDb = createLearningMirrorD1(mockDb, recorder)
+
+    // 1) Mismatch on .run(): meta.changes=3 vs results.length=1 -> table_dirty + alert!
+    await markRowImageStatement(
+      mirrorDb.prepare('UPDATE strategy_decision_log SET evaluable=? WHERE decision_id=?').bind(1, 'd1'),
+      spec,
+    ).run()
+
+    // 2) Mismatch on .all(): meta.changes=2 vs results.length=1 -> table_dirty + alert!
+    scriptedChanges = 2
+    await markRowImageStatement(
+      mirrorDb.prepare('UPDATE strategy_decision_log SET evaluable=? WHERE decision_id=?').bind(1, 'd1'),
+      spec,
+    ).all()
+
+    // 3) Mismatch on .batch(): meta.changes=4 vs results.length=1 -> table_dirty + alert!
+    scriptedChanges = 4
+    await mirrorDb.batch([
+      markRowImageStatement(
+        mirrorDb.prepare('UPDATE strategy_decision_log SET evaluable=? WHERE decision_id=?').bind(1, 'd1'),
+        spec,
+      ),
+    ])
+
+    // 4) Control: matching meta.changes=1 === results.length=1 -> ZERO extra alerts/table_dirty!
+    scriptedChanges = 1
+    await markRowImageStatement(
+      mirrorDb.prepare('UPDATE strategy_decision_log SET evaluable=? WHERE decision_id=?').bind(1, 'd1'),
+      spec,
+    ).run()
+
+    await recorder.finishInvocation()
+
+    const dirtyRows = [...opsDb.outboxRows.values()].filter(
+      (r) => r.kind === 'table_dirty' && r.flush_id.startsWith('rowimg_mismatch:'),
+    )
+    assert.equal(dirtyRows.length, 3, `expected 3 table_dirty rows for run/all/batch mismatches, got ${dirtyRows.length}`)
+    for (const row of dirtyRows) {
+      assert.equal(row.error_class, 'unmirrored_context')
+      assert.deepEqual(JSON.parse(row.tables_json), ['strategy_decision_log'])
+    }
+    const mismatchAlerts = alerts.filter((a) => a.event === 'row_image_changes_mismatch')
+    assert.equal(mismatchAlerts.length, 3, `expected 3 row_image_changes_mismatch alerts, got ${mismatchAlerts.length}`)
+    assert.ok(mismatchAlerts[0].summary.includes('d1_changes=3 returned_rows=1'))
+    assert.ok(mismatchAlerts[1].summary.includes('d1_changes=2 returned_rows=1'))
+    assert.ok(mismatchAlerts[2].summary.includes('d1_changes=4 returned_rows=1'))
+    assert.ok(warns.some((w) => w.includes('row_image_changes_mismatch') && w.includes('d1_changes=3')))
+  } finally {
+    await recorder.finishInvocation()
+  }
+})
+
+// ── 50. Card #961 #4: strategy_decision_log row_image UPDATE returns `date` (for outbox replay) while dual-write OFF is byte-identical ──
+
+test('Card #961 #4: strategy_decision_log row_image UPDATE includes date in RETURNING without adding date to UPDATE columns, and dual-write OFF is byte-identical', async () => {
+  const rawSqlite = new DatabaseSync(':memory:')
+  rawSqlite.exec(`
+    CREATE TABLE strategy_decision_log (
+      decision_id TEXT PRIMARY KEY,
+      date TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      strategy_id TEXT NOT NULL,
+      strategy_version TEXT NOT NULL,
+      evaluable INTEGER,
+      evaluability_status TEXT,
+      unavailable_reason TEXT,
+      evaluation_contract_version TEXT,
+      matched INTEGER,
+      match_score REAL,
+      reason_code TEXT,
+      evidence_json TEXT
+    );
+    INSERT INTO strategy_decision_log
+      (decision_id, date, symbol, strategy_id, strategy_version, evaluable, evaluability_status, evaluation_contract_version, matched, reason_code, evidence_json)
+    VALUES
+      ('dec-961', '2026-12-20', '2330', 's0193', 'v1', 0, 'UNKNOWN_LEGACY', 'legacy', 0, 'legacy', '{}');
+  `)
+  const baseD1 = createSqliteD1(rawSqlite)
+
+  const updateSql = `UPDATE strategy_decision_log SET evaluable=?, evaluability_status=?, unavailable_reason=?, evaluation_contract_version='strategy-evaluation-v2', matched=?, match_score=?, reason_code=?, evidence_json=json_patch(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, ?) WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?`
+  const updateSpec = {
+    op: 'update' as const,
+    table: 'strategy_decision_log',
+    pk: ['decision_id'],
+    columns: [
+      'evaluable', 'evaluability_status', 'unavailable_reason',
+      'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json',
+    ],
+    extraReturningColumns: ['date'],
+  }
+
+  // 1) Dual-write OFF: exact byte-for-byte SQL sent to D1 (zero RETURNING, zero extraReturningColumns effect)
+  const offSeenSql: string[] = []
+  const spyOffDb = new Proxy(baseD1, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          offSeenSql.push(sql)
+          return target.prepare(sql)
+        }
+      }
+      const v = Reflect.get(target, prop, target)
+      return typeof v === 'function' ? v.bind(target) : v
+    },
+  })
+  const kvOff = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'd1_only' }) })
+  await withWorkerLearningMirror(
+    { KV: kvOff.kv, LEARNING_DB: spyOffDb as unknown as D1Database, MULTI_D1_ACTIVE_DOMAINS: 'learning', MULTI_D1_STRICT: 'true' },
+    null,
+    async (env) => {
+      await markRowImageStatement(
+        env.LEARNING_DB!.prepare(updateSql).bind(1, 'EVALUABLE', null, 1, 0.91, 'strategy_spec_matched', '{"off":true}', '2026-12-20', '2330', 's0193', 'v1'),
+        updateSpec,
+      ).run()
+    },
+  )
+  assert.deepEqual(offSeenSql, [updateSql], 'dual-write OFF must send byte-for-byte identical SQL to D1')
+
+  // 2) Dual-write ON: RETURNING includes "date", row_image row captures date='2026-12-20', columns excludes 'date'
+  const flushed: LearningMirrorFlushPayload[] = []
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    sink: {
+      async sendFlush(payload) {
+        flushed.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+    },
+  })
+  try {
+    const mirrorDb = createLearningMirrorD1(baseD1 as unknown as D1Database, recorder)
+    const batchRes = await mirrorDb.batch([
+      markRowImageStatement(
+        mirrorDb.prepare(updateSql).bind(1, 'EVALUABLE', null, 1, 0.95, 'strategy_spec_matched', '{"on":true}', '2026-12-20', '2330', 's0193', 'v1'),
+        updateSpec,
+      ),
+    ])
+    assert.equal(batchRes[0].meta.changes, 1)
+    assert.deepEqual(batchRes[0].results, [])
+    await recorder.finishInvocation()
+
+    const ri = flushed
+      .flatMap((p) => p.entries)
+      .filter((e): e is LearningMirrorRowImageEntry => e.type === 'row_image')
+    assert.equal(ri.length, 1)
+    assert.equal(ri[0].op, 'update')
+    assert.equal(ri[0].table, 'strategy_decision_log')
+    assert.equal(ri[0].rows.length, 1)
+    assert.equal(ri[0].rows[0].decision_id, 'dec-961')
+    assert.equal(ri[0].rows[0].date, '2026-12-20', 'strategy_decision_log row_image UPDATE MUST capture date for outbox replay')
+    assert.equal(ri[0].columns.includes('date'), false, 'extraReturningColumns must NOT add date into PG UPDATE SET columns')
+  } finally {
+    await recorder.finishInvocation()
+    rawSqlite.close()
+  }
+})

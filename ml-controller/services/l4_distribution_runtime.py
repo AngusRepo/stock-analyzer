@@ -22,6 +22,47 @@ PLAN_SCHEMA = 'l4-portfolio-plan-v1'
 # `distribution_policy_identity` keeps PLAN_SCHEMA so policy_identity stays unchanged.
 PLAN_SCHEMA_V2 = 'l4-portfolio-plan-v2'
 
+# Card #231 (SPEC 12/24 + CR r1 F1): fixed primary-reason priority (lower rank wins).
+# Any outbox veto reason outside this table has rank 0 (highest priority).
+# `unknown_source` sits last so any unlabelled forbidden source never masquerades as `veto`.
+FORBIDDEN_BUY_REASON_PRIORITY = (
+    'buys_halted',
+    'beta_reference_halt',
+    'halted_holding',
+    'held_no_add',
+    'disposition_precursor',
+    'post_exit_cooldown',
+    'unfillable',
+    'liquidity',
+    'extreme_volatility',
+    'risk_history_insufficient',
+    'beta_unavailable',
+    'prediction_unavailable',
+    'held_outside_pool',
+    'not_eligible',
+    'unknown_source',
+)
+_FORBIDDEN_BUY_REASON_RANK = {code: idx + 1 for idx, code in enumerate(FORBIDDEN_BUY_REASON_PRIORITY)}
+
+
+def forbidden_buy_reason_rank(reason: str) -> int:
+    """Return priority rank for a forbidden_buy reason (lower wins; outbox vetoes rank 0)."""
+    return _FORBIDDEN_BUY_REASON_RANK.get(reason, 0)
+
+
+def _risk_overlay_skip_reasons(overlay) -> list[str]:
+    if not isinstance(overlay, dict):
+        return []
+    reasons: list[str] = []
+    flags = set(overlay.get('flags') or ())
+    admission = overlay.get('extreme_vol_admission')
+    admission_admitted = isinstance(admission, dict) and admission.get('status') == 'admitted'
+    if overlay.get('liquidity_level') == 'low' or 'low_liquidity' in flags:
+        reasons.append('liquidity')
+    if (overlay.get('volatility_level') == 'extreme' or 'extreme_volatility' in flags) and not admission_admitted:
+        reasons.append('extreme_volatility')
+    return reasons
+
 
 def native_features(row, prediction, identity=None):
     if identity is not None:
@@ -329,22 +370,70 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
     # A locked holding's utility is constant, so its alpha coefficient is inert.
     gross = [outputs[s]['expected_return_gross'] if s in outputs else 0. for s in symbols]
     capital = min(1.,sum(current)+available_cash/nav)
-    forbidden = (set(account.get('forbidden_buys', [])) & set(symbols)) | set(unavailable) | held_outside_projected
-    if dated_risk is not None:forbidden.update(dated_risk['forbidden_buys'])
+    symbol_set = set(symbols)
+    account_forbidden = set(account.get('forbidden_buys', [])) & symbol_set
+    forbidden = account_forbidden | set(unavailable) | held_outside_projected
+    forbidden_reasons: dict[str, str] = {}
+
+    def record_forbidden_reason(symbol: str, reason: str) -> None:
+        if symbol not in symbol_set:
+            return
+        cleaned = reason.strip() if isinstance(reason, str) else ''
+        if not cleaned:
+            return
+        existing = forbidden_reasons.get(symbol)
+        if existing is None or forbidden_buy_reason_rank(cleaned) < forbidden_buy_reason_rank(existing):
+            forbidden_reasons[symbol] = cleaned
+
+    raw_account_reasons = account.get('forbidden_buy_reasons')
+    account_reasons = raw_account_reasons if isinstance(raw_account_reasons, dict) else {}
+    for symbol in sorted(account_forbidden):
+        account_reason = account_reasons.get(symbol)
+        if isinstance(account_reason, str) and account_reason.strip():
+            record_forbidden_reason(symbol, account_reason)
+        elif symbol in halted_locked:
+            record_forbidden_reason(symbol, 'halted_holding')
+        elif symbol in holdings:
+            # Legacy pre-231 snapshot without forbidden_buy_reasons: held account bans are held_no_add.
+            record_forbidden_reason(symbol, 'held_no_add')
+    for symbol in sorted(unavailable):
+        record_forbidden_reason(symbol, 'prediction_unavailable')
+    for symbol in sorted(held_outside_projected):
+        record_forbidden_reason(symbol, 'held_outside_pool')
+    if dated_risk is not None:
+        forbidden.update(dated_risk['forbidden_buys'])
+        for symbol in sorted(dated_risk['forbidden_buys']):
+            record_forbidden_reason(symbol, 'risk_history_insufficient')
     if hard.get('buys_halted'):
         forbidden.update(symbols)
+        for symbol in symbols:
+            record_forbidden_reason(symbol, 'buys_halted')
     for symbol, row in by_symbol.items():
         context = row.get('alpha_context')
         overlay = context.get('risk_overlay') if isinstance(context, dict) else None
-        if (row.get('eligible_for_pending_buy') not in (1, True)
-                or row.get('risk_skip') is True
-                or isinstance(overlay, dict) and overlay.get('skip') is True):
+        not_eligible = row.get('eligible_for_pending_buy') not in (1, True)
+        risk_skipped = row.get('risk_skip') is True or (isinstance(overlay, dict) and overlay.get('skip') is True)
+        if not_eligible or risk_skipped:
             forbidden.add(symbol)
+            if risk_skipped:
+                overlay_reasons = _risk_overlay_skip_reasons(overlay)
+                for r in overlay_reasons:
+                    record_forbidden_reason(symbol, r)
+                if not overlay_reasons and not not_eligible:
+                    record_forbidden_reason(symbol, 'not_eligible')
+            if not_eligible:
+                record_forbidden_reason(symbol, 'not_eligible')
     beta_ev = risk_evidence.get('beta')
     if beta_ev:
         if beta_ev.get('halt'):
             forbidden.update(symbols)
-        forbidden.update(beta_ev.get('forbidden_due_to_beta') or ())
+            for symbol in symbols:
+                record_forbidden_reason(symbol, 'beta_reference_halt')
+        beta_forbidden = beta_ev.get('forbidden_due_to_beta') or ()
+        forbidden.update(beta_forbidden)
+        if not beta_ev.get('halt'):
+            for symbol in sorted(beta_forbidden):
+                record_forbidden_reason(symbol, 'beta_unavailable')
     from services.l4_position_constraints import position_constraints
     membership_groups,excluded_pairs=position_constraints(symbols,by_symbol,holdings,return_history,hard)
     from services.l4_sealed_execution import execution_inputs,seal_execution_evidence,aligned_covariance
@@ -362,7 +451,15 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
         horizon_forbidden=set(horizon_evidence.get('forbidden_buys',[]))
         if horizon_forbidden & (set(holdings) - halted_locked):raise ValueError('l4_five_session_held_observations_insufficient')
         forbidden.update(horizon_forbidden)
+        for symbol in sorted(horizon_forbidden):
+            record_forbidden_reason(symbol, 'risk_history_insufficient')
         risk_evidence['measured_covariance_horizon']=horizon_evidence
+    for symbol in sorted(halted_locked & forbidden):
+        record_forbidden_reason(symbol, 'halted_holding')
+    # Fallback for any unlabelled forbidden source (legacy snapshot or newly added source):
+    # tag as unknown_source (lowest priority) instead of veto so missing reason mappings stay visible.
+    for symbol in sorted(forbidden - set(forbidden_reasons)):
+        record_forbidden_reason(symbol, 'unknown_source')
     result = allocate(symbols=symbols,expected_gross=gross,covariance=covariance,
                       membership_groups=membership_groups,excluded_pairs=excluded_pairs,
                       trade_uncertainty=trade_uncertainty,
@@ -386,7 +483,9 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
             'input_attribution':attribution,'risk_evidence':risk_evidence,
             'prediction_coverage':{'available':len(modeled),'candidate_count':len(by_symbol),
                                    'unavailable':unavailable},
-            'forbidden_buys':sorted(forbidden),**result,'targets':{s:{'weight':result['weights'][s],
+            'forbidden_buys':sorted(forbidden),
+            'forbidden_buy_reasons':{s:forbidden_reasons[s] for s in sorted(forbidden)},
+            **result,'targets':{s:{'weight':result['weights'][s],
                 'current_weight':current[i],'locked':s in locked,
                 'expected_return_gross':outputs[s]['expected_return_gross'] if s in outputs else None,
                 'distribution':outputs.get(s)}

@@ -141,7 +141,8 @@ def test_the_full_fit_runs_two_epochs_and_serves_from_its_artifact(prepared):
     entry = {"gcs_path": got["artifact_path"], "checksum": got["checksum"], "version": "v-full"}
     payloads = [{"symbol": s, "prices": [{"date": days[i], **{n: float(fields[n][i, j]) for n in fam.CAPTURE_FIELDS}}
                                          for i in range(N_DAY)]} for j, s in enumerate(symbols)]
-    served = training.alstm_batch_predict(payloads, signal_date=days[N_DAY - 1], entry=entry, bucket=bucket)
+    served = training.alstm_batch_predict(payloads, signal_date=days[N_DAY - 1], entry=entry, bucket=bucket,
+                                          expected_sessions=days[:N_DAY])
     assert served["n_success"] == N_SYM and served["version"] == "v-full"
     # The same model on the training panel's signal-day windows gives the same scores.
     model, norm = training.load_serving_model(bucket, entry)

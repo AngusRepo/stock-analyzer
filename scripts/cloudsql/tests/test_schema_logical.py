@@ -541,7 +541,7 @@ class TestSchemaLogical(unittest.TestCase):
         diffs_dir = repo_root / "scripts" / "cloudsql" / "schema_diffs"
         x1_domains = ("ops", "core", "paper", "research", "execution")
         prod_snap_dir = Path("/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/prod_schema_20261219")
-        allowed_dispositions = ("**排除**", "**修 repo**", "**交 Claude 決定**")
+        allowed_dispositions = ("**排除**", "**修 repo**", "**交 Claude 決定**", "**跟著 main 的 DDL 搬到 PG，不排除**")
         secret_pats = (
             r"postgres(?:ql)?://\S+:\S+@",
             r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",

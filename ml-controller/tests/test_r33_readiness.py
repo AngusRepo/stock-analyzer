@@ -86,13 +86,31 @@ def _patch(monkeypatch, *, plan=None, pending=None, inventory="inventory_ready",
     monkeypatch.delenv("R33_FAMILY_DISABLED", raising=False)
     monkeypatch.delenv("R33_OOF_CHALLENGER_MODELS", raising=False)
     monkeypatch.delenv("R33_OOF_CHALLENGERS_DISABLED", raising=False)
+    monkeypatch.delenv("R33_SELECTION_EXCLUDED", raising=False)
     return calls
 
 
-def _run(ops_skip=()):
+def _learning(serving_models=("LightGBM", "ExtraTrees", "ALSTM")):
+    import json
+
+    def rows(sql):
+        if serving_models is None:
+            return []
+        return [{
+            "artifact_id": "ens-live",
+            "cohort_id": "c-live",
+            "training_run_id": "run-live",
+            "state": "production",
+            "model_order": json.dumps(list(serving_models)),
+        }]
+    return rows
+
+
+def _run(ops_skip=(), serving_models=("LightGBM", "ExtraTrees", "ALSTM")):
     return asyncio.run(r33_readiness.run_r33_readiness(
         end_date="2026-10-23", bucket=NoWriteBucket(),
-        market_query=_select_only(_market), ops_query=_select_only(_ops(ops_skip))))
+        market_query=_select_only(_market), ops_query=_select_only(_ops(ops_skip)),
+        learning_query=_select_only(_learning(serving_models))))
 
 
 def _by_name(report):
@@ -108,8 +126,11 @@ def test_ready_verdict_uses_dry_run_owners_and_never_writes(monkeypatch):
     assert calls["inventory"] == {"sequence_gcs_prefix": PREFIX, "run_date": "2026-10-23", "inference_only": False,
                                   "per_field_auxiliary": True, "require_aligned_history": True}
     assert set(checks) == {"profile_roster", "sequence_selection", "prep_plan", "capture_inventory", "l2_pool",
-                           "tabpack_closure_skipped", "challenger_slots", "pit_certification"}
+                           "tabpack_closure_skipped", "challenger_slots", "pit_certification",
+                           "incumbent_training_coverage"}
     assert checks["pit_certification"]["status"] == "pass"
+    assert checks["incumbent_training_coverage"]["status"] == "pass"
+    assert checks["incumbent_training_coverage"]["missing_serving_models"] == []
     from services.alpha_model_roster import R33_MODELS
     assert checks["profile_roster"]["model_count"] == len(R33_MODELS) == 10  # eight families + ModernNCA + MASTER (#713-D4)
     assert checks["profile_roster"]["disabled_families"] == []

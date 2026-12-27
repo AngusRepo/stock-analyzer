@@ -19,7 +19,11 @@ import {
   sessionBars,
   type ExitReplayPositionInput,
 } from './opbExecutionReplay'
-import { sealDailyReview } from './paperDailyPlan'
+import {
+  applyBackfillsToDailyReview,
+  sealDailyReview,
+  selectL4InPlanBackfills,
+} from './paperDailyPlan'
 import {
   computeExecutionParamsPayloadChecksum,
   parseExecutionParams,
@@ -30,7 +34,7 @@ import {
 } from './paperExecutionParamsDaily'
 import { assessSecondBreakout } from './paperSecondBreakout'
 import { SWING_LAST_ENTRY_MINUTE_FROM_OPEN, type SwingEntryInput } from './paperSwingPolicy'
-import { resolveSwingEntryConfig } from './tradingConfig'
+import { decisionFees, resolveSwingEntryConfig } from './tradingConfig'
 import { resolveTwEquityPriceBand } from './twEquityMarketContract'
 import { normalizeTwLimitPrice } from './twMarketRules'
 import { s12KbarRowToBar, s12ResearchKbarRowToBar, type S12KbarRow } from './s12ResearchKbarParser'
@@ -1254,8 +1258,8 @@ test('CR r7 F2: OPB replay passes entryConfig into assessSecondBreakout (atrMult
   assert.equal(replayBeta.results['2330'].filled, false)
   assert.equal(replayBeta.results['2330'].reason, 'exec_unavailable:rs_beta_adjusted_unsupported')
 
-  // 4) backfillCutoff !== null -> exec_unavailable with explicit reason (never silently runs with defaults).
-  const replayBackfill = await replayEntrySession({
+  // 4) backfillCutoff !== null without plan -> exec_unavailable with explicit reason (never silently ignores backfillCutoff).
+  const replayBackfillNoPlan = await replayEntrySession({
     tradeDate,
     previousSession: prevSession,
     rawTradingConfig: baseTradingConfig({ swingEntry: { backfillCutoff: '10:30' } }),
@@ -1263,7 +1267,507 @@ test('CR r7 F2: OPB replay passes entryConfig into assessSecondBreakout (atrMult
     benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
     targets: [{ symbol: '2330', deltaWeight: 0.1, targetWeight: 0.1, currentWeight: 0, previousClose: 100, rawKbars: stockKbars }],
   })
-  assert.equal(replayBackfill.results['2330'].status, 'exec_unavailable')
-  assert.equal(replayBackfill.results['2330'].filled, false)
-  assert.equal(replayBackfill.results['2330'].reason, 'exec_unavailable:backfill_cutoff_unsupported')
+  assert.equal(replayBackfillNoPlan.results['2330'].status, 'exec_unavailable')
+  assert.equal(replayBackfillNoPlan.results['2330'].filled, false)
+  assert.equal(replayBackfillNoPlan.results['2330'].reason, 'exec_unavailable:backfill_plan_missing')
+
+  // 5) backfillCutoff !== null with invalid plan -> exec_unavailable:backfill_plan_invalid.
+  const replayBackfillBadPlan = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: baseTradingConfig({ swingEntry: { backfillCutoff: '10:30' } }),
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [{ symbol: '2330', deltaWeight: 0.1, targetWeight: 0.1, currentWeight: 0, previousClose: 100, rawKbars: stockKbars }],
+    plan: { schema_version: 'invalid' } as any,
+  })
+  assert.equal(replayBackfillBadPlan.results['2330'].status, 'exec_unavailable')
+  assert.equal(replayBackfillBadPlan.results['2330'].filled, false)
+  assert.equal(replayBackfillBadPlan.results['2330'].reason, 'exec_unavailable:backfill_plan_invalid')
+})
+
+// ─── 9. Card #993: Intraday backfillCutoff parity with prod selectL4InPlanBackfills ───
+
+function makeBackfillReplayPlan(
+  signalDate: string,
+  overrides?: Partial<L4PortfolioPlan>,
+): L4PortfolioPlan {
+  return validateL4PortfolioPlan({
+    schema_version: 'l4-portfolio-plan-v1',
+    owner: 'l4_distribution',
+    execution_scope: 'paper',
+    account_id: 1,
+    signal_date: signalDate,
+    plan_id: hex('2'),
+    parent_plan_id: null,
+    policy_identity: hex('b'),
+    model_checksum: hex('c'),
+    nav_at_decision: 1_000_000,
+    account_anchor: {
+      order_watermark: 0,
+      cash: 1_000_000,
+      positions: [],
+      settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 },
+    },
+    weights: { '2330': 0.10, '2454': 0.10, '2317': 0, '2308': 0, '2303': 0, '2881': 0 },
+    targets: {
+      '2330': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+      '2454': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+      '2317': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.002 }, // <= roundTripCost
+      '2308': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.05 }, // excluded_pairs with active 2454
+      '2303': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.04 }, // highest valid backup
+      '2881': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.035 }, // second valid backup
+    },
+    constraints: {
+      exposure_cap: 0.45,
+      name_cap: 0.12,
+      min_weight: 0.03,
+      max_positions: 2,
+      excluded_pairs: [['2454', '2308']],
+    },
+    proof: {
+      within_tolerance: true,
+      absolute_objective_gap: 0,
+      tolerance: 1e-8,
+      evaluated_candidate_count: 6,
+      preselection: false,
+    },
+    opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+    ...overrides,
+  })
+}
+
+/** Strong breakout on 5-minute block ending at minute offset `breakoutEndMin` (e.g. 25 -> 09:25, 90 -> 10:30, 120 -> 11:00). */
+function makeBreakoutKbarsAtMinute(tradeDate: string, breakoutEndMin: number | null, fillPriceAfter = 101.2): S12KbarRow[] {
+  return makeSyntheticKbars(tradeDate, (m) => {
+    // OR15 [0..14]: high=101.0, low=100.0, close=100.2, TR=1.0
+    if (m < 15) return { open: 100.0, high: 101.0, low: 100.0, close: 100.2, volume: 100 }
+    if (breakoutEndMin !== null && m >= breakoutEndMin - 5 && m < breakoutEndMin) {
+      // Strong 5m breakout block: high=102.0 >= ORH=101.0, close=101.9 (delta=1.7 > 1.5*atr5)
+      return { open: 100.5, high: 102.0, low: 100.5, close: 101.9, volume: 200 }
+    }
+    if (breakoutEndMin !== null && m >= breakoutEndMin) {
+      // Below maxBuyPrice = normalize(101 * 1.018) = 102.5 so recovery passes cleanly
+      return { open: fillPriceAfter, high: fillPriceAfter + 0.1, low: fillPriceAfter - 0.1, close: fillPriceAfter, volume: 100 }
+    }
+    // Below ORH=101.0 (waiting, no signal)
+    return { open: 100.2, high: 100.8, low: 100.1, close: 100.4, volume: 100 }
+  })
+}
+
+test('Card #993 Case 1, 2, 3, and OFF bit-for-bit parity vs prod selectL4InPlanBackfills', async () => {
+  const tradeDate = '2026-12-03'
+  const prevSession = '2026-12-02'
+  const cutoffStr = '10:30'
+  const cutoffMs = Date.parse(`${tradeDate}T${cutoffStr}:00+08:00`)
+  const benchKbars = makeSyntheticKbars(tradeDate, () => ({ open: 100, high: 100.2, low: 99.8, close: 100, volume: 100 }))
+  const plan = makeBackfillReplayPlan(prevSession)
+  const baseReview = await sealDailyReview({
+    plan,
+    tradeDate,
+    contextHash: '0'.repeat(64),
+    nowMs: Date.parse(`${tradeDate}T00:00:00+08:00`),
+    restrictions: [],
+  })
+  const cfgOn = baseTradingConfig({ swingEntry: { backfillCutoff: cutoffStr } })
+  const cfgOff = baseTradingConfig({ swingEntry: { backfillCutoff: null } })
+  const feeLegs = decisionFees((cfgOn as any).fees)
+  const roundTripCost = feeLegs.buy_cost + feeLegs.sell_cost
+
+  const neverBreaksOut = makeBreakoutKbarsAtMinute(tradeDate, null)
+  const breaksAt0925 = makeBreakoutKbarsAtMinute(tradeDate, 25, 101.2)
+  const breaksAt1030 = makeBreakoutKbarsAtMinute(tradeDate, 90, 101.3)
+  const breaksAt1035 = makeBreakoutKbarsAtMinute(tradeDate, 95, 101.4)
+  const breaksAt1100 = makeBreakoutKbarsAtMinute(tradeDate, 120, 101.5)
+
+  // ── Case 1: Backfill succeeds (donor 2330 has no signal by 10:30; backup 2303 broke out at 09:25) ──
+  // 2317 rejected (E-hat <= cost), 2308 rejected (excluded_pairs with active 2454), 2303 beats 2881 on E-hat.
+  const prodCase1 = selectL4InPlanBackfills({
+    plan,
+    review: baseReview,
+    tradeDate,
+    nowMs: cutoffMs,
+    backfillCutoff: cutoffStr,
+    roundTripCost,
+    donorSymbolsWithoutFirstSignal: new Set(['2330']),
+    candidatesWithFirstSignal: new Set(['2317', '2308', '2303', '2881']),
+    activePositionSymbols: new Set(),
+    maxPositions: 5,
+  })
+  assert.equal(prodCase1.length, 1)
+  assert.equal(prodCase1[0].fromSymbol, '2330')
+  assert.equal(prodCase1[0].toSymbol, '2303')
+  assert.equal(prodCase1[0].weight, 0.10)
+
+  const replayCase1 = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgOn,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: neverBreaksOut },
+      { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+    plan,
+    backfillCandidates: [
+      { symbol: '2317', previousClose: 100, rawKbars: breaksAt0925 },
+      { symbol: '2308', previousClose: 100, rawKbars: breaksAt0925 },
+      { symbol: '2303', previousClose: 100, rawKbars: breaksAt0925 },
+      { symbol: '2881', previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+  })
+  assert.deepEqual(replayCase1.backfills, prodCase1, 'Case 1: replay backfills must equal prod selectL4InPlanBackfills')
+  assert.equal(replayCase1.results['2330'].status, 'unfilled')
+  assert.equal(replayCase1.results['2330'].filled, false)
+  assert.equal(replayCase1.results['2330'].reason, 'l4_in_plan_backfilled')
+  assert.equal(replayCase1.results['2454'].status, 'filled')
+  assert.equal(replayCase1.results['2454'].fillMinute, '09:25')
+  // CRITICAL: promoted backup 2303 had firstSignalMs=09:25, but CANNOT fill before cutoff 10:30!
+  assert.equal(replayCase1.results['2303'].status, 'filled')
+  assert.equal(replayCase1.results['2303'].filled, true)
+  assert.equal(replayCase1.results['2303'].firstSignalMs, Date.parse(`${tradeDate}T09:25:00+08:00`))
+  assert.equal(replayCase1.results['2303'].fillMinute, '10:30')
+  assert.equal(replayCase1.results['2303'].fillMs, cutoffMs)
+  assert.equal(replayCase1.results['2303'].fillPrice, 101.2)
+  assert.equal(replayCase1.results['2881'], undefined)
+  assert.equal(replayCase1.results['2308'], undefined)
+  // Sealed executionReview matches prod applyBackfillsToDailyReview and prevents spurious l4_unconditional exit on 2303.
+  const prodReview1 = await applyBackfillsToDailyReview({
+    plan,
+    previous: baseReview,
+    tradeDate,
+    nowMs: cutoffMs,
+    transfers: prodCase1,
+  })
+  assert.deepEqual(replayCase1.executionReview, prodReview1)
+  const exitWithReview = await replayExitSession({
+    tradeDate,
+    signalDate: prevSession,
+    calendar: [prevSession, tradeDate],
+    rawTradingConfig: cfgOn,
+    trancheNav: 1_000_000,
+    plan: { ...plan, execution_review: replayCase1.executionReview },
+    positions: [{
+      symbol: '2303',
+      shares: 988,
+      originalShares: 988,
+      entryDate: tradeDate,
+      entryPrice: 101.2,
+      entryOrLow: 100.0,
+      entryFillMs: cutoffMs,
+      rawKbars: breaksAt0925,
+    }],
+  })
+  assert.equal(exitWithReview.events.length, 0, 'Promoted backup 2303 must be held under sealed execution_review (no false l4_unconditional sell)')
+  const exitWithoutReview = await replayExitSession({
+    tradeDate,
+    signalDate: prevSession,
+    calendar: [prevSession, tradeDate],
+    rawTradingConfig: cfgOn,
+    trancheNav: 1_000_000,
+    plan,
+    positions: [{
+      symbol: '2303',
+      shares: 988,
+      originalShares: 988,
+      entryDate: tradeDate,
+      entryPrice: 101.2,
+      entryOrLow: 100.0,
+      entryFillMs: cutoffMs,
+      rawKbars: breaksAt0925,
+    }],
+  })
+  assert.equal(exitWithoutReview.events.length, 1, 'Sanity check: without execution_review, 2303 (weight=0 in raw plan) would be sold immediately')
+  assert.equal(exitWithoutReview.events[0].reason, 'l4_unconditional')
+
+  // ── Case 2: No valid reserve found -> original donor 2330 keeps waiting and fills at 11:00! ──
+  // 2303 breaks out at 10:35 (> cutoff 10:30), 2308 is excluded_pair with 2454, 2317 E-hat <= cost.
+  const prodCase2 = selectL4InPlanBackfills({
+    plan,
+    review: baseReview,
+    tradeDate,
+    nowMs: cutoffMs,
+    backfillCutoff: cutoffStr,
+    roundTripCost,
+    donorSymbolsWithoutFirstSignal: new Set(['2330']),
+    candidatesWithFirstSignal: new Set(['2317', '2308']), // 2303 had no signal <= 10:30
+    activePositionSymbols: new Set(),
+    maxPositions: 5,
+  })
+  assert.deepEqual(prodCase2, [])
+
+  const replayCase2 = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgOn,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt1100 },
+      { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+    plan,
+    backfillCandidates: [
+      { symbol: '2317', previousClose: 100, rawKbars: breaksAt0925 },
+      { symbol: '2308', previousClose: 100, rawKbars: breaksAt0925 },
+      { symbol: '2303', previousClose: 100, rawKbars: breaksAt1035 }, // after 10:30 cutoff -> ineligible!
+    ],
+  })
+  assert.deepEqual(replayCase2.backfills, prodCase2, 'Case 2: no valid reserve -> backfills must be [] matching prod')
+  assert.equal(replayCase2.executionReview, undefined)
+  assert.equal(replayCase2.results['2330'].status, 'filled', 'Case 2: original target 2330 must keep waiting and fill at 11:00')
+  assert.equal(replayCase2.results['2330'].filled, true)
+  assert.equal(replayCase2.results['2330'].fillMinute, '11:00')
+  assert.equal(replayCase2.results['2330'].fillPrice, 101.5)
+  assert.equal(replayCase2.results['2303'], undefined)
+
+  // ── Case 3: Original target 2330 gets a strong breakout at 11:00 AFTER backfill already transferred weight to 2303 ──
+  // 2330 MUST stay cancelled (unfilled, l4_in_plan_backfilled) and MUST NOT fill at 11:00!
+  const replayCase3 = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgOn,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt1100 },
+      { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+    plan,
+    backfillCandidates: [
+      { symbol: '2303', previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+  })
+  assert.deepEqual(replayCase3.backfills, prodCase1, 'Case 3: replay backfills must match prod selectL4InPlanBackfills')
+  assert.equal(replayCase3.results['2330'].status, 'unfilled', 'Case 3: backfilled-out donor 2330 MUST NOT fill on late 11:00 signal')
+  assert.equal(replayCase3.results['2330'].filled, false)
+  assert.equal(replayCase3.results['2330'].fillMs, null)
+  assert.equal(replayCase3.results['2330'].fillPrice, null)
+  assert.equal(replayCase3.results['2330'].reason, 'l4_in_plan_backfilled')
+  assert.equal(replayCase3.results['2303'].status, 'filled')
+  assert.equal(replayCase3.results['2303'].fillMinute, '10:30')
+
+  // ── Case 3b: Donor breaks out AT exact cutoff 10:30 -> NOT eligible donor (matches prod R7) ──
+  const replayAtCutoff = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgOn,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt1030 },
+      { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+    plan,
+    backfillCandidates: [
+      { symbol: '2303', previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+  })
+  assert.deepEqual(replayAtCutoff.backfills, [], 'Donor with firstSignalMs === cutoffMs must NOT be backfilled out')
+  assert.equal(replayAtCutoff.results['2330'].status, 'filled')
+  assert.equal(replayAtCutoff.results['2330'].fillMinute, '10:30')
+  assert.equal(replayAtCutoff.results['2303'], undefined)
+
+  // ── Case 3c: Multi-donor priority (2 donors without signal, 1 valid backup -> higher-weight donor transfers, lower keeps waiting) ──
+  const multiDonorPlan = makeBackfillReplayPlan(prevSession, {
+    weights: { '2330': 0.11, '2454': 0.08, '2303': 0 },
+    targets: {
+      '2330': { weight: 0.11, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+      '2454': { weight: 0.08, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+      '2303': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.04 },
+    },
+    constraints: { exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 2 },
+    proof: {
+      within_tolerance: true,
+      absolute_objective_gap: 0,
+      tolerance: 1e-8,
+      evaluated_candidate_count: 3,
+      preselection: false,
+    },
+  })
+  const multiReview = await sealDailyReview({
+    plan: multiDonorPlan,
+    tradeDate,
+    contextHash: '0'.repeat(64),
+    nowMs: Date.parse(`${tradeDate}T00:00:00+08:00`),
+    restrictions: [],
+  })
+  const prodMulti = selectL4InPlanBackfills({
+    plan: multiDonorPlan,
+    review: multiReview,
+    tradeDate,
+    nowMs: cutoffMs,
+    backfillCutoff: cutoffStr,
+    roundTripCost,
+    donorSymbolsWithoutFirstSignal: new Set(['2330', '2454']),
+    candidatesWithFirstSignal: new Set(['2303']),
+    activePositionSymbols: new Set(),
+    maxPositions: 5,
+  })
+  const replayMulti = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgOn,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.11, targetWeight: 0.11, currentWeight: 0, previousClose: 100, rawKbars: breaksAt1100 },
+      { symbol: '2454', deltaWeight: 0.08, targetWeight: 0.08, currentWeight: 0, previousClose: 100, rawKbars: breaksAt1100 },
+    ],
+    plan: multiDonorPlan,
+    backfillCandidates: [
+      { symbol: '2303', previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+  })
+  assert.deepEqual(replayMulti.backfills, prodMulti)
+  assert.equal(replayMulti.results['2330'].reason, 'l4_in_plan_backfilled')
+  assert.equal(replayMulti.results['2330'].filled, false)
+  assert.equal(replayMulti.results['2454'].filled, true, 'Lower-weight donor 2454 had no backup left -> keeps waiting and fills at 11:00')
+  assert.equal(replayMulti.results['2454'].fillMinute, '11:00')
+  assert.equal(replayMulti.results['2303'].filled, true)
+  assert.equal(replayMulti.results['2303'].fillMinute, '10:30')
+
+  // ── Case 3d: Promoted backup is weak_waiting at cutoff (firstSignalMs=09:25), then second breakout at 11:15 -> fills at 11:15 ──
+  const weakThenSecondAt1115 = makeSyntheticKbars(tradeDate, (m) => {
+    // OR15 [0..14]: wide [99.0, 101.0], TR=2.0 -> atr5=2.0, threshold=3.0
+    if (m < 15) return { open: 100.0, high: 101.0, low: 99.0, close: 100.0, volume: 100 }
+    // 09:20..09:24 (blk4, signal at 09:25): touches ORH=101.0, delta=1.1 < 3.0 -> weak_waiting at 09:25!
+    if (m >= 20 && m < 25) return { open: 100.0, high: 101.2, low: 100.0, close: 101.1, volume: 150 }
+    // 11:10..11:14 (m=130..134, signal at 11:15): tight prior blocks (TR=0.2) then surge close=102.2 > priorHigh=101.2, delta=2.1 > 1.5*atr5 -> second_breakout!
+    if (m >= 130 && m < 135) return { open: 100.5, high: 102.3, low: 100.5, close: 102.2, volume: 300 }
+    if (m >= 135) return { open: 102.0, high: 102.1, low: 101.9, close: 102.0, volume: 100 }
+    return { open: 100.0, high: 100.2, low: 100.0, close: 100.1, volume: 100 }
+  })
+  const replayWeakSecond = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgOn,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: neverBreaksOut },
+      { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+    plan,
+    backfillCandidates: [
+      { symbol: '2303', previousClose: 100, rawKbars: weakThenSecondAt1115 },
+    ],
+  })
+  assert.equal(replayWeakSecond.backfills?.length, 1)
+  assert.equal(replayWeakSecond.backfills?.[0].toSymbol, '2303')
+  assert.equal(replayWeakSecond.results['2303'].status, 'filled')
+  assert.equal(replayWeakSecond.results['2303'].reason, 'second_breakout')
+  assert.equal(replayWeakSecond.results['2303'].firstSignalMs, Date.parse(`${tradeDate}T09:25:00+08:00`))
+  assert.equal(replayWeakSecond.results['2303'].fillMinute, '11:15')
+
+  // ── Case 4: backfillCutoff OFF (null) -> bit-for-bit identical output (no extra keys, ignores plan/candidates) ──
+  const replayOffWithoutPlan = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgOff,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt1100 },
+      { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+  })
+  const replayOffWithPlan = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgOff,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt1100 },
+      { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+    plan,
+    backfillCandidates: [
+      { symbol: '2303', previousClose: 100, rawKbars: breaksAt0925 },
+    ],
+  })
+  assert.equal('backfills' in replayOffWithoutPlan, false)
+  assert.equal('executionReview' in replayOffWithoutPlan, false)
+  assert.equal('backfills' in replayOffWithPlan, false)
+  assert.equal('executionReview' in replayOffWithPlan, false)
+  assert.equal(JSON.stringify(replayOffWithPlan), JSON.stringify(replayOffWithoutPlan), 'OFF mode must be bit-for-bit identical')
+  // Case 2 (ON with no reserve) also produces identical target results for 2330 and 2454 as OFF mode!
+  assert.deepEqual(replayCase2.results, replayOffWithoutPlan.results, 'Case 2 (no reserve) must match OFF target results identically')
+})
+
+test('Card #993 缺資料：會被選上的後備股沒有分 K 或前收 -> exec_unavailable；排不上的缺了不影響', async () => {
+  const tradeDate = '2026-12-03'
+  const prevSession = '2026-12-02'
+  const benchKbars = makeSyntheticKbars(tradeDate, () => ({ open: 100, high: 100.2, low: 99.8, close: 100, volume: 100 }))
+  const early = makeBreakoutKbarsAtMinute(tradeDate, 25, 101.2)
+  const late = makeBreakoutKbarsAtMinute(tradeDate, 120, 101.5)
+  const run = (backfillCandidates: Array<{ symbol: string; previousClose: number | null; rawKbars: S12KbarRow[] }>) => replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: baseTradingConfig({ swingEntry: { backfillCutoff: '10:30' } }),
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: late },
+      { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: early },
+    ],
+    plan: makeBackfillReplayPlan(prevSession),
+    backfillCandidates,
+  })
+  const best = { symbol: '2303', previousClose: 100, rawKbars: early }
+  const second = { symbol: '2881', previousClose: 100, rawKbars: early }
+  // The best-ranked backup has no bars / no previous close: promoting the runner-up would be a guess.
+  for (const broken of [{ ...best, rawKbars: [] }, { ...best, previousClose: null }]) {
+    const out = await run([broken, second])
+    assert.equal(out.backfills, undefined)
+    assert.equal(out.executionReview, undefined)
+    for (const sym of ['2330', '2454']) {
+      assert.equal(out.results[sym].status, 'exec_unavailable')
+      assert.equal(out.results[sym].reason, 'exec_unavailable:backfill_candidate_data_missing:2303')
+    }
+    assert.equal(out.results['2881'], undefined)
+  }
+  // The runner-up, an excluded pair (2308) and an E-hat below cost (2317) cannot win: their gaps never block the day.
+  const full = await run([best, second])
+  const harmless = await run([
+    best,
+    { ...second, rawKbars: [] },
+    { symbol: '2308', previousClose: 100, rawKbars: [] },
+    { symbol: '2317', previousClose: 100, rawKbars: [] },
+  ])
+  assert.equal(JSON.stringify(harmless), JSON.stringify(full))
+  assert.equal(full.backfills?.[0].toSymbol, '2303')
+})
+
+test('Card #993 持股、禁買清單、名額上限都要傳進 prod 選股函式', async () => {
+  const tradeDate = '2026-12-03'
+  const prevSession = '2026-12-02'
+  const benchKbars = makeSyntheticKbars(tradeDate, () => ({ open: 100, high: 100.2, low: 99.8, close: 100, volume: 100 }))
+  const early = makeBreakoutKbarsAtMinute(tradeDate, 25, 101.2)
+  const run = async (extra: { blockedSymbols?: string[]; activePositionSymbols?: string[] }, maxPositions = 5) => {
+    const cfg = baseTradingConfig({ swingEntry: { backfillCutoff: '10:30' } }) as any
+    const out = await replayEntrySession({
+      tradeDate,
+      previousSession: prevSession,
+      rawTradingConfig: { ...cfg, position: { ...cfg.position, maxPositions } },
+      nav: 1_000_000,
+      benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+      targets: [
+        { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: makeBreakoutKbarsAtMinute(tradeDate, null) },
+        { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: early },
+      ],
+      plan: makeBackfillReplayPlan(prevSession, { constraints: { exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5 } }),
+      backfillCandidates: ['2303', '2881'].map((symbol) => ({ symbol, previousClose: 100, rawKbars: early })),
+      ...extra,
+    })
+    return out.backfills?.map((b) => b.toSymbol)
+  }
+  assert.deepEqual(await run({}), ['2303'])
+  assert.deepEqual(await run({ blockedSymbols: ['2303'] }), ['2881'])
+  assert.deepEqual(await run({ activePositionSymbols: ['2303'] }), ['2881'])
+  // Two names held outside the plan already use the account's slots: 2454 + backup + 2 held > maxPositions.
+  assert.deepEqual(await run({ activePositionSymbols: ['1101', '1102'] }, 4), ['2303'])
+  assert.deepEqual(await run({ activePositionSymbols: ['1101', '1102'] }, 3), [])
 })

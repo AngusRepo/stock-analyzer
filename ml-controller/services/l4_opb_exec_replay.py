@@ -1586,13 +1586,54 @@ def replay_day_exec_v3(
                 break
 
         # Determine all (symbol, date) minute kbars needed for this session.
+        backfill_cutoff = (meta.get('gateParams') or {}).get('backfillCutoff')
+        raw_fees = (day_pit['raw_trading_config'].get('fees') or {}) if isinstance(day_pit['raw_trading_config'], dict) else {}
+        raw_disc = raw_fees.get('commissionDiscountFactor')
+        disc = (
+            float(raw_disc)
+            if isinstance(raw_disc, (int, float)) and not isinstance(raw_disc, bool) and 0 < float(raw_disc) <= 1.0
+            else 1.0
+        )
+        exit_p = meta.get('exitParams') or {}
+        session_round_trip_cost = (
+            2.0 * float(exit_p.get('commission', buy_cost)) * disc
+            + float(exit_p.get('tax', max(0.0, sell_cost - buy_cost)))
+        )
+
+        def _plan_backfill_candidates(plan_obj: dict[str, Any] | None, *, held_syms: set[str]) -> list[str]:
+            if not isinstance(plan_obj, dict) or not isinstance(plan_obj.get('targets'), dict):
+                return []
+            rev_weights = (
+                (plan_obj.get('execution_review') or {}).get('weights')
+                if isinstance(plan_obj.get('execution_review'), dict)
+                else None
+            )
+            cands: list[str] = []
+            for sym, raw_t in plan_obj['targets'].items():
+                if not isinstance(raw_t, dict) or raw_t.get('locked'):
+                    continue
+                cw_t = float(raw_t.get('current_weight') or 0.0)
+                w_t = float(raw_t.get('weight') or 0.0)
+                rw_t = float(rev_weights.get(sym, w_t)) if isinstance(rev_weights, dict) else w_t
+                if cw_t != 0.0 or w_t > WEIGHT_SUPPORT or rw_t > WEIGHT_SUPPORT or sym in held_syms:
+                    continue
+                eg = raw_t.get('expected_return_gross')
+                if isinstance(eg, bool) or not isinstance(eg, (int, float)) or not math.isfinite(float(eg)):
+                    continue
+                if float(eg) > session_round_trip_cost:
+                    cands.append(str(sym))
+            return sorted(cands)
+
         needed_kbars: set[tuple[str, str]] = set()
         entry_buy_targets_union: dict[str, dict[str, float]] = {}
+        arm_backup_candidates: dict[str, list[str]] = {}
+        rep_plan_buys: dict[str, dict[str, dict[str, float]]] = {}
         if is_entry:
             for _, arm_digest in needed_arms:
                 if arm_states[arm_digest]['failed']:
                     continue
                 t = targets[arm_digest]
+                has_new_buy_donor = False
                 for sym, w in t['weights'].items():
                     cw = float(t['current'].get(sym, 0.0))
                     dw = float(w) - cw
@@ -1600,9 +1641,18 @@ def replay_day_exec_v3(
                         entry_buy_targets_union.setdefault(sym, {'dw': dw, 'tw': float(w), 'cw': cw})
                         needed_kbars.add((sym, trade_day))
                         needed_kbars.add((sym, prev_session_for_entry))
+                        if cw == 0.0:
+                            has_new_buy_donor = True
                 for sym, cw in t['current'].items():
                     if cw > WEIGHT_SUPPORT:
                         needed_kbars.add((sym, trade_day))
+                if backfill_cutoff is not None and has_new_buy_donor:
+                    held_entry = {s for s, cw in t['current'].items() if float(cw) > WEIGHT_SUPPORT}
+                    backups = _plan_backfill_candidates(session_plans.get(arm_digest), held_syms=held_entry)
+                    arm_backup_candidates[arm_digest] = backups
+                    for bsym in backups:
+                        needed_kbars.add((bsym, trade_day))
+                        needed_kbars.add((bsym, prev_session_for_entry))
             if entry_buy_targets_union:
                 needed_kbars.add((proxy, trade_day))
                 needed_kbars.add((proxy, prev_session_for_entry))
@@ -1613,11 +1663,31 @@ def replay_day_exec_v3(
                     continue
                 for sym in st['positions']:
                     needed_kbars.add((sym, trade_day))
-                for csym in replacement_buy_symbols.get(arm_digest, {}):
+                rep_syms = replacement_buy_symbols.get(arm_digest, {})
+                for csym in rep_syms:
                     needed_kbars.add((csym, trade_day))
                     needed_kbars.add((csym, prev_day))
                     needed_kbars.add((proxy, trade_day))
                     needed_kbars.add((proxy, prev_day))
+                if backfill_cutoff is not None and rep_syms:
+                    plan_obj = session_plans.get(arm_digest) or {}
+                    extra_buys: dict[str, dict[str, float]] = {}
+                    for psym, raw_t in (plan_obj.get('targets') or {}).items():
+                        if not isinstance(raw_t, dict) or raw_t.get('locked'):
+                            continue
+                        pw = float((plan_obj.get('weights') or {}).get(psym, raw_t.get('weight') or 0.0))
+                        pcw = float(raw_t.get('current_weight') or 0.0)
+                        pdw = pw - pcw
+                        if pcw == 0.0 and pdw > WEIGHT_SUPPORT:
+                            extra_buys[str(psym)] = {'dw': pdw, 'tw': pw, 'cw': pcw}
+                            needed_kbars.add((str(psym), trade_day))
+                            needed_kbars.add((str(psym), prev_day))
+                    rep_plan_buys[arm_digest] = extra_buys
+                    backups = _plan_backfill_candidates(plan_obj, held_syms=set(st['positions']))
+                    arm_backup_candidates[arm_digest] = backups
+                    for bsym in backups:
+                        needed_kbars.add((bsym, trade_day))
+                        needed_kbars.add((bsym, prev_day))
 
         # Ensure daily prices cover any newly discovered replacement symbols.
         extra_syms = {s for s, _ in needed_kbars} - all_s_symbols
@@ -1653,9 +1723,16 @@ def replay_day_exec_v3(
             break
 
         # Helper to run CLI entry gate for a set of buy targets on trade_day.
-        def _run_entry_gate(buy_targets: dict[str, dict[str, float]], prev_d: str) -> dict[str, dict[str, Any]]:
+        def _run_entry_gate(
+            buy_targets: dict[str, dict[str, float]],
+            prev_d: str,
+            *,
+            plan_obj: dict[str, Any] | None = None,
+            backfill_candidates: list[str] | None = None,
+            active_position_symbols: set[str] | None = None,
+        ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
             if not buy_targets:
-                return {}
+                return {}, [], None
             bench_prev = _latest_prior_close(daily_prices, proxy, trade_day)
             bench_bars = list(kbars_map.get((proxy, prev_d), [])) + list(kbars_map.get((proxy, trade_day), []))
             cli_targets = []
@@ -1674,7 +1751,7 @@ def replay_day_exec_v3(
                     'isAdd': bt['cw'] > WEIGHT_SUPPORT,
                     'beta': None,
                 })
-            resp = runner({
+            payload: dict[str, Any] = {
                 'mode': 'entry',
                 'tradeDate': trade_day,
                 'previousSession': prev_d,
@@ -1683,8 +1760,34 @@ def replay_day_exec_v3(
                 'nav': tranche_nav,
                 'benchmark': {'symbol': proxy, 'previousClose': bench_prev, 'rawKbars': bench_bars},
                 'targets': cli_targets,
-            })
-            return resp.get('results') or {}
+            }
+            if backfill_cutoff is not None:
+                cli_backups = []
+                for bsym in sorted(backfill_candidates or []):
+                    # Neither minute bars nor a daily close: the name did not trade, so prod had no quote either.
+                    # Bars missing while a daily close exists is a data gap; the CLI fails closed on it.
+                    if (not kbars_map.get((bsym, trade_day))
+                            and (daily_prices.get((bsym, trade_day)) or {}).get('close') is None):
+                        continue
+                    b_prev_c = _latest_prior_close(daily_prices, bsym, trade_day)
+                    b_bars = list(kbars_map.get((bsym, prev_d), [])) + list(kbars_map.get((bsym, trade_day), []))
+                    cli_backups.append({
+                        'symbol': bsym,
+                        'previousClose': b_prev_c,
+                        'rawPreviousClose': b_prev_c,
+                        'rawKbars': b_bars,
+                        'beta': None,
+                    })
+                payload['plan'] = plan_obj
+                payload['backfillCandidates'] = cli_backups
+                if active_position_symbols is not None:
+                    payload['activePositionSymbols'] = sorted(active_position_symbols)
+            resp = runner(payload)
+            return (
+                resp.get('results') or {},
+                list(resp.get('backfills') or []),
+                resp.get('executionReview'),
+            )
 
         # CR r2 建議-2: load & cache prod PIT incumbent states ONCE per signal_date (shared across all arms).
         inc_pit_states_cache: dict[str, dict[str, Any]] = {}
@@ -1767,6 +1870,8 @@ def replay_day_exec_v3(
 
             # 1) Entry gate (on offset 1 for arm buys; on offset >= 2 for E2 replacement credits).
             arm_entry_results: dict[str, dict[str, Any]] = {}
+            arm_backfills: list[dict[str, Any]] = []
+            entry_execution_review: dict[str, Any] | None = None
             entry_fills_for_piece: dict[str, dict[str, float]] = {}
             replacement_fills_for_exit: list[dict[str, Any]] = []
             lots_start: dict[str, dict[str, float]] = {}
@@ -1779,7 +1884,14 @@ def replay_day_exec_v3(
                         dw = float(w) - cw
                         if dw > WEIGHT_SUPPORT:
                             arm_buys[sym] = {'dw': dw, 'tw': float(w), 'cw': cw}
-                    gate_res = _run_entry_gate(arm_buys, prev_session_for_entry)
+                    held_entry_set = {s for s, cw in t['current'].items() if float(cw) > WEIGHT_SUPPORT}
+                    gate_res, arm_backfills, entry_execution_review = _run_entry_gate(
+                        arm_buys,
+                        prev_session_for_entry,
+                        plan_obj=plan if backfill_cutoff is not None else None,
+                        backfill_candidates=arm_backup_candidates.get(arm_digest) if backfill_cutoff is not None else None,
+                        active_position_symbols=held_entry_set if backfill_cutoff is not None else None,
+                    )
                     for sym, bt in arm_buys.items():
                         gr = gate_res.get(sym)
                         if not gr or gr.get('status') in ('execution_unknown', 'exec_unavailable'):
@@ -1808,6 +1920,44 @@ def replay_day_exec_v3(
                             entry_fills_for_piece[sym] = {'shares': float(q_buy), 'fill_price_adj': fill_px_adj}
                             replacement_fills_for_exit.append({
                                 'symbol': sym,
+                                'filled': True,
+                                'fillMs': fill_ms,
+                                'fillMinute': gr.get('fillMinute') or '',
+                                'grossValue': float(q_buy) * fill_px,
+                                'maxPrice': fill_px,
+                            })
+                    for bf in arm_backfills:
+                        to_sym = str(bf['toSymbol'])
+                        from_sym = str(bf['fromSymbol'])
+                        bf_w = float(bf['weight'])
+                        gr = gate_res.get(to_sym)
+                        if not gr or gr.get('status') in ('execution_unknown', 'exec_unavailable'):
+                            reason = str(gr.get('reason') or '') if gr else ''
+                            if gr and gr.get('status') == 'exec_unavailable' and reason:
+                                raise ExecUnavailableError(reason)
+                            raise ExecUnavailableError(f'entry_execution_unknown:{to_sym}')
+                        filled = bool(gr.get('filled'))
+                        fill_px = float(gr['fillPrice']) if filled and gr.get('fillPrice') is not None else None
+                        fill_ms = gr.get('fillMs') if filled else None
+                        arm_entry_results[to_sym] = {
+                            'dw': bf_w,
+                            'filled': filled,
+                            'fill_ms': fill_ms,
+                            'fill_price': fill_px,
+                            'reason': str(gr.get('reason') or ''),
+                            'flat_open_minutes': int(gr.get('flatOpenMinutes') or 0),
+                            'backfill_from': from_sym,
+                        }
+                        if filled and fill_px is not None and fill_px > 0:
+                            dp = daily_prices.get((to_sym, trade_day))
+                            if dp is None or dp['adj_close'] is None or dp['close'] is None:
+                                raise ExecUnavailableError(f'daily_price_missing:{to_sym}:{trade_day}')
+                            adj_f = float(dp['adj_factor'])
+                            fill_px_adj = fill_px * adj_f
+                            q_buy = max(1, int(round((bf_w * tranche_nav) / fill_px)))
+                            entry_fills_for_piece[to_sym] = {'shares': float(q_buy), 'fill_price_adj': fill_px_adj}
+                            replacement_fills_for_exit.append({
+                                'symbol': to_sym,
                                 'filled': True,
                                 'fillMs': fill_ms,
                                 'fillMinute': gr.get('fillMinute') or '',
@@ -1908,7 +2058,17 @@ def replay_day_exec_v3(
                     # Run entry gate for E2 replacement credits (not added to tranche holdings!).
                     rep_map = replacement_buy_symbols.get(arm_digest, {})
                     if rep_map:
-                        rep_res = _run_entry_gate(rep_map, prev_day)
+                        if backfill_cutoff is not None:
+                            merged_rep_targets = {**rep_plan_buys.get(arm_digest, {}), **rep_map}
+                            rep_res, _, _ = _run_entry_gate(
+                                merged_rep_targets,
+                                prev_day,
+                                plan_obj=plan,
+                                backfill_candidates=arm_backup_candidates.get(arm_digest),
+                                active_position_symbols=set(active_positions),
+                            )
+                        else:
+                            rep_res, _, _ = _run_entry_gate(rep_map, prev_day)
                         for csym, bt in rep_map.items():
                             gr = rep_res.get(csym)
                             if not gr or gr.get('status') in ('execution_unknown', 'exec_unavailable'):
@@ -1952,6 +2112,11 @@ def replay_day_exec_v3(
                             'weakness': 0.0,
                         })
                     exit_calendar = sorted(set(stored_prior_calendar) | {signal_date, *calendar})
+                    exit_plan = (
+                        {**plan, 'execution_review': entry_execution_review}
+                        if (is_entry and entry_execution_review is not None)
+                        else plan
+                    )
                     exit_resp = runner({
                         'mode': 'exit',
                         'tradeDate': trade_day,
@@ -1960,7 +2125,7 @@ def replay_day_exec_v3(
                         'rawTradingConfig': day_pit['raw_trading_config'],
                         'rawRiskConfig': day_pit['raw_risk_config'],
                         'trancheNav': tranche_nav,
-                        'plan': plan,
+                        'plan': exit_plan,
                         'positions': cli_positions,
                         'replacementFills': replacement_fills_for_exit,
                         'portfolioRiskEvents': portfolio_risk_events,
@@ -2056,6 +2221,7 @@ def replay_day_exec_v3(
                 session_arm_exec_sig[arm_digest] = sig
                 session_arm_exec_json[arm_digest] = {
                     'entries': arm_entry_results if is_entry else {},
+                    **({'backfills': arm_backfills} if (is_entry and arm_backfills) else {}),
                     'exits': recorded_exits,
                     'resolve_plan_digest': plan_digest,
                     'or_low_source': _summarize_or_low_source(stored_or_low_sources),

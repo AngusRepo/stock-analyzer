@@ -48,11 +48,12 @@ const RETENTION_DAYS: Record<RetentionClass, number | null> = {
   incident_pinned: null,
 }
 
+// Display table of primary storage-lifecycle schedules (Asia/Taipei).
+// Authoritative source of truth is infra/gcp-scheduler-jobs.json;
+// row-by-row parity is enforced by artifactLifecycleScheduleContract.test.ts.
 export const STORAGE_LIFECYCLE_SCHEDULE = [
-  { task: 'legacy-hot-data-retirement', cron: '10 1-5 * * *', timezone: 'Asia/Taipei' },
-  { task: 'legacy-strategy-evidence-migration', cron: '50 1-5 * * *', timezone: 'Asia/Taipei' },
   { task: 'audit-json-retention', cron: '*/15 1-6 * * *', timezone: 'Asia/Taipei' },
-  { task: 'retention-archive-only', cron: '37,52 2-6 * * *', timezone: 'Asia/Taipei' },
+  { task: 'retention-archive-only', cron: '7,22,37,52 2-6 * * *', timezone: 'Asia/Taipei' },
   { task: 'retention-hot-window-drain', cron: '35 2 * * *', timezone: 'Asia/Taipei' },
   { task: 'artifact-reconcile', cron: '5 2 * * *', timezone: 'Asia/Taipei' },
   { task: 'r2-retention-sweep', cron: '40 2-5 * * *', timezone: 'Asia/Taipei' },
@@ -60,7 +61,7 @@ export const STORAGE_LIFECYCLE_SCHEDULE = [
   { task: 'storage-health-check', cron: '45 6 * * *', timezone: 'Asia/Taipei' },
   { task: 'learning-retention-readiness', cron: '20 2 * * *', timezone: 'Asia/Taipei' },
   { task: 'storage-integrity-audit', cron: '30 3 * * 0', timezone: 'Asia/Taipei' },
-  { task: 'weekly-cleanup-v2', cron: '0 4 * * 0', timezone: 'Asia/Taipei' },
+  { task: 'weekly-cleanup', cron: '0 4 * * 0', timezone: 'Asia/Taipei' },
   { task: 'storage-capacity-report', cron: '55 6 * * *', timezone: 'Asia/Taipei' },
 ] as const
 

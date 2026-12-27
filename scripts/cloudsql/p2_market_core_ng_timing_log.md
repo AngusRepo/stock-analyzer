@@ -24,7 +24,7 @@ All 37 D1 write statements across the 28 D1-connected files have explicit `lock`
 7. **`marketRegimeState.ts`** (`market.market_regime_state_history_v1` + `revisions_v1`):
    - Per-`run_date` advisory lock: `pg_advisory_xact_lock(hashtextextended('market:market_regime_state:' || $1::text, 0))`.
 8. **`paperMarketData.ts`** (`paper.paper_settlements` + `FOR SHARE` on `paper.paper_orders`):
-   - Per-`account_id` advisory lock: `pg_advisory_xact_lock(hashtextextended('paper:account:' || $1::text, 0))` + `FOR SHARE` on `paper.paper_orders`.
+   - Per-`account_id` row lock shared with PR #903 / #927 / #953: `SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE` + `FOR SHARE` on `paper.paper_orders`.
 
 ## 2. Real Bugs Caught & Fixed by Live PG16 Parity + Catalog Verifier
 

@@ -173,20 +173,25 @@ export async function batchGetATR(db: D1Database, symbols: string[]): Promise<Ma
 }
 
 // ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
-// Shared writers on `paper.paper_settlements`:
-//   - `worker/src/lib/paperMarketData.ts` (955-ng): `recordSellSettlement`
+// Shared writers on `paper.paper_orders` / `paper.paper_settlements`:
+//   - `worker/src/lib/paperMarketData.ts` (955-ng): `recordSellSettlement`, called by the rescore sell in
+//     `worker/src/lib/paperWorkerTasks.ts`
 //   - `worker/src/lib/paperSellTransaction.ts`, `worker/src/lib/paperSettlementTasks.ts`,
-//     `worker/src/lib/paperEntryTasks.ts`, `worker/src/lib/paperOrderIntent.ts`, `worker/src/routes/paper.ts`
-// Lock sequence for `recordSellSettlement` (READ COMMITTED):
+//     `worker/src/lib/paperEntryTasks.ts`, `worker/src/lib/paperExitTasks.ts`, `worker/src/lib/paperOrderIntent.ts`,
+//     `worker/src/lib/paperWorkerTasks.ts` (PR #953), `worker/src/routes/paper.ts` (PR #927)
+// All of them serialize on the account row of `paper.l4_portfolio_head_v1`; an advisory lock here would not
+// exclude any of them. Lock sequence for `recordSellSettlement` (READ COMMITTED):
 //   1. PAPER_MARKET_DATA_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
-//   2. PAPER_SETTLEMENT_ACCOUNT_ADVISORY_LOCK_PG_SQL (`paper:account:<account_id>`)
+//   2. PAPER_MARKET_DATA_HEAD_FOR_UPDATE_PG_SQL (same text as PR #903 / #927 / #953; 0 rows = abort)
 //   3. RECORD_SELL_SETTLEMENT_LAST_ORDER_FOR_SHARE_PG_SQL (`ORDER BY id DESC LIMIT 1 FOR SHARE`)
 //   4. RECORD_SELL_SETTLEMENT_INSERT_PG_SQL
+// The rescore sell INSERT into `paper.paper_orders` and steps 3-4 belong in one transaction under step 2;
+// otherwise another sell of the same symbol can commit in between and take over the "latest order" id.
 
 export const PAPER_MARKET_DATA_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
-export const PAPER_SETTLEMENT_ACCOUNT_ADVISORY_LOCK_PG_SQL =
-  "SELECT pg_advisory_xact_lock(hashtextextended('paper:account:' || $1::text, 0))"
+export const PAPER_MARKET_DATA_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
 
 export const GET_PREV_TRADING_DAY_PG_SQL = `
 SELECT date

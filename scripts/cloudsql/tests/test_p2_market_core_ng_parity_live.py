@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -1605,6 +1606,32 @@ class TestP2MarketCoreBatchNgParityLive(unittest.TestCase):
                 self.assertFalse(m_rep.ok, f"Tie-breaker flip mutation MUST FAIL RED for {sid}!")
         self.pg_conn.rollback()
 
+    def test_04b_row_order_follows_the_index_d1_reads(self) -> None:
+        """Rows that tie on the written ORDER BY (or have none) come out in the order of the D1 index."""
+        core = self.scons["core"]
+        rec = "INSERT INTO {}daily_recommendations (id, date, symbol, name, rank, score, reason) VALUES ({}, '2031-02-01', '{}', 'x', 5, {}, 'x')"
+        stock = "INSERT INTO {}stocks (id, symbol, name, market) VALUES ({}, '{}', 'x', 'TWSE')"
+        inserts = [(rec, 990011, "T1", 10), (rec, 990012, "T2", 20), (stock, 990021, "9998"), (stock, 990022, "9997")]
+        core.execute("SAVEPOINT sp_order")
+        try:
+            with self.pg_conn.cursor() as cur:
+                for tpl, *vals in inserts:
+                    core.execute(tpl.format("", *vals))
+                    cur.execute(tpl.format("core.", *vals))
+                for sid, params, expected in (
+                    ("core.reco.select_re_rank_recs", ["2031-02-01"], ["T2", "T1"]),
+                    ("core.r33_serving_inputs.holding_stocks_2", ["9997", "9998"], ["9997", "9998"]),
+                ):
+                    spec = self.catalog[sid]
+                    s_cols, s_rows = _sqlite_exec(core, spec.d1_sql, params)
+                    p_cols, p_rows = _pg_exec_dollar(cur, spec.pg_sql, params)
+                    self.assertEqual([r[s_cols.index("symbol")] for r in s_rows], expected, sid)
+                    self.assertEqual([r[p_cols.index("symbol")] for r in p_rows], expected, sid)
+        finally:
+            self.pg_conn.rollback()
+            core.execute("ROLLBACK TO sp_order")
+            core.execute("RELEASE sp_order")
+
     # ------------------------------------------------------------------
     # Test 05: Live SQL Mutation RED Proofs
     # ------------------------------------------------------------------
@@ -1664,203 +1691,310 @@ class TestP2MarketCoreBatchNgParityLive(unittest.TestCase):
         self.assertFalse(compare_result_sets("mut_wp_non_array", s_c, s_r, m_c, m_r, json_columns=("watch_points",)).ok)
 
     # ------------------------------------------------------------------
-    # Test 06: 2-Connection PG16 Concurrency Races (ALL 8 Lock Families,
-    #          BOTH orderings A->B & B->A + Lock-Drop RED!)
+    # Test 06: 2-connection PG16 races. Each family runs the production statements twice: with the registered
+    #          locks the committed rows equal "holder first, then contender"; without them they must not.
     # ------------------------------------------------------------------
-    def _assert_advisory_race_both_orderings_and_lock_drop_red(
+    def _race(
         self,
-        label: str,
-        timeout_sql: str,
-        lock_sql: str,
-        lock_params: Sequence[Any],
-        contender_sql: str,
-        contender_params: Sequence[Any],
         *,
-        row_lock_sql: str | None = None,
-        row_lock_params: Sequence[Any] = (),
-        lock_sql_b: str | None = None,
-        lock_params_b: Sequence[Any] | None = None,
-    ) -> None:
+        setup: Sequence[tuple[str, Sequence[Any]]],
+        holder_lock: Sequence[tuple[str, Sequence[Any]]],
+        holder_first: Callable[[Any], Any],
+        holder_last: Callable[[Any, Any], None],
+        contender_lock: Sequence[tuple[str, Sequence[Any]]],
+        contender: Callable[[Any], None],
+        probe: tuple[str, Sequence[Any]],
+        cleanup: Sequence[tuple[str, Sequence[Any]]],
+        locked: bool,
+    ) -> tuple[bool, list[tuple[Any, ...]]]:
+        """Return (contender was blocked while the holder was open, committed rows)."""
         import psycopg  # type: ignore[import-not-found]
 
-        l_sql_b = lock_sql_b or lock_sql
-        l_params_b = lock_params if lock_params_b is None else lock_params_b
+        def run(conn: Any, steps: Sequence[tuple[str, Sequence[Any]]]) -> None:
+            with conn.cursor() as cur:
+                for sql, params in steps:
+                    _pg_exec_dollar(cur, sql, params)
 
-        for first_order in ("A->B", "B->A"):
-            with psycopg.connect(self.dsn, autocommit=False) as c1, psycopg.connect(self.dsn, autocommit=False) as c2:
-                if first_order == "A->B":
-                    first_conn, second_conn = c1, c2
-                    sql_1, p_1 = lock_sql, lock_params
-                    sql_2, p_2 = l_sql_b, l_params_b
-                else:
-                    first_conn, second_conn = c2, c1
-                    sql_1, p_1 = l_sql_b, l_params_b
-                    sql_2, p_2 = lock_sql, lock_params
+        finished = threading.Event()
+        errors: list[BaseException] = []
+        with psycopg.connect(self.dsn, autocommit=True) as admin:
+            with admin.cursor() as cur:
+                cur.execute("SET session_replication_role = replica")
+            run(admin, cleanup)
+            try:
+                run(admin, setup)
+                with psycopg.connect(self.dsn) as c1, psycopg.connect(self.dsn) as c2:
+                    if locked:
+                        run(c1, holder_lock)
+                    with c1.cursor() as cur1:
+                        state = holder_first(cur1)
 
-                acquired_second = threading.Event()
-                errors: list[BaseException] = []
+                    def _contend() -> None:
+                        try:
+                            if locked:
+                                run(c2, contender_lock)
+                            with c2.cursor() as cur2:
+                                contender(cur2)
+                            c2.commit()
+                        except BaseException as exc:  # surfaced below
+                            errors.append(exc)
+                        finally:
+                            finished.set()
 
-                with first_conn.cursor() as cur1:
-                    cur1.execute(timeout_sql)
-                    _pg_exec_dollar(cur1, sql_1, p_1)
-                    if row_lock_sql:
-                        _pg_exec_dollar(cur1, row_lock_sql, row_lock_params)
+                    t = threading.Thread(target=_contend)
+                    t.start()
+                    blocked = not finished.wait(0.6)
+                    with c1.cursor() as cur1:
+                        holder_last(cur1, state)
+                    c1.commit()
+                    t.join(timeout=8.0)
+                    self.assertFalse(t.is_alive())
+                    self.assertEqual(errors, [])
+                with admin.cursor() as cur:
+                    _, rows = _pg_exec_dollar(cur, *probe)
+                return blocked, [tuple(r) for r in rows]
+            finally:
+                run(admin, cleanup)
 
-                def _contender() -> None:
-                    try:
-                        with second_conn.cursor() as cur2:
-                            cur2.execute(timeout_sql)
-                            _pg_exec_dollar(cur2, sql_2, p_2)
-                            _pg_exec_dollar(cur2, contender_sql, contender_params)
-                        second_conn.rollback()
-                        acquired_second.set()
-                    except BaseException as exc:  # surfaced below
-                        errors.append(exc)
+    def _assert_race_needs_lock(self, label: str, expected: list[tuple[Any, ...]], **race: Any) -> None:
+        blocked, rows = self._race(locked=True, **race)
+        self.assertTrue(blocked, f"{label}: contender must wait for the holder")
+        self.assertEqual(rows, expected, f"{label}: rows after the locked race")
+        _, unlocked = self._race(locked=False, **race)
+        self.assertNotEqual(unlocked, expected, f"{label}: without the registered locks the result must be wrong")
 
-                t = threading.Thread(target=_contender)
-                t.start()
-                time.sleep(0.15)
-                self.assertFalse(
-                    acquired_second.is_set(),
-                    f"{label} ({first_order}): contender MUST block while holder retains lock!",
-                )
-                first_conn.rollback()
-                t.join(timeout=5.0)
-                self.assertFalse(t.is_alive())
-                self.assertEqual(errors, [], f"{label} ({first_order}) contender raised: {errors}")
-                self.assertTrue(
-                    acquired_second.is_set(),
-                    f"{label} ({first_order}): contender MUST proceed after holder releases lock!",
-                )
-
-        # Lock-drop RED: without the advisory lock, contender completes immediately while conn1 is still open!
-        with psycopg.connect(self.dsn, autocommit=False) as c1, psycopg.connect(self.dsn, autocommit=False) as c2:
-            done_unlocked = threading.Event()
-            with c1.cursor() as cur1:
-                cur1.execute("SELECT 1")
-            with c2.cursor() as cur2:
-                _pg_exec_dollar(cur2, contender_sql, contender_params)
-                done_unlocked.set()
-            c2.rollback()
-            c1.rollback()
-            self.assertTrue(done_unlocked.is_set(), f"{label} lock-drop RED must proceed unblocked")
-
-    def test_06_two_conn_concurrency_races_all_8_lock_families(self) -> None:
-        # Load REAL production lock constants directly from production files (zero copy-paste!)
-        reco_c, _ = extract_py_pg_symbols("ml-controller/services/recommendation_service.py", REPO_ROOT)
+    def test_06_two_conn_races_need_the_registered_locks(self) -> None:
+        reco_c, reco_f = extract_py_pg_symbols("ml-controller/services/recommendation_service.py", REPO_ROOT)
         sfp_c, _ = extract_py_pg_symbols("ml-controller/services/sector_flow_pit_history.py", REPO_ROOT)
         tr_c = extract_ts_pg_constants("worker/src/lib/tradingRestrictions.ts", REPO_ROOT)
         mrs_c = extract_ts_pg_constants("worker/src/lib/marketRegimeState.ts", REPO_ROOT)
         pmd_c = extract_ts_pg_constants("worker/src/lib/paperMarketData.ts", REPO_ROOT)
+        x = _pg_exec_dollar
+        day = "2031-01-02"
 
-        # CRITICAL cross-batch verification (Claude PR #946 CR):
-        # recommendation_service.py predictions advisory lock MUST match PR #946 (learning_write_outbox.py)
-        # & PR #927 (retentionExactRows.ts) verbatim: retention_exact_delete:'learning':'predictions'!
-        expected_outbox_lock = (
-            "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
-        )
-        self.assertEqual(
-            " ".join(reco_c["RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL"].split()),
-            expected_outbox_lock,
-            "recommendation_service.py MUST share byte-for-byte identical advisory lock with PR #946 learning_write_outbox.py!",
-        )
+        # 1. learning.predictions: two writers replace the same (stock, date).
+        lock = [
+            (reco_c["RECOMMENDATION_LOCK_TIMEOUT_PG_SQL"], []),
+            (reco_c["RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL"], ["learning", "predictions"]),
+            (reco_c["RECOMMENDATION_PREDICTIONS_ROW_LOCK_PG_SQL"], [day]),
+        ]
 
-        # 1. recommendation_service.py <-> learning_write_outbox.py (learning.predictions)
-        self._assert_advisory_race_both_orderings_and_lock_drop_red(
-            "reco_vs_outbox_learning_predictions",
-            reco_c["RECOMMENDATION_LOCK_TIMEOUT_PG_SQL"],
-            reco_c["RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL"],
-            ["learning", "predictions"],
-            reco_c["PRUNE_PREDICTIONS_BY_DATE_PG_SQL"],
-            ["2099-01-01"],
-            row_lock_sql=reco_c["RECOMMENDATION_PREDICTIONS_ROW_LOCK_PG_SQL"],
-            row_lock_params=["2026-05-29"],
-            lock_sql_b=expected_outbox_lock,
-            lock_params_b=["learning", "predictions"],
-        )
+        def delete_predictions(cur: Any) -> None:
+            x(cur, reco_f["build_delete_ensemble_predictions_pg_sql"](True), [9001, day])
+            x(cur, reco_f["build_delete_non_ensemble_predictions_pg_sql"](True), [9001, day])
 
-        # 2. recommendation_service.py <-> marketScreener.ts (core.daily_recommendations)
-        self._assert_advisory_race_both_orderings_and_lock_drop_red(
-            "reco_core_daily_recommendations",
-            reco_c["RECOMMENDATION_LOCK_TIMEOUT_PG_SQL"],
-            reco_c["RECOMMENDATION_DAILY_RECS_ADVISORY_LOCK_PG_SQL"],
-            ["2026-06-01"],
-            reco_c["UPDATE_RECOMMENDATION_RANK_PG_SQL"],
-            [1, "2026-06-01", "2330"],
-            row_lock_sql=reco_c["RECOMMENDATION_DAILY_RECS_ROW_LOCK_PG_SQL"],
-            row_lock_params=["2026-06-01"],
+        def insert_prediction(cur: Any, tag: str) -> None:
+            x(cur, reco_c["INSERT_PER_MODEL_PREDICTION_PG_SQL"],
+              [9001, "ensemble", day, 14, 0.5, "{}", None, None, None, None, "hold", tag, None])
+
+        self._assert_race_needs_lock(
+            "learning.predictions", [("contender",)],
+            setup=[], holder_lock=lock, holder_first=delete_predictions,
+            holder_last=lambda cur, _s: insert_prediction(cur, "holder"), contender_lock=lock,
+            contender=lambda cur: (delete_predictions(cur), insert_prediction(cur, "contender")),
+            probe=("SELECT feature_version FROM learning.predictions WHERE stock_id = 9001 ORDER BY id", []),
+            cleanup=[("DELETE FROM learning.predictions WHERE stock_id = 9001", [])],
         )
 
-        # 3. recommendation_service.py (ops.screener_funnel_items)
-        self._assert_advisory_race_both_orderings_and_lock_drop_red(
-            "reco_ops_screener_funnel_items",
-            reco_c["RECOMMENDATION_LOCK_TIMEOUT_PG_SQL"],
-            reco_c["RECOMMENDATION_FUNNEL_ITEMS_ADVISORY_LOCK_PG_SQL"],
-            ["run_a", "layer2_timesfm_enrichment"],
-            reco_c["DELETE_L2_TIMESFM_FUNNEL_ITEMS_PG_SQL"],
-            ["run_a", "2026-06-01"],
-            row_lock_sql=reco_c["RECOMMENDATION_FUNNEL_ITEMS_ROW_LOCK_PG_SQL"],
-            row_lock_params=["run_a", "2026-06-01", "layer2_timesfm_enrichment"],
+        # 2. core.daily_recommendations: re-rank writes ranks computed from an earlier read.
+        lock = [
+            (reco_c["RECOMMENDATION_LOCK_TIMEOUT_PG_SQL"], []),
+            (reco_c["RECOMMENDATION_DAILY_RECS_ADVISORY_LOCK_PG_SQL"], [day]),
+            (reco_c["RECOMMENDATION_DAILY_RECS_ROW_LOCK_PG_SQL"], [day]),
+        ]
+        rank_sql = reco_c["UPDATE_RECOMMENDATION_RANK_PG_SQL"]
+        add_rec = (
+            "INSERT INTO core.daily_recommendations (id, date, symbol, name, rank, score, reason) "
+            "VALUES ($1, $2, $3, $3, $4, 1, 'race')"
+        )
+        self._assert_race_needs_lock(
+            "core.daily_recommendations", [("RA", 2), ("RB", 1)],
+            setup=[(add_rec, [990001, day, "RA", 1]), (add_rec, [990002, day, "RB", 2])],
+            holder_lock=lock,
+            holder_first=lambda cur: [r[0] for r in x(cur, reco_c["SELECT_RE_RANK_RECOMMENDATIONS_PG_SQL"], [day])[1]],
+            holder_last=lambda cur, order: [x(cur, rank_sql, [i + 1, day, s]) for i, s in enumerate(order)],
+            contender_lock=lock,
+            contender=lambda cur: (x(cur, rank_sql, [2, day, "RA"]), x(cur, rank_sql, [1, day, "RB"])),
+            probe=("SELECT symbol, rank FROM core.daily_recommendations WHERE date = $1 ORDER BY symbol", [day]),
+            cleanup=[("DELETE FROM core.daily_recommendations WHERE date = $1", [day])],
         )
 
-        # 4. recommendation_service.py (paper.premarket_serving_predictions_v1)
-        self._assert_advisory_race_both_orderings_and_lock_drop_red(
-            "reco_paper_premarket_serving_predictions",
-            reco_c["RECOMMENDATION_LOCK_TIMEOUT_PG_SQL"],
-            reco_c["RECOMMENDATION_SERVING_PREDICTIONS_ADVISORY_LOCK_PG_SQL"],
-            [],
-            reco_c["PRUNE_PREMARKET_SERVING_PREDICTIONS_PG_SQL"],
-            ["2020-01-01"],
-            row_lock_sql=reco_c["RECOMMENDATION_SERVING_PREDICTIONS_DATE_ROW_LOCK_PG_SQL"],
-            row_lock_params=["2026-06-01"],
+        # 3. ops.screener_funnel_items: delete-then-insert of one stage.
+        stage = "layer2_timesfm_enrichment"
+        lock = [
+            (reco_c["RECOMMENDATION_LOCK_TIMEOUT_PG_SQL"], []),
+            (reco_c["RECOMMENDATION_FUNNEL_ITEMS_ADVISORY_LOCK_PG_SQL"], ["run_race", stage]),
+            (reco_c["RECOMMENDATION_FUNNEL_ITEMS_ROW_LOCK_PG_SQL"], ["run_race", day, stage]),
+        ]
+
+        def delete_items(cur: Any) -> None:
+            x(cur, reco_c["DELETE_L2_TIMESFM_FUNNEL_ITEMS_PG_SQL"], ["run_race", day])
+
+        def insert_item(cur: Any, tag: str) -> None:
+            x(cur, reco_c["INSERT_L2_TIMESFM_FUNNEL_ITEM_PG_SQL"],
+              ["run_race", day, "2330", None, stage, "observe", tag, None, None, 1, "{}"])
+
+        self._assert_race_needs_lock(
+            "ops.screener_funnel_items", [("contender",)],
+            setup=[("INSERT INTO ops.screener_funnel_runs (run_id, date, status) VALUES ('run_race', $1, 'success')", [day])],
+            holder_lock=lock, holder_first=delete_items, holder_last=lambda cur, _s: insert_item(cur, "holder"),
+            contender_lock=lock, contender=lambda cur: (delete_items(cur), insert_item(cur, "contender")),
+            probe=("SELECT reason_code FROM ops.screener_funnel_items WHERE run_id = 'run_race' ORDER BY id", []),
+            cleanup=[
+                ("DELETE FROM ops.screener_funnel_items WHERE run_id = 'run_race'", []),
+                ("DELETE FROM ops.screener_funnel_runs WHERE run_id = 'run_race'", []),
+            ],
         )
 
-        # 5. sector_flow_pit_history.py <-> finlab_canonical_materializer.py / sector_flow_service.py
+        # 4. paper.premarket_serving_predictions_v1: stale ids are computed from the rows read first.
+        lock = [
+            (reco_c["RECOMMENDATION_LOCK_TIMEOUT_PG_SQL"], []),
+            (reco_c["RECOMMENDATION_SERVING_PREDICTIONS_ADVISORY_LOCK_PG_SQL"], []),
+            (reco_c["RECOMMENDATION_SERVING_PREDICTIONS_DATE_ROW_LOCK_PG_SQL"], [day]),
+        ]
+
+        def existing_ids(cur: Any) -> list[int]:
+            return [r[0] for r in x(cur, reco_c["SELECT_EXISTING_SERVING_PREDICTION_STOCK_IDS_PG_SQL"], [day])[1]]
+
+        def replace_serving(cur: Any, existing: list[int], stock_id: int) -> None:
+            stale = [i for i in existing if i != stock_id]
+            if stale:
+                x(cur, reco_f["build_delete_stale_serving_predictions_pg_sql"](len(stale)), [day, *stale])
+            x(cur, reco_c["UPSERT_PREMARKET_SERVING_PREDICTION_PG_SQL"],
+              [day, stock_id, f"run-{stock_id}", None, None, None, None, "{}", None])
+
+        self._assert_race_needs_lock(
+            "paper.premarket_serving_predictions_v1", [(9002,)],
+            setup=[], holder_lock=lock, holder_first=existing_ids,
+            holder_last=lambda cur, ids: replace_serving(cur, ids, 9001), contender_lock=lock,
+            contender=lambda cur: replace_serving(cur, existing_ids(cur), 9002),
+            probe=("SELECT stock_id FROM paper.premarket_serving_predictions_v1 WHERE prediction_date = $1 ORDER BY 1", [day]),
+            cleanup=[("DELETE FROM paper.premarket_serving_predictions_v1 WHERE prediction_date = $1", [day])],
+        )
+
+        # 5. market.sector_flow_pit_generations_v1: the FOR SHARE guard keeps sector_flow still while it is hashed.
+        #    The contender takes no lock: a sector_flow rewrite must wait for the guard alone.
         self.assertEqual(sfp_c["SECTOR_FLOW_PIT_TAXONOMY_LOCK_KEY"], "market:finlab_taxonomy_owner:repair")
-        self._assert_advisory_race_both_orderings_and_lock_drop_red(
-            "sector_flow_pit_taxonomy_owner",
-            sfp_c["SECTOR_FLOW_PIT_LOCK_TIMEOUT_PG_SQL"],
-            sfp_c["SECTOR_FLOW_PIT_TAXONOMY_ADVISORY_LOCK_PG_SQL"],
-            [sfp_c["SECTOR_FLOW_PIT_TAXONOMY_LOCK_KEY"]],
-            sfp_c["PUBLISH_SECTOR_GENERATION_INSERT_PG_SQL"],
-            ["gen_race", "2026-06-01", "2026-06-01 18:00:00", '[{"s":1}]', "3" * 64, 1],
-            row_lock_sql=sfp_c["PUBLISH_SECTOR_GENERATION_GUARD_SECTOR_FLOW_FOR_SHARE_PG_SQL"],
-            row_lock_params=["2026-06-01"],
+        sector_race: dict[str, Any] = {
+            "setup": [("INSERT INTO market.sector_flow (date, sector, classification, total_net) VALUES ($1, 'Race', 'industry', 1)", [day])],
+            "holder_lock": [
+                (sfp_c["SECTOR_FLOW_PIT_LOCK_TIMEOUT_PG_SQL"], []),
+                (sfp_c["SECTOR_FLOW_PIT_TAXONOMY_ADVISORY_LOCK_PG_SQL"], [sfp_c["SECTOR_FLOW_PIT_TAXONOMY_LOCK_KEY"]]),
+                (sfp_c["PUBLISH_SECTOR_GENERATION_GUARD_SECTOR_FLOW_FOR_SHARE_PG_SQL"], [day]),
+            ],
+            "holder_first": lambda cur: len(x(cur, sfp_c["PUBLISH_SECTOR_GENERATION_READ_FLOW_PG_SQL"], [day])[1]),
+            "holder_last": lambda cur, n: x(cur, sfp_c["PUBLISH_SECTOR_GENERATION_INSERT_PG_SQL"],
+                                            ["gen_race", day, f"{day} 18:00:00", "[]", "3" * 64, n]),
+            "contender_lock": [],
+            "contender": lambda cur: x(cur, "UPDATE market.sector_flow SET total_net = 2 WHERE date = $1", [day]),
+            "probe": ("SELECT row_count FROM market.sector_flow_pit_generations_v1 WHERE generation_id = 'gen_race'", []),
+            "cleanup": [
+                ("DELETE FROM market.sector_flow WHERE date = $1", [day]),
+                ("DELETE FROM market.sector_flow_pit_generations_v1 WHERE generation_id = 'gen_race'", []),
+            ],
+        }
+        self.assertEqual(self._race(locked=True, **sector_race), (True, [(1,)]))
+        self.assertFalse(self._race(locked=False, **sector_race)[0], "sector_flow: only the guard may block the rewrite")
+
+        # 6. market.canonical_trading_restrictions: a new period list closes the rows of the previous list.
+        source = "official.race_punish"
+        lock = [
+            (tr_c["TRADING_RESTRICTIONS_LOCK_TIMEOUT_PG_SQL"], []),
+            (tr_c["TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL"], [source]),
+            (tr_c["TRADING_RESTRICTIONS_ROW_LOCK_PG_SQL"], [source]),
+        ]
+
+        def close_period(cur: Any) -> None:
+            x(cur, tr_c["RECONCILE_CLOSE_PERIOD_PG_SQL"], [day, source, None, None])
+
+        def upsert_restriction(cur: Any, symbol: str) -> None:
+            x(cur, tr_c["RECONCILE_UPSERT_CANONICAL_RESTRICTION_PG_SQL"],
+              [symbol, "punished", None, day, None, source, day, None, None, "{}"])
+
+        self._assert_race_needs_lock(
+            "market.canonical_trading_restrictions", [("2317",)],
+            setup=[], holder_lock=lock, holder_first=close_period,
+            holder_last=lambda cur, _s: upsert_restriction(cur, "2330"), contender_lock=lock,
+            contender=lambda cur: (close_period(cur), upsert_restriction(cur, "2317")),
+            probe=("SELECT symbol FROM market.canonical_trading_restrictions WHERE source = $1 AND active = 1 ORDER BY 1", [source]),
+            cleanup=[("DELETE FROM market.canonical_trading_restrictions WHERE source = $1", [source])],
         )
 
-        # 6. tradingRestrictions.ts (market.canonical_trading_restrictions)
-        self._assert_advisory_race_both_orderings_and_lock_drop_red(
-            "trading_restrictions_reconcile",
-            tr_c["TRADING_RESTRICTIONS_LOCK_TIMEOUT_PG_SQL"],
-            tr_c["TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL"],
-            ["finlab.trading_attention"],
-            tr_c["RECONCILE_CLOSE_ATTENTION_PG_SQL"],
-            ["2026-06-02", "finlab.trading_attention", "2026-06-02"],
-            row_lock_sql=tr_c["TRADING_RESTRICTIONS_ROW_LOCK_PG_SQL"],
-            row_lock_params=["finlab.trading_attention"],
+        # 7. market.market_regime_state_*: append-only, so both rows survive either way; the lock only orders the publications.
+        lock = [
+            (mrs_c["MARKET_REGIME_STATE_LOCK_TIMEOUT_PG_SQL"], []),
+            (mrs_c["MARKET_REGIME_STATE_ADVISORY_LOCK_PG_SQL"], [day]),
+        ]
+
+        def append_revision(cur: Any, digit: str) -> None:
+            x(cur, mrs_c["INSERT_MARKET_REGIME_STATE_REVISION_PG_SQL"], [day, digit * 64, "{}", f"{day} 16:00:00", f"{day} 16:00:00"])
+
+        regime_race: dict[str, Any] = {
+            "setup": [], "holder_lock": lock, "holder_first": lambda cur: append_revision(cur, "4"),
+            "holder_last": lambda cur, _s: None, "contender_lock": lock, "contender": lambda cur: append_revision(cur, "5"),
+            "probe": ("SELECT COUNT(*) FROM market.market_regime_state_revisions_v1 WHERE run_date = $1", [day]),
+            "cleanup": [("DELETE FROM market.market_regime_state_revisions_v1 WHERE run_date = $1", [day])],
+        }
+        self.assertEqual(self._race(locked=True, **regime_race), (True, [(2,)]))
+        self.assertEqual(self._race(locked=False, **regime_race), (False, [(2,)]))
+
+        # 8. paper.paper_settlements: "latest sell order" must be this sell, not another sell of the same symbol.
+        lock = [
+            (pmd_c["PAPER_MARKET_DATA_LOCK_TIMEOUT_PG_SQL"], []),
+            (pmd_c["PAPER_MARKET_DATA_HEAD_FOR_UPDATE_PG_SQL"], [1]),
+        ]
+
+        def sell_order(cur: Any) -> None:
+            x(cur, "INSERT INTO paper.paper_orders (account_id, symbol, name, side, shares, price, total_cost) "
+                   "VALUES (1, 'RACE', 'race', 'sell', 1, 1, 1)", [])
+
+        def sell_settlement(cur: Any) -> None:
+            order_id = x(cur, pmd_c["RECORD_SELL_SETTLEMENT_LAST_ORDER_FOR_SHARE_PG_SQL"], [1, "RACE"])[1][0][0]
+            x(cur, pmd_c["RECORD_SELL_SETTLEMENT_INSERT_PG_SQL"], [1, order_id, "RACE", 1.0, day, day])
+
+        self._assert_race_needs_lock(
+            "paper.paper_settlements", [(2, 2)],
+            setup=[("INSERT INTO paper.l4_portfolio_head_v1 (account_id, plan_id) VALUES (1, NULL) ON CONFLICT (account_id) DO NOTHING", [])],
+            holder_lock=lock, holder_first=sell_order, holder_last=lambda cur, _s: sell_settlement(cur),
+            contender_lock=lock, contender=lambda cur: (sell_order(cur), sell_settlement(cur)),
+            probe=("SELECT COUNT(*), COUNT(DISTINCT order_id) FROM paper.paper_settlements WHERE symbol = 'RACE'", []),
+            cleanup=[
+                ("DELETE FROM paper.paper_settlements WHERE symbol = 'RACE'", []),
+                ("DELETE FROM paper.paper_orders WHERE symbol = 'RACE'", []),
+            ],
         )
 
-        # 7. marketRegimeState.ts (market.market_regime_state_history_v1 + revisions_v1)
-        self._assert_advisory_race_both_orderings_and_lock_drop_red(
-            "market_regime_state_persist",
-            mrs_c["MARKET_REGIME_STATE_LOCK_TIMEOUT_PG_SQL"],
-            mrs_c["MARKET_REGIME_STATE_ADVISORY_LOCK_PG_SQL"],
-            ["2026-06-01"],
-            mrs_c["INSERT_MARKET_REGIME_STATE_REVISION_PG_SQL"],
-            ["2026-06-01", "4" * 64, "{}", "2026-06-01 16:00:00", "2026-06-01 16:00:00"],
-        )
+    def test_06b_shared_lock_text_matches_every_other_writer(self) -> None:
+        """Files of other batches join these comparisons as soon as their PG constants are merged."""
+        reco_c, _ = extract_py_pg_symbols("ml-controller/services/recommendation_service.py", REPO_ROOT)
+        pmd_c = extract_ts_pg_constants("worker/src/lib/paperMarketData.ts", REPO_ROOT)
 
-        # 8. paperMarketData.ts (paper.paper_settlements + FOR SHARE on paper.paper_orders)
-        self._assert_advisory_race_both_orderings_and_lock_drop_red(
-            "paper_market_data_sell_settlement",
-            pmd_c["PAPER_MARKET_DATA_LOCK_TIMEOUT_PG_SQL"],
-            pmd_c["PAPER_SETTLEMENT_ACCOUNT_ADVISORY_LOCK_PG_SQL"],
-            [1],
-            pmd_c["RECORD_SELL_SETTLEMENT_INSERT_PG_SQL"],
-            [1, 2, "2330", 1000.0, "2026-06-01", "2026-06-03"],
-            row_lock_sql=pmd_c["RECORD_SELL_SETTLEMENT_LAST_ORDER_FOR_SHARE_PG_SQL"],
-            row_lock_params=[1, "2330"],
+        def texts(rel_paths: Sequence[str], pattern: str) -> dict[str, set[str]]:
+            found: dict[str, set[str]] = {}
+            for rel in rel_paths:
+                src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+                hits = {" ".join(h.split()) for h in re.findall(pattern, src)}
+                if hits:
+                    found[rel] = hits
+            return found
+
+        head = pmd_c["PAPER_MARKET_DATA_HEAD_FOR_UPDATE_PG_SQL"]
+        paper_files = sorted(str(p.relative_to(REPO_ROOT)) for p in (REPO_ROOT / "worker/src/lib").glob("*.ts") if ".test." not in p.name)
+        heads = texts([*paper_files, "worker/src/routes/paper.ts"], r"SELECT plan_id FROM paper\.l4_portfolio_head_v1 WHERE account_id = \S+ FOR UPDATE")
+        self.assertIn("worker/src/lib/paperMarketData.ts", heads)
+        self.assertEqual({t for hits in heads.values() for t in hits}, {head})
+        self.assertNotIn("paper:account:", (REPO_ROOT / "worker/src/lib/paperMarketData.ts").read_text(encoding="utf-8-sig"))
+
+        predictions = reco_c["RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL"]
+        locks = texts(
+            [
+                "ml-controller/services/recommendation_service.py", "ml-controller/services/learning_write_outbox.py",
+                "worker/src/lib/retentionExactRows.ts", "worker/src/lib/retentionPredictionColdStats.ts",
+            ],
+            r"SELECT pg_advisory_xact_lock\(hashtextextended\('retention_exact_delete:'[^\"`]*",
         )
+        self.assertIn("ml-controller/services/recommendation_service.py", locks)
+        self.assertEqual({t for hits in locks.values() for t in hits}, {predictions})
 
     # ------------------------------------------------------------------
     # Test 07: 100% Coverage Enforcement & SHA-256 Lockfile Verification

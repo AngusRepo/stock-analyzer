@@ -216,7 +216,8 @@ def build_r33_holding_stocks_pg_sql(symbol_count: int) -> str:
         "SELECT id, symbol, name, market "
         "FROM core.stocks "
         f"WHERE symbol IN ({placeholders}) "
-        "ORDER BY id ASC"
+        # D1 seeks UNIQUE(symbol) for the IN list; `holding_stocks` appends rows to the ML universe in this order.
+        "ORDER BY symbol ASC"
     )
 
 

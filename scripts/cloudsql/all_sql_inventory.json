@@ -69125,8 +69125,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "pg_advisory_xact_lock(hashtextextended('paper:account:' || $1::text, 0))",
-      "lock_rationale": "Reads latest sell order id from paper.paper_orders before inserting settlement row into paper.paper_settlements; serialized per account_id advisory lock + FOR SHARE guard on paper.paper_orders."
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Reads the latest sell order id from paper.paper_orders, then inserts paper.paper_settlements; serialized with every other Paper account writer (PR #903, #927, #953) via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, abort when 0 rows)."
     },
     {
       "statement_key": "paper:read:2d49791a46904052",

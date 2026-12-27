@@ -6896,7 +6896,7 @@ UPDATE core.daily_recommendations
 
 SELECT_RE_RANK_RECOMMENDATIONS_PG_SQL = """
 WITH parsed_scores AS MATERIALIZED (
-    SELECT id, symbol, rank,
+    SELECT id, symbol, rank, score,
            CASE
              WHEN sv_compat.json_valid(score_components) THEN score_components::jsonb
              ELSE NULL
@@ -6933,6 +6933,7 @@ SELECT symbol
             )
             ELSE 0.0
           END DESC,
+          score DESC,
           id ASC
 """.strip()
 

@@ -407,28 +407,94 @@ def _extract_ts_function_body(text: str, fn_name: str) -> str:
     return text[start : i - 1]
 
 
-def _eval_ts_return_template(rel_path: str, fn_name: str, env: dict[str, str], repo_root: Path = REPO_ROOT) -> str:
+def _ts_file_env(rel_path: str, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Module-level string/number constants of a production TS file (exported or not)."""
     text = (repo_root / rel_path).read_text(encoding="utf-8-sig")
-    # Also seed file-level scalar constants into env
-    full_env = dict(extract_ts_pg_constants(rel_path, repo_root))
+    env: dict[str, Any] = dict(extract_ts_pg_constants(rel_path, repo_root))
     for m in _TS_SCALAR_CONST_RE.finditer(text):
         name = m.group(1)
         rhs = m.group(2).strip().rstrip(";").strip()
-        if name not in full_env:
-            if re.fullmatch(r"\d+", rhs):
-                full_env[name] = rhs
-            elif rhs.startswith(("`", "'", '"')):
-                try:
-                    full_env[name] = _eval_ts_string_expr(rhs, full_env)
-                except ValueError:
-                    pass
-    full_env.update(env)
+        if name in env:
+            continue
+        if re.fullmatch(r"\d+", rhs):
+            env[name] = rhs
+        elif rhs.startswith(("`", "'", '"')):
+            try:
+                env[name] = _eval_ts_string_expr(rhs, env)
+            except ValueError:
+                pass
+    return env
+
+
+_TS_INT_EXPR_RE = re.compile(r"[\dA-Za-z_+*\- ]+")
+_TS_ARRAY_FROM_RE = re.compile(
+    r"Array\.from\(\{\s*length:\s*(\w+)\s*\},\s*\(\s*(?:_,\s*i)?\s*\)\s*=>\s*(`[^`]*`|'[^']*')\s*\)\.join\(('[^']*')\)"
+)
+
+
+def _eval_ts_int(expr: str, env: dict[str, Any]) -> int:
+    if not _TS_INT_EXPR_RE.fullmatch(expr):
+        raise ValueError(f"Unsupported TS integer expr: {expr!r}")
+    return int(eval(expr, {"__builtins__": {}}, {k: v for k, v in env.items() if isinstance(v, int)}))  # noqa: S307
+
+
+def _fill_ts_template(text: str, env: dict[str, Any]) -> str:
+    """Fill `${...}`; anything that is not a known string or integer expression raises."""
+
+    def one(m: re.Match[str]) -> str:
+        expr = m.group(1).strip()
+        return env[expr] if isinstance(env.get(expr), str) else str(_eval_ts_int(expr, env))
+
+    return re.sub(r"\$\{([^{}]*)\}", one, text)
+
+
+def _eval_ts_value(expr: str, env: dict[str, Any]) -> Any:
+    """Evaluate the few expression shapes the production SQL builders use."""
+    s = expr.strip()
+    m = re.match(r"(\w+)(?:\s*===\s*'([^']*)')?\s*\?\s*(`[^`]*`|'[^']*')\s*:\s*(.+)\Z", s, re.DOTALL)
+    if m:
+        left = env[m.group(1)]
+        hit = left == m.group(2) if m.group(2) is not None else bool(left)
+        return _eval_ts_value(m.group(3) if hit else m.group(4), env)
+    if s[:1] in ("`", "'"):
+        return _fill_ts_template(_decode_ts_literal(s), env) if s[0] == "`" else _decode_ts_literal(s)
+    m = _TS_ARRAY_FROM_RE.fullmatch(s)
+    if m:
+        cell = m.group(2)
+        return _decode_ts_literal(m.group(3)).join(
+            _eval_ts_value(cell, {**env, "i": i}) for i in range(_eval_ts_int(m.group(1), env))
+        )
+    m = re.fullmatch(r"Math\.floor\((\w+)\)", s)
+    return _eval_ts_int(m.group(1) if m else s, env)
+
+
+def eval_ts_function_locals(
+    rel_path: str, fn_name: str, args: dict[str, Any], names: tuple[str, ...] | None = None, repo_root: Path = REPO_ROOT
+) -> dict[str, Any]:
+    """Compute the `const` locals of a production TS function from its own source for the given arguments."""
+    text = (repo_root / rel_path).read_text(encoding="utf-8-sig")
+    env: dict[str, Any] = {**_ts_file_env(rel_path, repo_root), **args}
     body = _extract_ts_function_body(text, fn_name)
-    returns = list(re.finditer(r"\breturn\s+", body))
-    if not returns:
-        raise ValueError(f"No return statement found in {rel_path}:{fn_name}")
-    ret_expr = body[returns[-1].end() :].strip()
-    return _eval_ts_string_expr(ret_expr, full_env)
+    found: set[str] = set()
+    for m in re.finditer(r"^\s*const (\w+)\s*=\s*(.+?)(?=\n\s*(?:const|return|if|let|try|for)\b)", body, re.MULTILINE | re.DOTALL):
+        if names is not None and m.group(1) not in names:
+            continue
+        env[m.group(1)] = _eval_ts_value(m.group(2), env)
+        found.add(m.group(1))
+    if names is not None and found != set(names):
+        raise ValueError(f"{rel_path}:{fn_name} locals missing: {sorted(set(names) - found)}")
+    return env
+
+
+def _run_ts_builder(rel_path: str, fn_name: str, args: dict[str, Any], repo_root: Path = REPO_ROOT) -> str:
+    """Run a production `build*PgSql` / `*Sql` builder: its locals and its template both come from the source."""
+    env = eval_ts_function_locals(rel_path, fn_name, args, repo_root=repo_root)
+    body = _extract_ts_function_body((repo_root / rel_path).read_text(encoding="utf-8-sig"), fn_name)
+    returns = list(re.finditer(r"\breturn\s+(`)", body))
+    if len(returns) != 1:
+        raise ValueError(f"{rel_path}:{fn_name} must have exactly one template return")
+    start = returns[0].start(1)
+    return _fill_ts_template(_decode_ts_literal(body[start : _scan_ts_template_end(body, start) + 1]), env).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -642,7 +708,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildBatchLoadOhlcvTradePlanLevelsPgSql(2)",
         "read",
         d1["market:read:a2f8add68e2e99cc"].replace("${placeholders}", "?,?"),
-        _eval_ts_return_template(rel, "buildBatchLoadOhlcvTradePlanLevelsPgSql", {"placeholders": "$1,$2", "n + 1": "3"}, repo_root),
+        _run_ts_builder(rel, "buildBatchLoadOhlcvTradePlanLevelsPgSql", {"stockIdCount": 2}, repo_root),
     )
     add(
         "core.ohlcv_trade_plan.stocks_2",
@@ -653,17 +719,14 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildBatchLoadOhlcvTradePlanStocksPgSql(2)",
         "read",
         d1["core:read:b63171ae2a5c64de"].replace("${placeholders}", "?,?"),
-        _eval_ts_return_template(rel, "buildBatchLoadOhlcvTradePlanStocksPgSql", {"placeholders": "$1,$2"}, repo_root),
+        _run_ts_builder(rel, "buildBatchLoadOhlcvTradePlanStocksPgSql", {"symbolCount": 2}, repo_root),
     )
 
     # 6. worker/src/lib/positionRiskDistribution.ts (2 inventory keys -> 4 pairs across 3 bounds + multi-domain)
     rel = "worker/src/lib/positionRiskDistribution.ts"
     d1 = _extract_file_d1_by_key(rel, repo_root)
-    for bound, d1_dc, pg_dc, pg_lim in (
-        ("before", "AND r.date < ?", "AND r.date < $2", "$3"),
-        ("on_or_before", "AND r.date <= ?", "AND r.date <= $2", "$3"),
-        ("none", "", "", "$2"),
-    ):
+    for bound in ("before", "on_or_before", "none"):
+        d1_env = eval_ts_function_locals(rel, "canonicalCorrelationPriceSql", {"bound": bound}, ("dateClause",), repo_root)
         add(
             f"market.position_risk.canonical_corr_{bound}",
             "market:read:49e1985cdcd24a73",
@@ -673,14 +736,9 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
             f"buildCanonicalCorrelationPricePgSql('{bound}')",
             "read",
             d1["market:read:49e1985cdcd24a73"]
-            .replace("${CANONICAL_CORRELATION_PRICE_SOURCE}", "finlab.price")
-            .replace("${dateClause}", d1_dc),
-            _eval_ts_return_template(
-                rel,
-                "buildCanonicalCorrelationPricePgSql",
-                {"dateClause": pg_dc, "limitParam": pg_lim},
-                repo_root,
-            ),
+            .replace("${CANONICAL_CORRELATION_PRICE_SOURCE}", d1_env["CANONICAL_CORRELATION_PRICE_SOURCE"])
+            .replace("${dateClause}", d1_env["dateClause"]),
+            _run_ts_builder(rel, "buildCanonicalCorrelationPricePgSql", {"bound": bound}, repo_root),
         )
     add(
         "multi_domain.position_risk.load_prices_2",
@@ -691,7 +749,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildLoadPositionPriceRowsPgSql(2)",
         "read",
         d1["multi_domain:read:98d14e04ab3b08c0"].replace("${placeholders}", "?,?"),
-        _eval_ts_return_template(rel, "buildLoadPositionPriceRowsPgSql", {"placeholders": "$1,$2", "n + 1": "3"}, repo_root),
+        _run_ts_builder(rel, "buildLoadPositionPriceRowsPgSql", {"symbolCount": 2}, repo_root),
     )
 
     # 7. worker/src/lib/momentumZone.ts (3)
@@ -708,7 +766,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         rel,
         "LOAD_OVERSOLD_HISTORY_PG_SQL",
         "read",
-        d1["market:read:57f487cd1ad811ca"].replace("${HISTORY_MONTHS}", "36"),
+        d1["market:read:57f487cd1ad811ca"].replace("${HISTORY_MONTHS}", _ts_file_env(rel, repo_root)["HISTORY_MONTHS"]),
         pgc["LOAD_OVERSOLD_HISTORY_PG_SQL"],
     )
 
@@ -726,7 +784,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         rel,
         "PORTFOLIO_PRICE_PG_SQL",
         "read",
-        d1["market:read:20cb45001cb5f739"].replace("${PRICE_SOURCE}", "finlab.price"),
+        d1["market:read:20cb45001cb5f739"].replace("${PRICE_SOURCE}", _ts_file_env(rel, repo_root)["PRICE_SOURCE"]),
         pgc["PORTFOLIO_PRICE_PG_SQL"],
     )
 
@@ -758,7 +816,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildLoadCoreStockIdentitiesBySymbolsPgSql(2)",
         "read",
         d1["core:read:c97433c670e9cea7"].replace("${marks}", "?,?"),
-        _eval_ts_return_template(rel, "buildLoadCoreStockIdentitiesBySymbolsPgSql", {"marks": "$1,$2"}, repo_root),
+        _run_ts_builder(rel, "buildLoadCoreStockIdentitiesBySymbolsPgSql", {"symbolCount": 2}, repo_root),
     )
     add(
         "core.stock_bridge.by_ids_2",
@@ -769,13 +827,10 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildLoadCoreStockIdentitiesByIdsPgSql(2)",
         "read",
         d1["core:read:99476952a69adc1e"].replace("${marks}", "?,?"),
-        _eval_ts_return_template(rel, "buildLoadCoreStockIdentitiesByIdsPgSql", {"marks": "$1,$2"}, repo_root),
+        _run_ts_builder(rel, "buildLoadCoreStockIdentitiesByIdsPgSql", {"idCount": 2}, repo_root),
     )
-    for bound, d1_dc, pg_dc, pg_lim in (
-        ("before", "AND recent.date < ?", "AND recent.date < $2", "$3"),
-        ("on_or_before", "AND recent.date <= ?", "AND recent.date <= $2", "$3"),
-        ("none", "", "", "$2"),
-    ):
+    for bound in ("before", "on_or_before", "none"):
+        d1_env = eval_ts_function_locals(rel, "marketPriceHistorySql", {"bound": bound}, ("dateClause",), repo_root)
         add(
             f"market.stock_bridge.price_history_{bound}",
             "market:read:5f410395a5e4be21",
@@ -784,13 +839,8 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
             rel,
             f"buildMarketPriceHistoryPgSql('{bound}')",
             "read",
-            d1["market:read:5f410395a5e4be21"].replace("${dateClause}", d1_dc),
-            _eval_ts_return_template(
-                rel,
-                "buildMarketPriceHistoryPgSql",
-                {"dateClause": pg_dc, "limitParam": pg_lim},
-                repo_root,
-            ),
+            d1["market:read:5f410395a5e4be21"].replace("${dateClause}", d1_env["dateClause"]),
+            _run_ts_builder(rel, "buildMarketPriceHistoryPgSql", {"bound": bound}, repo_root),
         )
 
     # 12. worker/src/lib/paperMarketDomainData.ts (4)
@@ -805,7 +855,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildPaperMarketDomainIdentitiesPgSql(2)",
         "read",
         d1["core:read:ed9a066b117ce71b"].replace("${marks}", "?,?"),
-        _eval_ts_return_template(rel, "buildPaperMarketDomainIdentitiesPgSql", {"marks": "$1,$2"}, repo_root),
+        _run_ts_builder(rel, "buildPaperMarketDomainIdentitiesPgSql", {"symbolCount": 2}, repo_root),
     )
     add(
         "market.paper_domain_data.latest_prices_2",
@@ -816,7 +866,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildBatchGetLatestPricesFromDomainsPgSql(2)",
         "read",
         d1["market:read:dd2fba2e71e88bc4"].replace("${marks}", "?,?"),
-        _eval_ts_return_template(rel, "buildBatchGetLatestPricesFromDomainsPgSql", {"marks": "$1,$2", "n + 1": "3", "n + 2": "4"}, repo_root),
+        _run_ts_builder(rel, "buildBatchGetLatestPricesFromDomainsPgSql", {"stockIdCount": 2}, repo_root),
     )
     add(
         "market.paper_domain_data.atr_2",
@@ -827,7 +877,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildBatchGetAtrFromDomainsPgSql(2)",
         "read",
         d1["market:read:a04f93b35d959f02"].replace("${marks}", "?,?"),
-        _eval_ts_return_template(rel, "buildBatchGetAtrFromDomainsPgSql", {"marks": "$1,$2", "n + 1": "3", "n + 2": "4"}, repo_root),
+        _run_ts_builder(rel, "buildBatchGetAtrFromDomainsPgSql", {"stockIdCount": 2}, repo_root),
     )
     add(
         "market.paper_domain_data.closing_marks_2",
@@ -838,7 +888,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildBatchGetClosingMarksByDomainPgSql(2)",
         "read",
         d1["market:read:18fb3e30de507d67"].replace("${ids.map(() => '?').join(',')}", "?,?"),
-        _eval_ts_return_template(rel, "buildBatchGetClosingMarksByDomainPgSql", {"marks": "$1,$2", "n + 1": "3"}, repo_root),
+        _run_ts_builder(rel, "buildBatchGetClosingMarksByDomainPgSql", {"stockIdCount": 2}, repo_root),
     )
 
     # 13. worker/src/lib/marketRegimeFactorPacket.ts (5)
@@ -868,10 +918,10 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         ("market.regime_state.insert_revision", "market:write:386230d724ed14d5", "market", ("market",), "INSERT_MARKET_REGIME_STATE_REVISION_PG_SQL", "write"),
         ("market.regime_state.readback_revision", "market:read:a98c1d354dfc7726", "market", ("market",), "READBACK_MARKET_REGIME_STATE_REVISION_PG_SQL", "read"),
     ])
-    for suffix, d1_cmp, pg_cmp1, pg_cmp2 in (
-        ("exact", "= ?", "= $1", "= $4"),
-        ("on_or_before", "<= ?", "<= $1", "<= $4"),
-    ):
+    for suffix in ("exact", "on_or_before"):
+        d1_env = eval_ts_function_locals(
+            rel, "readRegimeObservation", {"latestBefore": suffix == "on_or_before"}, ("comparison",), repo_root
+        )
         add(
             f"market.regime_state.read_observation_{suffix}",
             "market:read:baa601fe032e5541",
@@ -880,13 +930,8 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
             rel,
             f"buildReadRegimeObservationPgSql({suffix == 'on_or_before'})",
             "read",
-            d1["market:read:baa601fe032e5541"].replace("${comparison}", d1_cmp),
-            _eval_ts_return_template(
-                rel,
-                "buildReadRegimeObservationPgSql",
-                {"comparison": pg_cmp1, "comparison2": pg_cmp2},
-                repo_root,
-            ),
+            d1["market:read:baa601fe032e5541"].replace("${comparison}", d1_env["comparison"]),
+            _run_ts_builder(rel, "buildReadRegimeObservationPgSql", {"latestBefore": suffix == "on_or_before"}, repo_root),
         )
     add(
         "market.regime_state.read_families_window_2",
@@ -897,12 +942,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildReadHmmRegimeFamiliesWindowPgSql(2)",
         "read",
         d1["market:read:2d4a9d249a21ad2f"].replace("${placeholders}", "?,?"),
-        _eval_ts_return_template(
-            rel,
-            "buildReadHmmRegimeFamiliesWindowPgSql",
-            {"ph1": "$1,$2", "asOf1a": "3", "asOf1b": "4", "ph2": "$5,$6", "asOf2a": "7", "asOf2b": "8"},
-            repo_root,
-        ),
+        _run_ts_builder(rel, "buildReadHmmRegimeFamiliesWindowPgSql", {"windowSize": 2}, repo_root),
     )
 
     # 16. worker/src/lib/twseApi.ts (6)
@@ -934,7 +974,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildBatchGetLatestPricesPgSql(2)",
         "read",
         d1["multi_domain:read:78b254d845332d36"].replace("${placeholders}", "?,?"),
-        _eval_ts_return_template(rel, "buildBatchGetLatestPricesPgSql", {"placeholders": "$1,$2"}, repo_root),
+        _run_ts_builder(rel, "buildBatchGetLatestPricesPgSql", {"symbolCount": 2}, repo_root),
     )
     add(
         "multi_domain.paper_market_data.batch_atr_2",
@@ -945,7 +985,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         "buildBatchGetAtrPgSql(2)",
         "read",
         d1["multi_domain:read:d954c3460326628b"].replace("${placeholders}", "?,?"),
-        _eval_ts_return_template(rel, "buildBatchGetAtrPgSql", {"placeholders": "$1,$2"}, repo_root),
+        _run_ts_builder(rel, "buildBatchGetAtrPgSql", {"symbolCount": 2}, repo_root),
     )
 
     # 18. worker/src/lib/tradingRestrictions.ts (17 inventory keys -> 22 pairs across modes/markets)
@@ -964,7 +1004,9 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         ("paper.trading_restrictions.held_paper_positions", "paper:read:c51ebe8363dbddee", "paper", ("paper",), "HELD_PAPER_POSITIONS_PG_SQL", "read"),
     ])
     # Live canonical CTE -> both SET and DETAIL queries (same inventory key b3ad5e0c157f0afb)
-    live_cte_d1 = d1["market:read:b3ad5e0c157f0afb"]
+    tr_env = _ts_file_env(rel, repo_root)
+    if inv._normalize_sql_whitespace(tr_env["LIVE_CANONICAL_RESTRICTION_ROWS_CTE"]) != d1["market:read:b3ad5e0c157f0afb"]:
+        raise ValueError("LIVE_CANONICAL_RESTRICTION_ROWS_CTE differs from inventory key market:read:b3ad5e0c157f0afb")
     add(
         "market.trading_restrictions.live_canonical_set",
         "market:read:b3ad5e0c157f0afb",
@@ -973,7 +1015,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         rel,
         "LIVE_CANONICAL_RESTRICTION_SET_PG_SQL",
         "read",
-        f"{live_cte_d1} SELECT symbol, source, MAX(source_date) AS latest_source_date FROM live_rows GROUP BY symbol, source",
+        tr_env["LIVE_CANONICAL_RESTRICTION_SET_SQL"],
         pgc["LIVE_CANONICAL_RESTRICTION_SET_PG_SQL"],
     )
     add(
@@ -984,10 +1026,14 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         rel,
         "LIVE_CANONICAL_RESTRICTION_DETAIL_PG_SQL",
         "read",
-        f"{live_cte_d1} SELECT symbol, restriction_type, source FROM live_rows",
+        tr_env["LIVE_CANONICAL_RESTRICTION_DETAIL_SQL"],
         pgc["LIVE_CANONICAL_RESTRICTION_DETAIL_PG_SQL"],
     )
-    for mode, act in (("live_current", "AND active = 1"), ("historical_replay", "")):
+    for mode in ("live_current", "historical_replay"):
+        act_set, act_buckets = (
+            eval_ts_function_locals(rel, fn, {"evidenceMode": mode}, ("activeClause",), repo_root)["activeClause"]
+            for fn in ("loadGovernanceRestrictions", "loadTradingRestrictionBuckets")
+        )
         add(
             f"market.trading_restrictions.governance_set_{mode}",
             "market:read:04e358a57769894a",
@@ -996,8 +1042,8 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
             rel,
             f"buildLoadGovernanceRestrictionsPgSql('{mode}')",
             "read",
-            d1["market:read:04e358a57769894a"].replace("${activeClause}", act),
-            _eval_ts_return_template(rel, "buildLoadGovernanceRestrictionsPgSql", {"activeClause": act}, repo_root),
+            d1["market:read:04e358a57769894a"].replace("${activeClause}", act_set),
+            _run_ts_builder(rel, "buildLoadGovernanceRestrictionsPgSql", {"evidenceMode": mode}, repo_root),
         )
         add(
             f"market.trading_restrictions.governance_buckets_{mode}",
@@ -1007,10 +1053,10 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
             rel,
             f"buildLoadGovernanceRestrictionBucketsPgSql('{mode}')",
             "read",
-            d1["market:read:dfe23911f9158c0b"].replace("${activeClause}", act),
-            _eval_ts_return_template(rel, "buildLoadGovernanceRestrictionBucketsPgSql", {"activeClause": act}, repo_root),
+            d1["market:read:dfe23911f9158c0b"].replace("${activeClause}", act_buckets),
+            _run_ts_builder(rel, "buildLoadGovernanceRestrictionBucketsPgSql", {"evidenceMode": mode}, repo_root),
         )
-    traded_sources_sql = "source IN ('finlab.price', 'finlab.rotc_price')"
+    traded_sources_sql = tr_env["TRADED_UNIVERSE_SOURCES_SQL"]
     add(
         "market.trading_restrictions.traded_universe_latest",
         "market:read:c08b54a4f96587f3",
@@ -1033,18 +1079,9 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         d1["market:read:40cc850563ed2a82"]
         .replace("${chunk.map(() => '?').join(', ')}", "?, ?")
         .replace("${TRADED_UNIVERSE_SOURCES_SQL}", traded_sources_sql),
-        _eval_ts_return_template(
-            rel,
-            "buildTradedUniverseSymbolsPgSql",
-            {"placeholders": "$1, $2", "n + 1": "3", "n + 2": "4"},
-            repo_root,
-        ),
+        _run_ts_builder(rel, "buildTradedUniverseSymbolsPgSql", {"symbolCount": 2}, repo_root),
     )
-    for mkt, src_clause in (
-        ("OTC", "AND source = 'official.tpex_notice'"),
-        ("LISTED", "AND source = 'official.twse_notice'"),
-        ("ALL", "AND (restriction_type = 'attention' OR source IN ('official.twse_notice', 'official.tpex_notice'))"),
-    ):
+    for mkt in ("OTC", "LISTED", "ALL"):
         add(
             f"market.trading_restrictions.consecutive_attention_symbols_{mkt.lower()}",
             "market:read:4cf56d23020a9037",
@@ -1053,15 +1090,8 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
             rel,
             f"buildConsecutiveAttentionBySymbolsPgSql(2, '{mkt}')",
             "read",
-            d1["market:read:4cf56d23020a9037"]
-            .replace("${placeholders}", "?, ?")
-            .replace("${sourceClause}", src_clause),
-            _eval_ts_return_template(
-                rel,
-                "buildConsecutiveAttentionBySymbolsPgSql",
-                {"placeholders": "$1, $2", "n + 1": "3", "n + 2": "4", "sourceClause": src_clause},
-                repo_root,
-            ),
+_run_ts_builder(rel, "buildConsecutiveAttentionBySymbolsSql", {"symbolCount": 2, "market": mkt}, repo_root),
+            _run_ts_builder(rel, "buildConsecutiveAttentionBySymbolsPgSql", {"symbolCount": 2, "market": mkt}, repo_root),
         )
 
     # 19. worker/src/lib/dataQualityMonitor.ts (37 inventory keys -> 42 pairs incl. latestTableStats x4 tables)
@@ -1108,7 +1138,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         .replace("${branch(`prediction_date >= date('now', '-11 days')`)}", d1_ic_branch.replace("${range}", "prediction_date >= date('now', '-11 days')"))
         .replace("${branch(`prediction_date < '20'`)}", d1_ic_branch.replace("${range}", "prediction_date < '20'"))
     )
-    pg_ic_sql = _eval_ts_return_template(rel, "buildModelIcEvidencePgSql", {"ph1": "$1,$2", "ph2": "$3,$4"}, repo_root)
+    pg_ic_sql = _run_ts_builder(rel, "buildModelIcEvidencePgSql", {"modelCount": 2}, repo_root)
     add(
         "learning.dq.model_ic_evidence_branch",
         "learning:read:d55eac08280765a5",
@@ -1134,12 +1164,15 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
     # latestTableStats maps across all 4 tables
     max_map = extract_ts_string_map(rel, "LATEST_TABLE_MAX_DATE_PG_SQL_BY_TABLE", repo_root)
     cnt_map = extract_ts_string_map(rel, "LATEST_TABLE_COUNT_ON_DATE_PG_SQL_BY_TABLE", repo_root)
-    for tbl, dom, dcol in (
-        ("stock_prices", "market", "date"),
-        ("chip_data", "market", "date"),
-        ("technical_indicators", "market", "date"),
-        ("predictions", "learning", "prediction_date"),
-    ):
+    dq_text = (repo_root / rel).read_text(encoding="utf-8-sig")
+    default_col = re.search(r"function latestTableStats\([^)]*dateColumn = '(\w+)'", dq_text).group(1)
+    stat_calls = re.findall(r"latestTableStats\((\w+)Db, '(\w+)'(?:, '(\w+)')?\)", dq_text)
+    # The PG maps also carry `predictions`, which production does not call today.
+    stat_calls.append(("learning", "predictions", "prediction_date"))
+    if {c[1] for c in stat_calls} != set(max_map) or set(max_map) != set(cnt_map):
+        raise ValueError(f"latestTableStats callers {stat_calls} differ from the PG table maps {sorted(max_map)}")
+    for dom, tbl, dcol in stat_calls:
+        dcol = dcol or default_col
         add(
             f"{dom}.dq.latest_table_max_{tbl}",
             "multi_domain:read:c88aaca440402576",
@@ -1346,6 +1379,17 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
     # 28. ml-controller/services/recommendation_service.py (29 inventory keys -> 31 pairs across run_date/today_tw)
     rel = "ml-controller/services/recommendation_service.py"
 
+    # `_prediction_delete_date_expr` decides which day is deleted: run the production function itself.
+    fn_node = next(
+        node for node in ast.parse((repo_root / rel).read_text(encoding="utf-8-sig")).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_prediction_delete_date_expr"
+    )
+    date_ns: dict[str, Any] = {**pred_cols, "Any": Any}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), rel, "exec"), date_ns)  # noqa: S102
+
+    def _prod_delete_date_expr(run_date: str | None) -> str:
+        return date_ns["_prediction_delete_date_expr"](run_date)[0]
+
     def _subst_pred_cols(sql: str) -> str:
         out_sql = sql
         for k, v in pred_cols.items():
@@ -1459,8 +1503,8 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         fns["build_delete_stale_serving_predictions_pg_sql"](2),
     )
     for has_rd, suffix, d1_date_expr in (
-        (True, "by_date", f"{pred_cols['COL_PREDICTION_DATE']} = ?"),
-        (False, "today_tw", f"{pred_cols['COL_PREDICTION_DATE']} = date('now', '+8 hours')"),
+        (True, "by_date", _prod_delete_date_expr("2026-06-01")),
+        (False, "today_tw", _prod_delete_date_expr(None)),
     ):
         add(
             f"learning.reco.delete_ensemble_predictions_{suffix}",

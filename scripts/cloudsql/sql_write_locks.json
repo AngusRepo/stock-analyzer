@@ -281,17 +281,17 @@
     {
       "file": "worker/src/lib/paperMarketData.ts",
       "sql_contains": "INSERT INTO paper_settlements",
-      "lock": "pg_advisory_xact_lock(hashtextextended('paper:account:' || $1::text, 0))",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "code_lock_markers": [
         "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('paper:account:' || $1::text, 0))",
+        "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
         "PAPER_MARKET_DATA_LOCK_TIMEOUT_PG_SQL",
-        "PAPER_SETTLEMENT_ACCOUNT_ADVISORY_LOCK_PG_SQL",
+        "PAPER_MARKET_DATA_HEAD_FOR_UPDATE_PG_SQL",
         "RECORD_SELL_SETTLEMENT_LAST_ORDER_FOR_SHARE_PG_SQL",
         "RECORD_SELL_SETTLEMENT_INSERT_PG_SQL"
       ],
-      "rationale": "Reads latest sell order id from paper.paper_orders before inserting settlement row into paper.paper_settlements; serialized per account_id advisory lock + FOR SHARE guard on paper.paper_orders."
+      "rationale": "Reads the latest sell order id from paper.paper_orders, then inserts paper.paper_settlements; serialized with every other Paper account writer (PR #903, #927, #953) via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, abort when 0 rows)."
     },
     {
       "file": "worker/src/lib/paperMarketData.ts",

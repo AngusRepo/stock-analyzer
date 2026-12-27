@@ -47,7 +47,9 @@ import {
 import { isPgD1Database, pgExecutorForDatabase } from './pgD1Adapter'
 import {
   readRetentionOwnerAtRoundStart,
+  RETENTION_EXECUTION_REQUIRES_GATEWAY,
   retentionReceiptOwnerFields,
+  retentionSourceRequiresGateway,
   type RetentionOwnerContext,
 } from './retentionOwnerGuard'
 import { resolveRetentionRestoreSchemaSql } from './retentionRestoreSchemaRegistry'
@@ -517,12 +519,20 @@ async function runPolicy(
     const resolved = config.sources.filter(source => !datasetIds || datasetIds.has(source.datasetId)).map(source => {
       if (!datasetIds && retentionHotDrainExplicitOnly(policyId, source.datasetId))
         return { source, hotRetentionDays: null, hotWindowUnit: 'days' as const, blockedReason: 'dataset_requires_explicit_filter' }
+      if (source.sourceDomain === 'execution' && retentionSourceRequiresGateway('execution', retentionSourceDatabase(env, 'execution')))
+        return { source, hotRetentionDays: null, hotWindowUnit: 'days' as const, blockedReason: RETENTION_EXECUTION_REQUIRES_GATEWAY }
       const item = resolvePolicyDrainSource(policyId, source, gates)
       return gateReadFailed && item.blockedReason === 'gate_missing' ? { ...item, blockedReason: 'gate_read_failed' } : item
     })
     const drainSources = resolved.filter(item => !item.blockedReason && item.source.deleteTable && item.source.deleteKeyColumn)
     for (const { source, blockedReason } of resolved.filter(item => !drainSources.includes(item))) {
-      const message = `cold_reader_not_verified:${source.datasetId}${blockedReason ? `:${blockedReason}` : ''}`
+      const gatewayRequired = blockedReason === RETENTION_EXECUTION_REQUIRES_GATEWAY
+      const message = gatewayRequired
+        ? RETENTION_EXECUTION_REQUIRES_GATEWAY
+        : `cold_reader_not_verified:${source.datasetId}${blockedReason ? `:${blockedReason}` : ''}`
+      if (gatewayRequired) {
+        console.warn('retention_hot_drain_skipped_gateway_required', policyId, source.datasetId, RETENTION_EXECUTION_REQUIRES_GATEWAY)
+      }
       blockedDatasets.push(source.datasetId)
       const blockedWin = policyDatasetHotWindow(policyId, source.datasetId, Number(policy.hot_retention_days))
       const blockedCutoff = dateOffset(businessDate, -blockedWin.days)
@@ -530,7 +540,7 @@ async function runPolicy(
       datasets.push({ dataset_id: source.datasetId, source_domain: source.sourceDomain,
         cutoff_date: blockedCutoff, candidates: 0, archived_rows: 0, deleted_rows: 0,
         archived_bytes: 0, artifact_id: null, checksum: null, backlog_remaining: true,
-        status: 'blocked', error: message })
+        status: gatewayRequired ? 'skipped' : 'blocked', error: message })
       if (!dryRun) deferred.push({ blocked: true, cursorStatus: 'running', input: {
         runId, policyId, datasetId: `hot-drain:${source.datasetId}`, status: 'skipped',
         backlogRemaining: true, error: message,

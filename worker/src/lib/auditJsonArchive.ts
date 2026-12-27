@@ -891,7 +891,7 @@ async function refV2RowidMap(
         [JSON.stringify(rows.map((row) => row[target.keyColumn]))],
       )).rows
       : ((await db.prepare(`SELECT ${target.keyColumn} row_key, rowid new_rowid FROM ${target.table}
-        WHERE ${target.keyColumn} IN (SELECT value FROM json_each(?))`)
+      WHERE ${target.keyColumn} IN (SELECT value FROM json_each(?))`)
         .bind(JSON.stringify(rows.map(row => row[target.keyColumn]))).all<{ row_key: unknown; new_rowid: number }>()).results ?? [])
     const moved = new Map(results.map(row => [String(row.row_key), Number(row.new_rowid)]))
     // Old rowid -> new rowid per key; the old side is in the R2 pre-image (__rowid).

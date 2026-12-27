@@ -3,6 +3,7 @@ import { paperExecutionDate, scopedPaperDatabase } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { pgExecutorForDatabase } from './pgD1Adapter'
+import { evaluateR2DeletionPauseForPgCutover } from './retentionOwnerGuard'
 import { legacyDatabaseFrozen, optionalLegacyDatabase } from './legacyDatabase'
 import { resolveExpectedCompletedDataDate } from './dataQualityMonitor'
 import { sha256Text } from './datasetSnapshots'
@@ -487,9 +488,26 @@ export async function promoteCanonicalRun(
 }
 
 export async function runR2RetentionSweep(
-  env: Pick<Bindings, 'DB' | 'ARTIFACTS'>,
+  env: Pick<Bindings, 'DB' | 'ARTIFACTS'> & Partial<Bindings>,
   options: ArtifactExpiryOptions = {},
 ): Promise<ArtifactExpiryResult> {
+  const pause = await evaluateR2DeletionPauseForPgCutover(env, [artifactOpsDb(env)])
+  if (pause.paused) {
+    console.warn('r2_retention_sweep_skipped', pause.reason, pause.pgDomains.join(','))
+    return {
+      candidates: 0,
+      claimed: 0,
+      deleted: 0,
+      failed: 0,
+      skipped: 0,
+      budget_exhausted: false,
+      has_more: false,
+      errors: [],
+      status: 'skipped',
+      skip_reason: pause.reason ?? undefined,
+      pg_domains: pause.pgDomains,
+    }
+  }
   if (!env.ARTIFACTS) throw new Error('artifact_r2_binding_missing')
   return sweepExpiredArtifacts(artifactOpsDb(env), env.ARTIFACTS, options)
 }
@@ -699,9 +717,28 @@ export async function runD1EvidenceScrub(
 }
 
 export async function runOrphanReachabilityGc(
-  env: Pick<Bindings, 'DB' | 'ARTIFACTS'>,
+  env: Pick<Bindings, 'DB' | 'ARTIFACTS'> & Partial<Bindings>,
   options: { now?: Date; limit?: number } = {},
-): Promise<{ scanned: number; deleted: number; referenced: number }> {
+): Promise<{
+  scanned: number
+  deleted: number
+  referenced: number
+  status?: 'skipped'
+  skip_reason?: string
+  pg_domains?: string[]
+}> {
+  const pause = await evaluateR2DeletionPauseForPgCutover(env, [artifactOpsDb(env)])
+  if (pause.paused) {
+    console.warn('orphan_reachability_gc_skipped', pause.reason, pause.pgDomains.join(','))
+    return {
+      scanned: 0,
+      deleted: 0,
+      referenced: 0,
+      status: 'skipped',
+      skip_reason: pause.reason ?? undefined,
+      pg_domains: pause.pgDomains,
+    }
+  }
   if (!env.ARTIFACTS) throw new Error('artifact_r2_binding_missing')
   const now = options.now ?? paperExecutionDate()
   const limit = Math.max(1, Math.min(Math.floor(options.limit ?? 500), 1000))

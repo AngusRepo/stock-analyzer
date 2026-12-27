@@ -668,6 +668,16 @@ async function runR2Policy(
       }
       const source = retentionSourceAtCutoff(configured, sourceCutoff)
       const srcDb = sourceDatabase(env, source.sourceDomain)
+      if (retentionSourceRequiresGateway(source.sourceDomain, srcDb)) {
+        console.warn('retention_archive_only_skipped_gateway_required', policyId, source.datasetId, RETENTION_EXECUTION_REQUIRES_GATEWAY)
+        backlogRemaining = true
+        await checkpointRetentionItem(opsDb, {
+          runId, policyId, datasetId: source.datasetId, status: 'skipped', deletedRows: 0,
+          backlogRemaining: true, preserveCursor: true,
+          evidence: { archive_only: true, archive_store: 'r2', cutoff_date: sourceCutoff, reason: RETENTION_EXECUTION_REQUIRES_GATEWAY },
+        })
+        continue
+      }
       const ownerFields = source.sourceDomain === 'legacy'
         ? { source_engine: 'd1' as const, routing_revision: 'legacy:d1' }
         : retentionReceiptOwnerFields(await readRetentionOwnerAtRoundStart(env, source.sourceDomain, srcDb))
@@ -930,7 +940,9 @@ import {
 } from './retentionExactRows'
 import {
   readRetentionOwnerAtRoundStart,
+  RETENTION_EXECUTION_REQUIRES_GATEWAY,
   retentionReceiptOwnerFields,
+  retentionSourceRequiresGateway,
 } from './retentionOwnerGuard'
 const PG_ARCHIVE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 

@@ -35,11 +35,13 @@ import {
   buildAuditJsonRetentionPlan,
   runAuditJsonArchiveRetention,
 } from './auditJsonArchive'
+import { runOrphanReachabilityGc, runR2RetentionSweep } from './artifactLifecycle'
 import { DATA_DOMAINS, databaseForDataDomain, type DataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
 import { loadMarketReleasedDateFloor, loadReleasedDateFloor } from './learningReleasedDateFloor'
 import { PgD1Adapter, runWithDbRouting } from './pgD1Adapter'
-import { runRetentionArchiveOnly } from './retentionArchiveOnly'
+import { retentionR2PolicyConfig, retentionSourceAtCutoff, runRetentionArchiveOnly } from './retentionArchiveOnly'
+import { releaseArchivedRows } from './retentionSourceRelease'
 import {
   RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
   runRetentionHotWindowDrain,
@@ -915,4 +917,306 @@ test('Live PG16 #4: Mutation REDs — mid-round KV flip -> retention_owner_chang
   )
   assert.equal(survivedEdit.rows.length, 1)
   assert.equal(Number(survivedEdit.rows[0].score), 11.0, 'Concurrent edit MUST preserve modified row and delete 0 rows')
+})
+
+const ALL_PG = Object.fromEntries(DATA_DOMAINS.map((d) => [d, 'pg'])) as Partial<Record<DataDomain, 'd1' | 'pg'>>
+
+async function seedThemeSignals(pg: Client, rows: number) {
+  await resetPgRetentionTables(pg)
+  await seedOpsPoliciesAndSessions(pg)
+  await seedAllDrainGates(pg)
+  await pg.query(`INSERT INTO market.theme_signals(date, concept, source, score, generated_at)
+    SELECT '2025-10-01', 'c' || g, 'news', 0.5, 'x' FROM generate_series(1, ${rows}) g`)
+}
+
+function drainThemeSignals(env: Bindings) {
+  return runWithDbRouting(env, 'test:theme-signals', () => runRetentionHotWindowDrain(env, {
+    businessDate: '2026-08-15',
+    policyIds: ['market_short_hot_v1'],
+    datasetIds: ['theme_signals'],
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  }))
+}
+
+async function themeSignalState(pg: Client) {
+  return {
+    left: (await pg.query('SELECT count(*)::int AS n FROM market.theme_signals')).rows[0].n as number,
+    receipts: (await pg.query(`SELECT artifact_id, row_count::int AS row_count FROM market.market_retention_releases_v1
+      WHERE dataset_id = 'theme_signals'`)).rows as { artifact_id: string; row_count: number }[],
+    archives: (await pg.query('SELECT artifact_id, retention_class FROM ops.run_artifacts')).rows as { artifact_id: string; retention_class: string }[],
+    floor: (await pg.query(`SELECT count(*)::int AS n FROM market.market_retention_releases_v1 WHERE dataset_id = 'theme_signals:released_floor'`)).rows[0].n as number,
+  }
+}
+
+test('Live PG16 #5: default archive-only and drain run every policy on PG; execution broker tables are never touched by the Worker', { skip: !LIVE_DSN }, async () => {
+  await withPgClient(async (pg) => {
+    await resetPgRetentionTables(pg)
+    await seedOpsPoliciesAndSessions(pg)
+    await seedAllDrainGates(pg)
+    await pg.query(`INSERT INTO ops.data_retention_policies
+      (policy_id, domain, dataset_pattern, hot_retention_days, cold_retention_days, archive_store, action, hard_reference_protected, version, status, approved_reason)
+      VALUES ('execution_ledger_v1','execution','e',90,3650,'r2','archive_delete',1,1,'active','test'),
+             ('price_horizon_ops_v1','ops','p',90,3650,'r2','archive_delete',1,1,'active','test'),
+             ('price_horizon_rejections_v1','learning','p',90,3650,'r2','archive_delete',1,1,'active','test'),
+             ('research_runs_v1','research','r',90,3650,'r2','archive_delete',1,1,'active','test'),
+             ('legacy_hot_r2_v1','ops','l',30,730,'r2','archive_delete',1,1,'active','test'),
+             ('market_sessions_hot_v1','market','m',730,3650,'r2','archive_delete',1,1,'active','test')`)
+    await pg.query('TRUNCATE execution.broker_execution_intents CASCADE')
+    await pg.query(`INSERT INTO execution.broker_execution_intents
+      (intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, approval_scope, requested_shares, limit_price, intent_json, packet_json)
+      VALUES ('i1','k1',1,'2025-10-01','2330','buy','FILLED','h','paper',1000,500,'{}','{}')`)
+  })
+  const r2 = createMemoryR2()
+  const { env } = await buildPgEnv(ALL_PG, r2.binding)
+  const archive = await runWithDbRouting(env, 'test:archive-default', () => runRetentionArchiveOnly(env, { businessDate: '2026-08-15' }))
+  assert.equal(archive.status, 'success', JSON.stringify(archive))
+  const drain = await runWithDbRouting(env, 'test:drain-default', () => runRetentionHotWindowDrain(env, {
+    businessDate: '2026-08-15', confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  }))
+  assert.equal(drain.status, 'success', JSON.stringify(drain))
+  assert.deepEqual(drain.blocked_datasets.filter((d) => d.startsWith('execution_ledger_v1:')).sort(), [
+    'execution_ledger_v1:broker_execution_events', 'execution_ledger_v1:broker_execution_intents', 'execution_ledger_v1:broker_execution_legs'])
+  const execDrainPolicy = drain.policies.find((p) => p.policy_id === 'execution_ledger_v1')!
+  assert.equal(execDrainPolicy.status, 'success')
+  assert.deepEqual(execDrainPolicy.datasets.map((d) => [d.dataset_id, d.status, d.error]), [
+    ['broker_execution_events', 'skipped', 'execution_requires_gateway'],
+    ['broker_execution_legs', 'skipped', 'execution_requires_gateway'],
+    ['broker_execution_intents', 'skipped', 'execution_requires_gateway'],
+  ])
+  assert.ok([...r2.objects.keys()].every((k) => !k.includes('broker_execution')))
+  await withPgClient(async (pg) => {
+    assert.equal((await pg.query('SELECT count(*)::int AS n FROM execution.broker_execution_intents')).rows[0].n, 1)
+    const reasons = (await pg.query(`SELECT DISTINCT status, evidence_json::jsonb ->> 'reason' AS reason FROM ops.data_retention_run_items
+      WHERE dataset_id LIKE 'broker_execution_%' OR dataset_id LIKE 'hot-drain:broker_execution_%'`)).rows
+    assert.deepEqual(reasons, [{ status: 'skipped', reason: 'execution_requires_gateway' }])
+    await pg.query('TRUNCATE execution.broker_execution_intents CASCADE')
+  })
+})
+
+test('Live PG16 #6: three concurrent runners delete once; every released archive stays in the ten-year class', { skip: !LIVE_DSN }, async () => {
+  await withPgClient((pg) => seedThemeSignals(pg, 40))
+  const { env } = await buildPgEnv(ALL_PG, createMemoryR2().binding)
+  await Promise.all([drainThemeSignals(env), drainThemeSignals(env), drainThemeSignals(env)])
+  await withPgClient(async (pg) => {
+    const s = await themeSignalState(pg)
+    assert.equal(s.left, 0)
+    assert.equal(s.receipts.reduce((sum, r) => sum + r.row_count, 0), 40)
+    for (const r of s.receipts) assert.equal(s.archives.find((a) => a.artifact_id === r.artifact_id)?.retention_class, 'ten_year_cold_archive')
+  })
+})
+
+test('Live PG16 #7: an R2 read-back mismatch or a held row lock deletes nothing and raises no floor; the next run finishes', { skip: !LIVE_DSN }, async () => {
+  await withPgClient((pg) => seedThemeSignals(pg, 5))
+  const r2 = createMemoryR2()
+  const { env } = await buildPgEnv(ALL_PG, r2.binding)
+  const get = r2.binding.get
+  r2.binding.get = async (key: string) => ((await get(key)) == null ? null : { text: async () => 'tampered' })
+  const bad = await drainThemeSignals(env)
+  assert.match(String(bad.policies[0].error), /artifact_r2_checksum_mismatch/)
+  r2.binding.get = get
+  await withPgClient(async (pg) => { const s = await themeSignalState(pg); assert.deepEqual([s.left, s.receipts.length, s.floor], [5, 0, 0]) })
+  await withPgClient(async (holder) => {
+    await holder.query('BEGIN')
+    await holder.query("UPDATE market.theme_signals SET score = score WHERE concept = 'c1'")
+    const started = Date.now()
+    const locked = await drainThemeSignals(env)
+    assert.match(String(locked.policies[0].error), /55P03/)
+    assert.ok(Date.now() - started < 15_000, 'lock_timeout must bound the wait')
+    await holder.query('ROLLBACK')
+  })
+  await withPgClient(async (pg) => { const s = await themeSignalState(pg); assert.deepEqual([s.left, s.receipts.length, s.floor], [5, 0, 0]) })
+  assert.equal((await drainThemeSignals(env)).deleted_rows, 5)
+})
+
+test('Live PG16 #8: one transient routing KV failure is retried; two in a row delete nothing', { skip: !LIVE_DSN }, async () => {
+  for (const [failures, deleted] of [[1, 5], [2, 0]] as const) {
+    await withPgClient((pg) => seedThemeSignals(pg, 5))
+    const { env, kv } = await buildPgEnv(ALL_PG, createMemoryR2().binding)
+    const get = kv.get.bind(kv) as (...args: unknown[]) => Promise<unknown>
+    let marketReads = 0
+    // Read 1 = routing scope, read 2 = round start, read 3 = the re-read before the delete transaction.
+    ;(kv as unknown as { get: unknown }).get = async (...args: unknown[]) => {
+      if (String(args[0]).endsWith(':market') && ++marketReads >= 3 && marketReads < 3 + failures) throw new Error('KV GET failed: 503')
+      return get(...args)
+    }
+    assert.equal((await drainThemeSignals(env)).deleted_rows, deleted)
+    await withPgClient(async (pg) => assert.equal((await themeSignalState(pg)).left, 5 - deleted))
+  }
+})
+
+test('Live PG16 #9: routing flips after the audit-json R2 write -> retention_owner_changed and the JSON stays in the row', { skip: !LIVE_DSN }, async () => {
+  const big = JSON.stringify({ candidate: { p: 1 }, pad: '台'.repeat(1500) })
+  await withPgClient(async (pg) => {
+    await resetPgRetentionTables(pg)
+    await seedOpsPoliciesAndSessions(pg)
+    await pg.query(`INSERT INTO learning.strategy_decision_log(decision_id, date, symbol, strategy_id, strategy_version, strategy_status,
+      alpha_bucket, matched, match_score, reason_code, context_json, evidence_json, context_id, evidence_artifact_id, evaluable, evaluability_status, evaluation_contract_version)
+      VALUES ('d1','2025-10-01','2330','S1','v1','active','trend',1,0.5,'ok',$1,$1,'c1','e1',1,'EVALUABLE','v2')`, [big])
+  })
+  const holder: { kv?: { put(key: string, value: string): Promise<unknown> } } = {}
+  const r2 = createMemoryR2(async () => {
+    await holder.kv!.put('db:routing:v1:learning', JSON.stringify({ mode: 'd1_only', updated_at: '2026-12-27T13:00:00Z', release_ref: 'rollback' }))
+  })
+  const { env, kv } = await buildPgEnv(ALL_PG, r2.binding)
+  holder.kv = kv as unknown as { put(key: string, value: string): Promise<unknown> }
+  let message = ''
+  try {
+    message = JSON.stringify(await runWithDbRouting(env, 'test:audit-flip', () => runAuditJsonArchiveRetention(env, {
+      businessDate: '2026-08-15', runId: 'flip', targets: ['strategy_decision_log'], dryRun: false, confirmPhrase: AUDIT_JSON_ARCHIVE_CONFIRM_PHRASE,
+    })))
+  } catch (error) { message = String(error) }
+  assert.match(message, /retention_owner_changed/)
+  assert.ok(r2.objects.size > 0, 'the archive was written before the flip')
+  await withPgClient(async (pg) => {
+    const row = (await pg.query('SELECT context_json, evidence_json FROM learning.strategy_decision_log')).rows[0]
+    assert.deepEqual([row.context_json, row.evidence_json], [big, big])
+  })
+})
+
+test('Live PG16 #9b: a row edited after the audit-json archive is written keeps its new content', { skip: !LIVE_DSN }, async () => {
+  const big = JSON.stringify({ candidate: { p: 1 }, pad: '台'.repeat(1500) })
+  await withPgClient(async (pg) => {
+    await resetPgRetentionTables(pg)
+    await seedOpsPoliciesAndSessions(pg)
+    await pg.query(`INSERT INTO learning.strategy_decision_log(decision_id, date, symbol, strategy_id, strategy_version, strategy_status,
+      alpha_bucket, matched, match_score, reason_code, context_json, evidence_json, context_id, evidence_artifact_id, evaluable, evaluability_status, evaluation_contract_version)
+      SELECT 'd' || g,'2025-10-01',g::text,'S1','v1','active','trend',1,0.5,'ok',$1,$1,'c1','e1',1,'EVALUABLE','v2' FROM generate_series(1,2) g`, [big])
+  })
+  const r2 = createMemoryR2(() => withPgClient(async (pg) => { await pg.query(`UPDATE learning.strategy_decision_log SET reason_code = 'edited' WHERE decision_id = 'd2'`) }))
+  const { env } = await buildPgEnv(ALL_PG, r2.binding)
+  let message = ''
+  try {
+    message = JSON.stringify(await runWithDbRouting(env, 'test:audit-edit', () => runAuditJsonArchiveRetention(env, {
+      businessDate: '2026-08-15', runId: 'edit', targets: ['strategy_decision_log'], dryRun: false, confirmPhrase: AUDIT_JSON_ARCHIVE_CONFIRM_PHRASE,
+    })))
+  } catch (error) { message = String(error) }
+  assert.match(message, /audit_json_source_changed_before_scrub/)
+  await withPgClient(async (pg) => assert.equal((await pg.query('SELECT count(*)::int AS n FROM learning.strategy_decision_log WHERE evidence_json = $1', [big])).rows[0].n, 2))
+})
+
+test('Live PG16 #10: the release transaction runs in the fixed order, and a rerun with another checksum is refused', { skip: !LIVE_DSN }, async () => {
+  await withPgClient((pg) => seedThemeSignals(pg, 3))
+  const { env } = await buildPgEnv(ALL_PG, createMemoryR2().binding)
+  const original = Client.prototype.query as unknown as (...args: unknown[]) => unknown
+  const seen: string[] = []
+  ;(Client.prototype as unknown as { query: unknown }).query = function (this: Client, ...args: unknown[]) {
+    seen.push(typeof args[0] === 'string' ? args[0] : String((args[0] as { text?: string })?.text ?? ''))
+    return original.apply(this, args)
+  }
+  try { assert.equal((await drainThemeSignals(env)).deleted_rows, 3) } finally {
+    ;(Client.prototype as unknown as { query: unknown }).query = original
+  }
+  const remove = seen.findIndex((s) => /DELETE FROM market\."?theme_signals/.test(s))
+  const begin = seen.lastIndexOf('BEGIN', remove)
+  const tx = seen.slice(begin, seen.indexOf('COMMIT', remove) + 1)
+  const expected = [/^BEGIN$/, /SET LOCAL lock_timeout = '5s'/, /pg_advisory_xact_lock/, /SELECT[\s\S]*market_retention_releases_v1/,
+    /LOCK TABLE market\."?theme_signals"? IN SHARE ROW EXCLUSIVE MODE/, /FOR UPDATE/, /matched_count/,
+    /DELETE FROM market\."?theme_signals/, /pg_advisory_xact_lock/, /FOR SHARE/, /INSERT INTO market\.market_retention_releases_v1/, /^COMMIT$/]
+  assert.equal(tx.length, expected.length, tx.join('\n---\n'))
+  expected.forEach((re, i) => assert.match(tx[i], re, `step ${i}`))
+
+  await runWithDbRouting(env, 'test:release-rerun', async () => {
+    const db = databaseForDataDomain(env, 'market')
+    const configured = retentionR2PolicyConfig('market_short_hot_v1')!.sources.find((s) => s.datasetId === 'theme_signals')!
+    const source = { ...retentionSourceAtCutoff(configured, '2026-01-01'), deleteTable: 'theme_signals', deleteKeyColumn: 'rowid' as const }
+    const rows = [{ __cursor_key: 9001, __archive_date: '2025-10-02', id: 9001, date: '2025-10-02' }]
+    const artifact = { artifact_id: 'artifact:rerun-test', checksum: 'sha256:a' }
+    await assert.rejects(releaseArchivedRows(db, source, '2026-01-01', rows, artifact), /retention_source_release_count_mismatch/)
+    await withPgClient((pg) => pg.query(`INSERT INTO market.market_retention_releases_v1(artifact_id, checksum, dataset_id, row_count)
+      VALUES ('artifact:rerun-test', 'sha256:a', 'theme_signals', 1)`))
+    assert.equal(await releaseArchivedRows(db, source, '2026-01-01', rows, artifact), 1)
+    await assert.rejects(releaseArchivedRows(db, source, '2026-01-01', rows, { ...artifact, checksum: 'sha256:b' }), /retention_source_release_identity_conflict/)
+  })
+})
+
+test('Live PG16 #11: the routing key disappears after the R2 write -> nothing is deleted on PG', { skip: !LIVE_DSN }, async () => {
+  await withPgClient((pg) => seedThemeSignals(pg, 5))
+  const holder: { kv?: { delete(key: string): Promise<unknown> } } = {}
+  const r2 = createMemoryR2(async () => { await holder.kv!.delete('db:routing:v1:market') })
+  const { env, kv } = await buildPgEnv(ALL_PG, r2.binding)
+  holder.kv = kv as unknown as { delete(key: string): Promise<unknown> }
+  const result = await drainThemeSignals(env)
+  assert.equal(result.deleted_rows, 0)
+  assert.match(String(result.policies[0].error), /retention_owner_changed|retention_pg_owner_not_active/)
+  await withPgClient(async (pg) => assert.equal((await themeSignalState(pg)).left, 5))
+})
+
+test('Live PG16 #12: canonical market archive-only and drain pick the same rows, cursors and archives on D1 and PG (500-row anchor, fundamentals)', { skip: !LIVE_DSN }, async () => {
+  const doms = ['ops', 'market', 'learning', 'research'] as const
+  const sq = Object.fromEntries(doms.map(d => { const s = new DatabaseSync(':memory:'); s.exec('PRAGMA foreign_keys=OFF'); s.exec(readFileSync(`domain-schemas/${d}.sql`, 'utf8')); return [d, s] })) as Record<string, DatabaseSync>
+  const both = async (pg: Client, d: string, t: string, rows: Record<string, any>[]) => {
+    for (const r of rows) { const c = Object.keys(r)
+      sq[d].prepare(`INSERT INTO ${t}(${c.join(',')}) VALUES(${c.map(() => '?').join(',')})`).run(...Object.values(r)) }
+    for (let i = 0; i < rows.length; i += 400) { const part = rows.slice(i, i + 400), c = Object.keys(rows[0]); let n = 0
+      await pg.query(`INSERT INTO ${d}.${t}(${c.join(',')}) VALUES ${part.map(r => `(${c.map(() => `$${++n}`).join(',')})`).join(',')}`, part.flatMap(r => c.map(k => r[k]))) }
+  }
+  const day = (i: number) => new Date(Date.UTC(2023, 0, 1 + i)).toISOString().slice(0, 10)
+  await withPgClient(async pg => {
+    await resetPgRetentionTables(pg)
+    await pg.query('TRUNCATE market.stock_prices, market.technical_indicators, market.chip_data, market.margin_data, market.canonical_fundamental_features RESTART IDENTITY')
+    const ins = `INTO %data_retention_policies(policy_id,domain,dataset_pattern,hot_retention_days,cold_retention_days,archive_store,action,hard_reference_protected,version,status,approved_reason) VALUES('canonical_market_hot_v1','market','m',400,3650,'r2','archive_delete',1,1,'active','t')`
+    await pg.query('INSERT ' + ins.replace('%', 'ops.')); sq.ops.exec('INSERT ' + ins.replace('%', ''))
+    for (const [t, k] of [['stock_prices', 'stock_id'], ['technical_indicators', 'stock_id'], ['chip_data', 'symbol'], ['margin_data', 'stock_id']] as const) {
+      const rows: any[] = []
+      for (const [s, n, step] of [[1101, 900, 1], [2330, 620, 1], [2317, 300, 1], [6488, 505, 2]] as const) for (let i = 0; i < n; i++) rows.push({ [k]: k === 'symbol' ? String(s) : s, date: day(i * step) })
+      await both(pg, 'market', t, rows)
+    }
+    const f: any[] = []
+    // The reader keeps the latest 180 rows per (stock, source), so two stocks need more than 180.
+    for (const [s, n] of [['1101', 210], ['2330', 195], ['2317', 9]] as const) for (let q = 0; q < n; q++)
+      f.push({ stock_id: s, period: `P${String(q).padStart(3, '0')}`, available_date: day(q * 3), source: 's', lineage_json: '{}', as_of_date: '2023-01-01', revenue_growth_yoy: q % 3 ? q / 3 : null })
+    await both(pg, 'market', 'canonical_fundamental_features', f)
+  })
+  const out: any[] = []
+  for (const mode of ['d1', 'pg'] as const) {
+    const r2 = createMemoryR2(); const { env } = await buildPgEnv(Object.fromEntries(DATA_DOMAINS.map(d => [d, mode])) as any, r2.binding, mode === 'd1' ? Object.fromEntries(doms.map(d => [d, createSqliteD1(sq[d])])) as any : {})
+    const res: any[] = []
+    for (let i = 0; i < 3; i++) { const a = await runWithDbRouting(env, 'x', () => runRetentionArchiveOnly(env, { businessDate: '2026-08-15', policyIds: ['canonical_market_hot_v1'], limitPerDataset: 150 })); res.push([a.status, a.policies[0].archived_rows, a.policies[0].error]) }
+    for (let i = 0; i < 4; i++) { const a: any = await runWithDbRouting(env, 'x', () => runRetentionHotWindowDrain(env, { businessDate: '2026-08-15', policyIds: ['canonical_market_hot_v1'], limitPerDataset: 250, confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE })); res.push([a.status, a.deleted_rows, a.policies[0].error]) }
+    const rows = [...r2.objects.values()].map(b => JSON.parse(b)).map(({ payload: p }: any) => [p.schema_version, p.dataset_id, p.rows.map(({ created_at, updated_at, ...x }: any) => JSON.stringify(x))])
+    out.push([res, rows])
+  }
+  assert.deepEqual(out[0][0], out[1][0])
+  assert.deepEqual(out[0][1], out[1][1])
+  for (const schema of ['d1-retention-archive-only-v1', 'd1-retention-hot-window-drain-v1'])
+    assert.ok(out[1][1].some((a: any[]) => a[0] === schema && a[1] === 'canonical_fundamental_features' && a[2].length > 0), schema)
+})
+
+test('Live PG16 #13 (SA #2): r2-retention-sweep & orphan-reachability-gc skip with 0 R2 deletes while any domain is on PG and rollback window is open', { skip: !LIVE_DSN }, async () => {
+  await withPgClient(async (pg) => {
+    await resetPgRetentionTables(pg)
+    await pg.query(`
+      INSERT INTO ops.run_artifacts(
+        artifact_id, retention_class, status, domain, business_date, producer_run_id, canonical_run_id,
+        r2_key, checksum, schema_version, row_count, byte_size, created_at, retain_until, pinned, legal_hold,
+        hard_ref_count, checksum_verified_at
+      ) VALUES (
+        'art-pg13-1', 'staging_orphan', 'ready', 'test', '2025-01-01', 'p1', 'c1',
+        'staging/expired/pg13.json', 'sha256:abc', 'v1', 1, 10, '2025-01-01T00:00:00Z', '2025-02-01T00:00:00Z', 0, 0, 0,
+        '2025-01-01T00:00:00Z'
+      )
+    `)
+  })
+  const deletedKeys: string[] = []
+  const r2 = {
+    async get() { return null },
+    async put() {},
+    async delete(key: string) { deletedKeys.push(key) },
+    async list() {
+      return { objects: [{ key: 'staging/uncommitted/pg13-orphan.json', uploaded: new Date('2025-01-01T00:00:00Z') }] }
+    },
+  }
+  const { env } = await buildPgEnv(ALL_PG, r2)
+  const sweep = await runWithDbRouting(env, 'test:pg13-r2-sweep', () => runR2RetentionSweep(env, { now: '2026-08-15T00:00:00Z' }))
+  assert.equal(sweep.status, 'skipped')
+  assert.equal(sweep.skip_reason, 'pg_cutover_rollback_window_open')
+  assert.equal(sweep.deleted, 0)
+  assert.equal(sweep.candidates, 0)
+
+  const gc = await runWithDbRouting(env, 'test:pg13-orphan-gc', () => runOrphanReachabilityGc(env, { now: new Date('2026-08-15T00:00:00Z') }))
+  assert.equal(gc.status, 'skipped')
+  assert.equal(gc.skip_reason, 'pg_cutover_rollback_window_open')
+  assert.equal(gc.deleted, 0)
+  assert.equal(gc.scanned, 0)
+  assert.equal(deletedKeys.length, 0, '0 R2 deletes while PG rollback window is open')
 })

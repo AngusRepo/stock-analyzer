@@ -23,10 +23,15 @@ import {
   runRetentionHotWindowDrain,
 } from './retentionHotWindowDrain'
 import {
+  R2_DELETE_PAUSED_PG_ROLLBACK_OPEN_REASON,
+  RETENTION_EXECUTION_REQUIRES_GATEWAY,
+  RETENTION_ROLLBACK_CLOSED_KV_KEY,
   RetentionOwnerError,
   readRetentionOwnerAtRoundStart,
   verifyRetentionOwnerBeforeTransaction,
 } from './retentionOwnerGuard'
+import { runOrphanReachabilityGc, runR2RetentionSweep } from './artifactLifecycle'
+import { runRetentionArchiveOnly, type RetentionArchiveSource } from './retentionArchiveOnly'
 import {
   PG_RETENTION_RESTORE_SCHEMA_BODY_BY_TABLE,
   resolveRetentionRestoreSchemaSql,
@@ -35,7 +40,6 @@ import {
   buildRetentionSourceReleasePlanPg,
   releaseArchivedRows,
 } from './retentionSourceRelease'
-import type { RetentionArchiveSource } from './retentionArchiveOnly'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 
 function createRecordingSqliteD1(sqlite: DatabaseSync, log: string[]): D1Database {
@@ -44,11 +48,11 @@ function createRecordingSqliteD1(sqlite: DatabaseSync, log: string[]): D1Databas
       return wrap(sql, values)
     },
     async first<T = unknown>() {
-      log.push(`FIRST:${sql.trim()}`)
+      log.push(`FIRST:${sql}`)
       return (sqlite.prepare(sql).get(...(params as any[])) ?? null) as T | null
     },
     async all<T = unknown>() {
-      log.push(`ALL:${sql.trim()}`)
+      log.push(`ALL:${sql}`)
       return {
         results: sqlite.prepare(sql).all(...(params as any[])) as T[],
         success: true,
@@ -56,7 +60,7 @@ function createRecordingSqliteD1(sqlite: DatabaseSync, log: string[]): D1Databas
       }
     },
     async run<T = unknown>() {
-      log.push(`RUN:${sql.trim()}`)
+      log.push(`RUN:${sql}`)
       const q = sqlite.prepare(sql)
       if (q.columns().length > 0) {
         const rows = q.all(...(params as any[])) as T[]
@@ -66,7 +70,7 @@ function createRecordingSqliteD1(sqlite: DatabaseSync, log: string[]): D1Databas
       return { results: [], success: true, meta: { changes: Number(res.changes) } }
     },
     async raw<T = unknown[]>() {
-      log.push(`RAW:${sql.trim()}`)
+      log.push(`RAW:${sql}`)
       return sqlite.prepare(sql).all(...(params as any[])) as unknown as T[]
     },
   } as unknown as D1PreparedStatement)
@@ -265,21 +269,35 @@ test('D1 byte-identical snapshot: hot-window drain & audit-json in D1 mode prese
       assert.equal(drain.policies[0].datasets[0].source_engine, 'd1')
       assert.equal(drain.policies[0].datasets[0].routing_revision, 'd1_only:2026-12-27T00:00:00Z')
 
-      // Verify exact D1 SQL sequence & order for hot-window drain
-      const marketSteps = marketLog.map((s) => s.split('\n')[0].replace(/\s+/g, ' '))
-      assert.ok(marketSteps.some((s) => s.includes('FROM pragma_table_info(?)')), 'D1 drain keeps pragma_table_info')
-      assert.ok(marketSteps.some((s) => s.includes("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")), 'D1 drain keeps sqlite_master')
-      const batchBegin = marketSteps.indexOf('BATCH_BEGIN:3')
-      const batchCommit = marketSteps.indexOf('BATCH_COMMIT:3')
+      // Verify exact verbatim D1 SQL sequence & order for hot-window drain (SA #3: NO whitespace collapsing!)
+      assert.ok(marketLog.includes('ALL:SELECT name FROM pragma_table_info(?)'), 'D1 drain keeps verbatim pragma_table_info')
+      assert.ok(marketLog.includes("FIRST:SELECT sql FROM sqlite_master WHERE type='table' AND name=?"), 'D1 drain keeps verbatim sqlite_master')
+      const batchBegin = marketLog.indexOf('BATCH_BEGIN:3')
+      const batchCommit = marketLog.indexOf('BATCH_COMMIT:3')
       assert.ok(batchBegin >= 0 && batchCommit === batchBegin + 4, 'D1 release keeps 3-stmt atomic batch (DELETE + receipt + floor)')
-      assert.match(marketSteps[batchBegin + 1], /^RUN:WITH expected AS MATERIALIZED/)
-      assert.match(marketSteps[batchBegin + 2], /^RUN:INSERT INTO market_retention_releases_v1\(artifact_id,checksum,dataset_id,row_count\)/)
-      assert.match(marketSteps[batchBegin + 3], /^RUN:INSERT INTO market_retention_releases_v1\(artifact_id,checksum,dataset_id,row_count\)/)
+      assert.ok(marketLog[batchBegin + 1].startsWith('RUN:WITH expected AS MATERIALIZED ('), 'D1 release stmt 1 verbatim prefix')
+      assert.equal(
+        marketLog[batchBegin + 2],
+        `RUN:INSERT INTO market_retention_releases_v1(artifact_id,checksum,dataset_id,row_count)\n      VALUES(?,?,?,CASE WHEN changes()=? THEN ? ELSE -1 END)`,
+        'D1 release stmt 2 verbatim SQL',
+      )
+      assert.equal(
+        marketLog[batchBegin + 3],
+        `RUN:INSERT INTO market_retention_releases_v1(artifact_id,checksum,dataset_id,row_count)\n    SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM market_retention_releases_v1\n      WHERE dataset_id=? AND artifact_id>=?)`,
+        'D1 release stmt 3 verbatim SQL',
+      )
 
       // Source release receipt row in D1 is byte-identical (exact 5 columns, unchanged)
       const receipt = marketSql.prepare("SELECT * FROM market_retention_releases_v1 WHERE dataset_id='theme_signals'").get() as Record<string, unknown>
+      assert.deepEqual(Object.keys(receipt).sort(), ['artifact_id', 'checksum', 'dataset_id', 'released_at', 'row_count'])
       assert.equal(receipt.row_count, 1)
       assert.equal(receipt.dataset_id, 'theme_signals')
+
+      // Run item evidence in D1 only adds §5 fields `source_engine` & `routing_revision` (SA #3).
+      const runItemRow = opsSql.prepare("SELECT evidence_json FROM data_retention_run_items WHERE dataset_id='hot-drain:theme_signals'").get() as { evidence_json: string }
+      const runItemEvidence = JSON.parse(runItemRow.evidence_json) as Record<string, unknown>
+      assert.equal(runItemEvidence.source_engine, 'd1')
+      assert.equal(runItemEvidence.routing_revision, 'd1_only:2026-12-27T00:00:00Z')
 
       // Audit JSON ref_v2 in D1 keeps rowid_moved:true and rowid move SQL
       const refV2Res = await runAuditJsonArchiveRetention(env, {
@@ -489,5 +507,173 @@ test('G1/G2 fail-closed: s12_replay_trade_outcomes throws in PG mode and markRow
     assert.equal(unmirroredCount, 0, '0 unmirrored outbox writes when learning=pg')
   } finally {
     learningSql.close()
+  }
+})
+
+test('SA #1 (Card #798): execution domain routed to PG skips all 3 broker_execution_* tables with reason and whole round succeeds (0 PG queries on execution)', async () => {
+  const opsSql = loadDomainSchema('ops')
+  const marketSql = loadDomainSchema('market')
+  try {
+    opsSql.exec(`
+      INSERT INTO data_retention_policies(policy_id, domain, dataset_pattern, hot_retention_days, cold_retention_days, archive_store, action, hard_reference_protected, version, status, approved_reason)
+      VALUES ('execution_ledger_v1', 'execution', 'broker_execution_*', 90, 3650, 'r2', 'archive_delete', 1, 1, 'active', 'test'),
+             ('market_short_hot_v1', 'market', 'market_short_*', 90, 3650, 'r2', 'archive_delete', 1, 1, 'active', 'test');
+      INSERT INTO data_retention_dataset_gates(policy_id, dataset_id, hot_retention_days, hot_window_unit, action, status, approved_reason)
+      VALUES ('market_short_hot_v1', 'theme_signals', 90, 'sessions', 'archive_delete', 'active', 'test');
+    `)
+    const kv = createMemoryKV()
+    for (const dom of DATA_DOMAINS) {
+      await kv.put(`db:routing:v1:${dom}`, JSON.stringify({ mode: dom === 'execution' ? 'pg_only' : 'd1_only', updated_at: '2026-12-27T14:00:00Z' }))
+    }
+    const r2 = createMemoryR2()
+    let pgConnectCount = 0
+    const env = {
+      KV: kv,
+      ARTIFACTS: r2.binding,
+      MULTI_D1_ACTIVE_DOMAINS: DATA_DOMAINS.join(','),
+      MULTI_D1_STRICT: 'true',
+      OPS_DB: createRecordingSqliteD1(opsSql, []),
+      MARKET_DB: createRecordingSqliteD1(marketSql, []),
+      LEARNING_DB: createRecordingSqliteD1(opsSql, []),
+      CORE_DB: createRecordingSqliteD1(opsSql, []),
+      EXECUTION_DB: createRecordingSqliteD1(opsSql, []),
+      PAPER_DB: createRecordingSqliteD1(opsSql, []),
+      RESEARCH_DB: createRecordingSqliteD1(opsSql, []),
+      HYPERDRIVE: { connectionString: ['postgres://u', 'p@127.0.0.1:55565/sv_test_984r2'].join(':') },
+    } as unknown as Bindings
+
+    await runWithDbRouting(env, 'test:sa1-execution-skip', async () => {
+      const archive = await runRetentionArchiveOnly(env, {
+        businessDate: '2026-08-15',
+        policyIds: ['execution_ledger_v1', 'market_short_hot_v1'],
+      })
+      assert.equal(archive.status, 'success', 'whole archive-only round MUST succeed when execution is skipped')
+      assert.equal(archive.policies.find((p) => p.policy_id === 'execution_ledger_v1')?.status, 'success')
+
+      const drain = await runRetentionHotWindowDrain(env, {
+        businessDate: '2026-08-15',
+        policyIds: ['execution_ledger_v1', 'market_short_hot_v1'],
+        confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+      })
+      assert.equal(drain.status, 'success', 'whole drain round MUST succeed when execution is skipped')
+      const execPolicy = drain.policies.find((p) => p.policy_id === 'execution_ledger_v1')!
+      assert.equal(execPolicy.status, 'success')
+      assert.deepEqual(execPolicy.datasets.map((d) => [d.dataset_id, d.status, d.error]), [
+        ['broker_execution_events', 'skipped', RETENTION_EXECUTION_REQUIRES_GATEWAY],
+        ['broker_execution_legs', 'skipped', RETENTION_EXECUTION_REQUIRES_GATEWAY],
+        ['broker_execution_intents', 'skipped', RETENTION_EXECUTION_REQUIRES_GATEWAY],
+      ])
+    }, {
+      clientFactory: () => {
+        pgConnectCount += 1
+        throw new Error('PG execution table MUST NOT be queried by Worker')
+      },
+    })
+
+    assert.equal(pgConnectCount, 0, 'Worker MUST NEVER open PG client for execution broker tables')
+    const archivedItems = opsSql.prepare(
+      "SELECT dataset_id, status, evidence_json FROM data_retention_run_items WHERE dataset_id LIKE 'broker_execution_%' ORDER BY dataset_id",
+    ).all() as Array<{ dataset_id: string; status: string; evidence_json: string }>
+    assert.equal(archivedItems.length, 3)
+    for (const item of archivedItems) {
+      assert.equal(item.status, 'skipped')
+      assert.equal(JSON.parse(item.evidence_json).reason, RETENTION_EXECUTION_REQUIRES_GATEWAY)
+    }
+    const drainItems = opsSql.prepare(
+      "SELECT dataset_id, status, evidence_json FROM data_retention_run_items WHERE dataset_id LIKE 'hot-drain:broker_execution_%' ORDER BY dataset_id",
+    ).all() as Array<{ dataset_id: string; status: string; evidence_json: string }>
+    assert.equal(drainItems.length, 3)
+    for (const item of drainItems) {
+      assert.equal(item.status, 'skipped')
+      assert.equal(JSON.parse(item.evidence_json).reason, RETENTION_EXECUTION_REQUIRES_GATEWAY)
+    }
+  } finally {
+    opsSql.close()
+    marketSql.close()
+  }
+})
+
+test('SA #2 (Card #798): two-layer pause for r2-retention-sweep & orphan-reachability-gc (code guard + PAUSED scheduler manifest)', async () => {
+  // Layer 2: scheduler manifest marks both jobs PAUSED so scheduler sync cannot re-enable them.
+  const manifest = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8')) as {
+    jobs: Array<{ id: string; desiredState?: string }>
+  }
+  for (const jobId of ['r2-retention-sweep', 'orphan-reachability-gc']) {
+    const job = manifest.jobs.find((j) => j.id === jobId)
+    assert.ok(job, `${jobId} must exist in infra/gcp-scheduler-jobs.json`)
+    assert.equal(job.desiredState, 'PAUSED', `${jobId} MUST be PAUSED in scheduler manifest`)
+  }
+
+  // Layer 1: code guard skips with 0 R2 deletes whenever ANY domain is routed to PG and rollback-end is not declared.
+  const opsSql = loadDomainSchema('ops')
+  try {
+    opsSql.exec(`
+      INSERT INTO run_artifacts(
+        artifact_id, retention_class, status, domain, business_date, producer_run_id, canonical_run_id,
+        r2_key, checksum, schema_version, row_count, byte_size, created_at, retain_until, pinned, legal_hold,
+        hard_ref_count, checksum_verified_at
+      ) VALUES (
+        'art-exp-1', 'staging_orphan', 'ready', 'test', '2025-01-01', 'p1', 'c1',
+        'staging/expired/1.json', 'sha256:abc', 'v1', 1, 10, '2025-01-01T00:00:00Z', '2025-02-01T00:00:00Z', 0, 0, 0,
+        '2025-01-01T00:00:00Z'
+      )
+    `)
+    const deletedKeys: string[] = []
+    const r2 = {
+      async delete(key: string) { deletedKeys.push(key) },
+      async list() {
+        return {
+          objects: [{ key: 'staging/uncommitted/old.json', uploaded: new Date('2025-01-01T00:00:00Z') }],
+        }
+      },
+    }
+    const kv = createMemoryKV()
+    for (const dom of DATA_DOMAINS) {
+      await kv.put(`db:routing:v1:${dom}`, JSON.stringify({ mode: dom === 'market' ? 'pg_only' : 'd1_only', updated_at: '2026-12-27T14:00:00Z' }))
+    }
+    const opsDb = createRecordingSqliteD1(opsSql, [])
+    const env = {
+      KV: kv,
+      DB: opsDb,
+      OPS_DB: opsDb,
+      ARTIFACTS: r2,
+      MULTI_D1_ACTIVE_DOMAINS: DATA_DOMAINS.join(','),
+      MULTI_D1_STRICT: 'true',
+    } as unknown as Bindings
+
+    // 1. Any domain on PG + rollback_closed unset -> BOTH immediately return skipped with 0 R2 deletes!
+    const sweepPaused = await runR2RetentionSweep(env, { now: '2026-08-15T00:00:00Z' })
+    assert.equal(sweepPaused.status, 'skipped')
+    assert.equal(sweepPaused.skip_reason, R2_DELETE_PAUSED_PG_ROLLBACK_OPEN_REASON)
+    assert.deepEqual(sweepPaused.pg_domains, ['market'])
+    assert.equal(sweepPaused.deleted, 0)
+    assert.equal(sweepPaused.candidates, 0)
+
+    const gcPaused = await runOrphanReachabilityGc(env, { now: new Date('2026-08-15T00:00:00Z') })
+    assert.equal(gcPaused.status, 'skipped')
+    assert.equal(gcPaused.skip_reason, R2_DELETE_PAUSED_PG_ROLLBACK_OPEN_REASON)
+    assert.deepEqual(gcPaused.pg_domains, ['market'])
+    assert.equal(gcPaused.deleted, 0)
+    assert.equal(gcPaused.scanned, 0)
+    assert.equal(deletedKeys.length, 0, '0 R2 deletes while rollback window is open')
+
+    // 2. Explicit {"closed": false} -> still paused, 0 R2 deletes!
+    await kv.put(RETENTION_ROLLBACK_CLOSED_KV_KEY, JSON.stringify({ closed: false }))
+    assert.equal((await runR2RetentionSweep(env, { now: '2026-08-15T00:00:00Z' })).status, 'skipped')
+    assert.equal((await runOrphanReachabilityGc(env, { now: new Date('2026-08-15T00:00:00Z') })).status, 'skipped')
+    assert.equal(deletedKeys.length, 0)
+
+    // 3. Explicit rollback-closed declaration -> BOTH proceed and delete eligible objects!
+    await kv.put(RETENTION_ROLLBACK_CLOSED_KV_KEY, JSON.stringify({ closed: true, declared_at: '2027-02-28T00:00:00Z' }))
+    const sweepAllowed = await runR2RetentionSweep(env, { now: '2026-08-15T00:00:00Z' })
+    assert.equal(sweepAllowed.status, undefined)
+    assert.equal(sweepAllowed.deleted, 1)
+
+    const gcAllowed = await runOrphanReachabilityGc(env, { now: new Date('2026-08-15T00:00:00Z') })
+    assert.equal(gcAllowed.status, undefined)
+    assert.equal(gcAllowed.deleted, 1)
+    assert.deepEqual(deletedKeys.sort(), ['staging/expired/1.json', 'staging/uncommitted/old.json'])
+  } finally {
+    opsSql.close()
   }
 })

@@ -83,10 +83,10 @@ export async function reconcileRetentionReleases(
     } else {
       await ops.batch([
         ops.prepare(`INSERT OR IGNORE INTO data_retention_runs(run_id,policy_id,business_date,status,completed_at)
-          VALUES(?,?,?,'success',CURRENT_TIMESTAMP)`).bind(runId,policyId,release.released_at.slice(0,10)),
+        VALUES(?,?,?,'success',CURRENT_TIMESTAMP)`).bind(runId,policyId,release.released_at.slice(0,10)),
         ops.prepare(`INSERT OR IGNORE INTO data_retention_run_items(run_id,dataset_id,status,archived_rows,
-          deleted_rows,archived_bytes,backlog_remaining,evidence_json)
-          VALUES(?,?,'success',?,?,?,0,?)`).bind(runId,`hot-drain:${source.datasetId}`,release.row_count,release.row_count,artifact.byte_size,evidence),
+        deleted_rows,archived_bytes,backlog_remaining,evidence_json)
+        VALUES(?,?,'success',?,?,?,0,?)`).bind(runId,`hot-drain:${source.datasetId}`,release.row_count,release.row_count,artifact.byte_size,evidence),
       ])
     }
     reconciled++
@@ -99,9 +99,9 @@ export async function reconcileRetentionReleases(
       ])
     } else {
       await ops.prepare(`INSERT INTO data_retention_cursors(policy_id,dataset_id,status,cursor_date,cursor_key,backlog_remaining)
-        VALUES(?,?,'running',?,?,?) ON CONFLICT(policy_id,dataset_id) DO UPDATE SET
-          cursor_date=excluded.cursor_date,cursor_key=excluded.cursor_key,backlog_remaining=excluded.backlog_remaining,
-          updated_at=CURRENT_TIMESTAMP`)
+    VALUES(?,?,'running',?,?,?) ON CONFLICT(policy_id,dataset_id) DO UPDATE SET
+      cursor_date=excluded.cursor_date,cursor_key=excluded.cursor_key,backlog_remaining=excluded.backlog_remaining,
+      updated_at=CURRENT_TIMESTAMP`)
         .bind(policyId,dataset,last.released_at,last.artifact_id,rows.length>=limit?1:0).run()
     }
   }

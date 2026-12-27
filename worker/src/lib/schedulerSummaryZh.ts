@@ -792,6 +792,9 @@ const FORMATTERS: Record<string, Formatter> = {
 
   'r2-retention-sweep': (p) => {
     if (!/^r2_retention_sweep /.test(p.raw)) return undefined
+    if (p.map.get('status') === 'skipped') {
+      return `R2 保留期清理：本輪略過（原因：${p.map.get('reason') ?? 'pg_cutover_rollback_window_open'}，刪除 0 件）`
+    }
     return join(
       'R2 保留期清理',
       `候選 ${n(p.map.get('candidates')) ?? 0} 件、刪除 ${n(p.map.get('deleted')) ?? 0} 件、略過 ${n(p.map.get('skipped')) ?? 0} 件`,
@@ -830,6 +833,9 @@ const FORMATTERS: Record<string, Formatter> = {
 
   'orphan-reachability-gc': (p) => {
     if (!/^orphan_reachability_gc /.test(p.raw)) return undefined
+    if (p.map.get('status') === 'skipped') {
+      return `孤兒資料回收：本輪略過（原因：${p.map.get('reason') ?? 'pg_cutover_rollback_window_open'}，刪除 0 件）`
+    }
     return `孤兒資料回收：掃描 ${n(p.map.get('scanned')) ?? 0} 件、刪除 ${n(p.map.get('deleted')) ?? 0} 件、仍被引用 ${n(p.map.get('referenced')) ?? 0} 件`
   },
 

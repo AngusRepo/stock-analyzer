@@ -41,8 +41,8 @@ export async function retireUnreleasedArchive(
     await opsPg.execute(RETENTION_ORPHAN_ARCHIVES_PG_SQL.retireArtifact.pgSql, [artifactId])
   } else {
     await ops.prepare(`UPDATE run_artifacts SET retention_class='staging_orphan',
-        retain_until=datetime('now','+7 days'), updated_at=CURRENT_TIMESTAMP
-      WHERE artifact_id=? AND retention_class='ten_year_cold_archive' AND status='ready'`).bind(artifactId).run()
+      retain_until=datetime('now','+7 days'), updated_at=CURRENT_TIMESTAMP
+    WHERE artifact_id=? AND retention_class='ten_year_cold_archive' AND status='ready'`).bind(artifactId).run()
   }
   return 'retired'
 }

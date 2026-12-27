@@ -1383,6 +1383,7 @@ def main():
         gcs_bucket_name=spec["gcs_bucket_name"],
         poll_interval_seconds=0.1,
         stop_retry_backoff_s=(0.01, 0.01),
+        gpu_type="L4",
     )
     stage_items = [
         StageItem(
@@ -2490,6 +2491,7 @@ class TestCard924CrR2F1ReconnectAndPollLiveness:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,

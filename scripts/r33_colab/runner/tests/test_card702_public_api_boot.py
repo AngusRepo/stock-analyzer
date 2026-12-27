@@ -814,6 +814,7 @@ def _build_fixture(
         public_api_sessions_store_path=sessions_store,
         public_api_watchdog_enabled=watchdog_enabled,
         public_api_watchdog_launchd=False,
+        gpu_type="L4",
     )
     grant = AuthGrant(
         grant_id=f"grant-{uuid.uuid4().hex[:8]}",

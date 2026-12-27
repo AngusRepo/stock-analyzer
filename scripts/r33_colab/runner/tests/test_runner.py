@@ -186,7 +186,7 @@ class FakeColabTransport(ColabTransport):
         self._list_idx = 0
 
     def create_session(self, session_name: str, *, gpu_type: str = "L4") -> dict[str, Any]:
-        if gpu_type.upper() != "L4":
+        if gpu_type not in {"A100", "L4"}:
             raise ValueError(f"disallowed_gpu_type:{gpu_type}")
         self.new_calls.append({"session_name": session_name, "gpu_type": gpu_type})
         idx = min(self._create_idx, len(self.create_session_seq) - 1)
@@ -338,6 +338,7 @@ def _make_config_and_inputs(
     run_key: str = "r33-202612-test-1",
     cohort_id: str = "r33-2026-12",
     request_payload_override: dict[str, Any] | None = None,
+    gpu_type: str = "L4",
 ) -> tuple[RunnerConfig, list[StageItem]]:
     if shim_source_root is None:
         shim_source_root, computed_shim_sha = _make_frozen_shim_root(tmp_path)
@@ -443,6 +444,7 @@ def _make_config_and_inputs(
         stage_list_path=stage_list_path,
         venv_lock_path=venv_lock_path,
         gcs_bucket_name=gcs_bucket_name,
+        gpu_type=gpu_type,
     )
     return cfg, stage_items
 
@@ -1044,14 +1046,18 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         runner = R33ColabRunner(
             cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
         )
-        with pytest.raises(BootDailyCapExceededError, match="attempts_today=8"):
-            runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-l4")
-        assert len(transport.new_calls) == 8  # Capped at 8 attempts/Taipei-day (Wei 12/26 AQ)!
+        # Card #996 §1.5: 45 min interval × max 8 attempts -> `gpu_unavailable` (整份回 Modal).
+        res1 = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-l4")
+        assert res1.status == "gpu_unavailable"
+        assert res1.session_name is None
+        assert len(transport.new_calls) == 8  # Capped at 8 attempts (Wei 12/26 AQ + Card #996 §1.5)!
         assert all(c["gpu_type"] == "L4" for c in transport.new_calls)
-        assert all(s == 1800.0 for s in clock.sleeps)
+        assert all(s == 2700.0 for s in clock.sleeps)
+        assert len(clock.sleeps) == 7
         assert grant.consumed is False
+        assert any(a.code == "gpu_unavailable" for a in res1.alerts)
 
-        # 2. Crossing Taipei midnight (20:30 TW -> 02:30 TW next day): 7 attempts day 1 + 6 attempts day 2 = 13 -> `l4_unavailable_6h`!
+        # 2. Crossing Taipei midnight (20:30 TW -> 01:45 TW next day): still stops after 8 attempts -> `gpu_unavailable`!
         cfg2, stage_items2 = _make_config_and_inputs(
             tmp_path,
             repo=repo,
@@ -1077,16 +1083,15 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
             cfg2, transport2, sleep_fn=clock2.sleep, monotonic_fn=clock2.monotonic, now_fn=clock2.now_utc
         )
         res = runner2.run(auth_grant=grant2, stage_items=stage_items2, session_name="sv-r33-l4-2")
-        assert res.status == "l4_unavailable_6h"
+        assert res.status == "gpu_unavailable"
         assert res.session_name is None
-        assert len(transport2.new_calls) == 13  # 7 on day 1 + 6 on day 2 (<= 8/day each!)
+        assert len(transport2.new_calls) == 8
         assert all(c["gpu_type"] == "L4" for c in transport2.new_calls)
-        assert sum(clock2.sleeps) == pytest.approx(6 * 3600.0, abs=1e-6)
-        assert all(s == 1800.0 for s in clock2.sleeps)
-        assert len(clock2.sleeps) == 12
+        assert all(s == 2700.0 for s in clock2.sleeps)
+        assert len(clock2.sleeps) == 7
         # Wei D9×D5: clean readback (0 sessions, 0 CU charged) does NOT consume grant.
         assert grant2.consumed is False
-        assert any(a.code == "l4_unavailable_6h" for a in res.alerts)
+        assert any(a.code == "gpu_unavailable" for a in res.alerts)
 
     def test_d9_d5_l4_becomes_available_after_60m_and_consumes_grant_once(self, tmp_path: Path) -> None:
         repo, sha = _make_mini_git_repo(tmp_path)
@@ -1111,7 +1116,7 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         res = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-l4-ok")
         assert res.status == "completed"
         assert grant.consumed is True
-        assert clock.sleeps == [1800.0, 1800.0]
+        assert clock.sleeps == [2700.0, 2700.0]
         assert len(transport.new_calls) == 3
         assert all(c["gpu_type"] == "L4" for c in transport.new_calls)
 
@@ -1491,6 +1496,7 @@ class TestMacOffline30MinReconnectVersionFreezeAndS3Retry:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,
@@ -1685,6 +1691,7 @@ class TestMacOffline30MinReconnectVersionFreezeAndS3Retry:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,

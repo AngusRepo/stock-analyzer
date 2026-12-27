@@ -51,7 +51,15 @@ EXTERNAL_HEARTBEAT_OPTIONAL_FIELDS: tuple[str, ...] = (
     "session_id",
     "cu_used",
     "detail",
+    "gpu_type",
 )
+
+# Card #996 §1: Legacy L4-named heartbeat/terminal statuses remain readable after
+# renaming to GPU-agnostic names (waiting_gpu_capacity / gpu_unavailable).
+LEGACY_GPU_WAIT_STAGE_MAP: dict[str, str] = {
+    "waiting_l4_capacity": "waiting_gpu_capacity",
+    "l4_unavailable_6h": "gpu_unavailable",
+}
 
 # Fields present in both oof_request.json and persisted active8-oof-cohort-manifest-v5.
 MANIFEST_COMPARABLE_REQUEST_FIELDS: tuple[str, ...] = (
@@ -140,6 +148,126 @@ def oof_manifest_path(cohort_id: str) -> str:
 
 def external_heartbeat_path(cohort_id: str) -> str:
     return f"walk_forward/oof_cohorts/{validate_cohort_id(cohort_id)}/external_heartbeat.json"
+
+
+def oof_execution_receipt_path(cohort_id: str) -> str:
+    return f"walk_forward/oof_cohorts/{validate_cohort_id(cohort_id)}/execution_receipt.json"
+
+
+def _cohort_id_from_manifest_path(manifest_path: str | None) -> str | None:
+    text = str(manifest_path or "").strip()
+    prefix = "walk_forward/oof_cohorts/"
+    if not text.startswith(prefix):
+        return None
+    rest = text[len(prefix) :]
+    parts = rest.split("/", 1)
+    cid = parts[0].strip() if parts else ""
+    return cid or None
+
+
+def is_colab_cohort_artifact(bucket: Any, cohort_id: str) -> bool:
+    """Return True if GCS artifacts for ``cohort_id`` indicate a Colab-produced or Colab-requested cohort."""
+    cid = validate_cohort_id(cohort_id)
+    if bucket is None or not hasattr(bucket, "blob"):
+        return False
+    req_blob = bucket.blob(oof_request_path(cid))
+    if req_blob.exists():
+        return True
+    dispatch = load_cohort_dispatch(bucket, cid)
+    if isinstance(dispatch, dict):
+        status = str(dispatch.get("status") or "").strip().lower()
+        producer = str(dispatch.get("producer") or "").strip().lower()
+        oof_prod = str(dispatch.get("oof_producer") or "").strip().lower()
+        if (
+            producer == "colab"
+            or oof_prod == "colab"
+            or status in {"external_requested", "external_abandoned"}
+        ):
+            return True
+    receipt_blob = bucket.blob(oof_execution_receipt_path(cid))
+    if receipt_blob.exists():
+        try:
+            receipt = json.loads(receipt_blob.download_as_text())
+        except Exception:
+            # Fail-closed: unreadable execution_receipt under a cohort directory is treated as Colab-tainted.
+            return True
+        if isinstance(receipt, dict):
+            runtime = str(receipt.get("producer_runtime") or "").strip().lower()
+            if runtime.startswith("colab") or receipt.get("gpu_type") in {"A100", "L4"}:
+                return True
+    return False
+
+
+def allocate_modal_fallback_cohort_id(
+    bucket: Any,
+    abandoned_cohort_id: str,
+    *,
+    max_attempts: int = 99,
+) -> str:
+    """Allocate a brand-new cohort_id for Modal fallback after a Colab cohort is abandoned.
+
+    Card #996 §4: Falling back from Colab to Modal MUST open a fresh cohort and MUST NOT
+    reuse any Colab-completed folds. If an earlier Modal fallback tick already allocated
+    a clean Modal cohort for ``abandoned_cohort_id`` (with ``fallback_from_abandoned_cohort_id``
+    pointing to it and no Colab artifacts), return that same Modal fallback cohort_id so
+    polling/continuation attaches cleanly without spawning duplicates.
+    """
+    base = validate_cohort_id(abandoned_cohort_id)
+    for idx in range(1, max(1, int(max_attempts)) + 1):
+        candidate = f"{base}-modal" if idx == 1 else f"{base}-modal-{idx}"
+        if candidate == base:
+            continue
+        if bucket is None or not hasattr(bucket, "blob"):
+            return candidate
+        req_exists = bucket.blob(oof_request_path(candidate)).exists()
+        dispatch_exists = bucket.blob(oof_dispatch_path(candidate)).exists()
+        manifest_exists = bucket.blob(oof_manifest_path(candidate)).exists()
+        receipt_exists = bucket.blob(oof_execution_receipt_path(candidate)).exists()
+        if not req_exists and not dispatch_exists and not manifest_exists and not receipt_exists:
+            return candidate
+        if not req_exists and not receipt_exists and dispatch_exists:
+            try:
+                cand_dispatch = load_cohort_dispatch(bucket, candidate)
+            except ValueError:
+                cand_dispatch = None
+            if isinstance(cand_dispatch, dict):
+                cand_status = str(cand_dispatch.get("status") or "").strip().lower()
+                cand_oof = str(cand_dispatch.get("oof_producer") or "").strip().lower()
+                cand_prod = str(cand_dispatch.get("producer") or "").strip().lower()
+                if (
+                    cand_dispatch.get("fallback_from_abandoned_cohort_id") == base
+                    and cand_oof == "modal"
+                    and cand_prod != "colab"
+                    and cand_status != "external_abandoned"
+                ):
+                    return candidate
+    raise ValueError(f"modal_fallback_cohort_allocation_exhausted:{base}")
+
+
+def validate_modal_resume_not_from_colab(
+    bucket: Any,
+    resume_manifest_path: str | None,
+    *,
+    resume_manifest: dict[str, Any] | None = None,
+) -> None:
+    """Fail-closed guard (Card #996 §4): Modal OOF runs MUST NOT resume folds from a Colab cohort."""
+    if not resume_manifest_path and resume_manifest is None:
+        return
+    if isinstance(resume_manifest, dict):
+        prod = str(resume_manifest.get("producer") or "").strip().lower()
+        oof_prod = str(resume_manifest.get("oof_producer") or "").strip().lower()
+        runtime = str(resume_manifest.get("producer_runtime") or "").strip().lower()
+        if prod == "colab" or oof_prod == "colab" or runtime.startswith("colab"):
+            raise ValueError("modal_fallback_cannot_reuse_colab_cohort_folds")
+    candidate_ids: list[str] = []
+    if isinstance(resume_manifest, dict) and str(resume_manifest.get("cohort_id") or "").strip():
+        candidate_ids.append(str(resume_manifest["cohort_id"]).strip())
+    path_cid = _cohort_id_from_manifest_path(resume_manifest_path)
+    if path_cid and path_cid not in candidate_ids:
+        candidate_ids.append(path_cid)
+    for cid in candidate_ids:
+        if is_colab_cohort_artifact(bucket, cid):
+            raise ValueError(f"modal_fallback_cannot_reuse_colab_cohort_folds:{cid}")
 
 
 def full_fit_request_path(cohort_id: str, knowledge_cutoff_date: str, run_id: str) -> str:
@@ -482,6 +610,12 @@ def inspect_external_heartbeat(
         }
     age_seconds = max(0.0, (now_utc - parsed_ts).total_seconds())
     stale = age_seconds > float(max_age_seconds)
+    raw_stage = payload.get("stage")
+    normalized_stage = (
+        LEGACY_GPU_WAIT_STAGE_MAP.get(str(raw_stage), str(raw_stage))
+        if raw_stage
+        else None
+    )
     return {
         "present": True,
         "stale": stale,
@@ -490,7 +624,9 @@ def inspect_external_heartbeat(
         "updated_at": parsed_ts.isoformat(),
         "age_seconds": round(age_seconds, 1),
         "max_age_seconds": max_age_seconds,
-        **({"stage": payload.get("stage")} if payload.get("stage") else {}),
+        **({"stage": raw_stage} if raw_stage else {}),
+        **({"normalized_stage": normalized_stage} if normalized_stage else {}),
+        **({"gpu_type": payload.get("gpu_type")} if payload.get("gpu_type") else {}),
         **({"schema_version": payload.get("schema_version")} if payload.get("schema_version") else {}),
         **({"authorized_at": parsed_authorized_at.isoformat()} if parsed_authorized_at else {}),
     }

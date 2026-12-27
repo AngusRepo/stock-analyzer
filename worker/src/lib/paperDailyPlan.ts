@@ -4,6 +4,7 @@ import { premarketPublicationCutoff } from './premarketPublicationWindow'
 import { isSymbolExposureGroup, validateL4PortfolioPlan, type L4ExposureGroup, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { decodeExcludedPairs } from './l4ExcludedPairs'
 import { WEIGHT_SUPPORT } from './l4NumericContract'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 
 export interface PlanBackfillTransfer {
   fromSymbol: string
@@ -353,6 +354,11 @@ export function reviewedTarget(plan:L4PortfolioPlan,review:DailyPlanReview,symbo
 export async function persistDailyReview(db:D1Database,plan:L4PortfolioPlan,review:DailyPlanReview, nowMs=paperExecutionNow()) {
   await verifyDailyReview(plan,review)
   const payload=JSON.stringify(review)
+  return await withDomainTransaction(
+    db,
+    'paper',
+    [paperAccountHeadLock(plan.account_id)],
+    async () => {
   if(review.revision===0) {
     const existing=await db.prepare('SELECT checksum FROM paper_daily_plan_heads_v1 WHERE account_id=? AND trade_date=?')
       .bind(plan.account_id,review.tradeDate).first<{checksum:string}>()
@@ -408,4 +414,7 @@ export async function persistDailyReview(db:D1Database,plan:L4PortfolioPlan,revi
     .bind(plan.account_id,review.tradeDate,review.checksum).first<{payload_json:string}>()
   if(saved?.payload_json!==payload) throw new Error('daily_plan_immutable_conflict')
   return review
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
 }

@@ -5,6 +5,8 @@ import { readSwingState, writeSwingState } from './paperSwingLifecycle'
 import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { PgD1AdapterError, PgSqlMissingError } from './pgD1Adapter'
+import { DEFAULT_SELL_LOCK_MAX_RETRIES, paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import { writeSystemLog } from './notify'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import type { ExitDecision } from './paperExitPolicy'
@@ -50,9 +52,15 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
       return assessSwingExit(state,{date,nowMs,price,calendar:[]},rules)
     if(price<=state.entryPrice*rules.hardStopMultiplier) {
       const json=writeSwingState(pos.trade_lifecycle_json,{...state,pendingExit:{reason:'swing_hard_stop_8',notBeforeMs:nowMs}},rules)
-      const result=await paperDomainDatabase(env).prepare(`UPDATE paper_positions SET trade_lifecycle_json=?
+      const result=await withDomainTransaction(
+        env,
+        'paper',
+        [paperAccountHeadLock(paperAccountId())],
+        async () => paperDomainDatabase(env).prepare(`UPDATE paper_positions SET trade_lifecycle_json=?
         WHERE account_id=? AND symbol=? AND trade_lifecycle_json=? AND shares>0`)
-        .bind(json,paperAccountId(),pos.symbol,pos.trade_lifecycle_json).run()
+          .bind(json,paperAccountId(),pos.symbol,pos.trade_lifecycle_json).run(),
+        { onLockTimeout: 'retry', maxRetries: DEFAULT_SELL_LOCK_MAX_RETRIES },
+      )
       if(!result.success||result.meta.changes!==1) return {action:'hold',reason:'swing_exit_state_conflict'}
       pos.trade_lifecycle_json=json
       return assessSwingExit(readSwingState(json)!,{date,nowMs,price,calendar:[]},rules)
@@ -107,15 +115,23 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
       if(JSON.stringify(state)!==before) {
         const previous=pos.trade_lifecycle_json
         const json=writeSwingState(previous,state,rules)
-        const result=await paperDomainDatabase(env).prepare(`UPDATE paper_positions SET trade_lifecycle_json=?
+        const result=await withDomainTransaction(
+          env,
+          'paper',
+          [paperAccountHeadLock(paperAccountId())],
+          async () => paperDomainDatabase(env).prepare(`UPDATE paper_positions SET trade_lifecycle_json=?
           WHERE account_id=? AND symbol=? AND trade_lifecycle_json=? AND shares>0`)
-          .bind(json,paperAccountId(),pos.symbol,previous).run()
+            .bind(json,paperAccountId(),pos.symbol,previous).run(),
+          { onLockTimeout: 'retry', maxRetries: DEFAULT_SELL_LOCK_MAX_RETRIES },
+        )
         if(!result.success || result.meta.changes!==1) throw new Error('swing_exit_state_conflict')
         pos.trade_lifecycle_json=json
         if(shadow) await logDecayCheck(env,pos.symbol,date,state,shadow)
       }
       return decision
     } catch(error) {
+      // PG transaction / lock / commit-unknown failures must propagate to the exit caller so it alerts instead of silently holding.
+      if (error instanceof PgD1AdapterError || error instanceof PgSqlMissingError) throw error
       // No fall-through to legacy TP/ML exits on a missing calendar or daily bar.
       return {action:'hold',reason:'swing_daily_evidence_wait:'+String(error)}
     }

@@ -784,13 +784,19 @@ def _extract_receipt_gpu_type(
     """
     if not isinstance(receipt, dict):
         return None, "execution_receipt_missing"
+    runtime = str(receipt.get("producer_runtime") or "").strip().lower()
+    runtime_gpu = {"colab-a100": "A100", "colab-l4": "L4"}.get(runtime)
     if "gpu_type" not in receipt or receipt["gpu_type"] is None:
+        if runtime_gpu == "A100":
+            return None, "execution_receipt_gpu_type_missing"
         if default_if_missing is not None:
             return default_if_missing, None
         return None, "execution_receipt_gpu_type_missing"
     raw = receipt["gpu_type"]
     if not isinstance(raw, str) or raw not in EQUIVALENCE_VALID_GPU_TYPES:
         return None, "execution_receipt_gpu_type_invalid"
+    if runtime_gpu is not None and runtime_gpu != raw:
+        return None, "execution_receipt_gpu_type_runtime_conflict"
     return raw, None
 
 
@@ -967,7 +973,9 @@ def verify_full_fit_execution_receipt_before_seal(
             "actual_lock_sha256": receipt.get("lock_sha256"),
         }
 
-    actual_gpu, gpu_err = _extract_receipt_gpu_type(receipt, default_if_missing=None)
+    actual_gpu, gpu_err = _extract_receipt_gpu_type(
+        receipt, default_if_missing=None if expected_gpu_type == "A100" else EQUIVALENCE_LEGACY_DEFAULT_GPU_TYPE
+    )
     if gpu_err or actual_gpu != expected_gpu_type:
         return {
             "allowed": False,
@@ -1277,7 +1285,8 @@ def evaluate_cross_env_full_fit_guard(
                         evidence=evidence, triggers=triggers)
 
     has_r = any(g == EQUIVALENCE_RANK_SIMILAR_GRADE for g in grades.values())
-    requires_a100_seal = bool(oof_gpu == "A100" or ff_gpu == "A100" or has_r)
+    # Modal full-fit has no Colab receipt; only E/N models get this far on that path.
+    requires_a100_seal = bool(ff_prod == "colab" and (oof_gpu == "A100" or ff_gpu == "A100" or has_r))
     return {
         "triggered": True,
         "allowed": True,
@@ -1605,6 +1614,9 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
             if full_fit_lock_sha256 is not None
             else producer_artifacts.get("dispatch_full_fit_lock_sha256")
         )
+        if eff_full_fit_lock is None and eff_full_fit_gpu == "A100":
+            # Bind the full-fit to the OOF lock; the actual lock is re-checked before sealing.
+            eff_full_fit_lock, _ = _extract_receipt_lock_sha256(producer_artifacts["execution_receipt"])
         guard = evaluate_cross_env_full_fit_guard(
             roster=roster,
             execution_receipt=producer_artifacts["execution_receipt"],
@@ -1718,6 +1730,26 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                     "full_fit_gpu_verification": seal_check,
                 }
             base["full_fit_gpu_verification"] = seal_check
+        elif guard.get("full_fit_producer") == "colab" and guard.get("oof_gpu_type") == "L4":
+            ff_cutoff = str(full_fit.get("knowledge_cutoff_date") or as_of)[:10]
+            ff_run_id = str(registry.get("training_run_id") or full_fit.get("run_id") or "").strip()
+            ff_blob = bucket.blob(full_fit_execution_receipt_path(cohort_id, ff_cutoff, ff_run_id)) if ff_run_id else None
+            if ff_blob is not None and ff_blob.exists():
+                ff_receipt, _ = _read(ff_blob)
+                ff_actual_gpu, ff_gpu_err = _extract_receipt_gpu_type(ff_receipt)
+                if ff_gpu_err or ff_actual_gpu != "L4":
+                    return {
+                        **base,
+                        "status": "failed",
+                        "reason": MIXED_GPU_BLOCKED_REASON,
+                        "r33_oof_checks": checks,
+                        "full_fit_dispatch": summary,
+                        "full_fit_gpu_verification": {
+                            "allowed": False,
+                            "reason": MIXED_GPU_BLOCKED_REASON,
+                            "detail": ff_gpu_err or f"full_fit_actual_gpu_type_mismatch:expected=L4:actual={ff_actual_gpu}",
+                        },
+                    }
 
         bundle_blob = bucket.blob(prefix + "/bundle.json")
         if bundle_blob.exists():

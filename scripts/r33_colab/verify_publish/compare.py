@@ -44,6 +44,7 @@ NUMERIC_MAX_RANK_DIFF_SHARE = 0.0001  # 0.01%
 RANK_SIMILAR_GPU_TYPE = "A100"
 TABM_RANK_SIMILAR_MIN_SPEARMAN = 0.90
 OTHER_NN_RANK_SIMILAR_MIN_SPEARMAN = 0.80
+RANK_SIMILAR_MIN_DAYS = 5
 
 _TREE_BASE_FAMILIES: frozenset[str] = frozenset({"LightGBM", "ExtraTrees", "XGBoost"})
 _TABM_BASE_FAMILIES: frozenset[str] = frozenset({"TabM"})
@@ -646,7 +647,15 @@ def compare_arrays(
             )
 
         med_daily_rho, min_daily_rho, common_score_days, abs_delta_ic, common_ic_days = daily_metrics
-        if med_daily_rho is not None and math.isfinite(med_daily_rho) and med_daily_rho >= r_threshold:
+        # A day without a valid Spearman (constant scores, < 3 names) is a failed day, not a skipped one.
+        total_days = len({str(key[0]).strip() for key in ref_keys})
+        days_ok = common_score_days == total_days and total_days >= RANK_SIMILAR_MIN_DAYS
+        if (
+            days_ok
+            and med_daily_rho is not None
+            and math.isfinite(med_daily_rho)
+            and med_daily_rho >= r_threshold
+        ):
             thresholds = _thresholds_dict()
             thresholds["rank_similar_min_median_daily_spearman"] = float(r_threshold)
             return EquivalenceReport(
@@ -677,6 +686,8 @@ def compare_arrays(
         fail_reason = (
             "no_valid_daily_spearman_days"
             if med_daily_rho is None
+            else f"degenerate_or_insufficient_days:valid={common_score_days}:total={total_days}"
+            if not days_ok
             else "median_daily_spearman_below_threshold"
         )
         return _drift_report(

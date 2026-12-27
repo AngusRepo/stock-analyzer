@@ -1,0 +1,345 @@
+"""CR PR #972 repro (fake API, 0 CU)."""
+from __future__ import annotations
+from dataclasses import replace
+import json
+import pytest
+from scripts.r33_colab.runner.tests.test_card996_monthly_a100 import *  # noqa: F403
+from scripts.r33_colab.runner.tests.test_card996_monthly_a100 import (
+    _ConfigurablePublicApiState, _build_pub_fixture, _make_api_client, _make_mini_git_repo,
+    _make_config_and_inputs, _make_grant)
+
+from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError
+
+for _n in [n for n in list(globals()) if n.startswith("test_")]:
+    del globals()[_n]
+
+
+def _pub(tmp_path, *, state_kw=None, polls=None, **cfg_kw):
+    clock = PubFakeClock()  # noqa: F405
+    api = _ConfigurablePublicApiState(clock, assigned_accelerator="A100", token_ttl_s=10**7)
+    for k, v in (state_kw or {}).items():
+        setattr(api, k, v)
+    ledger = tmp_path / "l.jsonl"; ledger.write_text("", encoding="utf-8")
+    cfg, items, grant, store, shim, sha = _build_pub_fixture(tmp_path, stage="monthly_oof")
+    cfg = replace(cfg, gpu_type="A100", boot_attempts_ledger=ledger, **cfg_kw)
+    t = FaithfulFakeColabCliTransport(api_state=api, sessions_store_path=store, clock=clock,  # noqa: F405
+                                      default_shim_sha256=shim, default_producer_sha=sha)
+    t.status_poll_sequence = polls or [{"state": "completed", "completed_tasks": ["full_fit"], "outbox_files": []}]
+    t.warmup_outcomes = [(0, False, "NVIDIA A100-SXM4-40GB\n", "")]
+    r = R33ColabRunner(cfg, t, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now,  # noqa: F405
+                       public_api_client=_make_api_client(api, clock))
+    return clock, api, cfg, items, grant, t, r
+
+
+def test_public_api_no_a100_capacity_waits_45m_x8(tmp_path):
+    clock, api, cfg, items, grant, t, r = _pub(tmp_path, state_kw={
+        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED no A100 capacity"})
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-cap")
+    assert res.status == "gpu_unavailable"
+    assert len(api.post_calls) == 8
+    assert sum(clock.sleeps) == 7 * 45 * 60
+
+
+def test_public_api_a100_long_run_not_cut_at_15_cu(tmp_path):
+    running = {"state": "running", "completed_tasks": [], "outbox_files": []}
+    done = {"state": "completed", "completed_tasks": ["full_fit"], "outbox_files": []}
+    clock, api, cfg, items, grant, t, r = _pub(tmp_path, polls=[running] * 30 + [done],
+                                              public_api_session_cu_cap=RunnerConfig.__dataclass_fields__[  # noqa: F405
+                                                  "public_api_session_cu_cap"].default)
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-long")
+    assert res.status == "completed"
+
+
+def _probe_on(vm_gpu, script_path):
+    """Run the real env-probe validator the way the VM would, with a recorded Colab env."""
+    import re
+    from pathlib import Path
+    from scripts.r33_colab.env import probe as pr
+    lock = Path(pr.__file__).parent / "lock"
+    doc = json.loads((lock / "probe_session1.json").read_text(encoding="utf-8"))
+    data = doc.get("probe") or doc
+    data["gpu"]["name"] = vm_gpu
+    cmd = json.loads(re.search(r"^CMD = (.*)$", script_path.read_text(encoding="utf-8"), re.M).group(1))
+    kw = {"gpu_type": cmd[cmd.index("--gpu-type") + 1]} if "--gpu-type" in cmd else {}
+    rep = pr.run_probe_and_validate(lock_path=lock / "modal_lock.txt", probe_data=data, **kw)
+    return (0 if rep.ok else 2), False, json.dumps(rep.report), ("" if rep.ok else str(rep.report["errors"]))
+
+
+@pytest.mark.parametrize(
+    ("gpu_type", "vm_gpu", "ok"),
+    [("A100", "NVIDIA A100-SXM4-40GB", True), ("A100", "NVIDIA L4", False), ("A100", "Tesla T4", False),
+     ("L4", "NVIDIA L4", True), ("L4", "NVIDIA A100-SXM4-40GB", False)],
+)
+def test_vm_env_probe_accepts_only_the_requested_gpu(tmp_path, gpu_type, vm_gpu, ok):
+    """`colab new` prints no GPU name, so the VM probe is the cli-mode gate."""
+    repo, sha = _make_mini_git_repo(tmp_path)
+    cfg, items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, gpu_type=gpu_type)
+    clock = FakeClock()  # noqa: F405
+    grant = _make_grant(cfg, "g-cli")
+    scripts = []
+
+    class T(FakeColabTransport):  # noqa: F405
+        def create_session(self, session_name, *, gpu_type="A100"):
+            super().create_session(session_name, gpu_type=gpu_type)
+            return {"session_name": session_name, "gpu_type": gpu_type, "requested_gpu_type": gpu_type}
+
+        def exec_script(self, session_name, script_path, **kw):
+            scripts.append(script_path.name)
+            if script_path.name == "run_probe.py":
+                return _probe_on(vm_gpu, script_path)
+            return super().exec_script(session_name, script_path, **kw)
+
+    t = T(usage_seq=[ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0)],  # noqa: F405
+          default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+    r = R33ColabRunner(cfg, t, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)  # noqa: F405
+    err = None
+    try:
+        r.run(auth_grant=grant, stage_items=items, session_name="sv-cli")
+    except Exception as e:  # noqa: BLE001
+        err = e
+    launched = any(n.startswith("launch_") for n in scripts)
+    assert launched is ok
+    assert t.active_sessions == []
+    if not ok:
+        assert isinstance(err, GpuTypeMismatchError)  # noqa: F405
+        assert any(a.code == "gpu_type_mismatch" for a in r.alerts)
+
+
+def test_public_api_403_is_never_retried_as_capacity(tmp_path):
+    clock, api, cfg, items, grant, t, r = _pub(tmp_path, state_kw={
+        "post_fail_http_status": 403, "post_fail_http_message": "PERMISSION_DENIED suspected abusive activity"})
+    with pytest.raises(BootAbuseBlockedError):
+        r.run(auth_grant=grant, stage_items=items, session_name="sv-403")
+    assert len(api.post_calls) == 1
+
+
+def test_public_api_capacity_then_a100(tmp_path):
+    clock, api, cfg, items, grant, t, r = _pub(tmp_path, state_kw={
+        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED"})
+    orig = clock.sleep
+
+    def sleep(s):
+        orig(s)
+        if len(api.post_calls) == 2:
+            api.post_fail_http_status = None
+
+    r.sleep_fn = sleep
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-retry")
+    assert res.status == "completed" and res.actual_gpu_type == "A100"
+    assert len(api.post_calls) == 3
+    assert {c["spec"]["accelerator"] for c in api.post_calls} == {"A100"}
+
+
+# ---------------------------------------------------------------------------
+# Card #996 SA Rule 1 (2026-12-27): Public API HTTP 503 settle + list_runtimes
+# ---------------------------------------------------------------------------
+
+
+def test_sa_rule1_503_confirmed_absent_retries_every_45m_up_to_8_with_boot_ledger(tmp_path):
+    """SA Rule 1(1)+(4): 503 -> 5-min settle -> list_runtimes()==[] & no abuse wording ->
+    disarms watchdog, writes `machine_stopped(confirmed_absent)`, counts every attempt in shared
+    boot_attempts.jsonl (8/day, >=30m cooldown), retries every 45m up to 8 -> `gpu_unavailable`."""
+    from datetime import datetime, timezone
+    from scripts.r33_colab.runner.boot_ledger import read_boot_ledger_snapshot
+
+    clock, api, cfg, items, grant, t, r = _pub(
+        tmp_path,
+        state_kw={
+            "post_fail_http_status": 503,
+            "post_fail_http_message": "Service temporarily unavailable: no A100 capacity",
+        },
+    )
+    # Advance 12h so all 8 attempts stay within the same Asia/Taipei calendar day (09:00..15:40 TW).
+    clock.advance(12 * 3600)
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-503-absent")
+    assert res.status == "gpu_unavailable"
+    assert len(api.post_calls) == 8
+    # Each of the 8 attempts ran the 5-min settle (300s), plus 7 x 45-min retry waits.
+    assert sum(clock.sleeps) == pytest.approx(8 * 300.0 + 7 * 45 * 60.0)
+    # Shared boot ledger recorded all 8 boot attempts and 8 `confirmed_absent` stops (0 active).
+    rows = [json.loads(ln) for ln in cfg.boot_attempts_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    attempts = [row for row in rows if row.get("event") == "boot_attempt"]
+    stopped = [row for row in rows if row.get("event") == "machine_stopped"]
+    assert len(attempts) == 8
+    assert len(stopped) == 8
+    assert all(row.get("reason") == "confirmed_absent" for row in stopped)
+    snap = read_boot_ledger_snapshot(cfg.boot_attempts_ledger, now_utc=clock.now())
+    assert snap.total_attempts == 8
+    assert snap.attempts_today == 8
+    assert len(snap.active_public_api_runtimes) == 0
+
+
+def test_sa_rule1_503_and_429_share_combined_max_8_attempts(tmp_path):
+    """SA Rule 1(1): 503 (confirmed absent) + 429 share the SAME 8-attempt budget -> `gpu_unavailable`."""
+    clock, api, cfg, items, grant, t, r = _pub(
+        tmp_path,
+        state_kw={
+            "post_fail_http_status": 503,
+            "post_fail_http_message": "UNAVAILABLE no A100",
+        },
+    )
+    orig_sleep = clock.sleep
+
+    def alternating_sleep(s):
+        orig_sleep(s)
+        # Switch between 503 (attempts 1,3,5,7) and 429 (attempts 2,4,6,8)
+        if len(api.post_calls) % 2 == 1:
+            api.post_fail_http_status = 429
+            api.post_fail_http_message = "RESOURCE_EXHAUSTED"
+        else:
+            api.post_fail_http_status = 503
+            api.post_fail_http_message = "UNAVAILABLE no A100"
+
+    r.sleep_fn = alternating_sleep
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-503-429-mix")
+    assert res.status == "gpu_unavailable"
+    assert len(api.post_calls) == 8
+    # 4 attempts were 503 (4 * 300s settle) + 4 attempts were 429 (0s settle) + 7 * 45m wait
+    assert sum(clock.sleeps) == pytest.approx(4 * 300.0 + 7 * 45 * 60.0)
+
+
+def test_sa_rule1_503_own_machine_in_list_never_opens_second_vm(tmp_path):
+    """SA Rule 1(2): 503 -> 5-min settle -> `list_runtimes()` shows our own machine ->
+    MUST NOT open a 2nd VM; follows existing defensive-DELETE + UnconfirmedVmError stop."""
+    from scripts.r33_colab.runner import UnconfirmedVmError
+
+    clock, api, cfg, items, grant, t, r = _pub(
+        tmp_path,
+        state_kw={
+            "post_fail_http_status": 503,
+            "post_fail_http_message": "UNAVAILABLE transient backend error",
+            "list_inject_runtimes_after_post": [
+                {
+                    "name": "runtimes/sv-r33-existingown1",
+                    "connectionInfo": {
+                        "endpoint": "sv-r33-existingown1",
+                        "url": "https://example.invalid/proxy",
+                        "token": "tok",
+                        "expireTime": "2099-01-01T00:00:00Z",
+                    },
+                    "runtimeSpec": {
+                        "variant": "VARIANT_GPU",
+                        "accelerator": "A100",
+                        "shape": "SHAPE_STANDARD",
+                    },
+                }
+            ],
+        },
+    )
+    with pytest.raises(UnconfirmedVmError, match="own_runtimes_present"):
+        r.run(auth_grant=grant, stage_items=items, session_name="sv-503-own")
+    assert len(api.post_calls) == 1  # NEVER opens a 2nd VM!
+    assert len(api.delete_calls) == 1  # Defensive DELETE still sent
+
+
+def test_sa_rule1_503_unreadable_list_or_403_or_abuse_wording_stops_immediately(tmp_path):
+    """SA Rule 1(3):
+    (a) `list_runtimes()` unreadable (HTTP 500) -> full stop (`UnconfirmedVmError`), 1 POST only.
+    (b) `list_runtimes()` returns 403 -> records `global_block` in boot_attempts.jsonl & full stop, 1 POST only.
+    (c) 503 response body contains abuse/block wording -> records `global_block` & full stop, 1 POST only.
+    """
+    from scripts.r33_colab.runner import UnconfirmedVmError
+    from scripts.r33_colab.runner.boot_ledger import read_boot_ledger_snapshot
+
+    # (a) list_runtimes returns 500 (unreadable)
+    dir_a = tmp_path / "case_a"; dir_a.mkdir()
+    clock_a, api_a, cfg_a, items_a, grant_a, _, r_a = _pub(
+        dir_a,
+        state_kw={
+            "post_fail_http_status": 503,
+            "post_fail_http_message": "UNAVAILABLE",
+            "list_fail_after_post": 500,
+        },
+    )
+    with pytest.raises(UnconfirmedVmError, match="list_error="):
+        r_a.run(auth_grant=grant_a, stage_items=items_a, session_name="sv-503-list-500")
+    assert len(api_a.post_calls) == 1
+
+    # (b) list_runtimes returns 403 -> global_block persisted, 1 POST only
+    dir_b = tmp_path / "case_b"; dir_b.mkdir()
+    clock_b, api_b, cfg_b, items_b, grant_b, _, r_b = _pub(
+        dir_b,
+        state_kw={
+            "post_fail_http_status": 503,
+            "post_fail_http_message": "UNAVAILABLE",
+            "list_fail_after_post": 403,
+        },
+    )
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal=http_403"):
+        r_b.run(auth_grant=grant_b, stage_items=items_b, session_name="sv-503-list-403")
+    assert len(api_b.post_calls) == 1
+    snap_b = read_boot_ledger_snapshot(cfg_b.boot_attempts_ledger, now_utc=clock_b.now())
+    assert snap_b.unresolved_block is not None
+
+    # (c) 503 body contains `suspected abusive activity` -> global_block persisted, never retries
+    dir_c = tmp_path / "case_c"; dir_c.mkdir()
+    clock_c, api_c, cfg_c, items_c, grant_c, _, r_c = _pub(
+        dir_c,
+        state_kw={
+            "post_fail_http_status": 503,
+            "post_fail_http_message": "Service unavailable: account blocked due to suspected abusive activity",
+        },
+    )
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal="):
+        r_c.run(auth_grant=grant_c, stage_items=items_c, session_name="sv-503-abuse")
+    assert len(api_c.post_calls) == 1
+    snap_c = read_boot_ledger_snapshot(cfg_c.boot_attempts_ledger, now_utc=clock_c.now())
+    assert snap_c.unresolved_block is not None
+
+    # (d) 503 body contains generic block wording (`account blocked`) without `suspected abusive activity`
+    # -> `_detect_503_block_or_abuse_signal` still blocks retry & persists `global_block`!
+    dir_d = tmp_path / "case_d"; dir_d.mkdir()
+    clock_d, api_d, cfg_d, items_d, grant_d, _, r_d = _pub(
+        dir_d,
+        state_kw={
+            "post_fail_http_status": 503,
+            "post_fail_http_message": "Service unavailable: account temporarily blocked by policy",
+        },
+    )
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal=http_503_block_or_abuse:blocked"):
+        r_d.run(auth_grant=grant_d, stage_items=items_d, session_name="sv-503-blocked-word")
+    assert len(api_d.post_calls) == 1
+    snap_d = read_boot_ledger_snapshot(cfg_d.boot_attempts_ledger, now_utc=clock_d.now())
+    assert snap_d.unresolved_block is not None
+
+
+def test_sa_rule1_503_respects_shared_boot_ledger_daily_cap_and_30m_cooldown(tmp_path):
+    """SA Rule 1(4): Prior boots in shared `boot_attempts.jsonl` count toward the 8/day cap;
+    e.g., 6 prior boots today -> only 2 more 503 attempts allowed before `gpu_unavailable`."""
+    from datetime import timedelta
+    from scripts.r33_colab.runner.boot_ledger import record_machine_stopped, reserve_boot_attempt
+
+    clock, api, cfg, items, grant, t, r = _pub(
+        tmp_path,
+        state_kw={
+            "post_fail_http_status": 503,
+            "post_fail_http_message": "UNAVAILABLE no A100",
+        },
+    )
+    # Seed 6 prior completed boots earlier today (>30m ago)
+    base_dt = clock.now() - timedelta(hours=6)
+    for idx in range(6):
+        ts = base_dt + timedelta(minutes=35 * idx)
+        res_b = reserve_boot_attempt(
+            cfg.boot_attempts_ledger,
+            now_utc=ts,
+            card_id="942",
+            accelerator="A100",
+            transport="public_api",
+            runtime_id=f"sv-prior-{idx}",
+        )
+        record_machine_stopped(
+            cfg.boot_attempts_ledger,
+            attempt_id=res_b.attempt_id,
+            runtime_id=f"sv-prior-{idx}",
+            reason="stopped",
+            card_id="942",
+            accelerator="A100",
+            transport="public_api",
+            now_utc=ts + timedelta(minutes=1),
+        )
+
+    res = r.run(auth_grant=grant, stage_items=items, session_name="sv-503-cap")
+    assert res.status == "gpu_unavailable"
+    # 6 prior + 2 new = 8/day cap -> stops cleanly after 2 POSTs!
+    assert len(api.post_calls) == 2

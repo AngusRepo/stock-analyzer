@@ -3304,6 +3304,8 @@ class OofLifecycleRequest(BaseModel):
     scheduler_run_id: str | None = None
     oof_producer: Literal["modal", "colab"] = "modal"
     full_fit_producer: Literal["modal", "colab"] = "modal"
+    # Card #996 §4: GPU the Colab full-fit must run on. Persisted in dispatch.json for continuations.
+    full_fit_gpu_type: Literal["A100", "L4"] | None = None
 
 
 # KD-03: normal load is ~6 indexed D1 reads per window (seconds); this only caps a hung D1.
@@ -4827,6 +4829,11 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                         cadence=cadence,
                         oof_producer=oof_producer,
                         full_fit_producer=full_fit_producer,
+                        **(
+                            {"full_fit_gpu_type": req.full_fit_gpu_type}
+                            if req.full_fit_gpu_type is not None and full_fit_producer == "colab"
+                            else {}
+                        ),
                         **({"model_set": list(r33_active_models)} if r33_active_models is not None else {}),
                         **(
                             {"fallback_from_abandoned_cohort_id": fallback_from_abandoned_cohort_id}
@@ -4949,7 +4956,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             manifest_path=manifest_path, cohort_id=cohort_id, as_of=knowledge_cutoff_date,
             cadence=cadence, calendar=calendar_evidence, dry_run=req.dry_run,
             poll_only=req.continuation_only, bucket=bucket, client=LEARNING_D1_CLIENT,
-            oof_producer=r33_oof_producer, full_fit_producer=r33_full_fit_producer)
+            oof_producer=r33_oof_producer, full_fit_producer=r33_full_fit_producer,
+            **({"full_fit_gpu_type": req.full_fit_gpu_type} if req.full_fit_gpu_type is not None else {}))
     from services.l4_oof_lifecycle import uses_native_l4
     if new_distribution or uses_native_l4(manifest):
         from services.l4_oof_lifecycle import materialize_native_base
@@ -5245,6 +5253,8 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
             env_overrides["OOF_MATERIALIZE_OOF_PRODUCER"] = pre_oof
         if "full_fit_producer" in req.model_fields_set or pre_p_ff is not None or pre_ff != "modal":
             env_overrides["OOF_MATERIALIZE_FULL_FIT_PRODUCER"] = pre_ff
+        if req.full_fit_gpu_type is not None:
+            env_overrides["OOF_MATERIALIZE_FULL_FIT_GPU_TYPE"] = req.full_fit_gpu_type
         if scheduler_ticket_id:
             env_overrides["OOF_MATERIALIZE_SCHEDULER_TICKET_ID"] = scheduler_ticket_id
             env_overrides["OOF_MATERIALIZE_SCHEDULER_RUN_ID"] = scheduler_run_id

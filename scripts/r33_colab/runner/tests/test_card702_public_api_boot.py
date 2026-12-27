@@ -161,6 +161,8 @@ class FakePublicApiState:
         self.delete_ignore: bool = False
         self.get_error_queue: list[Exception | int] = []  # e.g. [500, requests.Timeout("..."), 404]
         self.get_always_error: Exception | int | None = None
+        self.list_fail_after_post: Exception | int | None = None  # Card #996 SA Rule 1 test hook
+        self.list_inject_runtimes_after_post: list[dict[str, Any]] | None = None
         self.usage_balance_cu: float = 2000.0
         self.usage_balance_static: bool = False
         self.usage_force_active_assignments: int | None = None
@@ -282,8 +284,27 @@ class FakePublicApiState:
 
         if method == "GET" and path == "runtimes":
             self.list_calls += 1
+            if self.post_calls and self.list_fail_after_post is not None:
+                err = self.list_fail_after_post
+                if isinstance(err, Exception):
+                    raise err
+                code = int(err)
+                resp.status_code = code
+                resp._content = json.dumps(
+                    {
+                        "error": {
+                            "code": code,
+                            "status": "PERMISSION_DENIED" if code == 403 else "UNAVAILABLE",
+                            "message": f"Injected list_runtimes HTTP {code} for {CANARY_ACCOUNT_EMAIL}",
+                        }
+                    }
+                ).encode("utf-8")
+                return resp
             resp.status_code = 200
-            resp._content = json.dumps({"runtimes": list(self.runtimes.values())}).encode("utf-8")
+            items = list(self.runtimes.values())
+            if self.post_calls and self.list_inject_runtimes_after_post is not None:
+                items = list(self.list_inject_runtimes_after_post)
+            resp._content = json.dumps({"runtimes": items}).encode("utf-8")
             return resp
 
         if method == "GET" and path.startswith("runtimes/"):
@@ -2073,13 +2094,13 @@ def test_f2_post_timeout_and_get_500_never_disarms_watchdog(tmp_path: Path) -> N
     assert st_doc["vm_verification_status"] == "unconfirmed"
 
 
-@pytest.mark.parametrize("status_code", [400, 403, 429])
+@pytest.mark.parametrize("status_code", [400, 403])
 def test_f2_explicit_4xx_rejection_disarms_cleanly_and_preserves_original_error(
     tmp_path: Path, status_code: int
 ) -> None:
     """CR r1 F2 + r2 F1 + Suggestion 2 + Wei 12/26 AQ Rule 5:
     Direct POST 4xx (excl. 408/409) sets `post_rejected=True`, disarms watchdog immediately & clears pending_session.
-    - 400 / 429 raise original `PublicApiHttpError` directly.
+    - 400 raises original `PublicApiHttpError` directly (429 = no capacity, see test_cr972_runner.py).
     - 403 records global BLOCKED in `boot_attempts.jsonl` and raises `BootAbuseBlockedError` with original 403 as `__cause__`!
     """
     from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError
@@ -2163,10 +2184,12 @@ def test_f2_http_409_already_exists_is_not_disarmed_as_4xx_and_attaches_existing
 
 
 def test_f2_503_boot_error_preserves_original_error_not_gone_error(tmp_path: Path) -> None:
-    """CR r1 F2 + Suggestion 2: HTTP 503 (uncertain server error) settles 5 min and preserves original 503 as __cause__ (NOT GoneError)."""
+    """CR r1 F2 + Suggestion 2 + Card #996 SA Rule 1(3): HTTP 503 when `list_runtimes()` is unreadable
+    settles 5 min and preserves original 503 as __cause__ (NOT GoneError)."""
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
     api_state.post_fail_503_no_create = True
+    api_state.list_fail_after_post = 503
     cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
     transport = FaithfulFakeColabCliTransport(
         api_state=api_state,
@@ -5470,6 +5493,8 @@ def test_r4_4_h1_503_no_vm_then_watchdog_deadline_writes_machine_stopped_and_unb
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
     api_state.post_fail_503_no_create = True
+    # Card #996 SA Rule 1(3): post-503 list_runtimes unreadable keeps watchdog armed & enters UnconfirmedVmError.
+    api_state.list_fail_after_post = 503
     ledger = tmp_path / "h1_503_ledger.jsonl"
     ledger.write_text("", encoding="utf-8")
 
@@ -5492,6 +5517,8 @@ def test_r4_4_h1_503_no_vm_then_watchdog_deadline_writes_machine_stopped_and_unb
     )
     with pytest.raises(UnconfirmedVmError):
         runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-h1-503")
+
+    api_state.list_fail_after_post = None
 
     wd_state_path = cfg.run_dir / WATCHDOG_STATE_FILENAME
     wd_before = load_watchdog_state(wd_state_path)

@@ -53,6 +53,7 @@ from scripts.r33_colab.shim.run_job import (
 )
 from . import boot_ledger as _boot_ledger_mod
 from .boot_ledger import (
+    BootDailyCapExceededError,
     BootAbuseBlockedError,
     BootLedgerCorruptError,
     BootLedgerError,
@@ -140,7 +141,11 @@ DEFAULT_PUBLIC_API_BASE = "https://colaboratory.googleapis.com"
 DEFAULT_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
 HARD_PUBLIC_API_MAX_RUNTIME_S = MAX_VM_WALL_S  # 30h = 108,000s (Card #992 §5: configurable for ~24h 30-model monthly runs)
 DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
-HARD_PUBLIC_API_SESSION_CU_CAP = 15.0
+HARD_PUBLIC_API_SESSION_CU_CAP = 150.0  # Card #996 §2: monthly total cap; stage/monthly caps still apply.
+DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU: dict[str, float] = {
+    "L4": DEFAULT_PUBLIC_API_SESSION_CU_CAP,
+    "A100": HARD_PUBLIC_API_SESSION_CU_CAP,
+}
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60
 COLAB_CLI_TOKEN_REFRESH_MARGIN_S = 5 * 60.0  # Mirrors `google-colab-cli 0.8.1` `common.py:118`
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MAX_ATTEMPTS = 3
@@ -663,6 +668,42 @@ def _load_watchdog_module() -> Any:
 
 def _is_public_api_runtime_gone_exc(exc: BaseException) -> bool:
     return type(exc).__name__ == "PublicApiRuntimeGoneError"
+
+
+def _is_public_api_capacity_error(exc: BaseException) -> bool:
+    """True for an explicit HTTP 429 refusal of the boot request (no VM was created).
+
+    HTTP 503 is handled separately via the 5-min settle + `list_runtimes()` verification
+    path (Card #996 SA Rule 1); other HTTP 5xx keep the CR r1 F2 settle + `UnconfirmedVmError` path.
+    """
+    return type(exc).__name__ == "PublicApiHttpError" and getattr(exc, "status_code", None) == 429
+
+
+def _is_public_api_503_error(exc: BaseException) -> bool:
+    """True when `POST /v1beta/runtimes` returned HTTP 503 (Card #996 SA Rule 1)."""
+    return type(exc).__name__ == "PublicApiHttpError" and getattr(exc, "status_code", None) == 503
+
+
+_PUBLIC_API_503_BLOCK_OR_ABUSE_RE = re.compile(
+    r"(?:\babuse\b|\babusive\b|\bblocked\b|\bsuspended\b|\bbanned\b|\bforbidden\b|\bprohibited\b|\b403\b)",
+    re.IGNORECASE,
+)
+
+
+def _detect_503_block_or_abuse_signal(exc: BaseException) -> str | None:
+    """Detect abuse/block wording in an HTTP 503 error (supplements `detect_boot_abuse_signal`)."""
+    sig = detect_boot_abuse_signal(exc)
+    if sig is not None:
+        return sig
+    parts: list[str] = [str(exc)]
+    for attr in ("error_code", "error_reason", "response_excerpt", "reason"):
+        val = getattr(exc, attr, None)
+        if val:
+            parts.append(str(val))
+    m = _PUBLIC_API_503_BLOCK_OR_ABUSE_RE.search("\n".join(parts))
+    if m is not None:
+        return f"http_503_block_or_abuse:{m.group(0).lower()}"
+    return None
 
 
 def _is_explicit_public_api_4xx_rejection(exc: BaseException) -> bool:
@@ -1265,7 +1306,7 @@ class RunnerConfig:
     boot_backend: Literal["cli", "public_api"] = "cli"
     public_api_base: str = DEFAULT_PUBLIC_API_BASE
     public_api_max_runtime_s: int = DEFAULT_PUBLIC_API_MAX_RUNTIME_S
-    public_api_session_cu_cap: float = DEFAULT_PUBLIC_API_SESSION_CU_CAP
+    public_api_session_cu_cap: float | None = None  # None -> per-GPU default
     public_api_token_refresh_margin_s: float = float(DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S)
     public_api_token_refresh_max_attempts: int = DEFAULT_PUBLIC_API_TOKEN_REFRESH_MAX_ATTEMPTS
     public_api_token_refresh_retry_delay_s: float = DEFAULT_PUBLIC_API_TOKEN_REFRESH_RETRY_DELAY_S
@@ -1298,6 +1339,10 @@ class RunnerConfig:
         validate_gpu_type(self.gpu_type, field_name="gpu_type")
         if self.producer_runtime is None or not str(self.producer_runtime).strip():
             object.__setattr__(self, "producer_runtime", f"colab-{self.gpu_type.lower()}")
+        if self.public_api_session_cu_cap is None:
+            object.__setattr__(
+                self, "public_api_session_cu_cap", DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU[self.gpu_type]
+            )
         if isinstance(self.gpu_wait_max_attempts, bool) or int(self.gpu_wait_max_attempts) < 1:
             raise ValueError(f"invalid_gpu_wait_max_attempts:{self.gpu_wait_max_attempts!r}")
         raw_siblings = self.sibling_runs_roots
@@ -1421,7 +1466,7 @@ class RunnerConfig:
                 raise PinnedVenvError("env_probe_command_empty")
             validate_pinned_venv_python(self.env_probe_command[0])
             return tuple(self.env_probe_command)
-        cmd = [self.resolved_venv_python, "-m", "scripts.r33_colab.env.probe"]
+        cmd = [self.resolved_venv_python, "-m", "scripts.r33_colab.env.probe", "--gpu-type", self.gpu_type]
         if self.venv_lock_path is not None:
             cmd.extend(["--lock", f"{remote_root}/work/modal_lock.txt"])
         return tuple(cmd)
@@ -5989,6 +6034,82 @@ class R33ColabRunner:
                     self._log(f"orphan_cleanup_verify_failed:{verify_exc}")
         return own_targets, foreign_sessions, unconfirmed_unnamed
 
+    def _acquire_session_via_public_api_with_wait(
+        self,
+        *,
+        auth_grant: AuthGrant,
+        session_name: str,
+        state: dict[str, Any],
+        **kwargs: Any,
+    ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
+        """Card #996 §1.5: retry `GpuUnavailableError` every 45 min, at most 8 boots, then give up.
+
+        Only a verified "no VM was created" capacity refusal is retried. 403/abuse, unconfirmed VMs,
+        GPU mismatch and every other error propagate on the first occurrence.
+        """
+        max_attempts = self.config.effective_gpu_wait_max_attempts
+        interval_s = self.config.effective_gpu_wait_poll_interval_s
+        attempt = 0
+        grant_id: str | None = None
+        while True:
+            attempt += 1
+            detail = ""
+            quota_used_up = False
+            try:
+                return self._acquire_session_via_public_api(
+                    auth_grant=auth_grant,
+                    session_name=session_name,
+                    state=state,
+                    consumed_grant_id=grant_id,
+                    **kwargs,
+                )
+            except GpuUnavailableError as exc:
+                detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
+            except BootDailyCapExceededError as exc:
+                if attempt == 1:
+                    raise
+                quota_used_up = True
+                detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
+            grant_id = auth_grant.grant_id
+            event = {
+                "backend": "public_api",
+                "gpu_type": self.config.gpu_type,
+                "attempt": attempt,
+                "max_attempts": max_attempts,
+                "detail": detail,
+            }
+            if quota_used_up or attempt >= max_attempts:
+                append_ledger_event(
+                    self.config.run_dir, STATUS_GPU_UNAVAILABLE, event, extra_secrets=self._extra_secrets
+                )
+                self._emit_alert(
+                    code=STATUS_GPU_UNAVAILABLE,
+                    message=f"gpu_unavailable:{self.config.gpu_type}:after_{attempt}_attempts:{detail}",
+                    session_name=session_name,
+                    details=event,
+                )
+                return False, None, None, 0.0
+            append_ledger_event(
+                self.config.run_dir, "gpu_unavailable_retry_wait", event, extra_secrets=self._extra_secrets
+            )
+            slept = 0.0
+            while slept < interval_s:
+                # Controller marks the runner stale after 30 min without a heartbeat.
+                try:
+                    self.heartbeat_writer.write(
+                        cohort_id=self.config.cohort_id,
+                        stage=STAGE_WAITING_GPU_CAPACITY,
+                        run_key=self.config.run_key,
+                        authorized_at=auth_grant.authorized_at,
+                        cu_used=float(state.get("cumulative_cu") or 0.0),
+                        detail=f"gpu_unavailable_attempt_{attempt}:{self.config.gpu_type}",
+                    )
+                except Exception as hb_exc:
+                    self._log(f"gpu_wait_heartbeat_transient_error:{type(hb_exc).__name__}:{hb_exc}")
+                step_s = min(900.0, interval_s - slept)
+                self.sleep_fn(step_s)
+                slept += step_s
+
     def _acquire_session_via_public_api(
         self,
         *,
@@ -5999,6 +6120,7 @@ class R33ColabRunner:
         remote_outbox_dir: str,
         remote_receipt_path: str,
         stage_cu_cap: float | None = None,
+        consumed_grant_id: str | None = None,
     ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
         """Acquire a single L4 standard VM via official Colab Public API (Card #702 SPEC §3.1, §3.2, §3.8, §3.9).
 
@@ -6344,7 +6466,8 @@ class R33ColabRunner:
             self._save_state(state)
 
             # Single-use grant (D5 + SPEC §5.4: at most 1 VM, no auto-retry).
-            grant_id = self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+            # Capacity retries (Card #996 §1.5) stay under the grant consumed by the first boot.
+            grant_id = consumed_grant_id or self._consume_grant_persisted(auth_grant=auth_grant, state=state)
 
             runtime: Any = None
             recovered_via_get = False
@@ -6558,6 +6681,8 @@ class R33ColabRunner:
                                 },
                             )
                             raise BootAbuseBlockedError(msg, abuse_signal=abuse_signal) from boot_exc
+                        if _is_public_api_capacity_error(boot_exc):
+                            raise GpuUnavailableError(f"public_api_{boot_err_summary}") from boot_exc
                         raise boot_exc
 
                     settle_window_s = max(0.0, float(self.config.public_api_boot_settle_window_s))
@@ -6670,6 +6795,117 @@ class R33ColabRunner:
                         except Exception:
                             pass
                     else:
+                        # Card #996 SA Rule 1 (2026-12-27): HTTP 503 after 5-min settle window:
+                        # 1. Readable `list_runtimes()`, 0 own machines, no abuse/block wording ->
+                        #    treat like 429 capacity refusal (disarm watchdog, record
+                        #    `machine_stopped(confirmed_absent)` in shared boot_attempts.jsonl while
+                        #    keeping the boot_attempt counted toward 8/day & 30m cooldown, clear
+                        #    pending_session, raise `GpuUnavailableError` for shared 45m x max-8 retry).
+                        # 2. Own machine present in `list_runtimes()` -> NEVER open a 2nd VM;
+                        #    fall through to existing defensive-DELETE + armed-watchdog + `UnconfirmedVmError`.
+                        # 3. `list_runtimes()` unreadable or any 403/abuse wording -> full stop for human
+                        #    verification (403/abuse persists `global_block`); fall through unchanged.
+                        listed_runtimes_after_503: list[dict[str, Any]] | None = None
+                        list_after_503_err: str | None = None
+                        own_in_list_after_503: list[str] = []
+                        if _is_public_api_503_error(boot_exc) and not isinstance(boot_exc, KeyboardInterrupt):
+                            extra_503_abuse = (
+                                abuse_signal
+                                if abuse_signal is not None
+                                else _detect_503_block_or_abuse_signal(boot_exc)
+                            )
+                            if extra_503_abuse is not None and abuse_signal is None:
+                                abuse_signal = extra_503_abuse
+                                ok_p, p_err = self._record_global_block_or_alert(
+                                    abuse_signal=extra_503_abuse,
+                                    reason=f"boot_503_abuse:{boot_err_summary}",
+                                    session_name=session_name,
+                                    backend="public_api",
+                                    attempt_id=reserved_boot.attempt_id,
+                                    phase="boot_503_abuse",
+                                )
+                                if not ok_p:
+                                    block_persisted_ok = False
+                                    block_persist_err = p_err
+
+                            if abuse_signal is None:
+                                try:
+                                    listed_runtimes_after_503 = client.list_runtimes()
+                                except Exception as list_exc:
+                                    list_after_503_err = _redact_secrets(
+                                        f"{type(list_exc).__name__}:{list_exc}",
+                                        extra_secrets=self._extra_secrets,
+                                    )
+                                    list_abuse = detect_boot_abuse_signal(list_exc)
+                                    if list_abuse is not None and abuse_signal is None:
+                                        abuse_signal = list_abuse
+                                        ok_p, p_err = self._record_global_block_or_alert(
+                                            abuse_signal=list_abuse,
+                                            reason=f"settle_503_list_runtimes:{list_after_503_err}",
+                                            session_name=session_name,
+                                            backend="public_api",
+                                            attempt_id=reserved_boot.attempt_id,
+                                            phase="settle_503_list_runtimes",
+                                        )
+                                        if not ok_p:
+                                            block_persisted_ok = False
+                                            block_persist_err = p_err
+                                else:
+                                    for item in listed_runtimes_after_503:
+                                        ep = (
+                                            str(item.get("endpoint") or item.get("name") or "")
+                                            .removeprefix("runtimes/")
+                                            .strip()
+                                        )
+                                        own_in_list_after_503.append(ep or "<unnamed_runtime>")
+
+                                    if not own_in_list_after_503:
+                                        absent_recorded = False
+                                        try:
+                                            record_machine_stopped(
+                                                boot_ledger_path,
+                                                attempt_id=reserved_boot.attempt_id,
+                                                runtime_id=runtime_id,
+                                                reason="confirmed_absent",
+                                                card_id=boot_card_label,
+                                                accelerator=self.config.gpu_type,
+                                                transport="public_api",
+                                                now_utc=self.now_fn().astimezone(timezone.utc),
+                                            )
+                                            absent_recorded = True
+                                        except Exception as absent_exc:
+                                            list_after_503_err = _redact_secrets(
+                                                f"record_confirmed_absent_failed:{type(absent_exc).__name__}:{absent_exc}",
+                                                extra_secrets=self._extra_secrets,
+                                            )
+                                        if absent_recorded:
+                                            wd.disarm_watchdog_state(
+                                                watchdog_state_path,
+                                                reason="boot_503_confirmed_absent_capacity",
+                                                unload_with_launchctl=(
+                                                    sys.platform == "darwin"
+                                                    and bool(self.config.public_api_watchdog_launchd)
+                                                ),
+                                            )
+                                            state["pending_session"] = None
+                                            self._save_state(state)
+                                            append_ledger_event(
+                                                self.config.run_dir,
+                                                "public_api_boot_503_confirmed_absent_capacity",
+                                                {
+                                                    "runtime_id": runtime_id,
+                                                    "session_name": session_name,
+                                                    "settle_window_s": settle_window_s,
+                                                    "settle_polls": settle_polls,
+                                                    "list_runtimes_count": 0,
+                                                    "error": boot_err_summary,
+                                                },
+                                                extra_secrets=self._extra_secrets,
+                                            )
+                                            raise GpuUnavailableError(
+                                                f"public_api_503_confirmed_absent:{boot_err_summary}"
+                                            ) from boot_exc
+
                         # Full 5-min settle finished without attaching -> send ONE defensive DELETE,
                         # KEEP pending_session & KEEP watchdog armed until 3h deadline, mark unconfirmed!
                         defensive_del_err: str | None = None
@@ -6705,6 +6941,8 @@ class R33ColabRunner:
                                 "settle_polls": settle_polls,
                                 "saw_get_error": saw_get_error,
                                 "last_get_error": last_get_err,
+                                "list_runtimes_error": list_after_503_err,
+                                "list_runtimes_present": list(own_in_list_after_503),
                                 "defensive_delete_error": defensive_del_err,
                                 "watchdog_kept_armed": True,
                                 "abuse_signal": abuse_signal,
@@ -6716,6 +6954,8 @@ class R33ColabRunner:
                             f"public_api_boot_uncertain_after_{int(settle_window_s)}s_settle"
                             f":original={type(boot_exc).__name__}:{boot_exc}"
                             + (f":get_error={last_get_err}" if last_get_err else ":get_status=404")
+                            + (f":list_error={list_after_503_err}" if list_after_503_err else "")
+                            + (f":own_runtimes_present={own_in_list_after_503}" if own_in_list_after_503 else "")
                             + (f":BLOCKED:abuse_signal={abuse_signal}" if abuse_signal else "")
                         )
                         self._record_unconfirmed_vm_and_raise(
@@ -7063,7 +7303,7 @@ class R33ColabRunner:
           `UnconfirmedVmError`.
         """
         if self.config.boot_backend == "public_api":
-            return self._acquire_session_via_public_api(
+            return self._acquire_session_via_public_api_with_wait(
                 auth_grant=auth_grant,
                 session_name=session_name,
                 state=state,
@@ -10697,6 +10937,17 @@ class R33ColabRunner:
                         )
                 if p_to or p_rc != 0:
                     detail = _redact_secrets(p_err or p_out, extra_secrets=self._extra_secrets)[-800:]
+                    # `colab new` does not print the assigned GPU, so in cli mode the probe is the first
+                    # place a silently downgraded VM shows up. `finally:` shuts the VM down.
+                    if "gpu_name_mismatch:" in f"{p_out or ''}{p_err or ''}":
+                        mismatch_msg = f"gpu_type_mismatch:requested={self.config.gpu_type}:env_probe:{detail}"
+                        self._emit_alert(
+                            code="gpu_type_mismatch",
+                            message=mismatch_msg,
+                            session_name=session_name,
+                            details={"phase": "env_probe", "requested_gpu_type": self.config.gpu_type},
+                        )
+                        raise GpuTypeMismatchError(mismatch_msg, requested_gpu_type=self.config.gpu_type)
                     raise RunnerError(f"vm_env_probe_failed:rc={p_rc}:timed_out={p_to}:{detail}")
 
                 # 10. Launch detached VM job inside pinned venv (setsid/SIGHUP-immune + hard self-kill).

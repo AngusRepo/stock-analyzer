@@ -7,13 +7,20 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import type { Bindings } from '../types'
-import { databaseForDataDomain, type DataDomain } from '../lib/dataDomainRegistry'
+import {
+  databaseForDataDomain,
+  shadowDatabaseForDataDomain,
+  type DataDomain,
+} from '../lib/dataDomainRegistry'
+import { withPaperExecutionScope, type PaperExecutionPorts } from '../lib/paperExecutionScope'
+import { createFrozenFlowRouting, freezeFlowRouting, routedQueryAll } from '../lib/pgNativeRouting'
 import {
   classifyD1WriteErrorOutcome,
 } from '../lib/learningMirrorRecorder'
 import { withNodeSpoolLearningMirror } from '../lib/learningMirrorNodeSpool'
 import {
   currentDbRoutingScope,
+  resolvePgD1AdapterForDomain,
   runWithDbRouting,
 } from '../lib/pgD1Adapter'
 import type { DomainRoutingDecision } from '../lib/pgNativeRouting'
@@ -284,6 +291,86 @@ test('SPEC §2.5 #2: mixed routing sends d1 domains to Cloudflare and pg domains
     assert.equal((calls[0].init?.headers as Record<string, string>)['X-SV-Domain'], 'market')
     assert.equal(calls[1].url, 'https://api.cloudflare.com/client/v4/accounts/acct-1/d1/database/db-ops/query')
     assert.equal((calls[1].init?.headers as Record<string, string>).Authorization, 'Bearer cf-api-token-direct')
+  })
+})
+
+// ── Paper sandbox: 0 statements to production PG, whatever the routing says ──
+
+test('Paper sandbox inside a PG-routed Node job sends 0 statements to production PG', async () => {
+  const allPg = Object.fromEntries(ALL_DOMAINS.map((d) => [d, { engine: 'pg', rawMode: 'pg_native' }])) as
+    Parameters<typeof makeFrozenRoutingObject>[2]
+  const frozen = makeFrozenRoutingObject('http://127.0.0.1:45999', 'tok-sandbox', allPg)
+  const bindingName = (d: DataDomain) => `${d.toUpperCase()}_DB`
+  const prodEnv = {
+    MULTI_D1_ACTIVE_DOMAINS: ALL_DOMAINS.join(','),
+    MULTI_D1_STRICT: 'true',
+    ...Object.fromEntries(ALL_DOMAINS.map((d) => [bindingName(d), RestD1Database.fromEnvForDomain('CF_UNSET', d, frozen)])),
+  } as unknown as Bindings
+  const privateDb = {
+    prepare: () => ({ all: async () => ({ results: [{ from: 'private' }] }) }),
+  } as unknown as D1Database
+  const databases = Object.fromEntries(ALL_DOMAINS.map((d) => [d, privateDb]))
+  const sandboxEnv = {
+    MULTI_D1_ACTIVE_DOMAINS: ALL_DOMAINS.join(','),
+    MULTI_D1_STRICT: 'true',
+    ...Object.fromEntries(ALL_DOMAINS.map((d) => [bindingName(d), privateDb])),
+  } as unknown as Bindings
+  const ports: PaperExecutionPorts = {
+    environment: sandboxEnv, accountId: 9, nowMs: 1, databases,
+    fetchFrozen: async () => { throw new Error('no network') },
+  }
+  const scopeOptions = {
+    frozenNodeProxyRouting: {
+      strict: true,
+      domains: frozen.domains,
+      pgExecutorResolver: (d: DataDomain) => createNodeProxyPgExecutor(d, frozen),
+    },
+  }
+  const okBody = JSON.stringify({ success: true, result: [{ success: true, results: [{ from: 'PROD_PG' }], meta: {} }] })
+
+  await withMockFetch(async () => new Response(okBody, { status: 200 }), async (calls) => {
+    const outerPgFlow = createFrozenFlowRouting({ paper: 'pg' })
+    await runWithDbRouting(prodEnv, 'job:sandbox', async () => {
+      // The sandbox environment only ever sees its private database.
+      await withPaperExecutionScope(ports, async () => {
+        for (const d of ALL_DOMAINS) {
+          for (const db of [databaseForDataDomain(sandboxEnv, d), shadowDatabaseForDataDomain(sandboxEnv, d)!]) {
+            assert.equal((await db.prepare('SELECT 1').all<{ from: string }>()).results[0].from, 'private')
+          }
+        }
+        const flow = await freezeFlowRouting(sandboxEnv, ['paper'])
+        assert.equal(flow.getEngine('paper'), 'd1')
+        // A PG flow frozen outside the sandbox gets no production executor inside it.
+        await assert.rejects(
+          routedQueryAll({
+            domain: 'paper', db: privateDb, routing: outerPgFlow, sql: { d1Sql: 'SELECT 1', pgSql: 'SELECT 1' },
+          }),
+          /pg_transport_not_configured/,
+        )
+      })
+      // The production environment leaking into the sandbox fails closed on both lookups.
+      for (const lookup of [databaseForDataDomain, shadowDatabaseForDataDomain]) {
+        await assert.rejects(
+          withPaperExecutionScope(ports, async () => {
+            await lookup(prodEnv, 'paper')!.prepare('SELECT 1').all()
+          }),
+          /paper_execution_unscoped_database:paper/,
+        )
+      }
+    }, scopeOptions)
+    assert.equal(calls.length, 0, 'production PG must receive 0 statements from the sandbox')
+
+    // Worker transport (Hyperdrive): the resolver itself refuses, even when called directly.
+    const kvEnv = {
+      ...sandboxEnv, HYPERDRIVE: { connectionString: 'postgres://unused.invalid/db' },
+      KV: { get: async (key: string) => (key.startsWith('db:routing:v1:') ? '{"mode":"pg_only"}' : null) },
+    } as unknown as Bindings
+    await runWithDbRouting(kvEnv, 'fetch', async () => {
+      assert.ok(resolvePgD1AdapterForDomain(kvEnv, 'paper'))
+      await withPaperExecutionScope(ports, async () => {
+        for (const d of ALL_DOMAINS) assert.equal(resolvePgD1AdapterForDomain(kvEnv, d), null)
+      })
+    })
   })
 })
 

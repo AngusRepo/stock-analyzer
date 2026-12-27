@@ -55,6 +55,7 @@ from services.pg_d1_adapter import (  # noqa: E402
     PgSqlRegistryEntry,
 )
 from services.pg_native_routing import (  # noqa: E402
+    DomainRoutingConfigError,
     DomainRoutingDecision,
     FlowRoutingContext,
     VALID_DOMAINS,
@@ -395,6 +396,50 @@ def test_security_bind_host_token_auth_env_stripping_and_spool_guard(
     assert not any(k.startswith("PG_") for k in captured_atomic_pg)
 
 
+class _StubPool:
+    """No PG needed: counts borrowed connections, 4 at a time, and answers `SELECT 1`."""
+
+    def __init__(self) -> None:
+        self._sem = threading.BoundedSemaphore(4)
+
+    def run(self) -> list[dict]:
+        with self._sem:
+            time.sleep(0.02)
+            return [{"success": True, "results": [{"ok": 1, "nan": float("nan"), "inf": float("inf")}], "meta": {}}]
+
+
+def test_connection_burst_queues_instead_of_failing_and_non_finite_is_null(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _make_routing_ctx(market=("pg", "pg_native"))
+    reg = PgSqlRegistry(entries=[PgSqlRegistryEntry(d1_sql="S", pg_sql="S", domain="market", direction="read")])
+    stub = _StubPool()
+    monkeypatch.setattr(LocalPgD1ProxyServer, "_run_resolved_in_tx", lambda self, **kw: stub.run())
+    env = {"CF_D1_MARKET_DB_ID": "db-m"}
+    n = 200
+    with node_pg_proxy_session(env, routing_ctx=ctx, registry=reg) as session:
+        assert session._server is not None and session._server._server is not None
+        assert session._server._server.request_queue_size >= n
+        gate = threading.Barrier(n)
+
+        def _call(_: int) -> tuple[int, dict]:
+            gate.wait(timeout=10)
+            url = f"{session.url}/client/v4/accounts/a/d1/database/db-m/query"
+            return _post_json(url, {"sql": "S", "params": []}, token=session._token, timeout=30)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n) as ex:
+            out = list(ex.map(_call, range(n)))
+    assert [st for st, _ in out] == [200] * n
+    assert out[0][1]["result"][0]["results"][0] == {"ok": 1, "nan": None, "inf": None}
+
+
+def test_incomplete_routing_context_fails_before_listener_starts() -> None:
+    ops = _make_routing_ctx(ops=("pg", "pg_native")).get_decision("ops")
+    before = threading.active_count()
+    with pytest.raises(DomainRoutingConfigError, match="routing_domain_not_frozen"):
+        with node_pg_proxy_session({}, routing_ctx=FlowRoutingContext({"ops": ops}), domains=("ops",)):
+            pass
+    assert threading.active_count() == before
+
+
 # ── LIVE PG16 TESTS (§2.5 #2, #4, #5 Mutation RED, #6, #7, #9, #10) ──────────
 
 
@@ -643,6 +688,50 @@ def test_live_pg16_atomic_batch_concurrency_cap_drain_and_crash_rollback() -> No
 
 
 @requires_live_pg16
+def test_live_pg16_commit_failure_is_an_error_and_statement_timeout_applies() -> None:
+    conn = _live_pg_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DROP TABLE IF EXISTS test_proxy_deferred")
+            # Violations surface only at COMMIT, after every statement succeeded.
+            cur.execute("CREATE TABLE test_proxy_deferred (tag TEXT UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+        conn.commit()
+    finally:
+        conn.close()
+    ins = "INSERT INTO test_proxy_deferred(tag) VALUES (%s)"
+    reg = PgSqlRegistry(
+        entries=[
+            PgSqlRegistryEntry(d1_sql=ins % "?", pg_sql=ins % "$1", domain="ops", direction="write"),
+            PgSqlRegistryEntry(d1_sql="SLEEP ?", pg_sql="SELECT pg_sleep($1::double precision)", domain="ops", direction="read"),
+        ]
+    )
+    pool = PgConnectionPool(max_size=4, connect_fn=_live_pg_connect, acquire_timeout=5.0)
+    server = LocalPgD1ProxyServer(
+        routing_ctx=_make_routing_ctx(ops=("pg", "pg_native")),
+        env={"CF_D1_OPS_DB_ID": "db-ops"},
+        pool=pool,
+        registry=reg,
+        statement_timeout=0.3,
+    )
+    server.start()
+    try:
+        url = f"{server.url}/client/v4/accounts/a/d1/database/db-ops/query"
+        st, body = _post_json(url, {"batch": [{"sql": ins % "?", "params": ["dup"]}] * 2}, token=server.token)
+        assert st != 200 and body["success"] is False and "pg_23505" in body["errors"][0]["message"]
+        st, body = _post_json(url, {"sql": "SLEEP ?", "params": [5]}, token=server.token)
+        assert st != 200 and "pg_57014" in body["errors"][0]["message"]
+    finally:
+        server.shutdown_and_drain()
+        pool.close_all()
+    conn = _live_pg_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM test_proxy_deferred")
+            assert cur.fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
 def test_live_pg16_e2e_node_rest_d1_screener_rw_mixed_routing_and_atomic_ops_pg(tmp_path: Path) -> None:
     """End-to-end live PG16 test driving REAL Node (`RestD1Database` + `runWithDbRouting` + `databaseForDataDomain`)
     through Python `LocalPgD1ProxyServer` -> `pg_d1_adapter` -> live PG16 (`sv_test_988node`),

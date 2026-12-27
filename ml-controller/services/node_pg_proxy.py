@@ -31,6 +31,7 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -85,6 +86,9 @@ _PG_FALLBACK_DB_PREFIX = "pg-domain-"
 
 
 def _json_safe(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        # `NaN` / `Infinity` are not JSON; D1 REST returns null for them.
+        return None
     if isinstance(value, (bytes, bytearray)):
         return list(value)
     if isinstance(value, memoryview):
@@ -185,6 +189,8 @@ def build_frozen_node_routing_json(
 
 class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+    # Default is 5: a Node `Promise.all` burst would then fail to connect instead of queueing for a PG connection.
+    request_queue_size = 512
     daemon_threads = False
     block_on_close = True
 
@@ -769,6 +775,8 @@ def node_pg_proxy_session(
 
     assert ctx is not None
     learning_is_pg = "learning" in ctx.domains and ctx.get_engine("learning") == "pg"
+    # Before the listener starts: an incomplete routing context must not leave a server behind.
+    routing_json = build_frozen_node_routing_json(ctx)
     server = LocalPgD1ProxyServer(
         routing_ctx=ctx,
         env=base_env,
@@ -779,7 +787,6 @@ def node_pg_proxy_session(
         drain_timeout=drain_timeout,
     )
     server.start()
-    routing_json = build_frozen_node_routing_json(ctx)
     pg_domains = sorted(d for d in VALID_DOMAINS if d in ctx.domains and ctx.get_engine(d) == "pg")
     logger.info(
         "[NodePgProxy] started bind=127.0.0.1 port=%d pg_domains=%s learning_is_pg=%s max_pool=%d",

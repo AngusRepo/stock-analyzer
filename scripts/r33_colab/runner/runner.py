@@ -183,6 +183,10 @@ _REAL_ABUSE_403_OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bINELIGIBLE_RUNTIME_SPEC\b", re.IGNORECASE),
     re.compile(r"""["']?outcome["']?\s*[:=]\s*5\b""", re.IGNORECASE),
     re.compile(r"\bABUSIVE\b", re.IGNORECASE),
+    re.compile(r"\bsuspended\b|_SUSPENDED\b", re.IGNORECASE),
+    re.compile(r"\baccount\b.{0,40}\b(?:blocked|disabled|banned|restricted)\b", re.IGNORECASE | re.DOTALL),
+    re.compile(r"\b(?:temporarily|permanently)\s+(?:blocked|banned)\b", re.IGNORECASE),
+    re.compile(r"terms\s+of\s+service", re.IGNORECASE),
 )
 
 
@@ -4396,10 +4400,16 @@ class R33ColabRunner:
         backoff_sched = tuple(self.config.stop_retry_backoff_s or (1.0, 2.0, 4.0))
         pub = _load_public_api_module()
         wd = _load_watchdog_module()
-        self._repair_public_api_cli_settings_if_needed(
-            phase="public_api_boot",
-            session_name=session_name,
-        )
+        # Best-effort only: a settings.json lock/permission/disk error must NEVER prevent the DELETE below.
+        try:
+            self._repair_public_api_cli_settings_if_needed(
+                phase="public_api_teardown",
+                session_name=session_name,
+            )
+        except Exception as repair_exc:
+            self._log(
+                f"public_api_cli_settings_repair_skipped:phase=public_api_teardown:{type(repair_exc).__name__}"
+            )
         client = self._get_public_api_client()
         own_name = str(session_name or "").strip()
         clean_rt_id = str(runtime_id or "").strip()
@@ -8152,7 +8162,9 @@ class R33ColabRunner:
             if not fail_on_sha_mismatch:
                 try:
                     self.transport.download_file(session_name, remote_src, local_dest)
-                except (TransportError, subprocess.TimeoutExpired) as exc:
+                except (TransportError, subprocess.TimeoutExpired, PublicApiTokenRefreshFailedError) as exc:
+                    if isinstance(exc, PublicApiTokenRefreshFailedError) and exc.endpoint_changed:
+                        raise
                     local_dest.unlink(missing_ok=True)
                     err_text = f"{type(exc).__name__}:{exc}"
                     self._log(f"outbox_download_transient_error:{rel}:{err_text}")
@@ -8176,7 +8188,9 @@ class R33ColabRunner:
                         self.transport.download_file(session_name, remote_src, local_dest)
                         last_dl_exc = None
                         break
-                    except (TransportError, subprocess.TimeoutExpired) as exc:
+                    except (TransportError, subprocess.TimeoutExpired, PublicApiTokenRefreshFailedError) as exc:
+                        if isinstance(exc, PublicApiTokenRefreshFailedError) and exc.endpoint_changed:
+                            raise
                         local_dest.unlink(missing_ok=True)
                         last_dl_exc = exc
                         err_text = f"{type(exc).__name__}:{exc}"
@@ -9121,6 +9135,7 @@ class R33ColabRunner:
 
         mid_run_abuse_signal: str | None = None
         mid_run_abuse_detail: str = ""
+        token_refresh_failing_alerted = False
         try:
             while True:
                 poll_count += 1
@@ -9312,6 +9327,35 @@ class R33ColabRunner:
                             force_refresh=False,
                             raise_on_transient=False,
                         )
+                    except PublicApiTokenRefreshFailedError as refresh_exc:
+                        # Endpoint drift still fails closed. Any other refresh failure is a Mac-side
+                        # network/API outage: the detached VM job keeps running and the next GET mints a
+                        # new token, so keep polling (bounded by CU cap, max runtime, and watchdog).
+                        if refresh_exc.endpoint_changed:
+                            raise
+                        consecutive_status_errors += 1
+                        self._log(
+                            f"poll_token_refresh_transient_error:streak={consecutive_status_errors}"
+                            f":expired={refresh_exc.token_expired}"
+                        )
+                        if not token_refresh_failing_alerted:
+                            token_refresh_failing_alerted = True
+                            self._emit_alert(
+                                code="public_api_token_refresh_failing",
+                                message=str(refresh_exc),
+                                session_name=session_name,
+                                details={
+                                    "poll": poll_count,
+                                    "token_expired": refresh_exc.token_expired,
+                                    "vm_kept_running": True,
+                                },
+                            )
+                        if consecutive_status_errors >= status_err_threshold:
+                            if _check_session_liveness_on_error_streak(error_source="token_refresh"):
+                                break
+                        _maybe_emit_idle_alert(self.monotonic_fn())
+                        self.sleep_fn(self.config.poll_interval_seconds)
+                        continue
                     except Exception as poll_pub_exc:
                         if not _is_public_api_runtime_gone_exc(poll_pub_exc):
                             raise
@@ -9397,6 +9441,7 @@ class R33ColabRunner:
 
                 # Status fetch succeeded -> VM confirmed alive at this instant.
                 last_alive_mono = self.monotonic_fn()
+                token_refresh_failing_alerted = False
 
                 # 3. Write Mac GCS heartbeat (C4 contract) after confirming VM liveness.
                 try:

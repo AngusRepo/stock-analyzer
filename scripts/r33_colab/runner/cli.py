@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable, Mapping, Sequence
 
+from .boot_ledger import BootLedgerError
 from .ledger import (
     MonthlyCuBudgetExceededError,
     SiblingRunsRootError,
@@ -22,7 +23,15 @@ from .ledger import (
     resolve_stage_cu_cap,
     to_taipei_year_month,
 )
-from .runner import AuthGrant, R33ColabRunner, RunnerConfig, RunnerError, StageItem, UnconfirmedVmError
+from .runner import (
+    AuthGrant,
+    R33ColabRunner,
+    RunnerConfig,
+    RunnerError,
+    StageItem,
+    UnconfirmedVmError,
+    settle_closed_session,
+)
 from .transport import (
     ColabTransport,
     SessionCreationInterruptedError,
@@ -56,7 +65,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runs-root", type=Path, required=True, help="Primary runs_root directory.")
     add_sibling_runs_root_argument(parser)
     parser.add_argument("--run-key", required=True, help="Target run_key.")
-    parser.add_argument("--stage", required=True, help="CU budget stage name (e.g. shadow_b, monthly_oof).")
+    parser.add_argument("--stage", default=None, help="CU budget stage name (e.g. shadow_b, monthly_oof).")
     parser.add_argument(
         "--stage-cu-cap-override",
         type=float,
@@ -118,6 +127,70 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional max retry attempts for verified `colab stop` (default: 3).",
     )
+    parser.add_argument(
+        "--boot-backend",
+        choices=("cli", "public_api"),
+        default="cli",
+        help="VM boot backend: 'cli' (default legacy colab new) or 'public_api' (official Colab Public API, Card #702).",
+    )
+    parser.add_argument(
+        "--public-api-max-runtime-s",
+        type=int,
+        default=None,
+        help="Hard max runtime in seconds for public_api mode (default & hard cap: 10800 = 3h).",
+    )
+    parser.add_argument(
+        "--public-api-session-cu-cap",
+        type=float,
+        default=None,
+        help="Single-session CU cap for public_api mode (default & hard cap: 15.0 CU).",
+    )
+    parser.add_argument(
+        "--public-api-sessions-store-path",
+        type=Path,
+        default=None,
+        help="Optional override path for google-colab-cli sessions.json (default: ~/.config/colab-cli/sessions.json).",
+    )
+    parser.add_argument(
+        "--public-api-base",
+        default=None,
+        help="Optional override base URL for Colab Public API (default: https://colaboratory.googleapis.com).",
+    )
+    parser.add_argument(
+        "--boot-attempts-ledger",
+        type=Path,
+        default=None,
+        help="Shared JSONL ledger path for Wei 12/26 AQ boot throttling & abuse-block rules.",
+    )
+    parser.add_argument(
+        "--boot-card-id",
+        default=None,
+        help="Card ID recorded in shared boot_attempts.jsonl (e.g. '702', '943').",
+    )
+    parser.add_argument(
+        "--settle-closed-session",
+        action="store_true",
+        help=(
+            "Formally settle an unclosed session_state.json entry using verified stop evidence "
+            "(requires --stopped-at <ISO_TZ> and --evidence <PATH>; verifies remote 0 VMs first)."
+        ),
+    )
+    parser.add_argument(
+        "--stopped-at",
+        default=None,
+        help="Actual VM stop timestamp in ISO-8601 format WITH timezone (for --settle-closed-session).",
+    )
+    parser.add_argument(
+        "--evidence",
+        type=Path,
+        default=None,
+        help=(
+            "Path to strict JSON-only stop evidence file for --settle-closed-session "
+            "(JSON object requiring session_name, stopped_at matching --stopped-at, explicit stop confirmation "
+            "such as stopped=true/active_assignments=0, and usage_delta_cu or balance_before_cu+balance_after_cu; "
+            "free-text/Markdown files are rejected)."
+        ),
+    )
     return parser
 
 
@@ -126,6 +199,7 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
     missing = [
         flag
         for flag, attr in (
+            ("--stage", "stage"),
             ("--cohort-id", "cohort_id"),
             ("--producer-source-sha", "producer_source_sha"),
             ("--request-sha256", "request_sha256"),
@@ -146,6 +220,20 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         extra_cfg["create_uncertain_settle_interval_s"] = float(args.create_settle_interval_s)
     if getattr(args, "stop_max_attempts", None) is not None:
         extra_cfg["stop_max_attempts"] = int(args.stop_max_attempts)
+    if getattr(args, "boot_backend", None) is not None:
+        extra_cfg["boot_backend"] = str(args.boot_backend)
+    if getattr(args, "public_api_max_runtime_s", None) is not None:
+        extra_cfg["public_api_max_runtime_s"] = int(args.public_api_max_runtime_s)
+    if getattr(args, "public_api_session_cu_cap", None) is not None:
+        extra_cfg["public_api_session_cu_cap"] = float(args.public_api_session_cu_cap)
+    if getattr(args, "public_api_sessions_store_path", None) is not None:
+        extra_cfg["public_api_sessions_store_path"] = Path(args.public_api_sessions_store_path)
+    if getattr(args, "public_api_base", None) is not None:
+        extra_cfg["public_api_base"] = str(args.public_api_base)
+    if getattr(args, "boot_attempts_ledger", None) is not None:
+        extra_cfg["boot_attempts_ledger"] = Path(args.boot_attempts_ledger)
+    if getattr(args, "boot_card_id", None) is not None:
+        extra_cfg["boot_card_id"] = str(args.boot_card_id)
 
     return RunnerConfig(
         run_key=str(args.run_key),
@@ -232,7 +320,56 @@ def main(
         (str(args.gcs_bucket_name),) if getattr(args, "gcs_bucket_name", None) else ()
     )
 
+    if getattr(args, "settle_closed_session", False):
+        try:
+            if not getattr(args, "stopped_at", None) or not getattr(args, "evidence", None):
+                raise ValueError("settle_closed_session_requires_stopped_at_and_evidence")
+            transport = ColabTransport(
+                colab_bin=str(args.colab_bin),
+                extra_secrets_to_redact=extra_secrets,
+                use_public_api=(getattr(args, "boot_backend", "cli") == "public_api"),
+            )
+            summary = settle_closed_session(
+                runs_root=args.runs_root,
+                run_key=str(args.run_key),
+                stopped_at=str(args.stopped_at),
+                evidence_path=Path(args.evidence),
+                transport=transport,
+                now_fn=clock_now,
+                sibling_runs_roots=siblings,
+                extra_secrets=extra_secrets,
+                boot_attempts_ledger=getattr(args, "boot_attempts_ledger", None),
+                boot_card_id=str(getattr(args, "boot_card_id", None) or ""),
+            )
+        except (
+            BootLedgerError,
+            MonthlyCuBudgetExceededError,
+            SiblingRunsRootError,
+            RunnerError,
+            TransportError,
+            ValueError,
+            OSError,
+        ) as exc:
+            err_doc = {
+                "ok": False,
+                "error_type": type(exc).__name__,
+                "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+            }
+            print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
+            return 1
+        print(json.dumps(summary, sort_keys=True))
+        return 0
+
     if args.check_budget_only:
+        if not args.stage:
+            print(
+                json.dumps(
+                    {"ok": False, "error_type": "ValueError", "error": "runner_cli_missing_required_args:--stage"},
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            return 1
         year_month = str(args.year_month or "").strip() or to_taipei_year_month(clock_now())
         try:
             stage_cap = resolve_stage_cu_cap(args.stage, override_cap=args.stage_cu_cap_override)
@@ -282,6 +419,7 @@ def main(
         transport = ColabTransport(
             colab_bin=str(args.colab_bin),
             extra_secrets_to_redact=extra_secrets,
+            use_public_api=(config.boot_backend == "public_api"),
         )
         runner = R33ColabRunner(config=config, transport=transport, now_fn=clock_now)
         result = runner.run(
@@ -313,6 +451,7 @@ def main(
         print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
         return 1
     except (
+        BootLedgerError,
         MonthlyCuBudgetExceededError,
         SiblingRunsRootError,
         RunnerError,

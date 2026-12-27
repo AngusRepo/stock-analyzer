@@ -446,7 +446,8 @@ class TestCard921Item2UnsettledSiblingSessionClosed:
             rewritten.append(json.dumps(ev))
         ledger_path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
 
-        # Next run with `--sibling-runs-root` MUST boot cleanly and include sibling's 30 CU!
+        # Next run with `--sibling-runs-root` MUST boot cleanly and include sibling's 30 CU (after 30-min cooldown)!
+        clock.advance(1800.0)
         next_base, next_items = _make_config_and_inputs(
             tmp_path / "next_f1a",
             repo=repo,
@@ -551,7 +552,8 @@ class TestCard921Item2UnsettledSiblingSessionClosed:
         assert rec_res.status == "session_lost"
 
         # Step 3: Even though `cu_ledger.jsonl` STILL has the old failed `session_closed` as last entry,
-        # `session_state.json` is now settled -> next run with `--sibling-runs-root` MUST boot!
+        # `session_state.json` is now settled -> next run with `--sibling-runs-root` MUST boot (after 30-min cooldown)!
+        clock.advance(1800.0)
         t_next = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": ["w1"], "outbox_files": []}],
             usage_seq=[
@@ -636,7 +638,8 @@ class TestCard921Item2UnsettledSiblingSessionClosed:
         st_doc["unconfirmed_vm"] = None
         st_path.write_text(json.dumps(st_doc), encoding="utf-8")
 
-        # Next run MUST boot cleanly even though `cu_ledger.jsonl` still ends with `verification_status="unconfirmed"`!
+        # Next run MUST boot cleanly even though `cu_ledger.jsonl` still ends with `verification_status="unconfirmed"` (after 30-min cooldown)!
+        clock.advance(1800.0)
         t_next = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": ["w1"], "outbox_files": []}],
             usage_seq=[

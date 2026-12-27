@@ -33,6 +33,12 @@ import threading
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
+from .boot_ledger import (
+    COLAB_CLI_ASSIGN_RETRIES_ENV,
+    FORCED_COLAB_CLI_ASSIGN_RETRIES,
+    detect_boot_abuse_signal,
+)
+
 UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB raw (~44.7 MB base64, < 100 MB proxy cap)
 UPLOAD_KEEPALIVE_INTERVAL_S = 180.0  # Periodic kernel ping during multi-chunk upload to prevent >20m idle recycle
 UPLOAD_KEEPALIVE_TIMEOUT_S = 30.0
@@ -51,15 +57,77 @@ _KEY_VALUE_SECRET_RE = re.compile(
     r"("
     r"colab-runtime-proxy-token="
     r"|X-Colab-Runtime-Proxy-Token[\s:'\"]+"
+    r"|X-Goog-User-Project[\s:'\"]+"
+    r"|X-Goog-Colab-Token[\s:'\"]+"
     r"|Bearer\s+"
     r"|Authorization[\s:'\"]+(?:Bearer\s+|Basic\s+|Token\s+)?"
     r"|(?:totp_secret|totp_code|totp|keychain_secret|keychain_password|api_key|api_token"
-    r"|auth_token|access_token|refresh_token|internal_token|service_token|callback_token"
+    r"|auth_token|access_token|refresh_token|id_token|internal_token|service_token|callback_token"
+    r"|runtime_proxy_token|proxy_token|quota_project_id|quota_project|project_number|project_id"
     r"|client_secret|private_key_id|password|passwd|secret_key|cf_api_token|finlab_api_key)"
     r"[\s:= '\"]+"
     r")"
     r"[^\s&\"',;}\]]+",
 )
+_EMAIL_ACCOUNT_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_COLAB_PROXY_URL_RE = re.compile(
+    r"https?://[^\s'\"<>)\]}]*(?:googleusercontent\.com|colab\.research\.google\.com/tun|"
+    r"runtime[-.]?proxy|proxy\.colab)[^\s'\"<>)\]}]*(?<![:;,.])"
+)
+# Real `google-colab-cli 0.8.1` 403/Forbidden output patterns matched on RAW output BEFORE URL redaction
+# (e.g. `Failed to issue request GET https://.../tun/m/ccu-info: Forbidden (...)` or wrapped `ColabRequestError`).
+_RAW_CLI_BOX_DRAWING_RE = re.compile(r"[│─╭╮╰╯┌┐└┘├┤┬┴┼┃━╔╗╚╝║═]")
+_RAW_CLI_WHITESPACE_RE = re.compile(r"\s+")
+_RAW_CLI_ABUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "colab_cli_forbidden",
+        re.compile(
+            r"(?:ColabRequestError\s*:.*?\bForbidden\b|"
+            r"Failed\s+to\s+issue\s+request\s+(?:GET|POST|PUT|DELETE|PATCH)\s+\S+.*?\bForbidden\b)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    ("suspected_abusive_activity", re.compile(r"suspected\s+abusive\s+activity", re.IGNORECASE)),
+    ("INELIGIBLE_RUNTIME_SPEC", re.compile(r"INELIGIBLE_RUNTIME_SPEC", re.IGNORECASE)),
+    ("outcome_5", re.compile(r"""(?:['"]outcome['"]|\boutcome)\s*[:=]\s*5\b""", re.IGNORECASE)),
+    ("http_403", re.compile(r"(?:\bhttp\s*403\b|\bstatus(?:_code)?\s*[:=]\s*403\b|\b403\s+forbidden\b)", re.IGNORECASE)),
+)
+
+
+def detect_raw_cli_abuse_signal(raw_text: Any) -> str | None:
+    """Detect 403 / Forbidden / outcome:5 / abuse signals on RAW CLI output BEFORE URL redaction (CR r4.1 F2)."""
+    if raw_text is None:
+        return None
+    text = str(raw_text)
+    if not text.strip():
+        return None
+    sig = detect_boot_abuse_signal(text)
+    if sig is not None:
+        return sig
+    cleaned = _RAW_CLI_BOX_DRAWING_RE.sub(" ", text)
+    collapsed = _RAW_CLI_WHITESPACE_RE.sub(" ", cleaned)
+    for label, pattern in _RAW_CLI_ABUSE_PATTERNS:
+        if pattern.search(text) or pattern.search(collapsed):
+            return label
+    return None
+
+
+def extract_abuse_signal(exc: BaseException | None) -> str | None:
+    """Extract pre-redaction `abuse_signal` from `TransportError` / exception chain, falling back to raw text."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        attached = getattr(cur, "abuse_signal", None)
+        if isinstance(attached, str) and attached.strip():
+            return attached.strip()
+        if getattr(cur, "status_code", None) == 403:
+            return "http_403"
+        sig = detect_raw_cli_abuse_signal(str(cur))
+        if sig is not None:
+            return sig
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return None
 _AUTH_COMMAND_TOTP_RE = re.compile(
     r"(?i)\b(go|resume)(\s+[A-Za-z0-9._:-]+\s+)(\d{6,8})\b"
 )
@@ -142,7 +210,11 @@ _UNNAMED_ENDPOINT_RE = re.compile(r"^m-s-[A-Za-z0-9_-]+$")
 
 
 class TransportError(RuntimeError):
-    """Base redacted transport failure."""
+    """Base redacted transport failure (carries pre-redaction `abuse_signal` when detected)."""
+
+    def __init__(self, message: str, *, abuse_signal: str | None = None) -> None:
+        super().__init__(message)
+        self.abuse_signal: str | None = abuse_signal
 
 
 class L4UnavailableError(TransportError):
@@ -168,8 +240,9 @@ class SessionCreationInterruptedError(TransportError):
         colab_new_timed_out: bool = False,
         own_targets_stopped: Sequence[str] = (),
         stop_error: str | None = None,
+        abuse_signal: str | None = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(message, abuse_signal=abuse_signal)
         self.session_name = session_name
         self.endpoint = endpoint
         self.signal_detail = signal_detail
@@ -197,6 +270,8 @@ def _redact_secrets(text: Any, *, extra_secrets: Iterable[str] = ()) -> str:
     out = _GITHUB_TOKEN_RE.sub(REDACTED_TOKEN, out)
     out = _GCP_OAUTH_RE.sub(REDACTED_TOKEN, out)
     out = _KEYCHAIN_ACCOUNT_RE.sub(rf"\1{REDACTED_TOKEN}", out)
+    out = _EMAIL_ACCOUNT_RE.sub(REDACTED_TOKEN, out)
+    out = _COLAB_PROXY_URL_RE.sub(REDACTED_TOKEN, out)
     out = _GS_URI_RE.sub(f"gs://{REDACTED_BUCKET_TOKEN}", out)
     out = _GCS_API_BUCKET_RE.sub(rf"\1{REDACTED_BUCKET_TOKEN}", out)
     for secret in extra_secrets:
@@ -405,7 +480,10 @@ def parse_colab_usage_output(stdout: str) -> ColabUsageSnapshot:
             usage_rate_hourly=usage_rate,
             active_assignments=active_assignments,
         )
-    raise TransportError(f"colab_usage_unparseable:{redacted[-300:]}")
+    raise TransportError(
+        f"colab_usage_unparseable:{redacted[-300:]}",
+        abuse_signal=detect_raw_cli_abuse_signal(stdout),
+    )
 
 
 _COLAB_SESSION_HARDWARE_RE = re.compile(r"(?i)\|\s*Hardware\s*:\s*([^|\r\n]+)")
@@ -780,8 +858,16 @@ class ColabTransport:
     fold_idle_timeout_s: float = float(FOLD_EXEC_IDLE_TIMEOUT_S)
     extra_secrets_to_redact: tuple[str, ...] = ()
     monotonic_fn: Callable[[], float] = time.monotonic
+    use_public_api: bool = False
+    assign_retries: int = 0
+    before_cli_hook: Callable[[str], None] | None = None
+    on_session_not_found_hook: Callable[[str, str], bool] | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.assign_retries, bool) or int(self.assign_retries) != 0:
+            raise ValueError(
+                f"invalid_assign_retries:{self.assign_retries!r}:wei_1226_aq_requires_0"
+            )
         if self.upload_chunk_bytes <= 0:
             raise ValueError(f"invalid_upload_chunk_bytes:{self.upload_chunk_bytes}")
         if self.upload_keepalive_interval_s is not None:
@@ -804,6 +890,25 @@ class ColabTransport:
     def redact(self, text: Any) -> str:
         return _redact_secrets(text, extra_secrets=self.extra_secrets_to_redact)
 
+    def _public_api_prefix(self) -> list[str]:
+        """Return global `--public-api` flag BEFORE subcommand when Public API mode is active.
+
+        Matches `google-colab-cli 0.8.1` (`colab_cli/cli.py:58-95`), where `--public-api` is a
+        Typer root callback option that MUST precede the subcommand (`exec`, `upload`, `download`,
+        `ls`, `sessions`). Returns `[]` in legacy `cli` mode so commands are byte-for-byte unchanged.
+        """
+        return ["--public-api"] if self.use_public_api else []
+
+    def _run_before_cli_hook(self, op: str) -> None:
+        if self.before_cli_hook is not None:
+            self.before_cli_hook(op)
+
+    def _build_cli_env(self) -> dict[str, str]:
+        """Force `COLAB_CLI_ASSIGN_RETRIES=0` on every `colab` CLI subprocess call (Wei 12/26 AQ)."""
+        env = dict(os.environ)
+        env[COLAB_CLI_ASSIGN_RETRIES_ENV] = FORCED_COLAB_CLI_ASSIGN_RETRIES
+        return env
+
     def _cli(
         self,
         cli_args: list[str],
@@ -811,7 +916,13 @@ class ColabTransport:
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [self.colab_bin, *cli_args]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=self._build_cli_env(),
+        )
 
     def _cli_ok(
         self,
@@ -819,12 +930,33 @@ class ColabTransport:
         cli_args: list[str],
         *,
         timeout: float | None = None,
+        session_name: str | None = None,
     ) -> str:
         eff_timeout = self.cli_timeout_s if timeout is None else timeout
+        if op in ("sessions", "upload", "download", "ls", "exec"):
+            self._run_before_cli_hook(op)
         proc = self._cli(cli_args, timeout=eff_timeout)
         if proc.returncode != 0:
+            raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            # CR r4.1 F2: Detect 403/abuse on RAW output BEFORE URL redaction so redacted URLs never hide 403!
+            abuse_sig = detect_raw_cli_abuse_signal(raw_err)
+            if (
+                session_name
+                and abuse_sig is None
+                and self.on_session_not_found_hook is not None
+                and _is_session_not_found_detail(raw_err)
+            ):
+                if self.on_session_not_found_hook(op, session_name):
+                    proc = self._cli(cli_args, timeout=eff_timeout)
+                    if proc.returncode == 0:
+                        return proc.stdout
+                    raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+                    abuse_sig = detect_raw_cli_abuse_signal(raw_err)
             detail = self.redact(proc.stderr or proc.stdout or "")[-1000:]
-            raise TransportError(f"colab_{op}_failed:{proc.returncode}:{detail}")
+            raise TransportError(
+                f"colab_{op}_failed:{proc.returncode}:{detail}",
+                abuse_signal=abuse_sig,
+            )
         return proc.stdout
 
     def _run_colab_new_isolated(
@@ -854,6 +986,7 @@ class ColabTransport:
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
+            "env": self._build_cli_env(),
         }
         if os.name != "nt":
             popen_kwargs["start_new_session"] = True
@@ -1034,6 +1167,7 @@ class ColabTransport:
                             colab_new_timed_out=(was_timeout or backend_timed_out),
                             own_targets_stopped=stopped,
                             stop_error=stop_err,
+                            abuse_signal=detect_raw_cli_abuse_signal(raw_intr_out),
                         ) from interrupt_exc
                 if was_timeout or proc_res is None:
                     detail = self.redact(
@@ -1074,7 +1208,16 @@ class ColabTransport:
 
         if proc.returncode != 0:
             raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            # CR r4.1 F2: Detect 403/abuse on RAW output BEFORE URL redaction!
+            abuse_sig = detect_raw_cli_abuse_signal(raw_err)
             detail = self.redact(raw_err)[-1000:]
+            # Wei 12/26 AQ Rule 5: 403 / outcome: 5 / abuse / INELIGIBLE_RUNTIME_SPEC must NEVER be
+            # misclassified as retryable L4 capacity unavailability!
+            if abuse_sig is not None:
+                raise TransportError(
+                    f"colab_new_failed:{proc.returncode}:{detail}",
+                    abuse_signal=abuse_sig,
+                )
             if re.search(r"(?i)allocation\s+request\s+for\s+\S+\s+timed\s+out", raw_err):
                 raise SessionCreationTimeoutError(f"colab_new_backend_timeout:{detail}")
             if _is_l4_unavailable_detail(raw_err):
@@ -1112,16 +1255,23 @@ class ColabTransport:
                 raise SessionCleanupError(self.redact(f"colab_stop_failed:{session_name}:{exc}")) from exc
             if proc.returncode != 0:
                 raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
-                if ignore_not_found and _is_session_not_found_detail(raw_err):
+                # CR r4.1 F2: Detect 403/abuse on RAW output BEFORE URL redaction!
+                abuse_sig = detect_raw_cli_abuse_signal(raw_err)
+                if ignore_not_found and abuse_sig is None and _is_session_not_found_detail(raw_err):
                     return
                 detail = self.redact(raw_err)[-1000:]
                 raise SessionCleanupError(
-                    self.redact(f"colab_stop_failed:{session_name}:rc={proc.returncode}:{detail}")
+                    self.redact(f"colab_stop_failed:{session_name}:rc={proc.returncode}:{detail}"),
+                    abuse_signal=abuse_sig,
                 )
 
     def list_sessions(self) -> list[str]:
-        """List active Colab sessions via `colab sessions`."""
-        stdout = self._cli_ok("sessions", ["sessions"], timeout=min(60.0, self.cli_timeout_s))
+        """List active Colab sessions via `colab [--public-api] sessions`."""
+        stdout = self._cli_ok(
+            "sessions",
+            [*self._public_api_prefix(), "sessions"],
+            timeout=min(60.0, self.cli_timeout_s),
+        )
         entries = parse_colab_sessions_entries(stdout)
         self._last_parsed_session_entries: list[ColabSessionEntry] | None = entries
         self._last_parsed_session_names: list[str] | None = [e.identifier for e in entries]
@@ -1193,7 +1343,11 @@ class ColabTransport:
         return parse_colab_usage_output(stdout)
 
     def upload_file(self, session_name: str, local_path: Path, remote_path: str) -> None:
-        self._cli_ok("upload", ["upload", "-s", session_name, str(local_path), remote_path])
+        self._cli_ok(
+            "upload",
+            [*self._public_api_prefix(), "upload", "-s", session_name, str(local_path), remote_path],
+            session_name=session_name,
+        )
 
     def _send_upload_keepalive(self, session_name: str, ping_script: Path) -> bool:
         """Best-effort Jupyter kernel ping during long chunked uploads to prevent idle disconnects."""
@@ -1264,7 +1418,11 @@ class ColabTransport:
         return remote_parts
 
     def list_remote(self, session_name: str, remote_dir: str) -> list[str]:
-        stdout = self._cli_ok("ls", ["ls", "-s", session_name, remote_dir])
+        stdout = self._cli_ok(
+            "ls",
+            [*self._public_api_prefix(), "ls", "-s", session_name, remote_dir],
+            session_name=session_name,
+        )
         return _parse_ls_files(stdout)
 
     def download_file(self, session_name: str, remote_path: str, local_path: Path) -> Path:
@@ -1273,7 +1431,11 @@ class ColabTransport:
         local_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = local_path.parent / f".{local_path.name}.downloading.{os.getpid()}.{time.time_ns()}"
         try:
-            self._cli_ok("download", ["download", "-s", session_name, remote_path, str(tmp_path)])
+            self._cli_ok(
+                "download",
+                [*self._public_api_prefix(), "download", "-s", session_name, remote_path, str(tmp_path)],
+                session_name=session_name,
+            )
             if not tmp_path.is_file():
                 raise TransportError(f"colab_download_missing_local:{local_path.name}")
             tmp_path.replace(local_path)
@@ -1293,30 +1455,56 @@ class ColabTransport:
 
         Ported from `colab-mining/repo/orchestrator/session.py:ColabRunner._exec_script`.
         """
-        cmd = [self.colab_bin, "exec", "-s", session_name, "--timeout", "0", "-f", str(script_path)]
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-            return proc.returncode, False, self.redact(stdout or ""), self.redact(stderr or "")
-        except subprocess.TimeoutExpired:
+        self._run_before_cli_hook("exec")
+        cmd = [
+            self.colab_bin,
+            *self._public_api_prefix(),
+            "exec",
+            "-s",
+            session_name,
+            "--timeout",
+            "0",
+            "-f",
+            str(script_path),
+        ]
+
+        def _run_once() -> tuple[int | None, bool, str, str]:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+                env=self._build_cli_env(),
+            )
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                proc.kill()
-            try:
-                stdout, stderr = proc.communicate(timeout=5)
+                stdout, stderr = proc.communicate(timeout=timeout)
+                return proc.returncode, False, self.redact(stdout or ""), self.redact(stderr or "")
             except subprocess.TimeoutExpired:
-                proc.kill()
-                stdout, stderr = "", ""
-            return None, True, self.redact(stdout or ""), self.redact(stderr or "")
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    proc.kill()
+                try:
+                    stdout, stderr = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    stdout, stderr = "", ""
+                return None, True, self.redact(stdout or ""), self.redact(stderr or "")
+
+        rc, timed_out, out, err = _run_once()
+        if (
+            not timed_out
+            and rc is not None
+            and rc != 0
+            and self.on_session_not_found_hook is not None
+            and _is_session_not_found_detail(f"{err}\n{out}")
+        ):
+            if self.on_session_not_found_hook("exec", session_name):
+                return _run_once()
+        return rc, timed_out, out, err
 
     def exec_with_heartbeat_watchdog(
         self,
@@ -1336,10 +1524,12 @@ class ColabTransport:
         - Enforces `idle_timeout_s` (default 180s) max gap between subsequent stdout lines.
         - Passes `--timeout <idle_timeout_s>` to `colab exec` as second line of defense.
         """
+        self._run_before_cli_hook("exec")
         eff_start = self.fold_start_deadline_s if start_deadline_s is None else float(start_deadline_s)
         eff_idle = self.fold_idle_timeout_s if idle_timeout_s is None else float(idle_timeout_s)
         cmd = [
             self.colab_bin,
+            *self._public_api_prefix(),
             "exec",
             "-s",
             session_name,
@@ -1356,6 +1546,7 @@ class ColabTransport:
             text=True,
             bufsize=1,
             start_new_session=True,
+            env=self._build_cli_env(),
         )
         out_q: queue.Queue[tuple[str, str | None]] = queue.Queue()
         out_lines: list[str] = []

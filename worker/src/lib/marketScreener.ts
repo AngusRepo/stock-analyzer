@@ -1706,7 +1706,7 @@ export function buildStockData(
       entry.brokerFlow = (entry.brokerFlow ?? 0) + net
     }
     if (chipName.includes('margin_balance')) {
-      entry.marginBalance = c.margin_balance ?? net
+      entry.marginBalance = c.margin_balance ?? entry.marginBalance ?? null
       entry.shortBalance = c.short_balance ?? entry.shortBalance ?? null
       entry.marginPrevBalance = c.margin_prev_balance ?? entry.marginPrevBalance ?? null
       entry.marginLimit = c.margin_limit ?? entry.marginLimit ?? null

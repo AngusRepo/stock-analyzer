@@ -686,7 +686,8 @@ class TestCodeTarShimTarAndPinnedVenvF2:
             r1.run(auth_grant=_make_grant(cfg, "g-rcpt-1"), stage_items=stage_items, session_name="sv-rcpt-1")
         assert [s for s, _ in t_mismatch.stop_calls] == ["sv-rcpt-1"]
 
-        # Case 2: VM receipt missing -> fail closed + stop VM.
+        # Case 2: VM receipt missing -> fail closed + stop VM (after 30-min global cooldown).
+        clock.advance(1800.0)
         t_missing = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": ["done"], "outbox_files": []}],
             execution_receipt=TransportError("remote_file_missing:execution_receipt.json"),
@@ -1017,7 +1018,8 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         with pytest.raises(AuthGrantMismatchError):
             runner2.run(auth_grant=bad_grant, stage_items=stage_items, session_name="sv-r33-2")
 
-        # 5. Brand-new AuthGrant succeeds cleanly.
+        # 5. Brand-new AuthGrant succeeds cleanly (after 30-min global cooldown).
+        clock.advance(1800.0)
         res = runner2.run(auth_grant=_make_grant(cfg, "grant-fresh-2"), stage_items=stage_items, session_name="sv-r33-2")
         assert res.status == "completed"
         assert len(transport_ok.new_calls) == 1
@@ -1025,8 +1027,11 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
     def test_d9_d5_l4_unavailable_retries_12_times_over_6h_when_readback_clean_and_never_uses_a100(
         self, tmp_path: Path
     ) -> None:
+        from scripts.r33_colab.runner.boot_ledger import BootDailyCapExceededError
+
         repo, sha = _make_mini_git_repo(tmp_path)
         cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha)
+        # 1. Within a single Taipei day (16:00 TW), Wei 12/26 AQ daily cap stops at 8 attempts (attempt 9 blocked)!
         clock = FakeClock()
         grant = _make_grant(cfg, "grant-d9-wait")
         transport = FakeColabTransport(
@@ -1039,16 +1044,48 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         runner = R33ColabRunner(
             cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
         )
-        res = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-l4")
+        with pytest.raises(BootDailyCapExceededError, match="attempts_today=8"):
+            runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-l4")
+        assert len(transport.new_calls) == 8  # Capped at 8 attempts/Taipei-day (Wei 12/26 AQ)!
+        assert all(c["gpu_type"] == "L4" for c in transport.new_calls)
+        assert all(s == 1800.0 for s in clock.sleeps)
+        assert grant.consumed is False
+
+        # 2. Crossing Taipei midnight (20:30 TW -> 02:30 TW next day): 7 attempts day 1 + 6 attempts day 2 = 13 -> `l4_unavailable_6h`!
+        cfg2, stage_items2 = _make_config_and_inputs(
+            tmp_path,
+            repo=repo,
+            producer_sha=sha,
+            run_key="r33-d9-cross-midnight",
+        )
+        midnight_ledger = tmp_path / "_test_boot_attempts_midnight.jsonl"
+        midnight_ledger.write_text("", encoding="utf-8")
+        cfg2 = RunnerConfig(
+            **{**cfg2.__dict__, "boot_attempts_ledger": midnight_ledger}
+        )
+        # 2027-01-15T12:30:00Z == 2027-01-15 20:30 Asia/Taipei
+        clock2 = FakeClock(start_epoch=datetime(2027, 1, 15, 12, 30, tzinfo=timezone.utc).timestamp())
+        grant2 = _make_grant(cfg2, "grant-d9-wait-2")
+        transport2 = FakeColabTransport(
+            create_session_seq=[L4UnavailableError("Allocation refused (precondition failed)")],
+            usage_seq=[ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=0)],
+            default_shim_sha256=cfg2.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock2,
+        )
+        runner2 = R33ColabRunner(
+            cfg2, transport2, sleep_fn=clock2.sleep, monotonic_fn=clock2.monotonic, now_fn=clock2.now_utc
+        )
+        res = runner2.run(auth_grant=grant2, stage_items=stage_items2, session_name="sv-r33-l4-2")
         assert res.status == "l4_unavailable_6h"
         assert res.session_name is None
-        assert len(transport.new_calls) == 13  # 1 initial + 12 retries (30m × 12 = 6h)
-        assert all(c["gpu_type"] == "L4" for c in transport.new_calls)
-        assert sum(clock.sleeps) == pytest.approx(6 * 3600.0, abs=1e-6)
-        assert all(s == 1800.0 for s in clock.sleeps)
-        assert len(clock.sleeps) == 12
+        assert len(transport2.new_calls) == 13  # 7 on day 1 + 6 on day 2 (<= 8/day each!)
+        assert all(c["gpu_type"] == "L4" for c in transport2.new_calls)
+        assert sum(clock2.sleeps) == pytest.approx(6 * 3600.0, abs=1e-6)
+        assert all(s == 1800.0 for s in clock2.sleeps)
+        assert len(clock2.sleeps) == 12
         # Wei D9×D5: clean readback (0 sessions, 0 CU charged) does NOT consume grant.
-        assert grant.consumed is False
+        assert grant2.consumed is False
         assert any(a.code == "l4_unavailable_6h" for a in res.alerts)
 
     def test_d9_d5_l4_becomes_available_after_60m_and_consumes_grant_once(self, tmp_path: Path) -> None:
@@ -1101,6 +1138,7 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
         assert any(a.code == "d9_l4_retry_blocked_session_present" for a in r1.alerts)
 
         # Case 2: `colab new` failed with L4UnavailableError, sessions==0, BUT CU balance dropped -> STOP & notify!
+        clock.advance(1800.0)
         cfg2, stage_items2 = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-rb-2")
         g2 = _make_grant(cfg2, "g-rb-cu")
         t2 = FakeColabTransport(
@@ -1194,7 +1232,8 @@ class TestVmLostMidPollF3AndIdleAlert:
         hb_doc = json.loads(bucket.blob(external_heartbeat_gcs_path(cfg.cohort_id)).download_as_text())
         assert hb_doc["stage"] == "session_lost"
 
-        # Subsequent resume with fresh AuthGrant is NOT locked out by phantom CU!
+        # Subsequent resume with fresh AuthGrant is NOT locked out by phantom CU (after 30-min cooldown)!
+        clock.advance(1800.0)
         t_resume = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": ["done"], "outbox_files": []}],
             default_shim_sha256=cfg.shim_sha256,
@@ -1341,6 +1380,7 @@ class TestCuCapMonthlyBudgetAndCleanup:
         assert [s for s, _ in t1.stop_calls] == ["sv-probe-fail"]
         assert t1.sessions_checks >= 1
 
+        clock.advance(1800.0)
         t2 = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": [], "outbox_files": []}],
             leave_session_alive_after_stop=True,
@@ -1591,7 +1631,8 @@ class TestMacOffline30MinReconnectVersionFreezeAndS3Retry:
         assert res.status == "completed"
         assert (cfg.outbox_dir / "universal/ic_tracking.json").read_bytes() == final_bytes
 
-        # Terminal poll mismatch MUST still fail closed + stop VM!
+        # Terminal poll mismatch MUST still fail closed + stop VM (after 30-min global cooldown)!
+        clock.advance(1800.0)
         t_bad = FakeColabTransport(
             status_seq=[
                 {

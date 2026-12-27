@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 import json
 from types import SimpleNamespace
 import numpy as np
@@ -364,9 +365,12 @@ def test_bit_exact_weights_forbidden_buys_and_cash_weight_unchanged():
     assert plan_with['forbidden_buy_reasons'] == plan_without['forbidden_buy_reasons'] == {'A': 'liquidity', 'B': 'held_no_add'}
 
 
-def test_1221_replay_333_5_1_total_339_and_638_symbol_payload_size_under_20kb():
+def test_1221_replay_333_5_1_total_339_and_638_symbol_payload_size_under_20kb(monkeypatch):
     """SPEC acceptance #2 & #5: 12/21 replay distribution (333 risk overlay / 5 held_no_add / 1 risk_history_insufficient = 339)
     and 638-symbol payload increase <= 20 KB."""
+    # Reasons and payload size are under test, not solver speed: a slow CI runner needs more than the 30 s default.
+    from services import l4_distribution_runtime as runtime
+    monkeypatch.setattr(runtime, 'allocate', partial(runtime.allocate, time_limit=300.))
     _, base_policy, _ = fixture()
     n_total = 638
     syms = [f'{1000 + i:04d}' for i in range(n_total)]

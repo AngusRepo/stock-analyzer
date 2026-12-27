@@ -160,7 +160,13 @@ def _sealed_synthetic_prep(
     seq_manifest["manifest_checksum"] = _sequence_manifest_checksum(seq_manifest)
     seq_manifest_bytes = json.dumps(seq_manifest, sort_keys=True).encode("utf-8")
 
-    # Build prep batch & manifest.
+    # Build prep batch & manifest (including formal non-string object arrays `series_close` & `sequence_records`).
+    series_close_obj = np.empty(len(seq_records), dtype=object)
+    for idx, rec in enumerate(seq_records):
+        series_close_obj[idx] = list(rec["close"])
+    seq_records_obj = np.empty(len(seq_records), dtype=object)
+    for idx, rec in enumerate(seq_records):
+        seq_records_obj[idx] = dict(rec)
     prep_buf = io.BytesIO()
     np.savez(
         prep_buf,
@@ -173,6 +179,8 @@ def _sealed_synthetic_prep(
         markets=markets,
         label_known_dates=lkd,
         missingness_rates=np.zeros(len(FEATURES131), dtype=np.float64),
+        series_close=series_close_obj,
+        sequence_records=seq_records_obj,
     )
     prep_batch_bytes = prep_buf.getvalue()
     fn_bytes = json.dumps(list(FEATURES131)).encode("utf-8")

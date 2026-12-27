@@ -162,13 +162,17 @@ class TestF1ProcessLockFlock:
         assert grant_a.consumed is True
         assert [s for s, _ in t_a.stop_calls] == ["sv-live"]
 
-        # After A finishes and releases lock, B can now enter cleanly!
+        # After A finishes and releases lock, B can now enter cleanly (after 30-min global cooldown)!
+        clock_b2 = FakeClock(start_epoch=clock_a.epoch + 1800.0)
         t_b2 = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": ["w1"], "outbox_files": []}],
             default_shim_sha256=cfg.shim_sha256,
             default_producer_sha=sha,
+            clock=clock_b2,
         )
-        runner_b2 = R33ColabRunner(cfg, t_b2)
+        runner_b2 = R33ColabRunner(
+            cfg, t_b2, sleep_fn=clock_b2.sleep, monotonic_fn=clock_b2.monotonic, now_fn=clock_b2.now_utc
+        )
         res_b2 = runner_b2.run(auth_grant=grant_b, stage_items=stage_items, session_name="sv-after-a")
         assert res_b2.status == "completed"
         assert grant_b.consumed is True
@@ -887,7 +891,7 @@ class TestF3OutboxDownloadErrorResilience:
 
         # Case 2: Persistent terminal download failure exhausts all retries -> raises `DownloadIntegrityError` & stops VM!
         cfg_fail, items_fail = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-term-fail")
-        clock_fail = FakeClock()
+        clock_fail = FakeClock(start_epoch=clock_ok.epoch + 1800.0)
         t_fail = FlakyTerminalTransport(
             fail_times=10,
             status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": [{"path": rel_npz, "sha256": sha256_bytes(npz_bytes)}]}],
@@ -959,15 +963,19 @@ class TestS1S2S3AndM16Hardening:
             cfg, stage_items = _make_config_and_inputs(
                 tmp_path, repo=repo, producer_sha=sha, run_key=f"r33-s2-{idx}"
             )
+            clock_s2 = FakeClock(start_epoch=1_800_000_000.0 + idx * 1800.0)
             rel = f"walk_forward/oof_cohorts/{cfg.cohort_id}/w0/lightgbm.npz"
             t = FakeColabTransport(
                 status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": [{"path": rel, "sha256": bad_sha}]}],
                 remote_files={f"/content/r33_colab/outbox/{rel}": b"payload"},
                 default_shim_sha256=cfg.shim_sha256,
                 default_producer_sha=sha,
+                clock=clock_s2,
             )
             with pytest.raises(DownloadIntegrityError, match="outbox_missing_or_invalid_vm_sha256"):
-                R33ColabRunner(cfg, t).run(
+                R33ColabRunner(
+                    cfg, t, sleep_fn=clock_s2.sleep, monotonic_fn=clock_s2.monotonic, now_fn=clock_s2.now_utc
+                ).run(
                     auth_grant=_make_grant(cfg, f"g-s2-{idx}"), stage_items=stage_items, session_name=f"sv-s2-{idx}"
                 )
             assert [s for s, _ in t.stop_calls] == [f"sv-s2-{idx}"]

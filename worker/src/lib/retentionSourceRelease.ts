@@ -107,9 +107,13 @@ export async function releaseArchivedRows(db: D1Database, source: RetentionArchi
 //   2. `RETENTION_SOURCE_RELEASE_ADVISORY_LOCK_PG_SQL` (`retention_exact_delete:<domain>:<table>`,
 //      aligned byte-for-byte with PR #927 `retentionExactRows.ts` & PR #937 `retentionPredictionColdStats.ts`)
 //      (Idempotency check via `buildSelectSourceReleaseReceiptPg(domain)` runs before write steps.)
+//   2b. `buildRetentionSourceReleaseTableLockPg` (released-date-floor tables only): blocks every other writer of the
+//       table until commit. A writer's released-date trigger reads the floor before this transaction commits, so
+//       without it a waiting writer re-creates a key this transaction just archived and deleted.
 //   3. `buildRetentionSourceReleaseRowLockPg` (`ORDER BY "<key>" ASC FOR UPDATE`)
 //   4. `buildRetentionSourceReleaseVerifyPg` (column-by-column `IS NOT DISTINCT FROM` compare against archived payload)
-//   5. Cold aggregate stats rollup (e.g. `META_SHADOW_COLD_STATS_UPSERT_PG_SQL` for `meta_shadow_decisions`)
+//   5. Cold aggregate stats rollup (`META_SHADOW_COLD_STATS_UPSERT_PG_SQL` for `meta_shadow_decisions`; the caller
+//      supplies `pgColdStatsSql` for `predictions`). Datasets whose rollup is missing are refused, never deleted.
 //   6. `buildAtomicDeleteAndReleaseReceiptPg`: atomic DELETE + release receipt in ONE statement:
 //      `WITH expected ..., matched ..., del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...)
 //       SELECT $3, $4, $5, CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END RETURNING ...`
@@ -130,6 +134,7 @@ const PG_SOURCE_RELEASE_FORBIDDEN_PREDICATE_RE =
 export const RETENTION_SOURCE_RELEASE_TX_ORDER_PG = [
   'lock_timeout',
   'advisory_xact_lock',
+  'table_write_lock',
   'row_lock_for_update',
   'column_by_column_compare',
   'cold_aggregate_stats',
@@ -258,6 +263,8 @@ export interface PgRetentionSourceReleaseOptions {
   pgDateExpression?: string
   /** Optional PG-qualified eligibility predicate override. */
   pgEligibilitySql?: string
+  /** `predictions` only: PG rollup into `learning.prediction_cold_stats_v1` ($1 = row-key JSON array). */
+  pgColdStatsSql?: string
 }
 
 export interface PgRetentionSourceReleasePlan {
@@ -266,6 +273,7 @@ export interface PgRetentionSourceReleasePlan {
   advisoryLockSql: string
   advisoryLockParams: [string, string]
   selectReceiptSql: string
+  tableLockSql: string | null
   rowLockSql: string
   verifySql: string
   coldStatsSql: string | null
@@ -391,6 +399,13 @@ function validateAndCollectPgReleaseBatch(
 export function buildSelectSourceReleaseReceiptPg(domain: string): string {
   const releaseTable = sourceReleaseTable(domain)
   return `SELECT artifact_id, checksum, dataset_id, row_count, released_at FROM ${domain}.${releaseTable} WHERE artifact_id = $1`
+}
+
+// Step 2b: SHARE ROW EXCLUSIVE conflicts with every INSERT/UPDATE/DELETE but not with reads. It needs no
+// cooperation from writers that take another advisory lock, or none (theme_signals, stock_theme_features).
+export function buildRetentionSourceReleaseTableLockPg(domain: string, deleteTable: string): string {
+  sourceReleaseTable(domain)
+  return `LOCK TABLE ${domain}.${pgReleaseIdent(deleteTable)} IN SHARE ROW EXCLUSIVE MODE`
 }
 
 // Step 3: ascending `<key>` row-level `FOR UPDATE` lock (aligned byte-for-byte with PR #927 `buildExactRetentionDeleteRowLockPg`).
@@ -536,6 +551,15 @@ export function buildRetentionSourceReleasePlanPg(
   if (ctx.domain === 'learning' && source.datasetId === 'meta_shadow_decisions') {
     coldStatsSql = META_SHADOW_COLD_STATS_UPSERT_PG_SQL
     coldStatsRowidsJson = ctx.rowidsJson
+  } else if (ctx.domain === 'learning' && source.datasetId === 'predictions') {
+    const sql = opts?.pgColdStatsSql
+    if (!sql || !sql.includes('INSERT INTO learning.prediction_cold_stats_v1') || !sql.includes('$1'))
+      throw new Error('retention_source_release_cold_stats_required:predictions')
+    coldStatsSql = sql
+    coldStatsRowidsJson = ctx.rowidsJson
+  } else if (ctx.domain === 'learning' && source.datasetId === 's12_replay_trade_outcomes') {
+    // D1 writes three projection statements in the same batch; no PG version is wired yet.
+    throw new Error('retention_source_release_pg_projection_missing:s12_replay_trade_outcomes')
   }
 
   let floorLockSql: string | null = null
@@ -561,6 +585,9 @@ export function buildRetentionSourceReleasePlanPg(
     advisoryLockSql: atomic.advisoryLockSql,
     advisoryLockParams: atomic.lockParams,
     selectReceiptSql,
+    tableLockSql: source.releasedDateFloor
+      ? buildRetentionSourceReleaseTableLockPg(ctx.domain, ctx.deleteTable)
+      : null,
     rowLockSql: atomic.rowLockSql,
     verifySql: verify.sql,
     coldStatsSql,

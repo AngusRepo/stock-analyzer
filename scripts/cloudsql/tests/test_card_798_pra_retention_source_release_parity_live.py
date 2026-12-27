@@ -143,6 +143,7 @@ def _execute_pg_release_tx(
     expected_count: int,
     floor_dataset_id: str | None = None,
     use_locks: bool = True,
+    use_table_lock: bool = True,
     use_verify: bool = True,
     atomic_sql_override: str | None = None,
     before_commit_hook=None,
@@ -156,6 +157,10 @@ def _execute_pg_release_tx(
     # Step 2: (domain, table) advisory xact lock
     if use_locks:
         _raw_exec(conn, plan["advisoryLockSql"], tuple(plan["advisoryLockParams"]))
+
+    # Step 2b: block every other writer of a released-date-floor table until commit
+    if use_locks and use_table_lock and plan["tableLockSql"] is not None:
+        _raw_exec(conn, plan["tableLockSql"])
 
     # Idempotency check (read receipt)
     saved = _raw_exec_dict(conn, plan["selectReceiptSql"], (artifact_id,))
@@ -1107,7 +1112,339 @@ class TestCard798PrARetentionSourceReleaseLive(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "Scenario 2 failed"):
             self._assert_scenario_2_missing_row_rolls_back(atomic_sql_override=mutated_sql)
 
-    # ── 4. Live SHA-256 Lockfile Write / Verify ──
+    # ── 4. A writer that takes no retention lock must not re-create a released key ──
+
+    def _assert_released_key_not_recreated(self, *, concept: str, runner_first: bool, use_table_lock: bool = True) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        self._reset_market_theme_signals()
+        src, archived = self._seed_market_theme_signals()
+        plan = cat.build_live_plan_for_source(src, archived, repo_root=REPO_ROOT)
+        old = archived[0]
+        out: dict[str, Any] = {}
+        started = threading.Event()
+
+        def writer() -> None:
+            # Same statement shape as v41DataRuntime.ts UPSERT_THEME_SIGNAL_PG_SQL (registered `single_row`, no lock).
+            with _connect_pg() as c2:
+                try:
+                    started.set()
+                    _raw_exec(
+                        c2,
+                        "INSERT INTO market.theme_signals (date, concept, source, score, generated_at) VALUES ($1, $2, $3, 9.9, 'late')"
+                        " ON CONFLICT (date, concept, source) DO UPDATE SET score = EXCLUDED.score, generated_at = EXCLUDED.generated_at",
+                        (old["date"], concept, old["source"]),
+                    )
+                    if not runner_first:
+                        time.sleep(0.5)
+                    c2.commit()
+                    out["writer"] = "committed"
+                except psycopg.Error as exc:
+                    c2.rollback()
+                    out["writer"] = str(exc)
+
+        th = threading.Thread(target=writer)
+
+        def start_writer(_conn=None) -> None:
+            th.start()
+            started.wait(5.0)
+            time.sleep(0.3)
+
+        if not runner_first:
+            start_writer()
+        try:
+            _execute_pg_release_tx(
+                self.pg_conn, plan, cutoff_date="2025-01-01", artifact_id="art-late-writer", checksum="sha256:" + "e" * 64,
+                dataset_id="theme_signals", expected_count=2, floor_dataset_id="theme_signals",
+                use_table_lock=use_table_lock, before_commit_hook=start_writer if runner_first else None,
+            )
+            out["runner"] = "committed"
+        except psycopg.errors.CheckViolation:
+            self.pg_conn.rollback()
+            out["runner"] = "rolled_back"
+        th.join(10.0)
+        left = _raw_exec(self.pg_conn, "SELECT COUNT(*) FROM market.theme_signals WHERE date < '2025-01-01'")[0][0]
+        self.pg_conn.rollback()
+        if out["runner"] == "committed" and runner_first and left != 0:
+            raise AssertionError(f"released key re-created: rows_below_floor={left} {out}")
+        if not runner_first and concept == old["concept"] and out["runner"] != "rolled_back":
+            raise AssertionError(f"modified row was released: {out}")
+
+    def test_12_late_writer_cannot_recreate_released_key(self) -> None:
+        self._reset_market_theme_signals()
+        _, archived = self._seed_market_theme_signals()
+        same = archived[0]["concept"]
+        for concept in (same, "never-seen"):
+            for runner_first in (True, False):
+                self._assert_released_key_not_recreated(concept=concept, runner_first=runner_first)
+        with self.assertRaisesRegex(AssertionError, "released key re-created"):
+            self._assert_released_key_not_recreated(concept=same, runner_first=True, use_table_lock=False)
+
+    def test_13_predictions_plan_requires_and_runs_cold_stats(self) -> None:
+        _raw_exec(self.pg_conn, "TRUNCATE learning.predictions, learning.prediction_cold_stats_v1 RESTART IDENTITY")
+        _raw_exec(self.pg_conn, "INSERT INTO learning.predictions (stock_id, model_name, prediction_date) VALUES (1, 'M', '2024-01-02'), (1, 'M', '2024-01-03')")
+        self.pg_conn.commit()
+        rows = _raw_exec_dict(self.pg_conn, "SELECT * FROM learning.predictions ORDER BY id")
+        self.pg_conn.rollback()
+        archived = [{**r, "__cursor_key": r["id"], "__archive_date": r["prediction_date"]} for r in rows]
+        src = {
+            "datasetId": "predictions", "sourceDomain": "learning", "fromSql": "predictions", "selectSql": "predictions.*",
+            "keyExpression": "predictions.rowid", "dateExpression": "predictions.prediction_date", "eligibilitySql": "1=1",
+            "deleteTable": "predictions", "deleteKeyColumn": "rowid",
+        }
+        with self.assertRaisesRegex(RuntimeError, "retention_source_release_cold_stats_required:predictions"):
+            cat.build_live_plan_for_source(src, archived, repo_root=REPO_ROOT)
+        # The caller passes PR #937 PREDICTION_COLD_STATS_UPSERT_PG_SQL; a minimal rollup proves the wiring here.
+        rollup = (
+            "INSERT INTO learning.prediction_cold_stats_v1 (stock_id, model_name, archived_rows)"
+            " SELECT stock_id, model_name, COUNT(*) FROM learning.predictions"
+            " WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)) GROUP BY stock_id, model_name"
+        )
+        plan = cat.build_live_plan_for_source(src, archived, {"pgColdStatsSql": rollup}, repo_root=REPO_ROOT)
+        _execute_pg_release_tx(
+            self.pg_conn, plan, cutoff_date="2025-01-01", artifact_id="art-pred", checksum="sha256:" + "f" * 64,
+            dataset_id="predictions", expected_count=2,
+        )
+        self.assertEqual(_raw_exec(self.pg_conn, "SELECT COUNT(*) FROM learning.predictions")[0][0], 0)
+        self.assertEqual(_raw_exec(self.pg_conn, "SELECT archived_rows FROM learning.prediction_cold_stats_v1"), [(2,)])
+
+    # ── 5. S1 Behavioral Guards: Cutoff Boundary (`<`) & Eligibility Predicate (+ Mutation REDs) ──
+
+    def _seed_theme_signals_cutoff_boundary(self, cutoff_date: str = "2025-01-01") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Seed 1 row strictly `< cutoff_date` (id=1) and 1 row `== cutoff_date` (id=2)."""
+        self._reset_market_theme_signals()
+        rows_data = [
+            (1, "2024-12-31", "ai-server", "news", 0.85, 0.25, 3, '["2330"]', "t1", "ok", "boost", "2024-12-31 08:00:00", "2024-12-31 08:01:00"),
+            (2, cutoff_date, "ev-battery", "news", 0.65, -0.1, 2, '["2317"]', "t2", "ok", "neutral", f"{cutoff_date} 08:00:00", f"{cutoff_date} 08:01:00"),
+        ]
+        for r in rows_data:
+            _raw_exec(
+                self.pg_conn,
+                """INSERT INTO market.theme_signals
+                   (id, date, concept, source, score, sentiment_avg, evidence_count, symbols_json,
+                    top_titles, allowed_use, decision_effect, generated_at, created_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)""",
+                r,
+            )
+        self.pg_conn.commit()
+        archived = [
+            {
+                "__cursor_key": r[0],
+                "__archive_date": r[1],
+                "id": r[0],
+                "date": r[1],
+                "concept": r[2],
+                "source": r[3],
+                "score": r[4],
+                "sentiment_avg": r[5],
+                "evidence_count": r[6],
+                "symbols_json": r[7],
+                "top_titles": r[8],
+                "allowed_use": r[9],
+                "decision_effect": r[10],
+                "generated_at": r[11],
+                "created_at": r[12],
+            }
+            for r in rows_data
+        ]
+        src = {
+            "datasetId": "theme_signals",
+            "sourceDomain": "market",
+            "fromSql": "theme_signals",
+            "selectSql": "theme_signals.*",
+            "keyExpression": "theme_signals.rowid",
+            "dateExpression": "theme_signals.date",
+            "eligibilitySql": "1=1",
+            "deleteTable": "theme_signals",
+            "deleteKeyColumn": "rowid",
+            "releasedDateFloor": True,
+        }
+        return src, archived
+
+    def _assert_cutoff_boundary_rejects_equal_date(
+        self, *, cutoff_date: str = "2025-01-01", atomic_sql_override: str | None = None
+    ) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        src, archived = self._seed_theme_signals_cutoff_boundary(cutoff_date)
+        plan_both = cat.build_live_plan_for_source(src, archived, repo_root=REPO_ROOT)
+
+        if atomic_sql_override is None:
+            v = _raw_exec_dict(self.pg_conn, plan_both["verifySql"], (plan_both["rowsJson"], cutoff_date))[0]
+            self.pg_conn.rollback()
+            if (int(v["expected_count"]), int(v["matched_count"])) != (2, 1):
+                raise AssertionError(f"Cutoff boundary verifySql mismatch: {v}")
+
+        caught_check_violation = False
+        try:
+            _execute_pg_release_tx(
+                self.pg_conn,
+                plan_both,
+                cutoff_date=cutoff_date,
+                artifact_id="art-s1-cutoff-both",
+                checksum="sha256:" + "3" * 64,
+                dataset_id="theme_signals",
+                expected_count=2,
+                floor_dataset_id="theme_signals",
+                use_verify=False,
+                atomic_sql_override=atomic_sql_override,
+            )
+        except psycopg.errors.CheckViolation:
+            caught_check_violation = True
+            self.pg_conn.rollback()
+
+        if not caught_check_violation:
+            raise AssertionError("Cutoff boundary guard failed: equal-to-cutoff row was NOT rejected!")
+
+        rem = _raw_exec(self.pg_conn, "SELECT id, date FROM market.theme_signals ORDER BY id ASC")
+        if rem != [(1, "2024-12-31"), (2, cutoff_date)]:
+            raise AssertionError(f"Cutoff boundary guard failed: expected both rows intact, got {rem}")
+        receipts = _raw_exec(self.pg_conn, "SELECT COUNT(*) FROM market.market_retention_releases_v1")[0][0]
+        if receipts != 0:
+            raise AssertionError(f"Cutoff boundary guard failed: expected 0 receipts/floor, got {receipts}")
+
+    def test_14_s1_cutoff_boundary_strict_lt_and_mutation_red(self) -> None:
+        """S1 Behavioral Test 1 (Cutoff Boundary): date == cutoff_date is NOT deleted; `<` -> `<=` mutation turns RED."""
+        cutoff = "2025-01-01"
+        # 1) Attempting to include row with date == cutoff_date fails CHECK & rolls back cleanly
+        self._assert_cutoff_boundary_rejects_equal_date(cutoff_date=cutoff)
+
+        # 2) Releasing only the row strictly `< cutoff_date` succeeds and leaves date == cutoff_date intact
+        src, archived = self._seed_theme_signals_cutoff_boundary(cutoff)
+        plan_lt_only = cat.build_live_plan_for_source(src, [archived[0]], repo_root=REPO_ROOT)
+        res = _execute_pg_release_tx(
+            self.pg_conn,
+            plan_lt_only,
+            cutoff_date=cutoff,
+            artifact_id="art-s1-cutoff-lt-only",
+            checksum="sha256:" + "4" * 64,
+            dataset_id="theme_signals",
+            expected_count=1,
+            floor_dataset_id="theme_signals",
+        )
+        self.assertEqual(res["status"], "committed")
+        self.assertEqual(res["row_count"], 1)
+        self.assertEqual(
+            _raw_exec(self.pg_conn, "SELECT id, date FROM market.theme_signals ORDER BY id ASC"),
+            [(2, cutoff)],
+        )
+
+        # 3) Mutation proof: changing `< $2` to `<= $2` wrongly deletes equal-to-cutoff row -> turns RED!
+        plan_both = cat.build_live_plan_for_source(src, archived, repo_root=REPO_ROOT)
+        self.assertIn(" < $2", plan_both["atomicDeleteAndReceiptSql"])
+        mutated_sql = plan_both["atomicDeleteAndReceiptSql"].replace(" < $2", " <= $2")
+        self.assertNotEqual(mutated_sql, plan_both["atomicDeleteAndReceiptSql"])
+        with self.assertRaisesRegex(AssertionError, "Cutoff boundary guard failed"):
+            self._assert_cutoff_boundary_rejects_equal_date(cutoff_date=cutoff, atomic_sql_override=mutated_sql)
+
+    def _seed_predictions_eligibility(self) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+        """Seed 1 verified (eligible) row and 1 unverified (ineligible) row, both `< cutoff_date`."""
+        _raw_exec(
+            self.pg_conn,
+            "TRUNCATE learning.predictions, learning.prediction_cold_stats_v1, learning.learning_retention_releases_v1 RESTART IDENTITY CASCADE",
+        )
+        _raw_exec(
+            self.pg_conn,
+            "INSERT INTO learning.predictions (stock_id, model_name, prediction_date, verified_at) "
+            "VALUES (1, 'M', '2024-01-02', '2024-02-01 00:00:00'), (1, 'M', '2024-01-03', NULL)",
+        )
+        self.pg_conn.commit()
+        rows = _raw_exec_dict(self.pg_conn, "SELECT * FROM learning.predictions ORDER BY id ASC")
+        self.pg_conn.rollback()
+        archived = [{**r, "__cursor_key": r["id"], "__archive_date": r["prediction_date"]} for r in rows]
+        src = {
+            "datasetId": "predictions",
+            "sourceDomain": "learning",
+            "fromSql": "predictions",
+            "selectSql": "predictions.*",
+            "keyExpression": "predictions.rowid",
+            "dateExpression": "predictions.prediction_date",
+            "eligibilitySql": "predictions.verified_at IS NOT NULL",
+            "deleteTable": "predictions",
+            "deleteKeyColumn": "rowid",
+        }
+        rollup = (
+            "INSERT INTO learning.prediction_cold_stats_v1 (stock_id, model_name, archived_rows)"
+            " SELECT stock_id, model_name, COUNT(*) FROM learning.predictions"
+            " WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)) GROUP BY stock_id, model_name"
+        )
+        return src, archived, rollup
+
+    def _assert_eligibility_guard_rejects_ineligible_row(self, *, atomic_sql_override: str | None = None) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        src, archived, rollup = self._seed_predictions_eligibility()
+        plan_both = cat.build_live_plan_for_source(src, archived, {"pgColdStatsSql": rollup}, repo_root=REPO_ROOT)
+
+        if atomic_sql_override is None:
+            v = _raw_exec_dict(self.pg_conn, plan_both["verifySql"], (plan_both["rowsJson"], "2025-01-01"))[0]
+            self.pg_conn.rollback()
+            if (int(v["expected_count"]), int(v["matched_count"])) != (2, 1):
+                raise AssertionError(f"Eligibility guard verifySql mismatch: {v}")
+
+        caught_check_violation = False
+        try:
+            _execute_pg_release_tx(
+                self.pg_conn,
+                plan_both,
+                cutoff_date="2025-01-01",
+                artifact_id="art-s1-elig-both",
+                checksum="sha256:" + "5" * 64,
+                dataset_id="predictions",
+                expected_count=2,
+                use_verify=False,
+                atomic_sql_override=atomic_sql_override,
+            )
+        except psycopg.errors.CheckViolation:
+            caught_check_violation = True
+            self.pg_conn.rollback()
+
+        if not caught_check_violation:
+            raise AssertionError("Eligibility guard failed: ineligible row was NOT rejected!")
+
+        rem = _raw_exec(self.pg_conn, "SELECT id, verified_at FROM learning.predictions ORDER BY id ASC")
+        if len(rem) != 2 or rem[1][1] is not None:
+            raise AssertionError(f"Eligibility guard failed: expected both rows intact (row 2 unverified), got {rem}")
+        receipts = _raw_exec(self.pg_conn, "SELECT COUNT(*) FROM learning.learning_retention_releases_v1")[0][0]
+        cold_stats = _raw_exec(self.pg_conn, "SELECT COUNT(*) FROM learning.prediction_cold_stats_v1")[0][0]
+        if receipts != 0 or cold_stats != 0:
+            raise AssertionError(f"Eligibility guard failed: expected 0 receipts & 0 cold stats, got receipts={receipts}, cold_stats={cold_stats}")
+
+    def test_15_s1_eligibility_guard_and_mutation_red(self) -> None:
+        """S1 Behavioral Test 2 (Eligibility Guard): ineligible unverified prediction row is NOT deleted; dropping predicate turns RED."""
+        # 1) Attempting to include unverified row fails CHECK & rolls back rows, receipts, and cold stats
+        self._assert_eligibility_guard_rejects_ineligible_row()
+
+        # 2) Releasing only the eligible verified row succeeds and leaves unverified row intact
+        src, archived, rollup = self._seed_predictions_eligibility()
+        plan_elig_only = cat.build_live_plan_for_source(src, [archived[0]], {"pgColdStatsSql": rollup}, repo_root=REPO_ROOT)
+        res = _execute_pg_release_tx(
+            self.pg_conn,
+            plan_elig_only,
+            cutoff_date="2025-01-01",
+            artifact_id="art-s1-elig-only",
+            checksum="sha256:" + "6" * 64,
+            dataset_id="predictions",
+            expected_count=1,
+        )
+        self.assertEqual(res["status"], "committed")
+        self.assertEqual(res["row_count"], 1)
+        self.assertEqual(
+            _raw_exec(self.pg_conn, "SELECT id, verified_at FROM learning.predictions ORDER BY id ASC"),
+            [(2, None)],
+        )
+        self.assertEqual(_raw_exec(self.pg_conn, "SELECT archived_rows FROM learning.prediction_cold_stats_v1"), [(1,)])
+
+        # 3) Mutation proof: dropping the eligibility predicate wrongly deletes the unverified row -> turns RED!
+        plan_both = cat.build_live_plan_for_source(src, archived, {"pgColdStatsSql": rollup}, repo_root=REPO_ROOT)
+        elig_clause = 'AND (learning."predictions".verified_at IS NOT NULL)'
+        self.assertIn(elig_clause, plan_both["atomicDeleteAndReceiptSql"])
+        mutated_sql = plan_both["atomicDeleteAndReceiptSql"].replace(elig_clause, "AND (TRUE)")
+        self.assertNotEqual(mutated_sql, plan_both["atomicDeleteAndReceiptSql"])
+        with self.assertRaisesRegex(AssertionError, "Eligibility guard failed"):
+            self._assert_eligibility_guard_rejects_ineligible_row(atomic_sql_override=mutated_sql)
+
+    # ── 6. Live SHA-256 Lockfile Write / Verify ──
 
     def test_11_sha_lockfile_write_or_verify(self) -> None:
         entries = cat.build_sha_lock_entries(REPO_ROOT)

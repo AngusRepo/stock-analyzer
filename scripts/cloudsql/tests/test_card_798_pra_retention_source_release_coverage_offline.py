@@ -163,6 +163,7 @@ class TestCard798PrACoverageOffline(unittest.TestCase):
         expected_tx_order = [
             "lock_timeout",
             "advisory_xact_lock",
+            "table_write_lock",
             "row_lock_for_update",
             "column_by_column_compare",
             "cold_aggregate_stats",
@@ -201,6 +202,7 @@ class TestCard798PrACoverageOffline(unittest.TestCase):
         ordered_markers = [
             "RETENTION_SOURCE_RELEASE_LOCK_TIMEOUT_PG_SQL",
             "RETENTION_SOURCE_RELEASE_ADVISORY_LOCK_PG_SQL",
+            "buildRetentionSourceReleaseTableLockPg",
             "buildRetentionSourceReleaseRowLockPg",
             "buildRetentionSourceReleaseVerifyPg",
             "META_SHADOW_COLD_STATS_UPSERT_PG_SQL",
@@ -298,7 +300,7 @@ class TestCard798PrACoverageOffline(unittest.TestCase):
 
     def test_05_sha_lockfile_matches_live_catalog(self) -> None:
         entries = cat.build_sha_lock_entries(REPO_ROOT)
-        self.assertEqual(len(entries), 39)
+        self.assertEqual(len(entries), 41)
         errs = verify_parity_sha_lockfile(LOCKFILE_PATH, entries)
         self.assertEqual(errs, [], f"Live parity SHA lockfile drift: {errs}")
 
@@ -355,6 +357,16 @@ class TestCard798PrACoverageOffline(unittest.TestCase):
                 {**base_source, "releasedDateFloor": True},
                 [good_row],
             )
+
+        # Rows whose derived rollup is missing must be refused, never deleted without it
+        for ds in ("predictions", "s12_replay_trade_outcomes"):
+            src = {**base_source, "datasetId": ds, "fromSql": ds, "deleteTable": ds, "dateExpression": f"{ds}.{'prediction_date' if ds == 'predictions' else 'signal_date'}"}
+            with self.assertRaisesRegex(RuntimeError, "retention_source_release_(cold_stats_required|pg_projection_missing)"):
+                cat.build_live_plan_for_source(src, [{"__cursor_key": 1, "__archive_date": "2024-01-02", "id": 1}])
+        # Released-date-floor tables lock out writers; other tables do not
+        floor_plan = self.locks["decision_log_plan"]
+        self.assertEqual(floor_plan["tableLockSql"], 'LOCK TABLE learning."strategy_decision_log" IN SHARE ROW EXCLUSIVE MODE')
+        self.assertIsNone(cat.build_live_plan_for_source(base_source, [good_row])["tableLockSql"])
 
         # Safe DSN guard
         assert_safe_local_test_dsn("postgresql://postgres@127.0.0.1:55534/sv_test_798pra")

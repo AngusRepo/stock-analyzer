@@ -333,6 +333,8 @@ const out = {
     marketFloorGuardShareSql: mod.buildRetentionSourceReleaseFloorGuardSharePg('market'),
     learningRaiseFloorSql: mod.buildRetentionSourceReleaseRaiseFloorPg('learning'),
     marketRaiseFloorSql: mod.buildRetentionSourceReleaseRaiseFloorPg('market'),
+    decisionLogTableLockSql: mod.buildRetentionSourceReleaseTableLockPg('learning', 'strategy_decision_log'),
+    themeSignalsTableLockSql: mod.buildRetentionSourceReleaseTableLockPg('market', 'theme_signals'),
   },
   metaShadowColdStatsUpsertSql: mod.META_SHADOW_COLD_STATS_UPSERT_PG_SQL,
   selectReceiptByDomain,

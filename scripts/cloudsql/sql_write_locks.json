@@ -58,6 +58,7 @@
         "SET LOCAL lock_timeout = '5s'",
         "RETENTION_SOURCE_RELEASE_LOCK_TIMEOUT_PG_SQL",
         "RETENTION_SOURCE_RELEASE_ADVISORY_LOCK_PG_SQL",
+        "buildRetentionSourceReleaseTableLockPg",
         "buildRetentionSourceReleaseRowLockPg",
         "buildRetentionSourceReleaseVerifyPg",
         "buildAtomicDeleteAndReleaseReceiptPg",

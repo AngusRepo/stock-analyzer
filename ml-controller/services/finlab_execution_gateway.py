@@ -26,6 +26,7 @@ from services.live_gateway_backfill_adapter import (
     REQUIRED_AUTO_BACKFILL_HOOKS,
     is_mapping_like,
     mapping_like_to_dict,
+    omitted_broker_event_payload,
     sanitize_alert_record,
     sanitize_sensitive_text,
 )
@@ -76,7 +77,7 @@ def _lot_type(value: Any) -> str:
     return str(getattr(value, "value", value) or "")
 
 
-def _raw_payload(value: Any) -> dict[str, Any]:
+def _raw_payload(value: Any, *, event_type: str | None = None) -> dict[str, Any]:
     if is_mapping_like(value):
         try:
             return mapping_like_to_dict(value)
@@ -84,15 +85,20 @@ def _raw_payload(value: Any) -> dict[str, Any]:
             pass
     if hasattr(value, "dict"):
         try:
-            return dict(value.dict())
+            dumped = value.dict()
+            if is_mapping_like(dumped):
+                return mapping_like_to_dict(dumped)
         except Exception:
             pass
     if hasattr(value, "model_dump"):
         try:
-            return dict(value.model_dump())
+            dumped = value.model_dump()
+            if is_mapping_like(dumped):
+                return mapping_like_to_dict(dumped)
         except Exception:
             pass
-    return {"repr": repr(value)}
+    # Fail closed on unparseable objects: NEVER persist raw str()/repr() that may contain PII.
+    return omitted_broker_event_payload(event_type or type(value).__name__)
 
 
 _TW = ZoneInfo("Asia/Taipei")
@@ -196,7 +202,7 @@ class PersistentFinlabExecutionGateway:
             logger.critical("[ExecutionGateway] broker callback queue overflow")
 
     def _on_order_update(self, update: Any) -> None:
-        raw = _raw_payload(_field(update, "org_event", update))
+        raw = _raw_payload(_field(update, "org_event", update), event_type="ORDER_CALLBACK")
         operation = _field(raw, "operation", {})
         operation = operation if isinstance(operation, Mapping) else {}
         order = _field(raw, "order", {})
@@ -223,7 +229,7 @@ class PersistentFinlabExecutionGateway:
         self._enqueue("ORDER_CALLBACK", payload, "shioaji_order_callback")
 
     def _on_fill(self, fill: Any) -> None:
-        raw = _raw_payload(_field(fill, "org_event", fill))
+        raw = _raw_payload(_field(fill, "org_event", fill), event_type="DEAL_CALLBACK")
         broker_order_id = str(raw.get("trade_id") or raw.get("id") or _field(fill, "order_id", ""))
         order_lot = _lot_type(raw.get("order_lot"))
         if order_lot not in {"Common", "IntradayOdd", "Odd", "Fixing"}:
@@ -271,7 +277,7 @@ class PersistentFinlabExecutionGateway:
             {
                 "status": state_text,
                 "event_time": datetime.now(timezone.utc).isoformat(),
-                "message": str(message),
+                "message": sanitize_sensitive_text(str(message), env=self.env),
             },
             "shioaji_connection_callback",
         )

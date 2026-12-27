@@ -256,6 +256,12 @@ def create_execution_gateway_app(
     def _current_gw() -> PersistentFinlabExecutionGateway:
         return globals()["gateway"] if _use_module_globals else gw
 
+    def _submit_live_config_loader(current_gw: Any) -> Any:
+        # Every order reads 3 KV configs. The submit service reads them in parallel only when no loader is
+        # injected, so the default loader must stay None here: serial reads add 2 KV round trips per order.
+        loader = getattr(current_gw, "_live_config_loader", None)
+        return None if loader is load_live_config else loader
+
     def _current_service_role() -> str:
         if _use_module_globals:
             return str(globals()["SERVICE_ROLE"])
@@ -322,7 +328,7 @@ def create_execution_gateway_app(
             env=values,
             repository=_current_repo(),
             gateway=current_gw,
-            live_config_loader=current_gw._live_config_loader,
+            live_config_loader=_submit_live_config_loader(current_gw),
             now=now or clock,
         )
 
@@ -340,7 +346,7 @@ def create_execution_gateway_app(
             env=values,
             repository=_current_repo(),
             gateway=current_gw,
-            live_config_loader=current_gw._live_config_loader,
+            live_config_loader=_submit_live_config_loader(current_gw),
         )
 
     @fast_app.get("/v1/control/submission-state")

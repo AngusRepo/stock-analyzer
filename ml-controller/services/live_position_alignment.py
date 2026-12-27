@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
 
 from services.broker_execution_contract import CLOCK_SKEW_SECONDS, TERMINAL_LEG_STATES, canonical_json, parse_time
+from services.live_gateway_backfill_adapter import serialize_broker_event_payload_json
 
 
 QueryFn = Callable[[str, list[Any] | None, float], list[dict[str, Any]]]
@@ -1156,7 +1157,7 @@ def align_ledger_with_broker(
                 ALIGNMENT_EVENT_STATUS,
                 aligned_at,
                 alignment_id,
-                canonical_json(record),
+                serialize_broker_event_payload_json(record, event_type=ALIGNMENT_EVENT_TYPE),
                 ALIGNMENT_EVENT_SOURCE,
                 clean_scope,
                 clean_bdate,
@@ -1201,7 +1202,7 @@ def align_ledger_with_broker(
                 ALIGNMENT_EVENT_STATUS,
                 aligned_at,
                 alignment_id,
-                canonical_json(record),
+                serialize_broker_event_payload_json(record, event_type=ALIGNMENT_EVENT_TYPE),
                 ALIGNMENT_EVENT_SOURCE,
             ],
             timeout,
@@ -1532,7 +1533,7 @@ def _apply_missed_fill_to_leg(
                 status.lower(),
                 _utc_now().isoformat(),
                 recon_seq,
-                canonical_json(recon_payload),
+                serialize_broker_event_payload_json(recon_payload, event_type="STATUS_RECONCILIATION"),
                 source,
             ],
             timeout,
@@ -2125,7 +2126,7 @@ def record_missed_fill(
                 leg.get("client_tag"),
                 normalized_filled_at,
                 seq_key,
-                canonical_json(event_payload),
+                serialize_broker_event_payload_json(event_payload, event_type="DEAL_CALLBACK"),
                 clean_source,
                 clean_scope,
                 guard_date,
@@ -2162,7 +2163,7 @@ def record_missed_fill(
                 leg.get("client_tag"),
                 normalized_filled_at,
                 seq_key,
-                canonical_json(event_payload),
+                serialize_broker_event_payload_json(event_payload, event_type="DEAL_CALLBACK"),
                 clean_source,
             ],
             timeout,

@@ -38,12 +38,25 @@ DEFAULT_DEAD_RATIO_WARN = 0.20
 DEFAULT_DEAD_MIN_TUPLES = 10_000
 BYTES_PER_GIB = 1024 ** 3
 
+# SPEC §4: must match pg_migrations/sv_compat/0004_retention_autovacuum_tuning.sql
+AUTOVACUUM_TUNED_TABLES: tuple[str, ...] = (
+    "learning.predictions",
+    "learning.strategy_decision_log",
+    "market.canonical_broker_rank_daily",
+    "market.stock_theme_features",
+    "market.theme_signals",
+    "ops.screener_funnel_items",
+)
+AUTOVACUUM_SCALE_FACTOR = 0.02
+
 REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("dsn", re.compile(r"(?i)postgres(?:ql)?://[^\s'\"<>]+")),
     ("ipv4", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b")),
     ("projects_path", re.compile(r"projects/[A-Za-z0-9._-]+")),
     ("sa_email", re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\.iam\.gserviceaccount\.com", re.I)),
     ("workers_dev_url", re.compile(r"(?i)[A-Za-z0-9._-]+\.workers\.dev")),
+    ("cloudsql_instance", re.compile(r"\b[a-z][a-z0-9-]{4,}:[a-z]+-[a-z]+\d:[A-Za-z0-9-]+")),
+    ("db_user", re.compile(r"\buser(?:name)? \"[^\"]+\"")),
     ("hex32", re.compile(r"(?i)\b[0-9a-f]{32}\b")),
 )
 
@@ -88,6 +101,9 @@ def _extract_dsn_secrets(dsn: str) -> tuple[str, ...]:
     m_pw = re.search(r"(?i)\bpassword\s*=\s*'?([^\s']+)'?", dsn or "")
     if m_pw:
         secrets.append(m_pw.group(1))
+    for m_host in re.finditer(r"(?i)\bhost(?:addr)?\s*=\s*'?([^\s'&]+)'?", dsn or ""):
+        if m_host.group(1) not in ("localhost", "127.0.0.1"):
+            secrets.append(m_host.group(1))
     return tuple(dict.fromkeys(s for s in secrets if len(s) >= 4))
 
 
@@ -310,6 +326,19 @@ def collect_pg_capacity_snapshot(
                         "reloptions": _parse_reloptions(relopts_raw),
                     }
                 )
+            tuning_missing = [
+                str(r[0])
+                for r in conn.execute(
+                    """
+                    SELECT n.nspname || '.' || c.relname
+                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname || '.' || c.relname = ANY(%s::text[]) AND c.relkind IN ('r', 'p')
+                       AND NOT (%s = ANY(COALESCE(c.reloptions, '{}')))
+                     ORDER BY 1
+                    """,
+                    (list(AUTOVACUUM_TUNED_TABLES), f"autovacuum_vacuum_scale_factor={AUTOVACUUM_SCALE_FACTOR}"),
+                ).fetchall()
+            ]
             conn.rollback()
     except Exception as exc:
         raise RuntimeError(
@@ -334,9 +363,10 @@ def collect_pg_capacity_snapshot(
         "db_size_gib": evaluation["db_size_gib"],
         "status": evaluation["status"],
         "alert_level": evaluation["alert_level"],
-        "exit_code": evaluation["exit_code"],
+        "exit_code": max(evaluation["exit_code"], 1 if tuning_missing else 0),
         "thresholds_gib": evaluation["thresholds_gib"],
         "bloat_warnings": evaluation["bloat_warnings"],
+        "autovacuum_tuning_missing": tuning_missing,
         "schemas": schemas,
         "top_tables": top_tables,
     }

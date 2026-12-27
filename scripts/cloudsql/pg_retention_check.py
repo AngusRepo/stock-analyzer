@@ -80,6 +80,34 @@ HOT_RETENTION_WINDOWS: dict[tuple[str, str], dict[str, Any]] = {
     ("ops", "screener_funnel_items"): {"min_window": 90, "unit": "sessions"},
 }
 
+# PG row key and date column per table; the row key equals `__cursor_key` in formal R2 archives (PR #965 key map).
+TABLE_KEY_AND_DATE: dict[tuple[str, str], tuple[str, str]] = {
+    ("learning", "predictions"): ("id", "prediction_date"),
+    ("learning", "strategy_decision_log"): ("legacy_rowid", "date"),
+    ("market", "canonical_broker_rank_daily"): ("legacy_rowid", "date"),
+    ("market", "stock_theme_features"): ("id", "date"),
+    ("market", "theme_signals"): ("id", "date"),
+    ("ops", "screener_funnel_items"): ("id", "date"),
+}
+# Tables whose release transaction raises the released-date floor (all active ones except predictions).
+FLOOR_TABLES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("learning", "strategy_decision_log"),
+        ("market", "canonical_broker_rank_daily"),
+        ("market", "stock_theme_features"),
+        ("market", "theme_signals"),
+    }
+)
+# Conditions that need evidence from the caller. Missing evidence is never reported as "ok".
+SKIPPABLE_CONDITIONS: tuple[str, ...] = (
+    "r2_checksum",
+    "cutoff_window",
+    "consecutive_lock_timeouts",
+    "nightly_delete_spike",
+    "d1_post_t0_receipts",
+    "over_delete",
+)
+
 MAX_CONSECUTIVE_LOCK_TIMEOUTS = 3
 MAX_BATCH_ELAPSED_MS = 60_000
 NIGHTLY_SPIKE_MULTIPLIER = 3.0
@@ -90,6 +118,8 @@ REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("projects_path", re.compile(r"projects/[A-Za-z0-9._-]+")),
     ("sa_email", re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\.iam\.gserviceaccount\.com", re.I)),
     ("workers_dev_url", re.compile(r"(?i)[A-Za-z0-9._-]+\.workers\.dev")),
+    ("cloudsql_instance", re.compile(r"\b[a-z][a-z0-9-]{4,}:[a-z]+-[a-z]+\d:[A-Za-z0-9-]+")),
+    ("db_user", re.compile(r"\buser(?:name)? \"[^\"]+\"")),
     ("hex32_token", re.compile(r"(?i)\b(?:bearer|token|secret|password|key)[=:\s]+[0-9a-f]{32}\b")),
 )
 
@@ -132,6 +162,9 @@ def _extract_dsn_secrets(dsn: str) -> tuple[str, ...]:
     m_pw = re.search(r"(?i)\bpassword\s*=\s*'?([^\s']+)'?", dsn or "")
     if m_pw:
         secrets.append(m_pw.group(1))
+    for m_host in re.finditer(r"(?i)\bhost(?:addr)?\s*=\s*'?([^\s'&]+)'?", dsn or ""):
+        if m_host.group(1) not in ("localhost", "127.0.0.1"):
+            secrets.append(m_host.group(1))
     return tuple(dict.fromkeys(s for s in secrets if len(s) >= 4))
 
 
@@ -179,7 +212,7 @@ def compute_file_sha256(path: Path) -> str:
 
 
 def parse_archive_file_rows(path: Path) -> list[dict[str, Any]] | None:
-    """Best-effort parse of JSON / JSONL archive payload for row-count and key-set verification."""
+    """Rows of a formal R2 archive (`payload.rows`, artifactLifecycle.ts), a rehearsal archive, or JSONL."""
     raw = path.read_text(encoding="utf-8")
     stripped = raw.strip()
     if not stripped:
@@ -188,6 +221,8 @@ def parse_archive_file_rows(path: Path) -> list[dict[str, Any]] | None:
         parsed = json.loads(stripped)
         if isinstance(parsed, list):
             return [r for r in parsed if isinstance(r, dict)]
+        if isinstance(parsed, dict) and isinstance(parsed.get("payload"), dict):
+            parsed = parsed["payload"]
         if isinstance(parsed, dict) and isinstance(parsed.get("rows"), list):
             return [r for r in parsed["rows"] if isinstance(r, dict)]
         return None
@@ -236,6 +271,7 @@ def load_pg_release_state(
     deleted_keys: list[Any] | None = None,
     business_date: str | None = None,
     session_window: int | None = None,
+    cutoff_date: str | None = None,
     statement_timeout_ms: int = 30_000,
 ) -> dict[str, Any]:
     """Read-only PG16 snapshot of release receipt, floor marker, row count, dead tuples, and session cutoff."""
@@ -259,6 +295,16 @@ def load_pg_release_state(
             row_count = int(
                 conn.execute(f'SELECT COUNT(*)::bigint FROM "{domain}"."{table}"').fetchone()[0]
             )
+
+            cold_row_count: int | None = None
+            date_column = TABLE_KEY_AND_DATE.get((domain, table), (None, None))[1]
+            if date_column and cutoff_date and ISO_DATE_RE.match(cutoff_date):
+                cold_row_count = int(
+                    conn.execute(
+                        f'SELECT COUNT(*)::bigint FROM "{domain}"."{table}" WHERE "{date_column}" < %s',
+                        (cutoff_date,),
+                    ).fetchone()[0]
+                )
 
             dead_row = conn.execute(
                 """
@@ -353,6 +399,7 @@ def load_pg_release_state(
 
     return {
         "live_row_count": row_count,
+        "cold_row_count": cold_row_count,
         "live_tuples": live_tup,
         "dead_tuples": dead_tup,
         "db_receipt": db_receipt,
@@ -408,11 +455,17 @@ def evaluate_retention_receipt(
     business_date: str | None = None,
     max_allowed_cutoff_date: str | None = None,
     session_cutoff_date: str | None = None,
-    consecutive_lock_timeouts: int = 0,
+    consecutive_lock_timeouts: int | None = None,
     nightly_deleted_rows: int | None = None,
     max_7d_deleted_rows: int | None = None,
     t0_utc: str | None = None,
     d1_receipts: list[dict[str, Any]] | None = None,
+    expected_dataset_id: str | None = None,
+    archive_file_keys: list[Any] | None = None,
+    archive_rows_unreadable: bool = False,
+    cold_rows_before: int | None = None,
+    cold_row_count: int | None = None,
+    skip_conditions: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Verify SPEC §10 count/key/checksum/receipt invariants and all 7 stop conditions."""
     stop_conditions: list[dict[str, Any]] = []
@@ -424,10 +477,22 @@ def evaluate_retention_receipt(
         stop_conditions.append(entry)
 
     # 0. Receipt schema completeness (all 19 SPEC §10 fields)
-    missing_fields = [f for f in SPEC_RECEIPT_FIELDS if f not in receipt]
+    unknown_skips = sorted(set(skip_conditions) - set(SKIPPABLE_CONDITIONS))
+    if unknown_skips:
+        raise ValueError(f"unknown_skip_condition:{','.join(unknown_skips)}")
+    not_checked: list[str] = []
+    nullable = {"released_before_date"}
+    if not int(receipt.get("deleted_rows") or 0):
+        nullable |= {"artifact_id", "checksum"}
+    missing_fields = [
+        f for f in SPEC_RECEIPT_FIELDS if f not in receipt or (receipt[f] in (None, "") and f not in nullable)
+    ]
     checks["receipt_fields_present"] = len(missing_fields) == 0
     if missing_fields:
         add_stop("receipt_fields_missing", f"Missing required SPEC §10 fields: {missing_fields}")
+
+    if receipt.get("source_engine") != "pg":
+        add_stop("source_engine_invalid", f"source_engine must be 'pg', got {receipt.get('source_engine')!r}")
 
     domain = str(receipt.get("domain") or "")
     table = str(receipt.get("table") or "")
@@ -462,6 +527,30 @@ def evaluate_retention_receipt(
             if str(db_receipt.get("artifact_id") or "") != str(receipt.get("artifact_id") or ""):
                 count_ok = False
                 count_errors.append("db_receipt.artifact_id mismatch")
+            want_ds = expected_dataset_id or table
+            if str(db_receipt.get("dataset_id") or "") != want_ds:
+                count_ok = False
+                count_errors.append(f"db_receipt.dataset_id({db_receipt.get('dataset_id')}) != {want_ds}")
+        if archive_rows_unreadable:
+            count_ok = False
+            count_errors.append("archive_file_has_no_readable_rows")
+        if archive_file_keys is not None:
+            file_keys = set(archive_file_keys)
+            if None in file_keys or len(file_keys) != deleted_rows:
+                count_ok = False
+                count_errors.append(f"archive_file_keys({len(file_keys)}) != deleted_rows({deleted_rows})")
+            if deleted_keys is not None and file_keys != set(deleted_keys):
+                count_ok = False
+                count_errors.append("archive_file_keys != deleted_keys: deleted rows were not the archived rows")
+        if cold_rows_before is not None and cold_row_count is not None:
+            if cold_rows_before - cold_row_count != deleted_rows:
+                count_ok = False
+                count_errors.append(
+                    f"cold rows {cold_rows_before} -> {cold_row_count} != deleted_rows({deleted_rows})"
+                )
+        elif key_diff_mode:
+            # Concurrent inserts can hide extra deletes in the total; cold dates accept no new rows.
+            not_checked.append("over_delete")
     if live_row_count is not None and not key_diff_mode and live_row_count != rows_after:
         count_ok = False
         count_errors.append(f"live_row_count({live_row_count}) != rows_after({rows_after})")
@@ -523,12 +612,19 @@ def evaluate_retention_receipt(
         checksum_ok = False
         checksum_errors.append("r2_checksum != db_receipt.checksum")
 
+    if deleted_rows > 0 and norm_r2 is None:
+        not_checked.append("r2_checksum")
     checks["r2_checksum"] = {"ok": checksum_ok, "errors": checksum_errors}
     if not checksum_ok:
         add_stop("r2_checksum_mismatch", "; ".join(checksum_errors))
 
     # Floor consistency check (advisory/strict when released_before_date is present)
     expected_floor = receipt.get("released_before_date")
+    if deleted_rows > 0 and (domain, table) in FLOOR_TABLES and str(released_floor_date or "") < cutoff_date:
+        add_stop(
+            "released_floor_mismatch",
+            f"PG released_floor_date({released_floor_date}) < cutoff_date({cutoff_date}) after a delete",
+        )
     if expected_floor and released_floor_date is not None:
         floor_ok = str(released_floor_date) >= str(expected_floor)
         checks["released_floor"] = {
@@ -548,7 +644,8 @@ def evaluate_retention_receipt(
     if not cutoff_bound:
         win = HOT_RETENTION_WINDOWS.get((domain, table))
         if win:
-            if win["unit"] == "sessions" and session_cutoff_date:
+            if win["unit"] == "sessions":
+                # No fallback to calendar days: 90 calendar days is a later (looser) cutoff than 90 sessions.
                 cutoff_bound = session_cutoff_date
             elif business_date and ISO_DATE_RE.match(business_date):
                 bdate = dt.date.fromisoformat(business_date)
@@ -572,6 +669,12 @@ def evaluate_retention_receipt(
             cutoff_date=cutoff_date,
             business_date=business_date,
         )
+    if deleted_rows > 0 and not cutoff_bound:
+        if business_date and (domain, table) in HOT_RETENTION_WINDOWS:
+            cutoff_ok = False
+            add_stop("cutoff_inside_hot_window", "session cutoff unavailable: fewer sessions than the hot window")
+        else:
+            not_checked.append("cutoff_window")
     checks["cutoff_window"] = {
         "ok": cutoff_ok,
         "cutoff_date": cutoff_date,
@@ -579,6 +682,10 @@ def evaluate_retention_receipt(
     }
 
     # 4. Stop condition #4: >= 3 consecutive lock timeouts on same table
+    if consecutive_lock_timeouts is None:
+        if deleted_rows > 0:
+            not_checked.append("consecutive_lock_timeouts")
+        consecutive_lock_timeouts = 0
     lock_ok = int(consecutive_lock_timeouts) < MAX_CONSECUTIVE_LOCK_TIMEOUTS
     checks["consecutive_lock_timeouts"] = {
         "ok": lock_ok,
@@ -607,6 +714,8 @@ def evaluate_retention_receipt(
     # 6. Stop condition #6: nightly delete > 3x trailing 7-day max
     eff_nightly = deleted_rows if nightly_deleted_rows is None else int(nightly_deleted_rows)
     spike_ok = True
+    if deleted_rows > 0 and max_7d_deleted_rows is None:
+        not_checked.append("nightly_delete_spike")
     if max_7d_deleted_rows is not None and int(max_7d_deleted_rows) > 0:
         threshold = NIGHTLY_SPIKE_MULTIPLIER * int(max_7d_deleted_rows)
         if eff_nightly > threshold:
@@ -625,6 +734,8 @@ def evaluate_retention_receipt(
 
     # 7. Stop condition #7: D1 post-T0 retention receipt detected
     post_t0_hits: list[dict[str, Any]] = []
+    if deleted_rows > 0 and (not t0_utc or d1_receipts is None):
+        not_checked.append("d1_post_t0_receipts")
     if t0_utc and d1_receipts:
         t0_dt = _parse_iso_timestamp(t0_utc)
         assert t0_dt is not None
@@ -654,6 +765,12 @@ def evaluate_retention_receipt(
             hits=post_t0_hits[:10],
         )
 
+    unchecked = [c for c in not_checked if c not in skip_conditions]
+    if unchecked:
+        add_stop("condition_not_checked", f"No evidence supplied for: {', '.join(unchecked)}")
+    for name in not_checked:
+        checks.setdefault(name, {})
+        checks[name]["ok"] = None
     ok = len(stop_conditions) == 0
     normalized_receipt = {field: receipt.get(field) for field in SPEC_RECEIPT_FIELDS}
     normalized_receipt["status"] = "ok" if ok else "stop"
@@ -663,6 +780,8 @@ def evaluate_retention_receipt(
         "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "ok": ok,
         "stop_table": not ok,
+        "not_checked": not_checked,
+        "skipped_conditions": sorted(skip_conditions),
         "stop_codes": [s["code"] for s in stop_conditions],
         "stop_conditions": stop_conditions,
         "checks": checks,
@@ -683,15 +802,23 @@ def verify_retention_live(
     key_diff_mode: bool = False,
     business_date: str | None = None,
     max_allowed_cutoff_date: str | None = None,
-    consecutive_lock_timeouts: int = 0,
+    consecutive_lock_timeouts: int | None = None,
     nightly_deleted_rows: int | None = None,
     max_7d_deleted_rows: int | None = None,
     t0_utc: str | None = None,
     d1_receipts: list[dict[str, Any]] | None = None,
     d1_sqlite_path: Path | None = None,
+    cold_rows_before: int | None = None,
+    skip_conditions: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run full read-only PG + archive + D1 post-T0 verification and redact output fail-closed."""
     extra_secrets = _extract_dsn_secrets(dsn or "")
+
+    domain = str(receipt.get("domain") or "")
+    table = str(receipt.get("table") or "")
+    key_column = key_column or TABLE_KEY_AND_DATE.get((domain, table), (None, None))[0]
+    archive_file_keys: list[Any] | None = None
+    archive_rows_unreadable = False
 
     computed_r2 = r2_checksum
     archive_row_count: int | None = None
@@ -703,9 +830,10 @@ def verify_retention_live(
             parsed_rows = parse_archive_file_rows(archive_file)
             if parsed_rows is not None:
                 archive_row_count = len(parsed_rows)
+                archive_file_keys = [r.get("__cursor_key", r.get(key_column or "")) for r in parsed_rows]
+            else:
+                archive_rows_unreadable = True
 
-    domain = str(receipt.get("domain") or "")
-    table = str(receipt.get("table") or "")
     win = HOT_RETENTION_WINDOWS.get((domain, table))
     session_window = int(win["min_window"]) if win and win.get("unit") == "sessions" else None
 
@@ -718,13 +846,15 @@ def verify_retention_live(
             dataset_id=dataset_id or table,
             artifact_id=str(receipt.get("artifact_id") or "") or None,
             key_column=key_column,
-            deleted_keys=deleted_keys,
+            deleted_keys=list(dict.fromkeys([*(deleted_keys or []), *(k for k in archive_file_keys or [] if k is not None)])),
             business_date=business_date,
             session_window=session_window,
+            cutoff_date=str(receipt.get("cutoff_date") or ""),
         )
 
-    eff_d1_receipts = list(d1_receipts or [])
+    eff_d1_receipts = None if d1_receipts is None else list(d1_receipts)
     if d1_sqlite_path is not None and domain:
+        eff_d1_receipts = list(eff_d1_receipts or [])
         eff_d1_receipts.extend(load_d1_receipts_from_sqlite(d1_sqlite_path, domain))
 
     result = evaluate_retention_receipt(
@@ -746,6 +876,12 @@ def verify_retention_live(
         max_7d_deleted_rows=max_7d_deleted_rows,
         t0_utc=t0_utc,
         d1_receipts=eff_d1_receipts,
+        expected_dataset_id=dataset_id or table,
+        archive_file_keys=archive_file_keys,
+        archive_rows_unreadable=archive_rows_unreadable,
+        cold_rows_before=cold_rows_before,
+        cold_row_count=pg_state.get("cold_row_count"),
+        skip_conditions=skip_conditions,
     )
 
     rendered = json.dumps(result, ensure_ascii=False, indent=2)
@@ -773,12 +909,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--key-diff-mode", action="store_true", help="Use key-set diff for active tables with concurrent writes.")
     parser.add_argument("--business-date", default=None, help="Business date (YYYY-MM-DD) for hot-window cutoff validation.")
     parser.add_argument("--max-allowed-cutoff-date", default=None, help="Explicit upper bound for cutoff_date (YYYY-MM-DD).")
-    parser.add_argument("--consecutive-lock-timeouts", type=int, default=0, help="Consecutive lock timeouts on this table.")
+    parser.add_argument("--consecutive-lock-timeouts", type=int, default=None, help="Consecutive lock timeouts on this table.")
     parser.add_argument("--nightly-deleted-rows", type=int, default=None, help="Cumulative nightly deleted rows.")
     parser.add_argument("--max-7d-deleted-rows", type=int, default=None, help="Max daily deleted rows in last 7 days.")
     parser.add_argument("--t0-utc", default=None, help="Cutover timestamp T0 (ISO-8601 UTC) for D1 post-T0 guard.")
     parser.add_argument("--d1-receipts-json", default=None, help="JSON list of D1 release receipts.")
     parser.add_argument("--d1-sqlite-path", default=None, help="Read-only D1 SQLite snapshot path.")
+    parser.add_argument("--cold-rows-before", type=int, default=None, help="Rows older than cutoff_date before the delete (required with --key-diff-mode).")
+    parser.add_argument("--skip-condition", action="append", default=[], choices=SKIPPABLE_CONDITIONS, help="Accept a condition without evidence; recorded in the report (repeatable).")
     parser.add_argument("--out-json", default=None, help="Optional path to write redacted JSON verification report.")
     args = parser.parse_args(argv)
 
@@ -786,6 +924,8 @@ def main(argv: list[str] | None = None) -> int:
         raw_receipt = json.loads(Path(args.receipt_json).read_text(encoding="utf-8"))
         receipt = raw_receipt.get("receipt", raw_receipt) if isinstance(raw_receipt, dict) else {}
         dsn = None if args.no_pg else resolve_dsn(dsn_env=args.dsn_env, conn_stdin=args.conn_stdin)
+        if dsn is None and not args.no_pg:
+            raise ValueError("pg_retention_check_dsn_missing")
 
         archived_keys = None
         deleted_keys = None
@@ -816,6 +956,8 @@ def main(argv: list[str] | None = None) -> int:
             t0_utc=args.t0_utc,
             d1_receipts=d1_receipts,
             d1_sqlite_path=Path(args.d1_sqlite_path) if args.d1_sqlite_path else None,
+            cold_rows_before=args.cold_rows_before,
+            skip_conditions=tuple(args.skip_condition),
         )
     except Exception as exc:
         err = {

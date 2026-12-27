@@ -12,15 +12,19 @@
  * Mandatory Safety Guards (SPEC §10 #2, #4, #5 — ALL FAIL-CLOSED):
  *   - Routes `market` to PG ONLY in-process via an in-memory KV stub passed to Worker's
  *     `freezeFlowRouting()` (NEVER touches live Cloudflare KV or prod routing).
- *   - Refuses to execute delete/restore unless an active staging/trial-import marker is verified
- *     in `sv_mirror.trial_import_marker_v1` on the target PG DB.
+ *   - Refuses to execute delete/restore unless the staging/trial-import marker named by `--marker-id`
+ *     is verified in `sv_mirror.trial_import_marker_v1` on the target PG DB, again inside the delete
+ *     transaction. A marker must expire within 48 hours of creation (trial_import_marker_v1.sql).
+ *   - `rehearse` needs an explicit `--dsn-env`; `dry-run` uses a read-only session.
+ *   - Deletes with the formal 7-step plan (`buildRetentionSourceReleasePlanPg`, PR #965) and writes the
+ *     formal archive envelope. Without that function the delete is refused: no second copy of the SQL.
  *   - `learning` is strictly dry-run ONLY (never deletes during dual-write).
  *   - Writes rehearsal archives ONLY under a dedicated `rehearsal/` prefix, never prod R2 paths.
  *   - Emits full SPEC §10 19-field receipt JSON with strict secret/DSN redaction.
  *
  * Run via:
  *   CLOUDSQL_TEST_PG_DSN=... <worker/node_modules/.bin/tsx> scripts/cloudsql/pg_retention_rehearse.ts \
- *     --mode rehearse --domain market --table theme_signals --business-date 2026-12-27 \
+ *     --mode rehearse --dsn-env CLOUDSQL_TEST_PG_DSN --marker-id trial-20270102 --domain market --table theme_signals --business-date 2026-12-27 \
  *     --limit 250 --archive-dir /tmp/rehearse-archives
  */
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -30,7 +34,6 @@ import { createInterface, type Interface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { sha256Text } from '../../worker/src/lib/datasetSnapshots'
 import {
-  isMarketReleasedFloorDataset,
   releasedFloorMarkerDataset,
   releasedFloorMarkerPrefix,
 } from '../../worker/src/lib/learningReleasedDateFloor'
@@ -60,14 +63,43 @@ import {
   resolvePolicyDrainSource,
   type LearningDrainGate,
 } from '../../worker/src/lib/retentionLearningDrainGates'
-import { sourceReleaseTable } from '../../worker/src/lib/retentionSourceRelease'
+import * as sourceRelease from '../../worker/src/lib/retentionSourceRelease'
 import type { DataDomain } from '../../worker/src/lib/dataDomainRegistry'
+
+const { sourceReleaseTable } = sourceRelease
+
+/** Formal release plan from PR #965 (subset used here). */
+interface FormalReleasePlan {
+  lockTimeoutSql: string
+  advisoryLockSql: string
+  advisoryLockParams: string[]
+  selectReceiptSql: string
+  tableLockSql: string | null
+  rowLockSql: string
+  verifySql: string
+  coldStatsSql: string | null
+  atomicDeleteAndReceiptSql: string
+  rowsJson: string
+  floorLockSql: string | null
+  floorGuardShareSql: string | null
+  raiseFloorSql: string | null
+}
+
+type FormalPlanBuilder = (source: RetentionArchiveSource, rows: Record<string, unknown>[]) => FormalReleasePlan
+
+/** The one owner of the delete SQL is retentionSourceRelease.ts; without it a rehearsal proves nothing. */
+export function formalReleasePlanBuilder(): FormalPlanBuilder {
+  const build = (sourceRelease as Record<string, unknown>).buildRetentionSourceReleasePlanPg
+  if (typeof build !== 'function') throw new Error('rehearsal_formal_release_plan_missing:needs_PR_965')
+  return build as FormalPlanBuilder
+}
 
 export const SCHEMA_VERSION = 'stockvision-cloudsql-pg-retention-rehearse-v1'
 export const REHEARSAL_MAX_BATCH_LIMIT = 250
 export const REHEARSAL_ALLOWED_PREFIX = 'rehearsal/'
 export const REHEARSAL_ALLOWED_DELETE_TARGETS: ReadonlySet<string> = new Set(['market.theme_signals'])
 export const TRIAL_MARKER_TABLE = 'sv_mirror.trial_import_marker_v1'
+export const TRIAL_MARKER_MAX_HOURS = 48
 export const ALLOWED_TRIAL_ENVIRONMENTS: ReadonlySet<string> = new Set([
   'staging',
   'trial_import',
@@ -202,6 +234,8 @@ const REDACTION_REGEXES: readonly RegExp[] = [
   /projects\/[A-Za-z0-9._-]+/g,
   /[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\.iam\.gserviceaccount\.com/gi,
   /[A-Za-z0-9._-]+\.workers\.dev/gi,
+  /\b[a-z][a-z0-9-]{4,}:[a-z]+-[a-z]+\d:[A-Za-z0-9-]+/g,
+  /\buser(?:name)? "[^"]+"/g,
 ]
 
 export function sanitizeText(input: string, extraSecrets: readonly string[] = []): string {
@@ -227,6 +261,9 @@ function extractDsnSecrets(dsn: string): string[] {
   }
   const mpw = dsn.match(/\bpassword\s*=\s*'?([^\s']+)'?/i)
   if (mpw?.[1]) secrets.push(mpw[1])
+  for (const mh of dsn.matchAll(/\bhost(?:addr)?\s*=\s*'?([^\s'&]+)'?/gi)) {
+    if (mh[1] !== 'localhost' && mh[1] !== '127.0.0.1') secrets.push(mh[1])
+  }
   return [...new Set(secrets.filter((s) => s.length >= 4))]
 }
 
@@ -538,10 +575,12 @@ export class PythonPsycopgExecutor implements PgQueryExecutor {
 
 /**
  * Mandatory staging / trial-import marker verification (SPEC §10 #2 — FAIL-CLOSED).
- * Refuses execution unless `sv_mirror.trial_import_marker_v1` exists and contains an active,
- * non-expired staging/trial_import/local_test row with `allow_rehearsal_delete = true`.
+ * Refuses execution unless `sv_mirror.trial_import_marker_v1` holds the named row, in a
+ * staging/trial_import/local_test environment, with `allow_rehearsal_delete = true`, not expired and
+ * with a lifetime of at most 48 hours. A leftover marker must not allow a delete after the cutover.
  */
-export async function verifyTrialImportMarker(pg: PgQueryExecutor): Promise<TrialMarkerInfo> {
+export async function verifyTrialImportMarker(pg: PgQueryExecutor, markerId: string): Promise<TrialMarkerInfo> {
+  if (!markerId) throw new Error('rehearsal_trial_marker_invalid:marker_id_required')
   const existsRes = await pg.query<{ exists: boolean }>(
     `SELECT EXISTS (
        SELECT 1 FROM information_schema.tables
@@ -561,11 +600,12 @@ export async function verifyTrialImportMarker(pg: PgQueryExecutor): Promise<Tria
   }>(
     `SELECT marker_id, environment, allow_rehearsal_delete, created_at, expires_at
        FROM sv_mirror.trial_import_marker_v1
-      WHERE allow_rehearsal_delete = true
-        AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
-      ORDER BY created_at DESC NULLS LAST
-      LIMIT 1`,
-    [],
+      WHERE marker_id = $1
+        AND allow_rehearsal_delete = true
+        AND created_at <= CURRENT_TIMESTAMP
+        AND expires_at > CURRENT_TIMESTAMP
+        AND expires_at <= created_at + make_interval(hours => $2::int)`,
+    [markerId, TRIAL_MARKER_MAX_HOURS],
   )
   const marker = rowRes.rows[0]
   if (!marker) {
@@ -589,8 +629,11 @@ async function resolveTargetCutoffPg(
   businessDate: string,
 ): Promise<string | null> {
   const { hotWindow } = resolveWorkerRetentionSource(target)
+  // Same clamp as retentionHotWindowDrain.ts: a future business date must not move the cutoff forward.
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const effectiveDate = businessDate <= today ? businessDate : today
   if (hotWindow.unit === 'days') {
-    return retentionHotDrainCutoff(businessDate, hotWindow.days, target.datasetId, businessDate)
+    return retentionHotDrainCutoff(effectiveDate, hotWindow.days, target.datasetId, today)
   }
   // Session-based cutoff (mirroring Worker's resolveSessionCutoffDate in retentionSessionCutoff.ts)
   const res = await pg.query<{ session_date: string | null }>(
@@ -599,7 +642,7 @@ async function resolveTargetCutoffPg(
       WHERE session_date <= $1
       ORDER BY session_date DESC
       LIMIT 1 OFFSET $2`,
-    [businessDate, hotWindow.days - 1],
+    [effectiveDate, hotWindow.days - 1],
   )
   const cutoff = res.rows[0]?.session_date ? String(res.rows[0].session_date).trim() : null
   return cutoff && ISO_DATE_RE.test(cutoff) ? cutoff : null
@@ -796,6 +839,7 @@ export interface RehearsalOptions {
   pythonBin: string
   repoRoot: string
   requireTrialMarker: boolean
+  markerId: string
 }
 
 export async function runRetentionRehearsal(opts: RehearsalOptions): Promise<RehearsalRunOutput> {
@@ -807,6 +851,7 @@ export async function runRetentionRehearsal(opts: RehearsalOptions): Promise<Reh
 
   if (opts.mode === 'rehearse') {
     assertDeleteTargetAllowed(opts.domain, opts.table, opts.limit)
+    formalReleasePlanBuilder()
   }
 
   const pg = new PythonPsycopgExecutor(opts.dsn, opts.pythonBin)
@@ -816,9 +861,12 @@ export async function runRetentionRehearsal(opts: RehearsalOptions): Promise<Reh
       opts.routingRevision,
     )
 
+    await pg.execute(`SET statement_timeout = '60s'`)
+    if (opts.mode === 'dry-run') await pg.execute('SET default_transaction_read_only = on')
+
     let marker: TrialMarkerInfo | null = null
     if (opts.requireTrialMarker || opts.mode === 'rehearse') {
-      marker = await verifyTrialImportMarker(pg)
+      marker = await verifyTrialImportMarker(pg, opts.markerId)
     }
 
     if (opts.mode === 'dry-run') {
@@ -922,90 +970,88 @@ export async function runRetentionRehearsal(opts: RehearsalOptions): Promise<Reh
     const archiveRelKey = `${normalizedPrefix}${opts.runId}/${target.domain}__${target.table}.json`
     const archiveFullPath = resolve(opts.archiveDir, archiveRelKey)
     mkdirSync(dirname(archiveFullPath), { recursive: true })
-    const archivePayload = JSON.stringify(
-      {
-        schema_version: 'stockvision-retention-rehearsal-archive-v1',
-        run_id: opts.runId,
-        artifact_id: artifactId,
-        domain: target.domain,
-        table: target.table,
+    // Same envelope as the formal R2 file (artifactLifecycle.ts writeEvidenceArtifact): rows sit in payload.rows.
+    const archivePayload = JSON.stringify({
+      schema_version: 'd1-retention-hot-window-drain-v1',
+      domain: `retention_${target.policyId}_${target.datasetId}`,
+      business_date: opts.businessDate,
+      payload: {
+        schema_version: 'd1-retention-hot-window-drain-v1',
+        policy_id: target.policyId,
+        dataset_id: target.datasetId,
+        source_domain: target.domain,
         cutoff_date: cutoffDate,
-        row_count: batchRows.length,
-        columns,
-        rows: batchRows,
+        rows: rowsForWorkerContract,
       },
-      null,
-      2,
-    )
+    })
     writeFileSync(archiveFullPath, archivePayload, 'utf8')
     const rawHash = await sha256Text(archivePayload)
     const checksum = rawHash.startsWith('sha256:') ? rawHash : `sha256:${rawHash}`
+
+    if ((await sha256Text(readFileSync(archiveFullPath, 'utf8'))) !== rawHash) {
+      throw new Error('rehearsal_archive_reread_checksum_mismatch')
+    }
 
     const batchIds = batchRows.map((r) => Number(r.id))
     const floorDataset = releasedFloorMarkerDataset(target.datasetId)
     const floorMarker = `${releasedFloorMarkerPrefix(target.datasetId)}${cutoffDate}`
     const prevFloorBeforeDelete = await loadReleasedFloorPg(pgExec, target.domain, target.datasetId)
 
-    // Step 2 (SPEC §7 PR-A exact transaction order):
-    // lock_timeout=5s -> advisory xact lock -> ordered FOR UPDATE -> exact column verify ->
-    // CTE DELETE + receipt INSERT (CHECK rolls back on count mismatch) -> monotonic floor raise
+    // Step 2: the formal 7-step plan, statement for statement (single owner: retentionSourceRelease.ts).
+    const plan = formalReleasePlanBuilder()(source, rowsForWorkerContract)
+    if (!plan.tableLockSql || !plan.floorLockSql || !plan.floorGuardShareSql || !plan.raiseFloorSql || plan.coldStatsSql) {
+      throw new Error('rehearsal_formal_release_plan_unexpected_shape')
+    }
+    const { tableLockSql, floorLockSql, floorGuardShareSql, raiseFloorSql } = plan
     let lockWaitMs = 0
     let deletedCount = 0
     let floorInsertedThisRun = false
     const releaseTable = sourceReleaseTable(target.domain)
 
     await pgExec.transaction!(async (tx) => {
-      await tx.execute("SET LOCAL lock_timeout = '5s'")
+      await verifyTrialImportMarker(tx, opts.markerId)
+      await tx.execute(plan.lockTimeoutSql)
       const lockStart = Date.now()
-      await tx.query(
-        "SELECT pg_advisory_xact_lock(hashtextextended('retention_source_release:market:theme_signals', 0))",
-        [],
-      )
+      await tx.query(plan.advisoryLockSql, plan.advisoryLockParams)
+      const saved = await tx.query(plan.selectReceiptSql, [artifactId])
+      if (saved.rows.length > 0) throw new Error(`rehearsal_run_id_already_released:${artifactId}`)
+      await tx.execute(tableLockSql)
+      await tx.query(plan.rowLockSql, [plan.rowsJson])
       lockWaitMs = Date.now() - lockStart
 
-      const locked = await tx.query<Record<string, unknown>>(
-        `SELECT ${quotedCols}
-           FROM "market"."theme_signals"
-          WHERE "id" = ANY($1::bigint[])
-          ORDER BY "id" ASC
-          FOR UPDATE`,
-        [batchIds],
-      )
-      const preDiffs = diffRowSnapshots(batchRows, locked.rows, 'id', columns)
-      if (preDiffs.length > 0) {
-        throw new Error(`rehearsal_exact_match_drift:${preDiffs[0]}`)
+      const verified = await tx.query<{ expected_count: number; matched_count: number }>(plan.verifySql, [
+        plan.rowsJson,
+        cutoffDate,
+      ])
+      const { expected_count: expected, matched_count: matched } = verified.rows[0]
+      if (Number(expected) !== batchRows.length || Number(matched) !== batchRows.length) {
+        throw new Error(`rehearsal_exact_match_drift:${matched}_of_${expected}`)
       }
 
-      const delRec = await tx.query<{ row_count: number }>(
-        `WITH del AS (
-           DELETE FROM "market"."theme_signals"
-            WHERE "id" = ANY($1::bigint[])
-              AND "date" < $2
-           RETURNING "id"
-         )
-         INSERT INTO "market"."${releaseTable}" ("artifact_id", "checksum", "dataset_id", "row_count")
-         VALUES ($3, $4, $5, CASE WHEN (SELECT COUNT(*) FROM del) = $6 THEN $6 ELSE -1 END)
-         RETURNING "row_count"`,
-        [batchIds, cutoffDate, artifactId, checksum, target.datasetId, batchRows.length],
-      )
+      const delRec = await tx.query<{ row_count: number }>(plan.atomicDeleteAndReceiptSql, [
+        plan.rowsJson,
+        cutoffDate,
+        artifactId,
+        checksum,
+        target.datasetId,
+        batchRows.length,
+      ])
       deletedCount = Number(delRec.rows[0]?.row_count ?? 0)
       if (deletedCount !== batchRows.length) {
         throw new Error(`rehearsal_delete_count_mismatch:${deletedCount}_vs_${batchRows.length}`)
       }
 
-      if (isMarketReleasedFloorDataset(target.datasetId)) {
-        const floorRes = await tx.query<{ artifact_id: string }>(
-          `INSERT INTO "market"."${releaseTable}" ("artifact_id", "checksum", "dataset_id", "row_count")
-           SELECT $1, $2, $3, $4
-            WHERE NOT EXISTS (
-              SELECT 1 FROM "market"."${releaseTable}"
-               WHERE "dataset_id" = $5 AND "artifact_id" >= $6
-            )
-           RETURNING "artifact_id"`,
-          [floorMarker, checksum, floorDataset, batchRows.length, floorDataset, floorMarker],
-        )
-        floorInsertedThisRun = floorRes.rows.length > 0
-      }
+      await tx.query(floorLockSql, [])
+      await tx.query(floorGuardShareSql, [floorDataset, floorMarker])
+      const raised = await tx.execute(raiseFloorSql, [
+        floorMarker,
+        checksum,
+        floorDataset,
+        batchRows.length,
+        floorDataset,
+        floorMarker,
+      ])
+      floorInsertedThisRun = raised.rowCount > 0
     })
 
     const rowsAfterRes = await pgExec.query<{ cnt: number }>(
@@ -1024,16 +1070,17 @@ export async function runRetentionRehearsal(opts: RehearsalOptions): Promise<Reh
     if (opts.restore) {
       // Step 3 (SPEC §10 #3): Read archive back, verify checksum, handle released_before_date floor,
       // restore rows verbatim, and verify 0-diff column-by-column & key-by-key!
-      await verifyTrialImportMarker(pgExec)
+      await verifyTrialImportMarker(pgExec, opts.markerId)
       const rereadRaw = readFileSync(archiveFullPath, 'utf8')
       const rereadHash = await sha256Text(rereadRaw)
       const rereadChecksum = rereadHash.startsWith('sha256:') ? rereadHash : `sha256:${rereadHash}`
       if (rereadChecksum !== checksum) {
         throw new Error('rehearsal_archive_reread_checksum_mismatch')
       }
-      const parsedArchive = JSON.parse(rereadRaw) as {
-        columns: string[]
-        rows: Record<string, unknown>[]
+      const archived = (JSON.parse(rereadRaw) as { payload: { rows: Record<string, unknown>[] } }).payload.rows
+      const parsedArchive = {
+        columns: Object.keys(archived[0]).filter((c) => c !== '__cursor_key' && c !== '__archive_date'),
+        rows: archived,
       }
 
       const placeholders = parsedArchive.columns.map((_, i) => `$${i + 1}`).join(', ')
@@ -1074,42 +1121,40 @@ export async function runRetentionRehearsal(opts: RehearsalOptions): Promise<Reh
           await tx.execute(`ALTER TABLE "market"."theme_signals" DISABLE TRIGGER "${tg}"`)
         }
 
-        try {
+        // A failure rolls the whole transaction back, including the trigger state.
+        await tx.execute(
+          `DELETE FROM "market"."${releaseTable}" WHERE "artifact_id" = $1`,
+          [artifactId],
+        )
+        if (floorInsertedThisRun) {
           await tx.execute(
-            `DELETE FROM "market"."${releaseTable}" WHERE "artifact_id" = $1`,
-            [artifactId],
+            `DELETE FROM "market"."${releaseTable}" WHERE "dataset_id" = $1 AND "artifact_id" = $2`,
+            [floorDataset, floorMarker],
           )
-          if (floorInsertedThisRun) {
-            await tx.execute(
-              `DELETE FROM "market"."${releaseTable}" WHERE "dataset_id" = $1 AND "artifact_id" = $2`,
-              [floorDataset, floorMarker],
-            )
-          }
+        }
 
-          for (const row of parsedArchive.rows) {
-            const vals = parsedArchive.columns.map((c) => row[c] ?? null)
-            await tx.execute(
-              `INSERT INTO "market"."theme_signals" (${insertCols})${overridingClause} VALUES (${placeholders})`,
-              vals,
-            )
-          }
-
-          // Re-sync identity/serial sequence for theme_signals.id if present
-          await tx.query(
-            `SELECT CASE
-               WHEN pg_get_serial_sequence('market.theme_signals', 'id') IS NOT NULL
-               THEN setval(pg_get_serial_sequence('market.theme_signals', 'id'),
-                           COALESCE((SELECT MAX(id) FROM "market"."theme_signals"), 1), true)
-               ELSE NULL
-             END`,
+        for (const row of parsedArchive.rows) {
+          const vals = parsedArchive.columns.map((c) => row[c] ?? null)
+          await tx.execute(
+            `INSERT INTO "market"."theme_signals" (${insertCols})${overridingClause} VALUES (${placeholders})`,
+            vals,
           )
-        } finally {
-          for (const tg of floorTrgs) {
-            await tx.execute(`ALTER TABLE "market"."theme_signals" ENABLE TRIGGER "${tg}"`)
-          }
-          for (const tg of immDelTrgs) {
-            await tx.execute(`ALTER TABLE "market"."${releaseTable}" ENABLE TRIGGER "${tg}"`)
-          }
+        }
+
+        // Re-sync identity/serial sequence for theme_signals.id if present
+        await tx.query(
+          `SELECT CASE
+             WHEN pg_get_serial_sequence('market.theme_signals', 'id') IS NOT NULL
+             THEN setval(pg_get_serial_sequence('market.theme_signals', 'id'),
+                         COALESCE((SELECT MAX(id) FROM "market"."theme_signals"), 1), true)
+             ELSE NULL
+           END`,
+        )
+        for (const tg of floorTrgs) {
+          await tx.execute(`ALTER TABLE "market"."theme_signals" ENABLE TRIGGER "${tg}"`)
+        }
+        for (const tg of immDelTrgs) {
+          await tx.execute(`ALTER TABLE "market"."${releaseTable}" ENABLE TRIGGER "${tg}"`)
         }
       })
 
@@ -1210,6 +1255,7 @@ function parseCliArgs(argv: string[]): RehearsalOptions {
     throw new Error(`rehearsal_invalid_mode:${modeRaw}`)
   }
   const dsnEnv = getFlag('--dsn-env')
+  if (modeRaw === 'rehearse' && !dsnEnv) throw new Error('rehearsal_dsn_env_required')
   const dsnCandidates = dsnEnv ? [dsnEnv] : ['CLOUDSQL_TEST_PG_DSN', 'PG_REHEARSE_DSN', 'CLOUDSQL_DSN']
   let dsn = ''
   for (const envName of dsnCandidates) {
@@ -1245,6 +1291,7 @@ function parseCliArgs(argv: string[]): RehearsalOptions {
     pythonBin: getFlag('--python-bin') ?? process.env.PG_PYTHON ?? 'python3',
     repoRoot,
     requireTrialMarker: !hasFlag('--skip-marker-on-dry-run'),
+    markerId: (getFlag('--marker-id') ?? '').trim(),
   }
 }
 

@@ -67,12 +67,25 @@ AUTOVACUUM_6_TABLES: tuple[tuple[str, str], ...] = (
 )
 
 G4_MIGRATION_PATH = (
-    REPO_ROOT / "scripts/cloudsql/pg_migrations/learning/0069_oof_hits_and_audit_json_pending_indexes.sql"
+    REPO_ROOT / "scripts/cloudsql/pg_migrations/sv_compat/0003_strategy_decision_log_ref_v2_pending_index.sql"
 )
 AUTOVACUUM_MIGRATION_PATH = (
-    REPO_ROOT / "scripts/cloudsql/pg_migrations/sv_compat/0002_retention_autovacuum_tuning.sql"
+    REPO_ROOT / "scripts/cloudsql/pg_migrations/sv_compat/0004_retention_autovacuum_tuning.sql"
 )
 REHEARSE_TS_PATH = REPO_ROOT / "scripts/cloudsql/pg_retention_rehearse.ts"
+TRIAL_MARKER_SQL_PATH = REPO_ROOT / "scripts/cloudsql/trial_import_marker_v1.sql"
+MARKER_ID = "trial-2027-01-02"
+# The rehearsal delete runs only the formal plan of PR #965. Until PR #965 is in the base it must refuse.
+FORMAL_PLAN_PRESENT = "export function buildRetentionSourceReleasePlanPg(" in (
+    REPO_ROOT / "worker/src/lib/retentionSourceRelease.ts"
+).read_text(encoding="utf-8")
+# Evidence for the conditions a single-table unit case does not exercise.
+FULL_EVIDENCE: dict[str, Any] = {
+    "consecutive_lock_timeouts": 0,
+    "max_7d_deleted_rows": 100,
+    "t0_utc": "2027-01-09T02:00:00Z",
+    "d1_receipts": [],
+}
 
 
 def _require_dsn() -> str:
@@ -146,8 +159,11 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
             conn.execute(AUTOVACUUM_MIGRATION_PATH.read_text(encoding="utf-8"))
 
             # Apply G4 index migration (tx=off, CONCURRENTLY) — drop first to prove migration creates it cleanly
+            indexdef_sql = "SELECT pg_get_indexdef('learning.idx_strategy_decision_log_ref_v2_pending'::regclass)"
+            cls.g4_indexdef_from_builder = conn.execute(indexdef_sql).fetchone()[0]
             conn.execute('DROP INDEX IF EXISTS "learning"."idx_strategy_decision_log_ref_v2_pending"')
             conn.execute(G4_MIGRATION_PATH.read_text(encoding="utf-8"))
+            cls.g4_indexdef_from_migration = conn.execute(indexdef_sql).fetchone()[0]
 
     # ------------------------------------------------------------------
     # 1. Migration headers & s1_exclusions.json contract
@@ -156,10 +172,16 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
         excl = json.loads((REPO_ROOT / "scripts/cloudsql/s1_exclusions.json").read_text(encoding="utf-8"))
         self.assertEqual(excl["excluded_indexes"], [])
 
+        # `IF NOT EXISTS` hides a different definition: build_pg_ddl and the migration must build the same index.
+        self.assertEqual(self.g4_indexdef_from_builder, self.g4_indexdef_from_migration)
         g4_sql = G4_MIGRATION_PATH.read_text(encoding="utf-8")
         self.assertIn("-- pg-migrate: kind=additive", g4_sql)
         self.assertIn("-- pg-migrate: tx=off", g4_sql)
-        self.assertIn('CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_strategy_decision_log_ref_v2_pending"', g4_sql)
+        self.assertIn("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_strategy_decision_log_ref_v2_pending", g4_sql)
+        # PR #944 / #937 / #945 own 0002; migration numbers stay unique per domain directory.
+        numbers = [f.name[:4] for f in G4_MIGRATION_PATH.parent.glob("*.sql")]
+        self.assertEqual(len(numbers), len(set(numbers)))
+        self.assertNotIn("sv_compat/0002_retention", str(AUTOVACUUM_MIGRATION_PATH))
         # Card #74 §6: tx=off MUST be single statement only
         non_comment_stmts = [
             s.strip()
@@ -439,6 +461,24 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
         self.assertNotIn("10.99.88.77", combined)
         self.assertNotIn("postgresql://", combined.lower())
 
+        # key=value DSN with a Cloud SQL socket path: instance name and user must not leak either
+        instance = ":".join(["my-proj-x", "asia-east1", "inst-secret"])
+        for mod, fn in ((pcc, "collect_pg_capacity_snapshot"), (prc, "load_pg_release_state")):
+            kwargs = {} if mod is pcc else {"domain": "market", "table": "theme_signals"}
+            with self.assertRaises(RuntimeError) as ctx:
+                getattr(mod, fn)(f"host=/cloudsql/{instance} user=svc-user-x password={fake_pw} dbname=sv", **kwargs)
+            for token in ("my-proj-x", "inst-secret", fake_pw):
+                self.assertNotIn(token, str(ctx.exception))
+
+        # The 6 autovacuum settings are read back: pg_catalog_diff and `baseline` cannot see them
+        self.assertEqual(report["autovacuum_tuning_missing"], [])
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("ALTER TABLE ops.screener_funnel_items RESET (autovacuum_vacuum_scale_factor)")
+            snap = pcc.collect_pg_capacity_snapshot(self.dsn)
+            self.assertEqual(snap["autovacuum_tuning_missing"], ["ops.screener_funnel_items"])
+            self.assertEqual(snap["exit_code"], 1)
+            conn.execute(AUTOVACUUM_MIGRATION_PATH.read_text(encoding="utf-8"))
+
     # ------------------------------------------------------------------
     # Helper: seed market trading sessions + theme_signals + other active tables
     # ------------------------------------------------------------------
@@ -601,6 +641,10 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                     "2026-10-28",
                     "--max-7d-deleted-rows",
                     "10",
+                    "--consecutive-lock-timeouts",
+                    "0",
+                    "--skip-condition",
+                    "d1_post_t0_receipts",
                 ],
                 env=env,
                 capture_output=True,
@@ -624,7 +668,12 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 archived_keys=[1, 2, 3, 4, 5],
                 deleted_keys=[1, 2, 3, 4, 5],
                 key_diff_mode=True,
+                cold_rows_before=40,
                 business_date="2026-10-28",
+                consecutive_lock_timeouts=0,
+                max_7d_deleted_rows=100,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertTrue(res_keydiff["ok"], f"Key-diff PASS failed: {res_keydiff['stop_conditions']}")
 
@@ -634,6 +683,10 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 dsn=self.dsn,
                 archive_file=arch_file,
                 business_date="2026-10-28",
+                consecutive_lock_timeouts=0,
+                max_7d_deleted_rows=100,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertFalse(res_r1a["ok"])
             self.assertIn("row_count_mismatch", res_r1a["stop_codes"])
@@ -647,7 +700,12 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 archived_keys=[1, 2, 3, 4, 6],
                 deleted_keys=[1, 2, 3, 4, 6],  # id=6 is still in PG!
                 key_diff_mode=True,
+                cold_rows_before=40,
                 business_date="2026-10-28",
+                consecutive_lock_timeouts=0,
+                max_7d_deleted_rows=100,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertFalse(res_r1b["ok"])
             self.assertIn("row_count_mismatch", res_r1b["stop_codes"])
@@ -660,6 +718,10 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 dsn=self.dsn,
                 archive_file=bad_arch,
                 business_date="2026-10-28",
+                consecutive_lock_timeouts=0,
+                max_7d_deleted_rows=100,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertFalse(res_r2["ok"])
             self.assertIn("r2_checksum_mismatch", res_r2["stop_codes"])
@@ -670,6 +732,10 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 dsn=self.dsn,
                 archive_file=arch_file,
                 business_date="2026-10-28",
+                consecutive_lock_timeouts=0,
+                max_7d_deleted_rows=100,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertFalse(res_r3["ok"])
             self.assertIn("cutoff_inside_hot_window", res_r3["stop_codes"])
@@ -681,6 +747,9 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 archive_file=arch_file,
                 business_date="2026-10-28",
                 consecutive_lock_timeouts=2,
+                max_7d_deleted_rows=100,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertTrue(res_r4_ok["ok"])
             res_r4_stop = prc.verify_retention_live(
@@ -689,6 +758,9 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 archive_file=arch_file,
                 business_date="2026-10-28",
                 consecutive_lock_timeouts=3,
+                max_7d_deleted_rows=100,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertFalse(res_r4_stop["ok"])
             self.assertIn("consecutive_lock_timeouts", res_r4_stop["stop_codes"])
@@ -699,6 +771,10 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 dsn=self.dsn,
                 archive_file=arch_file,
                 business_date="2026-10-28",
+                consecutive_lock_timeouts=0,
+                max_7d_deleted_rows=100,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertFalse(res_r5_stop["ok"])
             self.assertIn("batch_elapsed_exceeded", res_r5_stop["stop_codes"])
@@ -711,6 +787,9 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 business_date="2026-10-28",
                 nightly_deleted_rows=300,
                 max_7d_deleted_rows=100,
+                consecutive_lock_timeouts=0,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertTrue(res_r6_ok["ok"])
             res_r6_stop = prc.verify_retention_live(
@@ -720,6 +799,9 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 business_date="2026-10-28",
                 nightly_deleted_rows=301,
                 max_7d_deleted_rows=100,
+                consecutive_lock_timeouts=0,
+                t0_utc="2027-01-09T02:00:00Z",
+                d1_receipts=[],
             )
             self.assertFalse(res_r6_stop["ok"])
             self.assertIn("nightly_delete_spike", res_r6_stop["stop_codes"])
@@ -751,6 +833,8 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 business_date="2026-10-28",
                 t0_utc="2027-01-09T02:00:00Z",
                 d1_sqlite_path=d1_db_path,
+                consecutive_lock_timeouts=0,
+                max_7d_deleted_rows=100,
             )
             self.assertTrue(res_r7_ok["ok"])
 
@@ -769,9 +853,106 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 business_date="2026-10-28",
                 t0_utc="2027-01-09T02:00:00Z",
                 d1_sqlite_path=d1_db_path,
+                consecutive_lock_timeouts=0,
+                max_7d_deleted_rows=100,
             )
             self.assertFalse(res_r7_stop["ok"])
             self.assertIn("d1_post_t0_retention_receipt", res_r7_stop["stop_codes"])
+
+            # RED #8: evidence not supplied is never "ok" (R2 never read, no 7-day max, no T0 receipts)
+            res_nc = prc.verify_retention_live(base_receipt, dsn=self.dsn, business_date="2026-10-28")
+            self.assertFalse(res_nc["ok"])
+            self.assertEqual(
+                set(res_nc["not_checked"]),
+                {"r2_checksum", "consecutive_lock_timeouts", "nightly_delete_spike", "d1_post_t0_receipts"},
+            )
+            self.assertIsNone(res_nc["checks"]["r2_checksum"]["ok"])
+
+            def check(rec: dict[str, Any], **kw: Any) -> dict[str, Any]:
+                args = {"dsn": self.dsn, "archive_file": arch_file, "business_date": "2026-10-28", **FULL_EVIDENCE, **kw}
+                return prc.verify_retention_live(rec, **args)
+
+            self.assertTrue(check(base_receipt)["ok"])
+
+            # RED #9: formal R2 envelope (rows in payload.rows, artifactLifecycle.ts) with 3 of the 5 rows
+            for n_rows, want_ok in ((5, True), (3, False)):
+                envelope = json.dumps(
+                    {
+                        "schema_version": "d1-retention-hot-window-drain-v1",
+                        "domain": "retention_market_theme_signals",
+                        "business_date": "2026-10-28",
+                        "payload": {"rows": [{**r, "__cursor_key": r["id"]} for r in payload_obj["rows"][:n_rows]]},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                env_file = td_path / f"envelope{n_rows}.json"
+                env_file.write_bytes(envelope)
+                env_ck = "sha256:" + hashlib.sha256(envelope).hexdigest()
+                with psycopg.connect(self.dsn, autocommit=True) as conn:
+                    conn.execute(
+                        "INSERT INTO market.market_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count)"
+                        " VALUES (%s, %s, 'theme_signals', 5)",
+                        (f"env-{n_rows}", env_ck),
+                    )
+                res_env = check({**base_receipt, "artifact_id": f"env-{n_rows}", "checksum": env_ck}, archive_file=env_file)
+                self.assertEqual(res_env["ok"], want_ok, res_env["stop_conditions"])
+
+            # RED #10: receipt of another dataset / wrong engine / empty field
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(
+                    "INSERT INTO market.market_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count)"
+                    " VALUES ('other-ds', %s, 'stock_theme_features', 5)",
+                    (checksum,),
+                )
+            self.assertIn("row_count_mismatch", check({**base_receipt, "artifact_id": "other-ds"})["stop_codes"])
+            self.assertIn("source_engine_invalid", check({**base_receipt, "source_engine": "d1"})["stop_codes"])
+            self.assertIn("receipt_fields_missing", check({**base_receipt, "git_sha": None})["stop_codes"])
+
+            # A deleted row without an archived row / PG receipt with another checksum / D1 receipt exactly at T0
+            self.assertIn("row_count_mismatch", check({**base_receipt, "archived_rows": 4})["stop_codes"])
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(
+                    "INSERT INTO market.market_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count)"
+                    " VALUES ('other-ck', %s, 'theme_signals', 5)",
+                    ("sha256:" + "0" * 64,),
+                )
+            res_ck = check({**base_receipt, "artifact_id": "other-ck"}, archive_file=None, skip_conditions=("r2_checksum",))
+            self.assertIn("r2_checksum_mismatch", res_ck["stop_codes"])
+            at_t0 = [{"artifact_id": "a", "dataset_id": "theme_signals", "released_at": FULL_EVIDENCE["t0_utc"]}]
+            self.assertIn("d1_post_t0_retention_receipt", check(base_receipt, d1_receipts=at_t0)["stop_codes"])
+
+            # RED #11: one extra cold row deleted, hidden by one concurrent hot insert
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute('DELETE FROM "market"."theme_signals" WHERE id = 40')
+                conn.execute(
+                    "INSERT INTO market.theme_signals (id, date, concept, source, score, generated_at)"
+                    " OVERRIDING SYSTEM VALUE VALUES (900, '2026-10-20', 'hot-new', 'news_v2', 1, 'x')"
+                )
+            keys = [1, 2, 3, 4, 5]
+            kd = {"key_diff_mode": True, "archived_keys": keys, "deleted_keys": keys}
+            self.assertIn("condition_not_checked", check(base_receipt, **kd)["stop_codes"])
+            self.assertIn("row_count_mismatch", check(base_receipt, cold_rows_before=40, **kd)["stop_codes"])
+
+            # RED #12: archive holds rows 1-5 but the deleted rows were 6-10
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute('DELETE FROM "market"."theme_signals" WHERE id BETWEEN 6 AND 10')
+            res_other = check(
+                {**base_receipt, "rows_after": 40},
+                key_diff_mode=True,
+                archived_keys=[6, 7, 8, 9, 10],
+                deleted_keys=[6, 7, 8, 9, 10],
+            )
+            self.assertIn("were not the archived rows", res_other["stop_conditions"][0]["detail"])
+
+            # RED #13: fewer sessions than the hot window (Worker deletes nothing) / floor row missing
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("DELETE FROM market.market_trading_sessions WHERE session_date > '2026-07-20'")
+            self.assertIn("cutoff_inside_hot_window", check(base_receipt)["stop_codes"])
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute('ALTER TABLE "market"."market_retention_releases_v1" DISABLE TRIGGER ALL')
+                conn.execute("DELETE FROM market.market_retention_releases_v1 WHERE dataset_id LIKE '%:released_floor'")
+                conn.execute('ALTER TABLE "market"."market_retention_releases_v1" ENABLE TRIGGER ALL')
+            self.assertIn("released_floor_mismatch", check(base_receipt)["stop_codes"])
 
     # ------------------------------------------------------------------
     # 6. pg_retention_rehearse.ts live PG16 PASS + ALL Safety Guards RED
@@ -787,7 +968,10 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
             env["CLOUDSQL_TEST_PG_DSN"] = self.dsn
             env["PG_PYTHON"] = sys.executable
             return subprocess.run(
-                [str(tsx_bin), str(REHEARSE_TS_PATH), "--archive-dir", str(td), *args],
+                [
+                    str(tsx_bin), str(REHEARSE_TS_PATH), "--archive-dir", str(td),
+                    "--dsn-env", "CLOUDSQL_TEST_PG_DSN", "--marker-id", MARKER_ID, *args,
+                ],
                 cwd=str(REPO_ROOT),
                 env=env,
                 capture_output=True,
@@ -798,53 +982,67 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rehearse_ts_") as td_str:
             td = Path(td_str)
 
+            rehearse_args = [
+                "--mode", "rehearse", "--domain", "market", "--table", "theme_signals", "--business-date", "2026-10-28",
+            ]
+            # Marker guards are shared by both modes; dry-run reaches them without the formal delete plan.
+            marker_mode = rehearse_args if FORMAL_PLAN_PRESENT else ["--mode", "dry-run", "--business-date", "2026-10-28"]
+
+            # GUARD RED #0: the delete SQL has one owner. Without PR #965 the rehearsal refuses to delete.
+            ts_src = REHEARSE_TS_PATH.read_text(encoding="utf-8")
+            self.assertNotIn('DELETE FROM "market"."theme_signals"', ts_src)
+            if not FORMAL_PLAN_PRESENT:
+                p_no_plan = _run_rehearse(rehearse_args, td)
+                self.assertNotEqual(p_no_plan.returncode, 0)
+                self.assertIn("rehearsal_formal_release_plan_missing", p_no_plan.stderr)
+
             # GUARD RED #1: Missing sv_mirror.trial_import_marker_v1 -> FAIL CLOSED
-            p_no_marker = _run_rehearse(
-                ["--mode", "rehearse", "--domain", "market", "--table", "theme_signals", "--business-date", "2026-10-28", "--limit", "10"],
-                td,
-            )
+            p_no_marker = _run_rehearse(marker_mode, td)
             self.assertNotEqual(p_no_marker.returncode, 0)
             self.assertIn("rehearsal_trial_marker_missing", p_no_marker.stderr)
 
-            # Confirm 0 rows deleted when marker missing
+            # GUARD RED #2: production / no expiry / over 48 hours / expired / other marker id -> FAIL CLOSED
+            bad_markers = (
+                (MARKER_ID, "production", "now()", "now() + interval '1 hour'"),
+                (MARKER_ID, "trial_import", "now()", "NULL"),
+                (MARKER_ID, "trial_import", "now()", "now() + interval '49 hours'"),
+                (MARKER_ID, "trial_import", "now() - interval '3 hours'", "now() - interval '1 hour'"),
+                ("someone-else", "trial_import", "now()", "now() + interval '1 hour'"),
+            )
             with psycopg.connect(self.dsn, autocommit=True) as conn:
                 self.assertEqual(conn.execute('SELECT COUNT(*) FROM "market"."theme_signals"').fetchone()[0], 50)
-
-                # Create marker table with disallowed production environment -> GUARD RED #2
                 conn.execute('CREATE SCHEMA IF NOT EXISTS "sv_mirror"')
+                # Hand-made table without the CHECK constraints: the tool itself must refuse.
                 conn.execute(
-                    """
-                    CREATE TABLE "sv_mirror"."trial_import_marker_v1" (
-                      marker_id TEXT PRIMARY KEY,
-                      environment TEXT NOT NULL,
-                      allow_rehearsal_delete BOOLEAN NOT NULL DEFAULT FALSE,
-                      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                      expires_at TIMESTAMPTZ
+                    "CREATE TABLE sv_mirror.trial_import_marker_v1 (marker_id TEXT PRIMARY KEY, environment TEXT,"
+                    " allow_rehearsal_delete BOOLEAN, created_at TIMESTAMPTZ, expires_at TIMESTAMPTZ)"
+                )
+            for mid, env_name, created, expires in bad_markers:
+                with psycopg.connect(self.dsn, autocommit=True) as conn:
+                    conn.execute("DELETE FROM sv_mirror.trial_import_marker_v1")
+                    conn.execute(
+                        "INSERT INTO sv_mirror.trial_import_marker_v1"
+                        f" VALUES (%s, %s, true, {created}, {expires})",
+                        (mid, env_name),
                     )
-                    """
-                )
-                conn.execute(
-                    """
-                    INSERT INTO "sv_mirror"."trial_import_marker_v1" (marker_id, environment, allow_rehearsal_delete)
-                    VALUES ('bad-prod', 'production', true)
-                    """
-                )
+                p_bad = _run_rehearse(marker_mode, td)
+                self.assertNotEqual(p_bad.returncode, 0, (mid, env_name, expires))
+                self.assertIn("rehearsal_trial_marker_invalid", p_bad.stderr)
 
-            p_bad_marker = _run_rehearse(
-                ["--mode", "rehearse", "--domain", "market", "--table", "theme_signals", "--business-date", "2026-10-28", "--limit", "10"],
-                td,
-            )
-            self.assertNotEqual(p_bad_marker.returncode, 0)
-            self.assertIn("rehearsal_trial_marker_invalid", p_bad_marker.stderr)
-
-            # Insert valid staging/trial_import marker
+            # The committed DDL rejects a marker without a short expiry
             with psycopg.connect(self.dsn, autocommit=True) as conn:
-                conn.execute('DELETE FROM "sv_mirror"."trial_import_marker_v1"')
+                conn.execute("DROP TABLE sv_mirror.trial_import_marker_v1")
+                conn.execute(TRIAL_MARKER_SQL_PATH.read_text(encoding="utf-8"))
+                for expires in ("NULL", "now() + interval '49 hours'"):
+                    with self.assertRaises(psycopg.errors.IntegrityError):
+                        conn.execute(
+                            "INSERT INTO sv_mirror.trial_import_marker_v1 (marker_id, environment, allow_rehearsal_delete, expires_at)"
+                            f" VALUES ('x', 'trial_import', true, {expires})"
+                        )
                 conn.execute(
-                    """
-                    INSERT INTO "sv_mirror"."trial_import_marker_v1" (marker_id, environment, allow_rehearsal_delete)
-                    VALUES ('trial-2027-01-02', 'trial_import', true)
-                    """
+                    "INSERT INTO sv_mirror.trial_import_marker_v1 (marker_id, environment, allow_rehearsal_delete, expires_at)"
+                    " VALUES (%s, 'trial_import', true, now() + interval '1 hour')",
+                    (MARKER_ID,),
                 )
 
             # GUARD RED #3: learning delete strictly forbidden (dual-write protection)
@@ -877,6 +1075,19 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
             self.assertNotEqual(p_over_limit.returncode, 0)
             self.assertIn("rehearsal_batch_limit_exceeded", p_over_limit.stderr)
 
+            # A future business date must not move the cutoff past today, even if later sessions are already
+            # listed (Worker clamps the same way)
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(
+                    "INSERT INTO market.market_trading_sessions (session_date, source, sample_size)"
+                    " SELECT (DATE '2039-01-01' + g)::text, 'future', 1 FROM generate_series(0, 99) AS g"
+                )
+            p_future = _run_rehearse(["--mode", "dry-run", "--business-date", "2039-12-31"], td)
+            self.assertEqual(p_future.returncode, 0, p_future.stderr)
+            self.assertLess(json.loads(p_future.stdout)["receipt"]["cutoff_date"], "2039-01-01")
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("DELETE FROM market.market_trading_sessions WHERE source = 'future'")
+
             # PASS #1: 5-table dry-run (`--mode dry-run --all-active`)
             p_dry = _run_rehearse(
                 ["--mode", "dry-run", "--all-active", "--business-date", "2026-10-28", "--run-id", "dry-5tbl"],
@@ -903,6 +1114,21 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                     """
                 ).fetchall()
             self.assertEqual(len(pre_rows), 50)
+
+            if not FORMAL_PLAN_PRESENT:
+                return  # The refusal is asserted above; delete + restore run once PR #965 is in the base.
+
+            # GUARD RED: an uncommitted insert below the coming floor. The formal table lock waits for it (5s) and
+            # gives up; without the lock that row would commit below the released floor.
+            with psycopg.connect(self.dsn) as writer:
+                writer.execute(
+                    "INSERT INTO market.theme_signals (id, date, concept, source, score, generated_at)"
+                    " OVERRIDING SYSTEM VALUE VALUES (9001, '2026-06-01', 'inflight', 'news_v2', 1, 'x')"
+                )
+                p_lock = _run_rehearse([*rehearse_args, "--limit", "5", "--run-id", "reh-lock"], td)
+                writer.rollback()
+            self.assertNotEqual(p_lock.returncode, 0)
+            self.assertIn("lock timeout", p_lock.stderr)
 
             # PASS #2: Full round-trip rehearse (bounded delete 25 rows + floor-aware restore + 0-diff verify!)
             p_reh = _run_rehearse(
@@ -988,7 +1214,9 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
                 key_column="id",
                 archived_keys=norest_out["archived_keys"],
                 deleted_keys=norest_out["deleted_keys"],
+                cold_rows_before=norest_out["receipt"]["candidates"],
                 business_date="2026-10-28",
+                **FULL_EVIDENCE,
             )
             self.assertTrue(chk["ok"], f"pg_retention_check failed on rehearse output: {chk['stop_conditions']}")
 

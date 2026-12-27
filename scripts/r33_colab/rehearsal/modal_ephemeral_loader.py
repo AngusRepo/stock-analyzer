@@ -23,13 +23,16 @@ board#888, and CR r1 fixes (F1 & S1):
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import json
 import math
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -62,6 +65,8 @@ from .modal_container_worker import (
     _run_torch_serving_forward,
     _verify_official_flow_metadata,
     _verify_variant_challenger_receipt,
+    extract_alias_expected_symbols,
+    symbols_sha256,
 )
 
 # Hard USD budget caps per Wei D7 / board#888 (NOT overridable upward).
@@ -75,6 +80,33 @@ CARD_BUDGET_CAPS_USD: Mapping[str, float] = {
 # Conservative Modal hourly billing rates from SPEC V4 (used to compute actual cost from elapsed_s).
 MODAL_L4_GPU_USD_PER_HOUR: float = 1.12
 MODAL_CPU_USD_PER_HOUR: float = 0.29
+
+# Supported Modal GPU types (default L4 for formal serving; conservative upper-bound hourly rates).
+DEFAULT_MODAL_GPU_TYPE: str = "L4"
+MODAL_GPU_HOURLY_RATES_USD: Mapping[str, float] = {
+    "L4": MODAL_L4_GPU_USD_PER_HOUR,
+    "A10": 1.54,
+    "A100": 3.50,
+    "A100-40GB": 2.94,
+    "A100-80GB": 3.50,
+}
+ALLOWED_MODAL_GPU_TYPES: tuple[str, ...] = tuple(MODAL_GPU_HOURLY_RATES_USD.keys())
+
+# Per-alias payload slicing & ephemeral Modal Volume transport for large payloads (e.g. TimeXer ~412 MB).
+EPHEMERAL_PAYLOAD_MOUNT: str = "/mnt/r33-ephemeral-payload"
+DEFAULT_RPC_PAYLOAD_MAX_BYTES: int = 4 * 1024 * 1024  # 4 MiB
+_HEAVY_FIXTURE_DATA_KEYS: frozenset[str] = frozenset({
+    "features",
+    "timexer_inputs",
+    "histories",
+    "feature_histories",
+    "nf_dataframe",
+    "series_list",
+    "serving_window",
+    "x_seq",
+    "payloads",
+    "alstm_payloads",
+})
 
 # Pre-call conservative admission estimates (used ONLY for pre-flight cap gate, NEVER recorded as actual spend).
 DEFAULT_GPU_LOAD_ESTIMATE_USD: float = 0.04
@@ -311,12 +343,57 @@ def resolve_hard_budget_cap(card_id: str, *, max_budget_usd: float | None = None
     return hard_cap
 
 
-def compute_modal_cost_usd(*, elapsed_s: float, requires_gpu: bool) -> float:
-    """Compute actual USD cost from real container elapsed seconds using SPEC V4 hourly rates."""
+def resolve_modal_gpu_type(gpu_type: str | None) -> str:
+    """Validate and canonicalize Modal GPU type (default `L4` for formal serving; fail-closed on invalid)."""
+    if gpu_type is None:
+        return DEFAULT_MODAL_GPU_TYPE
+    if not isinstance(gpu_type, str):
+        raise ValueError(f"invalid_gpu_type:{gpu_type!r}:allowed={list(ALLOWED_MODAL_GPU_TYPES)}")
+    clean = gpu_type.strip()
+    if not clean:
+        raise ValueError(f"invalid_gpu_type:{gpu_type!r}:allowed={list(ALLOWED_MODAL_GPU_TYPES)}")
+    canonical_lookup = {name.upper(): name for name in ALLOWED_MODAL_GPU_TYPES}
+    matched = canonical_lookup.get(clean.upper())
+    if matched is None:
+        raise ValueError(f"invalid_gpu_type:{gpu_type!r}:allowed={list(ALLOWED_MODAL_GPU_TYPES)}")
+    return matched
+
+
+def validate_prior_spent_usd(
+    prior_spent_usd: float,
+    *,
+    hard_cap_usd: float,
+    card_id: str,
+) -> float:
+    """Validate prior cumulative USD spend against the unoverridable card hard cap (fail-closed)."""
+    if isinstance(prior_spent_usd, bool) or not isinstance(prior_spent_usd, (int, float)):
+        raise BudgetCapExceededError(f"invalid_prior_spent_usd:{prior_spent_usd!r}")
+    val = float(prior_spent_usd)
+    if not math.isfinite(val) or val < 0.0:
+        raise BudgetCapExceededError(f"invalid_prior_spent_usd:{prior_spent_usd!r}")
+    rounded = round(val, 6)
+    if rounded > hard_cap_usd + 1e-9:
+        raise BudgetCapExceededError(
+            f"prior_spent_exceeds_hard_cap:card={card_id}:prior_spent={rounded}:cap={hard_cap_usd}"
+        )
+    return rounded
+
+
+def compute_modal_cost_usd(
+    *,
+    elapsed_s: float,
+    requires_gpu: bool,
+    gpu_type: str = DEFAULT_MODAL_GPU_TYPE,
+) -> float:
+    """Compute actual USD cost from real container elapsed seconds using conservative hourly rates."""
     secs = float(elapsed_s)
     if not math.isfinite(secs) or secs <= 0.0:
         raise ValueError(f"invalid_elapsed_s_for_billing:{elapsed_s!r}")
-    hourly_rate = MODAL_L4_GPU_USD_PER_HOUR if requires_gpu else MODAL_CPU_USD_PER_HOUR
+    if requires_gpu:
+        resolved_gpu = resolve_modal_gpu_type(gpu_type)
+        hourly_rate = MODAL_GPU_HOURLY_RATES_USD[resolved_gpu]
+    else:
+        hourly_rate = MODAL_CPU_USD_PER_HOUR
     return round(max(1e-6, (secs / 3600.0) * hourly_rate), 6)
 
 
@@ -364,6 +441,7 @@ def _validate_remote_forward_output(
     *,
     alias: str,
     expected_rows: int,
+    expected_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed validation of remote container `forward_output` before writing to disk."""
     if not isinstance(forward_payload, dict):
@@ -376,15 +454,115 @@ def _validate_remote_forward_output(
     arr = np.asarray(raw, dtype=np.float64)
     if not bool(np.all(np.isfinite(arr))):
         raise ValueError(f"modal_forward_output_non_finite:{alias}")
+    observed_symbols: list[str]
     if "dates" in forward_payload and "symbols" in forward_payload:
         if len(forward_payload["dates"]) != expected_rows or len(forward_payload["symbols"]) != expected_rows:
             raise ValueError(f"modal_forward_output_key_length_mismatch:{alias}")
+        observed_symbols = [str(s or "").strip() for s in forward_payload["symbols"]]
     elif "keys" in forward_payload:
         if len(forward_payload["keys"]) != expected_rows:
             raise ValueError(f"modal_forward_output_key_length_mismatch:{alias}")
+        observed_symbols = [
+            str(k[1] if isinstance(k, (list, tuple)) and len(k) >= 2 else k).strip()
+            for k in forward_payload["keys"]
+        ]
     else:
         raise ValueError(f"modal_forward_output_keys_missing:{alias}")
+
+    if any(not s for s in observed_symbols):
+        raise ValueError(f"modal_forward_output_blank_symbol:{alias}")
+    if len(set(observed_symbols)) != len(observed_symbols):
+        raise ValueError(f"modal_forward_output_duplicate_symbols:{alias}")
+    if expected_symbols is not None:
+        exp_set = {str(s).strip() for s in expected_symbols}
+        obs_set = set(observed_symbols)
+        if obs_set != exp_set or len(observed_symbols) != len(expected_symbols):
+            raise ValueError(
+                f"modal_forward_output_symbol_set_mismatch:{alias}:"
+                f"missing={len(exp_set - obs_set)}:extra={len(obs_set - exp_set)}"
+            )
     return forward_payload
+
+
+def slice_fixture_for_alias(
+    serving_fixture: Mapping[str, Any],
+    alias: str,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Extract ONLY the fixture slice needed by `alias` (never other models' `by_alias` blobs)."""
+    if not isinstance(serving_fixture, Mapping) or not serving_fixture:
+        raise ValueError(f"serving_fixture_empty:{alias}")
+
+    by_alias = serving_fixture.get("by_alias")
+    scoped_raw = (
+        by_alias.get(alias)
+        if isinstance(by_alias, Mapping) and isinstance(by_alias.get(alias), Mapping)
+        else None
+    )
+
+    if scoped_raw is not None:
+        scoped = dict(scoped_raw)
+        # Optional external per-alias fixture path inside by_alias.<alias>.
+        ext_path = scoped.get("fixture_path") or scoped.get("serving_fixture_path")
+        if isinstance(ext_path, str) and ext_path.strip():
+            if base_dir is None:
+                raise ValueError(f"serving_fixture_external_path_without_base_dir:{alias}")
+            fx_file = _resolve_input_file(base_dir, ext_path.strip(), alias=alias, label="alias_fixture")
+            loaded_scoped = load_json_strict(fx_file, label=f"alias_fixture:{alias}")
+            scoped = {**loaded_scoped, **{k: v for k, v in scoped.items() if k not in {"fixture_path", "serving_fixture_path"}}}
+
+        scoped_syms_raw = (
+            scoped.get("symbols")
+            or scoped.get("keys")
+            or (
+                scoped.get("serving_window", {}).get("symbols")
+                if isinstance(scoped.get("serving_window"), Mapping)
+                else None
+            )
+            or (
+                [p.get("symbol") or p.get("stock_id") for p in scoped["payloads"]]
+                if isinstance(scoped.get("payloads"), list) and scoped.get("payloads")
+                else None
+            )
+        )
+        scoped_has_syms = isinstance(scoped_syms_raw, list) and len(scoped_syms_raw) > 0
+        scoped_has_data = any(scoped.get(k) is not None for k in _HEAVY_FIXTURE_DATA_KEYS)
+
+        sliced: dict[str, Any] = {}
+        for k, v in serving_fixture.items():
+            if k == "by_alias" or k in scoped:
+                continue
+            if scoped_has_data and k in _HEAVY_FIXTURE_DATA_KEYS:
+                continue
+            if scoped_has_data and k == "feature_names" and scoped.get("features") is None:
+                continue
+            if scoped_has_syms and k in {"symbols", "keys"}:
+                continue
+            if scoped_has_syms and k == "dates":
+                if (
+                    scoped.get("dates") is None
+                    and scoped.get("signal_date") is None
+                    and scoped.get("as_of") is None
+                    and serving_fixture.get("signal_date") is None
+                    and serving_fixture.get("as_of") is None
+                    and isinstance(v, list)
+                    and v
+                ):
+                    sliced["as_of"] = str(v[0])[:10]
+                continue
+            sliced[k] = v
+
+        sliced["by_alias"] = {alias: scoped}
+        return sliced
+
+    # Alias uses shared top-level fixture: drop `by_alias` completely so other models' data is never sent!
+    return {k: v for k, v in serving_fixture.items() if k != "by_alias"}
+
+
+def _safe_stage_slug(alias: str) -> str:
+    cleaned = "".join(ch.lower() if ch.isalnum() else "_" for ch in str(alias))
+    return cleaned.strip("_") or "model"
 
 
 def _resolve_input_file(base_dir: Path, raw_path: str, *, alias: str, label: str) -> Path:
@@ -402,6 +580,9 @@ def run_ephemeral_modal_load(
     card_id: str,
     candidates: Sequence[str] | None = None,
     max_budget_usd: float | None = None,
+    prior_spent_usd: float = 0.0,
+    gpu_type: str = DEFAULT_MODAL_GPU_TYPE,
+    rpc_payload_max_bytes: int = DEFAULT_RPC_PAYLOAD_MAX_BYTES,
     explicit_image_id: str | None = None,
     live_sha: str | None = None,
     cohort_id: str | None = None,
@@ -416,9 +597,15 @@ def run_ephemeral_modal_load(
 
     Expected input layout under `input_dir`:
     - `load_manifest.json`: `{ "artifacts": { "<alias>": { "artifact_path": "...", "metadata_path": "...",
-      "estimated_cost_usd": 0.03 } }, "serving_fixture": { "dates": [...], "symbols": [...], "features": [[...]] } }`
+      "estimated_cost_usd": 0.03 } }, "serving_fixture": { "as_of": "...", "symbols": [...],
+      "by_alias": { "<alias>": { "symbols": [...], ... } } } }`
     """
     hard_cap_usd = resolve_hard_budget_cap(card_id, max_budget_usd=max_budget_usd)
+    prior_spent = validate_prior_spent_usd(prior_spent_usd, hard_cap_usd=hard_cap_usd, card_id=card_id)
+    resolved_gpu_type = resolve_modal_gpu_type(gpu_type)
+    if isinstance(rpc_payload_max_bytes, bool) or not isinstance(rpc_payload_max_bytes, int) or rpc_payload_max_bytes < 0:
+        raise ValueError(f"invalid_rpc_payload_max_bytes:{rpc_payload_max_bytes!r}")
+
     base = Path(input_dir)
     out = Path(output_dir)
     if not base.is_dir():
@@ -436,18 +623,14 @@ def run_ephemeral_modal_load(
     if not isinstance(serving_fixture, dict) or not serving_fixture:
         raise ValueError("load_manifest_serving_fixture_missing")
 
-    fixture_symbols = serving_fixture.get("symbols") or serving_fixture.get("keys")
-    if not isinstance(fixture_symbols, list) or len(fixture_symbols) < MIN_SERVING_FIXTURE_ROWS:
-        raise ValueError(
-            f"serving_fixture_too_small:rows={len(fixture_symbols) if isinstance(fixture_symbols, list) else 0}:min={MIN_SERVING_FIXTURE_ROWS}"
-        )
-    expected_fixture_rows = len(fixture_symbols)
-
     target_aliases = tuple(candidates) if candidates is not None else V3_REQUIRED_ALIASES
     if not target_aliases:
         raise ValueError("candidate_list_empty")
 
-    # Fail-closed validation of ALL aliases, artifact files, and metadata files BEFORE touching Modal or spending $0.01.
+    resolved_live_sha = live_sha or manifest_doc.get("live_sha")
+
+    # Fail-closed validation of ALL aliases, artifact files, metadata files, and per-alias fixtures
+    # BEFORE touching Modal or spending $0.01.
     resolved_items: list[tuple[ModelTypeSpec, dict[str, Any]]] = []
     for alias in target_aliases:
         spec = resolve_model_type_spec(alias)
@@ -470,6 +653,14 @@ def run_ephemeral_modal_load(
         if not isinstance(parsed_meta, dict):
             raise ValueError(f"metadata_not_json_object:{alias}")
 
+        alias_fixture_slice = slice_fixture_for_alias(serving_fixture, alias, base_dir=base)
+        alias_expected_symbols = extract_alias_expected_symbols(alias_fixture_slice, alias)
+        alias_expected_sha = symbols_sha256(alias_expected_symbols)
+        fixture_json_bytes = json.dumps(alias_fixture_slice, separators=(",", ":")).encode("utf-8")
+        fixture_payload_bytes = len(fixture_json_bytes)
+        fixture_via_volume = fixture_payload_bytes > rpc_payload_max_bytes
+        artifact_via_volume = len(art_bytes) > rpc_payload_max_bytes
+
         est_cost = float(
             entry.get("estimated_cost_usd")
             if entry.get("estimated_cost_usd") is not None
@@ -478,26 +669,32 @@ def run_ephemeral_modal_load(
         if not math.isfinite(est_cost) or est_cost < 0.0:
             raise ValueError(f"invalid_estimated_cost_usd:{alias}:{est_cost}")
 
-        resolved_items.append((
-            spec,
-            {
-                **entry,
-                "alias": alias,
-                "artifact_filename": art_file.name,
-                "artifact_bytes": art_bytes,
-                "artifact_sha256": hashlib.sha256(art_bytes).hexdigest(),
-                "metadata_bytes": meta_bytes,
-                "estimated_cost_usd": est_cost,
-            },
-        ))
+        item_record: dict[str, Any] = {
+            **entry,
+            "alias": alias,
+            "artifact_filename": art_file.name,
+            "artifact_bytes": art_bytes,
+            "artifact_sha256": hashlib.sha256(art_bytes).hexdigest(),
+            "artifact_via_volume": artifact_via_volume,
+            "metadata_bytes": meta_bytes,
+            "estimated_cost_usd": est_cost,
+            "expected_symbols": alias_expected_symbols,
+            "expected_symbols_sha256": alias_expected_sha,
+            "fixture_payload_bytes": fixture_payload_bytes,
+            "fixture_via_volume": fixture_via_volume,
+            "fixture_payload": None if fixture_via_volume else alias_fixture_slice,
+            "_fixture_json_bytes": fixture_json_bytes if fixture_via_volume else None,
+        }
+        resolved_items.append((spec, item_record))
 
     image_id = resolve_verified_image_id(repo_root=repo_root, explicit_image_id=explicit_image_id)
 
-    # Pre-flight total estimate check (fail-closed before even creating an ephemeral Modal app).
+    # Pre-flight cumulative total estimate check (fail-closed before creating an ephemeral Modal app).
     total_estimated = round(sum(item["estimated_cost_usd"] for _, item in resolved_items), 6)
-    if total_estimated > hard_cap_usd + 1e-9:
+    if prior_spent + total_estimated > hard_cap_usd + 1e-9:
         raise BudgetCapExceededError(
-            f"estimated_cost_exceeds_hard_cap:card={card_id}:estimated={total_estimated}:cap={hard_cap_usd}"
+            f"estimated_cost_exceeds_hard_cap:card={card_id}:prior_spent={prior_spent}:"
+            f"estimated={total_estimated}:cumulative_estimated={round(prior_spent + total_estimated, 6)}:cap={hard_cap_usd}"
         )
 
     if modal_module is None:
@@ -506,6 +703,12 @@ def run_ephemeral_modal_load(
         modal_mod = _real_modal
     else:
         modal_mod = modal_module
+
+    needs_volume = any(item["fixture_via_volume"] or item["artifact_via_volume"] for _, item in resolved_items)
+    if needs_volume and not (hasattr(modal_mod, "Volume") and hasattr(modal_mod.Volume, "ephemeral")):
+        raise RuntimeError(
+            "modal_volume_unavailable_for_large_payload:payload_exceeds_rpc_limit_requires_modal_Volume_ephemeral"
+        )
 
     root = Path(repo_root).resolve() if repo_root is not None else default_repo_root()
     app_name = f"{EPHEMERAL_APP_NAME_PREFIX}-card{str(card_id).lstrip('#')}"
@@ -520,14 +723,6 @@ def run_ephemeral_modal_load(
             raise FileNotFoundError(f"missing_modal_mount_dir:{local_dir}")
         dep_image = dep_image.add_local_dir(str(local_dir), remote_path=remote_path)
 
-    # Distinct functions & names from standalone `modal_container_worker` (zero `verify_publish` import!).
-    remote_cpu_fn = app.function(name=CPU_FUNCTION_NAME, image=dep_image, cpu=2, timeout=300)(
-        _load_serving_in_modal_cpu
-    )
-    remote_gpu_fn = app.function(name=GPU_FUNCTION_NAME, image=dep_image, gpu="L4", cpu=2, timeout=300)(
-        _load_serving_in_modal_gpu
-    )
-
     out_forward_dir = out / "modal_forward"
     out_receipts_dir = out / "modal_receipts"
     out_forward_dir.mkdir(parents=True, exist_ok=True)
@@ -536,131 +731,202 @@ def run_ephemeral_modal_load(
     spent_usd = 0.0
     per_model_receipts: dict[str, dict[str, Any]] = {}
 
-    with app.run():
-        for spec, item in resolved_items:
-            alias = item["alias"]
-            next_est = float(item["estimated_cost_usd"])
-            if spent_usd + next_est > hard_cap_usd + 1e-9:
-                raise BudgetCapExceededError(
-                    f"pre_call_budget_cap_exceeded:card={card_id}:alias={alias}:"
-                    f"spent={round(spent_usd, 6)}:next_est={next_est}:cap={hard_cap_usd}"
+    with ExitStack() as stack:
+        fn_volumes: dict[str, Any] = {}
+        if needs_volume:
+            stage_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="r33_modal_stage_")))
+            payload_vol = stack.enter_context(modal_mod.Volume.ephemeral())
+            mount_dir = str(getattr(payload_vol, "mount_path", EPHEMERAL_PAYLOAD_MOUNT))
+            upload_pairs: list[tuple[Path, str]] = []
+            for idx, (_, item) in enumerate(resolved_items):
+                slug = f"{idx:02d}_{_safe_stage_slug(item['alias'])}"
+                if item["fixture_via_volume"]:
+                    gz_bytes = gzip.compress(item["_fixture_json_bytes"], compresslevel=1)
+                    item["_fixture_json_bytes"] = None
+                    fx_stage_file = stage_dir / f"{slug}.fixture.json.gz"
+                    fx_stage_file.write_bytes(gz_bytes)
+                    fx_rel = f"/fixtures/{slug}.fixture.json.gz"
+                    upload_pairs.append((fx_stage_file, fx_rel))
+                    item["fixture_volume_path"] = f"{mount_dir.rstrip('/')}/{fx_rel.lstrip('/')}"
+                    item["fixture_sha256"] = hashlib.sha256(gz_bytes).hexdigest()
+                if item["artifact_via_volume"]:
+                    art_stage_file = stage_dir / f"{slug}_{item['artifact_filename']}"
+                    art_stage_file.write_bytes(item["artifact_bytes"])
+                    art_rel = f"/artifacts/{slug}_{item['artifact_filename']}"
+                    upload_pairs.append((art_stage_file, art_rel))
+                    item["artifact_volume_path"] = f"{mount_dir.rstrip('/')}/{art_rel.lstrip('/')}"
+            with payload_vol.batch_upload(force=True) as batch:
+                for local_p, remote_p in upload_pairs:
+                    batch.put_file(local_p, remote_p)
+            fn_volumes = {mount_dir: payload_vol}
+
+        # Distinct functions & names from standalone `modal_container_worker` (zero `verify_publish` import!).
+        vol_kwargs: dict[str, Any] = {"volumes": fn_volumes} if fn_volumes else {}
+        remote_cpu_fn = app.function(
+            name=CPU_FUNCTION_NAME,
+            image=dep_image,
+            cpu=2,
+            timeout=300,
+            **vol_kwargs,
+        )(_load_serving_in_modal_cpu)
+        remote_gpu_fn = app.function(
+            name=GPU_FUNCTION_NAME,
+            image=dep_image,
+            gpu=resolved_gpu_type,
+            cpu=2,
+            timeout=300,
+            **vol_kwargs,
+        )(_load_serving_in_modal_gpu)
+
+        with app.run():
+            for spec, item in resolved_items:
+                alias = item["alias"]
+                next_est = float(item["estimated_cost_usd"])
+                if prior_spent + spent_usd + next_est > hard_cap_usd + 1e-9:
+                    raise BudgetCapExceededError(
+                        f"pre_call_budget_cap_exceeded:card={card_id}:alias={alias}:"
+                        f"prior_spent={prior_spent}:spent={round(spent_usd, 6)}:next_est={next_est}:"
+                        f"cumulative={round(prior_spent + spent_usd + next_est, 6)}:cap={hard_cap_usd}"
+                    )
+
+                rpc_payload: dict[str, Any] = {
+                    "alias": alias,
+                    "release_type": spec.release_type,
+                    "base_family": spec.base_family,
+                    "requires_rg_transform_checks": spec.requires_rg_transform_checks,
+                    "artifact_path": item["artifact_path"],
+                    "metadata_path": item["metadata_path"],
+                    "artifact_filename": item["artifact_filename"],
+                    "artifact_sha256": item["artifact_sha256"],
+                    "metadata_bytes": item["metadata_bytes"],
+                }
+                if spec.requires_gpu:
+                    rpc_payload["gpu_type"] = resolved_gpu_type
+                if item["artifact_via_volume"]:
+                    rpc_payload["artifact_volume_path"] = item["artifact_volume_path"]
+                else:
+                    rpc_payload["artifact_bytes"] = item["artifact_bytes"]
+                if item["fixture_via_volume"]:
+                    rpc_payload["fixture_volume_path"] = item["fixture_volume_path"]
+                    rpc_payload["fixture_sha256"] = item["fixture_sha256"]
+                else:
+                    rpc_payload["fixture_payload"] = item["fixture_payload"]
+
+                target_fn = remote_gpu_fn if spec.requires_gpu else remote_cpu_fn
+                remote_res = target_fn.remote(rpc_payload)
+                if not isinstance(remote_res, dict):
+                    raise ValueError(f"modal_remote_result_not_object:{alias}")
+
+                # Fail-closed: loaded_ok, elapsed_s, and forward_output are ALL mandatory.
+                if remote_res.get("loaded_ok") is not True:
+                    raise RuntimeError(f"modal_remote_load_not_ok:{alias}:loaded_ok={remote_res.get('loaded_ok')!r}")
+
+                raw_elapsed = remote_res.get("elapsed_s")
+                if raw_elapsed is None or isinstance(raw_elapsed, bool):
+                    raise ValueError(f"modal_remote_elapsed_s_missing:{alias}")
+                elapsed_s = float(raw_elapsed)
+                if not math.isfinite(elapsed_s) or elapsed_s <= 0.0:
+                    raise ValueError(f"modal_remote_elapsed_s_invalid:{alias}:{elapsed_s}")
+
+                alias_expected_symbols: tuple[str, ...] = item["expected_symbols"]
+                forward_payload = _validate_remote_forward_output(
+                    remote_res.get("forward_output"),
+                    alias=alias,
+                    expected_rows=len(alias_expected_symbols),
+                    expected_symbols=alias_expected_symbols,
                 )
 
-            target_fn = remote_gpu_fn if spec.requires_gpu else remote_cpu_fn
-            remote_res = target_fn.remote({
-                "alias": alias,
-                "release_type": spec.release_type,
-                "base_family": spec.base_family,
-                "requires_rg_transform_checks": spec.requires_rg_transform_checks,
-                "artifact_path": item["artifact_path"],
-                "metadata_path": item["metadata_path"],
-                "artifact_filename": item["artifact_filename"],
-                "artifact_bytes": item["artifact_bytes"],
-                "artifact_sha256": item["artifact_sha256"],
-                "metadata_bytes": item["metadata_bytes"],
-                "fixture_payload": serving_fixture,
-            })
-            if not isinstance(remote_res, dict):
-                raise ValueError(f"modal_remote_result_not_object:{alias}")
+                # Compute actual cost from REAL elapsed time (NEVER fallback to estimated cost!).
+                elapsed_cost = compute_modal_cost_usd(
+                    elapsed_s=elapsed_s,
+                    requires_gpu=spec.requires_gpu,
+                    gpu_type=resolved_gpu_type,
+                )
+                metered_cost_raw = remote_res.get("billed_cost_usd")
+                if metered_cost_raw is None:
+                    metered_cost_raw = remote_res.get("cost_usd")
+                if metered_cost_raw is not None:
+                    if isinstance(metered_cost_raw, bool):
+                        raise ValueError(f"invalid_metered_cost_usd:{alias}:{metered_cost_raw!r}")
+                    metered_cost = float(metered_cost_raw)
+                    if not math.isfinite(metered_cost) or metered_cost < 0.0:
+                        raise ValueError(f"invalid_metered_cost_usd:{alias}:{metered_cost}")
+                    actual_cost = round(max(elapsed_cost, metered_cost), 6)
+                    cost_source = "metered_max_elapsed"
+                else:
+                    actual_cost = elapsed_cost
+                    cost_source = "elapsed_rate_billing"
 
-            # Fail-closed: loaded_ok, elapsed_s, and forward_output are ALL mandatory.
-            if remote_res.get("loaded_ok") is not True:
-                raise RuntimeError(f"modal_remote_load_not_ok:{alias}:loaded_ok={remote_res.get('loaded_ok')!r}")
+                spent_usd = round(spent_usd + actual_cost, 6)
+                cumulative_spent_usd = round(prior_spent + spent_usd, 6)
+                if cumulative_spent_usd > hard_cap_usd + 1e-9:
+                    raise BudgetCapExceededError(
+                        f"post_call_budget_cap_exceeded:card={card_id}:alias={alias}:"
+                        f"prior_spent={prior_spent}:spent={spent_usd}:cumulative={cumulative_spent_usd}:cap={hard_cap_usd}"
+                    )
 
-            raw_elapsed = remote_res.get("elapsed_s")
-            if raw_elapsed is None or isinstance(raw_elapsed, bool):
-                raise ValueError(f"modal_remote_elapsed_s_missing:{alias}")
-            elapsed_s = float(raw_elapsed)
-            if not math.isfinite(elapsed_s) or elapsed_s <= 0.0:
-                raise ValueError(f"modal_remote_elapsed_s_invalid:{alias}:{elapsed_s}")
-
-            scoped_fx = (
-                serving_fixture.get("by_alias", {}).get(alias)
-                if isinstance(serving_fixture.get("by_alias"), Mapping)
-                else None
-            )
-            alias_syms = (
-                (scoped_fx.get("symbols") or scoped_fx.get("keys"))
-                if isinstance(scoped_fx, Mapping)
-                else None
-            )
-            alias_expected_rows = (
-                len(alias_syms) if isinstance(alias_syms, list) and alias_syms else expected_fixture_rows
-            )
-            forward_payload = _validate_remote_forward_output(
-                remote_res.get("forward_output"),
-                alias=alias,
-                expected_rows=alias_expected_rows,
-            )
-
-            # Compute actual cost from REAL elapsed time (NEVER fallback to estimated cost!).
-            elapsed_cost = compute_modal_cost_usd(elapsed_s=elapsed_s, requires_gpu=spec.requires_gpu)
-            metered_cost_raw = remote_res.get("billed_cost_usd")
-            if metered_cost_raw is None:
-                metered_cost_raw = remote_res.get("cost_usd")
-            if metered_cost_raw is not None:
-                if isinstance(metered_cost_raw, bool):
-                    raise ValueError(f"invalid_metered_cost_usd:{alias}:{metered_cost_raw!r}")
-                metered_cost = float(metered_cost_raw)
-                if not math.isfinite(metered_cost) or metered_cost < 0.0:
-                    raise ValueError(f"invalid_metered_cost_usd:{alias}:{metered_cost}")
-                actual_cost = round(max(elapsed_cost, metered_cost), 6)
-                cost_source = "metered_max_elapsed"
-            else:
-                actual_cost = elapsed_cost
-                cost_source = "elapsed_rate_billing"
-
-            spent_usd = round(spent_usd + actual_cost, 6)
-            if spent_usd > hard_cap_usd + 1e-9:
-                raise BudgetCapExceededError(
-                    f"post_call_budget_cap_exceeded:card={card_id}:alias={alias}:"
-                    f"spent={spent_usd}:cap={hard_cap_usd}"
+                (out_forward_dir / f"{alias}.json").write_text(
+                    json.dumps(forward_payload, sort_keys=True, indent=2) + "\n",
+                    encoding="utf-8",
                 )
 
-            (out_forward_dir / f"{alias}.json").write_text(
-                json.dumps(forward_payload, sort_keys=True, indent=2) + "\n",
-                encoding="utf-8",
-            )
+                receipt_entry = {
+                    "alias": alias,
+                    "v3_row": spec.v3_row,
+                    "release_type": spec.release_type,
+                    "image_id": image_id,
+                    "live_sha": resolved_live_sha,
+                    "gpu_type": resolved_gpu_type if spec.requires_gpu else None,
+                    "compute_tier": str(remote_res.get("compute_tier") or ""),
+                    "ephemeral_only": True,
+                    "deployed": False,
+                    "budget_card": str(card_id).lstrip("#"),
+                    "cost_usd": actual_cost,
+                    "elapsed_billing_cost_usd": elapsed_cost,
+                    "cost_source": cost_source,
+                    "run_cumulative_cost_usd": spent_usd,
+                    "cumulative_cost_usd": cumulative_spent_usd,
+                    "elapsed_s": elapsed_s,
+                    "loaded_ok": True,
+                    "loaded_via": str(remote_res.get("loaded_via") or ""),
+                    "artifact_sha256": item["artifact_sha256"],
+                    "weights_only_loaded": remote_res.get("weights_only_loaded"),
+                    "expected_row_count": len(alias_expected_symbols),
+                    "expected_symbols": list(alias_expected_symbols),
+                    "expected_symbols_sha256": item["expected_symbols_sha256"],
+                    "fixture_transport": "modal_volume" if item["fixture_via_volume"] else "inline_rpc",
+                    "fixture_payload_bytes": item["fixture_payload_bytes"],
+                    "artifact_transport": "modal_volume" if item["artifact_via_volume"] else "inline_rpc",
+                    "invariants": dict(remote_res.get("invariants") or {}),
+                }
+                per_model_receipts[alias] = receipt_entry
+                (out_receipts_dir / f"{alias}.json").write_text(
+                    json.dumps(sanitize_report_payload(receipt_entry), sort_keys=True, indent=2) + "\n",
+                    encoding="utf-8",
+                )
 
-            receipt_entry = {
-                "alias": alias,
-                "v3_row": spec.v3_row,
-                "release_type": spec.release_type,
-                "image_id": image_id,
-                "ephemeral_only": True,
-                "deployed": False,
-                "budget_card": str(card_id).lstrip("#"),
-                "cost_usd": actual_cost,
-                "elapsed_billing_cost_usd": elapsed_cost,
-                "cost_source": cost_source,
-                "cumulative_cost_usd": spent_usd,
-                "elapsed_s": elapsed_s,
-                "loaded_ok": True,
-                "loaded_via": str(remote_res.get("loaded_via") or ""),
-                "artifact_sha256": item["artifact_sha256"],
-                "weights_only_loaded": remote_res.get("weights_only_loaded"),
-                "invariants": dict(remote_res.get("invariants") or {}),
-            }
-            per_model_receipts[alias] = receipt_entry
-            (out_receipts_dir / f"{alias}.json").write_text(
-                json.dumps(sanitize_report_payload(receipt_entry), sort_keys=True, indent=2) + "\n",
-                encoding="utf-8",
-            )
-
+    row_counts_by_alias = {
+        alias: int(rec["expected_row_count"]) for alias, rec in per_model_receipts.items()
+    }
+    unique_row_counts = sorted(set(row_counts_by_alias.values()))
     consolidated = sanitize_report_payload({
         "schema_version": "r33-colab-modal-ephemeral-receipt-v1",
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "live_sha": live_sha or manifest_doc.get("live_sha"),
+        "live_sha": resolved_live_sha,
         "cohort_id": cohort_id or manifest_doc.get("cohort_id"),
         "run_key": run_key or manifest_doc.get("run_key"),
         "app_name": app_name,
         "ephemeral_only": True,
         "deployed": False,
         "image_id": image_id,
+        "gpu_type": resolved_gpu_type,
         "budget_card": str(card_id).lstrip("#"),
         "budget_cap_usd": hard_cap_usd,
+        "prior_spent_usd": prior_spent,
         "total_cost_usd": spent_usd,
-        "serving_fixture_row_count": expected_fixture_rows,
+        "cumulative_cost_usd": round(prior_spent + spent_usd, 6),
+        "serving_fixture_row_count": unique_row_counts[0] if len(unique_row_counts) == 1 else None,
+        "serving_fixture_row_counts": row_counts_by_alias,
         "models_loaded": list(per_model_receipts),
         "receipts": per_model_receipts,
     })
@@ -692,6 +958,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", required=True, type=Path, help="Output directory for modal_forward/ & receipts")
     parser.add_argument("--card", required=True, choices=("704", "726"), help="Budget owner card (#704=$1, #726=$2)")
     parser.add_argument("--max-budget-usd", type=float, default=None, help="Optional tighter USD cap (<= card hard cap)")
+    parser.add_argument(
+        "--prior-spent-usd",
+        type=float,
+        default=0.0,
+        help="Prior Modal USD spend already charged to this card before this run (cumulative <= card cap)",
+    )
+    parser.add_argument(
+        "--gpu-type",
+        default=DEFAULT_MODAL_GPU_TYPE,
+        help=f"Modal GPU type for GPU models (default: {DEFAULT_MODAL_GPU_TYPE}; allowed: {', '.join(ALLOWED_MODAL_GPU_TYPES)})",
+    )
+    parser.add_argument(
+        "--rpc-payload-max-bytes",
+        type=int,
+        default=DEFAULT_RPC_PAYLOAD_MAX_BYTES,
+        help="Max inline RPC payload size in bytes before routing through ephemeral Modal Volume (default: 4 MiB)",
+    )
     parser.add_argument("--image-id", default=None, help="Optional Modal image ID (must match lock_receipt.json)")
     parser.add_argument("--candidates", default=None, help="Optional comma-separated model alias list")
     parser.add_argument("--candidates-file", type=Path, default=None, help="Optional file containing model alias list")
@@ -714,6 +997,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             card_id=args.card,
             candidates=candidates,
             max_budget_usd=args.max_budget_usd,
+            prior_spent_usd=args.prior_spent_usd,
+            gpu_type=args.gpu_type,
+            rpc_payload_max_bytes=args.rpc_payload_max_bytes,
             explicit_image_id=args.image_id,
             live_sha=args.live_sha,
             cohort_id=args.cohort_id,

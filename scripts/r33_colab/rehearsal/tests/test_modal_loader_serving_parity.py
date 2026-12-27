@@ -1414,3 +1414,296 @@ assert r_tabm["cost_usd"] < 0.05
         timeout=90,
     )
     assert proc.returncode == 0, f"Isolated modal/torch parity check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_card704_a100_trained_torch_checkpoints_load_on_l4_with_volume_and_mixed_counts(tmp_path: Path) -> None:
+    """Card #704: Real A100-trained PyTorch checkpoints (TabM + TimeXer) load on Modal L4 (`--gpu-type L4`)
+    with per-model `by_alias` stock lists, Volume transport for TimeXer's large fixture, weights_only=True,
+    exact bit-for-bit forward parity, and L4 billing — using strictly fake Modal objects & synthetic symbols.
+    """
+    _require_deps("torch", "tabm", "scipy")
+    from contextlib import contextmanager
+    import torch
+
+    from app.formal_feature_contract import FEATURE131_SEMANTIC
+    from app.tabm_batch_runtime import TabMArtifact, _build_tabm_ranker, predict_tabm_scores
+    from app.tabm_output_contract import MEMBER_CONTRACT
+    from app.timexer_runtime import (
+        ARCHITECTURE as TIMEXER_ARCH,
+        OFFICIAL_COMMIT as TIMEXER_COMMIT,
+        load_checkpoint as load_timexer_checkpoint,
+        official_model as build_timexer_model,
+        predict_inputs as predict_timexer_inputs,
+    )
+    from scripts.r33_colab.rehearsal.modal_container_worker import _compute_rank_scores
+    from scripts.r33_colab.rehearsal.modal_ephemeral_loader import (
+        GPU_FUNCTION_NAME,
+        MODAL_L4_GPU_USD_PER_HOUR,
+        compute_modal_cost_usd,
+        run_ephemeral_modal_load,
+    )
+    from scripts.r33_colab.verify_publish.compare import GRADE_EXACT, compare_arrays, load_array_payload
+
+    torch.manual_seed(704)
+    rng = np.random.default_rng(704)
+
+    # 1. Build real A100-trained TabM checkpoint (12 synthetic stocks)
+    tabm_syms = [f"SYNA{i:04d}" for i in range(1, 13)]
+    n_feat = 5
+    x_tabm = rng.normal(0.0, 1.0, size=(len(tabm_syms), n_feat)).astype(np.float32)
+    tabm_arch = {"type": "tabm", "n_features": n_feat}
+    tabm_meta: dict[str, Any] = {
+        "model_name": "TabM",
+        "version": "v-a100-fullfit",
+        "output_contract": MEMBER_CONTRACT,
+        "architecture": tabm_arch,
+        "feature_names": [f"f{i}" for i in range(n_feat)],
+        "training_hardware": {
+            "gpu_name": "NVIDIA A100-SXM4-40GB",
+            "gpu_type": "A100",
+            "producer_runtime": "colab",
+        },
+    }
+    tabm_model = _build_tabm_ranker(tabm_arch, tabm_meta)
+    tabm_model.eval()
+    expected_tabm = np.asarray(
+        predict_tabm_scores(
+            TabMArtifact(model=tabm_model, metadata=tabm_meta, source_path="TabM.pt", version="v-a100-fullfit"),
+            features=x_tabm,
+        ),
+        dtype=np.float64,
+    ).reshape(-1)
+    tabm_buf = io.BytesIO()
+    torch.save(
+        {
+            "state_dict": tabm_model.state_dict(),
+            "architecture": tabm_arch,
+            "metadata": tabm_meta,
+            "training_gpu": "NVIDIA A100-SXM4-40GB",
+        },
+        tabm_buf,
+    )
+    tabm_bytes = tabm_buf.getvalue()
+    tabm_meta["checksum"] = _sha256_prefixed(tabm_bytes)
+
+    # 2. Build real A100-trained TimeXer checkpoint (8 synthetic stocks — distinct per-model count!)
+    timexer_syms = tabm_syms[:8]
+    tx_settings = {
+        **TIMEXER_ARCH,
+        "official_commit": TIMEXER_COMMIT,
+        "feature_history_schema": FEATURE131_SEMANTIC,
+        "max_exogenous_staleness_sessions": 1,
+    }
+    tx_model = build_timexer_model(tx_settings, exogenous=False)
+    tx_model.eval()
+    tx_buf = io.BytesIO()
+    torch.save(
+        {
+            "state_dict": tx_model.state_dict(),
+            "settings": tx_settings,
+            "exogenous": False,
+            "stockvision": {"training_gpu": "NVIDIA A100-SXM4-40GB", "gpu_type": "A100"},
+        },
+        tx_buf,
+    )
+    tx_bytes = tx_buf.getvalue()
+    tx_checksum = _sha256_prefixed(tx_bytes)
+    tx_raw_inputs = []
+    tx_json_inputs = []
+    for _ in timexer_syms:
+        vals = rng.normal(0.0, 1.0, size=(TIMEXER_ARCH["seq_len"], 1)).astype(np.float32)
+        tx_raw_inputs.append((vals, 100.0, 5.0, 102.0))
+        tx_json_inputs.append({"values": vals.tolist(), "mean": 100.0, "scale": 5.0, "last_price": 102.0})
+    tx_loaded, _ = load_timexer_checkpoint(tx_bytes, expected_checksum=tx_checksum, expected_variant="price131", device="cpu")
+    expected_tx = np.asarray(predict_timexer_inputs(tx_loaded, tx_raw_inputs, device="cpu"), dtype=np.float64).reshape(-1)
+    tx_meta = {
+        "model_name": "TimeXer",
+        "version": "v-a100-fullfit",
+        "checksum": tx_checksum,
+        "timexer": {"variant": "price131", "inference_device": "cuda"},
+        "training_hardware": {
+            "gpu_name": "NVIDIA A100-SXM4-40GB",
+            "gpu_type": "A100",
+            "producer_runtime": "colab",
+        },
+    }
+
+    in_dir = tmp_path / "a100_to_l4_in"
+    (in_dir / "artifacts").mkdir(parents=True, exist_ok=True)
+    (in_dir / "artifacts" / "TabM.pt").write_bytes(tabm_bytes)
+    (in_dir / "artifacts" / "TabM.meta.json").write_text(json.dumps(tabm_meta, sort_keys=True), encoding="utf-8")
+    (in_dir / "artifacts" / "TimeXer.pt").write_bytes(tx_bytes)
+    (in_dir / "artifacts" / "TimeXer.meta.json").write_text(json.dumps(tx_meta, sort_keys=True), encoding="utf-8")
+    (in_dir / "load_manifest.json").write_text(
+        json.dumps(
+            {
+                "live_sha": "a" * 40,
+                "cohort_id": "c-a100-to-l4",
+                "artifacts": {
+                    "TabM": {
+                        "artifact_path": "artifacts/TabM.pt",
+                        "metadata_path": "artifacts/TabM.meta.json",
+                        "estimated_cost_usd": 0.04,
+                    },
+                    "TimeXer": {
+                        "artifact_path": "artifacts/TimeXer.pt",
+                        "metadata_path": "artifacts/TimeXer.meta.json",
+                        "estimated_cost_usd": 0.04,
+                    },
+                },
+                "serving_fixture": {
+                    "as_of": "2026-11-27",
+                    "symbols": tabm_syms,
+                    "by_alias": {
+                        "TabM": {
+                            "symbols": tabm_syms,
+                            "feature_names": [f"f{i}" for i in range(n_feat)],
+                            "features": x_tabm.tolist(),
+                        },
+                        "TimeXer": {
+                            "symbols": timexer_syms,
+                            "timexer_inputs": tx_json_inputs,
+                        },
+                    },
+                },
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    vol_root = tmp_path / "fake_l4_vol"
+
+    class _FakeImg:
+        def env(self, _m): return self
+        def add_local_dir(self, _l, *, remote_path): return self
+
+    class _FakeVol:
+        def __init__(self, path: Path) -> None:
+            path.mkdir(parents=True, exist_ok=True)
+            self.mount_path = str(path)
+            self.uploaded: list[str] = []
+
+        @contextmanager
+        def batch_upload(self, *, force: bool = False):
+            del force
+            vol = self
+
+            class _B:
+                def put_file(self_b, local_file, remote_path):
+                    dst = Path(vol.mount_path) / str(remote_path).lstrip("/")
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(Path(local_file), dst)
+                    vol.uploaded.append(str(remote_path))
+
+            yield _B()
+
+    class _FakeApp:
+        def __init__(self, _name: str) -> None:
+            self.fn_kwargs: dict[str, dict[str, Any]] = {}
+            self.calls: list[dict[str, Any]] = []
+
+        def deploy(self, *a, **kw):
+            raise AssertionError("deploy must never be called")
+
+        @contextmanager
+        def run(self):
+            yield
+
+        def function(self, **kw):
+            def _dec(fn):
+                name = str(kw.get("name") or fn.__name__)
+                self.fn_kwargs[name] = dict(kw)
+
+                class _H:
+                    def remote(_self, p):
+                        self.calls.append({"fn_name": name, "payload": dict(p)})
+                        return fn(p)
+
+                return _H()
+
+            return _dec
+
+    class _FakeMod:
+        class Image:
+            @staticmethod
+            def from_id(_id): return _FakeImg()
+
+        class Volume:
+            @staticmethod
+            @contextmanager
+            def ephemeral():
+                vol = _FakeVol(vol_root)
+                yield vol
+
+        def __init__(self) -> None:
+            self.app: _FakeApp | None = None
+
+        def App(self, name: str) -> _FakeApp:
+            self.app = _FakeApp(name)
+            return self.app
+
+    fake_modal = _FakeMod()
+    out_dir = tmp_path / "a100_to_l4_out"
+    # Set rpc_payload_max_bytes=4096 so TabM (~1.5 KB) goes inline sliced and TimeXer (~15+ KB) goes via Modal Volume!
+    receipt = run_ephemeral_modal_load(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        card_id="704",
+        candidates=("TabM", "TimeXer"),
+        gpu_type="L4",
+        prior_spent_usd=0.10,
+        rpc_payload_max_bytes=4096,
+        repo_root=REPO_ROOT,
+        modal_module=fake_modal,
+    )
+
+    assert fake_modal.app is not None
+    assert fake_modal.app.fn_kwargs[GPU_FUNCTION_NAME]["gpu"] == "L4"
+    assert [c["fn_name"] for c in fake_modal.app.calls] == [GPU_FUNCTION_NAME, GPU_FUNCTION_NAME]
+
+    # Verify per-alias isolation & Volume transport for TimeXer.
+    tabm_call, tx_call = fake_modal.app.calls
+    assert set(tabm_call["payload"]["fixture_payload"]["by_alias"].keys()) == {"TabM"}
+    assert "fixture_payload" not in tx_call["payload"]
+    assert str(tx_call["payload"].get("fixture_volume_path") or "").endswith(".fixture.json.gz")
+
+    # Verify receipt fields: L4 serving, per-model stock counts, weights_only=True, L4 billing, prior spend!
+    assert receipt["gpu_type"] == "L4"
+    assert receipt["prior_spent_usd"] == pytest.approx(0.10)
+    assert receipt["serving_fixture_row_counts"] == {"TabM": 12, "TimeXer": 8}
+    r_tabm = receipt["receipts"]["TabM"]
+    r_tx = receipt["receipts"]["TimeXer"]
+    assert r_tabm["gpu_type"] == "L4" and r_tabm["compute_tier"] == "gpu_l4"
+    assert r_tx["gpu_type"] == "L4" and r_tx["compute_tier"] == "gpu_l4"
+    assert r_tabm["weights_only_loaded"] is True and r_tx["weights_only_loaded"] is True
+    assert r_tabm["expected_row_count"] == 12 and r_tabm["expected_symbols"] == tabm_syms
+    assert r_tx["expected_row_count"] == 8 and r_tx["expected_symbols"] == timexer_syms
+    assert r_tx["fixture_transport"] == "modal_volume"
+    assert r_tabm["cost_usd"] == compute_modal_cost_usd(elapsed_s=r_tabm["elapsed_s"], requires_gpu=True, gpu_type="L4")
+    assert compute_modal_cost_usd(elapsed_s=3600.0, requires_gpu=True, gpu_type="L4") == pytest.approx(MODAL_L4_GPU_USD_PER_HOUR)
+
+    # Verify bit-for-bit Grade E parity against A100-trained reference predictions!
+    tabm_fwd = json.loads((out_dir / "modal_forward" / "TabM.json").read_text(encoding="utf-8"))
+    tx_fwd = json.loads((out_dir / "modal_forward" / "TimeXer.json").read_text(encoding="utf-8"))
+    np.testing.assert_allclose(tabm_fwd["raw_scores"], expected_tabm, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(tx_fwd["raw_scores"], expected_tx, rtol=0.0, atol=0.0)
+
+    # Verify compare_arrays Grade E between Colab forward and Modal L4 forward.
+    colab_dir = tmp_path / "colab_ref"
+    colab_dir.mkdir(parents=True, exist_ok=True)
+    for alias, syms, scores in (("TabM", tabm_syms, expected_tabm), ("TimeXer", timexer_syms, expected_tx)):
+        (colab_dir / f"{alias}.json").write_text(
+            json.dumps({
+                "dates": ["2026-11-27"] * len(syms),
+                "symbols": syms,
+                "raw_scores": scores.tolist(),
+                "rank_scores": _compute_rank_scores(scores).tolist(),
+            }),
+            encoding="utf-8",
+        )
+        rep = compare_arrays(
+            load_array_payload(colab_dir / f"{alias}.json", legacy=False),
+            load_array_payload(out_dir / "modal_forward" / f"{alias}.json", legacy=False),
+        )
+        assert rep.grade == GRADE_EXACT

@@ -735,6 +735,8 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
 
   const preparedBackups = new Map<string, PreparedBackupContext>()
   const candidatesWithFirstSignal = new Set<string>()
+  // Statically eligible backups whose bars / previous close are absent from the replay archive.
+  const candidatesDataMissing = new Set<string>()
 
   if (
     donorSymbolsWithoutFirstSignal.size > 0
@@ -766,13 +768,17 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
         pc == null || !Number.isFinite(pc) || pc <= 0
         || rawPrevClose == null || !Number.isFinite(rawPrevClose) || rawPrevClose <= 0
       ) {
+        candidatesDataMissing.add(sym)
         continue
       }
       const symParsed = (cand.rawKbars ?? [])
         .map(s12ResearchKbarRowToBar)
         .filter((b): b is IntradayRollingBar => b != null)
       const today = sessionBars(symParsed, req.tradeDate, { flatOpen })
-      if (today.bars.length === 0) continue
+      if (today.bars.length === 0) {
+        candidatesDataMissing.add(sym)
+        continue
+      }
       const prev = sessionBars(symParsed, req.previousSession, { flatOpen })
       const computedOr = computeOpeningRangeFromSessionBars(
         today.bars,
@@ -824,19 +830,53 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
     }
   }
 
-  const transfers = selectL4InPlanBackfills({
-    plan: validatedPlan,
-    review: baseReview,
+  const selectBackfills = (withFirstSignal: ReadonlySet<string>) => selectL4InPlanBackfills({
+    plan: validatedPlan!,
+    review: baseReview!,
     tradeDate: req.tradeDate,
     nowMs: cutoffMs,
     backfillCutoff,
     roundTripCost,
     donorSymbolsWithoutFirstSignal,
-    candidatesWithFirstSignal,
+    candidatesWithFirstSignal: withFirstSignal,
     activePositionSymbols: heldSet,
     blockedSymbols: blockedSet,
     maxPositions: meta.exitParams.maxPositions,
   })
+  const transfers = selectBackfills(candidatesWithFirstSignal)
+
+  // Fail closed like original targets do: if a backup without data would have been promoted had it signalled,
+  // prod's choice is unknowable. Backups that could not win under the same prod selector never block the day.
+  if (candidatesDataMissing.size > 0) {
+    const undecidable = selectBackfills(new Set([...candidatesWithFirstSignal, ...candidatesDataMissing]))
+      .map((t) => t.toSymbol)
+      .filter((sym) => candidatesDataMissing.has(sym))
+      .sort()
+    if (undecidable.length > 0) {
+      for (const target of req.targets) {
+        const sym = String(target.symbol)
+        const ctx = preparedTargets.find((p) => p.sym === sym)
+        results[sym] = {
+          symbol: sym,
+          status: 'exec_unavailable',
+          filled: false,
+          fillMs: null,
+          fillMinute: null,
+          fillPrice: null,
+          reason: `exec_unavailable:backfill_candidate_data_missing:${undecidable.join(',')}`,
+          evidenceStatus: 'none',
+          firstSignalMs: null,
+          triggerMs: null,
+          triggerKind: null,
+          orHigh: null,
+          orLow: null,
+          flatOpenMinutes: ctx?.today.flat ?? 0,
+          unpatchedMinutes: ctx?.today.unpatched ?? 0,
+        }
+      }
+      return { meta, results }
+    }
+  }
 
   const backfilledFromSet = new Set(transfers.map((t) => t.fromSymbol))
 

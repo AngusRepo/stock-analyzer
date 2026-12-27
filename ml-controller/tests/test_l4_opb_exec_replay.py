@@ -2975,7 +2975,9 @@ def test_opb_exec_replay_backfill_cutoff_three_cases_and_off_bit_for_bit_parity(
     }
     monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
 
-    def _run_scenario(*, backfill_cutoff: str | None, backup_2303_breakout_min: int | None, business_date: str):
+    def _run_scenario(*, backfill_cutoff: str | None, backup_2303_breakout_min: int | None, business_date: str,
+                      backup_2303_bars: bool = True, backup_2303_daily: bool = True,
+                      offset2_plan: dict[str, Any] | None = None, payload_log: list | None = None):
         raw_cfg = {
             'position': {
                 'strongBreakoutMaxEntryChasePct': 0.018,
@@ -3007,8 +3009,11 @@ def test_opb_exec_replay_backfill_cutoff_three_cases_and_off_bit_for_bit_parity(
             ('0050', signal_date): (100.0, 100.0), ('0050', entry_day): (100.0, 100.0), ('0050', offset2_day): (100.0, 100.0),
             ('2330', signal_date): (100.0, 100.0), ('2330', entry_day): (100.0, 103.0), ('2330', offset2_day): (103.0, 103.5),
             ('2303', signal_date): (100.0, 100.0), ('2303', entry_day): (100.0, 105.0), ('2303', offset2_day): (105.0, 106.0),
+            **{(s, d): (100.0, 100.0) for s in ('2454', '2881') for d in (signal_date, entry_day, offset2_day)},
         }
         for (sym, d), (o, c) in price_table.items():
+            if sym == '2303' and d == entry_day and not backup_2303_daily:
+                continue
             market_conn.execute(
                 "INSERT INTO canonical_market_daily VALUES (?,?,'finlab.price',?,?,?,?)",
                 (sym, d, o, c, o, c),
@@ -3029,6 +3034,8 @@ def test_opb_exec_replay_backfill_cutoff_three_cases_and_off_bit_for_bit_parity(
                 elif sym == '2330':
                     # Donor 2330 has NO signal by 10:30, then breaks out strongly at 11:00 (m=120)!
                     out[sym] = _synth_breakout_kbars(start_d, 120, fill_px=101.5) if start_d == entry_day else _synth_kbars_for_date(start_d, 103.0)
+                elif sym == '2303' and start_d == entry_day and not backup_2303_bars:
+                    out[sym] = []
                 elif sym == '2303':
                     out[sym] = _synth_breakout_kbars(start_d, backup_2303_breakout_min, fill_px=101.2) if start_d == entry_day else _synth_kbars_for_date(start_d, 105.0)
                 else:
@@ -3053,14 +3060,19 @@ def test_opb_exec_replay_backfill_cutoff_three_cases_and_off_bit_for_bit_parity(
 
         def fake_run(recs, pol, *, return_history, forced_arm):
             observed_offset2_holdings.append(deepcopy(pol['runtime']['account']['holdings']))
-            return [{'_l4_portfolio_plan': _make_plan(entry_day, with_2303_held=True)}]
+            return [{'_l4_portfolio_plan': deepcopy(offset2_plan) if offset2_plan else _make_plan(entry_day, with_2303_held=True)}]
+
+        def cli(payload):
+            if payload_log is not None:
+                payload_log.append(deepcopy(payload))
+            return real_cli(payload)
 
         receipt = replay_day_exec_v3(
             live=policy, signal_date=signal_date, business_date=business_date,
             paper=SQLiteProxy(paper_conn), learning=learning, market=SQLiteProxy(market_conn),
             raw_config=raw_cfg, run=fake_run, now=fixed_now,
             research_fetch=fake_fetch, usage_fetch=lambda: {'remaining_bytes': 500_000_000},
-            cli_runner=real_cli, snapshot_loader=lambda prev_d, td: deepcopy(fake_snap),
+            cli_runner=cli, snapshot_loader=lambda prev_d, td: deepcopy(fake_snap),
         )
         rows = learning.query('SELECT * FROM l4_opb_arm_replay_v3 ORDER BY session_offset')
         return receipt, rows, fetched_symbols, observed_offset2_holdings
@@ -3123,4 +3135,45 @@ def test_opb_exec_replay_backfill_cutoff_three_cases_and_off_bit_for_bit_parity(
     assert abs(float(rows_no_res[0]['arm_piece']) - float(rows_off_a[0]['arm_piece'])) < 1e-12
     assert abs(float(rows_no_res[0]['arm_exec_exposure']) - float(rows_off_a[0]['arm_exec_exposure'])) < 1e-12
 
+    # 4) Backup 2303 traded (daily close exists) but its minute bars are missing: never book a guess.
+    rec_gap, rows_gap, _, _ = _run_scenario(
+        backfill_cutoff='10:30', backup_2303_breakout_min=25, business_date=offset2_day, backup_2303_bars=False,
+    )
+    assert rec_gap['status'] == 'failed', rec_gap
+    assert 'backfill_candidate_data_missing:2303' in rec_gap['reason']
+    assert rows_gap == []
 
+    # 5) Backup 2303 did not trade at all that day (no bars, no daily close): prod had no quote either, day still books.
+    rec_halt, rows_halt, _, _ = _run_scenario(
+        backfill_cutoff='10:30', backup_2303_breakout_min=25, business_date=offset2_day,
+        backup_2303_bars=False, backup_2303_daily=False,
+    )
+    assert rec_halt['status'] == 'materialized', rec_halt
+    assert json.loads(rows_halt[0]['execution_json'])['entries'] == ex_off['entries']
+
+    # 6) Offset 2 rotation credit (2303 trims once 2330 fills): the entry gate sees every new buy of that day's plan as a
+    #    competing donor, the plan's backups, and the names this tranche actually holds.
+    held_plan = _make_plan(entry_day, with_2303_held=True)
+    held_plan['weights'] = {'2303': 0.05, '2330': 0.10, '2454': 0.08, '2881': 0.0}
+    held_plan['targets'] = {
+        '2303': {'weight': 0.05, 'current_weight': 0.10, 'locked': False, 'expected_return_gross': 0.01},
+        '2330': {'weight': 0.10, 'current_weight': 0.0, 'locked': False, 'expected_return_gross': 0.03},
+        '2454': {'weight': 0.08, 'current_weight': 0.0, 'locked': False, 'expected_return_gross': 0.03},
+        '2881': {'weight': 0.0, 'current_weight': 0.0, 'locked': False, 'expected_return_gross': 0.04},
+    }
+    held_plan['proof']['evaluated_candidate_count'] = 4
+    held_plan['sealed_execution']['exit_rules'] = {'2303': {
+        'mode': 'selected_ready_or_filled', 'expiry': 'retain_until_next_seal',
+        'credits': [{'symbol': '2330', 'credit_start': 0, 'credit_end': 50_000}],
+    }}
+    payloads: list[dict[str, Any]] = []
+    rec_rot, rows_rot, _, _ = _run_scenario(
+        backfill_cutoff='10:30', backup_2303_breakout_min=25, business_date='2026-12-05',
+        offset2_plan=held_plan, payload_log=payloads,
+    )
+    assert rec_rot['status'] == 'materialized' and len(rows_rot) == 2, rec_rot
+    [gate2] = [p for p in payloads if p.get('mode') == 'entry' and p['tradeDate'] == offset2_day]
+    assert sorted(t['symbol'] for t in gate2['targets']) == ['2330', '2454']
+    assert [c['symbol'] for c in gate2['backfillCandidates']] == ['2881']
+    assert gate2['activePositionSymbols'] == ['2303']
+    assert gate2['plan']['weights'] == held_plan['weights']

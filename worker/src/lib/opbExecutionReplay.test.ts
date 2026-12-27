@@ -1696,3 +1696,78 @@ test('Card #993 Case 1, 2, 3, and OFF bit-for-bit parity vs prod selectL4InPlanB
   // Case 2 (ON with no reserve) also produces identical target results for 2330 and 2454 as OFF mode!
   assert.deepEqual(replayCase2.results, replayOffWithoutPlan.results, 'Case 2 (no reserve) must match OFF target results identically')
 })
+
+test('Card #993 缺資料：會被選上的後備股沒有分 K 或前收 -> exec_unavailable；排不上的缺了不影響', async () => {
+  const tradeDate = '2026-12-03'
+  const prevSession = '2026-12-02'
+  const benchKbars = makeSyntheticKbars(tradeDate, () => ({ open: 100, high: 100.2, low: 99.8, close: 100, volume: 100 }))
+  const early = makeBreakoutKbarsAtMinute(tradeDate, 25, 101.2)
+  const late = makeBreakoutKbarsAtMinute(tradeDate, 120, 101.5)
+  const run = (backfillCandidates: Array<{ symbol: string; previousClose: number | null; rawKbars: S12KbarRow[] }>) => replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: baseTradingConfig({ swingEntry: { backfillCutoff: '10:30' } }),
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [
+      { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: late },
+      { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: early },
+    ],
+    plan: makeBackfillReplayPlan(prevSession),
+    backfillCandidates,
+  })
+  const best = { symbol: '2303', previousClose: 100, rawKbars: early }
+  const second = { symbol: '2881', previousClose: 100, rawKbars: early }
+  // The best-ranked backup has no bars / no previous close: promoting the runner-up would be a guess.
+  for (const broken of [{ ...best, rawKbars: [] }, { ...best, previousClose: null }]) {
+    const out = await run([broken, second])
+    assert.equal(out.backfills, undefined)
+    assert.equal(out.executionReview, undefined)
+    for (const sym of ['2330', '2454']) {
+      assert.equal(out.results[sym].status, 'exec_unavailable')
+      assert.equal(out.results[sym].reason, 'exec_unavailable:backfill_candidate_data_missing:2303')
+    }
+    assert.equal(out.results['2881'], undefined)
+  }
+  // The runner-up, an excluded pair (2308) and an E-hat below cost (2317) cannot win: their gaps never block the day.
+  const full = await run([best, second])
+  const harmless = await run([
+    best,
+    { ...second, rawKbars: [] },
+    { symbol: '2308', previousClose: 100, rawKbars: [] },
+    { symbol: '2317', previousClose: 100, rawKbars: [] },
+  ])
+  assert.equal(JSON.stringify(harmless), JSON.stringify(full))
+  assert.equal(full.backfills?.[0].toSymbol, '2303')
+})
+
+test('Card #993 持股、禁買清單、名額上限都要傳進 prod 選股函式', async () => {
+  const tradeDate = '2026-12-03'
+  const prevSession = '2026-12-02'
+  const benchKbars = makeSyntheticKbars(tradeDate, () => ({ open: 100, high: 100.2, low: 99.8, close: 100, volume: 100 }))
+  const early = makeBreakoutKbarsAtMinute(tradeDate, 25, 101.2)
+  const run = async (extra: { blockedSymbols?: string[]; activePositionSymbols?: string[] }, maxPositions = 5) => {
+    const cfg = baseTradingConfig({ swingEntry: { backfillCutoff: '10:30' } }) as any
+    const out = await replayEntrySession({
+      tradeDate,
+      previousSession: prevSession,
+      rawTradingConfig: { ...cfg, position: { ...cfg.position, maxPositions } },
+      nav: 1_000_000,
+      benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+      targets: [
+        { symbol: '2330', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: makeBreakoutKbarsAtMinute(tradeDate, null) },
+        { symbol: '2454', deltaWeight: 0.10, targetWeight: 0.10, currentWeight: 0, previousClose: 100, rawKbars: early },
+      ],
+      plan: makeBackfillReplayPlan(prevSession, { constraints: { exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5 } }),
+      backfillCandidates: ['2303', '2881'].map((symbol) => ({ symbol, previousClose: 100, rawKbars: early })),
+      ...extra,
+    })
+    return out.backfills?.map((b) => b.toSymbol)
+  }
+  assert.deepEqual(await run({}), ['2303'])
+  assert.deepEqual(await run({ blockedSymbols: ['2303'] }), ['2881'])
+  assert.deepEqual(await run({ activePositionSymbols: ['2303'] }), ['2881'])
+  // Two names held outside the plan already use the account's slots: 2454 + backup + 2 held > maxPositions.
+  assert.deepEqual(await run({ activePositionSymbols: ['1101', '1102'] }, 4), ['2303'])
+  assert.deepEqual(await run({ activePositionSymbols: ['1101', '1102'] }, 3), [])
+})

@@ -1764,6 +1764,11 @@ def replay_day_exec_v3(
             if backfill_cutoff is not None:
                 cli_backups = []
                 for bsym in sorted(backfill_candidates or []):
+                    # Neither minute bars nor a daily close: the name did not trade, so prod had no quote either.
+                    # Bars missing while a daily close exists is a data gap; the CLI fails closed on it.
+                    if (not kbars_map.get((bsym, trade_day))
+                            and (daily_prices.get((bsym, trade_day)) or {}).get('close') is None):
+                        continue
                     b_prev_c = _latest_prior_close(daily_prices, bsym, trade_day)
                     b_bars = list(kbars_map.get((bsym, prev_d), [])) + list(kbars_map.get((bsym, trade_day), []))
                     cli_backups.append({

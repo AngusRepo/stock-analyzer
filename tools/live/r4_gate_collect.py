@@ -1154,6 +1154,10 @@ class Collector:
 
 HISTORY_PARITY_SCHEMA = "r4-history-parity-v1"
 HISTORY_PARITY_DOMAINS: tuple[str, ...] = ("paper", "ops")
+# The range SA 裁示 #1 requires. Defaults come from here, not from the receipt: a receipt that stops
+# early must fail as out of range instead of shrinking the comparison to the days it happens to hold.
+HISTORY_PARITY_START = "2026-12-24"
+HISTORY_PARITY_END = "2027-01-08"
 COLLECTED_HEALTH_FIELDS: tuple[str, ...] = (
     "pending_buys_after_0845",
     "nav_quote_date_mismatch",
@@ -1209,8 +1213,8 @@ def verify_history_against_d1(
 ) -> dict[str, Any]:
     """Post-cutover read-only historical parity verification (SA 裁示 #1).
 
-    Re-collects every trading day in `[history_start, history_end]` (defaulting to the
-    pre-cutover D1 receipt's `[calendar_start, as_of]`, e.g. `2026-12-24..2027-01-08`)
+    Re-collects every trading day in `[history_start, history_end]` (defaulting to
+    `[HISTORY_PARITY_START, HISTORY_PARITY_END]`; a receipt that does not cover it is a FAIL)
     exclusively from Cloud SQL (PG) with ZERO D1 reads, then compares day-by-day and
     gate-by-gate (`G1_identity`, `G2_health`, `G4_net_excess`) against `d1_evidence`.
 
@@ -1230,6 +1234,7 @@ def verify_history_against_d1(
     errors: list[str] = []
     mismatches: list[dict[str, Any]] = []
     per_day_status: dict[str, dict[str, Any]] = {}
+    gaps: list[str] = []
 
     def _finish(
         *,
@@ -1266,6 +1271,7 @@ def verify_history_against_d1(
             "mismatches": mismatches,
             "not_received_days": not_received,
             "per_day_status": per_day_status,
+            "gaps": list(gaps),
             "errors": errors,
         }
 
@@ -1303,8 +1309,8 @@ def verify_history_against_d1(
     try:
         d1_cal_start = gate._day(d1_evidence.get("calendar_start"), "d1_evidence.calendar_start")
         d1_as_of = gate._day(d1_evidence.get("as_of"), "d1_evidence.as_of")
-        start_day = gate._day(history_start, "history_start") if history_start is not None else d1_cal_start
-        end_day = gate._day(history_end, "history_end") if history_end is not None else d1_as_of
+        start_day = gate._day(history_start, "history_start") if history_start is not None else HISTORY_PARITY_START
+        end_day = gate._day(history_end, "history_end") if history_end is not None else HISTORY_PARITY_END
     except gate.EvidenceError as exc:
         errors.append(f"invalid_history_date:{exc}")
         return _finish(
@@ -1356,6 +1362,7 @@ def verify_history_against_d1(
             "execution": raw_sources.get("execution", live_db.SOURCE_NOT_RECEIVED),
         },
     )
+    gaps = collector.gaps
     as_of, _, days, _ = collector.calendar(start_day)
     if end_day > as_of:
         errors.append(f"history_end_after_as_of:{end_day}>{as_of}")
@@ -1382,6 +1389,13 @@ def verify_history_against_d1(
     pg_paper_by_day = {r["date"]: r for r in pg_paper_rows}
     pg_net_by_day = {r["date"]: r for r in pg_net_rows}
     identity_fields = tuple(policy["paper"]["identity_fields"])
+
+    # A D1 day the current calendar no longer lists (e.g. a holiday key added later) would never be compared.
+    for day in sorted((set(d1_paper_by_day) | set(d1_net_by_day)) - set(window)):
+        if start_day <= day <= end_day:
+            mismatches.append({
+                "date": day, "gate": "calendar", "field": "trading_day", "d1_value": True, "pg_value": False,
+            })
 
     # 4. Day-by-day and gate-by-gate comparison.
     for day in window:
@@ -1437,7 +1451,8 @@ def verify_history_against_d1(
             if d1_h is None or pg_h is None:
                 _record_mismatch("G2_health", "health", d1_h, pg_h)
             else:
-                for field in COLLECTED_HEALTH_FIELDS:
+                extra = sorted((set(d1_h) | set(pg_h)) - set(COLLECTED_HEALTH_FIELDS) - set(UNDEFINED_HEALTH))
+                for field in (*COLLECTED_HEALTH_FIELDS, *extra):
                     d1_v, pg_v = d1_h.get(field), pg_h.get(field)
                     if d1_v is None or pg_v is None or not _parity_values_match(d1_v, pg_v):
                         _record_mismatch("G2_health", field, d1_v, pg_v)
@@ -1448,9 +1463,8 @@ def verify_history_against_d1(
         if d1_n is None or pg_n is None:
             _record_mismatch("G4_net_excess", "net_excess_day_present", d1_n is not None, pg_n is not None)
         else:
+            # gross_excess absent on both sides means the benchmark columns were never compared: that is a FAIL too.
             for field in NET_EXCESS_COMPARE_FIELDS:
-                if field == "gross_excess" and field not in d1_n and field not in pg_n:
-                    continue
                 d1_v, pg_v = d1_n.get(field), pg_n.get(field)
                 if d1_v is None or pg_v is None or not _parity_values_match(d1_v, pg_v):
                     _record_mismatch("G4_net_excess", field, d1_v, pg_v)
@@ -1496,9 +1510,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-history-against-d1", default=None, type=Path,
                         help="read-only post-cutover parity check: re-collect pre-cutover history from Cloud SQL (PG) ONLY and compare day-by-day & gate-by-gate against this D1 receipt")
     parser.add_argument("--history-start", default=None,
-                        help="YYYY-MM-DD start of historical PG vs D1 comparison window (defaults to D1 receipt calendar_start)")
+                        help=f"YYYY-MM-DD start of historical PG vs D1 comparison window (default {HISTORY_PARITY_START})")
     parser.add_argument("--history-end", default=None,
-                        help="YYYY-MM-DD end of historical PG vs D1 comparison window (defaults to D1 receipt as_of)")
+                        help=f"YYYY-MM-DD end of historical PG vs D1 comparison window (default {HISTORY_PARITY_END})")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     if (args.history_start is not None or args.history_end is not None) and args.verify_history_against_d1 is None:

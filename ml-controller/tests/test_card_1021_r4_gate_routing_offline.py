@@ -1219,3 +1219,81 @@ def test_verify_history_against_d1_refuses_non_pg_routing_and_non_d1_baseline():
     assert rep_down["d1_queries_executed"] == 0
     assert r_down.total_d1_queries == 0
     assert rep_down["not_received_days"]
+
+
+# ---- CR r2 regressions: history parity must not PASS on days or fields it never compared ----
+
+
+def _history_receipt(world: SqliteDomainWorld, *, now: datetime | None = None) -> dict[str, Any]:
+    return _run_collect(_d1_reader(world), world.kv_get, now=now or datetime(2027, 1, 8, 13, 0, tzinfo=timezone.utc))
+
+
+def _verify_history(monkeypatch, d1_ev: dict[str, Any], world: SqliteDomainWorld, **kwargs: Any) -> dict[str, Any]:
+    reader = _make_pg_reader(world, monkeypatch)
+    try:
+        return collect.verify_history_against_d1(
+            policy=POLICY,
+            manual=_manual(),
+            d1_evidence=d1_ev,
+            query=reader,
+            kv_get=world.kv_get,
+            now=datetime(2027, 1, 11, 13, 0, tzinfo=timezone.utc),
+            read_manifest=_fake_manifest,
+            read_merged_at=_fake_merged_at,
+            **kwargs,
+        )
+    finally:
+        reader.close()
+
+
+def test_verify_history_refuses_a_receipt_that_stops_before_the_required_range(monkeypatch):
+    d1_ev = _history_receipt(
+        SqliteDomainWorld(CUTOVER_BEFORE_END), now=datetime(2026, 12, 30, 13, 0, tzinfo=timezone.utc))
+    post = SqliteDomainWorld(AS_OF_POST)
+    post.dbs["ops"].execute(
+        "UPDATE scheduler_execution_tickets_v1 SET status='error' WHERE business_date>='2026-12-31'")
+    report = _verify_history(monkeypatch, d1_ev, post)
+    assert report["overall"] == "FAIL"
+    assert report["errors"] == [
+        "history_range_outside_d1_receipt:2026-12-24..2027-01-08!=2026-12-24..2026-12-30"]
+
+
+def test_verify_history_reports_a_d1_day_the_current_calendar_dropped(monkeypatch):
+    pre = SqliteDomainWorld(CUTOVER_BEFORE_END)
+    pre.dbs["ops"].execute(
+        "UPDATE scheduler_execution_tickets_v1 SET status='error' WHERE business_date=?", [CUTOVER_BEFORE_END])
+    post = SqliteDomainWorld(AS_OF_POST)
+    post.kv[f"holiday:{CUTOVER_BEFORE_END}"] = "1"
+    report = _verify_history(monkeypatch, _history_receipt(pre), post)
+    assert report["overall"] == "FAIL"
+    assert report["mismatches"] == [{
+        "date": CUTOVER_BEFORE_END, "gate": "calendar", "field": "trading_day", "d1_value": True, "pg_value": False}]
+
+
+def test_verify_history_fails_when_neither_side_has_gross_excess(monkeypatch):
+    day = "2027-01-05"
+    pre, post = SqliteDomainWorld(CUTOVER_BEFORE_END), SqliteDomainWorld(AS_OF_POST)
+    for world in (pre, post):
+        world.dbs["paper"].execute("UPDATE paper_daily_snapshots SET benchmark_value=NULL WHERE date=?", [day])
+    report = _verify_history(monkeypatch, _history_receipt(pre), post)
+    assert report["overall"] == "FAIL"
+    assert {(m["gate"], m["field"]) for m in report["mismatches"]} == {("G4_net_excess", "gross_excess")}
+    assert day in {m["date"] for m in report["mismatches"]}
+    assert f"benchmark_missing:{day}" in report["gaps"]
+
+
+def test_verify_history_fails_on_a_health_field_only_one_side_has(monkeypatch):
+    d1_ev = _history_receipt(SqliteDomainWorld(CUTOVER_BEFORE_END))
+    d1_ev["paper_days"][2]["health"]["another_counter"] = 1
+    report = _verify_history(monkeypatch, d1_ev, SqliteDomainWorld(AS_OF_POST))
+    assert report["overall"] == "FAIL"
+    assert [m["field"] for m in report["mismatches"]] == ["another_counter"]
+
+
+@pytest.mark.parametrize("field", ["paper_days", "net_excess_days"])
+def test_verify_history_refuses_a_receipt_with_a_duplicate_day(monkeypatch, field):
+    d1_ev = _history_receipt(SqliteDomainWorld(CUTOVER_BEFORE_END))
+    d1_ev[field].append(copy.deepcopy(d1_ev[field][3]))
+    report = _verify_history(monkeypatch, d1_ev, SqliteDomainWorld(AS_OF_POST))
+    assert report["overall"] == "FAIL"
+    assert report["errors"] == [f"d1_evidence_duplicate_date:{field}:{d1_ev[field][3]['date']}"]

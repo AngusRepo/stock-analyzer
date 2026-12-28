@@ -478,6 +478,60 @@ test('Card #1013 A.4 integration (paper + live shadow): same-symbol, different-s
   }
 })
 
+test('Card #1013 A.4 regression: a failed allocator sell that fills on retry is not covered twice, and a bad holding never aborts the poll', async () => {
+  const nowMs = Date.parse(`${TRADE_DATE}T10:30:00+08:00`)
+  const allocatorSells2317 = () => makePlan({
+    '2317': { weight: 0, current_weight: 0.25, expected_return_gross: 0.05 },
+    '2330': { weight: 0.25, current_weight: 0.25, expected_return_gross: 0.01 },
+    '2454': { weight: 0.25, current_weight: 0.25, expected_return_gross: -0.03 },
+  })
+  const serve = (f: ReturnType<typeof l4NativeFixture>, quoteFor: (symbol: string) => unknown) => {
+    f.ports.fetchFrozen = async (input, init) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      const req: string[] = body.symbols ?? ['2317', '2330', '2454']
+      if (url.endsWith('/orderbooks') || url.endsWith('/snapshots') || url.endsWith('/quotes')) {
+        return Response.json({ data: Object.fromEntries(req.map((s) => [s, quoteFor(s)])) })
+      }
+      const m = /\/(orderbook|snapshot)\/(\w+)/.exec(url)
+      return m ? Response.json({ data: quoteFor(m[2]) }) : new Response('not_found', { status: 404 })
+    }
+  }
+  const sellsOf = (f: ReturnType<typeof l4NativeFixture>) => (f.sqls.paper.prepare(
+    "SELECT symbol, shares FROM paper_orders WHERE side='sell' ORDER BY id").all() as any[]).map((r) => [r.symbol, r.shares])
+
+  // Round 1: 2317 has no bids. Round 2: 2317 fills in full -> the excess is gone, 2454 must stay.
+  // Round 2 with one lot only -> risk covers just the missing 1000 shares on lowest-Ê 2454, in the same round.
+  for (const [retry, expected] of [
+    [undefined, [['2317', 2000]]],
+    [{ partialTopLots: 1 }, [['2317', 1000], ['2454', 1000]]],
+  ] as const) {
+    const { f } = seedFixtureBase(nowMs, { plan: allocatorSells2317() })
+    try {
+      let round = 1
+      serve(f, (s) => makeQuote(nowMs, s, 100, s !== '2317' ? undefined : round === 1 ? { emptyBids: true } : retry))
+      await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, RED_RISK))
+      assert.deepEqual(sellsOf(f), [])
+      round = 2
+      await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, RED_RISK))
+      assert.deepEqual(sellsOf(f), expected)
+    } finally {
+      f.close()
+    }
+  }
+
+  // 2317 has an invalid share count: its own exit is isolated, 2330 still hard-stops on the red lamp (board#802).
+  const { f } = seedFixtureBase(nowMs, { plan: allocatorSells2317() })
+  try {
+    f.sqls.paper.prepare("UPDATE paper_positions SET shares=2000.5 WHERE symbol='2317'").run()
+    serve(f, (s) => (s === '2330' ? makeQuote(nowMs, s, 84, { refPrice: 88 }) : makeQuote(nowMs, s, 100)))
+    await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, RED_RISK))
+    assert.ok(sellsOf(f).some(([symbol, shares]) => symbol === '2330' && shares === 2000))
+  } finally {
+    f.close()
+  }
+})
+
 test('Card #1013 12/28 SA opening grace window (paper + live shadow): config validation, defer until quoted, expire fallback to PR #991, never blocks P9 or hard stop', async () => {
   // Config contract: omitted from DEFAULT_TRADING_CONFIG (preserves Paper grant identity); defaults to 0; rejects out-of-range
   assert.equal('deRiskOpeningGraceMinutes' in DEFAULT_TRADING_CONFIG.exit, false)

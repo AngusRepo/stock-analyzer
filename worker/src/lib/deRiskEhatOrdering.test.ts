@@ -249,6 +249,8 @@ test('Card #1013 A.3 + A.5 integration (paper + live shadow): evaluatePortfolioE
       }
       assert.equal(evalNoPlan.deRiskOrderingMode, 'weakness_fallback')
       assert.ok(warnings.some((w) => w.includes('fell back to weakness score')), 'must log fallback used')
+      const fallbackAudit = f.sqls.execution.prepare('SELECT risk_state_json FROM risk_audit_log ORDER BY id DESC LIMIT 1').get() as any
+      assert.ok(String(fallbackAudit?.risk_state_json).includes('derisk_ordering:weakness_fallback'), 'fallback must be persisted in risk_audit_log')
       // Because daysHeld was plumbed: 2454 (daysHeld=10 -> weakness=10) beats 2317 (daysHeld=2 -> weakness=2)!
       // Without daysHeld, 2317 and 2454 would have tied at 0 and sold 2317 first by symbol code!
       assert.equal('2330' in evalNoPlan.deRiskPlan!.reductions, true)

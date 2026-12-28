@@ -857,6 +857,8 @@ export interface PortfolioExitRiskEvaluation {
   deRiskPlan: PortfolioDeRiskPlan | null
   deRiskOrderingMode: PortfolioDeRiskOrderingMode | null
   deRiskOpeningGraceDeferred: boolean
+  /** A.4: rebuild this round's lamp de-risk plan on the same snapshot after allocator retries were attempted. */
+  rebuildDeRiskPlan: ((pendingAllocatorSells: Readonly<Record<string, number>>) => PortfolioDeRiskPlan) | null
   deRiskSymbols: Set<string>
   deRiskEvidenceMissing: boolean
   l4CurrentNav: number | null
@@ -1185,6 +1187,7 @@ export async function evaluatePortfolioExitRisk(
       deRiskPlan: null,
       deRiskOrderingMode: null,
       deRiskOpeningGraceDeferred: false,
+      rebuildDeRiskPlan: null,
       deRiskSymbols: new Set<string>(),
       deRiskEvidenceMissing,
       l4CurrentNav: null,
@@ -1223,6 +1226,7 @@ export async function evaluatePortfolioExitRisk(
   let deRiskPlan: PortfolioDeRiskPlan | null = null
   let deRiskOrderingMode: PortfolioDeRiskOrderingMode | null = null
   let deRiskOpeningGraceDeferred = false
+  let rebuildDeRiskPlan: PortfolioExitRiskEvaluation['rebuildDeRiskPlan'] = null
   const allValued = effectivePriceMap.size === positions.length
   const canRunLatchedP9PartialLiquidation = !allValued && p9Latched && hasExecutableLiveQuote
   let deRiskEvidenceMissing = Boolean(
@@ -1328,16 +1332,22 @@ export async function evaluatePortfolioExitRisk(
               : undefined))
             : undefined
           deRiskOrderingMode = resolvedPlan != null ? 'plan_ehat' : 'weakness_fallback'
-          deRiskPlan = buildPortfolioDeRiskPlan({
+          const deRiskInput = {
             totalPortfolio,
             targetExposure: effectiveTargetExposure,
             minTradeValue: cfg.position.minPositionValue,
             lockedSymbols: lockedSymbols.size > 0 ? lockedSymbols : undefined,
             orderingMode: deRiskOrderingMode,
-            pendingAllocatorSells,
             holdings: buildDeRiskHoldingsInput(valuedPositions, effectivePriceMap, resolvedPlan),
-          })
+          }
+          deRiskPlan = buildPortfolioDeRiskPlan({ ...deRiskInput, pendingAllocatorSells })
+          rebuildDeRiskPlan = (pending) => buildPortfolioDeRiskPlan({ ...deRiskInput, pendingAllocatorSells: pending })
           if (deRiskOrderingMode === 'weakness_fallback' && deRiskPlan.required) {
+            // Persisted through risk_audit_log.risk_state_json, so a fallback day can be found afterwards.
+            effectivePortfolioRisk = {
+              ...effectivePortfolioRisk,
+              evidenceNotes: [...(effectivePortfolioRisk.evidenceNotes ?? []), 'derisk_ordering:weakness_fallback'],
+            }
             console.warn(
               `[PortfolioRisk:${mode}] no active L4 plan for today; de-risk ordering fell back to weakness score `
               + `(reductions=${JSON.stringify(deRiskPlan.reductions)})`,
@@ -1431,6 +1441,7 @@ export async function evaluatePortfolioExitRisk(
     deRiskPlan,
     deRiskOrderingMode,
     deRiskOpeningGraceDeferred,
+    rebuildDeRiskPlan,
     deRiskSymbols: new Set(Object.keys(deRiskPlan?.reductions ?? {})),
     deRiskEvidenceMissing,
     l4CurrentNav,
@@ -1444,6 +1455,16 @@ export async function evaluatePortfolioExitRisk(
     haltedQuotePositions,
     missingQuotePositions,
   }
+}
+
+/**
+ * Card #1013 §H #5 + 12/28 SA #2: TWSE continuous matching runs 09:00–13:24:59.999
+ * (13:25–13:30 is closing auction). Align live shadow with paper so 13:00–13:24
+ * continuous-session exits classify as `'continuous'`, while `13:25+` stays `'close_window'`.
+ */
+export function resolveIntradaySellShadowPhase(nowMs = paperExecutionNow()) {
+  const rawPhase = resolveTwEquitySessionPhase(new Date(nowMs))
+  return rawPhase === 'close_window' && isPaperContinuousSession(nowMs) ? 'continuous' : rawPhase
 }
 
 export async function runEODExit(env: Bindings): Promise<void> {
@@ -1849,6 +1870,9 @@ export async function pollIntradayStopLoss(
     return intradayForbiddenBuysPromise
   }
   const preEvaluatedL4Decisions = new Map<string, ExitDecision | null>()
+  // A.4: allocator sells credited up front, and earlier-failed ones that are retried before risk covers for them.
+  const creditedAllocatorSells: Record<string, number> = {}
+  const allocatorRetrySymbols = new Set<string>()
   const intradayRiskEval = await evaluatePortfolioExitRisk(env, {
     mode: 'intraday',
     sessionDate: intradayToday,
@@ -1870,38 +1894,47 @@ export async function pollIntradayStopLoss(
         intradayToday,
         candidatePositions.map((pos: any) => String(pos.symbol)),
       )
-      const pending: Record<string, number> = {}
       const holdDecision: ExitDecision = { action: 'hold', reason: 'derisk_allocator_precheck' }
       for (const pos of candidatePositions) {
         const sym = String(pos.symbol)
         const quote = quoteMap.get(sym)!
-        const l4Decision = await evaluateL4ExitDecision(env, {
-          tradeDate: intradayToday,
-          symbol: sym,
-          shares: Number(pos.shares),
-          originalShares: Number(pos.original_shares),
-          currentPrice: quote.last,
-          l4CurrentNav: ctx.l4CurrentNav,
-          applicableL4Plan: ctx.applicableL4Plan,
-          riskDecision: null,
-          positionDecision: holdDecision,
-          positions,
-          prices: ctx.effectivePriceMap,
-          cfg,
-          risk: ctx.effectivePortfolioRisk,
-          forbiddenBuys: ctx.applicableL4Plan.sealed_execution?.exit_rules[sym]
-            ? await getIntradayForbiddenBuys()
-            : undefined,
-        })
-        preEvaluatedL4Decisions.set(sym, l4Decision)
-        if (l4Decision && l4Decision.action !== 'hold' && !unreliableSymbols.has(sym)) {
-          const plannedShares = l4Decision.action === 'full_sell'
-            ? Number(pos.shares)
-            : Number(l4Decision.sellShares ?? 0)
-          if (plannedShares > 0) pending[sym] = plannedShares
+        let l4Decision: ExitDecision | null
+        try {
+          l4Decision = await evaluateL4ExitDecision(env, {
+            tradeDate: intradayToday,
+            symbol: sym,
+            shares: Number(pos.shares),
+            originalShares: Number(pos.original_shares),
+            currentPrice: quote.last,
+            l4CurrentNav: ctx.l4CurrentNav,
+            applicableL4Plan: ctx.applicableL4Plan,
+            riskDecision: null,
+            positionDecision: holdDecision,
+            positions,
+            prices: ctx.effectivePriceMap,
+            cfg,
+            risk: ctx.effectivePortfolioRisk,
+            forbiddenBuys: ctx.applicableL4Plan.sealed_execution?.exit_rules[sym]
+              ? await getIntradayForbiddenBuys()
+              : undefined,
+          })
+        } catch (error) {
+          // One bad holding must not abort the poll (board#802): no credit here, the per-holding loop isolates it.
+          // Global lease/scope errors are never swallowed.
+          if (/lease_lost|paper_execution_scope/i.test(error instanceof Error ? error.message : String(error))) throw error
+          console.warn(`[PortfolioRisk:intraday] allocator precheck failed for ${sym}; not credited:`, error)
+          continue
         }
+        preEvaluatedL4Decisions.set(sym, l4Decision)
+        if (!l4Decision || l4Decision.action === 'hold') continue
+        const plannedShares = l4Decision.action === 'full_sell'
+          ? Number(pos.shares)
+          : Number(l4Decision.sellShares ?? 0)
+        if (plannedShares <= 0) continue
+        if (unreliableSymbols.has(sym)) allocatorRetrySymbols.add(sym)
+        else creditedAllocatorSells[sym] = plannedShares
       }
-      return Object.keys(pending).length > 0 ? pending : undefined
+      return Object.keys(creditedAllocatorSells).length > 0 ? creditedAllocatorSells : undefined
     },
   })
   const confirmedHaltedMap = intradayRiskEval.haltedResult.halted
@@ -1967,9 +2000,9 @@ export async function pollIntradayStopLoss(
 
   effectivePortfolioRisk = intradayRiskEval.effectivePortfolioRisk
   const l4CurrentNav = intradayRiskEval.l4CurrentNav
-  const intradayDeRiskPlan = intradayRiskEval.deRiskPlan
+  let intradayDeRiskPlan = intradayRiskEval.deRiskPlan
   const p9Triggered = intradayRiskEval.p9Triggered
-  const intradayDeRiskSymbols = intradayRiskEval.deRiskSymbols
+  let intradayDeRiskSymbols = intradayRiskEval.deRiskSymbols
 
   await Promise.allSettled(
     [...quoteMap].map(([symbol, quote]) => putIntradayPrice(env.KV, symbol, quote.last, undefined, {
@@ -1983,7 +2016,27 @@ export async function pollIntradayStopLoss(
   const previousMarketCloseSell = await loadPreviousMarketCloseBySymbols(env, symbols, intradayToday)
   const prevCloseMapSell = new Map([...previousMarketCloseSell].map(([symbol, row]) => [symbol, row.close]))
 
-  for (const pos of positions) {
+  // A.4: an allocator sell that failed earlier today is not credited, so risk would cover it in full. When it fills on
+  // this round's retry, both would sell. Try those first, then size the risk reductions on what actually filled.
+  // SA 12/28: cross-round cumulative over-deleveraging (risk covers the shortfall on round 1 while the allocator sell
+  // is unfillable, then the allocator sell succeeds on a later round) is intentionally accepted — that allocator sell
+  // was already part of today's plan, and subsequent rounds recompute exposure from the updated holdings.
+  const retryFirst = new Set(intradayDeRiskPlan?.required && !p9Triggered
+    ? [...allocatorRetrySymbols].filter(symbol => !intradayDeRiskSymbols.has(symbol)) : [])
+  const retryFilledShares: Record<string, number> = {}
+  let rebuildAfterRetries = retryFirst.size > 0
+  const orderedPositions = retryFirst.size === 0 ? positions : [
+    ...positions.filter((pos: any) => retryFirst.has(String(pos.symbol))),
+    ...positions.filter((pos: any) => !retryFirst.has(String(pos.symbol))),
+  ]
+  for (const pos of orderedPositions) {
+    if (rebuildAfterRetries && !retryFirst.has(String(pos.symbol))) {
+      rebuildAfterRetries = false
+      if (Object.keys(retryFilledShares).length > 0 && intradayRiskEval.rebuildDeRiskPlan) {
+        intradayDeRiskPlan = intradayRiskEval.rebuildDeRiskPlan({ ...creditedAllocatorSells, ...retryFilledShares })
+        intradayDeRiskSymbols = new Set(Object.keys(intradayDeRiskPlan.reductions))
+      }
+    }
     let holdingStage = 'quote_lookup'
     try {
     if (confirmedHaltedSymbols.has(String(pos.symbol))) continue
@@ -2177,10 +2230,7 @@ export async function pollIntradayStopLoss(
       })
       const shadowReferencePrice = Number(executionQuote.referencePrice ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? currentPrice)
       const shadowBand = resolveTwEquityPriceBand(shadowReferencePrice)
-      const rawShadowPhase = resolveTwEquitySessionPhase()
-      // Card #1013 §H #5: TWSE continuous matching runs 09:00–13:24:59.999 (13:25–13:30 is closing auction);
-      // align live shadow with paper so 13:15–13:24 continuous-session exits pass the continuous phase gate.
-      const shadowPhase = rawShadowPhase === 'close_window' && isPaperContinuousSession() ? 'continuous' : rawShadowPhase
+      const shadowPhase = resolveIntradaySellShadowPhase()
       holdingStage = 'full_sell_execution_shadow'
       const executionShadow = await runLiveExecutionShadow({
         env: env as any,
@@ -2272,6 +2322,7 @@ export async function pollIntradayStopLoss(
           sellNote,
         ),
       ],pos.symbol,proceeds,preCommit.notAfterMs ?? (decision.reason==='swing_20_sessions'?Date.parse(intradayToday+'T13:25:00+08:00'):undefined))
+      if (retryFirst.has(String(pos.symbol))) retryFilledShares[String(pos.symbol)] = shares
       holdingStage = 'full_sell_post_exit_audit'
 
       await recordPaperExecutionEvent(env, {
@@ -2351,9 +2402,7 @@ export async function pollIntradayStopLoss(
       })
       const shadowReferencePrice = Number(executionQuote.referencePrice ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? currentPrice)
       const shadowBand = resolveTwEquityPriceBand(shadowReferencePrice)
-      const rawShadowPhase = resolveTwEquitySessionPhase()
-      // Card #1013 §H #5: TWSE continuous matching runs 09:00–13:24:59.999 (13:25–13:30 is closing auction).
-      const shadowPhase = rawShadowPhase === 'close_window' && isPaperContinuousSession() ? 'continuous' : rawShadowPhase
+      const shadowPhase = resolveIntradaySellShadowPhase()
       holdingStage = 'partial_sell_execution_shadow'
       const executionShadow = await runLiveExecutionShadow({
         env: env as any,
@@ -2449,6 +2498,7 @@ export async function pollIntradayStopLoss(
           sellNote,
         ),
       ],pos.symbol,proceeds,preCommit.notAfterMs)
+      if (retryFirst.has(String(pos.symbol))) retryFilledShares[String(pos.symbol)] = sellShares
       holdingStage = 'partial_sell_post_exit_audit'
 
       await recordPaperExecutionEvent(env, {

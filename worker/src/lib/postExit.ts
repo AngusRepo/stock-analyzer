@@ -438,9 +438,9 @@ export async function listActiveCooldownSymbols(
     await emitCooldownAlert({
       code: 'cooldown_kv_list_failed',
       message: `listActiveCooldownSymbols failed: ${errMsg}`,
-      detail: { error: errMsg },
+      detail: { error: errMsg, preserved_symbols: symbols.size },
     }, opts?.onAlert)
-    return []
+    return [...symbols].sort()
   }
   return [...symbols].sort()
 }

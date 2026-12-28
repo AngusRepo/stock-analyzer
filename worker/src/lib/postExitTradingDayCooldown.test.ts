@@ -356,3 +356,52 @@ test('Card #1013 A.2 補充: unreadable or malformed cooldown KV fails closed (+
     }
   }
 })
+
+test('Card #1013 cleanup: listActiveCooldownSymbols preserves already-read symbols if KV pagination fails mid-way', async () => {
+  const alerts: CooldownAlert[] = []
+  const partialFailKv = {
+    get: async (key: string) => {
+      if (key === 'paper:cooldown:2330') {
+        return JSON.stringify({
+          symbol: '2330',
+          category: 'HardStop',
+          days: 5,
+          sold_date: '2026-09-14',
+          blocked_until_trading_date: '2026-09-21',
+          set_at: '2026-09-14T02:15:00.000Z',
+        })
+      }
+      if (key === 'paper:cooldown:2317') {
+        return JSON.stringify({
+          symbol: '2317',
+          category: 'TimeStop',
+          days: 1,
+          sold_date: '2026-09-10',
+          blocked_until_trading_date: '2026-09-11', // expired -> must NOT be included
+          set_at: '2026-09-10T05:15:00.000Z',
+        })
+      }
+      return null
+    },
+    list: async (opts?: { cursor?: string }) => {
+      if (!opts?.cursor) {
+        return {
+          keys: [{ name: 'paper:cooldown:2330' }, { name: 'paper:cooldown:2317' }],
+          list_complete: false,
+          cursor: 'page-2',
+        }
+      }
+      throw new Error('kv_list_page2_503')
+    },
+  } as unknown as KVNamespace
+
+  const listed = await listActiveCooldownSymbols(partialFailKv, {
+    today: '2026-09-14',
+    nowMs: Date.parse('2026-09-14T10:00:00+08:00'),
+    onAlert: (a) => { alerts.push(a) },
+  })
+  assert.deepEqual(listed, ['2330'], 'must preserve active symbols read on page 1 instead of discarding to []')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0].code, 'cooldown_kv_list_failed')
+  assert.equal(alerts[0].detail?.preserved_symbols, 1)
+})

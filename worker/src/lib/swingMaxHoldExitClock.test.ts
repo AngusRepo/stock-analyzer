@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope } from './paperExecutionScope'
-import { pollIntradayStopLoss, runEODExit } from './paperExitTasks'
+import { pollIntradayStopLoss, resolveIntradaySellShadowPhase, runEODExit } from './paperExitTasks'
+import { isPaperContinuousSession } from './paperContinuousExecution'
+import { resolveTwEquitySessionPhase } from './twEquityMarketContract'
 import { runEodExitUnderIntradayLease } from './eodExitLease'
 import {
   DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK,
@@ -447,6 +449,106 @@ test('Card #1013 §H integration (paper + live shadow): 13:14 hold, 13:15 sell, 
     } finally {
       console.warn = origWarn
       f.close()
+    }
+  }
+})
+
+test('Card #1013 §H + SA #2 boundary: 13:00–13:24 classifies live shadow as continuous while 13:25 stays close_window (closing auction)', async () => {
+  const dates = buildWeekdayCalendar('2026-10-01', 11)
+  const last = dates[10]
+
+  // 1) Pure phase classification boundary: 13:00..13:24:59.999 -> 'continuous'; 13:25:00..13:30:00 -> 'close_window'
+  const t1300 = Date.parse(`${last}T13:00:00.000+08:00`)
+  const t1324 = Date.parse(`${last}T13:24:00.000+08:00`)
+  const t1324LastMs = Date.parse(`${last}T13:24:59.999+08:00`)
+  const t1325 = Date.parse(`${last}T13:25:00.000+08:00`)
+  const t1329 = Date.parse(`${last}T13:29:59.000+08:00`)
+  const t1330 = Date.parse(`${last}T13:30:00.000+08:00`)
+
+  for (const [label, ts] of [['13:00:00', t1300], ['13:24:00', t1324], ['13:24:59.999', t1324LastMs]] as const) {
+    assert.equal(resolveTwEquitySessionPhase(new Date(ts)), 'close_window', `${label} raw TW phase is close_window`)
+    assert.equal(isPaperContinuousSession(ts), true, `${label} is still inside TWSE continuous session`)
+    assert.equal(resolveIntradaySellShadowPhase(ts), 'continuous', `${label} must classify live shadow as continuous`)
+  }
+  for (const [label, ts] of [['13:25:00', t1325], ['13:29:59', t1329], ['13:30:00', t1330]] as const) {
+    assert.equal(resolveTwEquitySessionPhase(new Date(ts)), 'close_window', `${label} raw TW phase is close_window`)
+    assert.equal(isPaperContinuousSession(ts), false, `${label} is in closing auction (outside continuous session)`)
+    assert.equal(resolveIntradaySellShadowPhase(ts), 'close_window', `${label} must stay close_window for live shadow`)
+  }
+
+  // 2) Live-shadow integration at 13:24 vs 13:25 for BOTH max-hold exit AND hard-stop exit
+  const shortDates = dates.slice(6) // 5 dates (age 4 < maxHoldSessions=10) so hard_stop never conflates with max-hold
+  for (const scenario of [
+    { name: 'max_hold', fixtureDates: dates, price: 102, refPrice: 100, expectedReason: 'swing_20_sessions' },
+    { name: 'hard_stop', fixtureDates: shortDates, price: 89, refPrice: 95, expectedReason: 'swing_hard_stop' },
+  ] as const) {
+    // At 13:24:00 -> executes sell AND relays live shadow packet with market_phase='continuous' & market_session_open=true
+    {
+      const { f, shadowPackets } = seedSwingFixture({ dates: scenario.fixtureDates, nowMs: t1324, liveShadow: true })
+      if (scenario.name === 'hard_stop') {
+        f.cfg.exit.swingMaxHoldSessions = 10
+        f.kvs.set('trading:config', JSON.stringify(f.cfg))
+      }
+      try {
+        f.ports.fetchFrozen = async (input, init) => {
+          const url = String(input)
+          if (url.includes('/finlab/execution/shadow-relay')) {
+            shadowPackets.push(JSON.parse(String(init?.body ?? '{}')))
+            return Response.json({ status: 'pass', reason: 'shadow_ok', can_submit_real_order: false })
+          }
+          const body = init?.body ? JSON.parse(String(init.body)) : {}
+          const req: string[] = body.symbols ?? ['2330']
+          const q = (s: string) => makeQuote(t1324, s, scenario.price, { refPrice: scenario.refPrice })
+          if (url.endsWith('/orderbooks') || url.endsWith('/snapshots') || url.endsWith('/quotes')) {
+            return Response.json({ data: Object.fromEntries(req.map((s) => [s, q(s)])) })
+          }
+          const m = /\/(orderbook|snapshot)\/(\w+)/.exec(url)
+          if (m) return Response.json({ data: q(m[2]) })
+          return new Response('not_found', { status: 404 })
+        }
+        await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, CALM_RISK))
+        const sells = f.sqls.paper.prepare("SELECT symbol, shares, note FROM paper_orders WHERE side='sell'").all() as any[]
+        assert.equal(sells.length, 1, `${scenario.name} at 13:24 must execute sell`)
+        assert.ok(String(sells[0].note).includes(scenario.expectedReason), `${scenario.name}: expected note to contain ${scenario.expectedReason}`)
+        assert.equal(shadowPackets.length, 1, `${scenario.name} at 13:24 must relay live shadow packet`)
+        assert.equal(shadowPackets[0]?.packet?.controls?.market_phase, 'continuous', `${scenario.name} at 13:24 shadow must be continuous`)
+        assert.equal(shadowPackets[0]?.packet?.controls?.market_session_open, true, `${scenario.name} at 13:24 shadow must have market_session_open=true`)
+      } finally {
+        f.close()
+      }
+    }
+
+    // At 13:25:00 -> closing auction cutoff: 0 sells and 0 shadow packets relayed (even for hard stop!)
+    {
+      const { f, shadowPackets } = seedSwingFixture({ dates: scenario.fixtureDates, nowMs: t1325, liveShadow: true })
+      if (scenario.name === 'hard_stop') {
+        f.cfg.exit.swingMaxHoldSessions = 10
+        f.kvs.set('trading:config', JSON.stringify(f.cfg))
+      }
+      try {
+        f.ports.fetchFrozen = async (input, init) => {
+          const url = String(input)
+          if (url.includes('/finlab/execution/shadow-relay')) {
+            shadowPackets.push(JSON.parse(String(init?.body ?? '{}')))
+            return Response.json({ status: 'pass', reason: 'shadow_ok', can_submit_real_order: false })
+          }
+          const body = init?.body ? JSON.parse(String(init.body)) : {}
+          const req: string[] = body.symbols ?? ['2330']
+          const q = (s: string) => makeQuote(t1325, s, scenario.price, { refPrice: scenario.refPrice })
+          if (url.endsWith('/orderbooks') || url.endsWith('/snapshots') || url.endsWith('/quotes')) {
+            return Response.json({ data: Object.fromEntries(req.map((s) => [s, q(s)])) })
+          }
+          const m = /\/(orderbook|snapshot)\/(\w+)/.exec(url)
+          if (m) return Response.json({ data: q(m[2]) })
+          return new Response('not_found', { status: 404 })
+        }
+        await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, CALM_RISK))
+        const sells = f.sqls.paper.prepare("SELECT symbol, shares FROM paper_orders WHERE side='sell'").all() as any[]
+        assert.equal(sells.length, 0, `${scenario.name} at 13:25 must NOT sell in closing auction`)
+        assert.equal(shadowPackets.length, 0, `${scenario.name} at 13:25 must NOT relay continuous live shadow packet`)
+      } finally {
+        f.close()
+      }
     }
   }
 })

@@ -1103,3 +1103,74 @@ def test_build_risk_overlay_missing_adj_close_treats_as_extreme_forbid_buy_and_l
     assert overlay_empty.volatility_level == "extreme"
     assert overlay_empty.skip is True
     assert "adj_close_missing" in overlay_empty.flags
+
+
+def test_display_only_consumers_use_adj_close_and_ignore_ex_dividend_raw_drop():
+    # Card #1015 (Claude SA 12/28): ret_5d (risk_overlay.structure), classify_edge_bucket, and
+    # market_heat_score are display/diagnostic-only and must read canonical adj_close so ex-dividend
+    # drops in raw close do not create fake negative returns or raw-vs-adjusted MA scale mismatches.
+    from services.alpha_framework import classify_edge_bucket, market_heat_score
+
+    start = date(2026, 6, 1)
+    adj_series = [150.0] * 15 + [151.0, 152.5, 154.0, 156.0, 158.0, 160.5, 163.0, 166.0, 169.0, 173.0]
+    # Simulate an ex-dividend drop of ~18% in raw close on bar 21 while adj_close keeps rising.
+    ex_div_prices = []
+    clean_prices = []
+    for idx, adj in enumerate(adj_series):
+        raw_ex_div = adj / 1.5 if idx < 21 else (adj / 1.5) * 0.82
+        raw_clean = adj
+        ex_div_prices.append({
+            "date": (start + timedelta(days=idx)).isoformat(),
+            "close": raw_ex_div,
+            "adj_close": adj,
+            "open": raw_ex_div,
+            "high": raw_ex_div * 1.01,
+            "low": raw_ex_div * 0.99,
+            "volume": 2_000_000,
+        })
+        clean_prices.append({
+            "date": (start + timedelta(days=idx)).isoformat(),
+            "close": raw_clean,
+            "adj_close": adj,
+            "open": raw_clean,
+            "high": raw_clean * 1.01,
+            "low": raw_clean * 0.99,
+            "volume": 2_000_000,
+        })
+    # Raw indicator ma20/ma60 sit on the unadjusted scale (~100), far below adj_close (~173).
+    ex_div_payload = {
+        "symbol": "2330",
+        "prices": ex_div_prices,
+        "indicators": [{"rsi14": 64.0, "macdHist": 0.4, "adx14": 28.0, "ma20": 98.0, "ma60": 95.0}],
+        "chips": [],
+    }
+    clean_payload = {
+        "symbol": "2330",
+        "prices": clean_prices,
+        "indicators": [{"rsi14": 64.0, "macdHist": 0.4, "adx14": 28.0, "ma20": 160.0, "ma60": 155.0}],
+        "chips": [],
+    }
+    rec = {"chip_score": 15.0, "tech_score": 18.0, "momentum_score": 12.0, "current_price": 94.0}
+    ml = {"signal": "BUY", "confidence": 0.72, "forecast_pct": 0.04}
+
+    overlay = build_risk_overlay(ex_div_payload, liquidity_pool=build_liquidity_pool([ex_div_payload]))
+    assert overlay.structure == "constructive"
+    assert "fragile_structure" not in overlay.flags
+    assert overlay.volatility_level == "normal"
+
+    assert classify_edge_bucket(rec, ml, ex_div_payload) == AlphaBucket.BREAKOUT_VOL_EXPANSION
+    assert classify_edge_bucket(rec, ml, ex_div_payload) == classify_edge_bucket(rec, ml, clean_payload)
+    assert market_heat_score(rec, ml, ex_div_payload) == market_heat_score(rec, ml, clean_payload)
+
+    # Missing adj_close never falls back to raw close for ret_5d / structure.
+    raw_drop_only = {
+        "symbol": "2317",
+        "prices": [
+            {"date": (start + timedelta(days=i)).isoformat(), "close": 100.0 if i < 20 else 75.0, "volume": 2_000_000}
+            for i in range(25)
+        ],
+        "indicators": [{"rsi14": 50.0}],
+    }
+    overlay_missing = build_risk_overlay(raw_drop_only, liquidity_pool=build_liquidity_pool([raw_drop_only]))
+    assert overlay_missing.structure == "neutral"  # ret_5d=0.0 from empty adj_tail, never -25% from raw close
+    assert "fragile_structure" not in overlay_missing.flags

@@ -695,15 +695,6 @@ def _finite_positive(value: Any) -> float | None:
     return out if math.isfinite(out) and out > 0 else None
 
 
-def _extract_closes(payload: dict | None) -> list[float]:
-    closes: list[float] = []
-    for row in _sorted_price_rows(payload):
-        close = _to_float(row.get("close"), 0.0)
-        if close > 0:
-            closes.append(close)
-    return closes
-
-
 def _extract_adj_closes(payload: dict | None) -> list[float]:
     """Contiguous tail of finite positive adj_close values (never falls back to raw close)."""
     tail: list[float] = []
@@ -1119,12 +1110,14 @@ def dominant_regime(regime_label: str | None, surface: dict | None = None) -> st
 def classify_edge_bucket(rec: dict, ml: dict | None, payload: dict | None, policy: dict | None = None) -> AlphaBucket:
     policy = normalize_alpha_policy(policy)
     classification = policy["classification"]
-    closes = _extract_closes(payload)
+    closes = _extract_adj_closes(payload)
     latest = closes[-1] if closes else _to_float(rec.get("current_price"), 0.0)
     prev_high = max(closes[:-1]) if len(closes) > 1 else latest
     ret_5d = _pct_change(closes, 5)
     ind = _last_indicator(payload)
-    ma20 = _to_float(ind.get("ma20"), 0.0) or (sum(closes[-20:]) / min(len(closes), 20) if closes else 0.0)
+    # Keep ma20 on the same adj_close scale as latest when adj_close is available
+    # (technical_indicators.ma20 is computed on raw close).
+    ma20 = (sum(closes[-20:]) / min(len(closes), 20)) if closes else _to_float(ind.get("ma20"), 0.0)
     rsi = _to_float(ind.get("rsi14"), 50.0)
     forecast = _to_float((ml or {}).get("forecast_pct"), 0.0)
     volumes = _extract_volumes(payload)
@@ -1189,8 +1182,8 @@ def build_risk_overlay(
         admission_params = policy_params_or_none(policy)
     policy = normalize_alpha_policy(policy)
     overlay_policy = policy["risk_overlay"]
-    closes = _extract_closes(payload)
     adj_closes, adj_close_missing = _extract_adj_closes_for_volatility(payload)
+    adj_tail = _extract_adj_closes(payload) if adj_close_missing else adj_closes
     volumes = _extract_volumes(payload)
     if adj_close_missing:
         vol = 0.0
@@ -1248,7 +1241,7 @@ def build_risk_overlay(
     if liquidity_flag:
         flags.append(liquidity_flag)
 
-    ret_5d = _pct_change(closes, 5)
+    ret_5d = _pct_change(adj_tail, 5)
     structure = (
         "constructive"
         if ret_5d >= overlay_policy["constructive_return_min"]
@@ -1301,11 +1294,12 @@ def build_risk_overlay(
 
 def market_heat_score(rec: dict, ml: dict | None, payload: dict | None, policy: dict | None = None) -> float:
     """Momentum/relative-strength alpha feature for candidate generation and allocation."""
-    closes = _extract_closes(payload)
+    closes = _extract_adj_closes(payload)
     latest = closes[-1] if closes else _to_float(rec.get("current_price"), 0.0)
     ind = _last_indicator(payload)
-    ma20 = _to_float(ind.get("ma20"), 0.0) or (sum(closes[-20:]) / min(len(closes), 20) if closes else 0.0)
-    ma60 = _to_float(ind.get("ma60"), 0.0) or (sum(closes[-60:]) / min(len(closes), 60) if closes else 0.0)
+    # Keep ma20/ma60 on the same adj_close scale as latest when adj_close is available.
+    ma20 = (sum(closes[-20:]) / min(len(closes), 20)) if closes else _to_float(ind.get("ma20"), 0.0)
+    ma60 = (sum(closes[-60:]) / min(len(closes), 60)) if closes else _to_float(ind.get("ma60"), 0.0)
     rsi = _to_float(ind.get("rsi14"), _to_float(rec.get("rsi14"), 50.0))
     adx = _to_float(ind.get("adx14"), _to_float(rec.get("adx14"), 0.0))
     macd_hist = _to_float(ind.get("macdHist", ind.get("macd_hist")), _to_float(rec.get("macd_hist"), 0.0))

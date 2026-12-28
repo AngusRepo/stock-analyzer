@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import stat
@@ -597,6 +598,79 @@ def test_quota_project_read_strictly_from_r33poller_secrets_or_env_and_never_lea
         txt = p.read_text(encoding="utf-8")
         for secret in (CANARY_QUOTA_PROJECT, CANARY_OAUTH, "colab.dev", CANARY_WEBHOOK, CANARY_BUCKET):
             assert secret not in txt, f"secret {secret!r} leaked into {p.name}"
+
+
+def test_forbidden_non_secret_config_keys_log_count_and_config_path_without_leaking_keys_or_values(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Card #1029: Forbidden keys in non-secret config must exit 2 and log only the config path,
+    count, and runbook doc reference — never field values or raw tainted key names."""
+    from scripts.r33_colab.poller.poller import FORBIDDEN_NON_SECRET_CONFIG_KEYS
+
+    canary_refresh = "1//0gCANARY_REFRESH_TOKEN_SECRET_999"
+    canary_proxy = "proxy-secret-token-canary-888"
+
+    # Case 1: Single forbidden key.
+    single_cfg = tmp_path / "r33_colab_poller_single.json"
+    single_cfg.write_text(
+        json.dumps({"colab_public_api_quota_project": CANARY_QUOTA_PROJECT}),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.ERROR, logger="scripts.r33_colab.poller"):
+        rc_single = poller_main(
+            [
+                "--once",
+                "--dry-run",
+                "--config-file",
+                str(single_cfg),
+                "--state-path",
+                str(tmp_path / "state_single.json"),
+            ]
+        )
+    assert rc_single == 2
+    single_log = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert str(single_cfg) in single_log
+    assert "contains 1 forbidden" in single_log
+    assert "scripts/r33_colab/poller/INSTALL_RUNBOOK.md" in single_log
+    assert CANARY_QUOTA_PROJECT not in single_log
+    for forbidden_key in FORBIDDEN_NON_SECRET_CONFIG_KEYS:
+        assert forbidden_key not in single_log
+
+    # Case 2: Multiple forbidden keys (plus one blank forbidden key that should not be counted).
+    caplog.clear()
+    multi_cfg = tmp_path / "r33_colab_poller_multi.json"
+    multi_cfg.write_text(
+        json.dumps(
+            {
+                "colab_public_api_quota_project": CANARY_QUOTA_PROJECT,
+                "oauth_token": CANARY_OAUTH,
+                "refresh_token": canary_refresh,
+                "proxy_token": canary_proxy,
+                "quota_project": "   ",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.ERROR, logger="scripts.r33_colab.poller"):
+        rc_multi = poller_main(
+            [
+                "--once",
+                "--dry-run",
+                "--config-file",
+                str(multi_cfg),
+                "--state-path",
+                str(tmp_path / "state_multi.json"),
+            ]
+        )
+    assert rc_multi == 2
+    multi_log = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert str(multi_cfg) in multi_log
+    assert "contains 4 forbidden" in multi_log
+    assert "scripts/r33_colab/poller/INSTALL_RUNBOOK.md" in multi_log
+    for secret_val in (CANARY_QUOTA_PROJECT, CANARY_OAUTH, canary_refresh, canary_proxy):
+        assert secret_val not in multi_log
+    for forbidden_key in FORBIDDEN_NON_SECRET_CONFIG_KEYS:
+        assert forbidden_key not in multi_log
 
 
 # ---------------------------------------------------------------------------

@@ -3727,8 +3727,9 @@ _SCRIPTS_TOOLS_SEARCH_PATHSPECS: tuple[str, ...] = (
 )
 
 
-def _ere_escape(token: str) -> str:
-    return re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", token)
+def _table_name_regex(name: str) -> re.Pattern[str]:
+    """Whole-word match. `"...FROM\\nold_table"` in source text is a use too: the `n` belongs to the escape."""
+    return re.compile(rf"(?:(?<![A-Za-z0-9_])|(?<=\\[abfnrtv0])){re.escape(name)}(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
 def parse_acknowledged_source_refs(raw: Any) -> list[dict[str, Any]]:
@@ -3742,7 +3743,7 @@ def parse_acknowledged_source_refs(raw: Any) -> list[dict[str, Any]]:
             exit_code=EXIT_REFUSED,
         )
     parsed: list[dict[str, Any]] = []
-    seen: set[tuple[str, int]] = set()
+    seen: set[tuple[str, int, str]] = set()
     for idx, item in enumerate(raw):
         if not isinstance(item, dict):
             raise PgMigrateError(
@@ -3772,7 +3773,15 @@ def parse_acknowledged_source_refs(raw: Any) -> list[dict[str, Any]]:
                 f"REFUSED: acknowledged_source_refs[{idx}] for {norm_file}:{line} missing non-empty 'reason'",
                 exit_code=EXIT_REFUSED,
             )
-        key = (norm_file, line)
+        commit = item.get("commit")
+        if commit is not None and not (isinstance(commit, str) and _SHA_HEX_RE.fullmatch(commit.strip())):
+            raise PgMigrateError(
+                "destructive_export_receipt_invalid_source_ref_ack",
+                f"REFUSED: acknowledged_source_refs[{idx}] for {norm_file}:{line} 'commit' must be a 7-40 char git SHA",
+                exit_code=EXIT_REFUSED,
+            )
+        commit = commit.strip().lower() if commit else ""
+        key = (norm_file, line, commit)
         if key in seen:
             raise PgMigrateError(
                 "destructive_export_receipt_invalid_source_ref_ack",
@@ -3780,7 +3789,7 @@ def parse_acknowledged_source_refs(raw: Any) -> list[dict[str, Any]]:
                 exit_code=EXIT_REFUSED,
             )
         seen.add(key)
-        parsed.append({"file": norm_file, "line": line, "reason": reason.strip()})
+        parsed.append({"file": norm_file, "line": line, "reason": reason.strip(), **({"commit": commit} if commit else {})})
     return parsed
 
 
@@ -3823,7 +3832,6 @@ def search_live_source_refs_for_tables(
         return {"verified": True, "hit_count": 0, "acknowledged_count": 0, "hits": []}
 
     parsed_acks = parse_acknowledged_source_refs(list(acknowledged_source_refs) if acknowledged_source_refs is not None else None)
-    ack_by_key: dict[tuple[str, int], str] = {(a["file"], a["line"]): a["reason"] for a in parsed_acks}
 
     targets: list[tuple[str, str, re.Pattern[str]]] = []
     for qt in dropped_tables:
@@ -3836,13 +3844,14 @@ def search_live_source_refs_for_tables(
             bare = fq
         if not bare:
             continue
-        targets.append((fq, bare, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(bare)}(?![A-Za-z0-9_])", re.IGNORECASE)))
+        targets.append((fq, bare, _table_name_regex(bare)))
 
     if not targets:
         return {"verified": True, "hit_count": 0, "acknowledged_count": 0, "hits": []}
 
-    alt_pattern = "|".join(sorted({_ere_escape(bare) for _, bare, _ in targets}))
-    grep_regex = f"(^|[^A-Za-z0-9_])({alt_pattern})($|[^A-Za-z0-9_])"
+    # Search the plain names and decide word boundaries in Python: a regex search in git skips lines that are not
+    # valid UTF-8, and `-I` skips files marked binary. Both would read as "not used".
+    name_args = [arg for bare in sorted({bare for _, bare, _ in targets}) for arg in ("-e", bare)]
 
     # Build explicit (scope_label, commit_sha, pathspecs) jobs for every live service + scripts/ & tools/.
     scan_jobs: list[tuple[str, str, list[str]]] = []
@@ -3855,10 +3864,17 @@ def search_live_source_refs_for_tables(
             )
         )
     if "monitoring" in verified_shas:
-        scan_jobs.append(("monitoring", verified_shas["monitoring"], ["worker/src/monitoring"]))
+        # The monitoring Worker and the controller image bundle worker/src/lib at THEIR commit, not the Worker's.
+        scan_jobs.append(
+            ("monitoring", verified_shas["monitoring"], ["worker/src", ":(exclude)worker/src/node-runner"])
+        )
     if "controller" in verified_shas:
         scan_jobs.append(
-            ("controller", verified_shas["controller"], ["ml-controller", "ml-service", "worker/src/node-runner"])
+            (
+                "controller",
+                verified_shas["controller"],
+                ["ml-controller", "ml-service", "worker/src", ":(exclude)worker/src/monitoring"],
+            )
         )
     if "gateway" in verified_shas:
         gw_files = sorted(_extract_gateway_files_at_commit(repo_root, verified_shas["gateway"]))
@@ -3880,8 +3896,8 @@ def search_live_source_refs_for_tables(
     all_hits: list[dict[str, Any]] = []
     seen_hits: set[tuple[str, str, str, int, str]] = set()
     for scope, sha, pathspecs in scan_jobs:
-        cmd = ["git", "-C", str(repo_root), "grep", "-n", "-z", "-I", "-i", "-E", grep_regex, sha, "--", *pathspecs]
-        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=60, check=False)
+        cmd = ["git", "-C", str(repo_root), "grep", "--no-color", "-n", "-z", "--text", "-i", "-F", *name_args, sha, "--", *pathspecs]
+        proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
         if proc.returncode == 1:
             continue
         if proc.returncode != 0:
@@ -3891,22 +3907,18 @@ def search_live_source_refs_for_tables(
                 exit_code=EXIT_REFUSED,
             )
         rev_prefix = f"{sha}:"
-        for raw_line in proc.stdout.splitlines():
+        # Split on "\n" only: splitlines() also breaks on form feed, U+2028 and others, and loses the rest of the line.
+        for raw_line in proc.stdout.decode("utf-8", errors="replace").removesuffix("\n").split("\n"):
             parts = raw_line.split("\0", 2)
-            if len(parts) != 3:
-                continue
-            rev_file, line_str, text_snippet = parts
-            if rev_file.startswith(rev_prefix):
-                rel_path = rev_file[len(rev_prefix) :]
-            elif ":" in rev_file:
-                rel_path = rev_file.split(":", 1)[1]
-            else:
-                rel_path = rev_file
-            rel_path = rel_path.strip().replace("\\", "/").lstrip("./")
-            try:
-                lineno = int(line_str)
-            except ValueError:
-                continue
+            if len(parts) != 3 or not parts[0].startswith(rev_prefix) or not parts[1].isdigit():
+                raise PgMigrateError(
+                    "destructive_source_search_failed",
+                    f"REFUSED: unreadable git grep output for {scope}@{sha[:12]}",
+                    exit_code=EXIT_REFUSED,
+                )
+            rel_path = parts[0][len(rev_prefix) :].replace("\\", "/").lstrip("./")
+            lineno = int(parts[1])
+            text_snippet = parts[2]
             for fq, _bare, rx in targets:
                 if rx.search(text_snippet):
                     dedup_key = (scope, sha[:12], rel_path, lineno, fq)
@@ -3920,28 +3932,46 @@ def search_live_source_refs_for_tables(
                             "table": fq,
                             "file": rel_path,
                             "line": lineno,
-                            "acknowledged": (rel_path, lineno) in ack_by_key,
+                            "text": text_snippet.strip(),
                         }
                     )
 
+    # An acknowledgement covers the text somebody read, not whatever sits on that line in another commit.
+    texts_at: dict[tuple[str, int], set[str]] = {}
+    for h in all_hits:
+        texts_at.setdefault((h["file"], h["line"]), set()).add(h["text"])
+    acked_texts: dict[tuple[str, int], set[str]] = {}
+    for a in parsed_acks:
+        loc = (a["file"], a["line"])
+        if a.get("commit"):
+            src_lines = (_git_show_text(repo_root, a["commit"], a["file"]) or "").split("\n")
+            covered = {src_lines[a["line"] - 1].strip()} if a["line"] <= len(src_lines) else set()
+        else:
+            covered = texts_at.get(loc, set()) if len(texts_at.get(loc, set())) == 1 else set()
+        acked_texts.setdefault(loc, set()).update(covered)
+    for h in all_hits:
+        h["acknowledged"] = h.pop("text") in acked_texts.get((h["file"], h["line"]), set())
+
     unacked = [h for h in all_hits if not h["acknowledged"]]
     if unacked:
-        summary_refs = sorted(
-            {f"{h['service']}@{h['commit_sha']}:{h['file']}:{h['line']} ({h['table']})" for h in unacked}
-        )
+        where: dict[str, set[str]] = {}
+        for h in unacked:
+            where.setdefault(f"{h['file']}:{h['line']} ({h['table']})", set()).add(f"{h['service']}@{h['commit_sha']}")
+        # Every reference, one per line: a shortened list could never be fully acknowledged.
+        summary_refs = [f"{ref} [{', '.join(sorted(at))}]" for ref, at in sorted(where.items())]
         raise PgMigrateError(
             "destructive_table_source_ref_found",
-            f"REFUSED: live source full-text search found {len(unacked)} unacknowledged reference(s) to dropped "
-            f"table(s): {'; '.join(summary_refs[:12])} — remove usage or record {{file, line, reason}} in export "
-            "receipt acknowledged_source_refs",
+            f"REFUSED: live source full-text search found {len(summary_refs)} unacknowledged reference(s) to dropped "
+            "table(s) — remove usage or record {file, line, reason} in export receipt acknowledged_source_refs "
+            "(add commit when the same line reads differently in another live commit):\n" + "\n".join(summary_refs),
             exit_code=EXIT_REFUSED,
         )
 
     acked = [h for h in all_hits if h["acknowledged"]]
     return {
         "verified": True,
-        "hit_count": len(all_hits),
-        "acknowledged_count": len(acked),
+        "hit_count": len({(h["file"], h["line"], h["table"]) for h in all_hits}),
+        "acknowledged_count": len({(h["file"], h["line"], h["table"]) for h in acked}),
         "acknowledged_refs": parsed_acks,
     }
 
@@ -3969,10 +3999,34 @@ def verify_db_functions_and_triggers_not_using_dropped_tables(
             fq = tbl_l
         if not tbl_l:
             continue
-        targets.append((fq, tbl_l, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(tbl_l)}(?![A-Za-z0-9_])", re.IGNORECASE)))
+        targets.append((fq, tbl_l, _table_name_regex(tbl_l)))
 
     if not targets:
         return {"verified": True, "functions_scanned": 0, "triggers_scanned": 0, "hits": 0}
+
+    # DROP TABLE on a parent silently drops its partitions, whose names nothing above has searched.
+    cur.execute(
+        """
+        SELECT pn.nspname, p.relname, cn.nspname, c.relname
+          FROM pg_inherits i
+          JOIN pg_class p ON p.oid = i.inhparent AND p.relkind = 'p'
+          JOIN pg_namespace pn ON pn.oid = p.relnamespace
+          JOIN pg_class c ON c.oid = i.inhrelid
+          JOIN pg_namespace cn ON cn.oid = c.relnamespace
+         ORDER BY 1, 2, 3, 4
+        """
+    )
+    unlisted = [
+        f"{cs}.{ct}"
+        for ps, pt, cs, ct in cur.fetchall()
+        if (ps.lower(), pt.lower()) in dropped_pairs and (cs.lower(), ct.lower()) not in dropped_pairs
+    ]
+    if unlisted:
+        raise PgMigrateError(
+            "unlisted_drop_table_target",
+            f"REFUSED: DROP TABLE also drops partition(s) this file does not name: {', '.join(unlisted)}; list them too",
+            exit_code=EXIT_REFUSED,
+        )
 
     cur.execute(
         """
@@ -3982,7 +4036,7 @@ def verify_db_functions_and_triggers_not_using_dropped_tables(
           JOIN pg_namespace tn ON tn.oid = c.relnamespace
          WHERE NOT t.tgisinternal
            AND tn.nspname NOT IN ('pg_catalog', 'information_schema')
-           AND tn.nspname NOT LIKE 'pg_%'
+           AND tn.nspname !~ '^pg_'
          ORDER BY tn.nspname, c.relname, t.tgname
         """
     )
@@ -4017,7 +4071,7 @@ def verify_db_functions_and_triggers_not_using_dropped_tables(
           JOIN pg_namespace n ON n.oid = p.pronamespace
           JOIN pg_language l ON l.oid = p.prolang
          WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-           AND n.nspname NOT LIKE 'pg_%'
+           AND n.nspname !~ '^pg_'
            AND p.prokind IN ('f', 'p')
            AND l.lanname NOT IN ('internal', 'c')
          ORDER BY n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
@@ -4052,7 +4106,8 @@ def verify_db_functions_and_triggers_not_using_dropped_tables(
                 summary.append(item)
         raise PgMigrateError(
             "destructive_db_function_refs_dropped_table",
-            f"REFUSED: database function/trigger definition still references dropped table(s): {'; '.join(summary[:10])}",
+            f"REFUSED: database function/trigger definition still references dropped table(s) — "
+            "drop or rewrite them in an earlier migration (not in the file that drops the table):\n" + "\n".join(summary),
             exit_code=EXIT_REFUSED,
         )
 
@@ -5324,6 +5379,8 @@ def render_safe_summary(result: dict[str, Any]) -> str:
                 f"Source full-text search verified: 0 unacknowledged hits "
                 f"({int(ss.get('acknowledged_count') or 0)} acknowledged in receipt)"
             )
+            for a in ss.get("acknowledged_refs") or []:
+                lines.append(f"- `{a['file']}:{a['line']}` {a['reason']}")
     if result.get("db_functions_triggers") and isinstance(result["db_functions_triggers"], dict):
         dbf = result["db_functions_triggers"]
         if dbf.get("verified"):

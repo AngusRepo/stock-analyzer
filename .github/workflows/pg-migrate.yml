@@ -341,6 +341,7 @@ jobs:
       - name: Guard switch, main ref, and destructive inputs
         env:
           ENABLED: ${{ vars.CD_PG_MIGRATE_ENABLED }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           # Destructive migrations require CD_PG_MIGRATE_ENABLED='true', main ref, single file, and approval receipt.
@@ -358,6 +359,12 @@ jobs:
           fi
           if [ -z "${APPROVAL_RECEIPT:-}" ]; then
             echo "::error::approval_receipt input is required for apply-destructive"
+            exit 1
+          fi
+          # GitHub creates a missing environment on first use, with no reviewers: the next job would run unapproved.
+          reviewers="$(gh api "repos/${GITHUB_REPOSITORY}/environments/pg-destructive" --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length' 2>/dev/null || true)"
+          if ! [[ "$reviewers" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::pg_destructive_unprotected: environment pg-destructive must exist and have required reviewers"
             exit 1
           fi
 

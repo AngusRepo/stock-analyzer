@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import pytest
 
@@ -811,6 +812,10 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                 conn.execute("DROP TRIGGER trg_audit_other ON learning.other_events")
                 conn.execute("DROP FUNCTION learning.audit_to_legacy_fn()")
 
+            real_scan = pm.verify_db_functions_and_triggers_not_using_dropped_tables
+            patcher = mock.patch.object(pm, real_scan.__name__, wraps=real_scan)
+            scan = patcher.start()
+            self.addCleanup(patcher.stop)
             res = pm.cmd_apply_destructive(
                 self.pg_spec,
                 repo_root=root,
@@ -828,6 +833,7 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
             )
             self.assertEqual(res["status"], "APPLY_DESTRUCTIVE_OK")
             self.assertTrue(res["db_functions_triggers"]["verified"])
+            self.assertEqual(scan.call_count, 2)  # before the export check, and again in the transaction that drops
             with self.psycopg.connect(self.dsn, autocommit=True) as conn:
                 self.assertIsNone(conn.execute("SELECT to_regclass('learning.legacy_fn_target')").fetchone()[0])
 
@@ -979,6 +985,40 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                         }
                     ],
                 )
+
+    def test_7_scan_covers_pg_prefixed_schemas_escaped_names_and_partitions(self) -> None:
+        self._reset_schemas()
+        scan = pm.verify_db_functions_and_triggers_not_using_dropped_tables
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn, conn.cursor() as cur:
+            cur.execute('DROP SCHEMA IF EXISTS "pgcompat" CASCADE')
+            cur.execute("CREATE TABLE paper.old_tbl (id BIGINT)")
+            self.assertTrue(scan(cur, dropped_tables=["paper.old_tbl"])["verified"])
+            for schema, body in (
+                ("pgcompat", "PERFORM 1 FROM paper.old_tbl;"),
+                ("paper", "EXECUTE E'DELETE FROM\\nold_tbl';"),
+            ):
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+                cur.execute(f"CREATE FUNCTION {schema}.f() RETURNS void LANGUAGE plpgsql AS $x$ BEGIN {body} END $x$")
+                with self.subTest(schema), self.assertRaises(pm.PgMigrateError) as ctx:
+                    scan(cur, dropped_tables=["paper.old_tbl"])
+                self.assertEqual(ctx.exception.error_code, "destructive_db_function_refs_dropped_table")
+                cur.execute(f"DROP FUNCTION {schema}.f()")
+            cur.execute('DROP SCHEMA "pgcompat"')
+            cur.execute("CREATE TABLE paper.other_tbl (id BIGINT)")
+            cur.execute("CREATE FUNCTION paper.g() RETURNS trigger LANGUAGE plpgsql AS $x$ BEGIN RETURN NEW; END $x$")
+            cur.execute(
+                "CREATE TRIGGER t BEFORE INSERT ON paper.other_tbl FOR EACH ROW EXECUTE FUNCTION paper.g('old_tbl')"
+            )
+            with self.assertRaises(pm.PgMigrateError) as ctx:
+                scan(cur, dropped_tables=["paper.old_tbl"])
+            self.assertIn("trigger paper.other_tbl:t", str(ctx.exception))
+            cur.execute("DROP TABLE paper.other_tbl")
+            cur.execute("CREATE TABLE paper.parent_tbl (d INT) PARTITION BY LIST (d)")
+            cur.execute("CREATE TABLE paper.parent_tbl_1 PARTITION OF paper.parent_tbl FOR VALUES IN (1)")
+            with self.assertRaises(pm.PgMigrateError) as ctx:
+                scan(cur, dropped_tables=["paper.parent_tbl"])
+            self.assertEqual(ctx.exception.error_code, "unlisted_drop_table_target")
+            self.assertTrue(scan(cur, dropped_tables=["paper.parent_tbl", "paper.parent_tbl_1"])["verified"])
 
 
 if __name__ == "__main__":

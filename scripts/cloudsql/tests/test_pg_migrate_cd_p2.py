@@ -251,6 +251,32 @@ class TestWorkflowContractsP2(unittest.TestCase):
         self.assertIn("github.event_name == 'push' && 'apply' || 'plan'", str(mig_env["MODE"]))
         self.assertIn("github.event_name == 'push' && 'push' || 'dispatch'", str(mig_env["CALLER_UNIT"]))
 
+    def test_destructive_run_stops_unless_its_environment_has_reviewers(self) -> None:
+        _, wf = _load_wf("pg-migrate.yml")
+        self.assertEqual(wf["jobs"]["apply-destructive"]["environment"], "pg-destructive")
+        self.assertEqual(wf["jobs"]["apply-destructive"]["needs"], "destructive-preflight")
+        script = next(s for s in wf["jobs"]["destructive-preflight"]["steps"] if s.get("name", "").startswith("Guard switch"))["run"]
+        for label, fake_gh, expected in (
+            ("one reviewer", "echo 1", 0),
+            ("no reviewer", "echo 0", 1),
+            ("missing environment", "echo '{\"status\":\"404\"}'; exit 1", 1),
+            ("no answer", "exit 0", 1),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                gh = Path(td) / "gh"
+                gh.write_text(f"#!/bin/bash\n{fake_gh}\n", encoding="utf-8")
+                gh.chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{td}:{os.environ['PATH']}",
+                    "ENABLED": "true",
+                    "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_REPOSITORY": "o/r",
+                    "TARGET_FILE": "learning/1.sql",
+                    "APPROVAL_RECEIPT": "x",
+                }
+                self.assertEqual(subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode, expected)
+
     def test_push_run_still_applies_when_main_moved_without_touching_migrations(self) -> None:
         """A later merge that leaves pg_migrations/ alone starts no push run, so skipping here would lose the file."""
         _, wf = _load_wf("pg-migrate.yml")
@@ -1135,6 +1161,86 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                     acknowledged_source_refs=full_acks,
                 )
             self.assertEqual(ctx_both.exception.error_code, "destructive_table_still_in_use_live")
+
+    def _source_repo(self, root: Path, *versions: dict[str, bytes]) -> list[str]:
+        git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        shas = []
+        for files in versions:
+            for rel, content in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_bytes(content)
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "v"], check=True)
+            shas.append(subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip())
+        return shas
+
+    def _source_search(self, root: Path, versions: dict[str, str], acks: list[dict] | None = None) -> dict:
+        return pm.search_live_source_refs_for_tables(
+            root, verified_shas=versions, dropped_tables=["paper.old_tbl"], acknowledged_source_refs=acks
+        )
+
+    def test_source_search_reads_every_line_that_names_the_table(self) -> None:
+        lib = "worker/src/lib/a.ts"
+        for label, files in {
+            "escaped newline": {lib: b"q('SELECT 1 FROM\\nold_tbl')\n"},
+            "escaped tab": {lib: b"q('SELECT 1 FROM\\told_tbl')\n"},
+            "form feed": {lib: b"x\x0cFROM old_tbl\n"},
+            "U+2028": {lib: "x\u2028FROM old_tbl\n".encode()},
+            "not UTF-8": {lib: b"\xff\xfe old_tbl \xe5\n"},
+            "NUL byte": {lib: b"a\0b\nFROM old_tbl\n"},
+            "marked binary": {".gitattributes": b"*.ts binary\n", lib: b"FROM old_tbl\n"},
+            "file name with space": {"tools/a b.py": b"FROM old_tbl\n"},
+        }.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                (sha,) = self._source_repo(Path(td), files)
+                with self.assertRaises(pm.PgMigrateError) as ctx:
+                    self._source_search(Path(td), {"worker": sha, "monitoring": sha, "controller": sha})
+                self.assertEqual(ctx.exception.error_code, "destructive_table_source_ref_found")
+        with tempfile.TemporaryDirectory() as td:
+            (sha,) = self._source_repo(Path(td), {lib: b"FROM old_tbl_v2 JOIN my_old_tbl\n"})
+            with self.assertRaises(pm.PgMigrateError) as ctx:
+                self._source_search(Path(td), {"worker": "f" * 40})
+            self.assertEqual(ctx.exception.error_code, "destructive_source_search_failed")
+            self.assertEqual(self._source_search(Path(td), {"worker": sha})["hit_count"], 0)
+
+    def test_source_search_covers_shared_lib_bundled_by_older_services(self) -> None:
+        """The controller image and the monitoring Worker bundle worker/src/lib at their own, older commit."""
+        with tempfile.TemporaryDirectory() as td:
+            old, new = self._source_repo(
+                Path(td), {"worker/src/lib/a.ts": b"FROM old_tbl\n"}, {"worker/src/lib/a.ts": b"gone\n"}
+            )
+            self.assertTrue(self._source_search(Path(td), {"worker": new, "monitoring": new, "controller": new})["verified"])
+            for behind in ("monitoring", "controller"):
+                with self.subTest(behind), self.assertRaises(pm.PgMigrateError) as ctx:
+                    self._source_search(Path(td), {"worker": new, "monitoring": new, "controller": new, behind: old})
+                self.assertIn(f"worker/src/lib/a.ts:1 (paper.old_tbl) [{behind}@{old[:12]}]", str(ctx.exception))
+
+    def test_acknowledgement_covers_the_text_it_was_written_for(self) -> None:
+        lib = "worker/src/lib/a.ts"
+        with tempfile.TemporaryDirectory() as td:
+            old, new = self._source_repo(Path(td), {lib: b"// about old_tbl\n"}, {lib: b"q('DELETE FROM old_tbl')\n"})
+            ack = {"file": lib, "line": 1, "reason": "comment only"}
+            same = {"worker": old, "monitoring": old, "controller": old}
+            for good in ([ack], [{**ack, "commit": old}]):
+                self.assertTrue(self._source_search(Path(td), same, good)["verified"])
+            mixed = {"worker": new, "monitoring": old, "controller": old}
+            for label, bad in {"no commit": [ack], "old commit": [{**ack, "commit": old}]}.items():
+                with self.subTest(label), self.assertRaises(pm.PgMigrateError) as ctx:
+                    self._source_search(Path(td), mixed, bad)
+                self.assertEqual(ctx.exception.error_code, "destructive_table_source_ref_found")
+            both = [{**ack, "commit": old}, {**ack, "commit": new, "reason": "dead code"}]
+            self.assertTrue(self._source_search(Path(td), mixed, both)["verified"])
+            with self.assertRaises(pm.PgMigrateError):
+                pm.parse_acknowledged_source_refs([{**ack, "commit": "main"}])
+
+    def test_every_unacknowledged_reference_is_listed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            (sha,) = self._source_repo(Path(td), {"tools/a.py": b"old_tbl\n" * 40})
+            with self.assertRaises(pm.PgMigrateError) as ctx:
+                self._source_search(Path(td), {"worker": sha, "monitoring": sha, "controller": sha})
+            for line in range(1, 41):
+                self.assertIn(f"tools/a.py:{line} (paper.old_tbl)", str(ctx.exception))
 
     def test_outside_window_message_includes_manual_rerun_instructions(self) -> None:
         """SA 12/28 #4: weekday outside-window failure MUST instruct operator to manually rerun inside window."""

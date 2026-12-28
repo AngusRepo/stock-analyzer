@@ -1183,6 +1183,24 @@ async def _run_finlab_production_simulated_loop(req: FinLabProductionSimulatedLo
     )
 
 
+@router.get("/delisting-announcements")
+async def get_finlab_delisting_announcements(since_date: str | None = None) -> dict:
+    """Return classified FinLab delisting announcements (fail-closed HTTP 502 on source failure)."""
+    from services.finlab_delisting_source import (
+        DelistingSourceError,
+        fetch_finlab_delisting_announcements,
+        normalize_iso_date,
+    )
+
+    if since_date is not None and normalize_iso_date(since_date) is None:
+        raise HTTPException(status_code=400, detail="since_date must be YYYY-MM-DD")
+    try:
+        return await asyncio.to_thread(fetch_finlab_delisting_announcements, since_date=since_date)
+    except DelistingSourceError as exc:
+        logger.error("FinLab delisting announcements unavailable: %s", exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @router.post("/execution/production-simulated-loop")
 async def run_finlab_execution_production_simulated_loop_route(req: FinLabProductionSimulatedLoopRequest) -> dict:
     """Run the production-like loop with simulated paper orders only.

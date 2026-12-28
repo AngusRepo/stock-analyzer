@@ -1,0 +1,460 @@
+import type { Bindings } from '../types'
+import { databaseForDataDomain } from './dataDomainRegistry'
+import { sendOperatorNotification, writeSystemLog } from './notify'
+import { paperExecutionDate, paperExecutionFetch } from './paperExecutionScope'
+
+/**
+ * Delisting announcement classifier, FinLab controller fetcher, trigger gate,
+ * and daily-deduped notifications (Card #1014, SPEC §B.1–§B.6).
+ *
+ * Strictly native-bundle safe: uses only paperExecutionFetch / paperExecutionDate
+ * and notify.ts (no unscoped Date.now, new Date, fetch, or crypto.randomUUID).
+ */
+
+export const DELISTING_FORCED_EXIT_REASON = 'delisting_forced_exit' as const
+export const DELISTING_RESTRICTION_SOURCE = 'finlab.delisting_announcements' as const
+export const DELISTING_SOURCE_URL = 'https://www.finlab.tw/delisting_announcements' as const
+export const DELISTING_REFRESH_STATUS_KEY = 'market:delisting_announcements:refresh_status' as const
+export const DELISTING_NOTIFY_DEDUP_PREFIX = 'market:delisting:notify:v1:' as const
+export const DELISTING_SOURCE_ALERT_DEDUP_PREFIX = 'market:delisting:source_alert:v1:' as const
+export const DELISTING_NOTIFY_TTL_SECONDS = 7 * 86400
+export const DELISTING_SOURCE_FAILURE_BACKOFF_MS = 5 * 60_000
+export const DELISTING_CONTROLLER_TIMEOUT_MS = 40_000
+
+export type DelistingClassification =
+  | 'confirmed_delisting'
+  | 'excluded_transfer'
+  | 'excluded_rename_or_ticker_change'
+  | 'ambiguous_notify_only'
+
+export type DelistingMarket = 'LISTED' | 'OTC' | 'UNKNOWN'
+
+export type DelistingNotificationEventType =
+  | 'announced'
+  | 'sold'
+  | 'unsellable'
+  | 'ambiguous_or_excluded'
+
+export interface RawDelistingAnnouncementInput {
+  symbol: unknown
+  market?: unknown
+  announcement_date?: unknown
+  announcementDate?: unknown
+  termination_date?: unknown
+  terminationDate?: unknown
+  subject?: unknown
+  source_dataset?: unknown
+  sourceDataset?: unknown
+  classification?: unknown
+  classification_reason?: unknown
+}
+
+export interface ClassifiedDelistingAnnouncement {
+  symbol: string
+  market: DelistingMarket
+  announcementDate: string | null
+  terminationDate: string | null
+  subject: string
+  classification: DelistingClassification
+  classificationReason: string
+  sourceDataset: string
+}
+
+export interface ActiveDelistingRecord {
+  symbol: string
+  announcementDate: string
+  terminationDate: string | null
+  market: DelistingMarket
+  subject: string
+  source: string
+}
+
+export interface DelistingFetchOptions {
+  controllerUrl?: string
+  controllerSecret?: string
+  sinceDate?: string
+  timeoutMs?: number
+  fetcher?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+}
+
+export interface DelistingFetchResponse {
+  schemaVersion: string
+  source: string
+  fetchedAt: string | null
+  otcTransferCrossCheck: boolean
+  announcements: ClassifiedDelistingAnnouncement[]
+}
+
+const SYMBOL_RE = /^\d{4,6}(?:[A-Z][A-Z0-9]?)?$/
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+const TRANSFER_SUBJECT_RE =
+  /(?:上櫃轉上市|上市轉上櫃|興櫃轉上市|興櫃轉上櫃|(?:下櫃|上櫃|興櫃)轉上市|(?:下市|上市|興櫃)轉上櫃|轉上市買賣|轉上櫃買賣|轉上市掛牌|轉上櫃掛牌|申請轉上市|申請轉上櫃|因於臺灣證券交易所(?:創新板)?上市而申請終止|創新板轉(?:列)?一般板|一般板轉(?:列)?創新板)/
+
+const RENAME_OR_TICKER_CHANGE_RE =
+  /(?:更名|改名|變更公司名稱|變更簡稱|名稱變更|換代號|變更(?:證券|股票)?代號|代號變更|轉換為[^。；，]*投資控股|投資控股[^。；]*開始在[^。；]*買賣|換發新股票(?:上市|上櫃)買賣)/
+
+const DELISTING_AFFIRMATIVE_RE =
+  /(?:終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處所買賣|終止櫃買|終止其?(?:上市|上櫃|原上市)?有價證券|下市|下櫃)/
+
+const NON_DELISTING_ONLY_ACTION_RE =
+  /(?:變更交易方[法式]|恢復普通交易|恢復交易|處置事由|列為處置)/
+
+const SUBJECT_SYMBOL_RE =
+  /(?:(?:公司|證券|股票)?代號[：:\s]*|[（(])(\d{4,6}(?:[A-Z][A-Z0-9]?)?)(?=[）)\s，、；。]|$)/g
+
+const OTC_TRANSFER_WINDOW_DAYS = 45
+
+export function cleanDelistingSymbol(value: unknown): string {
+  const s = String(value ?? '').trim().toUpperCase()
+  return s.length <= 6 && SYMBOL_RE.test(s) ? s : ''
+}
+
+export function normalizeDelistingMarket(value: unknown): DelistingMarket {
+  const raw = String(value ?? '').trim().toLowerCase()
+  if (raw === 'sii' || raw === 'tse' || raw === 'twse' || raw === 'listed' || raw === '上市') return 'LISTED'
+  if (raw === 'otc' || raw === 'tpex' || raw === '上櫃') return 'OTC'
+  return 'UNKNOWN'
+}
+
+export function normalizeIsoDate(value: unknown): string | null {
+  if (value == null) return null
+  const text = String(value).trim()
+  if (!text || /^(?:nat|nan|none|null)$/i.test(text)) return null
+  const candidate = text.slice(0, 10)
+  if (!ISO_DATE_RE.test(candidate)) return null
+  const parsed = new Date(`${candidate}T00:00:00.000Z`)
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === candidate ? candidate : null
+}
+
+function daysBetweenIso(a: string, b: string): number {
+  return Math.abs(Math.round((Date.parse(`${a}T00:00:00.000Z`) - Date.parse(`${b}T00:00:00.000Z`)) / 86_400_000))
+}
+
+function omnibusSymbolClauseLacksDelisting(symbol: string, subject: string): boolean {
+  const codes: string[] = []
+  for (const match of subject.matchAll(SUBJECT_SYMBOL_RE)) {
+    const code = String(match[1] ?? '').toUpperCase()
+    if (code && !codes.includes(code)) codes.push(code)
+  }
+  if (codes.length < 2 || !codes.includes(symbol)) return false
+  const clauses = subject.split(/[、；。]/).map((part) => part.trim()).filter(Boolean)
+  if (clauses.length < 2) return false
+  const ownClauses = clauses.filter((clause) => clause.includes(symbol))
+  if (ownClauses.length === 0) return false
+  if (ownClauses.some((clause) => DELISTING_AFFIRMATIVE_RE.test(clause))) return false
+  const otherDelisting = clauses.some(
+    (clause) => DELISTING_AFFIRMATIVE_RE.test(clause) && codes.some((code) => code !== symbol && clause.includes(code)),
+  )
+  return otherDelisting && ownClauses.some((clause) => NON_DELISTING_ONLY_ACTION_RE.test(clause))
+}
+
+/**
+ * Deterministic classifier matching `ml-controller/services/finlab_delisting_source.py`.
+ * Never auto-sells OTC<->TWSE transfers, renames, ticker changes, holding-company swaps,
+ * or ambiguous omnibus notices.
+ */
+export function classifyDelistingAnnouncement(
+  input: RawDelistingAnnouncementInput,
+  otcTransferDates?: ReadonlyMap<string, readonly string[]>,
+): ClassifiedDelistingAnnouncement {
+  const symbol = cleanDelistingSymbol(input.symbol)
+  const market = normalizeDelistingMarket(input.market)
+  const announcementDate = normalizeIsoDate(input.announcementDate ?? input.announcement_date)
+  const terminationDate = normalizeIsoDate(input.terminationDate ?? input.termination_date)
+  const subject = String(input.subject ?? '').replace(/\s+/g, ' ').trim()
+  const sourceDataset = String(input.sourceDataset ?? input.source_dataset ?? DELISTING_RESTRICTION_SOURCE).trim() || DELISTING_RESTRICTION_SOURCE
+
+  if (!symbol) {
+    return {
+      symbol: '',
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'ambiguous_notify_only',
+      classificationReason: 'invalid_symbol',
+      sourceDataset,
+    }
+  }
+
+  if (!announcementDate || !terminationDate || terminationDate < announcementDate) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'ambiguous_notify_only',
+      classificationReason: 'invalid_or_missing_dates',
+      sourceDataset,
+    }
+  }
+
+  // Honor upstream transfer cross-check if already flagged by Controller's FinLab OTC registry.
+  if (String(input.classification ?? '') === 'excluded_transfer') {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'excluded_transfer',
+      classificationReason: String(input.classification_reason ?? 'otc_to_twse_transfer_registry'),
+      sourceDataset,
+    }
+  }
+
+  const transferDates = otcTransferDates?.get(symbol)
+  if (transferDates && transferDates.some((d) => {
+    const norm = normalizeIsoDate(d)
+    return norm != null && daysBetweenIso(norm, terminationDate) <= OTC_TRANSFER_WINDOW_DAYS
+  })) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'excluded_transfer',
+      classificationReason: 'otc_to_twse_transfer_registry',
+      sourceDataset,
+    }
+  }
+
+  if (!subject) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'ambiguous_notify_only',
+      classificationReason: 'missing_subject',
+      sourceDataset,
+    }
+  }
+
+  if (TRANSFER_SUBJECT_RE.test(subject)) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'excluded_transfer',
+      classificationReason: 'subject_market_transfer',
+      sourceDataset,
+    }
+  }
+
+  if (RENAME_OR_TICKER_CHANGE_RE.test(subject)) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'excluded_rename_or_ticker_change',
+      classificationReason: 'subject_rename_or_ticker_change',
+      sourceDataset,
+    }
+  }
+
+  if (!DELISTING_AFFIRMATIVE_RE.test(subject)) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'ambiguous_notify_only',
+      classificationReason: 'subject_missing_delisting_phrase',
+      sourceDataset,
+    }
+  }
+
+  if (omnibusSymbolClauseLacksDelisting(symbol, subject)) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'ambiguous_notify_only',
+      classificationReason: 'omnibus_notice_symbol_clause_not_delisting',
+      sourceDataset,
+    }
+  }
+
+  return {
+    symbol,
+    market,
+    announcementDate,
+    terminationDate,
+    subject,
+    classification: 'confirmed_delisting',
+    classificationReason: 'confirmed_delisting_subject',
+    sourceDataset,
+  }
+}
+
+/**
+ * SPEC §B.4: Auto-sell on the first sellable trading day strictly AFTER announcementDate,
+ * and retry every trading day thereafter until the holding is gone.
+ */
+export function shouldTriggerDelistingAutoSell(
+  record: Pick<ActiveDelistingRecord, 'announcementDate'> | null | undefined,
+  tradeDate: string,
+): boolean {
+  if (!record?.announcementDate) return false
+  const ann = normalizeIsoDate(record.announcementDate)
+  const day = normalizeIsoDate(tradeDate)
+  if (!ann || !day) return false
+  return day > ann
+}
+
+export function isDelistingForcedExitReason(reason: unknown): boolean {
+  return String(reason ?? '').trim().includes(DELISTING_FORCED_EXIT_REASON)
+}
+
+/**
+ * Fetch FinLab delisting announcements through ml-controller's authenticated
+ * `/finlab/delisting-announcements` endpoint. Throws on HTTP/transport/schema failure
+ * so callers NEVER treat an outage as "no delistings".
+ */
+export async function fetchFinLabDelistingAnnouncements(
+  options: DelistingFetchOptions,
+): Promise<DelistingFetchResponse> {
+  const baseUrl = String(options.controllerUrl ?? '').replace(/\/+$/, '')
+  if (!baseUrl) throw new Error('delisting_controller_url_missing')
+  const query = options.sinceDate ? `?since_date=${encodeURIComponent(options.sinceDate)}` : ''
+  const url = `${baseUrl}/finlab/delisting-announcements${query}`
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (options.controllerSecret) headers['X-Controller-Token'] = options.controllerSecret
+  const fetcher = options.fetcher ?? paperExecutionFetch
+  const res = await fetcher(url, {
+    method: 'GET',
+    headers,
+    signal: AbortSignal.timeout(options.timeoutMs ?? DELISTING_CONTROLLER_TIMEOUT_MS),
+  })
+  if (!res.ok) {
+    const bodyPreview = await res.text().catch(() => '')
+    throw new Error(`delisting_source_http_${res.status}:${bodyPreview.slice(0, 160)}`)
+  }
+  const rawText = await res.text()
+  let body: any
+  try {
+    body = JSON.parse(rawText)
+  } catch {
+    throw new Error('delisting_source_invalid_json')
+  }
+  if (!body || typeof body !== 'object' || !Array.isArray(body.announcements)) {
+    throw new Error('delisting_source_invalid_schema')
+  }
+  const announcements = (body.announcements as RawDelistingAnnouncementInput[])
+    .map((row) => classifyDelistingAnnouncement(row))
+    .filter((row) => Boolean(row.symbol))
+  return {
+    schemaVersion: String(body.schema_version ?? 'finlab-delisting-announcements-v1'),
+    source: String(body.source ?? DELISTING_RESTRICTION_SOURCE),
+    fetchedAt: typeof body.fetched_at === 'string' ? body.fetched_at : null,
+    otcTransferCrossCheck: body.otc_transfer_cross_check === true,
+    announcements,
+  }
+}
+
+export function delistingNotifyDedupKey(
+  symbol: string,
+  eventType: DelistingNotificationEventType,
+  twDate: string,
+): string {
+  return `${DELISTING_NOTIFY_DEDUP_PREFIX}${symbol}:${eventType}:${twDate}`
+}
+
+/**
+ * SPEC §B.5: Notify once per (symbol, event_type, twDate). Never throws so notification
+ * outages cannot interrupt forced selling.
+ */
+export async function notifyDelistingEventOnce(
+  env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>,
+  input: {
+    symbol: string
+    name?: string | null
+    eventType: DelistingNotificationEventType
+    tradeDate: string
+    message: string
+    level?: 'info' | 'warn' | 'error'
+    meta?: Record<string, unknown>
+  },
+): Promise<{ sent: boolean; deduped: boolean; channel?: string }> {
+  const key = delistingNotifyDedupKey(input.symbol, input.eventType, input.tradeDate)
+  try {
+    const existing = await env.KV.get(key)
+    if (existing != null) return { sent: false, deduped: true }
+    await env.KV.put(
+      key,
+      JSON.stringify({
+        symbol: input.symbol,
+        event_type: input.eventType,
+        trade_date: input.tradeDate,
+        sent_at: paperExecutionDate().toISOString(),
+        ...(input.meta ?? {}),
+      }),
+      { expirationTtl: DELISTING_NOTIFY_TTL_SECONDS },
+    )
+    const channel = await sendOperatorNotification(env, input.message)
+    await writeSystemLog(
+      databaseForDataDomain(env as Bindings, 'ops'),
+      input.level ?? (input.eventType === 'unsellable' ? 'warn' : 'info'),
+      'delisting-auto-sell',
+      input.message,
+      {
+        symbol: input.symbol,
+        name: input.name ?? input.symbol,
+        event_type: input.eventType,
+        trade_date: input.tradeDate,
+        channel,
+        ...(input.meta ?? {}),
+      },
+    ).catch(() => undefined)
+    return { sent: true, deduped: false, channel }
+  } catch (error) {
+    console.warn(`[Delisting] notifyDelistingEventOnce(${input.symbol}, ${input.eventType}) failed:`, error)
+    return { sent: false, deduped: false }
+  }
+}
+
+/**
+ * SPEC §B.6: Alert once per tradeDate when the delisting announcement source fails.
+ * Never throws and never halts trading.
+ */
+export async function notifyDelistingSourceFailureOnce(
+  env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>,
+  tradeDate: string,
+  errorMessage: string,
+): Promise<{ sent: boolean; deduped: boolean }> {
+  const key = `${DELISTING_SOURCE_ALERT_DEDUP_PREFIX}${tradeDate}`
+  const text = `⚠️ [下市公告來源異常] ${tradeDate} 抓取 FinLab 下市公告失敗（已保留既有下市名單，不中斷正常交易）：${errorMessage.slice(0, 240)}`
+  try {
+    const existing = await env.KV.get(key)
+    if (existing != null) return { sent: false, deduped: true }
+    await env.KV.put(
+      key,
+      JSON.stringify({ trade_date: tradeDate, error: errorMessage.slice(0, 240), alerted_at: paperExecutionDate().toISOString() }),
+      { expirationTtl: DELISTING_NOTIFY_TTL_SECONDS },
+    )
+    await sendOperatorNotification(env, text)
+    await writeSystemLog(
+      databaseForDataDomain(env as Bindings, 'ops'),
+      'error',
+      'delisting-source',
+      text,
+      { trade_date: tradeDate, error: errorMessage.slice(0, 240) },
+    ).catch(() => undefined)
+    return { sent: true, deduped: false }
+  } catch (error) {
+    console.warn('[Delisting] notifyDelistingSourceFailureOnce failed:', error)
+    return { sent: false, deduped: false }
+  }
+}

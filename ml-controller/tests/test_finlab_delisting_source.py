@@ -1,0 +1,172 @@
+"""Unit tests for FinLab delisting source and SPEC §B.1/§B.2 exclusion classifier."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+ML_CONTROLLER_ROOT = Path(__file__).resolve().parents[1]
+if str(ML_CONTROLLER_ROOT) not in sys.path:
+    sys.path.insert(0, str(ML_CONTROLLER_ROOT))
+
+from services.finlab_delisting_source import (  # noqa: E402
+    DelistingSourceError,
+    classify_delisting_announcement,
+    fetch_finlab_delisting_announcements,
+    normalize_delisting_frames,
+)
+
+
+def test_classifier_confirms_true_twse_and_tpex_delistings():
+    cases = [
+        ("2314", "sii", "2026-11-10", "2026-12-21",
+         "台揚科技股份有限公司（公司代號：2314）上市有價證券終止上市日期。"),
+        ("1589", "sii", "2026-10-08", "2026-11-18",
+         "永冠能源科技集團有限公司（代號：1589）上市有價證券終止上市暨停止公開發行日期。"),
+        ("8183", "otc", "2026-09-03", "2026-10-01",
+         "公告台灣精星科技股份有限公司上櫃之有價證券(股票代號：8183)自115年9月23日起停止櫃檯買賣，並自115年10月1日起終止櫃檯買賣。"),
+        ("6806", "sii", "2026-05-13", "2026-06-23",
+         "森崴能源股份有限公司（公司代號：6806）上市有價證券繼續列為變更交易辦法並加採行分盤集合競價方式暨終止上市。"),
+        ("3454", "sii", "2026-02-23", "2026-03-27",
+         "晶睿通訊股份有限公司（公司代號：3454）上市有價證券因終止上市而暫停融資融券交易。"),
+        ("2823", "sii", "2021-12-01", "2021-12-30",
+         "中國人壽保險股份有限公司（公司代號：2823）因與中華開發金融控股股份有限公司（公司代號：2883）進行股份轉換，停止其股東名簿記載之變更及其上市有價證券停止買賣暨終止上市日期。"),
+    ]
+    for sym, mkt, ann, term, subj in cases:
+        res = classify_delisting_announcement(
+            symbol=sym, market=mkt, announcement_date=ann, termination_date=term, subject=subj
+        )
+        assert res.classification == "confirmed_delisting", f"{sym} failed: {res}"
+        assert res.announcement_date == ann
+        assert res.termination_date == term
+
+
+def test_classifier_excludes_otc_to_twse_and_twse_to_otc_transfers():
+    # Subject-based transfer exclusions
+    transfer_subjects = [
+        ("6488", "otc", "公告某公司（股票代號：6488）因上櫃轉上市，自115年12月1日起終止櫃檯買賣。"),
+        ("1256", "otc", "公告鮮活控股（代號：1256）因於臺灣證券交易所上市而申請終止櫃檯買賣。"),
+        ("6947", "otc", "台鎔科技材料股份有限公司因於臺灣證券交易所創新板上市而申請終止興櫃股票櫃檯買賣。"),
+        ("3001", "sii", "公告某公司（公司代號：3001）因上市轉上櫃，自115年11月1日起終止上市。"),
+        ("6799", "sii", "公告某公司（公司代號：6799）創新板轉列一般板上市買賣。"),
+    ]
+    for sym, mkt, subj in transfer_subjects:
+        res = classify_delisting_announcement(
+            symbol=sym,
+            market=mkt,
+            announcement_date="2026-11-01",
+            termination_date="2026-12-01",
+            subject=subj,
+        )
+        assert res.classification == "excluded_transfer", f"{sym} should be excluded_transfer, got {res}"
+
+    # Registry-based OTC->TWSE cross-check even when subject omits the word "轉上市"
+    res_reg = classify_delisting_announcement(
+        symbol="6488",
+        market="otc",
+        announcement_date="2026-11-10",
+        termination_date="2026-12-01",
+        subject="公告環球晶圓（股票代號：6488）自115年12月1日起終止櫃檯買賣。",
+        otc_transfer_dates={"6488": ["2026-12-01"]},
+    )
+    assert res_reg.classification == "excluded_transfer"
+    assert res_reg.classification_reason == "otc_to_twse_transfer_registry"
+
+
+def test_classifier_excludes_renames_and_holding_company_ticker_changes():
+    cases = [
+        ("5371", "otc",
+         "公告中光電投資控股股份有限公司(證券代號：3718)普通股股票於115年9月3日開始在證券商營業處所買賣並自同日起得為融資融券交易，暨中強光電股份有限公司(證券代號：5371)有價證券自同日起終止在證券商營業處所買賣。"),
+        ("6288", "sii",
+         "聯嘉光電股份有限公司（公司代號：6288）因依據企業併購法規定轉換為聯嘉光電投資控股股份有限公司（公司代號：3717），停止其股東名簿記載之變更及其上市有價證券停止買賣暨終止上市日期。"),
+        ("2330", "sii",
+         "公告某公司（公司代號：2330）更名換發新股票上市買賣，舊股票終止上市。"),
+        ("2454", "sii",
+         "公告某公司（公司代號：2454）因改名變更公司名稱並換代號為9999，原股票終止上市。"),
+    ]
+    for sym, mkt, subj in cases:
+        res = classify_delisting_announcement(
+            symbol=sym,
+            market=mkt,
+            announcement_date="2026-08-01",
+            termination_date="2026-09-03",
+            subject=subj,
+        )
+        assert res.classification == "excluded_rename_or_ticker_change", f"{sym}: {res}"
+
+
+def test_classifier_marks_ambiguous_and_omnibus_non_delisting_clauses_notify_only():
+    # Real FinLab 2019-05-02 omnibus notice: 910482 only changed trading method while 910708 delisted!
+    omnibus = (
+        "聖馬丁國際控股有限公司參與發行之臺灣存託憑證（證券代號：910482）併案繼續列為變更交易方法有價證券、"
+        "恒大健康產業集團有限公司參與發行之臺灣存託憑證（證券代號：910708）併案繼續列為變更交易方法有價證券並自108年6月10日終止上市、"
+        "暨神州數碼控股有限公司參與發行之臺灣存託憑證(證券代號：910861)恢復普通交易方法事宜。"
+    )
+    r_910482 = classify_delisting_announcement(
+        symbol="910482", market="sii", announcement_date="2019-05-02", termination_date="2019-06-10", subject=omnibus
+    )
+    assert r_910482.classification == "ambiguous_notify_only"
+    assert r_910482.classification_reason == "omnibus_notice_symbol_clause_not_delisting"
+
+    r_910708 = classify_delisting_announcement(
+        symbol="910708", market="sii", announcement_date="2019-05-02", termination_date="2019-06-10", subject=omnibus
+    )
+    assert r_910708.classification == "confirmed_delisting"
+
+    # Missing subject / inverted dates / non-delisting subject
+    r_empty = classify_delisting_announcement(
+        symbol="2314", market="sii", announcement_date="2026-11-10", termination_date="2026-12-21", subject=""
+    )
+    assert r_empty.classification == "ambiguous_notify_only"
+
+    r_inverted = classify_delisting_announcement(
+        symbol="2314", market="sii", announcement_date="2026-12-21", termination_date="2026-11-10",
+        subject="台揚科技（2314）終止上市日期。",
+    )
+    assert r_inverted.classification == "ambiguous_notify_only"
+
+    r_vague = classify_delisting_announcement(
+        symbol="2314", market="sii", announcement_date="2026-11-10", termination_date="2026-12-21",
+        subject="台揚科技（2314）重大訊息公告。",
+    )
+    assert r_vague.classification == "ambiguous_notify_only"
+
+
+def test_normalize_and_fetch_fail_closed_on_source_error():
+    df_ann = pd.DataFrame([
+        {
+            "symbol": "2314", "stock_id": "2314", "市場別": "sii",
+            "公告日期": pd.Timestamp("2026-11-10"), "終止日期": pd.Timestamp("2026-12-21"),
+            "主旨": "台揚科技股份有限公司（公司代號：2314）上市有價證券終止上市日期。",
+        },
+        {
+            "symbol": "6488", "stock_id": "6488", "市場別": "otc",
+            "公告日期": pd.Timestamp("2026-11-12"), "終止日期": pd.Timestamp("2026-12-01"),
+            "主旨": "公告環球晶圓（6488）自115年12月1日起終止櫃檯買賣。",
+        },
+    ])
+    df_otc = pd.DataFrame([
+        {"stock_id": "6488", "終止上櫃日期": pd.Timestamp("2026-12-01"), "下櫃轉上市": "Y"},
+    ])
+    payload = normalize_delisting_frames(
+        df_ann,
+        otc_delisted_frame=df_otc,
+        observed_at=datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc),
+    )
+    assert payload["counts"]["confirmed_delisting"] == 1
+    assert payload["counts"]["excluded_transfer"] == 1
+    assert payload["otc_transfer_cross_check"] is True
+
+    # Primary source failure MUST raise DelistingSourceError (never silently return empty)
+    def broken_getter(name: str):
+        raise RuntimeError("finlab_network_down")
+
+    with pytest.raises(DelistingSourceError, match="finlab_delisting_fetch_failed"):
+        fetch_finlab_delisting_announcements(getter=broken_getter)
+
+    # Missing required columns MUST raise DelistingSourceError
+    with pytest.raises(DelistingSourceError, match="finlab_delisting_schema_missing"):
+        normalize_delisting_frames(pd.DataFrame([{"symbol": "2314"}]))

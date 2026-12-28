@@ -101,8 +101,8 @@ _GCS_URI_RE = re.compile(r"^gs://[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]/.+$")
 _ARCHIVE_URI_RE = re.compile(r"^(?:(?:gs://|s3://|r2://)[A-Za-z0-9._-]+/.+|file:///.+)$")
 _SAFE_INSTANCE_RE = re.compile(r"^[a-z][a-z0-9-]{1,96}$")
 
-# SA 12/28 #2: live services whose deployed commit SQL manifests MUST NOT reference any dropped table.
-LIVE_SQL_SERVICES: tuple[str, ...] = ("worker", "monitoring", "controller")
+# SA 12/28 #2 & #3: live services whose deployed commit SQL manifests & source trees MUST NOT reference any dropped table.
+LIVE_SQL_SERVICES: tuple[str, ...] = ("worker", "monitoring", "controller", "gateway")
 _SERVICE_SQL_RUNTIMES: dict[str, frozenset[str]] = {
     "worker": frozenset({"worker"}),
     "monitoring": frozenset({"monitoring_worker"}),
@@ -219,15 +219,30 @@ def check_migrate_window(now_utc: dt.datetime | None = None) -> tuple[bool, dict
     }
 
 
-def _require_window(now_utc: dt.datetime | None, allow_outside_window: bool) -> dict[str, Any]:
+def _require_window(
+    now_utc: dt.datetime | None,
+    allow_outside_window: bool,
+    *,
+    destructive: bool = False,
+) -> dict[str, Any]:
     ok, info = check_migrate_window(now_utc)
     if not ok and not allow_outside_window:
+        if destructive:
+            hint = (
+                "時段內請手動重跑：GitHub Actions -> pg-migrate -> Run workflow "
+                "(mode=apply-destructive, branch=main，並帶入 target_file 與 approval_receipt)，"
+                "或經 Wei 核准後改勾選 allow_outside_window=true。"
+            )
+        else:
+            hint = (
+                "時段內請手動重跑："
+                "GitHub Actions -> pg-migrate -> Run workflow (mode=apply, branch=main)，"
+                "或在 Actions 失敗頁點 Re-run failed jobs（CLI: gh workflow run pg-migrate.yml --ref main -f mode=apply）。"
+            )
         raise PgMigrateError(
             "outside_pg_migrate_window",
             f"outside_pg_migrate_window: current Taipei time {info['taipei_time']} is outside weekday 15:05-21:30 "
-            "Asia/Taipei window (weekends anytime). 時段內請手動重跑："
-            "GitHub Actions -> pg-migrate -> Run workflow (mode=apply, branch=main)，"
-            "或在 Actions 失敗頁點 Re-run failed jobs（CLI: gh workflow run pg-migrate.yml --ref main -f mode=apply）。",
+            f"Asia/Taipei window (weekends anytime). {hint}",
             exit_code=EXIT_REFUSED,
         )
     return info
@@ -3467,13 +3482,12 @@ def _git_show_text(repo_root: Path, rev: str, rel_path: str) -> str | None:
     proc = subprocess.run(
         ["git", "-C", str(repo_root), "show", f"{rev}:{rel_path}"],
         capture_output=True,
-        text=True,
         timeout=30,
         check=False,
     )
     if proc.returncode != 0:
         return None
-    return proc.stdout
+    return proc.stdout.decode("utf-8", errors="replace")
 
 
 def _extract_gateway_files_at_commit(repo_root: Path, commit_sha: str) -> set[str]:
@@ -3720,6 +3734,7 @@ def check_commit_sql_manifest_for_tables(
 _SCRIPTS_TOOLS_SEARCH_PATHSPECS: tuple[str, ...] = (
     "scripts",
     "tools",
+    "freqtrade/scripts",
     ":(exclude)scripts/cloudsql/pg_migrations",
     ":(exclude)scripts/cloudsql/all_sql_inventory.json",
     ":(exclude)scripts/cloudsql/owner_matrix_*.csv",
@@ -3733,13 +3748,17 @@ def _table_name_regex(name: str) -> re.Pattern[str]:
 
 
 def parse_acknowledged_source_refs(raw: Any) -> list[dict[str, Any]]:
-    """Validate optional `acknowledged_source_refs` list from a pre-drop export receipt (SA 12/28 #2)."""
+    """Validate optional `acknowledged_source_refs` list from a pre-drop export receipt (SA 12/28 #1 & #2).
+
+    Each entry MUST specify `{file, line, commit, reason}` so an acknowledgement only covers the exact line text
+    reviewed at `commit`.
+    """
     if raw is None:
         return []
     if not isinstance(raw, list):
         raise PgMigrateError(
             "destructive_export_receipt_invalid_source_ref_ack",
-            "REFUSED: export receipt 'acknowledged_source_refs' must be a list of {file, line, reason} objects",
+            "REFUSED: export receipt 'acknowledged_source_refs' must be a list of {file, line, commit, reason} objects",
             exit_code=EXIT_REFUSED,
         )
     parsed: list[dict[str, Any]] = []
@@ -3748,7 +3767,7 @@ def parse_acknowledged_source_refs(raw: Any) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             raise PgMigrateError(
                 "destructive_export_receipt_invalid_source_ref_ack",
-                f"REFUSED: acknowledged_source_refs[{idx}] must be an object with file, line, reason",
+                f"REFUSED: acknowledged_source_refs[{idx}] must be an object with file, line, commit, reason",
                 exit_code=EXIT_REFUSED,
             )
         f_raw = item.get("file")
@@ -3774,22 +3793,22 @@ def parse_acknowledged_source_refs(raw: Any) -> list[dict[str, Any]]:
                 exit_code=EXIT_REFUSED,
             )
         commit = item.get("commit")
-        if commit is not None and not (isinstance(commit, str) and _SHA_HEX_RE.fullmatch(commit.strip())):
+        if not isinstance(commit, str) or not _SHA_HEX_RE.fullmatch(commit.strip()):
             raise PgMigrateError(
                 "destructive_export_receipt_invalid_source_ref_ack",
-                f"REFUSED: acknowledged_source_refs[{idx}] for {norm_file}:{line} 'commit' must be a 7-40 char git SHA",
+                f"REFUSED: acknowledged_source_refs[{idx}] for {norm_file}:{line} missing or invalid 'commit' (must be a 7-40 char git SHA)",
                 exit_code=EXIT_REFUSED,
             )
-        commit = commit.strip().lower() if commit else ""
+        commit = commit.strip().lower()
         key = (norm_file, line, commit)
         if key in seen:
             raise PgMigrateError(
                 "destructive_export_receipt_invalid_source_ref_ack",
-                f"REFUSED: duplicate acknowledged_source_refs entry for {norm_file}:{line}",
+                f"REFUSED: duplicate acknowledged_source_refs entry for {norm_file}:{line}@{commit}",
                 exit_code=EXIT_REFUSED,
             )
         seen.add(key)
-        parsed.append({"file": norm_file, "line": line, "reason": reason.strip(), **({"commit": commit} if commit else {})})
+        parsed.append({"file": norm_file, "line": line, "commit": commit, "reason": reason.strip()})
     return parsed
 
 
@@ -3826,8 +3845,8 @@ def search_live_source_refs_for_tables(
     dropped_tables: Sequence[str],
     acknowledged_source_refs: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """SA 12/28 #2: full-text search for dropped table names across live service commits
-    (Worker, monitoring, controller, gateway, scripts/, tools/). Any unacknowledged hit blocks."""
+    """SA 12/28 #1-#4: full-text search for dropped table names across live service commits
+    (Worker, monitoring, controller, gateway, scripts/, tools/, freqtrade/scripts/). Any unacknowledged hit blocks."""
     if not dropped_tables:
         return {"verified": True, "hit_count": 0, "acknowledged_count": 0, "hits": []}
 
@@ -3936,19 +3955,15 @@ def search_live_source_refs_for_tables(
                         }
                     )
 
-    # An acknowledgement covers the text somebody read, not whatever sits on that line in another commit.
-    texts_at: dict[tuple[str, int], set[str]] = {}
-    for h in all_hits:
-        texts_at.setdefault((h["file"], h["line"]), set()).add(h["text"])
+    # An acknowledgement covers the exact line text at its required `commit`, never whatever sits on that line elsewhere.
     acked_texts: dict[tuple[str, int], set[str]] = {}
     for a in parsed_acks:
         loc = (a["file"], a["line"])
-        if a.get("commit"):
-            src_lines = (_git_show_text(repo_root, a["commit"], a["file"]) or "").split("\n")
-            covered = {src_lines[a["line"] - 1].strip()} if a["line"] <= len(src_lines) else set()
-        else:
-            covered = texts_at.get(loc, set()) if len(texts_at.get(loc, set())) == 1 else set()
-        acked_texts.setdefault(loc, set()).update(covered)
+        src = _git_show_text(repo_root, a["commit"], a["file"])
+        if src is not None:
+            src_lines = src.split("\n")
+            if a["line"] <= len(src_lines):
+                acked_texts.setdefault(loc, set()).add(src_lines[a["line"] - 1].strip())
     for h in all_hits:
         h["acknowledged"] = h.pop("text") in acked_texts.get((h["file"], h["line"]), set())
 
@@ -3962,8 +3977,8 @@ def search_live_source_refs_for_tables(
         raise PgMigrateError(
             "destructive_table_source_ref_found",
             f"REFUSED: live source full-text search found {len(summary_refs)} unacknowledged reference(s) to dropped "
-            "table(s) — remove usage or record {file, line, reason} in export receipt acknowledged_source_refs "
-            "(add commit when the same line reads differently in another live commit):\n" + "\n".join(summary_refs),
+            "table(s) — remove usage or record {file, line, commit, reason} in export receipt "
+            "acknowledged_source_refs:\n" + "\n".join(summary_refs),
             exit_code=EXIT_REFUSED,
         )
 
@@ -4128,9 +4143,9 @@ def verify_live_services_not_using_dropped_tables(
     service_version_fetcher: Callable[[Sequence[str]], dict[str, str]] | None = None,
     acknowledged_source_refs: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """SA 12/28 #2: read live versions of worker, monitoring, controller (+ gateway for execution),
+    """SA 12/28 #1-#4: read live versions of worker, monitoring, controller, and gateway (for every domain),
     check BOTH their SQL manifests AND full-text source search (Worker, monitoring, controller, gateway,
-    scripts/, tools/); neither check can replace the other."""
+    scripts/, tools/, freqtrade/scripts/); neither check can replace the other."""
     if not dropped_tables:
         return {}
     if is_real_target and live_service_versions is not None:
@@ -4141,9 +4156,6 @@ def verify_live_services_not_using_dropped_tables(
         )
 
     required_services = list(LIVE_SQL_SERVICES)
-    touches_execution = any(qt.lower().startswith("execution.") for qt in dropped_tables)
-    if touches_execution or (live_service_versions is not None and "gateway" in live_service_versions):
-        required_services.append("gateway")
 
     if live_service_versions is not None:
         raw_versions = dict(live_service_versions)
@@ -4833,7 +4845,7 @@ def cmd_apply_destructive(
             exit_code=EXIT_REFUSED,
         )
 
-    _require_window(now_utc, allow_outside_window)
+    _require_window(now_utc, allow_outside_window, destructive=True)
     _require_real_target_guards(
         pg_spec,
         repo_root=repo_root,
@@ -4976,7 +4988,7 @@ def cmd_apply_destructive(
                 f"REFUSED: {mf.ledger_key} depends on migration(s) not applied yet: {unmet}",
                 exit_code=EXIT_REFUSED,
             )
-        _require_window(now_utc, allow_outside_window)
+        _require_window(now_utc, allow_outside_window, destructive=True)
         prev = ledger.get(mf.ledger_key)
         if prev is not None and prev.get("status") == "running":
             raise PgMigrateError(
@@ -5380,7 +5392,8 @@ def render_safe_summary(result: dict[str, Any]) -> str:
                 f"({int(ss.get('acknowledged_count') or 0)} acknowledged in receipt)"
             )
             for a in ss.get("acknowledged_refs") or []:
-                lines.append(f"- `{a['file']}:{a['line']}` {a['reason']}")
+                c = f"@{a['commit'][:12]}" if a.get("commit") else ""
+                lines.append(f"- `{a['file']}:{a['line']}{c}` {a['reason']}")
     if result.get("db_functions_triggers") and isinstance(result["db_functions_triggers"], dict):
         dbf = result["db_functions_triggers"]
         if dbf.get("verified"):

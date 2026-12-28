@@ -774,7 +774,7 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                     self.assertNotIn("gs://", str(ctx_m.exception))
 
     def test_live_service_version_and_sql_manifest_gate_before_drop_table(self) -> None:
-        """SA 12/28 #2: read live versions of worker/monitoring/controller (+ gateway for execution),
+        """SA 12/28 #2 & #3: read live versions of worker/monitoring/controller/gateway (for EVERY domain),
         check their SQL manifests at those exact commits, and fail closed if in use or unreadable."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -782,14 +782,21 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             inv_path = root / "scripts" / "cloudsql" / "all_sql_inventory.json"
             inv_path.parent.mkdir(parents=True, exist_ok=True)
+            (root / "Dockerfile.execution-gateway").write_text(
+                "FROM python:3.11-slim\n"
+                "COPY ml-controller/services/broker_execution_repository.py /app/services/broker_execution_repository.py\n"
+                "COPY ml-controller/services/predictions_run_contract.py /app/services/predictions_run_contract.py\n",
+                encoding="utf-8",
+            )
 
-            # Commit 1: all 3 services (worker, monitoring, controller) reference `learning.old_debate`
+            # Commit 1: all 4 services (worker, monitoring, controller, gateway) reference `learning.old_debate`
             inv_v1 = {
                 "schema_version": "stockvision-cloudsql-p0-all-sql-inventory-v2",
                 "statements": [
                     {"file": "worker/src/routes/debate.ts", "runtime": "worker", "domain": "learning", "domains": ["learning"], "tables": ["old_debate"]},
                     {"file": "worker/src/monitoring/modelOps.ts", "runtime": "monitoring_worker", "domain": "learning", "domains": ["learning"], "tables": ["old_debate"]},
                     {"file": "ml-controller/services/debate_repo.py", "runtime": "controller", "domain": "learning", "domains": ["learning"], "tables": ["old_debate"]},
+                    {"file": "ml-controller/services/predictions_run_contract.py", "runtime": "controller", "domain": "learning", "domains": ["learning"], "tables": ["old_debate"]},
                     {"file": "ml-controller/services/broker_execution_repository.py", "runtime": "controller", "domain": "execution", "domains": ["execution"], "tables": ["old_exec_tbl"]},
                 ],
             }
@@ -812,18 +819,20 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
             subprocess.run([*git, "commit", "-qm", "v2-clean"], check=True)
             sha_v2 = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
-            # All 3 live at v2 -> PASSES!
+            all_v2 = {"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2, "gateway": sha_v2}
+
+            # All 4 live at v2 -> PASSES!
             ok = pm.verify_live_services_not_using_dropped_tables(
                 root,
                 dropped_tables=["learning.old_debate"],
-                live_service_versions={"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2},
+                live_service_versions=all_v2,
             )
             self.assertTrue(ok["verified"])
-            self.assertEqual(ok["services"], {"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2})
+            self.assertEqual(ok["services"], all_v2)
 
-            # If ANY single one of the 3 services is still on v1 -> BLOCKED!
-            for stale_svc in ("worker", "monitoring", "controller"):
-                versions = {"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2, stale_svc: sha_v1}
+            # If ANY single one of the 4 services (including gateway for non-execution!) is still on v1 -> BLOCKED!
+            for stale_svc in ("worker", "monitoring", "controller", "gateway"):
+                versions = {**all_v2, stale_svc: sha_v1}
                 with self.subTest(stale_svc=stale_svc), self.assertRaises(pm.PgMigrateError) as ctx_use:
                     pm.verify_live_services_not_using_dropped_tables(
                         root,
@@ -833,13 +842,14 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                 self.assertEqual(ctx_use.exception.error_code, "destructive_table_still_in_use_live")
                 self.assertIn(stale_svc, str(ctx_use.exception))
 
-            # If ANY required service version is missing/unreadable/short/unknown commit -> BLOCKED!
+            # If ANY required service version (including gateway for non-execution!) is missing/invalid -> BLOCKED!
             for bad_label, bad_versions in (
-                ("missing_monitoring", {"worker": sha_v2, "controller": sha_v2}),
-                ("empty_worker", {"worker": "", "monitoring": sha_v2, "controller": sha_v2}),
-                ("short_sha_worker", {"worker": sha_v2[:12], "monitoring": sha_v2, "controller": sha_v2}),
-                ("sha39_controller", {"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2[:39]}),
-                ("unknown_commit", {"worker": sha_v2, "monitoring": sha_v2, "controller": "f" * 40}),
+                ("missing_monitoring", {"worker": sha_v2, "controller": sha_v2, "gateway": sha_v2}),
+                ("missing_gateway_non_exec", {"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2}),
+                ("empty_worker", {"worker": "", "monitoring": sha_v2, "controller": sha_v2, "gateway": sha_v2}),
+                ("short_sha_worker", {"worker": sha_v2[:12], "monitoring": sha_v2, "controller": sha_v2, "gateway": sha_v2}),
+                ("sha39_controller", {"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2[:39], "gateway": sha_v2}),
+                ("unknown_commit", {"worker": sha_v2, "monitoring": sha_v2, "controller": "f" * 40, "gateway": sha_v2}),
             ):
                 with self.subTest(bad=bad_label), self.assertRaises(pm.PgMigrateError) as ctx_unk:
                     pm.verify_live_services_not_using_dropped_tables(
@@ -874,7 +884,7 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                 pm.verify_live_services_not_using_dropped_tables(
                     root,
                     dropped_tables=["learning.old_debate"],
-                    live_service_versions={"worker": sha_v3, "monitoring": sha_v2, "controller": sha_v2},
+                    live_service_versions={"worker": sha_v3, "monitoring": sha_v2, "controller": sha_v2, "gateway": sha_v2},
                 )
             self.assertEqual(ctx_om.exception.error_code, "destructive_table_still_in_use_live")
 
@@ -889,7 +899,7 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                 pm.verify_live_services_not_using_dropped_tables(
                     root,
                     dropped_tables=["learning.old_debate"],
-                    live_service_versions={"worker": sha_v4, "monitoring": sha_v2, "controller": sha_v2},
+                    live_service_versions={"worker": sha_v4, "monitoring": sha_v2, "controller": sha_v2, "gateway": sha_v2},
                 )
             self.assertEqual(ctx_miss.exception.error_code, "destructive_sql_manifest_missing")
 
@@ -899,7 +909,7 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                     root,
                     dropped_tables=["learning.old_debate"],
                     is_real_target=True,
-                    live_service_versions={"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2},
+                    live_service_versions=all_v2,
                 )
             self.assertEqual(ctx_real.exception.error_code, "test_override_forbidden")
 
@@ -1023,10 +1033,10 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
         self.assertIn("Verify monitoring Worker", runbook)
 
     def test_source_fulltext_search_blocks_manifest_gap_and_requires_receipt_ack(self) -> None:
-        """SA 12/28 #2: full-text table search across live Worker, monitoring, controller, gateway,
-        scripts/, and tools/ runs alongside the SQL manifest check; unacknowledged hits block with
-        file:line, confirmed hits must be recorded in receipt {file, line, reason}, and receipt ack
-        NEVER overrides a SQL manifest hit."""
+        """SA 12/28 #1-#4: full-text table search across live Worker, monitoring, controller, gateway (every domain),
+        scripts/, tools/, and freqtrade/scripts/ runs alongside the SQL manifest check; unacknowledged hits block
+        with file:line, confirmed hits MUST record {file, line, commit, reason}, and receipt ack NEVER overrides
+        a SQL manifest hit."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"]
@@ -1045,13 +1055,14 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
             }
             inv_path.write_text(json.dumps(inv_clean), encoding="utf-8")
 
-            # Add real source hits across Worker, monitoring, controller, scripts/, and tools/!
+            # Add real source hits across Worker, monitoring, controller, scripts/, tools/, and freqtrade/scripts/!
             for rel, content in (
                 ("worker/src/lib/paperEntryTasks.ts", "// line 1\nconst sql = 'INSERT INTO paper_order_sizing_v1 VALUES (?)';\n"),
                 ("worker/src/monitoring/checkSizing.ts", "// line 1\n// line 2\nconst note = 'paper_order_sizing_v1';\n"),
                 ("ml-controller/services/sizing_audit.py", "TBL = 'paper_order_sizing_v1'\n"),
                 ("scripts/backfill_sizing.py", "# line 1\nTARGET = 'paper_order_sizing_v1'\n"),
                 ("tools/audit_sizing.py", "x = 1\ny = 2\nLEGACY = 'paper_order_sizing_v1'\n"),
+                ("freqtrade/scripts/validate_sizing.py", "SQL = 'SELECT * FROM paper_order_sizing_v1'\n"),
             ):
                 p = root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -1061,9 +1072,9 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
             subprocess.run([*git, "commit", "-qm", "v1-manifest-clean-but-source-has-hits"], check=True)
             sha_v1 = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
-            versions = {"worker": sha_v1, "monitoring": sha_v1, "controller": sha_v1}
+            versions = {"worker": sha_v1, "monitoring": sha_v1, "controller": sha_v1, "gateway": sha_v1}
 
-            # 1. Without receipt acknowledgement -> BLOCKED with file:line for every scope!
+            # 1. Without receipt acknowledgement -> BLOCKED with file:line for every scope (incl. freqtrade/scripts)!
             with self.assertRaises(pm.PgMigrateError) as ctx_hit:
                 pm.verify_live_services_not_using_dropped_tables(
                     root,
@@ -1078,15 +1089,17 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                 "ml-controller/services/sizing_audit.py:1",
                 "scripts/backfill_sizing.py:2",
                 "tools/audit_sizing.py:3",
+                "freqtrade/scripts/validate_sizing.py:1",
             ):
                 self.assertIn(expected_ref, err_msg)
 
-            # 2. Partial acknowledgement (missing tools/audit_sizing.py:3) -> STILL BLOCKED!
+            # 2. Partial acknowledgement (missing freqtrade/scripts/validate_sizing.py:1) -> STILL BLOCKED!
             partial_acks = [
-                {"file": "worker/src/lib/paperEntryTasks.ts", "line": 2, "reason": "verified dead code"},
-                {"file": "worker/src/monitoring/checkSizing.ts", "line": 3, "reason": "comment only"},
-                {"file": "ml-controller/services/sizing_audit.py", "line": 1, "reason": "unused constant"},
-                {"file": "scripts/backfill_sizing.py", "line": 2, "reason": "retired one-off script"},
+                {"file": "worker/src/lib/paperEntryTasks.ts", "line": 2, "commit": sha_v1, "reason": "verified dead code"},
+                {"file": "worker/src/monitoring/checkSizing.ts", "line": 3, "commit": sha_v1, "reason": "comment only"},
+                {"file": "ml-controller/services/sizing_audit.py", "line": 1, "commit": sha_v1, "reason": "unused constant"},
+                {"file": "scripts/backfill_sizing.py", "line": 2, "commit": sha_v1, "reason": "retired one-off script"},
+                {"file": "tools/audit_sizing.py", "line": 3, "commit": sha_v1, "reason": "historical audit only"},
             ]
             with self.assertRaises(pm.PgMigrateError) as ctx_partial:
                 pm.verify_live_services_not_using_dropped_tables(
@@ -1096,20 +1109,27 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                     acknowledged_source_refs=partial_acks,
                 )
             self.assertEqual(ctx_partial.exception.error_code, "destructive_table_source_ref_found")
-            self.assertIn("tools/audit_sizing.py:3", str(ctx_partial.exception))
+            self.assertIn("freqtrade/scripts/validate_sizing.py:1", str(ctx_partial.exception))
 
-            # 3. Blank reason or invalid line in acknowledgement -> REFUSED!
+            # 3. Missing/invalid commit, blank reason, or invalid line in acknowledgement -> REFUSED!
             for bad_ack in (
-                [{"file": "tools/audit_sizing.py", "line": 3, "reason": "   "}],
-                [{"file": "tools/audit_sizing.py", "line": "3", "reason": "valid"}],
-                [{"file": "tools/audit_sizing.py", "line": 0, "reason": "valid"}],
+                [{"file": "tools/audit_sizing.py", "line": 3, "reason": "missing commit"}],
+                [{"file": "tools/audit_sizing.py", "line": 3, "commit": "", "reason": "empty commit"}],
+                [{"file": "tools/audit_sizing.py", "line": 3, "commit": "main", "reason": "non-sha commit"}],
+                [{"file": "tools/audit_sizing.py", "line": 3, "commit": "abc12", "reason": "too short sha"}],
+                [{"file": "tools/audit_sizing.py", "line": 3, "commit": sha_v1, "reason": "   "}],
+                [{"file": "tools/audit_sizing.py", "line": "3", "commit": sha_v1, "reason": "valid"}],
+                [{"file": "tools/audit_sizing.py", "line": 0, "commit": sha_v1, "reason": "valid"}],
             ):
                 with self.subTest(bad_ack=bad_ack), self.assertRaises(pm.PgMigrateError) as ctx_bad_ack:
                     pm.parse_acknowledged_source_refs(bad_ack)
                 self.assertEqual(ctx_bad_ack.exception.error_code, "destructive_export_receipt_invalid_source_ref_ack")
 
-            # 4. Complete receipt acknowledgement -> PASSES and records acknowledged_count!
-            full_acks = [*partial_acks, {"file": "tools/audit_sizing.py", "line": 3, "reason": "historical audit only"}]
+            # 4. Complete receipt acknowledgement (with required commit) -> PASSES and records acknowledged_count!
+            full_acks = [
+                *partial_acks,
+                {"file": "freqtrade/scripts/validate_sizing.py", "line": 1, "commit": sha_v1, "reason": "offline backtest script only"},
+            ]
             ok = pm.verify_live_services_not_using_dropped_tables(
                 root,
                 dropped_tables=["paper.paper_order_sizing_v1"],
@@ -1118,28 +1138,39 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
             )
             self.assertTrue(ok["verified"])
             self.assertTrue(ok["source_search"]["verified"])
-            self.assertEqual(ok["source_search"]["acknowledged_count"], 5)
+            self.assertEqual(ok["source_search"]["acknowledged_count"], 6)
 
-            # 5. Gateway live commit full-text search for `execution.*` table!
+            # 5. Gateway live commit full-text search runs for EVERY domain (non-execution `learning.*` too)!
             (root / "Dockerfile.execution-gateway").write_text(
-                "FROM python:3.11-slim\nCOPY ml-controller/execution_gateway_app.py /app/execution_gateway_app.py\n",
+                "FROM python:3.11-slim\n"
+                "COPY ml-controller/execution_gateway_app.py /app/execution_gateway_app.py\n"
+                "COPY ml-controller/services/predictions_run_contract.py /app/services/predictions_run_contract.py\n",
                 encoding="utf-8",
             )
             (root / "ml-controller" / "execution_gateway_app.py").write_text(
                 "LINE1 = 1\nGW_TBL = 'old_exec_shadow'\n",
                 encoding="utf-8",
             )
+            (root / "ml-controller" / "services" / "predictions_run_contract.py").write_text(
+                "LINE1 = 1\nSQL = 'SELECT * FROM old_pred_shadow'\n",
+                encoding="utf-8",
+            )
             subprocess.run([*git, "add", "-A"], check=True)
             subprocess.run([*git, "commit", "-qm", "v2-gateway-source-hit"], check=True)
             sha_v2 = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-            with self.assertRaises(pm.PgMigrateError) as ctx_gw:
-                pm.verify_live_services_not_using_dropped_tables(
-                    root,
-                    dropped_tables=["execution.old_exec_shadow"],
-                    live_service_versions={"worker": sha_v1, "monitoring": sha_v1, "controller": sha_v1, "gateway": sha_v2},
-                )
-            self.assertEqual(ctx_gw.exception.error_code, "destructive_table_source_ref_found")
-            self.assertIn("ml-controller/execution_gateway_app.py:2", str(ctx_gw.exception))
+            for drop_tbl, expected_file in (
+                ("execution.old_exec_shadow", "ml-controller/execution_gateway_app.py:2"),
+                ("learning.old_pred_shadow", "ml-controller/services/predictions_run_contract.py:2"),
+            ):
+                with self.subTest(gateway_drop=drop_tbl), self.assertRaises(pm.PgMigrateError) as ctx_gw:
+                    pm.verify_live_services_not_using_dropped_tables(
+                        root,
+                        dropped_tables=[drop_tbl],
+                        live_service_versions={"worker": sha_v1, "monitoring": sha_v1, "controller": sha_v1, "gateway": sha_v2},
+                    )
+                self.assertEqual(ctx_gw.exception.error_code, "destructive_table_source_ref_found")
+                self.assertIn(expected_file, str(ctx_gw.exception))
+                self.assertIn(f"gateway@{sha_v2[:12]}", str(ctx_gw.exception))
 
             # 6. Mutual non-replacement: when manifest STILL references the table, full receipt ack MUST STILL BLOCK!
             inv_in_use = {
@@ -1157,7 +1188,7 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                 pm.verify_live_services_not_using_dropped_tables(
                     root,
                     dropped_tables=["paper.paper_order_sizing_v1"],
-                    live_service_versions={"worker": sha_v3, "monitoring": sha_v1, "controller": sha_v1},
+                    live_service_versions={"worker": sha_v3, "monitoring": sha_v1, "controller": sha_v1, "gateway": sha_v1},
                     acknowledged_source_refs=full_acks,
                 )
             self.assertEqual(ctx_both.exception.error_code, "destructive_table_still_in_use_live")
@@ -1217,22 +1248,66 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                 self.assertIn(f"worker/src/lib/a.ts:1 (paper.old_tbl) [{behind}@{old[:12]}]", str(ctx.exception))
 
     def test_acknowledgement_covers_the_text_it_was_written_for(self) -> None:
+        """SA 12/28 #1: commit is REQUIRED in every ack; even when all services move to a new commit
+        together, an ack pointing to an older commit (or omitting commit) MUST block."""
         lib = "worker/src/lib/a.ts"
         with tempfile.TemporaryDirectory() as td:
             old, new = self._source_repo(Path(td), {lib: b"// about old_tbl\n"}, {lib: b"q('DELETE FROM old_tbl')\n"})
             ack = {"file": lib, "line": 1, "reason": "comment only"}
-            same = {"worker": old, "monitoring": old, "controller": old}
-            for good in ([ack], [{**ack, "commit": old}]):
-                self.assertTrue(self._source_search(Path(td), same, good)["verified"])
-            mixed = {"worker": new, "monitoring": old, "controller": old}
-            for label, bad in {"no commit": [ack], "old commit": [{**ack, "commit": old}]}.items():
-                with self.subTest(label), self.assertRaises(pm.PgMigrateError) as ctx:
-                    self._source_search(Path(td), mixed, bad)
-                self.assertEqual(ctx.exception.error_code, "destructive_table_source_ref_found")
+            same_old = {"worker": old, "monitoring": old, "controller": old, "gateway": old}
+            same_new = {"worker": new, "monitoring": new, "controller": new, "gateway": new}
+            # Omitting `commit` is REFUSED even when all services are at the same commit.
+            with self.assertRaises(pm.PgMigrateError) as ctx_no_commit:
+                self._source_search(Path(td), same_old, [ack])
+            self.assertEqual(ctx_no_commit.exception.error_code, "destructive_export_receipt_invalid_source_ref_ack")
+            # Valid commit matches exact reviewed text at `old`.
+            self.assertTrue(self._source_search(Path(td), same_old, [{**ack, "commit": old}])["verified"])
+            # When ALL live services move together to `new` (changed line text), ack for `old` MUST block!
+            with self.assertRaises(pm.PgMigrateError) as ctx_all_moved:
+                self._source_search(Path(td), same_new, [{**ack, "commit": old}])
+            self.assertEqual(ctx_all_moved.exception.error_code, "destructive_table_source_ref_found")
+            # Mixed live commits: ack for `old` alone blocks; ack covering both `old` and `new` passes.
+            mixed = {"worker": new, "monitoring": old, "controller": old, "gateway": old}
+            with self.assertRaises(pm.PgMigrateError) as ctx_mixed:
+                self._source_search(Path(td), mixed, [{**ack, "commit": old}])
+            self.assertEqual(ctx_mixed.exception.error_code, "destructive_table_source_ref_found")
             both = [{**ack, "commit": old}, {**ack, "commit": new, "reason": "dead code"}]
             self.assertTrue(self._source_search(Path(td), mixed, both)["verified"])
+            # Non-SHA or unknown commit is rejected / does not acknowledge.
             with self.assertRaises(pm.PgMigrateError):
                 pm.parse_acknowledged_source_refs([{**ack, "commit": "main"}])
+            with self.assertRaises(pm.PgMigrateError) as ctx_unk_commit:
+                self._source_search(Path(td), same_old, [{**ack, "commit": "f" * 40}])
+            self.assertEqual(ctx_unk_commit.exception.error_code, "destructive_table_source_ref_found")
+
+    def test_source_search_includes_freqtrade_scripts_and_non_utf8_commit_ack(self) -> None:
+        """SA 12/28 #4 & #1: freqtrade/scripts is scanned, and commit-pinned ack works cleanly even on non-UTF-8 lines."""
+        with tempfile.TemporaryDirectory() as td:
+            (sha,) = self._source_repo(
+                Path(td),
+                {
+                    "freqtrade/scripts/validate_vs_paper.py": b"SELECT * FROM old_tbl\n",
+                    "tools/non_utf8_note.py": b"\xff\xfe note about old_tbl \xe5\n",
+                },
+            )
+            versions = {"worker": sha, "monitoring": sha, "controller": sha, "gateway": sha}
+            with self.assertRaises(pm.PgMigrateError) as ctx:
+                self._source_search(Path(td), versions)
+            self.assertEqual(ctx.exception.error_code, "destructive_table_source_ref_found")
+            self.assertIn("freqtrade/scripts/validate_vs_paper.py:1 (paper.old_tbl)", str(ctx.exception))
+            self.assertIn("tools/non_utf8_note.py:1 (paper.old_tbl)", str(ctx.exception))
+            ok = self._source_search(
+                Path(td),
+                versions,
+                [
+                    {"file": "freqtrade/scripts/validate_vs_paper.py", "line": 1, "commit": sha, "reason": "offline backtest"},
+                    {"file": "tools/non_utf8_note.py", "line": 1, "commit": sha, "reason": "legacy binary comment"},
+                ],
+            )
+            self.assertTrue(ok["verified"])
+            self.assertEqual(ok["acknowledged_count"], 2)
+            md = pm.render_safe_summary({"command": "inspect-destructive", "status": "INSPECT_DESTRUCTIVE_OK", "live_services": {"services": versions, "source_search": ok}})
+            self.assertIn(f"`freqtrade/scripts/validate_vs_paper.py:1@{sha[:12]}` offline backtest", md)
 
     def test_every_unacknowledged_reference_is_listed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1254,6 +1329,15 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
         self.assertIn("pg-migrate", msg)
         self.assertIn("mode=apply", msg)
         self.assertIn("Re-run failed jobs", msg)
+
+        # Destructive command outside window instructs mode=apply-destructive (not mode=apply).
+        with self.assertRaises(pm.PgMigrateError) as ctx_d:
+            pm._require_window(mon_morning_utc, allow_outside_window=False, destructive=True)
+        self.assertEqual(ctx_d.exception.error_code, "outside_pg_migrate_window")
+        msg_d = str(ctx_d.exception)
+        self.assertIn("時段內請手動重跑", msg_d)
+        self.assertIn("mode=apply-destructive", msg_d)
+        self.assertNotIn("mode=apply,", msg_d)
 
     def test_base_ref_ci_check_catches_mixed_pr_in_real_git_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

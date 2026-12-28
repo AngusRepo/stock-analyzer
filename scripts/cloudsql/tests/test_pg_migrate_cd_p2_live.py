@@ -138,7 +138,7 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
             subprocess.run([*git, "add", "-A"], check=True)
             subprocess.run([*git, "commit", "-qm", "v2-clean"], check=True)
             sha_clean = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-            clean_live_versions = {"worker": sha_clean, "monitoring": sha_clean, "controller": sha_clean}
+            clean_live_versions = {"worker": sha_clean, "monitoring": sha_clean, "controller": sha_clean, "gateway": sha_clean}
 
             mroot = root / "scripts" / "cloudsql" / "pg_migrations"
             mig_path = _write_mig(
@@ -181,7 +181,7 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                     repo_root=root,
                     target_file="learning/0091_drop_legacy_debate.sql",
                     backup_probe_cmd=[sys.executable, str(good_probe_script)],
-                    live_service_versions={"worker": sha_stale, "monitoring": sha_clean, "controller": sha_clean},
+                    live_service_versions={"worker": sha_stale, "monitoring": sha_clean, "controller": sha_clean, "gateway": sha_clean},
                     migrations_dir=mroot,
                     retired_path=ret_path,
                     now_utc=WEEKEND_UTC,
@@ -685,7 +685,7 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
             subprocess.run([*git, "add", "-A"], check=True)
             subprocess.run([*git, "commit", "-qm", "clean-services"], check=True)
             sha_clean = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-            clean_versions = {"worker": sha_clean, "monitoring": sha_clean, "controller": sha_clean}
+            clean_versions = {"worker": sha_clean, "monitoring": sha_clean, "controller": sha_clean, "gateway": sha_clean}
 
             mroot = root / "scripts" / "cloudsql" / "pg_migrations"
             mig_path = _write_mig(
@@ -867,10 +867,13 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
             src_file = root / "worker" / "src" / "lib" / "legacyComment.ts"
             src_file.parent.mkdir(parents=True, exist_ok=True)
             src_file.write_text("// line 1\n// historical note: legacy_sizing_gap was removed\n", encoding="utf-8")
+            ft_file = root / "freqtrade" / "scripts" / "check_sizing_gap.py"
+            ft_file.parent.mkdir(parents=True, exist_ok=True)
+            ft_file.write_text("# offline note about legacy_sizing_gap\n", encoding="utf-8")
             subprocess.run([*git, "add", "-A"], check=True)
             subprocess.run([*git, "commit", "-qm", "clean-manifest-comment-hit"], check=True)
             sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-            versions = {"worker": sha, "monitoring": sha, "controller": sha}
+            versions = {"worker": sha, "monitoring": sha, "controller": sha, "gateway": sha}
 
             mroot = root / "scripts" / "cloudsql" / "pg_migrations"
             mig_path = _write_mig(
@@ -932,8 +935,44 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                 )
             self.assertEqual(ctx_no_ack.exception.error_code, "destructive_table_source_ref_found")
             self.assertIn("worker/src/lib/legacyComment.ts:2", str(ctx_no_ack.exception))
+            self.assertIn("freqtrade/scripts/check_sizing_gap.py:1", str(ctx_no_ack.exception))
 
-            # With acknowledged_source_refs in receipt -> SUCCEEDS and persists ack in ledger!
+            # Receipt with acknowledged_source_refs omitting required `commit` -> REFUSED and table stays!
+            no_commit_receipt = root / "no_commit_ack.json"
+            no_commit_receipt.write_text(
+                json.dumps(
+                    {
+                        **base_receipt,
+                        "acknowledged_source_refs": [
+                            {
+                                "file": "worker/src/lib/legacyComment.ts",
+                                "line": 2,
+                                "reason": "missing commit must fail",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(pm.PgMigrateError) as ctx_no_commit:
+                pm.cmd_apply_destructive(
+                    self.pg_spec,
+                    repo_root=root,
+                    target_file="paper/0093_drop_legacy_sizing_gap.sql",
+                    execute=True,
+                    confirm_destructive=True,
+                    backup_probe_cmd=[sys.executable, str(probe_script)],
+                    export_receipt_path=no_commit_receipt,
+                    live_service_versions=versions,
+                    migrations_dir=mroot,
+                    retired_path=ret_path,
+                    git_sha=sha,
+                    run_id="gh-74p2-s2:wei-go-20261228-nocommit",
+                    now_utc=WEEKEND_UTC,
+                )
+            self.assertEqual(ctx_no_commit.exception.error_code, "destructive_export_receipt_invalid_source_ref_ack")
+
+            # With acknowledged_source_refs (including required `commit`) in receipt -> SUCCEEDS and persists ack in ledger!
             ack_receipt = root / "ack.json"
             ack_receipt.write_text(
                 json.dumps(
@@ -943,8 +982,15 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                             {
                                 "file": "worker/src/lib/legacyComment.ts",
                                 "line": 2,
+                                "commit": sha,
                                 "reason": "historical comment only, no SQL query",
-                            }
+                            },
+                            {
+                                "file": "freqtrade/scripts/check_sizing_gap.py",
+                                "line": 1,
+                                "commit": sha,
+                                "reason": "offline backtest comment only",
+                            },
                         ],
                     }
                 ),
@@ -966,7 +1012,7 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                 now_utc=WEEKEND_UTC,
             )
             self.assertEqual(res["status"], "APPLY_DESTRUCTIVE_OK")
-            self.assertEqual(res["live_services"]["source_search"]["acknowledged_count"], 1)
+            self.assertEqual(res["live_services"]["source_search"]["acknowledged_count"], 2)
             with self.psycopg.connect(self.dsn, autocommit=True) as conn:
                 self.assertIsNone(conn.execute("SELECT to_regclass('paper.legacy_sizing_gap')").fetchone()[0])
                 stored = json.loads(
@@ -981,8 +1027,15 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                         {
                             "file": "worker/src/lib/legacyComment.ts",
                             "line": 2,
+                            "commit": sha,
                             "reason": "historical comment only, no SQL query",
-                        }
+                        },
+                        {
+                            "file": "freqtrade/scripts/check_sizing_gap.py",
+                            "line": 1,
+                            "commit": sha,
+                            "reason": "offline backtest comment only",
+                        },
                     ],
                 )
 

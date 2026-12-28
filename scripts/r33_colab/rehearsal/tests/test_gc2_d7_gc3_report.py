@@ -445,7 +445,7 @@ def test_modal_ephemeral_loader_hard_budget_caps_704_and_726_and_unknown_type(tm
     in_dir, _, _ = _build_real_tiny_artifacts_manifest(tmp_path / "cap_in", est_cost=0.60)
     fake_modal = _FakeModalModule(execute_real_fn=True)
 
-    # 1. Attempting to override cap above #704 US$1.00 or #726 US$2.00 MUST fail closed!
+    # 1. Attempting to override cap above #704 US$1.00 or #726 US$3.30 MUST fail closed!
     with pytest.raises(BudgetCapExceededError, match="budget_override_exceeds_hard_cap"):
         run_ephemeral_modal_load(
             input_dir=in_dir,
@@ -461,12 +461,12 @@ def test_modal_ephemeral_loader_hard_budget_caps_704_and_726_and_unknown_type(tm
             input_dir=in_dir,
             output_dir=tmp_path / "out_over726",
             card_id="726",
-            max_budget_usd=2.01,
+            max_budget_usd=3.31,
             candidates=("ExtraTrees",),
             repo_root=REPO_ROOT,
             modal_module=fake_modal,
         )
-    assert BUDGET_CAP_704_USD == 1.00 and BUDGET_CAP_726_USD == 2.00
+    assert BUDGET_CAP_704_USD == 1.00 and BUDGET_CAP_726_USD == 3.30
 
     # 2. Cumulative estimated cost $1.20 > $1.00 cap on #704 -> blocked BEFORE creating Modal app!
     with pytest.raises(BudgetCapExceededError, match="estimated_cost_exceeds_hard_cap"):
@@ -556,7 +556,7 @@ def test_gc2_pass_all_19_v3_aliases_and_d7_pass_new_types(tmp_path: Path) -> Non
             assert merged_alias not in gate["details"]["invariant_failures"]
             assert merged_alias not in gate["details"]["unverified_aliases"]
 
-    # D7 with default v3-new (8 aliases) under $2.00 cap.
+    # D7 with default v3-new (8 aliases) under $3.30 cap.
     d7_dir = build_gc2_d7_fixture(tmp_path / "d7_v3new", aliases=D7_REQUIRED_NEW_ALIASES, card_id="726", per_model_cost=0.15)
     cands_file = tmp_path / "d7_v3new.json"
     cands_file.write_text(json.dumps(list(D7_REQUIRED_NEW_ALIASES)), encoding="utf-8")
@@ -569,7 +569,7 @@ def test_gc2_pass_all_19_v3_aliases_and_d7_pass_new_types(tmp_path: Path) -> Non
     ])
     rep_d7 = json.loads(out_d7.read_text(encoding="utf-8"))
     assert rep_d7["gates"][0]["gate"] == "D7"
-    assert rep_d7["gates"][0]["metrics"]["budget_cap_usd"] == 2.00
+    assert rep_d7["gates"][0]["metrics"]["budget_cap_usd"] == 3.30
     assert rep_d7["gates"][0]["metrics"]["compared_count"] == len(D7_REQUIRED_NEW_ALIASES)
     if all_controller_blockers_merged(D7_REQUIRED_NEW_ALIASES):
         assert rc_d7 == 0

@@ -24,6 +24,7 @@ Design invariants (CR r3 F1 & F2):
 from __future__ import annotations
 
 from datetime import date
+import gzip
 import hashlib
 import io
 import json
@@ -120,6 +121,58 @@ def _names_sha256(names: Sequence[str]) -> str:
     return hashlib.sha256(json.dumps([str(c) for c in names], separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def symbols_sha256(symbols: Sequence[str]) -> str:
+    """Deterministic SHA-256 digest of a model's expected symbol list."""
+    return hashlib.sha256(
+        json.dumps([str(s).strip() for s in symbols], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def extract_alias_expected_symbols(
+    fixture_payload: Mapping[str, Any],
+    alias: str,
+) -> tuple[str, ...]:
+    """Extract and validate a model's exact expected symbol list from `by_alias.<alias>` (or top-level fallback).
+
+    Fail-closed on empty fixture, missing symbols, < MIN_SERVING_FIXTURE_ROWS, blank entries,
+    or duplicate symbols.
+    """
+    if not isinstance(fixture_payload, Mapping) or not fixture_payload:
+        raise ValueError(f"serving_fixture_empty:{alias}")
+
+    per_alias = fixture_payload.get("by_alias")
+    scoped = (
+        per_alias.get(alias)
+        if isinstance(per_alias, Mapping) and isinstance(per_alias.get(alias), Mapping)
+        else fixture_payload
+    )
+
+    symbols_raw = (
+        scoped.get("symbols")
+        or scoped.get("keys")
+        or (
+            scoped.get("serving_window", {}).get("symbols")
+            if isinstance(scoped.get("serving_window"), Mapping)
+            else None
+        )
+        or (
+            [p.get("symbol") or p.get("stock_id") for p in scoped["payloads"]]
+            if isinstance(scoped.get("payloads"), list) and scoped.get("payloads")
+            else None
+        )
+        or fixture_payload.get("symbols")
+        or fixture_payload.get("keys")
+    )
+    if not isinstance(symbols_raw, list) or len(symbols_raw) < MIN_SERVING_FIXTURE_ROWS:
+        raise ValueError(f"serving_fixture_symbols_invalid:{alias}")
+    symbols = [str(s or "").strip() for s in symbols_raw]
+    if any(not s for s in symbols):
+        raise ValueError(f"serving_fixture_blank_symbol:{alias}")
+    if len(set(symbols)) != len(symbols):
+        raise ValueError(f"serving_fixture_duplicate_symbols:{alias}")
+    return tuple(symbols)
+
+
 def _is_valid_iso_date(value: Any) -> bool:
     text = str(value or "").strip()
     if len(text) != 10:
@@ -204,41 +257,32 @@ def _resolve_fixture_scope(
         else fixture_payload
     )
 
-    symbols_raw = (
-        scoped.get("symbols")
-        or scoped.get("keys")
-        or (
-            scoped.get("serving_window", {}).get("symbols")
-            if isinstance(scoped.get("serving_window"), Mapping)
-            else None
-        )
-        or (
-            [p.get("symbol") or p.get("stock_id") for p in scoped["payloads"]]
-            if isinstance(scoped.get("payloads"), list) and scoped.get("payloads")
-            else None
-        )
-        or fixture_payload.get("symbols")
-        or fixture_payload.get("keys")
-    )
-    if not isinstance(symbols_raw, list) or len(symbols_raw) < MIN_SERVING_FIXTURE_ROWS:
-        raise ValueError(f"serving_fixture_symbols_invalid:{alias}")
-    symbols = [str(s or "").strip() for s in symbols_raw]
-    if any(not s for s in symbols):
-        raise ValueError(f"serving_fixture_blank_symbol:{alias}")
+    symbols = list(extract_alias_expected_symbols(fixture_payload, alias))
 
-    dates_raw = scoped.get("dates") or fixture_payload.get("dates")
+    dates_raw = scoped.get("dates")
+    if not isinstance(dates_raw, list):
+        top_dates = fixture_payload.get("dates")
+        if isinstance(top_dates, list) and len(top_dates) == len(symbols):
+            dates_raw = top_dates
     if isinstance(dates_raw, list):
         if len(dates_raw) != len(symbols):
             raise ValueError(f"serving_fixture_dates_length_mismatch:{alias}")
         dates = [str(d)[:10] for d in dates_raw]
     else:
         sw = scoped.get("serving_window") if isinstance(scoped.get("serving_window"), Mapping) else {}
+        top_dates = fixture_payload.get("dates")
+        fallback_date = (
+            str(top_dates[0])[:10]
+            if isinstance(top_dates, list) and top_dates and str(top_dates[0] or "").strip()
+            else ""
+        )
         as_of = str(
             scoped.get("signal_date")
             or scoped.get("as_of")
             or sw.get("signal_date")
             or fixture_payload.get("signal_date")
             or fixture_payload.get("as_of")
+            or fallback_date
             or ""
         ).strip()[:10]
         if not as_of:
@@ -1446,19 +1490,30 @@ def _load_serving_in_modal_container(
     if not base_family:
         raise ValueError(f"unknown_model_type:{alias!r}")
 
-    # Obtain real artifact bytes & metadata bytes (prefer bytes shipped into container; fail-closed if missing).
+    # Obtain real artifact bytes & metadata bytes (inline RPC bytes, mounted Volume file, or local path).
     artifact_bytes = request_item.get("artifact_bytes")
     artifact_filename = str(request_item.get("artifact_filename") or "").strip()
+    artifact_volume_path_str = str(request_item.get("artifact_volume_path") or "").strip()
     artifact_path_str = str(request_item.get("artifact_path") or "").strip()
     if artifact_bytes is None:
-        if not artifact_path_str:
-            raise FileNotFoundError(f"missing_artifact_bytes_and_path:{alias}")
-        art_p = Path(artifact_path_str)
-        if not art_p.is_file():
-            raise FileNotFoundError(f"missing_artifact_file:{alias}:{artifact_path_str}")
-        artifact_bytes = art_p.read_bytes()
-        if not artifact_filename:
-            artifact_filename = art_p.name
+        if artifact_volume_path_str:
+            if not str(request_item.get("artifact_sha256") or "").strip():
+                raise ValueError(f"artifact_volume_sha256_missing:{alias}")
+            art_p = Path(artifact_volume_path_str)
+            if not art_p.is_file():
+                raise FileNotFoundError(f"missing_artifact_volume_file:{alias}:{artifact_volume_path_str}")
+            artifact_bytes = art_p.read_bytes()
+            if not artifact_filename:
+                artifact_filename = art_p.name
+        else:
+            if not artifact_path_str:
+                raise FileNotFoundError(f"missing_artifact_bytes_and_path:{alias}")
+            art_p = Path(artifact_path_str)
+            if not art_p.is_file():
+                raise FileNotFoundError(f"missing_artifact_file:{alias}:{artifact_path_str}")
+            artifact_bytes = art_p.read_bytes()
+            if not artifact_filename:
+                artifact_filename = art_p.name
     elif isinstance(artifact_bytes, (bytearray, memoryview)):
         artifact_bytes = bytes(artifact_bytes)
     elif not isinstance(artifact_bytes, bytes):
@@ -1502,6 +1557,25 @@ def _load_serving_in_modal_container(
     _verify_container_mounts(container_root)
 
     fixture_payload = request_item.get("fixture_payload")
+    if fixture_payload is None:
+        fx_vol_path_str = str(
+            request_item.get("fixture_volume_path") or request_item.get("fixture_file_path") or ""
+        ).strip()
+        if not fx_vol_path_str:
+            raise ValueError(f"serving_fixture_missing:{alias}")
+        fx_p = Path(fx_vol_path_str)
+        if not fx_p.is_file():
+            raise FileNotFoundError(f"missing_fixture_volume_file:{alias}:{fx_vol_path_str}")
+        raw_fx_bytes = fx_p.read_bytes()
+        expected_fx_sha = str(request_item.get("fixture_sha256") or "").strip().lower().removeprefix("sha256:")
+        if not expected_fx_sha:
+            raise ValueError(f"fixture_volume_sha256_missing:{alias}")
+        actual_fx_sha = hashlib.sha256(raw_fx_bytes).hexdigest()
+        if actual_fx_sha != expected_fx_sha:
+            raise RuntimeError(f"fixture_sha256_mismatch_in_container:{alias}")
+        if fx_p.name.lower().endswith(".gz"):
+            raw_fx_bytes = gzip.decompress(raw_fx_bytes)
+        fixture_payload = json.loads(raw_fx_bytes.decode("utf-8").lstrip("\ufeff"))
     if not isinstance(fixture_payload, Mapping):
         raise ValueError(f"serving_fixture_missing:{alias}")
     scoped, dates, symbols = _resolve_fixture_scope(fixture_payload, alias=alias)
@@ -1599,7 +1673,7 @@ def _load_serving_in_modal_container(
     elif lower_name.endswith((".pt", ".pth")):
         import torch  # noqa: PLC0415
 
-        device = "cuda" if (compute_tier == "gpu_l4" and torch.cuda.is_available()) else "cpu"
+        device = "cuda" if (compute_tier.startswith("gpu_") and torch.cuda.is_available()) else "cpu"
         (
             raw_scores,
             feature_count_loaded,
@@ -1685,5 +1759,7 @@ def _load_serving_in_modal_cpu(request_item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _load_serving_in_modal_gpu(request_item: dict[str, Any]) -> dict[str, Any]:
-    """Distinct Modal L4 GPU function entrypoint (prevents function name collision with CPU entrypoint)."""
-    return _load_serving_in_modal_container(request_item, compute_tier="gpu_l4")
+    """Distinct Modal GPU function entrypoint (default L4 for formal serving)."""
+    raw_gpu = str(request_item.get("gpu_type") or "L4").strip().lower().replace("-", "_")
+    tier = f"gpu_{raw_gpu}" if raw_gpu else "gpu_l4"
+    return _load_serving_in_modal_container(request_item, compute_tier=tier)

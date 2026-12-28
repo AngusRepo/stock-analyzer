@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1123,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 51
       },
       "market": {
         "total": 569,
@@ -54,7 +54,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 569,
         "writes_requiring_lock": 15,
-        "writes_missing_lock": 15
+        "writes_missing_lock": 14
       },
       "ops": {
         "total": 736,
@@ -178,8 +178,8 @@
       }
     },
     "top_untranslatable_reasons": {
-      "dynamic_sql_template": 733,
-      "sqlite_system_meta": 65,
+      "dynamic_sql_template": 732,
+      "sqlite_system_meta": 66,
       "table_valued_function_manual_rewrite:json_each": 31,
       "function_not_whitelisted": 23,
       "multi_domain_shared_sql": 17,
@@ -848,7 +848,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
     },
     {
       "statement_key": "core:write:40a6206e1bf56499",
@@ -870,7 +870,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
     },
     {
       "statement_key": "core:write:7b782ffdbbe57685",
@@ -892,7 +892,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
     },
     {
       "statement_key": "core:write:c7a04186339eb9fe",
@@ -914,7 +914,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
     },
     {
       "statement_key": "core:read:5e1dfdb9261048c8",
@@ -1177,8 +1177,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_rationale": "Reads active tradable/ML daily_recommendations rows and deletes stale stock_ids outside the latest screener seed; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "core:read:fca7575690254431",
@@ -1243,8 +1243,8 @@
       "untranslatable_reason": "function_not_whitelisted",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_rationale": "Batch masks ML-filtered screener seed rows in core.daily_recommendations; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "core:write:4bdca88d7ee718af",
@@ -1265,8 +1265,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_rationale": "Batch updates screener-owned core.daily_recommendations rows after verifying seed ownership and deleting stale rows; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "core:read:7418c4e900e3ceb7",
@@ -1309,8 +1309,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_rationale": "Read-then-write rank renumbering across all core.daily_recommendations rows for one date; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "core:read:856384929ebcd793",
@@ -15149,8 +15149,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Per-model learning.predictions INSERT runs inside the same delete-then-insert transaction under retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE, shared with learning_write_outbox.py (PR #946) and retentionExactRows.ts (PR #927)."
     },
     {
       "statement_key": "learning:read:7d0fac7a300d465a",
@@ -15237,8 +15237,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Prunes learning.predictions rows for one prediction_date after reading distinct stock_ids; aligned byte-for-byte with learning_write_outbox.py (PR #946), retentionExactRows.ts (PR #927), and retentionPredictionColdStats.ts (PR #937) via retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "learning:write:6a700d0872d0f88d",
@@ -15259,8 +15259,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Prunes learning.predictions rows for one prediction_date after reading distinct stock_ids; aligned byte-for-byte with learning_write_outbox.py (PR #946), retentionExactRows.ts (PR #927), and retentionPredictionColdStats.ts (PR #937) via retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "learning:write:582c54fc65289592",
@@ -15281,8 +15281,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Delete-then-insert replacement of learning.predictions rows for one prediction_date; aligned byte-for-byte with learning_write_outbox.py (PR #946), retentionExactRows.ts (PR #927), and retentionPredictionColdStats.ts (PR #937) via retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "learning:write:f10b96471d23b434",
@@ -15303,8 +15303,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Delete-then-insert replacement of learning.predictions rows for one prediction_date; aligned byte-for-byte with learning_write_outbox.py (PR #946), retentionExactRows.ts (PR #927), and retentionPredictionColdStats.ts (PR #937) via retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "learning:read:87e4d3a288f5ac1d",
@@ -17393,8 +17393,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_daily_lifecycle:' || $1::text, 0))",
+      "lock_rationale": "Cross-table EXISTS (ops.pipeline_stage_runs authority) and self-table EXISTS guarded upsert on learning.allocator_ev_daily_lifecycle; serialized per business_date via 64-bit advisory lock + FOR SHARE authority guard + FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:56225b3dfc5e06a4",
@@ -18583,8 +18583,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared lock on model_artifact_registry promotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:1f2e3cb5eb71649f",
@@ -18605,8 +18605,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared lock on model_artifact_registry demotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock in ascending artifact_id order."
     },
     {
       "statement_key": "learning:write:23b12980c3c39da4",
@@ -18627,8 +18627,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #905 model_artifact_registry.py/opbNavPublication.ts/opbNavRetirement.ts and PR #930 expected_return_candidate_forward_evaluator.py): atomic expected-return champion commit upserts expected_return_artifact_payloads under learning:model_champion_pointer:<model_name>."
     },
     {
       "statement_key": "learning:write:75ff30f12d333408",
@@ -18649,8 +18649,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "Atomic expected_return_owner_state_v2 upsert paired with model_champion_pointers under learning:model_champion_pointer:<model_name>."
     },
     {
       "statement_key": "learning:write:8542c1a34a748146",
@@ -18671,8 +18671,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared lock retiring open model_champion_history rows: serialized with PR #905 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:86e692da732eceaa",
@@ -18693,8 +18693,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared lock on model_champion_pointers upsert: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name>."
     },
     {
       "statement_key": "learning:write:f3da34118495d96a",
@@ -18715,8 +18715,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared lock appending exact model_champion_history event: serialized with PR #905 via learning:model_champion_pointer:<model_name>."
     },
     {
       "statement_key": "learning:read:051496c2f349c81e",
@@ -19372,8 +19372,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 strategyLearning.ts and PR #934 retentionColdRestamp.ts): NOT EXISTS monotonic floor raise on learning_retention_releases_v1 serialized via 64-bit learning:decision_log_released_floor advisory lock + FOR SHARE guard."
     },
     {
       "statement_key": "learning:read:d4e7718ec0586f47",
@@ -19596,8 +19596,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared per-date lock (aligned byte-for-byte with PR #930 strategyLearning.ts and PR #937 strategyNeutralRelabel.ts): content-checked UPDATE on strategy_decision_log serialized via 64-bit learning:strategy_decision_grid_repair:<date> advisory lock + standalone FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:e3495545caf450bf",
@@ -19618,8 +19618,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_rationale": "Paired with strategy_decision_log pointer compaction under the same per-date learning:strategy_decision_grid_repair:<date> advisory lock (shared with strategyLearning.ts)."
     },
     {
       "statement_key": "learning:write:14c512c29e1eb537",
@@ -23667,8 +23667,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+      "lock_rationale": "Atomic calibration batch deletes prior run artifacts before superseding/upserting approved scopes; serialized via 64-bit learning:s12_tw_calibration advisory lock + standalone FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:write:1db8e0676b14e98d",
@@ -23689,8 +23689,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+      "lock_rationale": "Records calibration run summary inside atomic supersession batch under 64-bit learning:s12_tw_calibration advisory lock."
     },
     {
       "statement_key": "learning:write:7084c5bc88715c2b",
@@ -23711,8 +23711,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+      "lock_rationale": "Upserts calibration artifact inside atomic supersession batch under 64-bit learning:s12_tw_calibration advisory lock."
     },
     {
       "statement_key": "learning:write:b934ddc6cf0e3151",
@@ -23733,8 +23733,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+      "lock_rationale": "Supersedes active approved calibration artifacts per scope atomically under 64-bit learning:s12_tw_calibration advisory lock + standalone FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:751eebca585189d7",
@@ -28113,8 +28113,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #937 selectionReferenceEvidence.ts): NULL-guarded route repair UPDATE on learning.selection_reference_snapshots_v1 serialized per producer_run_id via 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:e84336849e1ed644",
@@ -29382,8 +29382,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_route_backfill_eligibility', 0))",
+      "lock_rationale": "Canonical upsert into strategy_route_backfill_eligibility_v1 paired with range supersession UPDATE under the same 64-bit learning:strategy_route_backfill_eligibility advisory lock."
     },
     {
       "statement_key": "learning:write:59374cbd579477a2",
@@ -29404,8 +29404,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_route_backfill_eligibility', 0))",
+      "lock_rationale": "Range UPDATE with NOT EXISTS json_each guard marking non-canonical runs unavailable on strategy_route_backfill_eligibility_v1; serialized with canonical upserts via 64-bit learning:strategy_route_backfill_eligibility advisory lock + ascending PK FOR UPDATE row lock."
     },
     {
       "statement_key": "learning:read:9f4d02d1ca8f5855",
@@ -33558,8 +33558,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Reads market.sector_flow + frozen taxonomy manifests/memberships, hashes snapshot, and publishes immutable market.sector_flow_pit_generations_v1 row; serialized with sector_flow_service.py (PR #945) & repair_finlab_taxonomy_owner.py (PR #902) via shared hashtext('market:finlab_taxonomy_owner:repair') + FOR SHARE guards."
     },
     {
       "statement_key": "market:read:b33fa1167a5556f7",
@@ -37865,8 +37865,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:retention_released_floor', 0))",
+      "lock_rationale": "NOT EXISTS monotonic MK-6a floor raise on market_retention_releases_v1 serialized via 64-bit market:retention_released_floor advisory lock + FOR SHARE guard."
     },
     {
       "statement_key": "market:read:09d28cf8aaecb2da",
@@ -38320,7 +38320,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row PK(date) upsert on market.market_regime_factor_packets (exclusive writer)."
     },
     {
       "statement_key": "market:read:a98c1d354dfc7726",
@@ -38363,8 +38363,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:market_regime_state:' || $1::text, 0))",
+      "lock_rationale": "Paired append of market.market_regime_state_history_v1 (first observation) + market.market_regime_state_revisions_v1 (append-only revision) + readback verification; serialized per run_date advisory lock."
     },
     {
       "statement_key": "market:write:4b113140b6fea57f",
@@ -38385,8 +38385,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:market_regime_state:' || $1::text, 0))",
+      "lock_rationale": "Paired append of market.market_regime_state_history_v1 (first observation) + market.market_regime_state_revisions_v1 (append-only revision) + readback verification; serialized per run_date advisory lock."
     },
     {
       "statement_key": "market:read:2d4a9d249a21ad2f",
@@ -39075,7 +39075,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row PK(date) upsert on market.screener_momentum_snapshots."
     },
     {
       "statement_key": "market:read:765c1d6eb8f0cfa8",
@@ -39119,7 +39119,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row ON CONFLICT DO NOTHING insert on market.news."
     },
     {
       "statement_key": "market:read:2acba90784907575",
@@ -39937,7 +39937,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row PK(trade_date, symbol, minute_start) ON CONFLICT DO NOTHING append on market.intraday_minute_bars."
     },
     {
       "statement_key": "market:read:600ffa1b985e9414",
@@ -40905,8 +40905,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_rationale": "Multi-statement read-existing-attention/open-halts -> close/untracked/closure UPDATEs -> upsert reconciliation per source on market.canonical_trading_restrictions; serialized per source advisory lock + ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE."
     },
     {
       "statement_key": "market:write:4eed731e0c78d330",
@@ -40927,8 +40927,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_rationale": "Multi-statement read-existing-attention/open-halts -> close/untracked/closure UPDATEs -> upsert reconciliation per source on market.canonical_trading_restrictions; serialized per source advisory lock + ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE."
     },
     {
       "statement_key": "market:write:93f8cf86f3d33736",
@@ -40949,8 +40949,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_rationale": "Multi-statement read-existing-attention/open-halts -> close/untracked/closure UPDATEs -> upsert reconciliation per source on market.canonical_trading_restrictions; serialized per source advisory lock + ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE."
     },
     {
       "statement_key": "market:write:cb6f9d2ee3b449fd",
@@ -40971,8 +40971,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_rationale": "Multi-statement read-existing-attention/open-halts -> close/untracked/closure UPDATEs -> upsert reconciliation per source on market.canonical_trading_restrictions; serialized per source advisory lock + ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE."
     },
     {
       "statement_key": "market:write:e24fe5aec3dd4713",
@@ -40993,8 +40993,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_rationale": "Multi-statement read-existing-attention/open-halts -> close/untracked/closure UPDATEs -> upsert reconciliation per source on market.canonical_trading_restrictions; serialized per source advisory lock + ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE."
     },
     {
       "statement_key": "market:read:f1ecc2d3d0a13625",
@@ -41104,7 +41104,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row UNIQUE(stock_id, date) upsert on market.stock_prices (raw exchange quotes only; never overwrites adj_close)."
     },
     {
       "statement_key": "market:write:6ae0f871ee2203b3",
@@ -41126,7 +41126,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row PK(stock_id, date, source) upsert on market.canonical_chip_daily for disjoint source 'twse.tpex.official_margin_fallback'."
     },
     {
       "statement_key": "market:write:8cb319d5fc9ae870",
@@ -41148,7 +41148,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row PK/UNIQUE(symbol, date) upsert on market.chip_data."
     },
     {
       "statement_key": "market:write:c675efadef862609",
@@ -41170,7 +41170,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row UNIQUE(stock_id, date) upsert on market.margin_data."
     },
     {
       "statement_key": "market:read:9bbd3961f7af0228",
@@ -41858,7 +41858,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Idempotent single-row UNIQUE(date) upsert on market.us_market_signals."
     },
     {
       "statement_key": "market:read:3b99b6b3d74b72f8",
@@ -43987,7 +43987,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') snapshot hydration write; zero Cloud SQL/D1 writes."
     },
     {
       "statement_key": "multi_domain:read:c8a8d3a603f9827d",
@@ -47974,7 +47974,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Append-only telemetry INSERT into ops.system_logs; independent single row with no cross-row precondition."
     },
     {
       "statement_key": "ops:read:caa233fe1f4d04a1",
@@ -48018,8 +48018,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row delete-then-insert replacement of ops.screener_funnel_items for (run_id, date, stage); serialized per (run_id, stage) advisory lock + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "ops:write:73879687b6c971c1",
@@ -48040,8 +48040,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row audit INSERT inside the same delete-then-insert replacement of ops.screener_funnel_items per (run_id, date, stage) under ops:screener_funnel_items:<run_id>:<stage> + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "ops:write:89dc74b2f9e868a3",
@@ -48062,8 +48062,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row delete-then-insert replacement of ops.screener_funnel_items for (run_id, date, stage); serialized per (run_id, stage) advisory lock + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "ops:write:fb7aebb69ee6faea",
@@ -48084,8 +48084,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "lock_rationale": "Multi-row audit INSERT inside the same delete-then-insert replacement of ops.screener_funnel_items per (run_id, date, stage) under ops:screener_funnel_items:<run_id>:<stage> + ORDER BY id ASC FOR UPDATE."
     },
     {
       "statement_key": "ops:read:9573fcad30794817",
@@ -63943,7 +63943,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
     },
     {
       "statement_key": "paper:read:07d031fbe8ffa2a5",
@@ -64492,8 +64492,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('paper:premarket_serving_predictions', 0))",
+      "lock_rationale": "Coordinated read-stale-delete-upsert-expire-readback replacement and cutoff prune on paper.premarket_serving_predictions_v1; serialized via paper:premarket_serving_predictions advisory lock + ORDER BY prediction_date ASC, stock_id ASC FOR UPDATE."
     },
     {
       "statement_key": "paper:read:32d5c94223c36586",
@@ -64558,8 +64558,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('paper:premarket_serving_predictions', 0))",
+      "lock_rationale": "Coordinated read-stale-delete-upsert-expire-readback replacement and cutoff prune on paper.premarket_serving_predictions_v1; serialized via paper:premarket_serving_predictions advisory lock + ORDER BY prediction_date ASC, stock_id ASC FOR UPDATE."
     },
     {
       "statement_key": "paper:write:b5501ae57422b841",
@@ -64580,8 +64580,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('paper:premarket_serving_predictions', 0))",
+      "lock_rationale": "Coordinated read-stale-delete-upsert-expire-readback replacement and cutoff prune on paper.premarket_serving_predictions_v1; serialized via paper:premarket_serving_predictions advisory lock + ORDER BY prediction_date ASC, stock_id ASC FOR UPDATE."
     },
     {
       "statement_key": "paper:write:e50652982c06f079",
@@ -64602,8 +64602,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('paper:premarket_serving_predictions', 0))",
+      "lock_rationale": "Coordinated read-stale-delete-upsert-expire-readback replacement and cutoff prune on paper.premarket_serving_predictions_v1; serialized via paper:premarket_serving_predictions advisory lock + ORDER BY prediction_date ASC, stock_id ASC FOR UPDATE."
     },
     {
       "statement_key": "paper:read:fb6c2873a96d5acd",
@@ -69082,7 +69082,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Append-only telemetry INSERT into paper.exit_shadow_log; independent single row with no cross-row precondition."
     },
     {
       "statement_key": "paper:read:a41d29c01d13cf62",
@@ -69125,8 +69125,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Reads the latest sell order id from paper.paper_orders, then inserts paper.paper_settlements; serialized with every other Paper account writer (PR #903, #927, #953) via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, abort when 0 rows)."
     },
     {
       "statement_key": "paper:read:2d49791a46904052",
@@ -74438,18 +74438,20 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "system_meta:read:942c79810464bfc9",
+      "statement_key": "system_meta:read:aaafc434cbc98ce6",
       "file": "ml-controller/services/native_paper_bootstrap.py",
       "function": "capture_native_bootstrap.collect",
       "runtime": "controller",
       "domain": "system_meta",
       "domains": [],
       "direction": "read",
-      "verb": "PRAGMA",
-      "tables": [],
-      "dynamic": true,
+      "verb": "SELECT",
+      "tables": [
+        "pragma_table_info"
+      ],
+      "dynamic": false,
       "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
+      "untranslatable_reason": "sqlite_system_meta",
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,

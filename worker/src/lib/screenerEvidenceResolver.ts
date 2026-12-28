@@ -522,3 +522,13 @@ export async function restoreArchivedFunnelEvidence<T extends ArchivedFunnelEvid
   }, options)
   return archives ? restored : rows
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+
+export const SCREENER_EVIDENCE_DATASET_SNAPSHOT_MANIFEST_PG_SQL = `
+SELECT snapshot_id, kind, schema_version, status, primary_store, r2_key,
+       checksum, row_count, metadata_json
+  FROM learning.dataset_snapshots
+ WHERE snapshot_id = $1
+ LIMIT 1
+`.trim()

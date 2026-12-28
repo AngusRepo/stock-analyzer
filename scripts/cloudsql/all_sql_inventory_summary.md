@@ -27,8 +27,8 @@
 
 | Reason | Count |
 |---|---:|
-| `dynamic_sql_template` | 733 |
-| `sqlite_system_meta` | 65 |
+| `dynamic_sql_template` | 732 |
+| `sqlite_system_meta` | 66 |
 | `table_valued_function_manual_rewrite:json_each` | 31 |
 | `function_not_whitelisted` | 23 |
 | `multi_domain_shared_sql` | 17 |

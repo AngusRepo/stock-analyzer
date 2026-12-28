@@ -310,3 +310,33 @@ def verify_opb_comparison(plan, parent):
             or contract.get('controller_effective') != 'OnlinePortfolioBandit'
             or contract.get('opb_production_control_allowed') is not False):
         raise ValueError('paired_nav_opb_comparison_identity_mismatch')
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+
+_OPB_CANDIDATE_REGISTRY_PG_COLUMNS = (
+    "artifact_id, model_name, version, candidate_type, state, artifact_path, "
+    "metadata_path, training_run_id, training_manifest_path, trained_from_snapshot, "
+    "evaluation_baseline_version, final_compared_to, feature_policy_version, "
+    "checksum, source_run_date, is_monthly, offline_gate_status, "
+    "offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, "
+    "live_gate_status, live_evidence_json, promotion_decision, approval_state, "
+    "created_at, updated_at"
+)
+
+SELECT_OPB_CANDIDATES_PAGE_PG_SQL = f"""
+SELECT {_OPB_CANDIDATE_REGISTRY_PG_COLUMNS}
+  FROM learning.model_artifact_registry
+ WHERE model_name = 'opb_arm_prior'
+   AND state NOT IN ('archived', 'rejected')
+   AND artifact_id > $1
+ ORDER BY artifact_id ASC
+ LIMIT 50
+""".strip()
+
+SELECT_OPB_CANDIDATES_COUNT_PG_SQL = """
+SELECT COUNT(*) AS n
+  FROM learning.model_artifact_registry
+ WHERE model_name = 'opb_arm_prior'
+   AND state NOT IN ('archived', 'rejected')
+""".strip()

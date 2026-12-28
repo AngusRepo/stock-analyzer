@@ -885,14 +885,9 @@ def _resolve_lock_for_pair(
 # One sampled text is not coverage: at run time these statements are built with other dates / table names, and every
 # other text ends in `pg_sql_missing`. They stay out of the registry (and block the cutover gate) until the caller
 # binds the value as a parameter or every run-time variant has its own catalog entry.
-RUNTIME_SAMPLED_STATEMENTS: dict[str, str] = {
-    "learning:read:a717de750dfb1630:explicit_dates": "optuna.py writes start/end dates into the SQL text",
-    "learning:read:5ecf216e445c217d": "oof_storage_archive.py runs it for 3 tables, only l4_oof_predictions is registered",
-    "learning:read:1860cf2f13550348": "oof_storage_archive.py runs it for 3 tables, only l4_oof_predictions is registered",
-    "paper.native_bootstrap.integer_page_initial": "native_paper_bootstrap.py reads every paper table of the live schema",
-    "paper.native_bootstrap.integer_page_cursor": "native_paper_bootstrap.py reads every paper table of the live schema",
-    "paper.native_bootstrap.offset_page": "native_paper_bootstrap.py reads every paper table of the live schema",
-}
+# Card #1008 closed all 6 previously tracked runtime-sampled statements (optuna.py date bind params,
+# oof_storage_archive.py all 3 tables, native_paper_bootstrap.py all 38 paper/core tables).
+RUNTIME_SAMPLED_STATEMENTS: dict[str, str] = {}
 
 # Reviewed pairs whose PG text spells a D1 constant differently: {statement_id: {token: why}}.
 PG_LITERAL_EXEMPT: dict[str, dict[str, str]] = {

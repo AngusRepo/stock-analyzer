@@ -1,0 +1,1642 @@
+{
+  "schema_version": "card-1008-dynamic-in-audit-v1",
+  "spec_ref": "output/cloudsql-wiring-20261227/SPEC.md §3.1 #4",
+  "merged_tree_catalogs": [
+    "p0_pilot_sql_catalog.py",
+    "p1_learning_b6_sql_catalog.py",
+    "p1_learning_ng2_sql_catalog.py",
+    "p2_market_core_closure_a_sql_catalog.py",
+    "p2_market_core_ng_sql_catalog.py"
+  ],
+  "summary": {
+    "total_templates_audited": 67,
+    "four_batch_templates_audited": 61,
+    "p0_pilot_templates_audited": 6,
+    "guarded_count": 67,
+    "unguarded_count": 0,
+    "defense_in_depth_hardened": [
+      "worker/src/lib/tradingRestrictions.ts:1287 (buildConsecutiveAttentionBySymbolsSql now throws RangeError if symbolCount < 1)"
+    ]
+  },
+  "templates": [
+    {
+      "index": 1,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "0edb6ee8",
+      "statement_ids": [
+        "core.r33_serving_inputs.holding_stocks_2"
+      ],
+      "source_files": [
+        "ml-controller/services/r33_serving_inputs.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/r33_serving_inputs.py",
+      "caller_line": 30,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for offset in range(0, len(missing), 80): chunk = missing[offset:offset + 80]",
+      "empty_list_behavior": "0 iterations when missing==[]; skips SQL",
+      "caller_anchor": "for offset in range(0, len(missing), 80):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 2,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "130a04c6",
+      "statement_ids": [
+        "core:read:0e20e1e1622dfc59"
+      ],
+      "source_files": [
+        "ml-controller/services/verify_service.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/verify_service.py",
+      "caller_line": 52,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for index in range(0, len(unique_ids), chunk_size): chunk = unique_ids[index:index + chunk_size]",
+      "empty_list_behavior": "0 iterations when stock_ids==[]; returns {}",
+      "caller_anchor": "for index in range(0, len(unique_ids), chunk_size):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 3,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "2968f59a",
+      "statement_ids": [
+        "multi_domain.paper_market_data.batch_latest_prices_2"
+      ],
+      "source_files": [
+        "worker/src/lib/paperMarketData.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/paperMarketData.ts",
+      "caller_line": 130,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (symbols.length === 0) return new Map()",
+      "empty_list_behavior": "returns empty Map without querying",
+      "caller_anchor": "if (symbols.length === 0) return new Map()",
+      "caller_anchor_count": 2
+    },
+    {
+      "index": 4,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "3e0140fb",
+      "statement_ids": [
+        "core.stock_bridge.by_symbols_2"
+      ],
+      "source_files": [
+        "worker/src/lib/stockIdentityMarketBridge.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/stockIdentityMarketBridge.ts",
+      "caller_line": 32,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let offset = 0; offset < normalized.length; offset += D1_BIND_CHUNK_SIZE)",
+      "empty_list_behavior": "0 iterations when symbols==[]; returns empty Map",
+      "caller_anchor": "for (let offset = 0; offset < normalized.length; offset += D1_BIND_CHUNK_SIZE) {",
+      "caller_anchor_count": 2
+    },
+    {
+      "index": 5,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "3fabf399",
+      "statement_ids": [
+        "multi_domain.paper_market_data.batch_atr_2"
+      ],
+      "source_files": [
+        "worker/src/lib/paperMarketData.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/paperMarketData.ts",
+      "caller_line": 158,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (symbols.length === 0) return new Map()",
+      "empty_list_behavior": "returns empty Map without querying",
+      "caller_anchor": "if (symbols.length === 0) return new Map()",
+      "caller_anchor_count": 2
+    },
+    {
+      "index": 6,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "4bb37c11",
+      "statement_ids": [
+        "halted.market_close_sample_core"
+      ],
+      "source_files": [
+        "worker/src/lib/haltedHoldings.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/haltedHoldings.ts",
+      "caller_line": 405,
+      "status": "guarded",
+      "guard_kind": "fixed_arity_literal",
+      "guard_proof": "const [m1, m2] = venueMarketsForOfficialHaltSource(expectedSource) ... IN (?, ?)",
+      "empty_list_behavior": "fixed 2-tuple [m1, m2]; never empty",
+      "caller_anchor": "`SELECT id FROM stocks WHERE UPPER(COALESCE(listing_market, market, '')) IN (?, ?) ORDER BY id ASC LIMIT ${MARKET_CLOSE_SAMPLE_LIMIT}`,",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 7,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "5d5dc9f1",
+      "statement_ids": [
+        "halted.market_close_sample_core_legacy"
+      ],
+      "source_files": [
+        "worker/src/lib/haltedHoldings.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/haltedHoldings.ts",
+      "caller_line": 406,
+      "status": "guarded",
+      "guard_kind": "fixed_arity_literal",
+      "guard_proof": "const [m1, m2] = venueMarketsForOfficialHaltSource(expectedSource) ... IN (?, ?)",
+      "empty_list_behavior": "fixed 2-tuple [m1, m2]; never empty",
+      "caller_anchor": "`SELECT id FROM stocks WHERE UPPER(COALESCE(market, '')) IN (?, ?) ORDER BY id ASC LIMIT ${MARKET_CLOSE_SAMPLE_LIMIT}`,",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 8,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "69ebb393",
+      "statement_ids": [
+        "core.reco.existing_seed_stock_ids_2"
+      ],
+      "source_files": [
+        "ml-controller/services/recommendation_service.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/recommendation_service.py",
+      "caller_line": 5853,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for i in range(0, len(stock_ids), chunk_size): chunk = stock_ids[i:i + chunk_size]",
+      "empty_list_behavior": "0 iterations when stock_ids==[]; returns set()",
+      "caller_anchor": "for i in range(0, len(stock_ids), chunk_size):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 9,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "6f7edc9e",
+      "statement_ids": [
+        "core.dq.screener_seed_stats"
+      ],
+      "source_files": [
+        "worker/src/lib/dataQualityMonitor.ts"
+      ],
+      "slot_kinds": [
+        "in",
+        "in"
+      ],
+      "caller_file": "worker/src/lib/dataQualityMonitor.ts",
+      "caller_line": 1569,
+      "status": "guarded",
+      "guard_kind": "fixed_arity_literal",
+      "guard_proof": "sector IN (?, ?) ... industry IN (?, ?) bound to UNCLASSIFIED_LABEL, UNCLASSIFIED_EN_LABEL",
+      "empty_list_behavior": "fixed arity 2 constant labels; never empty",
+      "caller_anchor": "SUM(CASE WHEN sector IS NULL OR TRIM(sector) = '' OR sector IN (?, ?) OR industry IS NULL OR TRIM(industry) = '' OR industry IN (?, ?) THEN 1 ELSE 0 END) AS unclassified,",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 10,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "76fb2f1c",
+      "statement_ids": [
+        "core.screener_seed_shadow.daily_recs_2"
+      ],
+      "source_files": [
+        "ml-controller/services/screener_seed_domain_shadow.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/screener_seed_domain_shadow.py",
+      "caller_line": 119,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunks(symbols):  # _chunks uses range(0, len(values), size)",
+      "empty_list_behavior": "0 iterations when symbols==[]; returns ([], [])",
+      "caller_anchor": "for chunk in _chunks(symbols):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 11,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "8b4a08e0",
+      "statement_ids": [
+        "halted.market_close_sample_core_universe"
+      ],
+      "source_files": [
+        "worker/src/lib/haltedHoldings.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/haltedHoldings.ts",
+      "caller_line": 404,
+      "status": "guarded",
+      "guard_kind": "fixed_arity_literal",
+      "guard_proof": "const [m1, m2] = venueMarketsForOfficialHaltSource(expectedSource) ... IN (?, ?)",
+      "empty_list_behavior": "fixed 2-tuple [m1, m2]; never empty",
+      "caller_anchor": "`SELECT id FROM stocks WHERE in_current_universe = 1 AND UPPER(COALESCE(listing_market, market, '')) IN (?, ?) ORDER BY id ASC LIMIT ${MARKET_CLOSE_SAMPLE_LIMIT}`,",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 12,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "94414089",
+      "statement_ids": [
+        "core.stock_bridge.by_ids_2"
+      ],
+      "source_files": [
+        "worker/src/lib/stockIdentityMarketBridge.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/stockIdentityMarketBridge.ts",
+      "caller_line": 55,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let offset = 0; offset < normalized.length; offset += D1_BIND_CHUNK_SIZE)",
+      "empty_list_behavior": "0 iterations when ids==[]; returns empty Map",
+      "caller_anchor": "for (let offset = 0; offset < normalized.length; offset += D1_BIND_CHUNK_SIZE) {",
+      "caller_anchor_count": 2
+    },
+    {
+      "index": 13,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "abb3021d",
+      "statement_ids": [
+        "multi_domain.position_risk.load_prices_2"
+      ],
+      "source_files": [
+        "worker/src/lib/positionRiskDistribution.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/positionRiskDistribution.ts",
+      "caller_line": 360,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (!unique.length) return []",
+      "empty_list_behavior": "returns [] without querying",
+      "caller_anchor": "if (!unique.length) return []",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 14,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "d39f78f4",
+      "statement_ids": [
+        "core.screener_seed_shadow.stocks_2"
+      ],
+      "source_files": [
+        "ml-controller/services/screener_seed_domain_shadow.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/screener_seed_domain_shadow.py",
+      "caller_line": 119,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunks(symbols):  # _chunks uses range(0, len(values), size)",
+      "empty_list_behavior": "0 iterations when symbols==[]; returns ([], [])",
+      "caller_anchor": "for chunk in _chunks(symbols):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 15,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "write",
+      "d1_sha8": "ec34d097",
+      "statement_ids": [
+        "core.reco.delete_stale_recs_2"
+      ],
+      "source_files": [
+        "ml-controller/services/recommendation_service.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/recommendation_service.py",
+      "caller_line": 5946,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunked(stale_ids):  # _chunked uses range(0, len(unique_values), size)",
+      "empty_list_behavior": "0 iterations when stale_ids==[]; returns 0",
+      "caller_anchor": "for chunk in _chunked(stale_ids):",
+      "caller_anchor_count": 3
+    },
+    {
+      "index": 16,
+      "scope": "4batch_combined_61",
+      "domain": "core",
+      "direction": "read",
+      "d1_sha8": "edf432ca",
+      "statement_ids": [
+        "core.ohlcv_trade_plan.stocks_2",
+        "core.paper_domain_data.identities_2"
+      ],
+      "source_files": [
+        "worker/src/lib/ohlcvTradePlanLevels.ts",
+        "worker/src/lib/paperMarketDomainData.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/ohlcvTradePlanLevels.ts",
+      "caller_line": 407,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (cleanSymbols.length === 0) return new Map() (and paperMarketDomainData.ts:11 if (!normalized.length) return new Map())",
+      "empty_list_behavior": "both callers return empty Map without querying",
+      "caller_anchor": "if (cleanSymbols.length === 0) return new Map()",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 17,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "write",
+      "d1_sha8": "06f51f5f",
+      "statement_ids": [
+        "learning.reco.prune_predictions_by_ids_2"
+      ],
+      "source_files": [
+        "ml-controller/services/recommendation_service.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/recommendation_service.py",
+      "caller_line": 191,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunked(stale_ids):",
+      "empty_list_behavior": "0 iterations when stale_ids==[]; returns 0",
+      "caller_anchor": "for chunk in _chunked(stale_ids):",
+      "caller_anchor_count": 3
+    },
+    {
+      "index": 18,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "1aea4ca8",
+      "statement_ids": [
+        "learning:read:14a161ee5c856cd4",
+        "learning:read:95ad94add5959d7e"
+      ],
+      "source_files": [
+        "ml-controller/services/paired_nav_l3_dispatch.py",
+        "ml-controller/services/active8_nav_adoption.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/paired_nav_l3_dispatch.py",
+      "caller_line": 118,
+      "status": "guarded",
+      "guard_kind": "validator_enforced_nonempty",
+      "guard_proof": "order = model_order(base, complete=True) (and active8_nav_adoption.py:113 _validate_payload_identity -> validate_ensemble/validate_active8_ensemble_candidate)",
+      "empty_list_behavior": "raises ValueError/RuntimeError before SQL if observation_artifacts empty",
+      "caller_anchor": "order = model_order(base, complete=True)",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 19,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "1c8ff7f8",
+      "statement_ids": [
+        "learning:read:75167f6efe265acb"
+      ],
+      "source_files": [
+        "worker/src/lib/postVerifyLabelEvidence.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/postVerifyLabelEvidence.ts",
+      "caller_line": 315,
+      "status": "guarded",
+      "guard_kind": "compile_time_nonempty_const",
+      "guard_proof": "const versions = SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS (const 2-element tuple)",
+      "empty_list_behavior": "compile-time non-empty const array (len=2)",
+      "caller_anchor": "const versions=SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 20,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "265c9cbc",
+      "statement_ids": [
+        "learning:read:8d2ed3a07b5917b9"
+      ],
+      "source_files": [
+        "worker/src/lib/postVerifyLabelEvidence.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/postVerifyLabelEvidence.ts",
+      "caller_line": 315,
+      "status": "guarded",
+      "guard_kind": "compile_time_nonempty_const",
+      "guard_proof": "const versions = SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS (const 2-element tuple)",
+      "empty_list_behavior": "compile-time non-empty const array (len=2)",
+      "caller_anchor": "const versions=SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 21,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "3fe47a83",
+      "statement_ids": [
+        "learning:read:1c91ffe9b50cf7e2"
+      ],
+      "source_files": [
+        "worker/src/lib/strategyRouteBackfillEligibility.ts"
+      ],
+      "slot_kinds": [
+        "in",
+        "in"
+      ],
+      "caller_file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
+      "caller_line": 214,
+      "status": "guarded",
+      "guard_kind": "compile_time_nonempty_const",
+      "guard_proof": "if (Object.keys(canonicalRunIds).length === 0) return []; buildStrategyFormalMatureCompatibilitySql uses const SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY (len 3 and 2)",
+      "empty_list_behavior": "early return on empty heads + compile-time non-empty labelerVersions consts",
+      "caller_anchor": "if (Object.keys(canonicalRunIds).length === 0) return []",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 22,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "452d5fa8",
+      "statement_ids": [
+        "learning:read:344b6c94a3eaf59c"
+      ],
+      "source_files": [
+        "ml-controller/services/active8_nav_adoption.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/active8_nav_adoption.py",
+      "caller_line": 113,
+      "status": "guarded",
+      "guard_kind": "validator_enforced_nonempty",
+      "guard_proof": "_validate_payload_identity(row, payload) enforces non-empty roster/observation_artifacts before query at :123",
+      "empty_list_behavior": "raises ValueError/RuntimeError if observation_artifacts empty",
+      "caller_anchor": "_validate_payload_identity(row, payload)",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 23,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "494b345d",
+      "statement_ids": [
+        "learning:read:8f49ddcae0cfcecd"
+      ],
+      "source_files": [
+        "worker/src/lib/postVerifyLabelEvidence.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/postVerifyLabelEvidence.ts",
+      "caller_line": 315,
+      "status": "guarded",
+      "guard_kind": "compile_time_nonempty_const",
+      "guard_proof": "const versions = SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS (const 2-element tuple)",
+      "empty_list_behavior": "compile-time non-empty const array (len=2)",
+      "caller_anchor": "const versions=SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 24,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "54e8d295",
+      "statement_ids": [
+        "learning:read:ad3e257a67ceb518"
+      ],
+      "source_files": [
+        "worker/src/lib/allocatorEvDailyLifecycle.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/allocatorEvDailyLifecycle.ts",
+      "caller_line": 793,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let index = 0; index < candidates.length; index += LIFECYCLE_LOOKUP_CHUNK)",
+      "empty_list_behavior": "0 iterations when candidates==[]; skips SQL",
+      "caller_anchor": "for (let index = 0; index < candidates.length; index += LIFECYCLE_LOOKUP_CHUNK) {",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 25,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "7e2322de",
+      "statement_ids": [
+        "learning:read:439dbe3cb8b254f4"
+      ],
+      "source_files": [
+        "worker/src/monitoring/modelRoster.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/monitoring/modelRoster.ts",
+      "caller_line": 191,
+      "status": "guarded",
+      "guard_kind": "ternary_length_guard",
+      "guard_proof": "runIds.length ? db.prepare(...WHERE training_run_id IN (...)) : null",
+      "empty_list_behavior": "returns null without querying when runIds==[]",
+      "caller_anchor": "runIds.length",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 26,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "80f1206a",
+      "statement_ids": [
+        "learning:read:9d04c2ba83e13169"
+      ],
+      "source_files": [
+        "worker/src/monitoring/modelRoster.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/monitoring/modelRoster.ts",
+      "caller_line": 16,
+      "status": "guarded",
+      "guard_kind": "compile_time_nonempty_const",
+      "guard_proof": "export const REGISTRY_STATES = ['registered', ..., 'archived'] as const (len=14)",
+      "empty_list_behavior": "compile-time non-empty const array (len=14)",
+      "caller_anchor": "export const REGISTRY_STATES = ['registered', 'registration_failed', 'offline_failed', 'offline_passed_weak', 'offline_passed',",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 27,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "959acfcf",
+      "statement_ids": [
+        "learning:read:8643753449286c38"
+      ],
+      "source_files": [
+        "ml-service/app/serving_resolver.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-service/app/serving_resolver.py",
+      "caller_line": 1217,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if not model_names: return build_pool_from_champion_pointers(...)",
+      "empty_list_behavior": "returns fallback pool without querying when model_names empty",
+      "caller_anchor": "if not model_names:",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 28,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "ada48914",
+      "statement_ids": [
+        "learning.dq.model_ic_evidence_branch",
+        "learning.dq.model_ic_evidence_outer"
+      ],
+      "source_files": [
+        "worker/src/lib/dataQualityMonitor.ts"
+      ],
+      "slot_kinds": [
+        "in",
+        "in"
+      ],
+      "caller_file": "worker/src/lib/dataQualityMonitor.ts",
+      "caller_line": 1515,
+      "status": "guarded",
+      "guard_kind": "validator_enforced_nonempty",
+      "guard_proof": "const expectedModels = await publishedAlphaModelOrder(...) -> LEGACY_ALPHA_MODELS (len=8) or validateAlphaModelOrder (rejects !value.length)",
+      "empty_list_behavior": "always >= 1 model; empty roster throws alpha_roster_order_invalid",
+      "caller_anchor": "const expectedModels = await publishedAlphaModelOrder(databaseForDataDomain(env, 'learning'))",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 29,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "af0fbc86",
+      "statement_ids": [
+        "learning:read:e89121cb3cdfd89a"
+      ],
+      "source_files": [
+        "worker/src/monitoring/modelRoster.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/monitoring/modelRoster.ts",
+      "caller_line": 186,
+      "status": "guarded",
+      "guard_kind": "ternary_length_guard",
+      "guard_proof": "order.models.length ? db.prepare(...WHERE model_name IN (...)) : null",
+      "empty_list_behavior": "returns null without querying when order.models==[]",
+      "caller_anchor": "order.models.length",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 30,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "c43575a2",
+      "statement_ids": [
+        "learning:read:79413bb1f2cc68cd"
+      ],
+      "source_files": [
+        "worker/src/lib/allocatorEvDailyLifecycle.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/allocatorEvDailyLifecycle.ts",
+      "caller_line": 718,
+      "status": "guarded",
+      "guard_kind": "compile_time_nonempty_const",
+      "guard_proof": "const NON_TERMINAL_LIFECYCLE_STATES = [...] (compile-time const array, len=6)",
+      "empty_list_behavior": "compile-time non-empty const array (len=6)",
+      "caller_anchor": "const NON_TERMINAL_LIFECYCLE_STATES: readonly AllocatorEvLifecycleState[] = [",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 31,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "d0cbdf9c",
+      "statement_ids": [
+        "learning.reco.opb_predictions_2"
+      ],
+      "source_files": [
+        "ml-controller/services/recommendation_service.py"
+      ],
+      "slot_kinds": [
+        "values"
+      ],
+      "caller_file": "ml-controller/services/recommendation_service.py",
+      "caller_line": 3198,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunked(prediction_requests, 30):",
+      "empty_list_behavior": "0 iterations when prediction_requests==[]; skips VALUES query",
+      "caller_anchor": "for chunk in _chunked(prediction_requests, 30):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 32,
+      "scope": "4batch_combined_61",
+      "domain": "learning",
+      "direction": "read",
+      "d1_sha8": "e08ef136",
+      "statement_ids": [
+        "learning.reco.opb_horizons_2"
+      ],
+      "source_files": [
+        "ml-controller/services/recommendation_service.py"
+      ],
+      "slot_kinds": [
+        "values"
+      ],
+      "caller_file": "ml-controller/services/recommendation_service.py",
+      "caller_line": 3162,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunked(requested_pairs, 40):",
+      "empty_list_behavior": "0 iterations when requested_pairs==[]; skips VALUES query",
+      "caller_anchor": "for chunk in _chunked(requested_pairs, 40):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 33,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "0a350e82",
+      "statement_ids": [
+        "market:read:977a9cce1e6afedc"
+      ],
+      "source_files": [
+        "ml-controller/services/verify_service.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/verify_service.py",
+      "caller_line": 388,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for index in range(0, len(symbols), chunk_size): chunk = symbols[index:index + chunk_size]",
+      "empty_list_behavior": "0 iterations when symbols==[]; returns {}",
+      "caller_anchor": "for index in range(0, len(symbols), chunk_size):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 34,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "0bc57f60",
+      "statement_ids": [
+        "halted.active_halt_lookup.live_2sym"
+      ],
+      "source_files": [
+        "worker/src/lib/haltedHoldings.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/haltedHoldings.ts",
+      "caller_line": 1211,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let offset = 0; offset < symbolsToQuery.length; offset += HALT_QUERY_CHUNK_SIZE) + buildActiveHaltLookupSql throws RangeError if symbolCount < 1",
+      "empty_list_behavior": "0 iterations when symbolsToQuery==[]; builder throws RangeError for count < 1",
+      "caller_anchor": "for (let offset = 0; offset < symbolsToQuery.length; offset += HALT_QUERY_CHUNK_SIZE) {",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 35,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "1073ca8a",
+      "statement_ids": [
+        "market.l4_risk_history.canonical_payloads_2"
+      ],
+      "source_files": [
+        "ml-controller/services/l4_risk_history.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/l4_risk_history.py",
+      "caller_line": 95,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for offset in range(0, len(symbols), 60): chunk = symbols[offset:offset+60] (plus len(days)<21 guard at :91)",
+      "empty_list_behavior": "0 iterations if symbols==[]; also raises if calendar insufficient",
+      "caller_anchor": "for offset in range(0,len(symbols),60):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 36,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "14dd6ce5",
+      "statement_ids": [
+        "market.paper_domain_data.closing_marks_2"
+      ],
+      "source_files": [
+        "worker/src/lib/paperMarketDomainData.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/paperMarketDomainData.ts",
+      "caller_line": 99,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (!ids.length) return new Map()",
+      "empty_list_behavior": "returns empty Map without querying",
+      "caller_anchor": "if (!ids.length) return new Map()",
+      "caller_anchor_count": 3
+    },
+    {
+      "index": 37,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "234e9d89",
+      "statement_ids": [
+        "rotc_audit.traded_symbols_2sym"
+      ],
+      "source_files": [
+        "worker/src/lib/rotcToListedAudit.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/rotcToListedAudit.ts",
+      "caller_line": 125,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let offset = 0; offset < rotcSymbols.length; offset += SYMBOL_CHUNK_SIZE)",
+      "empty_list_behavior": "0 iterations when rotcSymbols==[]; returns []",
+      "caller_anchor": "for (let offset = 0; offset < rotcSymbols.length; offset += SYMBOL_CHUNK_SIZE) {",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 38,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "2968f59a",
+      "statement_ids": [
+        "multi_domain.paper_market_data.batch_latest_prices_2"
+      ],
+      "source_files": [
+        "worker/src/lib/paperMarketData.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/paperMarketData.ts",
+      "caller_line": 130,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (symbols.length === 0) return new Map()",
+      "empty_list_behavior": "returns empty Map without querying",
+      "caller_anchor": "if (symbols.length === 0) return new Map()",
+      "caller_anchor_count": 2
+    },
+    {
+      "index": 39,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "33f637d1",
+      "statement_ids": [
+        "market.trading_restrictions.consecutive_attention_symbols_otc"
+      ],
+      "source_files": [
+        "worker/src/lib/tradingRestrictions.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/tradingRestrictions.ts",
+      "caller_line": 1364,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let i = 0; i < uniqueSymbols.length; i += 90) + buildConsecutiveAttentionBySymbolsSql RangeError guard added in Card #1008",
+      "empty_list_behavior": "0 iterations when uniqueSymbols==[]; builder also fails closed on symbolCount < 1",
+      "caller_anchor": "for (let i = 0; i < uniqueSymbols.length; i += 90) {",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 40,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "38e406fd",
+      "statement_ids": [
+        "market.regime_state.read_families_window_2"
+      ],
+      "source_files": [
+        "worker/src/lib/marketRegimeState.ts"
+      ],
+      "slot_kinds": [
+        "in",
+        "in"
+      ],
+      "caller_file": "worker/src/lib/marketRegimeState.ts",
+      "caller_line": 213,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (!window.length) return []",
+      "empty_list_behavior": "returns [] without querying",
+      "caller_anchor": "if(!window.length)return []",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 41,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "3a071f25",
+      "statement_ids": [
+        "market.paper_domain_data.latest_prices_2"
+      ],
+      "source_files": [
+        "worker/src/lib/paperMarketDomainData.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/paperMarketDomainData.ts",
+      "caller_line": 37,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (!ids.length) return new Map()",
+      "empty_list_behavior": "returns empty Map without querying",
+      "caller_anchor": "if (!ids.length) return new Map()",
+      "caller_anchor_count": 3
+    },
+    {
+      "index": 42,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "3f6727af",
+      "statement_ids": [
+        "market.trading_restrictions.consecutive_attention_symbols_all"
+      ],
+      "source_files": [
+        "worker/src/lib/tradingRestrictions.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/tradingRestrictions.ts",
+      "caller_line": 1364,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let i = 0; i < uniqueSymbols.length; i += 90) + buildConsecutiveAttentionBySymbolsSql RangeError guard added in Card #1008",
+      "empty_list_behavior": "0 iterations when uniqueSymbols==[]; builder also fails closed on symbolCount < 1",
+      "caller_anchor": "for (let i = 0; i < uniqueSymbols.length; i += 90) {",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 43,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "3fabf399",
+      "statement_ids": [
+        "multi_domain.paper_market_data.batch_atr_2"
+      ],
+      "source_files": [
+        "worker/src/lib/paperMarketData.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/paperMarketData.ts",
+      "caller_line": 158,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (symbols.length === 0) return new Map()",
+      "empty_list_behavior": "returns empty Map without querying",
+      "caller_anchor": "if (symbols.length === 0) return new Map()",
+      "caller_anchor_count": 2
+    },
+    {
+      "index": 44,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "441af612",
+      "statement_ids": [
+        "market.persona_context.concept_buzz_2"
+      ],
+      "source_files": [
+        "ml-controller/services/pipeline_persona_context.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/pipeline_persona_context.py",
+      "caller_line": 131,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if concepts: buzz = query(...concept IN (...))",
+      "empty_list_behavior": "skips query when concepts==[]",
+      "caller_anchor": "if concepts:",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 45,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "549be170",
+      "statement_ids": [
+        "market.ohlcv_trade_plan.prices_2"
+      ],
+      "source_files": [
+        "worker/src/lib/ohlcvTradePlanLevels.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/ohlcvTradePlanLevels.ts",
+      "caller_line": 371,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (ids.length === 0) return new Map()",
+      "empty_list_behavior": "returns empty Map without querying",
+      "caller_anchor": "if (ids.length === 0) return new Map()",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 46,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "62b9ecab",
+      "statement_ids": [
+        "market:read:fd15b247cc8722bf"
+      ],
+      "source_files": [
+        "ml-controller/routers/optuna.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/routers/optuna.py",
+      "caller_line": 282,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if not stock_ids: return grouped (and _chunks yields 0 chunks on empty)",
+      "empty_list_behavior": "returns {} without querying",
+      "caller_anchor": "if not stock_ids:",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 47,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "7074b2f7",
+      "statement_ids": [
+        "market.reco.canonical_fundamental_features_2"
+      ],
+      "source_files": [
+        "ml-controller/services/recommendation_service.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/recommendation_service.py",
+      "caller_line": 842,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if symbols: ... for chunk in _chunked(symbols):",
+      "empty_list_behavior": "skips query when symbols==[]",
+      "caller_anchor": "if symbols:",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 48,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "7393a7c0",
+      "statement_ids": [
+        "market.persona_context.taxonomy_tags_2"
+      ],
+      "source_files": [
+        "ml-controller/services/pipeline_persona_context.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/pipeline_persona_context.py",
+      "caller_line": 113,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for start in range(0, len(missing), 75): symbols = missing[start:start + 75]",
+      "empty_list_behavior": "0 iterations when missing==[]; skips SQL",
+      "caller_anchor": "for start in range(0, len(missing), 75):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 49,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "92fd8d2d",
+      "statement_ids": [
+        "halted.market_close_count_3ids"
+      ],
+      "source_files": [
+        "worker/src/lib/haltedHoldings.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/haltedHoldings.ts",
+      "caller_line": 428,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (eligibleSampleIds.length === 0) { memo.set(expectedSource, false); return false }",
+      "empty_list_behavior": "returns false without querying",
+      "caller_anchor": "if (eligibleSampleIds.length === 0) {",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 50,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "9935a983",
+      "statement_ids": [
+        "market.trading_restrictions.consecutive_attention_symbols_listed"
+      ],
+      "source_files": [
+        "worker/src/lib/tradingRestrictions.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/tradingRestrictions.ts",
+      "caller_line": 1364,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let i = 0; i < uniqueSymbols.length; i += 90) + buildConsecutiveAttentionBySymbolsSql RangeError guard added in Card #1008",
+      "empty_list_behavior": "0 iterations when uniqueSymbols==[]; builder also fails closed on symbolCount < 1",
+      "caller_anchor": "for (let i = 0; i < uniqueSymbols.length; i += 90) {",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 51,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "9e3e577e",
+      "statement_ids": [
+        "market:read:fd15b247cc8722bf:nolimit"
+      ],
+      "source_files": [
+        "ml-controller/routers/optuna.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/routers/optuna.py",
+      "caller_line": 282,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if not stock_ids: return grouped (and _chunks yields 0 chunks on empty)",
+      "empty_list_behavior": "returns {} without querying",
+      "caller_anchor": "if not stock_ids:",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 52,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "abb3021d",
+      "statement_ids": [
+        "multi_domain.position_risk.load_prices_2"
+      ],
+      "source_files": [
+        "worker/src/lib/positionRiskDistribution.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/positionRiskDistribution.ts",
+      "caller_line": 360,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (!unique.length) return []",
+      "empty_list_behavior": "returns [] without querying",
+      "caller_anchor": "if (!unique.length) return []",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 53,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "c195d66f",
+      "statement_ids": [
+        "market.trading_restrictions.traded_universe_symbols_2"
+      ],
+      "source_files": [
+        "worker/src/lib/tradingRestrictions.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/tradingRestrictions.ts",
+      "caller_line": 714,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let i = 0; i < wanted.length; i += 90)",
+      "empty_list_behavior": "0 iterations when wanted==[]; returns empty Set",
+      "caller_anchor": "for (let i = 0; i < wanted.length; i += 90) {",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 54,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "ce2fd9bb",
+      "statement_ids": [
+        "market.paper_domain_data.atr_2"
+      ],
+      "source_files": [
+        "worker/src/lib/paperMarketDomainData.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/paperMarketDomainData.ts",
+      "caller_line": 69,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (!ids.length) return new Map()",
+      "empty_list_behavior": "returns empty Map without querying",
+      "caller_anchor": "if (!ids.length) return new Map()",
+      "caller_anchor_count": 3
+    },
+    {
+      "index": 55,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "d042c18a",
+      "statement_ids": [
+        "market.reco.canonical_revenue_monthly_2"
+      ],
+      "source_files": [
+        "ml-controller/services/recommendation_service.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/recommendation_service.py",
+      "caller_line": 842,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if symbols: ... for chunk in _chunked(symbols):",
+      "empty_list_behavior": "skips query when symbols==[]",
+      "caller_anchor": "if symbols:",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 56,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "df36ff02",
+      "statement_ids": [
+        "halted.active_halt_lookup.hist_2sym"
+      ],
+      "source_files": [
+        "worker/src/lib/haltedHoldings.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/haltedHoldings.ts",
+      "caller_line": 1211,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for (let offset = 0; offset < symbolsToQuery.length; offset += HALT_QUERY_CHUNK_SIZE) + buildActiveHaltLookupSql throws RangeError if symbolCount < 1",
+      "empty_list_behavior": "0 iterations when symbolsToQuery==[]; builder throws RangeError for count < 1",
+      "caller_anchor": "for (let offset = 0; offset < symbolsToQuery.length; offset += HALT_QUERY_CHUNK_SIZE) {",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 57,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "ee38e52d",
+      "statement_ids": [
+        "news_sentiment.group_scoped_2"
+      ],
+      "source_files": [
+        "ml-controller/services/news_sentiment_buckets.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/payload_builder.py",
+      "caller_line": 535,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if not stock_ids: return {} (plus for chunk in _d1_bind_chunks(stock_ids):)",
+      "empty_list_behavior": "returns {} without querying when stock_ids empty",
+      "caller_anchor": "if not stock_ids:",
+      "caller_anchor_count": 5
+    },
+    {
+      "index": 58,
+      "scope": "4batch_combined_61",
+      "domain": "market",
+      "direction": "read",
+      "d1_sha8": "f3c70e78",
+      "statement_ids": [
+        "market.forward_net_return.load_prices_2"
+      ],
+      "source_files": [
+        "ml-controller/services/forward_net_return.py"
+      ],
+      "slot_kinds": [
+        "in",
+        "in"
+      ],
+      "caller_file": "ml-controller/services/forward_net_return.py",
+      "caller_line": 38,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for offset in range(0, len(symbols), 60): chunk = symbols[offset:offset + 60] (and fixed 2-date IN (?,?))",
+      "empty_list_behavior": "0 iterations when symbols==[]; returns {}",
+      "caller_anchor": "for offset in range(0, len(symbols), 60):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 59,
+      "scope": "4batch_combined_61",
+      "domain": "ops",
+      "direction": "read",
+      "d1_sha8": "0dda0591",
+      "statement_ids": [
+        "ops:read:163515a6bd6572a5"
+      ],
+      "source_files": [
+        "worker/src/lib/allocatorEvDailyLifecycle.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/allocatorEvDailyLifecycle.ts",
+      "caller_line": 733,
+      "status": "guarded",
+      "guard_kind": "compile_time_nonempty_const",
+      "guard_proof": "const POST_PIPELINE_INCOMPLETE_STATUSES = ['queued', 'running', 'waiting', 'error'] as const (len=4)",
+      "empty_list_behavior": "compile-time non-empty const array (len=4)",
+      "caller_anchor": "const POST_PIPELINE_INCOMPLETE_STATUSES = ['queued', 'running', 'waiting', 'error'] as const",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 60,
+      "scope": "4batch_combined_61",
+      "domain": "paper",
+      "direction": "read",
+      "d1_sha8": "3186720b",
+      "statement_ids": [
+        "halted.share_conversions_2sym"
+      ],
+      "source_files": [
+        "worker/src/lib/haltedHoldings.ts"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "worker/src/lib/haltedHoldings.ts",
+      "caller_line": 628,
+      "status": "guarded",
+      "guard_kind": "explicit_early_return",
+      "guard_proof": "if (result.halted.size === 0) return result",
+      "empty_list_behavior": "returns immediately without querying",
+      "caller_anchor": "if (result.halted.size === 0) return result",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 61,
+      "scope": "4batch_combined_61",
+      "domain": "paper",
+      "direction": "write",
+      "d1_sha8": "e1241c93",
+      "statement_ids": [
+        "paper.reco.delete_stale_serving_predictions_2"
+      ],
+      "source_files": [
+        "ml-controller/services/recommendation_service.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/recommendation_service.py",
+      "caller_line": 4860,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunked(stale_ids):",
+      "empty_list_behavior": "0 iterations when stale_ids==[]; omits DELETE statement",
+      "caller_anchor": "for chunk in _chunked(stale_ids):",
+      "caller_anchor_count": 3
+    },
+    {
+      "index": 62,
+      "scope": "p0_pilot",
+      "domain": "research",
+      "direction": "write",
+      "d1_sha8": "2892a85c",
+      "statement_ids": [
+        "research.mining.supersede_packets"
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/strategy_mining_job_main.py",
+      "caller_line": 1862,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunks(sorted(stale_packets)):",
+      "empty_list_behavior": "0 iterations when stale_packets empty",
+      "caller_anchor": "for chunk in _chunks(sorted(stale_packets)):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 63,
+      "scope": "p0_pilot",
+      "domain": "research",
+      "direction": "write",
+      "d1_sha8": "2e826b65",
+      "statement_ids": [
+        "research.mining.supersede_candidates"
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/strategy_mining_job_main.py",
+      "caller_line": 1852,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunks(stale_candidates):",
+      "empty_list_behavior": "0 iterations when stale_candidates empty",
+      "caller_anchor": "for chunk in _chunks(stale_candidates):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 64,
+      "scope": "p0_pilot",
+      "domain": "research",
+      "direction": "read",
+      "d1_sha8": "38e7a6d5",
+      "statement_ids": [
+        "research.mining.stale_packets_lookup"
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/strategy_mining_job_main.py",
+      "caller_line": 1821,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunks(run_candidates):",
+      "empty_list_behavior": "0 iterations when run_candidates empty",
+      "caller_anchor": "for chunk in _chunks(run_candidates):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 65,
+      "scope": "p0_pilot",
+      "domain": "research",
+      "direction": "read",
+      "d1_sha8": "5885826f",
+      "statement_ids": [
+        "research.mining.find_persisted_backtests",
+        "research.mining.stale_backtests_lookup"
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/strategy_mining_job_main.py",
+      "caller_line": 1535,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for start in range(0, len(candidate_ids), 50): (and :1821 _chunks(run_candidates))",
+      "empty_list_behavior": "0 iterations when candidate_ids/run_candidates empty",
+      "caller_anchor": "for start in range(0, len(candidate_ids), 50):",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 66,
+      "scope": "p0_pilot",
+      "domain": "research",
+      "direction": "read",
+      "d1_sha8": "a27d4f78",
+      "statement_ids": [
+        "research.trial_ledger.assert_immutable_triggers"
+      ],
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/services/research_trial_ledger.py",
+      "caller_line": 22,
+      "status": "guarded",
+      "guard_kind": "fixed_arity_literal",
+      "guard_proof": "tbl_name IN (?,?,?) bound to fixed 3-entry TABLES.values()",
+      "empty_list_behavior": "fixed arity 3 constant table tuple; never empty",
+      "caller_anchor": "d1_sql=\"SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (?,?,?)\",",
+      "caller_anchor_count": 1
+    },
+    {
+      "index": 67,
+      "scope": "p0_pilot",
+      "domain": "research",
+      "direction": "write",
+      "d1_sha8": "d430b4f1",
+      "statement_ids": [
+        "research.mining.supersede_backtests"
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "slot_kinds": [
+        "in"
+      ],
+      "caller_file": "ml-controller/strategy_mining_job_main.py",
+      "caller_line": 1857,
+      "status": "guarded",
+      "guard_kind": "chunk_loop_zero_iterations",
+      "guard_proof": "for chunk in _chunks(sorted(stale_backtests)):",
+      "empty_list_behavior": "0 iterations when stale_backtests empty",
+      "caller_anchor": "for chunk in _chunks(sorted(stale_backtests)):",
+      "caller_anchor_count": 1
+    }
+  ]
+}

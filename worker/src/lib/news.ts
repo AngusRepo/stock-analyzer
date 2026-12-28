@@ -233,3 +233,11 @@ export function extractKeywords(newsItems: any[]): KeywordItem[] {
     size: Math.ceil((v.count / maxCount) * 5),
   }))
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const INSERT_CRAWLED_NEWS_PG_SQL = `
+INSERT INTO market.news (stock_id, title, url, source, sentiment, published_at, summary)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT DO NOTHING
+`.trim()

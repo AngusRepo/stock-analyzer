@@ -187,7 +187,7 @@ class RepinHarness:
         Path(metafile).write_text(json.dumps({'inputs': {}, 'outputs': {}}) + '\n', encoding='utf-8')
         return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
 
-    def fake_classify(self, source: Path, live: str, rev: str) -> dict[str, Any]:
+    def fake_classify(self, source: Path, live: str, rev: str, identities: dict | None = None) -> dict[str, Any]:
         self.classify_calls.append((live, rev))
         if len(self.classify_calls) == 1:
             if self.pre_classify_mode == 'reuse':
@@ -317,6 +317,10 @@ class RepinHarness:
             run_policy_grant=self.fake_run_policy_grant,
             esbuild_exec=self.fake_esbuild_exec,
             classify=self.fake_classify,
+            static_identities=lambda _s, _rev: {
+                'allocator_source_identity': {'a.py': '0' * 64},
+                'l3_inference_source_identity': {'b.py': '0' * 64},
+            },
             live_sha=lambda: self.live_sha,
             controller_runs_active=lambda: list(self.active_runs),
             remote_main_sha=remote_main,
@@ -1160,16 +1164,23 @@ def test_detect_three_modes_and_board_header_compatibility(tmp_path, monkeypatch
     _git(h.repo, 'commit', '-qam', 'chore(release): re-pin\n\nRepin-Approval-Run: 12345/1\n')
     repinned_head = _git(h.repo, 'rev-parse', 'HEAD')
     deps3 = h.deps()
-    deps3.classify = lambda _s, _l, _r: {
-        'mode': 'new-grant',
-        'reasons': ['release_manifest_repinned:native_execution_behavior_release.json'],
-    }
+    seen_identities: list[Any] = []
+
+    def classify_with_ids(_s, _l, _r, identities=None):
+        seen_identities.append(identities)
+        return {
+            'mode': 'new-grant',
+            'reasons': ['release_manifest_repinned:native_execution_behavior_release.json'],
+        }
+
+    deps3.classify = classify_with_ids
     rc3 = repin_release.main(
         ['detect', '--source', str(h.repo), '--pr', '702', '--head', repinned_head],
         deps=deps3,
     )
     assert rc3 == 0
     assert json.loads(capsys.readouterr().out)['mode'] == 'already-repinned'
+    assert len(seen_identities) == 1 and isinstance(seen_identities[0], dict)
 
 
 @pytest.mark.parametrize(
@@ -1248,7 +1259,7 @@ def test_detect_rejects_board_header_after_release_fields(tmp_path, monkeypatch,
 def test_prepare_replay_uses_snapshot_without_gh_or_health_and_checks_sandbox_and_bundle_sha(
     tmp_path, monkeypatch, capsys
 ) -> None:
-    h = RepinHarness(tmp_path, monkeypatch)
+    h = RepinHarness(tmp_path, monkeypatch, use_donor_symlink=False)
     prior_dir = tmp_path / 'prior'
     prior_dir.mkdir()
     snap_path = tmp_path / 'snapshot.json'

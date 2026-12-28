@@ -54,6 +54,14 @@
                   maxRescoreExitsPerDay) left unread after board#821 (board#903). Only
                   trading:config is written; policy and risk_config stay unchanged. Starts /
                   appends / continues like prepare-circuit-dead-fields
+  prepare-covariance-estimator  link (board#1031) that changes ONLY
+                  l4Distribution.sealedExecution.covariance_estimator
+                  (pairwise_fallback_v1 | constant_correlation_lw_v1) and recomputes
+                  approved_policy_identity. Rollback restores the prior policy without rewriting
+                  to pairwise_fallback_v1. Prints the manifest fields to update (never raw values).
+  prepare-delisting-auto-sell   link (board#1032) that toggles ONLY
+                  trading:config.delistingAutoSell.enabled (true | false); policy and risk_config
+                  stay unchanged. Prints the manifest fields to update (never raw values).
   grant           local: derive P1..Pn from the release's S grant and validate every grant
   activate        dry-run unless --execute: move one adjacent step to --to (source|1..n);
                   forward follows the packet write order, backward its rollback order
@@ -139,14 +147,16 @@ POLICY_CONFIG_FIELDS = ('trading_config', 'risk_config')
 ADMITTED_MANIFESTS = ('native_execution_behavior_release.json', 'strategy_nav_source_release.json')
 
 
-def bind_admission(admission: Path, command: str, *, source_grant: Path | None, controller: Path, out: Path):
+def bind_admission(admission: Path, command: str, *, source_grant: Path | None, controller: Path, out: Path,
+                   authorization: str | None = None):
     """Fail closed unless --admission-dir belongs to the grants this run validates or activates.
 
     Local files only: it runs before load_environment(), so a wrong directory never reaches a
     credential, KV or Cloud Run read. Both commands: the controller's release manifests are the
     bytes the admission wrote (runtime_admission == the receipt's new_key) and --out's policy chain
     is the one it admitted. grant: --source-grant is the admission's S grant. activate: every local
-    P grant is derived from that S grant.
+    P grant is derived from that S grant. When --authorization is supplied (or when the manifest
+    declares an authorization string), verbatim consistency is enforced before any cloud read.
     """
     sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
     receipt = load(admission / 'admission-receipt.json')
@@ -159,6 +169,18 @@ def bind_admission(admission: Path, command: str, *, source_grant: Path | None, 
     if behavior.get('runtime_admission') != receipt['new_key'] or any(
             sha(controller / 'services' / name) != recorded.get(name) for name in ADMITTED_MANIFESTS):
         raise RuntimeError('admission_not_for_this_release:' + str(behavior.get('runtime_admission')))
+    if 'authorization' in behavior:
+        manifest_auth = behavior.get('authorization')
+        if not isinstance(manifest_auth, str) or not manifest_auth.strip():
+            raise RuntimeError('admission_authorization_missing')
+        if s_grant.get('source_reference') is not None and s_grant.get('source_reference') != manifest_auth:
+            raise RuntimeError('admission_authorization_mismatch')
+    if authorization is not None:
+        manifest_auth = behavior.get('authorization')
+        if not isinstance(manifest_auth, str) or not manifest_auth.strip():
+            raise RuntimeError('activation_authorization_missing')
+        if authorization != manifest_auth:
+            raise RuntimeError('activation_authorization_mismatch')
     chain_sha = receipt.get('policy_chain_sha256')
     if chain_sha is None:
         raise RuntimeError('admission_has_no_policy_chain')
@@ -466,18 +488,24 @@ LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-nested-add', 'p
                  'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value',
                  'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
                  'prepare-intraday-dead-fields',
-                 'prepare-adaptive-meta', 'prepare-drawdown-halt')
+                 'prepare-adaptive-meta', 'prepare-drawdown-halt',
+                 'prepare-covariance-estimator', 'prepare-delisting-auto-sell')
+
+
+def manifest_update_notice(changed_config_path: str) -> dict:
+    """Metadata-only notice of config/kv/manifest.json fields to update; never includes raw KV values."""
+    return {
+        'file': 'config/kv/manifest.json',
+        'kv_key': 'trading:config',
+        'update_fields': ['keys.trading:config.digest'],
+        'changed_config_path': changed_config_path,
+        'digest_command': 'cd worker && npx tsx scripts/kvConfigDigest.ts trading:config <raw-value-file> <digest-key-file>',
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk',
-                                            'prepare-risk-nested-add', 'prepare-risk-value',
-                                            'prepare-opb', 'prepare-fees', 'prepare-position',
-                                            'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation',
-                                            'prepare-circuit-scales', 'prepare-circuit-dead-fields',
-                                            'prepare-intraday-dead-fields',
-                                            'prepare-adaptive-meta', 'prepare-drawdown-halt', 'grant', 'activate'))
+    parser.add_argument('command', choices=('prepare', *LINK_COMMANDS, 'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--controller', type=Path, default=REPO / 'ml-controller')
@@ -486,7 +514,13 @@ def main():
     parser.add_argument('--source-grant', type=Path)
     parser.add_argument('--admission-dir', type=Path,
                         help='grant/activate: new-grant admission dir; its native-paper.cjs becomes NATIVE_PAPER_RUNNER')
+    parser.add_argument('--authorization',
+                        help='grant/activate: optional verbatim Wei authorization text to verify against the admitted release manifest')
     parser.add_argument('--cost-objective', choices=('single_side_v1', 'entry_round_trip_v1'))
+    parser.add_argument('--covariance-estimator', choices=('pairwise_fallback_v1', 'constant_correlation_lw_v1'),
+                        help='prepare-covariance-estimator: target l4Distribution.sealedExecution.covariance_estimator value')
+    parser.add_argument('--delisting-auto-sell', choices=('true', 'false'),
+                        help='prepare-delisting-auto-sell: target trading:config.delistingAutoSell.enabled boolean')
     parser.add_argument('--set', action='append', default=[], metavar='KEY=JSON')
     parser.add_argument('--risk-set', action='append', default=[], metavar='SECTION.KEY=JSON',
                         help='prepare-risk: an absent trading:risk_config field and its value')
@@ -529,12 +563,18 @@ def main():
         raise SystemExit('--risk-nested-set / --risk-nested-file go with prepare-risk-nested-add, and prepare-risk-nested-add needs at least one')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
+    if (args.covariance_estimator is None) != (args.command != 'prepare-covariance-estimator'):
+        raise SystemExit('--covariance-estimator goes with prepare-covariance-estimator, and prepare-covariance-estimator needs it')
+    if (args.delisting_auto_sell is None) != (args.command != 'prepare-delisting-auto-sell'):
+        raise SystemExit('--delisting-auto-sell goes with prepare-delisting-auto-sell, and prepare-delisting-auto-sell needs it')
+    if args.authorization is not None and args.command not in ('grant', 'activate'):
+        raise SystemExit('--authorization goes with grant / activate only')
     if args.command in ('grant', 'activate'):
         if not args.admission_dir:
             raise SystemExit(args.command + ' needs --admission-dir (sets NATIVE_PAPER_RUNNER to the release bundle)')
         use_admission_bundle(args.admission_dir)
         bind_admission(args.admission_dir, args.command, source_grant=args.source_grant,
-                       controller=args.controller, out=args.out.resolve())
+                       controller=args.controller, out=args.out.resolve(), authorization=args.authorization)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     sys.path[:0] = [str(args.workspace_root / 'audits/pipeline-nightly-20261013'), str(args.controller)]
@@ -555,7 +595,8 @@ def main():
         os.environ['STOCKVISION_WORKER_URL'].rstrip('/') + '/api/admin/risk-config',
         headers={'Authorization': 'Bearer ' + os.environ['STOCKVISION_AUTH_TOKEN']}, timeout=timeout))
 
-    if args.command in ('prepare', *LINK_COMMANDS) and (not args.engineering_receipt or not args.source_reference):
+    if args.command in ('prepare', *LINK_COMMANDS) and (
+            not args.engineering_receipt or not (args.source_reference or '').strip()):
         raise SystemExit(args.command + ' needs --engineering-receipt and --source-reference')
     if args.command == 'prepare':
         if not args.cost_objective:
@@ -595,7 +636,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-intraday-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in LINK_COMMANDS and args.command != 'prepare-change' and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -979,6 +1020,68 @@ def main():
                           'removed_circuit_paths': packet['activation']['removed_circuit_paths'],
                           'next_policy_identity': packet['approved_policy_identity']}))
         return
+    if args.command == 'prepare-covariance-estimator':
+        from services.l4_release_packet import prepare_policy_covariance_estimator_packet
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_covariance_estimator_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                covariance_estimator=args.covariance_estimator,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_covariance_estimator_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                covariance_estimator=args.covariance_estimator,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({
+            'status': 'prepared_locally',
+            'cloud_writes': 0,
+            'chain_length': len(chain) + 1,
+            'covariance_estimator': args.covariance_estimator,
+            'previous_policy_identity': packet['previous_policy_identity'],
+            'next_policy_identity': packet['approved_policy_identity'],
+            'manifest_update_required': manifest_update_notice('l4Distribution.sealedExecution.covariance_estimator'),
+        }))
+        return
+    if args.command == 'prepare-delisting-auto-sell':
+        from services.l4_release_packet import prepare_policy_delisting_auto_sell_packet
+        enabled = args.delisting_auto_sell == 'true'
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_delisting_auto_sell_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                enabled=enabled,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_delisting_auto_sell_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                enabled=enabled,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({
+            'status': 'prepared_locally',
+            'cloud_writes': 0,
+            'chain_length': len(chain) + 1,
+            'delisting_auto_sell_enabled': enabled,
+            'next_policy_identity': packet['approved_policy_identity'],
+            'manifest_update_required': manifest_update_notice('delistingAutoSell.enabled'),
+        }))
+        return
     if args.command == 'prepare-change':
         from services.l4_release_packet import prepare_policy_change_packet
         changes = {}
@@ -1079,6 +1182,13 @@ def main():
             'writes': [{'key': key, 'from_checksum': digest(frm), 'to_checksum': digest(to)} for key, frm, to in pending],
             'controller_source': release['source_sha'],
             'grant_checksum': (grants[target - 1] if target else source_grant)['approval_checksum']}
+    if args.authorization is not None:
+        plan['authorization_sha256'] = hashlib.sha256(args.authorization.encode('utf-8')).hexdigest()
+    if any(key == 'trading:config' for key, _, _ in pending):
+        step_packet = chain[max(start, target) - 1] if max(start, target) > 0 else None
+        changed_path = ((step_packet or {}).get('manifest_update_required') or {}).get('changed_config_path')
+        if changed_path:
+            plan['manifest_update_required'] = manifest_update_notice(changed_path)
     stem = 'activation-' + plan['from'] + '-' + plan['to']
     if not args.execute:
         save(out, stem + '-dry-run.json', plan)
@@ -1151,7 +1261,10 @@ def main():
         sealed_plans_written=0, sealed_plans_checksum_before_after=digest(sealed_before),
         worker_effective_risk_config_unchanged=True, real_order_writes=0, scope='paper')
     save(out, stem + '-receipt.json', receipt)
-    print(json.dumps({k: receipt[k] for k in ('status', 'from', 'to', 'snapshot_id', 'selected_grant_checksum')}))
+    summary = {k: receipt[k] for k in ('status', 'from', 'to', 'snapshot_id', 'selected_grant_checksum')}
+    if 'manifest_update_required' in receipt:
+        summary['manifest_update_required'] = receipt['manifest_update_required']
+    print(json.dumps(summary))
 
 
 if __name__ == '__main__':

@@ -49,3 +49,4 @@ ml-controller/tests/test_weekly_evidence_service.py
 ml-controller/tests/test_weekly_job_closure.py
 ml-controller/tests/test_backtest_corporate_accounting.py
 ml-controller/tests/test_backtest_snapshot_loader.py
+ml-controller/tests/test_trading_config_writers_gate.py

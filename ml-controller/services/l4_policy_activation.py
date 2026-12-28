@@ -48,12 +48,21 @@ ADAPTIVE_META_SCHEMA = 'l4-policy-adaptive-meta-change-v1'
 DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
 SWING_ENTRY_SCHEMA = 'l4-policy-swing-entry-change-v1'
 SWING_ENTRY_VALUE_SCHEMA = 'l4-policy-swing-entry-value-change-v1'
+COVARIANCE_ESTIMATOR_SCHEMA = 'l4-policy-covariance-estimator-change-v1'
+DELISTING_AUTO_SELL_SCHEMA = 'l4-policy-delisting-auto-sell-change-v1'
 SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_NESTED_ADD_SCHEMA, RISK_VALUE_SCHEMA,
            OPB_CHANGE_SCHEMA, FEES_SCHEMA,
            ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, CIRCUIT_DEAD_FIELDS_SCHEMA,
            INTRADAY_DEAD_FIELDS_SCHEMA,
            ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA, POSITION_SCHEMA,
-           SWING_ENTRY_SCHEMA, SWING_ENTRY_VALUE_SCHEMA)
+           SWING_ENTRY_SCHEMA, SWING_ENTRY_VALUE_SCHEMA,
+           COVARIANCE_ESTIMATOR_SCHEMA, DELISTING_AUTO_SELL_SCHEMA)
+# Card #1031 (follow-up to PR #1003 / Card #1024): sole allowed values for
+# l4Distribution.sealedExecution.covariance_estimator. Rollback restores the prior policy
+# (where absent stays absent) and never rewrites to pairwise_fallback_v1.
+COVARIANCE_ESTIMATOR_VALUES = frozenset({'pairwise_fallback_v1', 'constant_correlation_lw_v1'})
+# Card #1032 (follow-up to PR #996 / Card #1014): sole allowed sub-key of trading:config.delistingAutoSell.
+DELISTING_AUTO_SELL_KEYS = frozenset({'enabled'})
 # board#903 (follow-up to board#821): retired trading:config.intraday fields with no remaining reader;
 # only these four keys may be removed (rescoreEnabled and rescoreCooldownMin stay untouched).
 INTRADAY_DEAD_FIELDS = frozenset({
@@ -1130,6 +1139,113 @@ def drawdown_halt_move_document(trading_config, risk_config, *, engineering_rece
     return activation, next_trading, next_risk
 
 
+def next_covariance_estimator_policy(l4, covariance_estimator):
+    """Card #1031: update ONLY l4Distribution.sealedExecution.covariance_estimator; identity recomputed.
+
+    Accepts strictly `pairwise_fallback_v1` or `constant_correlation_lw_v1`. Rejects any other
+    value, non-v2/non-paper source, missing sealedExecution, R1 without require_matched_risk_horizon=True,
+    corrupted source policy identity, or canonical no-op. Every other policy field stays byte-identical.
+    """
+    from services.l4_distribution_runtime import distribution_policy_identity
+    from services.l4_opb_selection import is_v2, validate_arms, validate_constraints
+    if (not is_v2(l4) or l4.get('scope') != 'paper'
+            or not isinstance(l4.get('opb'), dict)
+            or not isinstance(l4.get('artifact'), dict)
+            or not isinstance(l4.get('constraints'), dict)):
+        raise _fail('covariance_estimator_source_not_v2')
+    sealed = l4.get('sealedExecution')
+    if not isinstance(sealed, dict) or sealed.get('schema_version') != 'l4-sealed-execution-v1':
+        raise _fail('covariance_estimator_sealed_execution_missing')
+    if type(covariance_estimator) is not str or covariance_estimator not in COVARIANCE_ESTIMATOR_VALUES:
+        raise _fail('covariance_estimator_value')
+    if covariance_estimator == 'constant_correlation_lw_v1' and sealed.get('require_matched_risk_horizon') is not True:
+        raise _fail('covariance_estimator_requires_matched_risk_horizon')
+    previous_identity = l4['opb'].get('approved_policy_identity')
+    if (not isinstance(previous_identity, str)
+            or previous_identity != distribution_policy_identity(l4, l4['artifact']['l3_identity'])):
+        raise _fail('covariance_estimator_source_identity')
+    if sealed.get('covariance_estimator', _ABSENT) == covariance_estimator:
+        raise _fail('covariance_estimator_noop')
+    policy = deepcopy(l4)
+    policy['sealedExecution']['covariance_estimator'] = covariance_estimator
+    validate_constraints(policy['constraints'])
+    validate_arms(policy)
+    policy['opb']['approved_policy_identity'] = distribution_policy_identity(policy, policy['artifact']['l3_identity'])
+    if policy['opb']['approved_policy_identity'] == previous_identity:
+        raise _fail('covariance_estimator_identity_unchanged')
+    return policy
+
+
+def covariance_estimator_change_document(trading_config, *, covariance_estimator,
+                                         engineering_receipt_checksum, source_reference):
+    """Card #1031 link: change l4Distribution.sealedExecution.covariance_estimator; everything else stays."""
+    old = trading_config.get('l4Distribution')
+    l4 = next_covariance_estimator_policy(old, covariance_estimator)
+    if (not isinstance(engineering_receipt_checksum, str) or not engineering_receipt_checksum.strip()
+            or not isinstance(source_reference, str) or not source_reference.strip()):
+        raise _fail('review_reference')
+    activation = {
+        'schema_version': COVARIANCE_ESTIMATOR_SCHEMA,
+        'scope': 'paper',
+        'maturity_transfer': False,
+        'account_reset': False,
+        'covariance_estimator': covariance_estimator,
+        'previous_covariance_estimator': old['sealedExecution'].get('covariance_estimator'),
+        'previous_policy_identity': old['opb']['approved_policy_identity'],
+        'previous_policy_checksum': digest(old),
+        'next_policy_checksum': digest(l4),
+        'next_policy_identity': l4['opb']['approved_policy_identity'],
+        'engineering_receipt_checksum': engineering_receipt_checksum,
+        'source_reference': source_reference,
+    }
+    return activation, {**deepcopy(trading_config), 'l4Distribution': l4}
+
+
+def apply_delisting_auto_sell(config, enabled):
+    """Card #1032: update ONLY trading:config.delistingAutoSell.enabled (strict bool); everything else stays."""
+    if type(enabled) is not bool:
+        raise _fail('delisting_auto_sell_not_bool')
+    existing = config.get('delistingAutoSell', _ABSENT)
+    if existing is not _ABSENT:
+        if (type(existing) is not dict or set(existing) - DELISTING_AUTO_SELL_KEYS
+                or ('enabled' in existing and type(existing['enabled']) is not bool)):
+            raise _fail('delisting_auto_sell_section_invalid')
+        if existing == {'enabled': enabled}:
+            raise _fail('delisting_auto_sell_noop')
+    result = deepcopy(config)
+    result['delistingAutoSell'] = {'enabled': enabled}
+    return result
+
+
+def delisting_auto_sell_change_document(trading_config, *, enabled, engineering_receipt_checksum, source_reference):
+    """Card #1032 link: toggle trading:config.delistingAutoSell.enabled (true/false); policy and risk_config stay."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('delisting_auto_sell_source_policy')
+    config = apply_delisting_auto_sell(trading_config, enabled)
+    if (not isinstance(engineering_receipt_checksum, str) or not engineering_receipt_checksum.strip()
+            or not isinstance(source_reference, str) or not source_reference.strip()):
+        raise _fail('review_reference')
+    existing = trading_config.get('delistingAutoSell')
+    previous_enabled = existing.get('enabled') if isinstance(existing, dict) else None
+    activation = {
+        'schema_version': DELISTING_AUTO_SELL_SCHEMA,
+        'scope': 'paper',
+        'maturity_transfer': False,
+        'account_reset': False,
+        'enabled': enabled,
+        'previous_enabled': previous_enabled,
+        'previous_policy_checksum': digest(l4),
+        'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_delisting_auto_sell_checksum': digest(existing),
+        'next_delisting_auto_sell_checksum': digest(config['delistingAutoSell']),
+        'engineering_receipt_checksum': engineering_receipt_checksum,
+        'source_reference': source_reference,
+    }
+    return activation, config
+
+
 def declared_risk_fields(activation):
     """{'section.key...': value} an activation sets in risk_config (the Worker effective view may change only there)."""
     if activation.get('schema_version') in (RISK_SCHEMA, RISK_NESTED_ADD_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA):
@@ -1153,9 +1269,12 @@ def declared_adaptive_meta_fields(activation):
 
 
 def _reviewed(activation):
+    receipt = activation.get('engineering_receipt_checksum')
+    source_ref = activation.get('source_reference')
     return (activation.get('scope') == 'paper' and activation.get('maturity_transfer') is False
             and activation.get('account_reset') is False
-            and bool(activation.get('engineering_receipt_checksum')) and bool(activation.get('source_reference')))
+            and isinstance(receipt, str) and bool(receipt.strip())
+            and isinstance(source_ref, str) and bool(source_ref.strip()))
 
 
 def activation_document(trading_config, risk_config, *, lookback, cost_objective, risk_defaults,
@@ -1336,6 +1455,26 @@ def expected_configuration(state, activation):
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('drawdown_halt_owner_move')
         l4 = trading['l4Distribution']
+    elif activation.get('schema_version') == COVARIANCE_ESTIMATOR_SCHEMA:
+        old_l4 = trading.get('l4Distribution')
+        l4 = next_covariance_estimator_policy(old_l4, activation.get('covariance_estimator'))
+        if (activation.get('previous_covariance_estimator') != old_l4['sealedExecution'].get('covariance_estimator')
+                or activation.get('previous_policy_identity') != old_l4['opb'].get('approved_policy_identity')):
+            raise _fail('covariance_estimator_change')
+        config, next_risk = {**deepcopy(trading), 'l4Distribution': l4}, deepcopy(risk)
+    elif activation.get('schema_version') == DELISTING_AUTO_SELL_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('delisting_auto_sell_source_policy')
+        config = apply_delisting_auto_sell(trading, activation.get('enabled'))
+        existing = trading.get('delistingAutoSell')
+        previous_enabled = existing.get('enabled') if isinstance(existing, dict) else None
+        if (activation.get('previous_enabled') is not previous_enabled
+                or activation.get('previous_delisting_auto_sell_checksum') != digest(existing)
+                or activation.get('next_delisting_auto_sell_checksum') != digest(config['delistingAutoSell'])
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('delisting_auto_sell_change')
+        next_risk = deepcopy(risk)
     else:
         raise _fail('schema')
     if (activation.get('next_policy_checksum') != digest(l4)

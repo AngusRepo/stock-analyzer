@@ -7,7 +7,8 @@ Source SPECs:
 
 Generates and verifies (`--check`):
   1. `scripts/cloudsql/w4_role_grants_matrix.json` — machine-readable privilege matrix derived from
-     `scripts/cloudsql/all_sql_inventory.json`, PG-native SQL/row-lock scans, trigger side-effect
+     `scripts/cloudsql/all_sql_inventory.json`, `tools/live/` read-only SQL (PR #1000 / Card #1021
+     R4 gate & trial preflight), PG-native SQL/row-lock scans, trigger side-effect
      analysis, 7-domain PG logical schemas, `pg_mirror_schema.sql`, and `Dockerfile.execution-gateway`.
   2. `scripts/cloudsql/roles_w4.sql` — idempotent Cloud SQL PG16 role DDL (`#972`/`#978` format)
      for all 6 runtime roles (`sv_trade` [unified Worker role], `sv_worker_bg` [dormant, merged
@@ -287,7 +288,7 @@ MANAGED_ROLE_SPECS: tuple[dict[str, Any], ...] = (
         "default_transaction_read_only": "off",
         "search_path": "sv_compat, pg_catalog",
         "callers": [
-            "M1-c operational backfill, parity verification, and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)"
+            "M1-c operational backfill, parity verification, R4 gate / trial preflight read-only collection (tools/live/*), and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)"
         ],
         "sizing_rationale": "Up to 1-2 concurrent M1-c maintenance runs x 2-3 connections; keeps routine data tools off the postgres superuser/admin login.",
     },
@@ -531,6 +532,47 @@ SV_MIRROR_ROLE_GRANTS: dict[str, dict[str, tuple[str, ...]]] = {
         "applied_sql_v1": ("SELECT",),
     },
 }
+
+# Card #990 / PR #1000 (Card #1021 R4 gate & trial preflight): read-only tables queried by
+# `tools/live/` (`live_db_reader.py`, `r4_gate_collect.py`, `trial_preflight_check.py`) as
+# `sv_m1c_ops`. Strictly SELECT-only (ZERO INSERT/UPDATE/DELETE/TRUNCATE).
+# `execution.live_account_observations_v1` and `execution.live_submission_control_v1` are
+# introduced by PR #993; `grants_w4.sql` wraps them in `IF to_regclass(...) IS NOT NULL`
+# whenever absent from the current branch's PG DDL so the SQL applies cleanly before AND after PR #993.
+TOOLS_LIVE_READONLY_TABLES: tuple[tuple[str, str], ...] = (
+    # paper (6): l4_portfolio_plans_v1 already granted; 5 newly added for R4 collector
+    ("paper", "l4_portfolio_plans_v1"),
+    ("paper", "paper_daily_snapshots"),
+    ("paper", "paper_execution_events"),
+    ("paper", "paper_orders"),
+    ("paper", "pending_buy_items"),
+    ("paper", "pending_buy_runs"),
+    # ops (3): already granted; tracked in R4 read-only contract
+    ("ops", "ops_chain_stage_state_v1"),
+    ("ops", "pipeline_stage_runs"),
+    ("ops", "scheduler_execution_tickets_v1"),
+    # execution (2): newly added for R4 collector & trial preflight (PR #993 DDL)
+    ("execution", "live_account_observations_v1"),
+    ("execution", "live_submission_control_v1"),
+)
+
+# Exact 7 tables newly added for `tools/live/` R4 read-only queries (all strictly SELECT-only for sv_m1c_ops).
+TOOLS_LIVE_READONLY_NEW_TABLES: tuple[tuple[str, str], ...] = (
+    ("paper", "paper_daily_snapshots"),
+    ("paper", "paper_execution_events"),
+    ("paper", "paper_orders"),
+    ("paper", "pending_buy_items"),
+    ("paper", "pending_buy_runs"),
+    ("execution", "live_account_observations_v1"),
+    ("execution", "live_submission_control_v1"),
+)
+
+# All 10 R4 tables where sv_m1c_ops must hold strictly SELECT-only (the 11th,
+# ops.scheduler_execution_tickets_v1, holds pre-existing SELECT+UPDATE from
+# ml-controller/scripts/plan_future_scheduler_ticket_repair.py; tools/live/ adds 0 writes).
+TOOLS_LIVE_READONLY_STRICT_SELECT_TABLES: frozenset[tuple[str, str]] = frozenset(
+    t for t in TOOLS_LIVE_READONLY_TABLES if t != ("ops", "scheduler_execution_tickets_v1")
+)
 
 _TS_IMPORT_RE = re.compile(r"""(?:from\s+|import\s*\(\s*|import\s+)['"](\.[^'"]+)['"]""")
 _DOCKER_COPY_RE = re.compile(r"^COPY\s+(?:--chown=\S+\s+)?(\S+)\s+", re.MULTILINE)
@@ -848,6 +890,47 @@ def scan_source_sql(repo_root: Path = REPO_ROOT) -> tuple[dict[str, str], dict[s
     return d1_by_digest, pg_by_file, dynamic_words
 
 
+def scan_tools_live_readonly_tables(
+    repo_root: Path = REPO_ROOT,
+) -> tuple[dict[tuple[str, str], set[str]], list[str]]:
+    """Dynamically scan `tools/live/*.py` for strictly read-only PG-native table SELECTs.
+
+    Returns `(tables_to_source_files, scanned_rel_files)`.
+    Strictly read-only: NEVER returns write/lock privileges (`INSERT`/`UPDATE`/`DELETE`/`FOR UPDATE`).
+    Skips test files (`test_*.py`) and the local-only SQLite harness (`t8_sim_harness.py`).
+    """
+    live_dir = repo_root / "tools" / "live"
+    if not live_dir.is_dir():
+        return {}, []
+
+    tables: dict[tuple[str, str], set[str]] = {}
+    scanned_files: list[str] = []
+    for fpath in sorted(live_dir.rglob("*.py")):
+        if not fpath.is_file():
+            continue
+        rel = fpath.relative_to(repo_root).as_posix()
+        if inv_sql.EXCLUDED_PATH_RE.search(rel) or fpath.name == "t8_sim_harness.py":
+            continue
+        scanned_files.append(rel)
+        txt = fpath.read_text(encoding="utf-8-sig")
+        for _fn_name, raw_sql in inv_sql._extract_python_sql_literals(txt, rel):
+            norm_sql = inv_sql._normalize_sql_whitespace(raw_sql)
+            if len(norm_sql) < 12:
+                continue
+            direction, _verb = inv_sql._determine_direction_and_verb(norm_sql)
+            if direction != "read":
+                continue
+            if not inv_sql._is_pg_native_sql(raw_sql):
+                continue
+            priv_map = pg_native_privs(raw_sql)
+            if any(privs != {"SELECT"} for privs in priv_map.values()):
+                continue
+            for schema, tbl in priv_map:
+                if schema in ALL_DOMAIN_SCHEMAS:
+                    tables.setdefault((schema, tbl), set()).add(rel)
+    return tables, scanned_files
+
+
 def load_trigger_side_effects(repo_root: Path = REPO_ROOT) -> dict[tuple[str, str], list[tuple[str, dict[tuple[str, str], set[str]]]]]:
     """`(schema, table) -> [(event privilege, privileges the invoker needs inside the trigger function)]`."""
     out: dict[tuple[str, str], list[tuple[str, dict[tuple[str, str], set[str]]]]] = {}
@@ -1153,12 +1236,33 @@ def build_role_grants_matrix(
         )
 
     # Apply explicit PG-native `sv_mirror` table grants
+    conditional_tables: set[tuple[str, str]] = {("sv_mirror", "applied_sql_v1")}
     for role, tbl_map in SV_MIRROR_ROLE_GRANTS.items():
         for tbl, privs in tbl_map.items():
             _grant(role, "sv_mirror", tbl, privs, "scripts/cloudsql/pg_mirror_schema.sql")
 
-    # PG-native statements and row locks (not in the D1 inventory) from the same runtime files
+    # Apply `tools/live/` read-only SQL grants for `sv_m1c_ops` (PR #1000 / Card #1021 R4 gate &
+    # trial preflight): dynamically extracted from `tools/live/*.py` when present in tree, unioned
+    # with the explicit PR #1000 registered read-only table manifest. Strictly SELECT-only.
     domain_tables: dict[str, set[str]] = catalog["domain_tables"]
+    live_dynamic_tables, live_scanned_files = scan_tools_live_readonly_tables(repo_root=repo_root)
+    live_readonly_sources: dict[tuple[str, str], set[str]] = {}
+    for pair, srcs in live_dynamic_tables.items():
+        live_readonly_sources.setdefault(pair, set()).update(srcs)
+    manifest_src = (
+        "tools/live/live_db_reader.py"
+        if (repo_root / "tools" / "live" / "live_db_reader.py").is_file()
+        else "tools/live/live_db_reader.py#pr1000-manifest"
+    )
+    for pair in TOOLS_LIVE_READONLY_TABLES:
+        live_readonly_sources.setdefault(pair, set()).add(manifest_src)
+    for (schema, tbl), srcs in sorted(live_readonly_sources.items()):
+        if tbl not in domain_tables[schema] | domain_views[schema]:
+            conditional_tables.add((schema, tbl))
+        for src in sorted(srcs):
+            _grant("sv_m1c_ops", schema, tbl, ("SELECT",), src)
+
+    # PG-native statements and row locks (not in the D1 inventory) from the same runtime files
     for rel_file, sqls in sorted(pg_sql_by_file.items()):
         rt = inv_sql._classify_runtime(rel_file)
         file_roles = _roles_for_file(rel_file, rt)
@@ -1247,12 +1351,15 @@ def build_role_grants_matrix(
                         seq_cols.append(col)
                         sequences_out.append({"schema": schema, "table": tbl, "column": col})
 
-                tbl_entries[tbl] = {
+                tbl_entry: dict[str, Any] = {
                     "object_type": "view" if is_view else "table",
                     "privileges": priv_list,
                     "sequence_columns": seq_cols,
                     "source_file_count": len(role_sources[rname][schema][tbl]),
                 }
+                if (schema, tbl) in conditional_tables:
+                    tbl_entry["conditional_if_exists"] = True
+                tbl_entries[tbl] = tbl_entry
             schemas_out[schema] = tbl_entries
 
         roles_output[rname] = {
@@ -1319,12 +1426,55 @@ def build_role_grants_matrix(
             f"SECURITY VIOLATION: sv_controller must have zero write grants on execution schema, got {ctrl_exec_writes}"
         )
 
+    # Verify sv_m1c_ops holds SELECT on every tools/live R4 table, strictly SELECT-only on the
+    # read-only R4 tables (including the 7 newly added tables), and 0 writes/broker-ledger access on execution.
+    m1c_schemas = roles_output["sv_m1c_ops"]["schemas"]
+    for schema, tbl in sorted(live_readonly_sources.keys()):
+        m1c_privs = m1c_schemas.get(schema, {}).get(tbl, {}).get("privileges", [])
+        if "SELECT" not in m1c_privs:
+            raise RuntimeError(
+                f"POLICY VIOLATION: sv_m1c_ops missing SELECT on tools/live R4 table {schema}.{tbl}"
+            )
+        if (schema, tbl) in TOOLS_LIVE_READONLY_STRICT_SELECT_TABLES and m1c_privs != ["SELECT"]:
+            raise RuntimeError(
+                f"SECURITY VIOLATION: sv_m1c_ops must hold strictly SELECT-only on tools/live R4 table "
+                f"{schema}.{tbl}, got {m1c_privs}"
+            )
+    m1c_exec = m1c_schemas.get("execution", {})
+    m1c_exec_writes = {
+        t: meta["privileges"]
+        for t, meta in m1c_exec.items()
+        if any(p in ("INSERT", "UPDATE", "DELETE") for p in meta["privileges"])
+    }
+    if m1c_exec_writes:
+        raise RuntimeError(
+            f"SECURITY VIOLATION: sv_m1c_ops must have zero write grants on execution schema, got {m1c_exec_writes}"
+        )
+    m1c_exec_forbidden = sorted(
+        t for t in m1c_exec if t in {"broker_execution_intents", "broker_execution_legs", "broker_execution_events", "risk_audit_log"}
+    )
+    if m1c_exec_forbidden:
+        raise RuntimeError(
+            f"SECURITY VIOLATION: sv_m1c_ops must not access execution broker/risk tables, got {m1c_exec_forbidden}"
+        )
+
     return {
         "schema_version": SCHEMA_VERSION_MATRIX,
         "spec_ref": SPEC_REF,
         "inventory_source": "scripts/cloudsql/all_sql_inventory.json",
         "inventory_sha256": inv_sha256,
         "inventory_statement_count": len(stmts),
+        "tools_live_readonly_audit": {
+            "source": "tools/live/ (PR #1000 / Card #1021 R4 gate & trial preflight)",
+            "role": "sv_m1c_ops",
+            "mode": "SELECT_ONLY",
+            "tables": sorted(f"{s}.{t}" for s, t in live_readonly_sources.keys()),
+            "newly_added_tables": sorted(f"{s}.{t}" for s, t in TOOLS_LIVE_READONLY_NEW_TABLES),
+            "conditional_until_ddl": sorted(
+                f"{s}.{t}" for s, t in live_readonly_sources.keys() if (s, t) in conditional_tables
+            ),
+            "dynamic_scan_files": live_scanned_files,
+        },
         "division_of_responsibility": {
             "card_990_w4_managed_roles": list(MANAGED_ROLE_NAMES),
             "card_74_managed_roles": ["sv_owner", "sv_cd_migrate", "sv_cd_check"],
@@ -1570,10 +1720,14 @@ def render_grants_w4_sql(matrix: dict[str, Any]) -> str:
             for tbl in sorted(schemas[schema].keys()):
                 t_ident = _q_ident(tbl)
                 privs_str = ", ".join(schemas[schema][tbl]["privileges"])
-                # sv_mirror.applied_sql_v1 may be created on first apply_formal_sql.py run
-                if schema == "sv_mirror" and tbl == "applied_sql_v1":
+                # Conditional tables (e.g. sv_mirror.applied_sql_v1 created on first apply_formal_sql.py run,
+                # or execution.live_* tables introduced by PR #993) guard with to_regclass(...) IS NOT NULL
+                # so grants_w4.sql applies cleanly before AND immediately grants once DDL lands.
+                if schemas[schema][tbl].get("conditional_if_exists") or (
+                    schema == "sv_mirror" and tbl == "applied_sql_v1"
+                ):
                     lines.append(
-                        f"  IF to_regclass('sv_mirror.applied_sql_v1') IS NOT NULL THEN"
+                        f"  IF to_regclass('{s_ident}.{t_ident}') IS NOT NULL THEN"
                     )
                     lines.append(
                         f"    GRANT {privs_str} ON TABLE {s_ident}.{t_ident} TO {r_ident};"
@@ -2119,6 +2273,41 @@ def validate_sql_policy(
                 )
                 if not allowed_gw or re.search(r"\bDELETE\b", line, re.IGNORECASE):
                     errors.append(f"POLICY_VIOLATION: sv_gateway forbidden grant at line {lineno}: {line}")
+
+            if re.search(r"\bTO\s+sv_m1c_ops\b", line, re.IGNORECASE):
+                if re.search(r"\bON\s+TABLE\s+execution\.", line, re.IGNORECASE):
+                    if re.search(r"\b(INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALL)\b", line, re.IGNORECASE):
+                        errors.append(f"POLICY_VIOLATION: sv_m1c_ops write grant on execution at line {lineno}: {line}")
+                    if any(
+                        f"ON TABLE execution.{bad} " in line
+                        for bad in (
+                            "broker_execution_intents",
+                            "broker_execution_legs",
+                            "broker_execution_events",
+                            "risk_audit_log",
+                        )
+                    ):
+                        errors.append(f"POLICY_VIOLATION: sv_m1c_ops forbidden execution table grant at line {lineno}: {line}")
+
+    # Verify all 11 tools/live R4 read-only tables are granted SELECT to sv_m1c_ops (and strictly SELECT-only for R4-only tables)
+    for schema, tbl in TOOLS_LIVE_READONLY_TABLES:
+        sel_pat = re.compile(
+            rf"^\s*GRANT\s+SELECT(?:,\s*(?:INSERT|UPDATE|DELETE))*\s+ON\s+TABLE\s+{re.escape(schema)}\.{re.escape(tbl)}\s+TO\s+sv_m1c_ops;\s*$",
+            re.MULTILINE,
+        )
+        if not sel_pat.search(grants_sql):
+            errors.append(
+                f"POLICY_VIOLATION: grants_w4.sql missing sv_m1c_ops SELECT grant for tools/live R4 table {schema}.{tbl}"
+            )
+        if (schema, tbl) in TOOLS_LIVE_READONLY_STRICT_SELECT_TABLES:
+            strict_pat = re.compile(
+                rf"^\s*GRANT\s+SELECT\s+ON\s+TABLE\s+{re.escape(schema)}\.{re.escape(tbl)}\s+TO\s+sv_m1c_ops;\s*$",
+                re.MULTILINE,
+            )
+            if not strict_pat.search(grants_sql):
+                errors.append(
+                    f"POLICY_VIOLATION: grants_w4.sql sv_m1c_ops must hold strictly SELECT-only on tools/live R4 table {schema}.{tbl}"
+                )
 
     # Check roles_sql enforces NOCREATEDB, NOCREATEROLE, NOINHERIT, non-zero timeouts, and never resets LOGIN
     for line in roles_sql.splitlines():

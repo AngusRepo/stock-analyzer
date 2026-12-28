@@ -106,7 +106,7 @@ ALTER ROLE sv_gateway SET lock_timeout = '2s';
 ALTER ROLE sv_gateway SET idle_in_transaction_session_timeout = '15s';
 ALTER ROLE sv_gateway SET default_transaction_read_only = off;
 
--- sv_m1c_ops: M1-c operational backfill, parity verification, and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)
+-- sv_m1c_ops: M1-c operational backfill, parity verification, R4 gate / trial preflight read-only collection (tools/live/*), and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_m1c_ops') THEN

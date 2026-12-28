@@ -258,7 +258,7 @@
     },
     {
       "callers": [
-        "M1-c operational backfill, parity verification, and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)"
+        "M1-c operational backfill, parity verification, R4 gate / trial preflight read-only collection (tools/live/*), and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)"
       ],
       "category": "ops_tools",
       "connection_limit": 6,

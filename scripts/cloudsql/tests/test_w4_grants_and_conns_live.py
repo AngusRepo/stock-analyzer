@@ -26,7 +26,10 @@ Verifies on live PostgreSQL 16 (`LC_COLLATE='C'`):
      - `sv_controller`: denied INSERT/UPDATE/DELETE on `execution.*` and `sv_mirror.applied_sql_v1`.
      - `sv_trade` / `sv_worker_bg`: denied writes on `execution.broker_execution_*`, `research.*`,
        `sv_mirror.*`, and each other's exclusive tables.
-     - `sv_m1c_ops`: denied `execution.*` and writes on `sv_mirror.applied_sql_v1`.
+     - `sv_m1c_ops`: allowed read-only `SELECT` on all 11 `tools/live/` R4 tables (incl. 5 newly
+       added `paper.*` tables + 2 conditional `execution.live_*` tables when present), denied
+       `INSERT`/`UPDATE`/`DELETE` on them, denied `execution.broker_execution_*` &
+       `execution.risk_audit_log`, and denied writes on `sv_mirror.applied_sql_v1`.
      - ALL 6 runtime roles: denied `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE ROLE`.
   6. Live PG16 `CONNECTION LIMIT` enforcement: opening `limit` concurrent connections succeeds,
      and connection `limit + 1` raises `TooManyConnections` (SQLSTATE `53300`) for `sv_gateway` (4)
@@ -1110,10 +1113,189 @@ class TestW4GrantsAndConnsLive(unittest.TestCase):
             self.assertEqual(rb["failures"], [])
         finally:
             with psycopg.connect(self.dsn, autocommit=True) as conn:
+                for helper in self.test_logins.values():
+                    conn.execute(f"ALTER ROLE {helper} LOGIN")
                 conn.execute("DELETE FROM sv_mirror.applied_sql_v1 WHERE filename IN ('roles_w4.sql', 'grants_w4.sql')")
                 for lname in (ctrl_login, pipe_login, gw_login, ro_login, m1c_login):
                     conn.execute(f'REVOKE ALL ON DATABASE {conn.info.dbname} FROM "{lname}"')
                     conn.execute(f'DROP ROLE IF EXISTS "{lname}"')
+
+    # ------------------------------------------------------------------
+    # 10. Card #990 / PR #1000: sv_m1c_ops read-only SELECT on all tools/live R4 tables
+    # ------------------------------------------------------------------
+    def test_13_sv_m1c_ops_tools_live_r4_readonly_allow_and_write_deny(self) -> None:
+        paper_r4_tables = (
+            "l4_portfolio_plans_v1",
+            "pending_buy_runs",
+            "pending_buy_items",
+            "paper_execution_events",
+            "paper_daily_snapshots",
+            "paper_orders",
+        )
+        ops_r4_readonly_tables = (
+            "pipeline_stage_runs",
+            "ops_chain_stage_state_v1",
+        )
+        ops_r4_all = (*ops_r4_readonly_tables, "scheduler_execution_tickets_v1")
+
+        # 1. Existing paper (6) + ops (3) R4 tables: SELECT allowed, writes strictly denied on all read-only tables
+        with self._connect_as_role("sv_m1c_ops") as conn:
+            for tbl in paper_r4_tables:
+                self.assertEqual(
+                    conn.execute(f"SELECT count(*) FROM paper.{tbl}").fetchone()[0],
+                    0,
+                    f"sv_m1c_ops must be able to SELECT paper.{tbl}",
+                )
+            for tbl in ops_r4_all:
+                self.assertEqual(
+                    conn.execute(f"SELECT count(*) FROM ops.{tbl}").fetchone()[0],
+                    0,
+                    f"sv_m1c_ops must be able to SELECT ops.{tbl}",
+                )
+
+            # Denied INSERT / UPDATE / DELETE on every strictly read-only R4 table (6 paper + 2 ops)
+            strict_ro_write_probes: list[tuple[str, str]] = [
+                ("paper.l4_portfolio_plans_v1", "INSERT INTO paper.l4_portfolio_plans_v1 DEFAULT VALUES"),
+                ("paper.l4_portfolio_plans_v1", "UPDATE paper.l4_portfolio_plans_v1 SET activated = 0 WHERE 1 = 0"),
+                ("paper.l4_portfolio_plans_v1", "DELETE FROM paper.l4_portfolio_plans_v1 WHERE 1 = 0"),
+                ("paper.pending_buy_runs", "INSERT INTO paper.pending_buy_runs DEFAULT VALUES"),
+                ("paper.pending_buy_runs", "UPDATE paper.pending_buy_runs SET status = 'x' WHERE 1 = 0"),
+                ("paper.pending_buy_runs", "DELETE FROM paper.pending_buy_runs WHERE 1 = 0"),
+                ("paper.pending_buy_items", "INSERT INTO paper.pending_buy_items DEFAULT VALUES"),
+                ("paper.pending_buy_items", "UPDATE paper.pending_buy_items SET symbol = '2330' WHERE 1 = 0"),
+                ("paper.pending_buy_items", "DELETE FROM paper.pending_buy_items WHERE 1 = 0"),
+                ("paper.paper_execution_events", "INSERT INTO paper.paper_execution_events DEFAULT VALUES"),
+                ("paper.paper_execution_events", "UPDATE paper.paper_execution_events SET status = 'x' WHERE 1 = 0"),
+                ("paper.paper_execution_events", "DELETE FROM paper.paper_execution_events WHERE 1 = 0"),
+                ("paper.paper_daily_snapshots", "INSERT INTO paper.paper_daily_snapshots DEFAULT VALUES"),
+                ("paper.paper_daily_snapshots", "UPDATE paper.paper_daily_snapshots SET total_value = 0 WHERE 1 = 0"),
+                ("paper.paper_daily_snapshots", "DELETE FROM paper.paper_daily_snapshots WHERE 1 = 0"),
+                ("paper.paper_orders", "INSERT INTO paper.paper_orders DEFAULT VALUES"),
+                ("paper.paper_orders", "UPDATE paper.paper_orders SET symbol = '2330' WHERE 1 = 0"),
+                ("paper.paper_orders", "DELETE FROM paper.paper_orders WHERE 1 = 0"),
+                ("ops.pipeline_stage_runs", "INSERT INTO ops.pipeline_stage_runs DEFAULT VALUES"),
+                ("ops.pipeline_stage_runs", "UPDATE ops.pipeline_stage_runs SET status = 'x' WHERE 1 = 0"),
+                ("ops.pipeline_stage_runs", "DELETE FROM ops.pipeline_stage_runs WHERE 1 = 0"),
+                ("ops.ops_chain_stage_state_v1", "INSERT INTO ops.ops_chain_stage_state_v1 DEFAULT VALUES"),
+                ("ops.ops_chain_stage_state_v1", "UPDATE ops.ops_chain_stage_state_v1 SET status = 'x' WHERE 1 = 0"),
+                ("ops.ops_chain_stage_state_v1", "DELETE FROM ops.ops_chain_stage_state_v1 WHERE 1 = 0"),
+                # scheduler_execution_tickets_v1 holds pre-existing SELECT+UPDATE (plan_future_scheduler_ticket_repair.py);
+                # INSERT and DELETE remain strictly denied.
+                ("ops.scheduler_execution_tickets_v1", "INSERT INTO ops.scheduler_execution_tickets_v1 DEFAULT VALUES"),
+                ("ops.scheduler_execution_tickets_v1", "DELETE FROM ops.scheduler_execution_tickets_v1 WHERE 1 = 0"),
+                # Forbidden execution broker ledger & risk_audit_log remain strictly denied
+                ("execution.broker_execution_intents", "SELECT 1 FROM execution.broker_execution_intents LIMIT 1"),
+                ("execution.broker_execution_legs", "SELECT 1 FROM execution.broker_execution_legs LIMIT 1"),
+                ("execution.broker_execution_events", "SELECT 1 FROM execution.broker_execution_events LIMIT 1"),
+                ("execution.risk_audit_log", "SELECT 1 FROM execution.risk_audit_log LIMIT 1"),
+            ]
+            for target, sql in strict_ro_write_probes:
+                with self.assertRaises(
+                    pg_errors.InsufficientPrivilege,
+                    msg=f"sv_m1c_ops must be denied on {target}: {sql}",
+                ):
+                    with conn.transaction():
+                        conn.execute(sql)
+
+        # 2. Post-PR #993 simulation: create execution.live_account_observations_v1 &
+        #    execution.live_submission_control_v1, re-apply grants_w4.sql, verify SELECT allowed,
+        #    INSERT/UPDATE/DELETE denied, and apply_formal_sql readback parity passes (and fails RED on drift).
+        with psycopg.connect(self.dsn) as admin_conn:
+            admin_conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS execution.live_account_observations_v1 (
+                  account_scope TEXT NOT NULL,
+                  request_id TEXT NOT NULL,
+                  observed_at TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  sha256 TEXT NOT NULL,
+                  PRIMARY KEY (account_scope, request_id)
+                )
+                """
+            )
+            admin_conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS execution.live_submission_control_v1 (
+                  sequence BIGINT PRIMARY KEY,
+                  action TEXT NOT NULL,
+                  request_id TEXT NOT NULL,
+                  actor TEXT NOT NULL,
+                  reason TEXT NOT NULL,
+                  approval_scope TEXT,
+                  approval_expires_at TEXT,
+                  gate_receipt_sha256 TEXT,
+                  created_at TEXT NOT NULL,
+                  previous_sha256 TEXT NOT NULL,
+                  row_sha256 TEXT NOT NULL
+                )
+                """
+            )
+            admin_conn.execute(self.grants_sql)
+            admin_conn.commit()
+
+        try:
+            with self._connect_as_role("sv_m1c_ops") as conn:
+                # Exact PR #1000 live_db_reader.py queries MUST succeed as sv_m1c_ops
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT MIN(account_scope) AS account_scope FROM execution.live_account_observations_v1 "
+                        "WHERE account_scope >= %s AND account_scope < %s",
+                        ("live:sinopac:", "live:sinopac;"),
+                    ).fetchone()[0],
+                    None,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT sequence, action, request_id, actor, reason, approval_scope, "
+                        "approval_expires_at, gate_receipt_sha256, created_at, previous_sha256, row_sha256 "
+                        "FROM execution.live_submission_control_v1 ORDER BY sequence"
+                    ).fetchall(),
+                    [],
+                )
+
+                # All writes (INSERT / UPDATE / DELETE) on both execution.live_* tables MUST be denied!
+                exec_write_probes = (
+                    "INSERT INTO execution.live_account_observations_v1 "
+                    "(account_scope, request_id, observed_at, payload_json, sha256) "
+                    "VALUES ('live:sinopac:1', 'r1', '2026-12-28T00:00:00Z', '{}', 'a')",
+                    "UPDATE execution.live_account_observations_v1 SET sha256 = 'b' WHERE 1 = 0",
+                    "DELETE FROM execution.live_account_observations_v1 WHERE 1 = 0",
+                    "INSERT INTO execution.live_submission_control_v1 "
+                    "(sequence, action, request_id, actor, reason, created_at, previous_sha256, row_sha256) "
+                    "VALUES (1, 'pause', 'r1', 'op', 'test', '2026-12-28T00:00:00Z', '0', 'a')",
+                    "UPDATE execution.live_submission_control_v1 SET reason = 'x' WHERE 1 = 0",
+                    "DELETE FROM execution.live_submission_control_v1 WHERE 1 = 0",
+                )
+                for sql in exec_write_probes:
+                    with self.assertRaises(
+                        pg_errors.InsufficientPrivilege,
+                        msg=f"sv_m1c_ops must be denied write on execution.live_*: {sql}",
+                    ):
+                        with conn.transaction():
+                            conn.execute(sql)
+
+            # Verify apply_formal_sql.py _w4_grant_parity_failures enforces SELECT-only once tables exist
+            with psycopg.connect(self.dsn) as admin_conn:
+                with admin_conn.cursor() as cur:
+                    self.assertEqual(afs._w4_grant_parity_failures(cur), [])
+                    cur.execute("REVOKE SELECT ON TABLE execution.live_account_observations_v1 FROM sv_m1c_ops")
+                    self.assertIn(
+                        "w4_grant_missing:sv_m1c_ops:execution.live_account_observations_v1:SELECT",
+                        afs._w4_grant_parity_failures(cur),
+                    )
+                    cur.execute("GRANT SELECT ON TABLE execution.live_account_observations_v1 TO sv_m1c_ops")
+                    cur.execute("GRANT INSERT ON TABLE execution.live_submission_control_v1 TO sv_m1c_ops")
+                    self.assertIn(
+                        "w4_grant_unexpected:sv_m1c_ops:execution.live_submission_control_v1:INSERT",
+                        afs._w4_grant_parity_failures(cur),
+                    )
+                admin_conn.rollback()
+        finally:
+            with psycopg.connect(self.dsn) as admin_conn:
+                admin_conn.execute("DROP TABLE IF EXISTS execution.live_account_observations_v1")
+                admin_conn.execute("DROP TABLE IF EXISTS execution.live_submission_control_v1")
+                admin_conn.execute(self.grants_sql)
+                admin_conn.commit()
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ import copy
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -419,6 +420,124 @@ class TestW4GrantsOfflineRatchet(unittest.TestCase):
         # 6. Missing sv_owner handling rejected
         mut_owner = self.grants_sql.replace("sv_owner", "sv_removed")
         self.assertTrue(any("sv_owner" in e for e in bwg.validate_sql_policy(mut_owner, self.roles_sql)))
+
+    def test_28_tools_live_r4_readonly_grants_for_sv_m1c_ops(self) -> None:
+        m1c = self.matrix["roles"]["sv_m1c_ops"]
+        schemas = m1c["schemas"]
+
+        expected_r4_all = (
+            ("paper", "l4_portfolio_plans_v1"),
+            ("paper", "pending_buy_runs"),
+            ("paper", "pending_buy_items"),
+            ("paper", "paper_execution_events"),
+            ("paper", "paper_daily_snapshots"),
+            ("paper", "paper_orders"),
+            ("ops", "pipeline_stage_runs"),
+            ("ops", "scheduler_execution_tickets_v1"),
+            ("ops", "ops_chain_stage_state_v1"),
+            ("execution", "live_account_observations_v1"),
+            ("execution", "live_submission_control_v1"),
+        )
+        expected_r4_new = (
+            ("paper", "pending_buy_runs"),
+            ("paper", "pending_buy_items"),
+            ("paper", "paper_execution_events"),
+            ("paper", "paper_daily_snapshots"),
+            ("paper", "paper_orders"),
+            ("execution", "live_account_observations_v1"),
+            ("execution", "live_submission_control_v1"),
+        )
+
+        # All 11 tools/live R4 tables have SELECT for sv_m1c_ops; 0 writes on the 7 newly added
+        # tables (and 10 strictly read-only R4 tables) + 0 sequences added for any of them.
+        seq_tables = {(s["schema"], s["table"]) for s in m1c["sequences"]}
+        for schema, tbl in expected_r4_all:
+            meta = schemas.get(schema, {}).get(tbl)
+            self.assertIsNotNone(meta, f"sv_m1c_ops missing tools/live R4 table {schema}.{tbl}")
+            privs = meta["privileges"]
+            self.assertIn("SELECT", privs, f"sv_m1c_ops missing SELECT on {schema}.{tbl}")
+            if (schema, tbl) != ("ops", "scheduler_execution_tickets_v1"):
+                self.assertEqual(
+                    privs,
+                    ["SELECT"],
+                    f"sv_m1c_ops must be strictly SELECT-only on {schema}.{tbl}, got {privs}",
+                )
+            else:
+                self.assertNotIn("INSERT", privs)
+                self.assertNotIn("DELETE", privs)
+            self.assertNotIn((schema, tbl), seq_tables, f"sv_m1c_ops must not hold sequence grant on {schema}.{tbl}")
+
+        # Audit metadata records all 11 tables and exact 7 newly added tables
+        audit = self.matrix["tools_live_readonly_audit"]
+        self.assertEqual(audit["role"], "sv_m1c_ops")
+        self.assertEqual(audit["mode"], "SELECT_ONLY")
+        self.assertEqual(audit["tables"], sorted(f"{s}.{t}" for s, t in expected_r4_all))
+        self.assertEqual(audit["newly_added_tables"], sorted(f"{s}.{t}" for s, t in expected_r4_new))
+
+        # Execution isolation: sv_m1c_ops can ONLY read the 2 live_* tables (never broker_execution_* or risk_audit_log)
+        self.assertEqual(
+            sorted(schemas["execution"].keys()),
+            ["live_account_observations_v1", "live_submission_control_v1"],
+        )
+        for tbl in ("live_account_observations_v1", "live_submission_control_v1"):
+            self.assertEqual(schemas["execution"][tbl]["privileges"], ["SELECT"])
+            self.assertTrue(schemas["execution"][tbl].get("conditional_if_exists"))
+            self.assertIn(f"IF to_regclass('execution.{tbl}') IS NOT NULL THEN", self.grants_sql)
+
+        # Mutation RED #1: removing ANY of the 11 tools/live tables from sv_m1c_ops turns policy validator RED
+        for schema, tbl in expected_r4_all:
+            if (schema, tbl) == ("ops", "scheduler_execution_tickets_v1"):
+                needle = f"GRANT SELECT, UPDATE ON TABLE {schema}.{tbl} TO sv_m1c_ops;"
+            else:
+                needle = f"GRANT SELECT ON TABLE {schema}.{tbl} TO sv_m1c_ops;"
+            self.assertIn(needle, self.grants_sql, f"Expected grant line missing: {needle}")
+            mutated = self.grants_sql.replace(needle, f"-- removed {schema}.{tbl}", 1)
+            errs = bwg.validate_sql_policy(mutated, self.roles_sql)
+            self.assertTrue(
+                any(f"{schema}.{tbl}" in e for e in errs),
+                f"Mutation RED failed: removing sv_m1c_ops SELECT on {schema}.{tbl} was not caught ({errs})",
+            )
+
+        # Mutation RED #2: escalating ANY of the 7 newly added tables to include writes turns policy validator RED
+        for schema, tbl in expected_r4_new:
+            needle = f"GRANT SELECT ON TABLE {schema}.{tbl} TO sv_m1c_ops;"
+            mutated = self.grants_sql.replace(
+                needle,
+                f"GRANT SELECT, INSERT ON TABLE {schema}.{tbl} TO sv_m1c_ops;",
+                1,
+            )
+            errs = bwg.validate_sql_policy(mutated, self.roles_sql)
+            self.assertTrue(
+                any(f"{schema}.{tbl}" in e or "write grant on execution" in e for e in errs),
+                f"Mutation RED failed: write escalation on {schema}.{tbl} was not caught ({errs})",
+            )
+
+        # Dynamic scanner test: when tools/live/*.py exists in tree, extracts ONLY read-only PG-native SELECTs
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            live_dir = tmp_root / "tools" / "live"
+            live_dir.mkdir(parents=True)
+            (live_dir / "live_db_reader.py").write_text(
+                'Q_OK = "SELECT id FROM paper.paper_orders WHERE account_id = $1"\n'
+                'Q_EXEC = "SELECT sequence FROM execution.live_submission_control_v1 ORDER BY sequence"\n'
+                'Q_LOCK = "SELECT id FROM paper.paper_accounts WHERE id = $1 FOR UPDATE"\n'
+                'Q_WRITE = "INSERT INTO paper.paper_orders (id) VALUES ($1)"\n',
+                encoding="utf-8",
+            )
+            (live_dir / "t8_sim_harness.py").write_text(
+                'Q_SIM = "SELECT id FROM paper.paper_positions WHERE id = $1"\n',
+                encoding="utf-8",
+            )
+            (live_dir / "test_live_reader.py").write_text(
+                'Q_TEST = "SELECT id FROM core.users WHERE id = $1"\n',
+                encoding="utf-8",
+            )
+            found, scanned = bwg.scan_tools_live_readonly_tables(repo_root=tmp_root)
+            self.assertEqual(scanned, ["tools/live/live_db_reader.py"])
+            self.assertEqual(
+                sorted(found.keys()),
+                [("execution", "live_submission_control_v1"), ("paper", "paper_orders")],
+            )
 
 
 if __name__ == "__main__":

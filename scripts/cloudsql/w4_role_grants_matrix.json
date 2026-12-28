@@ -3604,6 +3604,7 @@
             "source_file_count": 1
           },
           "applied_sql_v1": {
+            "conditional_if_exists": true,
             "object_type": "table",
             "privileges": [
               "SELECT"
@@ -4964,6 +4965,7 @@
     "sv_m1c_ops": {
       "allowed_schemas": [
         "core",
+        "execution",
         "learning",
         "market",
         "ops",
@@ -4972,15 +4974,13 @@
         "sv_mirror"
       ],
       "callers": [
-        "M1-c operational backfill, parity verification, and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)"
+        "M1-c operational backfill, parity verification, R4 gate / trial preflight read-only collection (tools/live/*), and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)"
       ],
       "can_login": false,
       "category": "ops_tools",
       "connection_limit": 6,
       "default_transaction_read_only": "off",
-      "denied_schemas": [
-        "execution"
-      ],
+      "denied_schemas": [],
       "idle_in_transaction_session_timeout": "60s",
       "lock_timeout": "10s",
       "managed_by": "card-990",
@@ -5026,6 +5026,26 @@
               "id"
             ],
             "source_file_count": 11
+          }
+        },
+        "execution": {
+          "live_account_observations_v1": {
+            "conditional_if_exists": true,
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "live_submission_control_v1": {
+            "conditional_if_exists": true,
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
           }
         },
         "learning": {
@@ -5797,7 +5817,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 1
+            "source_file_count": 2
           },
           "ops_chain_stage_transitions_v1": {
             "object_type": "table",
@@ -5821,7 +5841,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 1
+            "source_file_count": 2
           },
           "post_verify_task_receipts_v1": {
             "object_type": "table",
@@ -5847,7 +5867,7 @@
               "UPDATE"
             ],
             "sequence_columns": [],
-            "source_file_count": 2
+            "source_file_count": 3
           },
           "screener_funnel_items": {
             "object_type": "table",
@@ -5931,9 +5951,49 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 5
+            "source_file_count": 6
+          },
+          "paper_daily_snapshots": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "paper_execution_events": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
           },
           "paper_intraday_nav_risk_v1": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "paper_orders": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "pending_buy_items": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "pending_buy_runs": {
             "object_type": "table",
             "privileges": [
               "SELECT"
@@ -5987,6 +6047,7 @@
             "source_file_count": 1
           },
           "applied_sql_v1": {
+            "conditional_if_exists": true,
             "object_type": "table",
             "privileges": [
               "SELECT"
@@ -6200,9 +6261,9 @@
       "summary": {
         "identity_sequences": 36,
         "mapped_inventory_statements": 273,
-        "read_only_objects": 56,
-        "schema_count": 7,
-        "total_objects": 107,
+        "read_only_objects": 63,
+        "schema_count": 8,
+        "total_objects": 114,
         "write_tables": 51
       },
       "sv_compat_execute": true
@@ -6671,6 +6732,7 @@
             "source_file_count": 1
           },
           "applied_sql_v1": {
+            "conditional_if_exists": true,
             "object_type": "table",
             "privileges": [
               "SELECT"
@@ -10968,5 +11030,37 @@
     "sv_compat.julianday(ts TEXT)",
     "sv_compat.sqlite_date(ts TEXT)",
     "sv_compat.sqlite_datetime(ts TEXT, modifier TEXT DEFAULT NULL)"
-  ]
+  ],
+  "tools_live_readonly_audit": {
+    "conditional_until_ddl": [
+      "execution.live_account_observations_v1",
+      "execution.live_submission_control_v1"
+    ],
+    "dynamic_scan_files": [],
+    "mode": "SELECT_ONLY",
+    "newly_added_tables": [
+      "execution.live_account_observations_v1",
+      "execution.live_submission_control_v1",
+      "paper.paper_daily_snapshots",
+      "paper.paper_execution_events",
+      "paper.paper_orders",
+      "paper.pending_buy_items",
+      "paper.pending_buy_runs"
+    ],
+    "role": "sv_m1c_ops",
+    "source": "tools/live/ (PR #1000 / Card #1021 R4 gate & trial preflight)",
+    "tables": [
+      "execution.live_account_observations_v1",
+      "execution.live_submission_control_v1",
+      "ops.ops_chain_stage_state_v1",
+      "ops.pipeline_stage_runs",
+      "ops.scheduler_execution_tickets_v1",
+      "paper.l4_portfolio_plans_v1",
+      "paper.paper_daily_snapshots",
+      "paper.paper_execution_events",
+      "paper.paper_orders",
+      "paper.pending_buy_items",
+      "paper.pending_buy_runs"
+    ]
+  }
 }

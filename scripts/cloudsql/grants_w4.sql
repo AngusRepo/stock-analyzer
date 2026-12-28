@@ -1670,13 +1670,20 @@ BEGIN
   IF v_seq IS NOT NULL THEN EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO sv_gateway', v_seq); END IF;
 
   -- --------------------------------------------------------------------------
-  -- Role: sv_m1c_ops (schemas=7, objects=107, write_tables=51, sequences=36)
+  -- Role: sv_m1c_ops (schemas=8, objects=114, write_tables=51, sequences=36)
   -- --------------------------------------------------------------------------
   GRANT USAGE ON SCHEMA core TO sv_m1c_ops;
   GRANT SELECT ON TABLE core.daily_recommendations TO sv_m1c_ops;
   GRANT SELECT, INSERT, UPDATE ON TABLE core.market_risk TO sv_m1c_ops;
   GRANT SELECT ON TABLE core.market_risk_quality_v1 TO sv_m1c_ops;
   GRANT SELECT, INSERT, UPDATE ON TABLE core.stocks TO sv_m1c_ops;
+  GRANT USAGE ON SCHEMA execution TO sv_m1c_ops;
+  IF to_regclass('execution.live_account_observations_v1') IS NOT NULL THEN
+    GRANT SELECT ON TABLE execution.live_account_observations_v1 TO sv_m1c_ops;
+  END IF;
+  IF to_regclass('execution.live_submission_control_v1') IS NOT NULL THEN
+    GRANT SELECT ON TABLE execution.live_submission_control_v1 TO sv_m1c_ops;
+  END IF;
   GRANT USAGE ON SCHEMA learning TO sv_m1c_ops;
   GRANT SELECT, INSERT, DELETE ON TABLE learning.active8_ensemble_artifacts_v1 TO sv_m1c_ops;
   GRANT SELECT ON TABLE learning.active8_ensemble_pointer_v1 TO sv_m1c_ops;
@@ -1776,7 +1783,12 @@ BEGIN
   GRANT USAGE ON SCHEMA paper TO sv_m1c_ops;
   GRANT SELECT ON TABLE paper.l4_portfolio_head_v1 TO sv_m1c_ops;
   GRANT SELECT ON TABLE paper.l4_portfolio_plans_v1 TO sv_m1c_ops;
+  GRANT SELECT ON TABLE paper.paper_daily_snapshots TO sv_m1c_ops;
+  GRANT SELECT ON TABLE paper.paper_execution_events TO sv_m1c_ops;
   GRANT SELECT ON TABLE paper.paper_intraday_nav_risk_v1 TO sv_m1c_ops;
+  GRANT SELECT ON TABLE paper.paper_orders TO sv_m1c_ops;
+  GRANT SELECT ON TABLE paper.pending_buy_items TO sv_m1c_ops;
+  GRANT SELECT ON TABLE paper.pending_buy_runs TO sv_m1c_ops;
   GRANT USAGE ON SCHEMA research TO sv_m1c_ops;
   GRANT SELECT, INSERT ON TABLE research.research_trial_observations_v1 TO sv_m1c_ops;
   GRANT SELECT, INSERT ON TABLE research.research_trial_runs_v1 TO sv_m1c_ops;

@@ -1829,6 +1829,10 @@ def _w4_grant_parity_failures(cur: Any) -> list[str]:
     for role, spec in matrix["roles"].items():
         for schema, tables in spec["schemas"].items():
             for table, meta in tables.items():
+                if meta.get("conditional_if_exists"):
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{schema}.{table}",))
+                    if not bool(cur.fetchone()[0]):
+                        continue
                 expected.update((role, schema, table, priv) for priv in meta["privileges"])
         expected_seqs.extend((role, s["schema"], s["table"], s["column"]) for s in spec["sequences"])
 

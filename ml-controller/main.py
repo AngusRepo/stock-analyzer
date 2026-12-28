@@ -19,6 +19,7 @@ import asyncio
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from services.json_logging import RootTicketMiddleware, configure_json_logging
+from services.write_freeze import WriteFreezeMiddleware
 
 # One JSON object per log line (Cloud Logging jsonPayload); same levels as before (root WARNING).
 configure_json_logging()
@@ -70,6 +71,8 @@ def _cors_origins() -> list[str]:
     ]
     return list(dict.fromkeys(origin for origin in defaults if origin))
 
+# Card #1019 (SPEC §8.2 #1–#3): Global write-freeze gate for all non-allowlisted mutating HTTP routes.
+app.add_middleware(WriteFreezeMiddleware)
 # L1 correlation: the Worker's X-Root-Ticket-Id reaches every log line and Cloud Run Job env.
 app.add_middleware(RootTicketMiddleware)
 app.add_middleware(

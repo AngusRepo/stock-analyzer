@@ -19,6 +19,7 @@ from services.broker_execution_repository import D1BrokerExecutionRepository
 from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
 from services.finlab_live_submit_service import run_finlab_live_submit
 from services.finlab_execution_shadow_service import run_finlab_execution_shadow
+from services.write_freeze import WriteFreezeMiddleware, get_write_freeze_status_report
 
 
 SERVICE_ROLE = os.environ.get("EXECUTION_GATEWAY_SERVICE_ROLE", "")
@@ -58,6 +59,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="StockVision Execution Gateway", version="1.0.0", lifespan=lifespan)
+app.add_middleware(WriteFreezeMiddleware)
 
 
 @app.get("/health")
@@ -74,6 +76,13 @@ def health() -> dict[str, Any]:
         "provenance": {"sourceSha": os.environ.get("STOCKVISION_SOURCE_SHA", "")},
         "gateway": state,
     }
+
+
+@app.get("/v1/write-freeze")
+def write_freeze_status(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _verify_service_token(authorization)
+    report = get_write_freeze_status_report(service_version=app.version, bypass_cache=True)
+    return {"write_freeze_active": bool(report["active"]), "write_freeze": report}
 
 
 @app.post("/v1/execute")

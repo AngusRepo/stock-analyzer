@@ -1,9 +1,21 @@
 import { resolveApiBase } from '../const'
+import {
+  isMaintenanceWriteFreezeActive,
+  setMaintenanceWriteFreezeActive,
+  syncWriteFreezeFromResponse,
+  WRITE_FREEZE_EVENT,
+} from './writeFreezeState'
+
+export {
+  isMaintenanceWriteFreezeActive,
+  setMaintenanceWriteFreezeActive,
+  WRITE_FREEZE_EVENT,
+}
 
 export const apiBase = resolveApiBase()
 export const AUTH_TOKEN_EVENT = 'stockvision:auth-token'
 
-let token: string | null = sessionStorage.getItem('sv_token')
+let token: string | null = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('sv_token') : null
 
 function formatApiError(path: string, status: number, statusText: string, payload: any): string {
   const serverMessage = typeof payload?.error === 'string' && payload.error.trim()
@@ -89,8 +101,12 @@ export async function apiRequest<T>(
     }
     if (!response.ok) {
       const payload = await response.json().catch(() => ({})) as any
+      if (response.status === 503 && payload?.error === 'maintenance_write_freeze') {
+        setMaintenanceWriteFreezeActive(true)
+      }
       throw new Error(formatApiError(path, response.status, response.statusText, payload))
     }
+    syncWriteFreezeFromResponse(response)
     return response.json()
   } catch (error) {
     if (timeoutTriggered) throw new Error(`Request timeout after ${timeoutMs}ms (${path}).`)

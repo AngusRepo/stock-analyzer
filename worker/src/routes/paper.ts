@@ -12,6 +12,7 @@
  */
 
 import { readThroughWorkerCache, requestWaitUntil, workerReadCacheKey } from '../lib/workerReadCache'
+import { isWriteFrozenEnv, WRITE_FREEZE_MAINTENANCE_BANNER } from '../lib/writeFreeze'
 import { Hono, type Context } from 'hono'
 import { loadPositionL4Context, positionL4Assessment } from '../lib/positionL4Assessment'
 import { loadPendingDisplayContext } from '../lib/pendingBuyDisplayContext'
@@ -754,7 +755,11 @@ paper.get('/account', async (c) => {
   ).bind(ACCOUNT_ID).first<any>()
 
 if (!acc) return c.json({ error: '找不到 paper account，請先完成 migration' }, 404)
-  return c.json({ status: 'success', account: acc })
+  return c.json({
+    status: 'success',
+    account: acc,
+    ...(isWriteFrozenEnv(c.env) ? { maintenance: WRITE_FREEZE_MAINTENANCE_BANNER } : {}),
+  })
 })
 
 // GET /api/paper/positions — open positions plus settlement summary.
@@ -990,6 +995,7 @@ paper.get('/positions', async (c) => {
       total_pnl:        corporateBounds.complete ? Math.round(totalPnl) : null,
       total_pnl_pct:    corporateBounds.complete ? Math.round(totalPnlPct * 100) / 100 : null,
     },
+    ...(isWriteFrozenEnv(c.env) ? { maintenance: WRITE_FREEZE_MAINTENANCE_BANNER } : {}),
   })
 })
 
@@ -1283,7 +1289,11 @@ paper.get('/display-quotes', async (c) => {
     // 加權／櫃買／台指期與個股同一次 proxy 呼叫、同一個 10 秒快取；舊版 proxy 沒有 market 時三格都是 null。
     const result = {prices:projectDisplayQuotes(payload.data??{},symbols,Date.now()),market:projectDisplayMarket(payload.market,Date.now()),status:'ok',observed_at:new Date().toISOString()}
     c.executionCtx.waitUntil(cache.put(key,new Response(JSON.stringify(result),{headers:{'Content-Type':'application/json','Cache-Control':'public, max-age=10'}})))
-    return c.json(result)
+    return c.json(
+      isWriteFrozenEnv(c.env)
+        ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
+        : result,
+    )
   } catch { return c.json({prices:{},market:null,status:'unavailable'},503) }
 })
 
@@ -1421,7 +1431,11 @@ paper.get('/bar-health', async (c) => {
   try {
     const result = await cachedPaperRead(c, 'paper:bar-health:v1', today, 60,
       () => loadBarHealth(paperDomainDatabase(c.env), { accountId: ACCOUNT_ID, today }), undefined, { memoryOnly: true })
-    return c.json(result)
+    return c.json(
+      isWriteFrozenEnv(c.env)
+        ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
+        : result,
+    )
   } catch (error) {
     console.warn('[paper/bar-health] read failed:', error)
     return c.json({ status: 'error', error: 'bar_health_unavailable' }, 503)
@@ -1482,7 +1496,11 @@ paper.get('/drawdown-check', async (c) => {
       (value) => !tradingConfigFailed
         && !('status' in value.own_trades)
         && ![value.references.backtest_mdd, value.references.mc_p95].some((r) => r.status === 'missing' && /_query_failed$/.test(r.reason)))
-    return c.json(result)
+    return c.json(
+      isWriteFrozenEnv(c.env)
+        ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
+        : result,
+    )
   } catch (error) {
     console.warn('[paper/drawdown-check] read failed:', error)
     return c.json({ status: 'error', error: 'drawdown_check_unavailable' }, 503)
@@ -1529,7 +1547,11 @@ paper.get('/portfolio-risk', async (c) => {
         }),
       }
     }, () => !degraded)
-    return c.json(result)
+    return c.json(
+      isWriteFrozenEnv(c.env)
+        ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
+        : result,
+    )
   } catch (error) {
     console.warn('[paper/portfolio-risk] read failed:', error)
     return c.json({ status: 'error', error: 'portfolio_risk_unavailable' }, 503)
@@ -1557,7 +1579,11 @@ paper.get('/account-risk-state', async (c) => {
       isAccountRiskStateCacheable,
       { memoryOnly: true },
     )
-    return c.json(result)
+    return c.json(
+      isWriteFrozenEnv(c.env)
+        ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
+        : result,
+    )
   } catch (error) {
     console.warn('[paper/account-risk-state] read failed:', error)
     return c.json({ status: 'error', error: 'account_risk_state_unavailable' }, 503)

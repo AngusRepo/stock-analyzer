@@ -63,6 +63,11 @@ import { paper } from './routes/paper'
 import { runIntradayCheck } from './lib/paperEntryTasks'
 import { setupMorningPendingBuys } from './lib/pendingBuyOrchestrator'
 import { workerErrorResponse } from './lib/workerErrorResponse'
+import {
+  checkWriteFreeze,
+  WRITE_FREEZE_KV_KEY,
+  writeFreezeMiddleware,
+} from './lib/writeFreeze'
 
 export const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 app.onError(workerErrorResponse)
@@ -127,6 +132,7 @@ app.use('/api/*', cors({
     return allowed.has(origin) ? origin : null
   },
   allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
+  exposeHeaders: ['X-Write-Freeze', 'X-Maintenance-Mode'],
   allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   credentials: true,
   // Every API call is cross-origin with Authorization, so each needs a preflight. Without
@@ -146,6 +152,9 @@ app.use('*', async (c, next) => {
     c.res.headers.set('Content-Security-Policy', "default-src 'none'")
   }
 })
+
+// Card #1019 (SPEC §8.2 #1–#3): Global write-freeze gate for all non-allowlisted mutating HTTP routes.
+app.use('*', writeFreezeMiddleware())
 
 app.route('/api/auth',      auth)
 app.route('/api/stocks',    stocks)
@@ -192,7 +201,19 @@ export default {
       return
     }
     await withWorkerLearningMirror(env, ctx, (effectiveEnv) =>
-      withOpsRuntimeScope(effectiveEnv, () => handleScheduledCron(event, effectiveEnv, ctx)),
+      withOpsRuntimeScope(effectiveEnv, async () => {
+        const freeze = await checkWriteFreeze(effectiveEnv, { waitUntil: (promise) => ctx.waitUntil(promise) })
+        if (freeze.frozen) {
+          console.warn(JSON.stringify({
+            event: 'write_freeze_scheduled_skipped',
+            key: WRITE_FREEZE_KV_KEY,
+            cron: event.cron,
+            checked_at_utc: freeze.checkedAtUtc,
+          }))
+          return
+        }
+        return handleScheduledCron(event, effectiveEnv, ctx)
+      }),
     )
   },
 
@@ -202,6 +223,22 @@ export default {
     ctx: ExecutionContext,
   ): Promise<void> {
     await withWorkerLearningMirror(env, ctx, async (effectiveEnv) => {
+      const freeze = await checkWriteFreeze(effectiveEnv, { waitUntil: (promise) => ctx.waitUntil(promise) })
+      if (freeze.frozen) {
+        console.warn(JSON.stringify({
+          event: 'write_freeze_queue_deferred',
+          key: WRITE_FREEZE_KV_KEY,
+          batch_size: batch.messages.length,
+          delay_seconds: 3600,
+          // SPEC §8.5: never drop/ack messages during write_freeze; defer with 3,600s retry delay.
+          messages: batch.messages.map((m) => ({ id: m.id, attempts: m.attempts, body: m.body })),
+          checked_at_utc: freeze.checkedAtUtc,
+        }))
+        for (const msg of batch.messages) {
+          msg.retry({ delaySeconds: 3600 })
+        }
+        return
+      }
       // One scope per message: a ticket bound while handling one message never leaks into the next.
       for (const msg of batch.messages) {
         await withOpsRuntimeScope(effectiveEnv, async () => {

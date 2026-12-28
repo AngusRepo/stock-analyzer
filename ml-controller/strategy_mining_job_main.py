@@ -1973,6 +1973,10 @@ def main() -> int:
         from pg_mirror.hook import install as install_pg_mirror_hook
 
         install_pg_mirror_hook(source="controller:strategy-mining-research")
+    from services.write_freeze import guard_cloud_run_job_write_freeze
+
+    if guard_cloud_run_job_write_freeze("strategy-mining-research") is not None:
+        return 0
     global _LAST_CANARY_SUMMARY
     started = time.time()
     canary = _is_canary_mode()

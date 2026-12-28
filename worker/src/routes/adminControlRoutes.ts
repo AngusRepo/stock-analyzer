@@ -20,6 +20,7 @@ import {
 import { operatorAlertDelivered, sendOperatorAlertBestEffort } from '../lib/operatorAlert'
 import type { Bindings, Variables } from '../types'
 import { hasServiceToken, requireAdminOrServiceToken } from '../lib/auth'
+import { clearWriteFreezeFlag } from '../lib/writeFreeze'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import { resolveReportDeliveryChannel } from '../lib/reportDeliveryChannel'
 import { optionalLegacyDatabase } from '../lib/legacyDatabase'
@@ -2305,3 +2306,15 @@ async function handleSchedulerCallback(c: any) {
 
 adminControlRoutes.post('/api/admin/scheduler-callback', handleSchedulerCallback)
 adminControlRoutes.post('/api/admin/cron-callback', handleSchedulerCallback)
+
+// Card #1019 #5: Hardcoded-allowlisted authenticated unfreeze endpoint (must stay reachable while frozen).
+adminControlRoutes.post('/api/admin/maintenance/write-freeze/unfreeze', async (c) => {
+  const authError = await requireServiceToken(c)
+  if (authError) return authError
+  try {
+    const receipt = await clearWriteFreezeFlag(c.env)
+    return c.json(receipt)
+  } catch (error: any) {
+    return c.json({ ok: false, error: error?.message ?? 'write_freeze_clear_failed' }, 503)
+  }
+})

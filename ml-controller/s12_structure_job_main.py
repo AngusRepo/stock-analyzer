@@ -80,6 +80,10 @@ def _run_node(run_date: str, run_id: str, source: str) -> dict:
 
 
 async def _run() -> int:
+    from services.write_freeze import async_guard_cloud_run_job_write_freeze
+
+    if await async_guard_cloud_run_job_write_freeze("s12-structure-batch") is not None:
+        return 0
     run_date = os.environ.get("S12_STRUCTURE_RUN_DATE", "").strip()
     run_id = os.environ.get(
         "S12_STRUCTURE_RUN_ID",

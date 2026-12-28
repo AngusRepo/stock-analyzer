@@ -32,6 +32,7 @@ COPY --chown=stockvision:stockvision ml-controller/services/predictions_run_cont
 COPY --chown=stockvision:stockvision ml-controller/services/immutable_snapshot_cache.py /app/services/immutable_snapshot_cache.py
 COPY --chown=stockvision:stockvision ml-controller/services/read_singleflight.py /app/services/read_singleflight.py
 COPY --chown=stockvision:stockvision ml-controller/services/verified_read_observation.py /app/services/verified_read_observation.py
+COPY --chown=stockvision:stockvision ml-controller/services/write_freeze.py /app/services/write_freeze.py
 
 # The commit this image was built from (cloudbuild.execution-gateway.yaml passes _SOURCE_SHA); /health reports it
 # as provenance.sourceSha. Baked into the image, so a revision deployed from this image cannot report another commit.

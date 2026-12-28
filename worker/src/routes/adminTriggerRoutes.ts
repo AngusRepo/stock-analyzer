@@ -3,6 +3,11 @@ import { twToday } from '../lib/dateUtils'
 import { resolveEveningWatchdogBusinessDate } from '../lib/eveningWatchdogBusinessDate'
 import { resolveActive8DailyBusinessDate } from '../lib/active8DailyBusinessDate'
 import { requireServiceToken } from '../lib/auth'
+import { requestWaitUntil, shouldBypassWorkerReadCache } from '../lib/workerReadCache'
+import {
+  formatWriteFreezeStatusPayload,
+  getWriteFreezeStatusReport,
+} from '../lib/writeFreeze'
 import type { Bindings, Variables } from '../types'
 import type { SchedulerCallbackContext, TaskHandler } from '../lib/adminTriggerTaskMap'
 import { resolveNextTwSessionClosure, shouldRunScheduledTask } from '../lib/schedulerPolicy'
@@ -663,7 +668,15 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
   routes.get('/api/admin/trigger-health', async (c) => {
     const authError = await requireServiceToken(c)
     if (authError) return authError
-    return c.json({ ok: true, date: twToday() })
+    const bypassCache = shouldBypassWorkerReadCache(c.req.query('fresh'))
+    const report = await getWriteFreezeStatusReport(c.env, { bypassCache, waitUntil: requestWaitUntil(c) })
+    c.header('Cache-Control', 'private, no-store')
+    return c.json({
+      ok: true,
+      date: twToday(),
+      write_freeze_active: report.frozen,
+      write_freeze: formatWriteFreezeStatusPayload(report),
+    })
   })
 
   return routes

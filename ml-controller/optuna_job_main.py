@@ -439,7 +439,12 @@ async def _execute_research_sweep_with_bounded_retry(
 
 
 async def _run() -> int:
+    from services.write_freeze import async_guard_cloud_run_job_write_freeze
+
     mode = os.environ.get("OPTUNA_JOB_MODE", "research_sweep").strip().lower()
+    job_label = "weekly-backtest-research" if mode == "weekly_backtest" else "optuna-research-sweep"
+    if await async_guard_cloud_run_job_write_freeze(job_label) is not None:
+        return 0
     if mode not in {"research_sweep", "per_regime", "parameter_validation", "weekly_backtest", "ga_shadow_daily", "weekly_operations"}:
         raise RuntimeError(f"unsupported OPTUNA_JOB_MODE={mode}")
 

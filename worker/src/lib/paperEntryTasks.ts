@@ -2979,6 +2979,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       env: env as any,
       intent: orderIntent,
       snapshots: shadowSnapshots,
+      quoteMaxAgeMs,
       referencePrice: shadowBand.referencePrice,
       limitUp: shadowBand.limitUp ?? 0,
       limitDown: shadowBand.limitDown ?? 0,

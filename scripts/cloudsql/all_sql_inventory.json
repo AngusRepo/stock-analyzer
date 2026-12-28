@@ -6014,6 +6014,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "execution:read:30dc997fc1720c27",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "execution:read:86c764d7bf4e19d4",
       "file": "tools/live/live_db_reader.py",
       "function": "<module>",
@@ -6058,7 +6080,7 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "execution:read:b93521d8dd45f562",
+      "statement_key": "execution:read:d30ef7852bcbd557",
       "file": "tools/live/live_db_reader.py",
       "function": "<module>",
       "runtime": "tools_scripts",
@@ -6080,8 +6102,8 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "execution:read:d30ef7852bcbd557",
-      "file": "tools/live/live_db_reader.py",
+      "statement_key": "execution:read:306aab1dd8cf9f3e",
+      "file": "tools/live/r4_gate_collect.py",
       "function": "<module>",
       "runtime": "tools_scripts",
       "domain": "execution",
@@ -6125,28 +6147,6 @@
     },
     {
       "statement_key": "execution:read:5cc355c460a59f5c",
-      "file": "tools/live/r4_gate_collect.py",
-      "function": "<module>",
-      "runtime": "tools_scripts",
-      "domain": "execution",
-      "domains": [
-        "execution"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "live_account_observations_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
-      "pg_native_status": "offline_tool_exempt",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "execution:read:bdc17b0134a3d707",
       "file": "tools/live/r4_gate_collect.py",
       "function": "<module>",
       "runtime": "tools_scripts",

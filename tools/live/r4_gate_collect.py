@@ -76,7 +76,7 @@ ACCOUNT_OBSERVATION_NEXT_SCOPE_SQL = (
 ACCOUNT_OBSERVATION_MAX_SCOPES = 64
 ACCOUNT_OBSERVATION_LATEST_SQL = (
     "SELECT account_scope,request_id,observed_at FROM live_account_observations_v1 "
-    "WHERE account_scope=? ORDER BY observed_at DESC LIMIT 1"
+    "WHERE account_scope=? ORDER BY observed_at DESC, request_id DESC LIMIT 1"
 )
 ACCOUNT_OBSERVATION_GET_SQL = (
     "SELECT payload_json,sha256 FROM live_account_observations_v1 "
@@ -1102,13 +1102,19 @@ class Collector:
         else:
             self.gaps.append("signal_artifact_missing")
         obs = self.account_observation(as_of=as_of)
-        # Any unpreserved day that failed routing or DB connectivity MUST be excluded from
-        # `paper_days` / `net_excess_days` so it can NEVER be counted as passing.
-        failed_day_set = set(self._not_received_by_day)
-        if failed_day_set:
-            paper_days = [r for r in paper_days if r["date"] not in failed_day_set or r["date"] in preserved_paper]
+        # Any unpreserved day whose paper/ops read failed MUST be excluded from
+        # `net_excess_days` so partial returns are never retained for a failed day.
+        # Already-collected `paper_days` rows are NOT removed when a later domain
+        # (e.g. `execution`) fails, so G1's trading_days count stays readable while
+        # `gates["collection"]` (and G7) still fail closed on `not_received_days`.
+        paper_ops_failed_days = {
+            day
+            for day, info in self._not_received_by_day.items()
+            if set(info.get("failed_domains") or ()) & {"paper", "ops"}
+        }
+        if paper_ops_failed_days:
             net_excess_days = [
-                r for r in net_excess_days if r["date"] not in failed_day_set or r["date"] in preserved_net
+                r for r in net_excess_days if r["date"] not in paper_ops_failed_days or r["date"] in preserved_net
             ]
         evidence["paper_days"] = paper_days
         evidence["net_excess_days"] = net_excess_days
@@ -1146,6 +1152,324 @@ class Collector:
         return evidence
 
 
+HISTORY_PARITY_SCHEMA = "r4-history-parity-v1"
+HISTORY_PARITY_DOMAINS: tuple[str, ...] = ("paper", "ops")
+COLLECTED_HEALTH_FIELDS: tuple[str, ...] = (
+    "pending_buys_after_0845",
+    "nav_quote_date_mismatch",
+    "paper_execution_scope_violation",
+    "evening_chain_incomplete",
+)
+NET_EXCESS_COMPARE_FIELDS: tuple[str, ...] = (
+    "one_way_turnover",
+    "paper_account_return",
+    "gross_excess",
+)
+
+
+def _parity_values_match(d1_val: Any, pg_val: Any) -> bool:
+    if isinstance(d1_val, bool) or isinstance(pg_val, bool):
+        return type(d1_val) is type(pg_val) and d1_val == pg_val
+    if isinstance(d1_val, (int, float)) and isinstance(pg_val, (int, float)):
+        a, b = float(d1_val), float(pg_val)
+        return math.isfinite(a) and math.isfinite(b) and math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-12)
+    return d1_val == pg_val
+
+
+def _index_receipt_rows_by_date(rows: Any, field_name: str) -> tuple[dict[str, Mapping[str, Any]], list[str]]:
+    if not isinstance(rows, list):
+        return {}, [f"d1_evidence_malformed:{field_name}"]
+    indexed: dict[str, Mapping[str, Any]] = {}
+    errors: list[str] = []
+    for row in rows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("date"), str):
+            errors.append(f"d1_evidence_malformed_row:{field_name}")
+            continue
+        day = row["date"]
+        if day in indexed:
+            errors.append(f"d1_evidence_duplicate_date:{field_name}:{day}")
+            continue
+        indexed[day] = row
+    return indexed, errors
+
+
+def verify_history_against_d1(
+    *,
+    policy: Mapping[str, Any],
+    manual: Mapping[str, Any],
+    d1_evidence: Mapping[str, Any],
+    query: Query,
+    kv_get: KvGet,
+    now: datetime,
+    history_start: str | None = None,
+    history_end: str | None = None,
+    read_manifest: ReadManifest | None = None,
+    read_merged_at: ReadMergedAt | None = None,
+    verify_main_commit: VerifyMainCommit | None = None,
+) -> dict[str, Any]:
+    """Post-cutover read-only historical parity verification (SA 裁示 #1).
+
+    Re-collects every trading day in `[history_start, history_end]` (defaulting to the
+    pre-cutover D1 receipt's `[calendar_start, as_of]`, e.g. `2026-12-24..2027-01-08`)
+    exclusively from Cloud SQL (PG) with ZERO D1 reads, then compares day-by-day and
+    gate-by-gate (`G1_identity`, `G2_health`, `G4_net_excess`) against `d1_evidence`.
+
+    Any missing imported row (e.g. missing `pending_buy_items` turning a FAIL day into PASS),
+    any single gate discrepancy on any day, any `not_received` PG read, or any domain not
+    routed to `cloudsql` returns `overall = "FAIL"` with exact `date`, `gate`, `d1_value`,
+    and `pg_value`.
+    """
+    generated_at = now.astimezone(timezone.utc).isoformat()
+    raw_sources: dict[str, str] = {}
+    if hasattr(query, "domain_sources") and isinstance(getattr(query, "domain_sources"), Mapping):
+        raw_sources = {str(k): str(v) for k, v in getattr(query, "domain_sources").items()}
+
+    d1_before = int(getattr(query, "total_d1_queries", 0))
+    pg_before = int(getattr(query, "total_pg_queries", 0))
+
+    errors: list[str] = []
+    mismatches: list[dict[str, Any]] = []
+    per_day_status: dict[str, dict[str, Any]] = {}
+
+    def _finish(
+        *,
+        h_start: str | None,
+        h_end: str | None,
+        days: list[str],
+        d1_sha: str | None,
+        d1_src: str | None,
+        not_received: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        d1_exec = int(getattr(query, "total_d1_queries", d1_before)) - d1_before
+        pg_exec = int(getattr(query, "total_pg_queries", pg_before)) - pg_before
+        if d1_exec != 0:
+            errors.append(f"unexpected_d1_queries_executed:{d1_exec}")
+        overall = (
+            "PASS"
+            if (not errors and not mismatches and not not_received and bool(days) and d1_exec == 0)
+            else "FAIL"
+        )
+        return {
+            "schema_version": HISTORY_PARITY_SCHEMA,
+            "generated_at": generated_at,
+            "overall": overall,
+            "history_start": h_start,
+            "history_end": h_end,
+            "days_checked": len(days),
+            "days": list(days),
+            "d1_receipt_sha256": d1_sha,
+            "d1_data_source": d1_src,
+            "pg_domain_sources": {d: raw_sources.get(d, live_db.SOURCE_NOT_RECEIVED) for d in HISTORY_PARITY_DOMAINS},
+            "d1_queries_executed": d1_exec,
+            "pg_queries_executed": pg_exec,
+            "mismatch_count": len(mismatches),
+            "mismatches": mismatches,
+            "not_received_days": not_received,
+            "per_day_status": per_day_status,
+            "errors": errors,
+        }
+
+    # 1. Validate D1 baseline receipt fail-closed.
+    if not isinstance(d1_evidence, Mapping) or d1_evidence.get("schema_version") != "r4-gate-evidence-v1":
+        errors.append("d1_evidence_schema_invalid")
+        return _finish(h_start=history_start, h_end=history_end, days=[], d1_sha=None, d1_src=None, not_received=[])
+
+    try:
+        d1_sha = gate.sha256_of(dict(d1_evidence))
+    except (TypeError, ValueError):
+        errors.append("d1_evidence_not_canonical_json")
+        return _finish(h_start=history_start, h_end=history_end, days=[], d1_sha=None, d1_src=None, not_received=[])
+
+    raw_d1_src = d1_evidence.get("data_source")
+    if raw_d1_src is None:
+        d1_src = "d1_legacy"
+    elif raw_d1_src == live_db.SOURCE_D1:
+        d1_src = live_db.SOURCE_D1
+    else:
+        errors.append(f"d1_evidence_not_from_d1:{raw_d1_src}")
+        return _finish(
+            h_start=history_start,
+            h_end=history_end,
+            days=[],
+            d1_sha=d1_sha,
+            d1_src=str(raw_d1_src),
+            not_received=[],
+        )
+
+    if d1_evidence.get("collection_status", "ok") != "ok" or d1_evidence.get("not_received_days", []) != []:
+        errors.append("d1_evidence_incomplete")
+        return _finish(h_start=history_start, h_end=history_end, days=[], d1_sha=d1_sha, d1_src=d1_src, not_received=[])
+
+    try:
+        d1_cal_start = gate._day(d1_evidence.get("calendar_start"), "d1_evidence.calendar_start")
+        d1_as_of = gate._day(d1_evidence.get("as_of"), "d1_evidence.as_of")
+        start_day = gate._day(history_start, "history_start") if history_start is not None else d1_cal_start
+        end_day = gate._day(history_end, "history_end") if history_end is not None else d1_as_of
+    except gate.EvidenceError as exc:
+        errors.append(f"invalid_history_date:{exc}")
+        return _finish(
+            h_start=history_start,
+            h_end=history_end,
+            days=[],
+            d1_sha=d1_sha,
+            d1_src=d1_src,
+            not_received=[],
+        )
+
+    if start_day > end_day:
+        errors.append(f"invalid_history_range:{start_day}>{end_day}")
+        return _finish(h_start=start_day, h_end=end_day, days=[], d1_sha=d1_sha, d1_src=d1_src, not_received=[])
+    if start_day < d1_cal_start or end_day > d1_as_of:
+        errors.append(f"history_range_outside_d1_receipt:{start_day}..{end_day}!={d1_cal_start}..{d1_as_of}")
+        return _finish(h_start=start_day, h_end=end_day, days=[], d1_sha=d1_sha, d1_src=d1_src, not_received=[])
+
+    # 2. Strict PG-only pre-flight guard: refuse before running a single query if paper or ops is not Cloud SQL.
+    for dom in HISTORY_PARITY_DOMAINS:
+        src = raw_sources.get(dom)
+        if src != live_db.SOURCE_CLOUDSQL:
+            errors.append(f"domain_not_on_cloudsql:{dom}:{src or 'unknown'}")
+    if errors:
+        return _finish(h_start=start_day, h_end=end_day, days=[], d1_sha=d1_sha, d1_src=d1_src, not_received=[])
+
+    def _pg_only_query(domain: str, sql: str, params: list[Any]) -> list[Mapping[str, Any]]:
+        if domain not in HISTORY_PARITY_DOMAINS or raw_sources.get(domain) != live_db.SOURCE_CLOUDSQL:
+            raise live_db.DomainReadUnavailableError(
+                domain=domain,
+                reason="history_parity_non_pg_domain_refused",
+                source=live_db.SOURCE_NOT_RECEIVED,
+            )
+        return query(domain, sql, params)
+
+    # 3. Build calendar window and re-collect exclusively from Cloud SQL (no prior preservation, finalized root status).
+    collector = Collector(
+        policy=policy,
+        manual=manual,
+        query=_pg_only_query,
+        kv_get=kv_get,
+        now=now,
+        read_manifest=read_manifest,
+        read_merged_at=read_merged_at,
+        verify_main_commit=verify_main_commit,
+        domain_sources={
+            "paper": live_db.SOURCE_CLOUDSQL,
+            "ops": live_db.SOURCE_CLOUDSQL,
+            "execution": raw_sources.get("execution", live_db.SOURCE_NOT_RECEIVED),
+        },
+    )
+    as_of, _, days, _ = collector.calendar(start_day)
+    if end_day > as_of:
+        errors.append(f"history_end_after_as_of:{end_day}>{as_of}")
+        return _finish(h_start=start_day, h_end=end_day, days=[], d1_sha=d1_sha, d1_src=d1_src, not_received=[])
+    window = [d for d in days if start_day <= d <= end_day]
+    if not window:
+        errors.append("empty_history_window")
+        return _finish(h_start=start_day, h_end=end_day, days=[], d1_sha=d1_sha, d1_src=d1_src, not_received=[])
+    previous = {d: days[days.index(d) - 1] for d in window if days.index(d) > 0}
+    if len(previous) != len(window):
+        errors.append("calendar_lookback_too_short")
+        return _finish(h_start=start_day, h_end=end_day, days=window, d1_sha=d1_sha, d1_src=d1_src, not_received=[])
+
+    # Re-collect every trading day in the historical window from PG (as_of=None enforces finalized evening-chain root).
+    pg_paper_rows = collector.paper_days(window, previous, as_of=None, preserved=None)
+    pg_net_rows = collector.net_excess_days(window, previous, preserved=None)
+    not_received = [collector._not_received_by_day[d] for d in sorted(collector._not_received_by_day)]
+
+    d1_paper_by_day, d1_paper_errs = _index_receipt_rows_by_date(d1_evidence.get("paper_days"), "paper_days")
+    d1_net_by_day, d1_net_errs = _index_receipt_rows_by_date(d1_evidence.get("net_excess_days"), "net_excess_days")
+    errors.extend(d1_paper_errs)
+    errors.extend(d1_net_errs)
+
+    pg_paper_by_day = {r["date"]: r for r in pg_paper_rows}
+    pg_net_by_day = {r["date"]: r for r in pg_net_rows}
+    identity_fields = tuple(policy["paper"]["identity_fields"])
+
+    # 4. Day-by-day and gate-by-gate comparison.
+    for day in window:
+        day_gate_status: dict[str, str] = {
+            "G1_identity": "PASS",
+            "G2_health": "PASS",
+            "G4_net_excess": "PASS",
+        }
+        day_failed = False
+
+        def _record_mismatch(gate_name: str, field: str, d1_val: Any, pg_val: Any) -> None:
+            nonlocal day_failed
+            day_failed = True
+            day_gate_status[gate_name] = "FAIL"
+            mismatches.append({
+                "date": day,
+                "gate": gate_name,
+                "field": field,
+                "d1_value": d1_val,
+                "pg_value": pg_val,
+            })
+
+        if day in collector._not_received_by_day:
+            info = collector._not_received_by_day[day]
+            _record_mismatch(
+                "collection",
+                "not_received",
+                "received",
+                f"not_received:{','.join(info.get('reasons') or ())}",
+            )
+
+        # G1_identity
+        d1_p = d1_paper_by_day.get(day)
+        pg_p = pg_paper_by_day.get(day)
+        if d1_p is None or pg_p is None:
+            _record_mismatch("G1_identity", "paper_day_present", d1_p is not None, pg_p is not None)
+            _record_mismatch("G2_health", "health_present", d1_p is not None, pg_p is not None)
+        else:
+            d1_id = d1_p.get("identity") if isinstance(d1_p.get("identity"), Mapping) else None
+            pg_id = pg_p.get("identity") if isinstance(pg_p.get("identity"), Mapping) else None
+            if d1_id is None or pg_id is None:
+                _record_mismatch("G1_identity", "identity", d1_id, pg_id)
+            else:
+                all_id_keys = list(dict.fromkeys([*identity_fields, *d1_id.keys(), *pg_id.keys()]))
+                for field in all_id_keys:
+                    d1_v, pg_v = d1_id.get(field), pg_id.get(field)
+                    if d1_v is None or pg_v is None or not _parity_values_match(d1_v, pg_v):
+                        _record_mismatch("G1_identity", field, d1_v, pg_v)
+
+            # G2_health (all DB-sourced counters)
+            d1_h = d1_p.get("health") if isinstance(d1_p.get("health"), Mapping) else None
+            pg_h = pg_p.get("health") if isinstance(pg_p.get("health"), Mapping) else None
+            if d1_h is None or pg_h is None:
+                _record_mismatch("G2_health", "health", d1_h, pg_h)
+            else:
+                for field in COLLECTED_HEALTH_FIELDS:
+                    d1_v, pg_v = d1_h.get(field), pg_h.get(field)
+                    if d1_v is None or pg_v is None or not _parity_values_match(d1_v, pg_v):
+                        _record_mismatch("G2_health", field, d1_v, pg_v)
+
+        # G4_net_excess
+        d1_n = d1_net_by_day.get(day)
+        pg_n = pg_net_by_day.get(day)
+        if d1_n is None or pg_n is None:
+            _record_mismatch("G4_net_excess", "net_excess_day_present", d1_n is not None, pg_n is not None)
+        else:
+            for field in NET_EXCESS_COMPARE_FIELDS:
+                if field == "gross_excess" and field not in d1_n and field not in pg_n:
+                    continue
+                d1_v, pg_v = d1_n.get(field), pg_n.get(field)
+                if d1_v is None or pg_v is None or not _parity_values_match(d1_v, pg_v):
+                    _record_mismatch("G4_net_excess", field, d1_v, pg_v)
+
+        per_day_status[day] = {
+            "status": "FAIL" if day_failed else "PASS",
+            "gates": day_gate_status,
+        }
+
+    return _finish(
+        h_start=start_day,
+        h_end=end_day,
+        days=window,
+        d1_sha=d1_sha,
+        d1_src=d1_src,
+        not_received=not_received,
+    )
+
+
 def _live_sources() -> tuple[Query, KvGet]:
     sys.path.insert(0, str(ROOT / "ml-controller"))
     from services import kv_client
@@ -1169,12 +1493,58 @@ def main(argv: list[str] | None = None) -> int:
                         help="existing pre-cutover evidence JSON whose records <= --preserve-through are preserved untouched")
     parser.add_argument("--preserve-through", default=None,
                         help="YYYY-MM-DD cutoff (defaults to prior-evidence.as_of) for preserving prior records without recalculating")
+    parser.add_argument("--verify-history-against-d1", default=None, type=Path,
+                        help="read-only post-cutover parity check: re-collect pre-cutover history from Cloud SQL (PG) ONLY and compare day-by-day & gate-by-gate against this D1 receipt")
+    parser.add_argument("--history-start", default=None,
+                        help="YYYY-MM-DD start of historical PG vs D1 comparison window (defaults to D1 receipt calendar_start)")
+    parser.add_argument("--history-end", default=None,
+                        help="YYYY-MM-DD end of historical PG vs D1 comparison window (defaults to D1 receipt as_of)")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
+    if (args.history_start is not None or args.history_end is not None) and args.verify_history_against_d1 is None:
+        parser.error("--history-start/--history-end require --verify-history-against-d1")
+    if args.verify_history_against_d1 is not None and args.prior_evidence is not None:
+        parser.error("--verify-history-against-d1 cannot be combined with --prior-evidence")
+
     policy = gate.validate_policy(gate._strict_json(args.policy.read_text(encoding="utf-8")))
     manual = gate._strict_json(args.manual.read_text(encoding="utf-8"))
     if args.account_scope is not None:
         manual = {**manual, "account_scope": args.account_scope}
+
+    if args.verify_history_against_d1 is not None:
+        d1_evidence = gate._strict_json(args.verify_history_against_d1.read_text(encoding="utf-8"))
+        query, kv_get = _live_sources()
+        try:
+            report = verify_history_against_d1(
+                policy=policy,
+                manual=manual,
+                d1_evidence=d1_evidence,
+                query=query,
+                kv_get=kv_get,
+                now=datetime.now(timezone.utc),
+                history_start=args.history_start,
+                history_end=args.history_end,
+            )
+        finally:
+            if hasattr(query, "close") and callable(getattr(query, "close")):
+                query.close()
+        text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+        args.out.write_text(text + "\n", encoding="utf-8")
+        print(json.dumps({
+            "out": str(args.out),
+            "sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "overall": report["overall"],
+            "history_start": report["history_start"],
+            "history_end": report["history_end"],
+            "days_checked": report["days_checked"],
+            "d1_queries_executed": report["d1_queries_executed"],
+            "pg_queries_executed": report["pg_queries_executed"],
+            "mismatch_count": report["mismatch_count"],
+            "mismatches": report["mismatches"],
+            "errors": report["errors"],
+        }, ensure_ascii=False, indent=2))
+        return 0 if report["overall"] == "PASS" else 1
+
     signal = gate._strict_json(args.signal.read_text(encoding="utf-8")) if args.signal else None
     prior_evidence = (
         gate._strict_json(args.prior_evidence.read_text(encoding="utf-8"))
@@ -1209,7 +1579,7 @@ def main(argv: list[str] | None = None) -> int:
         "not_received_days": evidence["not_received_days"],
         "gaps": collector.gaps,
     }, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if evidence["collection_status"] == "ok" and not evidence["not_received_days"] else 1
 
 
 if __name__ == "__main__":

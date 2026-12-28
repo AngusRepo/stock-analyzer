@@ -663,3 +663,127 @@ def test_live_pg16_trial_preflight_check_parity_and_fail_closed():
     assert "execution_tables" not in snap_down
     assert "control_chain" not in snap_down
     assert r_down.total_d1_queries == 0
+
+
+def test_live_pg16_verify_history_against_d1_pass_and_missing_pending_buy_items_fail():
+    """Live PG16 (LC_COLLATE=C) SA 裁示 #1 + SA 裁示 #4 tie-breaker verification:
+      (a) Identical 12/24..01/08 D1 & PG16 history -> overall=PASS, 0 D1 reads.
+      (b) Deleting paper.pending_buy_items on PG16 (turning WINDOW[3] FAIL->PASS) ->
+          overall=FAIL with exact date, gate=G2_health, field=pending_buys_after_0845,
+          d1_value=1, pg_value=0, 0 D1 reads.
+      (c) Same-observed_at tie in live_account_observations_v1 picks identical request_id
+          on both SQLite/D1 and live PG16 (LC_COLLATE=C).
+    """
+    dsn = _require_live_pg_dsn()
+    import psycopg
+
+    dbs, base_kv = _seed_identical_fixture(dsn)
+    pg_connect = lambda: psycopg.connect(dsn, connect_timeout=5)
+
+    # Collect pre-cutover 12/24..01/08 D1 receipt (WINDOW[3] has pending_buys_after_0845=1).
+    pre_now = datetime(2027, 1, 8, 13, 0, tzinfo=timezone.utc)
+    kv_d1 = {**base_kv, **{f"db:routing:v1:{d}": json.dumps({"mode": "d1_only"}) for d in collect.COLLECTOR_DOMAINS}}
+    r_d1 = live_db.RoutedReadOnlyDbReader(
+        collect.COLLECTOR_DOMAINS,
+        kv_get=kv_d1.get,
+        d1_query_factory=_d1_factory(dbs),
+        pg_connect_fn=pg_connect,
+    )
+    d1_receipt = _collect_with(r_d1, kv_d1.get, now=pre_now)
+    r_d1.close()
+    breach_day = WINDOW[3]
+    assert {r["date"]: r for r in d1_receipt["paper_days"]}[breach_day]["health"]["pending_buys_after_0845"] == 1
+
+    # (a) Post-cutover PG16 history parity check: identical data -> overall=PASS, 0 D1 reads!
+    post_now = datetime(2027, 1, 11, 13, 0, tzinfo=timezone.utc)
+    kv_pg = {**base_kv, **{f"db:routing:v1:{d}": json.dumps({"mode": "pg_native"}) for d in collect.COLLECTOR_DOMAINS}}
+    r_pg = live_db.RoutedReadOnlyDbReader(
+        collect.COLLECTOR_DOMAINS,
+        kv_get=kv_pg.get,
+        d1_query_factory=_d1_factory(dbs),
+        pg_connect_fn=pg_connect,
+    )
+    pass_report = collect.verify_history_against_d1(
+        policy=POLICY,
+        manual=_manual(),
+        d1_evidence=d1_receipt,
+        query=r_pg,
+        kv_get=kv_pg.get,
+        now=post_now,
+        history_start=START,
+        history_end=PRE_CUTOVER_END,
+        read_manifest=lambda c: {
+            "runtime_admission": RELEASE["grant_key"],
+            "execution_owner_version": RELEASE["execution_owner_version"],
+            "authorization": RELEASE["authorization"],
+        },
+        read_merged_at=lambda c: "2026-12-19T18:00:00+08:00",
+    )
+    assert pass_report["overall"] == "PASS"
+    assert pass_report["d1_queries_executed"] == 0
+    assert pass_report["pg_queries_executed"] > 0
+    assert pass_report["mismatch_count"] == 0
+    assert pass_report["days_checked"] == len(gate.trading_days(START, PRE_CUTOVER_END, set(OFFICIAL_CLOSURES)))
+    assert r_pg.total_d1_queries == 0
+
+    # (b) Delete paper.pending_buy_items on PG16 -> FAIL day would look like PASS on PG!
+    with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM paper.pending_buy_items")
+        conn.commit()
+
+    fail_report = collect.verify_history_against_d1(
+        policy=POLICY,
+        manual=_manual(),
+        d1_evidence=d1_receipt,
+        query=r_pg,
+        kv_get=kv_pg.get,
+        now=post_now,
+        history_start=START,
+        history_end=PRE_CUTOVER_END,
+        read_manifest=lambda c: {
+            "runtime_admission": RELEASE["grant_key"],
+            "execution_owner_version": RELEASE["execution_owner_version"],
+            "authorization": RELEASE["authorization"],
+        },
+        read_merged_at=lambda c: "2026-12-19T18:00:00+08:00",
+    )
+    assert fail_report["overall"] == "FAIL"
+    assert fail_report["d1_queries_executed"] == 0
+    assert r_pg.total_d1_queries == 0
+    assert fail_report["mismatches"] == [{
+        "date": breach_day,
+        "gate": "G2_health",
+        "field": "pending_buys_after_0845",
+        "d1_value": 1,
+        "pg_value": 0,
+    }]
+
+    # (c) Same observed_at tie-breaker parity between SQLite and live PG16 (LC_COLLATE=C)
+    tie_ts = "2027-01-22T06:00:00+00:00"
+    obs_a = _make_obs("f" * 64, "req-tie-a", tie_ts)
+    obs_z = _make_obs("f" * 64, "req-tie-z", tie_ts)
+    with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            # Insert in opposite orders on SQLite vs PG to prove SQL ORDER BY tie-breaker (not insertion order) decides!
+            for obs in (obs_a, obs_z):
+                dbs["execution"].execute(
+                    "INSERT INTO live_account_observations_v1 VALUES (?,?,?,?,?)",
+                    [obs["account_scope"], obs["request_id"], obs["observed_at"], obs["sha256"], json.dumps(obs)],
+                )
+            for obs in (obs_z, obs_a):
+                cur.execute(
+                    "INSERT INTO execution.live_account_observations_v1 VALUES (%s,%s,%s,%s,%s)",
+                    [obs["account_scope"], obs["request_id"], obs["observed_at"], obs["sha256"], json.dumps(obs)],
+                )
+        conn.commit()
+
+    r_d1_tie = live_db.RoutedReadOnlyDbReader(
+        collect.COLLECTOR_DOMAINS, kv_get=kv_d1.get, d1_query_factory=_d1_factory(dbs), pg_connect_fn=pg_connect
+    )
+    ev_d1_tie = _collect_with(r_d1_tie, kv_d1.get, now=NOW)
+    ev_pg_tie = _collect_with(r_pg, kv_pg.get, now=NOW)
+    r_d1_tie.close()
+    r_pg.close()
+    assert ev_d1_tie["account_observation"]["request_id"] == "req-tie-z"
+    assert ev_pg_tie["account_observation"]["request_id"] == "req-tie-z"

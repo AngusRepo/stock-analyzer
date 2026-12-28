@@ -450,9 +450,17 @@ def test_routing_config_failure_marks_not_received_zero_d1_fallback(monkeypatch,
     assert nr_by_day[AS_OF_POST]["status"] == "not_received"
     assert nr_by_day[AS_OF_POST]["label"] == "沒有收到"
     assert bad_domain in nr_by_day[AS_OF_POST]["failed_domains"]
-    # as_of MUST NOT appear in paper_days and gate MUST FAIL (never pass!)
-    assert AS_OF_POST not in {r["date"] for r in ev["paper_days"]}
-    assert _eval_gate(ev, now)["overall"] == "FAIL"
+    # paper/ops failures leave as_of out of both paper_days and net_excess_days (catches M4);
+    # execution-only failure keeps already-read paper_days readable (SA 裁示 #4), while
+    # gates["collection"] and G7 still fail closed (overall == FAIL).
+    if bad_domain == "execution":
+        assert AS_OF_POST in {r["date"] for r in ev["paper_days"]}
+    else:
+        assert AS_OF_POST not in {r["date"] for r in ev["paper_days"]}
+        assert AS_OF_POST not in {r["date"] for r in ev["net_excess_days"]}
+    gate_result = _eval_gate(ev, now)
+    assert gate_result["gates"]["collection"]["status"] == "FAIL"
+    assert gate_result["overall"] == "FAIL"
 
 
 def test_pg_disconnect_marks_not_received_and_never_falls_back_to_d1():
@@ -807,3 +815,407 @@ def test_caller_supplied_d1_query_is_refused_once_the_domain_left_d1(raw):
     assert not [q for q in world.queries if q[0] == "ops"]
     assert ev["domain_sources"]["ops"] == "not_received"
     assert _settle(ev)["overall"] == "FAIL"
+
+
+# ---- SA 裁示 #1, SA 裁示 #4, and Mutation M4 regressions ---------------------
+
+
+def test_mutation_m4_failed_ops_day_removed_from_net_excess_days():
+    """Mutation M4 guard: when ops fails on a day while paper succeeds, that day
+    MUST be removed from net_excess_days (not left behind as a partial record)."""
+    world = SqliteDomainWorld(SETTLE_DAY)
+
+    class FlakyOps:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __call__(self, domain, sql, params):
+            if domain == "ops" and SECOND_DAY in params:
+                raise live_db.DomainReadUnavailableError(
+                    domain=domain, reason="pg_unavailable:timeout", source=live_db.SOURCE_CLOUDSQL
+                )
+            return self._inner(domain, sql, params)
+
+    ev = _run_collect(FlakyOps(_d1_reader(world)), world.kv_get, now=SETTLE_NOW)
+    assert [r["date"] for r in ev["not_received_days"]] == [SECOND_DAY]
+    assert SECOND_DAY not in {r["date"] for r in ev["paper_days"]}
+    assert SECOND_DAY not in {r["date"] for r in ev["net_excess_days"]}
+    assert _settle(ev)["overall"] == "FAIL"
+
+
+def test_execution_unavailable_preserves_paper_days_count_but_fails_closed():
+    """SA 裁示 #4: execution outage does not strip Paper days (G1 count stays readable),
+    while collection & G7 gates both FAIL closed."""
+    world = SqliteDomainWorld(SETTLE_DAY)
+    world.kv["db:routing:v1:execution"] = RuntimeError("kv_down")
+    reader = _d1_reader(world)
+    ev = _run_collect(reader, world.kv_get, now=SETTLE_NOW)
+    reader.close()
+
+    expected_days = len(gate.trading_days(START, SETTLE_DAY, {OFFICIAL}))
+    assert len(ev["paper_days"]) == expected_days
+    assert ev["collection_status"] == "not_received"
+    assert [r["date"] for r in ev["not_received_days"]] == [SETTLE_DAY]
+    assert ev["not_received_days"][0]["failed_domains"] == ["execution"]
+    result = _settle(ev)
+    assert result["gates"]["G1_identity"]["trading_days"] == expected_days
+    assert result["gates"]["collection"]["status"] == "FAIL"
+    assert result["gates"]["G7_config"]["status"] == "FAIL"
+    assert result["overall"] == "FAIL"
+
+
+def test_main_returns_nonzero_when_collection_is_not_received(monkeypatch, tmp_path):
+    """SA 裁示 #4: CLI main() exits non-zero (1) when collection_status != 'ok'."""
+    world = SqliteDomainWorld(AS_OF_POST)
+    world.kv["db:routing:v1:ops"] = RuntimeError("kv_down")
+    reader = _d1_reader(world)
+
+    manual_path = tmp_path / "manual.json"
+    policy_path = tmp_path / "policy.json"
+    out_path = tmp_path / "out.json"
+    manual_path.write_text(json.dumps(_manual()), encoding="utf-8")
+    policy_path.write_text(json.dumps(POLICY), encoding="utf-8")
+
+    monkeypatch.setattr(collect, "_live_sources", lambda: (reader, world.kv_get))
+    monkeypatch.setattr(collect, "_default_read_manifest", _fake_manifest)
+    monkeypatch.setattr(collect, "_default_read_merged_at", _fake_merged_at)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2027, 1, 12, 13, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(collect, "datetime", _Clock)
+    rc = collect.main(["--manual", str(manual_path), "--policy", str(policy_path), "--out", str(out_path)])
+    assert rc == 1
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["collection_status"] == "not_received"
+    assert written["not_received_days"]
+
+
+def test_account_observation_same_observed_at_uses_deterministic_secondary_sort(monkeypatch):
+    """SA 裁示 #4: ties on observed_at break deterministically by request_id DESC on both D1 & PG."""
+    world = SqliteDomainWorld(AS_OF_POST)
+    world.dbs["execution"].execute("DELETE FROM live_account_observations_v1")
+    same_ts = "2027-01-12T05:00:00+00:00"
+    scope = "live:sinopac:" + "a" * 64
+    for req_id in ("obs-req-a", "obs-req-z", "obs-req-m"):
+        payload = {
+            "schema_version": "live-account-observation-v1",
+            "account_scope": scope,
+            "request_id": req_id,
+            "observed_at": same_ts,
+            "positions": [],
+        }
+        obs = {**payload, "sha256": hashlib.sha256(_canonical_obs(payload).encode()).hexdigest()}
+        world.dbs["execution"].execute(
+            "INSERT INTO live_account_observations_v1 VALUES (?,?,?,?,?)",
+            [obs["account_scope"], obs["request_id"], obs["observed_at"], obs["sha256"], json.dumps(obs)],
+        )
+
+    now = datetime(2027, 1, 12, 13, 0, tzinfo=timezone.utc)
+    pg_connect = _patch_offline_pg_cursor(monkeypatch, world.dbs)
+
+    ev_d1 = _run_collect(_d1_reader(world), world.kv_get, now=now)
+    for dom in collect.COLLECTOR_DOMAINS:
+        world.kv[f"db:routing:v1:{dom}"] = json.dumps({"mode": "pg_native"})
+    r_pg = live_db.RoutedReadOnlyDbReader(
+        collect.COLLECTOR_DOMAINS,
+        kv_get=world.kv_get,
+        d1_query_factory=world.make_d1_factory(),
+        pg_connect_fn=pg_connect,
+    )
+    ev_pg = _run_collect(r_pg, world.kv_get, now=now)
+    r_pg.close()
+
+    assert ev_d1["account_observation"]["request_id"] == "obs-req-z"
+    assert ev_pg["account_observation"]["request_id"] == "obs-req-z"
+    assert "request_id DESC" in collect.ACCOUNT_OBSERVATION_LATEST_SQL
+
+
+def _make_pg_reader(world: SqliteDomainWorld, monkeypatch) -> Any:
+    for dom in collect.COLLECTOR_DOMAINS:
+        world.kv[f"db:routing:v1:{dom}"] = json.dumps({"mode": "pg_native", "updated_at": "2027-01-10T00:00:00Z"})
+    pg_connect = _patch_offline_pg_cursor(monkeypatch, world.dbs)
+    return live_db.RoutedReadOnlyDbReader(
+        collect.COLLECTOR_DOMAINS,
+        kv_get=world.kv_get,
+        d1_query_factory=world.make_d1_factory(),
+        pg_connect_fn=pg_connect,
+    )
+
+
+def test_verify_history_against_d1_identical_passes_and_cli_exits_zero(monkeypatch, tmp_path):
+    """SA 裁示 #1: identical 12/24..1/8 D1 & PG history -> PASS with 0 D1 reads (including legacy D1 receipt)."""
+    pre_world = SqliteDomainWorld(CUTOVER_BEFORE_END)
+    pre_now = datetime(2027, 1, 8, 13, 0, tzinfo=timezone.utc)
+    d1_ev = _run_collect(_d1_reader(pre_world), pre_world.kv_get, now=pre_now)
+
+    # Also test legacy pre-Card-1021 D1 receipt (no `data_source` field).
+    legacy_d1 = copy.deepcopy(d1_ev)
+    legacy_d1.pop("data_source", None)
+
+    post_world = SqliteDomainWorld(AS_OF_POST)
+    pg_reader = _make_pg_reader(post_world, monkeypatch)
+    post_now = datetime(2027, 1, 11, 13, 0, tzinfo=timezone.utc)
+
+    for baseline, expected_src in ((d1_ev, "d1"), (legacy_d1, "d1_legacy")):
+        report = collect.verify_history_against_d1(
+            policy=POLICY,
+            manual=_manual(),
+            d1_evidence=baseline,
+            query=pg_reader,
+            kv_get=post_world.kv_get,
+            now=post_now,
+            history_start=START,
+            history_end=CUTOVER_BEFORE_END,
+            read_manifest=_fake_manifest,
+            read_merged_at=_fake_merged_at,
+        )
+        assert report["schema_version"] == "r4-history-parity-v1"
+        assert report["overall"] == "PASS"
+        assert report["d1_data_source"] == expected_src
+        assert report["d1_queries_executed"] == 0
+        assert report["pg_queries_executed"] > 0
+        assert report["days_checked"] == 11
+        assert report["mismatch_count"] == 0
+        assert report["mismatches"] == []
+        assert report["errors"] == []
+        assert all(v["status"] == "PASS" for v in report["per_day_status"].values())
+    assert pg_reader.total_d1_queries == 0
+    pg_reader.close()
+
+    # End-to-end CLI check
+    d1_path = tmp_path / "d1_0108.json"
+    manual_path = tmp_path / "manual.json"
+    policy_path = tmp_path / "policy.json"
+    out_path = tmp_path / "parity.json"
+    d1_path.write_text(json.dumps(d1_ev), encoding="utf-8")
+    manual_path.write_text(json.dumps(_manual()), encoding="utf-8")
+    policy_path.write_text(json.dumps(POLICY), encoding="utf-8")
+
+    cli_pg = _make_pg_reader(post_world, monkeypatch)
+    monkeypatch.setattr(collect, "_live_sources", lambda: (cli_pg, post_world.kv_get))
+    monkeypatch.setattr(collect, "_default_read_manifest", _fake_manifest)
+    monkeypatch.setattr(collect, "_default_read_merged_at", _fake_merged_at)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return post_now
+
+    monkeypatch.setattr(collect, "datetime", _Clock)
+    rc = collect.main([
+        "--manual", str(manual_path),
+        "--policy", str(policy_path),
+        "--verify-history-against-d1", str(d1_path),
+        "--history-start", START,
+        "--history-end", CUTOVER_BEFORE_END,
+        "--out", str(out_path),
+    ])
+    assert rc == 0
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["overall"] == "PASS"
+    assert written["d1_queries_executed"] == 0
+    assert written["days_checked"] == 11
+
+
+def test_verify_history_against_d1_missing_pending_buy_items_on_pg_fails(monkeypatch, tmp_path):
+    """SA 裁示 #1 core scenario: missing `pending_buy_items` on PG turns a FAIL day (1)
+    into PASS (0). Comparison mode MUST return overall=FAIL and list exact date, gate,
+    d1_value=1, pg_value=0 with 0 D1 reads."""
+    breach_day = "2026-12-30"
+    pre_world = SqliteDomainWorld(CUTOVER_BEFORE_END)
+    pre_world.dbs["paper"].execute("INSERT INTO pending_buy_runs VALUES (1, ?, 'ready')", [breach_day])
+    pre_world.dbs["paper"].execute(
+        "INSERT INTO pending_buy_items (id, run_id, symbol, created_at) VALUES (1, 1, '2330', ?)",
+        [f"{breach_day} 00:46:00"],  # 08:46 TW > 08:45 TW
+    )
+    pre_now = datetime(2027, 1, 8, 13, 0, tzinfo=timezone.utc)
+    d1_ev = _run_collect(_d1_reader(pre_world), pre_world.kv_get, now=pre_now)
+    d1_by_day = {r["date"]: r for r in d1_ev["paper_days"]}
+    assert d1_by_day[breach_day]["health"]["pending_buys_after_0845"] == 1
+
+    # Post-cutover PG world is MISSING pending_buy_items (not imported!)
+    post_world = SqliteDomainWorld(AS_OF_POST)
+    pg_reader = _make_pg_reader(post_world, monkeypatch)
+    post_now = datetime(2027, 1, 11, 13, 0, tzinfo=timezone.utc)
+
+    report = collect.verify_history_against_d1(
+        policy=POLICY,
+        manual=_manual(),
+        d1_evidence=d1_ev,
+        query=pg_reader,
+        kv_get=post_world.kv_get,
+        now=post_now,
+        read_manifest=_fake_manifest,
+        read_merged_at=_fake_merged_at,
+    )
+    pg_reader.close()
+
+    assert report["overall"] == "FAIL"
+    assert report["d1_queries_executed"] == 0
+    assert report["mismatch_count"] == 1
+    assert report["mismatches"] == [{
+        "date": breach_day,
+        "gate": "G2_health",
+        "field": "pending_buys_after_0845",
+        "d1_value": 1,
+        "pg_value": 0,
+    }]
+    assert report["per_day_status"][breach_day]["status"] == "FAIL"
+    assert report["per_day_status"][breach_day]["gates"]["G2_health"] == "FAIL"
+
+    # CLI must exit 1 on mismatch
+    d1_path = tmp_path / "d1.json"
+    manual_path = tmp_path / "manual.json"
+    policy_path = tmp_path / "policy.json"
+    out_path = tmp_path / "out.json"
+    d1_path.write_text(json.dumps(d1_ev), encoding="utf-8")
+    manual_path.write_text(json.dumps(_manual()), encoding="utf-8")
+    policy_path.write_text(json.dumps(POLICY), encoding="utf-8")
+    cli_pg = _make_pg_reader(post_world, monkeypatch)
+    monkeypatch.setattr(collect, "_live_sources", lambda: (cli_pg, post_world.kv_get))
+    monkeypatch.setattr(collect, "_default_read_manifest", _fake_manifest)
+    monkeypatch.setattr(collect, "_default_read_merged_at", _fake_merged_at)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return post_now
+
+    monkeypatch.setattr(collect, "datetime", _Clock)
+    rc = collect.main([
+        "--manual", str(manual_path),
+        "--policy", str(policy_path),
+        "--verify-history-against-d1", str(d1_path),
+        "--out", str(out_path),
+    ])
+    assert rc == 1
+
+
+@pytest.mark.parametrize(
+    "case,expected_gate,expected_field",
+    [
+        ("g1_missing_plan", "G1_identity", "paper_day_present"),
+        ("g2_evening_chain", "G2_health", "evening_chain_incomplete"),
+        ("g2_scope_violation", "G2_health", "paper_execution_scope_violation"),
+        ("g4_missing_order", "G4_net_excess", "one_way_turnover"),
+        ("g4_nav_drift", "G4_net_excess", "paper_account_return"),
+    ],
+)
+def test_verify_history_against_d1_catches_single_gate_mismatch(monkeypatch, case, expected_gate, expected_field):
+    target_day = "2027-01-05"
+    pre_world = SqliteDomainWorld(CUTOVER_BEFORE_END)
+    if case == "g2_scope_violation":
+        pre_world.dbs["ops"].execute(
+            "INSERT INTO pipeline_stage_runs VALUES (?,'verify','clock_regression detected')",
+            [target_day],
+        )
+    elif case == "g4_missing_order":
+        pre_world.dbs["paper"].execute(
+            "INSERT INTO paper_orders VALUES (1,1,'buy',100,500.0,71.25,0.0,?)",
+            [f"{target_day} 01:15:00"],
+        )
+    d1_ev = _run_collect(_d1_reader(pre_world), pre_world.kv_get, now=datetime(2027, 1, 8, 13, 0, tzinfo=timezone.utc))
+
+    post_world = SqliteDomainWorld(AS_OF_POST)
+    if case == "g1_missing_plan":
+        post_world.dbs["paper"].execute("DELETE FROM l4_portfolio_plans_v1 WHERE plan_id=?", [f"plan-{target_day}"])
+    elif case == "g2_evening_chain":
+        post_world.dbs["ops"].execute(
+            "UPDATE scheduler_execution_tickets_v1 SET status='error' WHERE business_date=?", [target_day]
+        )
+    elif case == "g4_nav_drift":
+        post_world.dbs["paper"].execute(
+            "UPDATE paper_daily_snapshots SET total_value = total_value + 5000.0 WHERE date=?", [target_day]
+        )
+
+    pg_reader = _make_pg_reader(post_world, monkeypatch)
+    report = collect.verify_history_against_d1(
+        policy=POLICY,
+        manual=_manual(),
+        d1_evidence=d1_ev,
+        query=pg_reader,
+        kv_get=post_world.kv_get,
+        now=datetime(2027, 1, 11, 13, 0, tzinfo=timezone.utc),
+        read_manifest=_fake_manifest,
+        read_merged_at=_fake_merged_at,
+    )
+    pg_reader.close()
+
+    assert report["overall"] == "FAIL"
+    assert report["d1_queries_executed"] == 0
+    matched = [
+        m for m in report["mismatches"]
+        if m["date"] == target_day and m["gate"] == expected_gate and m["field"] == expected_field
+    ]
+    assert matched, f"Expected mismatch ({target_day}, {expected_gate}, {expected_field}), got {report['mismatches']}"
+
+
+def test_verify_history_against_d1_refuses_non_pg_routing_and_non_d1_baseline():
+    pre_world = SqliteDomainWorld(CUTOVER_BEFORE_END)
+    d1_ev = _run_collect(_d1_reader(pre_world), pre_world.kv_get, now=datetime(2027, 1, 8, 13, 0, tzinfo=timezone.utc))
+    post_now = datetime(2027, 1, 11, 13, 0, tzinfo=timezone.utc)
+
+    # 1. Domain still on D1 -> refused before any query (0 D1 reads!)
+    still_d1 = _d1_reader(SqliteDomainWorld(AS_OF_POST))
+    rep_d1 = collect.verify_history_against_d1(
+        policy=POLICY,
+        manual=_manual(),
+        d1_evidence=d1_ev,
+        query=still_d1,
+        kv_get=pre_world.kv_get,
+        now=post_now,
+        read_manifest=_fake_manifest,
+        read_merged_at=_fake_merged_at,
+    )
+    assert rep_d1["overall"] == "FAIL"
+    assert rep_d1["d1_queries_executed"] == 0
+    assert still_d1.total_d1_queries == 0
+    assert any(e.startswith("domain_not_on_cloudsql:") for e in rep_d1["errors"])
+
+    # 2. Passing a cloudsql receipt as D1 baseline -> refused fail-closed!
+    fake_pg_ev = {**copy.deepcopy(d1_ev), "data_source": "cloudsql"}
+    rep_src = collect.verify_history_against_d1(
+        policy=POLICY,
+        manual=_manual(),
+        d1_evidence=fake_pg_ev,
+        query=still_d1,
+        kv_get=pre_world.kv_get,
+        now=post_now,
+        read_manifest=_fake_manifest,
+        read_merged_at=_fake_merged_at,
+    )
+    assert rep_src["overall"] == "FAIL"
+    assert "d1_evidence_not_from_d1:cloudsql" in rep_src["errors"]
+    still_d1.close()
+
+    # 3. PG disconnected during history verification -> overall=FAIL, 0 D1 reads!
+    down_world = SqliteDomainWorld(AS_OF_POST)
+    for dom in collect.COLLECTOR_DOMAINS:
+        down_world.kv[f"db:routing:v1:{dom}"] = json.dumps({"mode": "pg_native"})
+    r_down = live_db.RoutedReadOnlyDbReader(
+        collect.COLLECTOR_DOMAINS,
+        kv_get=down_world.kv_get,
+        d1_query_factory=down_world.make_d1_factory(),
+        pg_connect_fn=lambda: (_ for _ in ()).throw(ConnectionRefusedError("pg_down")),
+    )
+    rep_down = collect.verify_history_against_d1(
+        policy=POLICY,
+        manual=_manual(),
+        d1_evidence=d1_ev,
+        query=r_down,
+        kv_get=down_world.kv_get,
+        now=post_now,
+        read_manifest=_fake_manifest,
+        read_merged_at=_fake_merged_at,
+    )
+    r_down.close()
+    assert rep_down["overall"] == "FAIL"
+    assert rep_down["d1_queries_executed"] == 0
+    assert r_down.total_d1_queries == 0
+    assert rep_down["not_received_days"]

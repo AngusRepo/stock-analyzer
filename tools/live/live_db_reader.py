@@ -138,10 +138,10 @@ _STATIC_LIVE_TOOL_PG_SQL: dict[tuple[str, str], str] = {
     (
         "execution",
         "SELECT account_scope,request_id,observed_at FROM live_account_observations_v1 "
-        "WHERE account_scope=? ORDER BY observed_at DESC LIMIT 1",
+        "WHERE account_scope=? ORDER BY observed_at DESC, request_id DESC LIMIT 1",
     ): (
         "SELECT account_scope, request_id, observed_at FROM execution.live_account_observations_v1 "
-        "WHERE account_scope = $1 ORDER BY observed_at DESC LIMIT 1"
+        "WHERE account_scope = $1 ORDER BY observed_at DESC, request_id DESC LIMIT 1"
     ),
     (
         "execution",

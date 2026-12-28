@@ -51,7 +51,14 @@ def _load_mutated_proxy(name: str, old_snippet: str, new_snippet: str) -> Module
     return module
 
 
-def _install_fake_sdk(proxy, monkeypatch: pytest.MonkeyPatch, *, on_unsubscribe=None, on_subscribe=None):
+def _install_fake_sdk(
+    proxy,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    on_unsubscribe=None,
+    on_subscribe=None,
+    tw_now: datetime | None = None,
+):
     sub_calls: list[tuple[str, str, bool]] = []
     unsub_calls: list[tuple[str, str, bool]] = []
 
@@ -83,6 +90,8 @@ def _install_fake_sdk(proxy, monkeypatch: pytest.MonkeyPatch, *, on_unsubscribe=
     proxy._quote_session_up = True
     proxy._process_poisoned = False
     proxy._session_epoch = 3
+    fixed_now = tw_now if tw_now is not None else datetime(2026, 12, 28, 14, 30, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: fixed_now)
     monkeypatch.setattr(proxy, "is_market_hours", lambda: True)
     monkeypatch.setitem(
         sys.modules,
@@ -519,16 +528,19 @@ def test_broker_timeout_retains_state_allows_retry_and_never_poisons(monkeypatch
     assert proxy._unsubscribe_failure_count == 1
     assert "2330" in proxy.subscribed and "2330" in proxy.bidask_subscribed
 
-    # Even after the timed-out background broker call completes, state MUST remain intact!
-    time.sleep(0.25)
+    # The broker call does finish later (it was slow, not rejected): state must follow what the broker did,
+    # otherwise the next reader gets a frozen book and the Tick stream is never subscribed again.
+    deadline = time.monotonic() + 5.0
+    while proxy.streaming_control_busy() and time.monotonic() < deadline:
+        time.sleep(0.02)
     assert proxy.streaming_control_busy() is False
-    assert "2330" in proxy.subscribed and "2330" in proxy.bidask_subscribed
-
-    # Subsequent retry succeeds cleanly
-    slow_mode[0] = False
-    assert proxy.unsubscribe_symbol("2330", "board_lot") is True
     assert "2330" not in proxy.subscribed and "2330" not in proxy.bidask_subscribed
     assert proxy._unsubscribe_success_count == 1
+
+    # The symbol can be used again at once
+    slow_mode[0] = False
+    assert proxy.subscribe_symbol("2330") is True
+    assert "2330" in proxy.subscribed and "2330" in proxy.bidask_subscribed
 
 
 def test_odd_lot_and_board_lot_unsubscribe_are_completely_independent(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -558,21 +570,40 @@ def test_odd_lot_and_board_lot_unsubscribe_are_completely_independent(monkeypatc
     assert proxy.last_ticks["2330"]["price"] == 1000.0
     assert all(odd is True for _, _, odd in unsub_calls)
 
-    # Reverse: re-subscribe odd_lot (3h TTL), advance past board_lot expiry + 31m idle
+    # SA #1: re-subscribe odd_lot (3h TTL), advance past board_lot expiry + 31m idle.
+    # Because odd_lot is still actively watched, board_lot MUST be retained!
     unsub_calls.clear()
     proxy.watch_orderbook_symbols(["2330"], ttl_seconds=10800.0, lot_type="odd_lot")
     assert proxy.subscribe_symbol("2330", lot_type="odd_lot") is True
     proxy.last_odd_ticks["2330"] = {"price": 998.0}
     clock[0] = base + 7200.0 + 31 * 60.0
 
-    removed_board = proxy._auto_unsubscribe_once()
-    assert removed_board == [("2330", "board_lot")]
-    assert "2330" not in proxy.subscribed and "2330" not in proxy.bidask_subscribed
-    assert "2330" not in proxy.tick_subscribed_at
-    # Odd-lot completely untouched!
+    assert proxy._auto_unsubscribe_once() == []
+    assert "2330" in proxy.subscribed and "2330" in proxy.bidask_subscribed
     assert "2330" in proxy.odd_tick_subscribed and "2330" in proxy.odd_bidask_subscribed
-    assert proxy.last_odd_ticks["2330"]["price"] == 998.0
-    assert all(odd is False for _, _, odd in unsub_calls)
+    assert unsub_calls == []
+
+    # Manual unwatch of board_lot is also blocked by protected list while odd_lot is active
+    monkeypatch.setattr(proxy, "verify_token", lambda _auth: None)
+    rej = proxy.orderbook_unwatch(proxy.UnwatchRequest(symbols=["2330"], lot_type="board_lot"))
+    assert rej["status"] == "rejected"
+    assert rej["rejected"]["2330"]["reason"] == "protected:active_odd_lot_watch"
+
+    # Once odd_lot ALSO expires, if odd_lot is still read recently, board_lot stays retained
+    odd_exp = proxy.watched_odd_orderbook_symbols["2330"]
+    clock[0] = odd_exp + 10 * 60.0
+    proxy.active_orderbook_watch_symbols("odd_lot")
+    proxy._record_symbol_read("2330", "odd_lot")
+    clock[0] = odd_exp + 31 * 60.0  # 21m after odd_lot read -> both still retained
+    assert proxy._auto_unsubscribe_once() == []
+    assert "2330" in proxy.subscribed and "2330" in proxy.odd_tick_subscribed
+
+    # Once BOTH are unread > 30m -> odd_lot and board_lot both unsubscribe (odd_lot first)
+    clock[0] = odd_exp + 45 * 60.0
+    removed_both = proxy._auto_unsubscribe_once()
+    assert removed_both == [("2330", "odd_lot"), ("2330", "board_lot")]
+    assert "2330" not in proxy.subscribed and "2330" not in proxy.bidask_subscribed
+    assert "2330" not in proxy.odd_tick_subscribed and "2330" not in proxy.odd_bidask_subscribed
 
 
 def test_temporary_five_scenarios_and_manual_unwatch_contract(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -813,7 +844,7 @@ def test_mutation_kill_removing_30min_idle_check(monkeypatch: pytest.MonkeyPatch
     """Mutation 2: removing the 30-min post-expiry idle check MUST turn idle-gate acceptance test RED."""
     mutated = _load_mutated_proxy(
         "shioaji_mut_no_30m_idle",
-        '    idle_since = max(expired_at, _symbol_last_read_at.get(pair, 0.0))\n    return (current - idle_since) > unsubscribe_idle_seconds()',
+        '    idle_since = _effective_idle_since_locked(symbol, normalized_lot)\n    return (current - idle_since) > unsubscribe_idle_seconds()',
         '    return True  # MUTATION: removed 30-min idle gate',
     )
     with pytest.raises(AssertionError):
@@ -829,3 +860,439 @@ def test_mutation_kill_mutating_state_on_broker_failure(monkeypatch: pytest.Monk
     )
     with pytest.raises(AssertionError):
         _assert_broker_failure_retains_state(mutated, monkeypatch)
+
+
+# ── CR r1 regressions: broker state vs local state ──────────────────────────
+
+def _put_book(proxy, symbol: str, age_seconds: float = 0.0, lot_type: str = "board_lot") -> None:
+    at = (proxy.get_tw_now() - timedelta(seconds=age_seconds)).isoformat()
+    with proxy._state_lock:
+        proxy.record_stock_bidask(symbol, {
+            "symbol": symbol, "bid_prices": [99.0] * 5, "ask_prices": [100.0] * 5, "bid_volumes": [1] * 5,
+            "ask_volumes": [1] * 5, "price": 99.5, "timestamp": at, "updated_at": at, "confirmed_at": at,
+            "simtrade": False, "lot_type": lot_type, "session_epoch": proxy._session_epoch,
+        }, lot_type)
+
+
+def _wait_lane(proxy) -> None:
+    deadline = time.monotonic() + 5.0
+    while proxy.streaming_control_busy() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert proxy.streaming_control_busy() is False
+
+
+@pytest.mark.parametrize("slow_stream", ["bidask", "tick"])
+def test_late_broker_completion_never_leaves_a_dead_stream_marked_live(
+    monkeypatch: pytest.MonkeyPatch, slow_stream: str
+) -> None:
+    proxy = _load_proxy(f"shioaji_unsub_late_{slow_stream}", monkeypatch)
+    live: set[tuple[str, str]] = set()
+    slow = [True]
+
+    def _on_unsub(code, qtype, _odd):
+        if slow[0] and qtype == slow_stream:
+            time.sleep(0.4)
+        live.discard((code, qtype))
+
+    _install_fake_sdk(proxy, monkeypatch, on_unsubscribe=_on_unsub,
+                      on_subscribe=lambda code, qtype, _odd: live.add((code, qtype)))
+    monkeypatch.setattr(proxy, "streaming_control_timeout_seconds", lambda: 0.1)
+    monkeypatch.setattr(proxy, "verify_token", lambda _auth: None)
+    monkeypatch.setattr(proxy, "_wait_for_fresh_orderbook", lambda sym, *_a, **_k: proxy.last_bidasks.get(sym))
+    assert proxy.subscribe_symbol("2454") is True
+    _put_book(proxy, "2454", age_seconds=1900)
+    proxy._watch_expired_at[("board_lot", "2454")] = time.time() - 3600.0
+    assert proxy._auto_unsubscribe_once() == []
+    _wait_lane(proxy)
+    slow[0] = False
+
+    _put_book(proxy, "2317")  # another symbol keeps the stream heartbeat fresh
+    status, _payload = proxy._orderbook_payload("2454")
+    assert status == 503, "a book whose stream the broker already stopped must not be executable"
+    _wait_lane(proxy)
+    proxy.batch_quotes(proxy.BatchRequest(symbols=["2454"]))
+    proxy._watchdog_once()
+    _wait_lane(proxy)
+    assert {("2454", "tick"), ("2454", "bidask")} <= live
+
+
+def test_callback_queued_behind_unsubscribe_does_not_block_resubscribe(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = _load_proxy("shioaji_unsub_late_callback", monkeypatch)
+    sub_calls, _ = _install_fake_sdk(proxy, monkeypatch)
+    assert proxy.subscribe_symbol("2454") is True
+    proxy._watch_expired_at[("board_lot", "2454")] = time.time() - 3600.0
+    assert proxy._auto_unsubscribe_once() == [("2454", "board_lot")]
+    _put_book(proxy, "2454")
+    with proxy._state_lock:
+        proxy.record_stock_tick("2454", {"price": 99.5, "volume": 1, "timestamp": "2026-12-28T10:00:00"})
+    assert "2454" not in proxy.bidask_events and "2454" not in proxy.last_bidasks
+    assert "2454" not in proxy.last_ticks and "2454" not in proxy.minute_bars
+
+    sub_calls.clear()
+    proxy.watch_orderbook_symbols(["2454"])
+    proxy._watchdog_once()
+    assert ("2454", "bidask", False) in sub_calls and ("2454", "tick", False) in sub_calls
+    _put_book(proxy, "2454")
+    assert "2454" in proxy.last_bidasks
+
+
+def test_rejected_symbols_do_not_starve_other_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = _load_proxy("shioaji_unsub_starvation", monkeypatch)
+
+    def _reject(code, _qtype, _odd):
+        if code in ("1101", "1102"):
+            raise RuntimeError("broker rejects")
+
+    _, unsub_calls = _install_fake_sdk(proxy, monkeypatch, on_unsubscribe=_reject)
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+    for offset, sym in enumerate(("1101", "1102", "2454", "2603")):
+        assert proxy.subscribe_symbol(sym) is True
+        proxy._watch_expired_at[("board_lot", sym)] = clock[0] - 9000.0 + offset
+    proxy._auto_unsubscribe_once()
+    assert proxy._auto_unsubscribe_once() == [("2454", "board_lot"), ("2603", "board_lot")]
+    assert {"1101", "1102"} <= proxy.subscribed
+    clock[0] += 61.0
+    unsub_calls.clear()
+    proxy._auto_unsubscribe_once()
+    assert {code for code, _, _ in unsub_calls} == {"1101", "1102"}, "rejected symbols are retried after the cooldown"
+
+
+def test_manual_unwatch_keeps_a_normal_watch_that_arrived_after_the_broker_ack(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = _load_proxy("shioaji_unsub_manual_late_watch", monkeypatch)
+    _install_fake_sdk(proxy, monkeypatch)
+    monkeypatch.setattr(proxy, "verify_token", lambda _auth: None)
+    proxy.watch_orderbook_symbols(["2454"], temporary=True)
+    assert proxy.subscribe_symbol("2454") is True
+    original = proxy._unsubscribe_symbol_impl
+
+    def _then_normal_watch(*args, **kwargs):
+        ok = original(*args, **kwargs)
+        proxy.watch_orderbook_symbols(["2454"])
+        return ok
+
+    monkeypatch.setattr(proxy, "_unsubscribe_symbol_impl", _then_normal_watch)
+    result = proxy.orderbook_unwatch(proxy.UnwatchRequest(symbols=["2454"]))
+    assert result["rejected"] == {"2454": {"reason": "concurrent_access"}}
+    assert "2454" in proxy.watched_orderbook_symbols
+    proxy._watchdog_once()
+    assert "2454" in proxy.subscribed and "2454" in proxy.bidask_subscribed
+
+
+# ── SA Rulings (12/28): SA #1, SA #2, SA #3 ─────────────────────────────────
+
+def test_sa1_odd_lot_reference_price_stays_board_lot_tick_while_odd_lot_watched(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SA #1: board-lot stays subscribed while odd-lot is watched, preserving board-lot tick as odd-lot reference price."""
+    proxy = _load_proxy("shioaji_unsub_sa1_refprice", monkeypatch)
+    _install_fake_sdk(proxy, monkeypatch)
+    base = 1_800_000_000.0
+    clock = [base]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+
+    proxy.watch_orderbook_symbols(["2454"], ttl_seconds=60.0, lot_type="board_lot")
+    proxy.watch_orderbook_symbols(["2454"], ttl_seconds=7200.0, lot_type="odd_lot")
+    assert proxy.subscribe_symbol("2454", lot_type="board_lot") is True
+    assert proxy.subscribe_symbol("2454", lot_type="odd_lot") is True
+
+    now_iso = proxy.get_tw_now().isoformat()
+    with proxy._state_lock:
+        proxy.record_stock_tick("2454", {
+            "symbol": "2454", "price": 90.0, "volume": 10, "total_volume": 100,
+            "timestamp": now_iso, "updated_at": now_iso, "simtrade": False,
+            "intraday_odd": False, "lot_type": "board_lot", "session_epoch": proxy._session_epoch,
+        })
+    _put_book(proxy, "2454", lot_type="odd_lot")  # mid = 99.5
+
+    # Advance past board_lot expiry + 40m idle while odd_lot watch is still active
+    clock[0] = base + 60.0 + 40 * 60.0
+    assert proxy._auto_unsubscribe_once() == []
+    assert "2454" in proxy.subscribed and "2454" in proxy.bidask_subscribed
+
+    status, payload = proxy._orderbook_payload("2454", refresh=False, lot_type="odd_lot")
+    assert status == 200
+    assert payload["reference_price_source"] == "board_lot_tick"
+    assert payload["price"] == 90.0
+
+
+def _assert_intraday_idle_not_unsubscribed_below_160(proxy, monkeypatch: pytest.MonkeyPatch) -> None:
+    intraday_now = datetime(2026, 12, 28, 10, 30, 0, tzinfo=proxy.TW_TZ)  # Monday 10:30 TW
+    _, unsub_calls = _install_fake_sdk(proxy, monkeypatch, tw_now=intraday_now)
+    base = 1_800_000_000.0
+    monkeypatch.setattr(proxy.time, "time", lambda: base)
+
+    # 79 board-lot symbols = 158 streams (< 160 = 80% of 200)
+    for i in range(79):
+        sym = f"{3000 + i}"
+        assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
+        proxy._watch_expired_at[("board_lot", sym)] = base - 7200.0  # expired 2h ago!
+        proxy._symbol_last_read_at[("board_lot", sym)] = base - 7200.0
+
+    assert sum(proxy.subscription_counts().values()) == 158
+    assert proxy._auto_unsubscribe_once() == []
+    assert unsub_calls == []
+    assert sum(proxy.subscription_counts().values()) == 158
+
+
+def test_sa2_intraday_does_not_unsubscribe_on_idle_below_160_threshold(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """SA #2: during intraday (09:00-13:30), expired+idle symbols are NEVER auto-unsubscribed when total < 160."""
+    proxy = _load_proxy("shioaji_unsub_sa2_below160", monkeypatch)
+    _assert_intraday_idle_not_unsubscribed_below_160(proxy, monkeypatch)
+    out = capsys.readouterr().out
+    assert "Intraday auto-unsubscribe" not in out
+
+
+def test_sa2_intraday_160_threshold_evicts_lru_until_below_160_and_logs_count_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """SA #2: during intraday >= 160 (80% of 200), evict least-recently-read down to < 160;
+    log a single record with ONLY counts (zero stock ticker symbols)."""
+    proxy = _load_proxy(
+        "shioaji_unsub_sa2_160_cap",
+        monkeypatch,
+        SHIOAJI_ORDERBOOK_WATCHLIST="2317",
+        SHIOAJI_MARKET_RISK_SYMBOL="0050",
+    )
+    intraday_now = datetime(2026, 12, 28, 11, 0, 0, tzinfo=proxy.TW_TZ)  # Monday 11:00 TW
+    _install_fake_sdk(proxy, monkeypatch, tw_now=intraday_now)
+    base = 1_800_000_000.0
+    monkeypatch.setattr(proxy.time, "time", lambda: base)
+
+    # 3 protected symbols (oldest timestamps to prove they are skipped) + 1 board_lot protected by active odd_lot
+    # Wait: 4 protected board-lot (0050, 2317, 2330, 2454) + 1 odd_lot (2454) = 10 streams
+    # + 77 normal board-lot symbols (4001..4077) = 154 streams -> total = 164 streams (>= 160)
+    for idx, sym in enumerate(("0050", "2317", "2330", "2454")):
+        assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
+        proxy.watched_orderbook_symbols[sym] = base + 3600.0
+        proxy._symbol_last_read_at[("board_lot", sym)] = base - 9000.0 + idx
+    proxy.stop_watches["2330"] = {
+        "intent_key": "1:2330:2026-12-28:1000:950:full_sell",
+        "symbol": "2330", "stop_price": 950.0, "requested_shares": 1000,
+        "expires_at_epoch": base + 3600.0,
+    }
+    assert proxy.subscribe_symbol("2454", lot_type="odd_lot") is True
+    proxy.watched_odd_orderbook_symbols["2454"] = base + 3600.0
+    proxy._symbol_last_read_at[("odd_lot", "2454")] = base - 10.0  # very recently read
+
+    # 77 normal symbols: 4001 is least recently read, 4002 is 2nd oldest, 4003 is 3rd oldest, 4004 is 4th
+    for i in range(1, 78):
+        sym = f"{4000 + i}"
+        assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
+        proxy.watched_orderbook_symbols[sym] = base + 3600.0
+        proxy._symbol_last_read_at[("board_lot", sym)] = base - 5000.0 + i * 10.0
+
+    assert sum(proxy.subscription_counts().values()) == 164
+    capsys.readouterr()  # clear setup output
+
+    # Round 1: 164 -> 160 (evicts 2 oldest non-protected: 4001, 4002; max 2 per round)
+    r1 = proxy._auto_unsubscribe_once()
+    assert r1 == [("4001", "board_lot"), ("4002", "board_lot")]
+    assert sum(proxy.subscription_counts().values()) == 160
+    assert "4001" not in proxy.watched_orderbook_symbols and "4002" not in proxy.watched_orderbook_symbols
+    out1 = capsys.readouterr().out
+    lines1 = [ln for ln in out1.splitlines() if ln.strip()]
+    assert len(lines1) == 1, f"Expected exactly 1 intraday log line, got: {lines1}"
+    assert "Intraday auto-unsubscribe:" in lines1[0]
+    assert "count=2" in lines1[0]
+    for sym in ("4001", "4002", "0050", "2317", "2330", "2454"):
+        assert sym not in out1, f"Ticker {sym} leaked into intraday auto-unsubscribe log: {out1}"
+
+    # Round 2: 160 -> 158 (evicts ONLY 1 symbol: 4003, stops immediately once < 160; 4004 untouched!)
+    r2 = proxy._auto_unsubscribe_once()
+    assert r2 == [("4003", "board_lot")]
+    assert sum(proxy.subscription_counts().values()) == 158
+    assert "4003" not in proxy.watched_orderbook_symbols
+    assert "4004" in proxy.subscribed and "4004" in proxy.bidask_subscribed
+    out2 = capsys.readouterr().out
+    lines2 = [ln for ln in out2.splitlines() if ln.strip()]
+    assert len(lines2) == 1, f"Expected exactly 1 intraday log line, got: {lines2}"
+    assert "Intraday auto-unsubscribe:" in lines2[0]
+    assert "count=1" in lines2[0]
+    assert "4003" not in out2 and "4004" not in out2
+
+    # Round 3: 158 < 160 -> no-op, no log!
+    assert proxy._auto_unsubscribe_once() == []
+    assert capsys.readouterr().out == ""
+
+    # All protected symbols remained subscribed
+    for prot in ("0050", "2317", "2330", "2454"):
+        assert prot in proxy.subscribed and prot in proxy.bidask_subscribed
+    assert "2454" in proxy.odd_tick_subscribed and "2454" in proxy.odd_bidask_subscribed
+
+
+def test_sa2_post_close_applies_60_plus_30_rule_and_session_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SA #2: 09:00 <= t < 13:30 weekday is intraday; 13:30+ and weekends use post-close 60+30m cleanup."""
+    proxy = _load_proxy("shioaji_unsub_sa2_postclose", monkeypatch)
+    # Verify exact session boundaries
+    assert proxy._is_intraday_session(datetime(2026, 12, 28, 8, 59, 59, tzinfo=proxy.TW_TZ)) is False
+    assert proxy._is_intraday_session(datetime(2026, 12, 28, 9, 0, 0, tzinfo=proxy.TW_TZ)) is True
+    assert proxy._is_intraday_session(datetime(2026, 12, 28, 13, 29, 59, tzinfo=proxy.TW_TZ)) is True
+    assert proxy._is_intraday_session(datetime(2026, 12, 28, 13, 30, 0, tzinfo=proxy.TW_TZ)) is False
+    assert proxy._is_intraday_session(datetime(2026, 12, 26, 10, 30, 0, tzinfo=proxy.TW_TZ)) is False  # Saturday
+
+    # At 13:30 (post-close) with only 2 streams (< 160), 60+30m rule cleans up expired idle symbol
+    post_close = datetime(2026, 12, 28, 13, 30, 0, tzinfo=proxy.TW_TZ)
+    _install_fake_sdk(proxy, monkeypatch, tw_now=post_close)
+    base = 1_800_000_000.0
+    clock = [base]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+
+    proxy.watch_orderbook_symbols(["2454"], ttl_seconds=3600.0)
+    assert proxy.subscribe_symbol("2454") is True
+    # 60m + 29m -> still subscribed
+    clock[0] = base + 3600.0 + 29 * 60.0
+    assert proxy._auto_unsubscribe_once() == []
+    assert "2454" in proxy.subscribed
+    # 60m + 31m -> unsubscribed even though total is only 2 (< 160)
+    clock[0] = base + 3600.0 + 31 * 60.0
+    assert proxy._auto_unsubscribe_once() == [("2454", "board_lot")]
+    assert "2454" not in proxy.subscribed and "2454" not in proxy.bidask_subscribed
+
+
+def test_sa2_unsubscribed_symbol_resubscribes_successfully_on_next_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SA #2: a symbol cancelled by auto-unsubscribe MUST re-subscribe cleanly on the next read
+    (tested for intraday-evicted board_lot via /orderbook & /quote, and odd_lot via /orderbook)."""
+    proxy = _load_proxy("shioaji_unsub_sa2_resub", monkeypatch)
+    intraday_now = datetime(2026, 12, 28, 11, 15, 0, tzinfo=proxy.TW_TZ)
+    sub_calls, _ = _install_fake_sdk(proxy, monkeypatch, tw_now=intraday_now)
+    monkeypatch.setattr(proxy, "verify_token", lambda _auth: None)
+    base = 1_800_000_000.0
+    monkeypatch.setattr(proxy.time, "time", lambda: base)
+
+    # Fill 80 board-lot symbols (= 160 streams) so oldest (5001) gets intraday-evicted
+    for i in range(1, 81):
+        sym = f"{5000 + i}"
+        assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
+        proxy.watched_orderbook_symbols[sym] = base + 3600.0
+        proxy._symbol_last_read_at[("board_lot", sym)] = base - 5000.0 + i * 10.0
+
+    assert proxy._auto_unsubscribe_once() == [("5001", "board_lot")]
+    assert "5001" not in proxy.subscribed and "5001" not in proxy.bidask_subscribed
+    assert ("board_lot", "tick", "5001") in proxy._unsubscribed_streams
+    assert ("board_lot", "bidask", "5001") in proxy._unsubscribed_streams
+
+    # 1) Next read via GET /orderbook/5001 -> triggers recovery -> re-subscribes Tick + BidAsk & serves fresh book!
+    sub_calls.clear()
+
+    def _sync_recover(sym: str, reason: str, lot_type: str = "board_lot") -> None:
+        proxy.recover_orderbook_symbol(sym, reason, lot_type)
+        # Simulate broker immediately pushing fresh book + trade tick after re-subscribe
+        _put_book(proxy, sym, lot_type=lot_type)
+        now_iso = proxy.get_tw_now().isoformat()
+        with proxy._state_lock:
+            proxy.record_stock_tick(sym, {
+                "symbol": sym, "price": 123.5, "volume": 5, "total_volume": 50,
+                "timestamp": now_iso, "updated_at": now_iso, "simtrade": False,
+                "intraday_odd": lot_type == "odd_lot", "lot_type": lot_type,
+                "session_epoch": proxy._session_epoch,
+            })
+
+    monkeypatch.setattr(proxy, "recover_orderbook_symbol_async", _sync_recover)
+    book = proxy.orderbook("5001")
+    assert book["status"] == "ok"
+    assert book["symbol"] == "5001"
+    assert "5001" in proxy.subscribed and "5001" in proxy.bidask_subscribed
+    assert ("5001", "tick", False) in sub_calls and ("5001", "bidask", False) in sub_calls
+    assert ("board_lot", "tick", "5001") not in proxy._unsubscribed_streams
+    assert ("board_lot", "bidask", "5001") not in proxy._unsubscribed_streams
+
+    # 2) Evict 5002 via intraday cap, then read via GET /quote/5002 -> re-subscribes & next read returns 200!
+    assert proxy._auto_unsubscribe_once() == [("5002", "board_lot")]
+    assert "5002" not in proxy.subscribed and "5002" not in proxy.bidask_subscribed
+    sub_calls.clear()
+    with pytest.raises(HTTPException) as exc_info:
+        proxy.quote("5002")
+    assert exc_info.value.status_code == 503
+    assert "5002" in proxy.subscribed and "5002" in proxy.bidask_subscribed
+    assert ("5002", "tick", False) in sub_calls and ("5002", "bidask", False) in sub_calls
+    # Subsequent read immediately gets fresh streaming tick!
+    q = proxy.quote("5002")
+    assert q["status"] == "ok"
+    assert q["data"]["price"] == 123.5
+
+    # 3) Odd-lot cancelled -> re-subscribes cleanly on next GET /orderbook/{sym}?lot_type=odd_lot
+    assert proxy.subscribe_symbol("6001", lot_type="odd_lot") is True
+    assert proxy.unsubscribe_symbol("6001", lot_type="odd_lot") is True
+    assert "6001" not in proxy.odd_tick_subscribed and "6001" not in proxy.odd_bidask_subscribed
+    sub_calls.clear()
+    odd_book = proxy.orderbook("6001", lot_type="odd_lot")
+    assert odd_book["status"] == "ok"
+    assert odd_book["lot_type"] == "odd_lot"
+    assert "6001" in proxy.odd_tick_subscribed and "6001" in proxy.odd_bidask_subscribed
+    assert ("6001", "tick", True) in sub_calls and ("6001", "bidask", True) in sub_calls
+
+
+def test_sa3_manual_unwatch_exempt_from_intraday_160_gate_but_protected_list_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SA #3: manual /orderbook/unwatch works intraday even when total << 160, while protected list still blocks."""
+    proxy = _load_proxy(
+        "shioaji_unsub_sa3_manual",
+        monkeypatch,
+        SHIOAJI_ORDERBOOK_WATCHLIST="2317",
+        SHIOAJI_MARKET_RISK_SYMBOL="0050",
+    )
+    intraday_now = datetime(2026, 12, 28, 10, 45, 0, tzinfo=proxy.TW_TZ)  # Monday 10:45 TW (intraday)
+    _install_fake_sdk(proxy, monkeypatch, tw_now=intraday_now)
+    monkeypatch.setattr(proxy, "verify_token", lambda _auth: None)
+    monkeypatch.setattr(
+        proxy,
+        "recover_orderbook_symbol_async",
+        lambda sym, _reason, lt="board_lot": (
+            proxy.watch_orderbook_symbols([sym], lot_type=lt, preserve_temporary=True)
+            and proxy.subscribe_symbol(sym, lot_type=lt)
+        ),
+    )
+    base = 1_800_000_000.0
+    monkeypatch.setattr(proxy.time, "time", lambda: base)
+
+    # Subscribe protected symbols + 1 temporary (8999) + 1 expired normal (2603) -> total = 14 streams (<< 160)
+    for sym in ("0050", "2317", "2330", "2454", "2603"):
+        assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
+    proxy.stop_watches["2330"] = {
+        "intent_key": "1:2330:2026-12-28:1000:950:full_sell",
+        "symbol": "2330", "stop_price": 950.0, "requested_shares": 1000,
+        "expires_at_epoch": base + 3600.0,
+    }
+    proxy.watch_orderbook_symbols(["2454"], ttl_seconds=3600.0, lot_type="odd_lot")
+    assert proxy.subscribe_symbol("2454", lot_type="odd_lot") is True
+    proxy._watch_expired_at[("board_lot", "2603")] = base - 7200.0
+    proxy.orderbook_watchlist(proxy.BatchRequest(symbols=["8999"], temporary=True))
+    assert sum(proxy.subscription_counts().values()) == 14  # way below 160
+
+    # Auto-unsubscribe MUST NOT touch 2603 or 8999 during intraday below 160
+    assert proxy._auto_unsubscribe_once() == []
+    assert "2603" in proxy.subscribed and "8999" in proxy.subscribed
+
+    # Manual unwatch IS exempt from intraday 160 gate -> succeeds for temporary (8999) & expired (2603)
+    res_ok = proxy.orderbook_unwatch(proxy.UnwatchRequest(symbols=["8999", "2603"], lot_type="board_lot"))
+    assert res_ok["status"] == "ok"
+    assert res_ok["unwatched"] == ["8999", "2603"]
+    assert res_ok["rejected"] == {}
+    assert "8999" not in proxy.subscribed and "2603" not in proxy.subscribed
+
+    # Protected list STILL blocks manual unwatch during intraday (including SA #1 active_odd_lot_watch!)
+    res_prot = proxy.orderbook_unwatch(
+        proxy.UnwatchRequest(symbols=["0050", "2317", "2330", "2454", "TAIEX"], lot_type="board_lot")
+    )
+    assert res_prot["status"] == "rejected"
+    assert res_prot["unwatched"] == []
+    assert res_prot["rejected"]["0050"]["reason"] == "protected:market_risk_symbol"
+    assert res_prot["rejected"]["2317"]["reason"] == "protected:static_watchlist"
+    assert res_prot["rejected"]["2330"]["reason"] == "protected:active_stop_watch"
+    assert res_prot["rejected"]["2454"]["reason"] == "protected:active_odd_lot_watch"
+    assert res_prot["rejected"]["TAIEX"]["reason"] == "protected:market_ticker"
+    for prot in ("0050", "2317", "2330", "2454"):
+        assert prot in proxy.subscribed and prot in proxy.bidask_subscribed
+
+
+def test_mutation_kill_removing_intraday_160_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mutation 4 (SA #2): disabling _is_intraday_session MUST turn the intraday <160 protection test RED."""
+    mutated = _load_mutated_proxy(
+        "shioaji_mut_no_intraday_gate",
+        '    intraday = _is_intraday_session()\n    threshold = intraday_unsubscribe_threshold()',
+        '    intraday = False  # MUTATION: removed intraday 160 gate\n    threshold = intraday_unsubscribe_threshold()',
+    )
+    with pytest.raises(AssertionError):
+        _assert_intraday_idle_not_unsubscribed_below_160(mutated, monkeypatch)

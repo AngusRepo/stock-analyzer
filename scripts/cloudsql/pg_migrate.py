@@ -2139,16 +2139,30 @@ def cmd_check_ci(
 # ---------------------------------------------------------------------------
 # Connection & Session Advisory Lock Helpers (SPEC §6 & §8)
 # ---------------------------------------------------------------------------
-def _open_conn_fail_closed(pg_spec: fpc.PgConnSpec, *, autocommit: bool) -> Any:
-    try:
-        return pg_spec.open_connection(autocommit=autocommit)
-    except Exception as exc:
-        safe = fpc.format_safe_pg_error(exc, dsn=pg_spec.dsn, secrets=pg_spec.secrets)
-        raise PgMigrateError(
-            "pg_unreachable",
-            f"pg_unreachable: unable to connect to PostgreSQL ({safe})",
-            exit_code=EXIT_ERROR,
-        ) from None
+def _open_conn_fail_closed(
+    pg_spec: fpc.PgConnSpec,
+    *,
+    autocommit: bool,
+    slot_wait_sec: float = DEFAULT_ADVISORY_WAIT_SEC,
+    slot_poll_sec: float = 5.0,
+) -> Any:
+    """Open a connection. The CD login has CONNECTION LIMIT 2, but one merge can start 3 runs (push + 2 deploy
+    callers), so "too many connections" is a runner to wait for, like the advisory lock; other errors stop."""
+    deadline = time.monotonic() + max(0.0, slot_wait_sec)
+    while True:
+        try:
+            return pg_spec.open_connection(autocommit=autocommit)
+        except Exception as exc:
+            full = getattr(exc, "sqlstate", None) == "53300" or "too many connections for role" in str(exc)
+            if full and time.monotonic() < deadline:
+                time.sleep(slot_poll_sec)
+                continue
+            safe = fpc.format_safe_pg_error(exc, dsn=pg_spec.dsn, secrets=pg_spec.secrets)
+            raise PgMigrateError(
+                "pg_unreachable",
+                f"pg_unreachable: unable to connect to PostgreSQL ({safe})",
+                exit_code=EXIT_ERROR,
+            ) from None
 
 
 def _acquire_advisory_lock(
@@ -2465,9 +2479,13 @@ def _execute_tx_on_file(
     max_lock_attempts: int,
     lock_retry_backoff_sec: float,
     export_receipt_json: str | None = None,
+    expected_row_counts: dict[str, int] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Execute one `tx=on` migration in a single transaction with lock_timeout retry."""
+    """Execute one `tx=on` migration in a single transaction with lock_timeout retry.
+
+    `expected_row_counts` (DROP TABLE): lock each table and count again in the same transaction, so rows
+    written after the export receipt was checked are never dropped."""
     sql_text = mf.abs_path.read_text(encoding="utf-8")
     t0 = time.monotonic()
     started_iso = afs.utc_now_iso()
@@ -2481,6 +2499,16 @@ def _execute_tx_on_file(
                 cur.execute(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'")
                 cur.execute(f"SET LOCAL statement_timeout = '{int(statement_timeout_ms)}ms'")
                 cur.execute(f"SET LOCAL idle_in_transaction_session_timeout = '{int(idle_tx_timeout_ms)}ms'")
+                for qt, expected in sorted((expected_row_counts or {}).items()):
+                    sch, tbl = qt.split(".", 1)
+                    cur.execute(f"LOCK TABLE {afs.q_ident(sch)}.{afs.q_ident(tbl)} IN ACCESS EXCLUSIVE MODE")
+                    now_rows = _query_table_stats(cur, [qt])[0]["row_count"]
+                    if now_rows != expected:
+                        raise PgMigrateError(
+                            "destructive_row_count_changed",
+                            f"REFUSED: {qt} has {now_rows} rows now, {expected} when the export was checked; export again",
+                            exit_code=EXIT_REFUSED,
+                        )
                 cur.execute(sql_text)
                 finished_iso = afs.utc_now_iso()
                 afs.upsert_ledger_row(
@@ -2513,6 +2541,8 @@ def _execute_tx_on_file(
                 conn.rollback()
             except Exception:
                 pass
+            if isinstance(exc, PgMigrateError):
+                raise
             sqlstate = getattr(exc, "sqlstate", None)
             if sqlstate == "55P03":
                 if attempts < max_lock_attempts:
@@ -3215,7 +3245,7 @@ def extract_dropped_tables(sql_text: str) -> list[str]:
     def _refuse_hidden_drop(what: str) -> None:
         raise PgMigrateError(
             "unlisted_drop_table_target",
-            f"REFUSED: {what} can drop tables this check cannot list; write one DROP TABLE per table instead",
+            f"REFUSED: {what} can drop objects this check cannot list; write one DROP statement per object instead",
             exit_code=EXIT_REFUSED,
         )
 
@@ -3229,6 +3259,8 @@ def extract_dropped_tables(sql_text: str) -> list[str]:
             if re.match(r"^DROP\s+FOREIGN\s+TABLE\b", c, re.IGNORECASE):
                 _refuse_hidden_drop("DROP FOREIGN TABLE")
             if re.match(r"^\s*DROP\s+TABLE\b", c, re.IGNORECASE):
+                if re.search(r"\bCASCADE\s*$", c, re.IGNORECASE):
+                    _refuse_hidden_drop("DROP TABLE ... CASCADE")
                 m = _DROP_TABLE_STMT_RE.match(c)
                 if not m:
                     raise PgMigrateError(
@@ -3444,10 +3476,25 @@ def check_commit_sql_manifest_for_tables(
                 f"REFUSED: scripts/cloudsql/all_sql_inventory.json at {service}@{full_sha[:12]} has no statements",
                 exit_code=EXIT_REFUSED,
             )
+        # A row this check cannot read may be the one that uses the table: refuse, never skip.
+        known_runtimes = frozenset().union(*_SERVICE_SQL_RUNTIMES.values()) | {"tools_scripts"}
+        malformed = [
+            i
+            for i, st in enumerate(stmts)
+            if not isinstance(st, dict)
+            or st.get("runtime") not in known_runtimes
+            or not isinstance(st.get("tables"), list)
+            or not all(isinstance(t, str) for t in st["tables"])
+        ]
+        if malformed or not any(st["runtime"] in allowed_runtimes for st in stmts):
+            why = f"unreadable statement row(s) {malformed[:5]}" if malformed else "no statement of this service"
+            raise PgMigrateError(
+                "destructive_sql_manifest_missing",
+                f"REFUSED: scripts/cloudsql/all_sql_inventory.json at {service}@{full_sha[:12]} has {why}",
+                exit_code=EXIT_REFUSED,
+            )
         for st in stmts:
-            if not isinstance(st, dict):
-                continue
-            rt = str(st.get("runtime") or "").strip()
+            rt = st["runtime"]
             if rt not in allowed_runtimes:
                 continue
             fpath = str(st.get("file") or "").strip().replace("\\", "/")
@@ -3535,14 +3582,22 @@ def check_commit_sql_manifest_for_tables(
             )
         schemas_checked.append(csv_rel)
         reader = csv.DictReader(io.StringIO(raw_csv))
-        if not reader.fieldnames or "table" not in reader.fieldnames:
+        if not {"table", "writer_runtimes", "reader_runtimes"} <= set(reader.fieldnames or []):
             raise PgMigrateError(
                 "destructive_sql_manifest_missing",
                 f"REFUSED: {csv_rel} at {service}@{full_sha[:12]} has invalid header",
                 exit_code=EXIT_REFUSED,
             )
         sch_targets = {tbl for s, tbl in targets if s == sch}
-        for row in reader:
+        rows = list(reader)
+        unlisted = sorted(sch_targets - {str(row.get("table") or "").strip().lower() for row in rows})
+        if unlisted:
+            raise PgMigrateError(
+                "destructive_sql_manifest_missing",
+                f"REFUSED: {csv_rel} at {service}@{full_sha[:12]} does not list {unlisted}; usage is unknown",
+                exit_code=EXIT_REFUSED,
+            )
+        for row in rows:
             row_tbl = str(row.get("table") or "").strip().lower()
             if row_tbl not in sch_targets:
                 continue
@@ -4443,6 +4498,7 @@ def cmd_apply_destructive(
         # SPEC §7, 補充 & SA 12/28 #3: DROP TABLE requires valid pre-drop export receipt matching
         # live row counts + read-only archive existence, size_bytes, and sha256 (under advisory lock!).
         validated_receipt: dict[str, Any] = {}
+        live_counts: dict[str, int] = {}
         export_receipt_json_str: str | None = None
         if dropped_tables:
             # First validate schema/SHA/table coverage before live COUNT(*) scan
@@ -4489,6 +4545,7 @@ def cmd_apply_destructive(
             max_lock_attempts=max_lock_attempts,
             lock_retry_backoff_sec=lock_retry_backoff_sec,
             export_receipt_json=export_receipt_json_str,
+            expected_row_counts=live_counts,
             sleep_fn=sleep_fn,
         )
         return {

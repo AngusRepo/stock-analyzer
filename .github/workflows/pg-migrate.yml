@@ -86,7 +86,8 @@ jobs:
   migrate:
     # In a called workflow github.event_name is the CALLER's event (push), never 'workflow_call'.
     # caller_unit exists only as a workflow_call input, so it is what tells the two entry points apart.
-    if: inputs.caller_unit != '' || inputs.mode != 'apply-destructive'
+    # A push run with the switch off is skipped, so it never creates the `pg-migrate` environment unprotected.
+    if: inputs.caller_unit != '' || (inputs.mode != 'apply-destructive' && (github.event_name != 'push' || vars.CD_PG_MIGRATE_ENABLED == 'true'))
     runs-on: ubuntu-latest
     environment: pg-migrate
     timeout-minutes: 75
@@ -141,7 +142,18 @@ jobs:
           set -e
           # SPEC §5 #1: verify HEAD is still main tip before mutating schema.
           remote="$(git ls-remote origin refs/heads/main | cut -f1)"
+          current=false
           if [ "$remote" = "$GITHUB_SHA" ]; then
+            current=true
+          elif [ "$CALLER_UNIT" = "push" ]; then
+            # Only a push that changes pg_migrations/ starts another run. Main moved without touching it: this is
+            # the only run that will apply these files, so carry on.
+            git fetch -q --no-tags origin "$remote"
+            if git merge-base --is-ancestor "$GITHUB_SHA" "$remote" && git diff --quiet "$GITHUB_SHA" "$remote" -- scripts/cloudsql/pg_migrations; then
+              current=true
+            fi
+          fi
+          if [ "$current" = "true" ]; then
             echo "current=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::main moved to $remote; skipping pg_migrate for $GITHUB_SHA"

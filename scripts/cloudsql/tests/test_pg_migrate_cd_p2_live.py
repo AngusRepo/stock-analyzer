@@ -336,6 +336,34 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            # 1e-0. A row written while the archive is being checked -> REFUSED, table and new row both kept!
+            def _writes_a_row(_table: str, _path: str) -> dict[str, object]:
+                with self.psycopg.connect(self.dsn, autocommit=True) as other:
+                    other.execute("INSERT INTO learning.legacy_debate_old VALUES (4, 'late')")
+                return {"exists": True, "size_bytes": archive_size, "sha256": archive_sha}
+
+            with self.assertRaises(pm.PgMigrateError) as ctx_late:
+                pm.cmd_apply_destructive(
+                    self.pg_spec,
+                    repo_root=root,
+                    target_file="learning/0091_drop_legacy_debate.sql",
+                    execute=True,
+                    confirm_destructive=True,
+                    backup_probe_cmd=[sys.executable, str(good_probe_script)],
+                    export_receipt_path=good_receipt,
+                    archive_verifier=_writes_a_row,
+                    live_service_versions=clean_live_versions,
+                    migrations_dir=mroot,
+                    retired_path=ret_path,
+                    git_sha=sha_clean,
+                    run_id="gh-74p2-1:wei-go-20261227-drop-test",
+                    now_utc=WEEKEND_UTC,
+                )
+            self.assertEqual(ctx_late.exception.error_code, "destructive_row_count_changed")
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM learning.legacy_debate_old").fetchone()[0], 4)
+                conn.execute("DELETE FROM learning.legacy_debate_old WHERE id = 4")
+
             res = pm.cmd_apply_destructive(
                 self.pg_spec,
                 repo_root=root,
@@ -574,6 +602,31 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                 self.assertEqual(sorted([r1["applied_count"], r2["applied_count"]]), [0, 2])
             finally:
                 holder.close()
+
+    def test_4_three_runs_of_one_merge_fit_a_two_connection_login(self) -> None:
+        """Push + cloudflare + controller start together, but the CD login has CONNECTION LIMIT 2 (SPEC §4)."""
+        self._reset_schemas()
+        login = "sv_test_two_slots"
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute(f"DROP ROLE IF EXISTS {login}")
+            conn.execute(f"CREATE ROLE {login} LOGIN CONNECTION LIMIT 2")
+            db = conn.execute("SELECT current_database()").fetchone()[0]
+            conn.execute(f'GRANT CONNECT ON DATABASE "{db}" TO {login}')
+        spec = fpc.PgConnSpec(mode="dsn", dsn=self.psycopg.conninfo.make_conninfo(self.dsn, user=login))
+        busy = [spec.open_connection(autocommit=True) for _ in range(2)]
+        try:
+            with self.assertRaises(pm.PgMigrateError) as ctx:
+                pm._open_conn_fail_closed(spec, autocommit=True, slot_wait_sec=0.2, slot_poll_sec=0.05)
+            self.assertEqual(ctx.exception.error_code, "pg_unreachable")
+            threading.Timer(0.5, busy[0].close).start()
+            pm._open_conn_fail_closed(spec, autocommit=True, slot_wait_sec=15.0, slot_poll_sec=0.05).close()
+        finally:
+            for c in busy:
+                c.close()
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{login}'")
+                conn.execute(f'REVOKE CONNECT ON DATABASE "{db}" FROM {login}')
+                conn.execute(f"DROP ROLE {login}")
 
 
 if __name__ == "__main__":

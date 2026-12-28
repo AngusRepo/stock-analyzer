@@ -243,10 +243,39 @@ class TestWorkflowContractsP2(unittest.TestCase):
                 for name in ("destructive-preflight", "apply-destructive"):
                     self.assertEqual(_eval_gha_expr(jobs[name]["if"], ctx), run_destructive, name)
 
+        off = {"github.event_name": "push", "inputs.caller_unit": "", "inputs.mode": "", "vars.CD_PG_MIGRATE_ENABLED": ""}
+        self.assertFalse(_eval_gha_expr(wf["jobs"]["migrate"]["if"], off), "switch off: a push must not start the environment")
+
         # SA 12/28 #6: direct push to scripts/cloudsql/pg_migrations/** resolves MODE=apply & CALLER_UNIT=push!
         mig_env = wf["jobs"]["migrate"]["env"]
         self.assertIn("github.event_name == 'push' && 'apply' || 'plan'", str(mig_env["MODE"]))
         self.assertIn("github.event_name == 'push' && 'push' || 'dispatch'", str(mig_env["CALLER_UNIT"]))
+
+    def test_push_run_still_applies_when_main_moved_without_touching_migrations(self) -> None:
+        """A later merge that leaves pg_migrations/ alone starts no push run, so skipping here would lose the file."""
+        _, wf = _load_wf("pg-migrate.yml")
+        script = next(s for s in wf["jobs"]["migrate"]["steps"] if s.get("id") == "tip")["run"]
+        for later, caller, expected in (
+            ("docs/x.md", "push", "current=true"),
+            ("scripts/cloudsql/pg_migrations/learning/0002.sql", "push", "current=false"),
+            ("docs/x.md", "cloudflare", "current=false"),
+        ):
+            with self.subTest(later=later, caller=caller), tempfile.TemporaryDirectory() as td:
+                origin, clone = Path(td) / "origin", Path(td) / "clone"
+                git = ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"]
+                subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True)
+                subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "a"], check=True)
+                subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+                sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+                path = origin / later
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x\n", encoding="utf-8")
+                subprocess.run([*git, "add", "-A"], check=True)
+                subprocess.run([*git, "commit", "-qm", "b"], check=True)
+                out = Path(td) / "out"
+                env = {**os.environ, "GITHUB_SHA": sha, "GITHUB_OUTPUT": str(out), "RUNNER_TEMP": td, "CALLER_UNIT": caller, "MODE": "apply"}
+                subprocess.run(["bash", "-c", script], cwd=clone, env=env, check=True, capture_output=True)
+                self.assertEqual(out.read_text(encoding="utf-8").strip(), expected)
 
     def test_switch_on_but_migration_never_ran_blocks_the_deploy(self) -> None:
         base = {
@@ -530,7 +559,7 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
 
     def test_extract_dropped_tables_and_export_receipt_verification(self) -> None:
         self.assertEqual(
-            pm.extract_dropped_tables("DROP TABLE IF EXISTS learning.old_a, \"learning\".\"Old_B\" CASCADE;"),
+            pm.extract_dropped_tables("DROP TABLE IF EXISTS learning.old_a, \"learning\".\"Old_B\";"),
             ["learning.old_a", "learning.Old_B"],
         )
         self.assertEqual(
@@ -543,6 +572,7 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
         )
         # Tables can also go without a DROP TABLE this check could list: refuse, or no export receipt is asked for.
         for hidden in (
+            "DROP TABLE learning.old_a CASCADE;",
             "DROP SCHEMA research CASCADE;",
             "DO $$ BEGIN DROP SCHEMA research CASCADE; END $$;",
             "DROP OWNED BY sv_owner;",
@@ -844,6 +874,29 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                     live_service_versions={"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2},
                 )
             self.assertEqual(ctx_real.exception.error_code, "test_override_forbidden")
+
+    def test_unreadable_or_silent_sql_manifest_never_means_unused(self) -> None:
+        ok = {"file": "worker/src/a.ts", "runtime": "worker", "domain": "learning", "domains": ["learning"], "tables": ["x"]}
+        inv = "scripts/cloudsql/all_sql_inventory.json"
+        matrix = "scripts/cloudsql/owner_matrix_learning.csv"
+        cases = {
+            "tables is a string": {inv: json.dumps({"statements": [{**ok, "tables": "old"}]})},
+            "tables missing": {inv: json.dumps({"statements": [ok, {"file": "b.ts", "runtime": "worker"}]})},
+            "row is not an object": {inv: json.dumps({"statements": [ok, "old"]})},
+            "unknown runtime": {inv: json.dumps({"statements": [ok, {**ok, "runtime": "new_service"}]})},
+            "service has no statement": {inv: json.dumps({"statements": [{**ok, "runtime": "controller"}]})},
+            "matrix has no row for the table": {matrix: "domain,table,writer_runtimes,reader_runtimes,writer_files\nlearning,x,worker,,a.ts\n"},
+            "matrix has no runtime columns": {matrix: "domain,table\nlearning,old\n"},
+        }
+        for name, files in cases.items():
+            with (
+                self.subTest(case=name),
+                mock.patch.object(pm, "_git_show_text", side_effect=lambda _root, _rev, rel, files=files: files.get(rel)),
+                mock.patch.object(pm.afs, "_run_git", return_value=(0, "a" * 40, "")),
+                self.assertRaises(pm.PgMigrateError) as ctx,
+            ):
+                pm.check_commit_sql_manifest_for_tables(Path("."), "a" * 40, service="worker", dropped_tables=["learning.old"])
+            self.assertEqual(ctx.exception.error_code, "destructive_sql_manifest_missing")
 
     def test_base_ref_ci_check_catches_mixed_pr_in_real_git_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

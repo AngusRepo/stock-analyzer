@@ -1,0 +1,91 @@
+{
+  "schema_version": "stockvision-kv-routing-runtime-registry-v1",
+  "owner_policy": "runtime_owned_alert_only_no_auto_writeback",
+  "decision_ref": "Card #958 Claude SA Decision #8 (2026-12-27)",
+  "notes": [
+    "All 7 domain routing keys (`db:routing:v1:<domain>`) and `db:routing:strict` are registered as runtime-owned KV fields (same E-7 policy as `db:routing:v1:learning`).",
+    "Nightly drift checks alert ONLY and NEVER auto-writeback prior KV snapshots.",
+    "All mutations MUST go through `scripts/cloudsql/pg_native_routing_switch.py` (or `pg_mirror_activate.py` for `learning` dual-write) and emit an audited receipt.",
+    "Optuna and automated config pushers MUST NEVER modify these keys (`optuna: false`)."
+  ],
+  "keys": {
+    "db:routing:v1:core": {
+      "domain": "core",
+      "ownership": "runtime_owned",
+      "drift_policy": "alert_only_no_auto_writeback",
+      "allowed_modes": ["d1_only", "pg_only"],
+      "allowed_writers": ["scripts/cloudsql/pg_native_routing_switch.py"],
+      "require_receipt": true,
+      "optuna": false
+    },
+    "db:routing:v1:market": {
+      "domain": "market",
+      "ownership": "runtime_owned",
+      "drift_policy": "alert_only_no_auto_writeback",
+      "allowed_modes": ["d1_only", "pg_only"],
+      "allowed_writers": ["scripts/cloudsql/pg_native_routing_switch.py"],
+      "require_receipt": true,
+      "optuna": false
+    },
+    "db:routing:v1:research": {
+      "domain": "research",
+      "ownership": "runtime_owned",
+      "drift_policy": "alert_only_no_auto_writeback",
+      "allowed_modes": ["d1_only", "pg_only"],
+      "allowed_writers": ["scripts/cloudsql/pg_native_routing_switch.py"],
+      "require_receipt": true,
+      "optuna": false
+    },
+    "db:routing:v1:execution": {
+      "domain": "execution",
+      "ownership": "runtime_owned",
+      "drift_policy": "alert_only_no_auto_writeback",
+      "allowed_modes": ["d1_only", "pg_only"],
+      "allowed_writers": ["scripts/cloudsql/pg_native_routing_switch.py"],
+      "require_receipt": true,
+      "optuna": false
+    },
+    "db:routing:v1:ops": {
+      "domain": "ops",
+      "ownership": "runtime_owned",
+      "drift_policy": "alert_only_no_auto_writeback",
+      "allowed_modes": ["d1_only", "pg_only"],
+      "allowed_writers": ["scripts/cloudsql/pg_native_routing_switch.py"],
+      "require_receipt": true,
+      "optuna": false,
+      "hardcoded_d1_only_tables": ["pg_mirror_outbox_v1", "pg_mirror_outbox_parts_v1"]
+    },
+    "db:routing:v1:paper": {
+      "domain": "paper",
+      "ownership": "runtime_owned",
+      "drift_policy": "alert_only_no_auto_writeback",
+      "allowed_modes": ["d1_only", "pg_only"],
+      "allowed_writers": ["scripts/cloudsql/pg_native_routing_switch.py"],
+      "rollback_guard": "scripts/cloudsql/p5_paper_rollback_guard.py",
+      "require_receipt": true,
+      "optuna": false
+    },
+    "db:routing:v1:learning": {
+      "domain": "learning",
+      "ownership": "runtime_owned",
+      "drift_policy": "alert_only_no_auto_writeback",
+      "allowed_modes": ["d1_only", "dual_write_read_d1", "pg_only"],
+      "allowed_writers": [
+        "scripts/cloudsql/pg_mirror_activate.py",
+        "scripts/cloudsql/pg_native_routing_switch.py"
+      ],
+      "require_receipt": true,
+      "optuna": false
+    },
+    "db:routing:strict": {
+      "domain": null,
+      "ownership": "runtime_owned",
+      "drift_policy": "alert_only_no_auto_writeback",
+      "allowed_values": ["false", "true"],
+      "allowed_writers": ["scripts/cloudsql/pg_native_routing_switch.py"],
+      "precondition": "All 6 cutover domain keys pre-created as d1_only and KV cache TTL elapsed (>= 60s) before setting true.",
+      "require_receipt": true,
+      "optuna": false
+    }
+  }
+}

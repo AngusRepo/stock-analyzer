@@ -104,6 +104,8 @@ _ALLOWED_LOCAL_HOSTS = frozenset({"", "localhost", "127.0.0.1", "::1"})
 # Formal-target allowlist (local cloud-sql-proxy only; NO public IP / NO env override here).
 FORMAL_INSTANCE_ALLOWLIST = "stockvision-pg-formal"
 FORMAL_DB_ALLOWLIST = "stockvision"
+# Card #958 SA #7: the 1/2 trial import loads into its own DB through p5_export_import.py --trial only.
+FORMAL_TRIAL_DB = "sv_trial_20270102"
 FORMAL_ADMIN_USER = "postgres"
 FORMAL_ADMIN_PASS_SECRET = "stockvision-pg-formal-admin-pass"
 FORMAL_PROXY_HOST = "127.0.0.1"
@@ -842,7 +844,10 @@ def load_domain_to_pg(
         # CR M2: a committed partial load would leave the formal DB non-empty and unrecoverable without DROP.
         if selected_tables or max_rows_per_table is not None:
             raise LoadValidationError("REFUSED: --tables/--max-rows-per-table are forbidden in formal target mode")
-        if not isinstance(connect_kwargs, dict) or connect_kwargs.get("dbname") != FORMAL_DB_ALLOWLIST:
+        if not isinstance(connect_kwargs, dict) or connect_kwargs.get("dbname") not in (
+            FORMAL_DB_ALLOWLIST,
+            FORMAL_TRIAL_DB,
+        ):
             raise LoadValidationError("REFUSED: formal target mode requires allowlisted connect kwargs")
         disallowed_keys = sorted(set(connect_kwargs) - _FORMAL_ALLOWED_CONNECT_KEYS)
         if disallowed_keys:
@@ -945,9 +950,9 @@ def load_domain_to_pg(
                 if is_formal:
                     cur.execute("SELECT current_database()")
                     cur_db_row = cur.fetchone()
-                    if cur_db_row is None or str(cur_db_row[0]) != FORMAL_DB_ALLOWLIST:
+                    if cur_db_row is None or str(cur_db_row[0]) != connect_kwargs["dbname"]:
                         raise LoadValidationError(
-                            f"REFUSED: connected database is not the allowlisted {FORMAL_DB_ALLOWLIST!r}"
+                            f"REFUSED: connected database is not the allowlisted {connect_kwargs['dbname']!r}"
                         )
                 cur.execute("SELECT 1 FROM information_schema.schemata WHERE schema_name = %s", (target_schema,))
                 schema_exists = cur.fetchone() is not None

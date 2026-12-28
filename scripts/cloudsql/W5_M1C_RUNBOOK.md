@@ -151,7 +151,7 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   ```
 - Exit code `0` 代表 `cutover_verdict == "GO"` 且已寫出 `w5_parity_receipt.json`（`target="local_replay"`）；Exit code `2` 代表 `NO_GO`（自動刪除舊的 gate receipt）；Exit code `3` 代表執行期例外。
 
-### Step 6 — 08:45 延遲專用量測（Cloud SQL Auth Proxy → `sv_trial_*`，嚴格唯讀）
+### Step 6 — 08:45 延遲專用量測（SA 裁示 #2：Cloud SQL Auth Proxy → `sv_trial_*` 真跑盤前 SQL ＋ Cloud Run 同區實測 RTT）
 ```bash
 $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   --premarket-latency-only \
@@ -159,10 +159,15 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   --trade-date 2027-01-02 \
   --pre-market-budget-ms 300000 \
   --replay-report "$WORK_DIR/out/w5_3day_full.json" \
+  --cloud-run-rtt-ms <CloudRun同區實測RTT_ms> \
+  --cloud-run-rtt-source "m1c_cloudrun_same_region_rtt_20261228" \
   --out-latency-receipt "$WORK_DIR/out/premarket_0845_latency.json"
 ```
 - 強制驗證：host 必須為 `127.0.0.1`/`localhost`/`::1`、DB 名必須符合 `^sv_trial_[a-z0-9_]+$`、連線強制 `default_transaction_read_only=on` + `SET TRANSACTION READ ONLY` + `SHOW transaction_read_only == 'on'`。
-- 算法：三天重播裡最慢那天的「本機盤前時間＋盤前句數 × Cloud SQL 來回時間 p95」＋7 條查詢的時間，和 08:45 比。沒給 `--replay-report` 就沒有句數可推算，一律 NO_GO。這是推算，不是真的在 Cloud SQL 上跑一次盤前。
+- **SA 裁示 #2 實測＋相加算法（不接受純推算）**：
+  - **在 `sv_trial_*` 真實執行**：取三天重播裡最重那天的 `pre_market_sql_profile`，對每句盤前 `SELECT` 在 `sv_trial_*` 跑 `EXPLAIN (ANALYZE, FORMAT JSON)` 量每句實際 DB `Planning + Execution Time`（乘上當日執行次數），對盤前寫入句跑唯讀 `EXPLAIN (FORMAT JSON)`（絕不寫入 `sv_trial_*`）。
+  - **加上 Cloud Run 同區實測網路來回時間**：`盤前總句數 × --cloud-run-rtt-ms`（來自 M1-c Cloud Run 同區實測值）。
+  - **收據透明拆帳**：`latency_breakdown` 明確分成 `measured_on_trial_db`（試搬庫實測）、`measured_inputs_external`（Cloud Run 同區 RTT ＋ 本機寫入執行時間）、`computed_projection`（相加結果與 08:45 比對）。缺 `--replay-report`（無 `pre_market_sql_profile`）或缺 `--cloud-run-rtt-ms` 一律 NO_GO。
 - 產出收據：`target="trial"`、`trial_db_name="sv_trial_..."`、`represents_production_latency=true`。
 
 ### Step 7 — 1/8 盤後前一交易日 (T-1) 單日收據
@@ -191,7 +196,12 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   --raw-file "$WORK_DIR/out/premarket_0845_latency.json" --target trial --database-name "<sv_trial_…>" \
   --started-at "<檔內 started_at>" --finished-at "<檔內 finished_at>" --out-dir "$WORK_DIR/receipts"
 ```
-- 關卡的 `prior_day_receipt` 是「前一交易日正式環境健檢」，不是本工具的 `w5_prev_day_receipt.json`；後者目前沒有關卡會讀，要人工確認是 GO。
+- **前一交易日（SA 裁示 #1）**：PR #981 切換關卡會同時檢查兩份收據，缺一即擋：
+  1. 本工具 Step 7 產出的 `w5_prev_day_receipt.json`（含旁邊自動產生的 `w5_prev_day_raw.json`）；
+  2. 正式環境健檢收據（由 `p5_infra_prereqs_probe.py` 產生）。
+- **1/2 之後合併新 PR 的重跑規則（SA 裁示 #4）**：
+  - 若合併到**會動寫入程式**的 PR：只需重跑 Step 7 單日比對，不用重跑三天；
+  - 若合併到**共用轉接層（`pgD1Adapter`／`pg_d1_adapter`／`node_pg_proxy`）或 SQL 登記表**的 PR：必須重跑 Step 5 三天完整比對。
 
 ---
 

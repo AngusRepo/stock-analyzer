@@ -1024,6 +1024,8 @@ def test_cr_r3_12_m1c_runbook_present_and_complete() -> None:
         "--out-gate-receipt",
         "--scenario-days",
         "--premarket-latency-only",
+        "--cloud-run-rtt-ms",
+        "p5_infra_prereqs_probe.py",
         "sv_trial_",
         "NO_GO",
         "LC_COLLATE=C",
@@ -1034,8 +1036,15 @@ def test_cr_r3_12_m1c_runbook_present_and_complete() -> None:
 @pytest.mark.usefixtures("_empty_reviewed_manifest")
 def test_sa_d1_non_daily_exclusions_require_claude_signature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     committed = json.loads((w5.SCRIPT_DIR / "w5_expected_daily_writes.json").read_text(encoding="utf-8"))
-    assert len(committed.get("non_daily_exclusions") or []) >= 4
-    assert all(e.get("signed_by") in (None, "claude") and e["reason"] and e["cadence"] for e in committed["non_daily_exclusions"])
+    excl = committed.get("non_daily_exclusions") or []
+    assert len(excl) == 17  # 4 deploy (Claude-signed) + 13 retention (pending); 36f3e4e9 & 22799f1c removed per SA #3
+    assert all(e.get("signed_by") in (None, "claude") and e["reason"] and e["cadence"] for e in excl)
+    signed_shas = {e["sha8"] for e in excl if e.get("signed_by") == "claude"}
+    assert signed_shas == {"01618cfc", "63d8ba1e", "f827b779", "8bb91cb0"}
+    all_excl_shas = {e["sha8"] for e in excl}
+    assert "36f3e4e9" not in all_excl_shas and "22799f1c" not in all_excl_shas
+    only_non_restored = {e["sha8"] for e in excl if e.get("only_non_restored_jobs") is True}
+    assert only_non_restored == {"4d28e42b", "8190743f"}
 
     reg = w5.build_w5_pg_sql_registry(generated_registry_path=None, allow_handwritten_fallback=False)
     manifest_unsigned = {
@@ -1279,3 +1288,67 @@ def test_gate_receipt_never_contradicts_its_raw_file(tmp_path: Path) -> None:
     src = Path(w5.__file__).read_text(encoding="utf-8")
     assert '"unexplained_diffs": all_unexplained' not in src and '"unexplained_diffs": unexplained_diffs' not in src
     assert w5._companion_raw_path(tmp_path / "w5_parity_receipt.json").name == "w5_parity_raw.json"
+
+
+def test_cr_r4_5_sqlite_clock_default_injection_pins_all_insert_forms() -> None:
+    """CR r4 #5/#16 + SA #5: Omitted SQLite DEFAULT clock columns are injected deterministically."""
+    import sqlite3
+
+    con = sqlite3.connect(":memory:")
+    con.execute(
+        "CREATE TABLE t_clk ("
+        "id INTEGER PRIMARY KEY, "
+        "name TEXT, "
+        "created_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+        "updated_at TEXT DEFAULT (datetime('now')), "
+        "iso_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), "
+        "expire_at TEXT DEFAULT (datetime('now', '+400 days'))"
+        ")"
+    )
+    pinned = "2026-12-28 06:20:00"
+    q1 = w5b.inject_sqlite_clock_defaults(con, "INSERT INTO t_clk (id, name) VALUES (1, 'a, (b)')", pinned)
+    con.execute(q1)
+    q2 = w5b.inject_sqlite_clock_defaults(
+        con,
+        "INSERT INTO t_clk (id, name, created_at) VALUES (2, 'x', '2020-01-01 00:00:00'), (3, 'y', '2021-01-01 00:00:00')",
+        pinned,
+    )
+    con.execute(q2)
+    q3 = w5b.inject_sqlite_clock_defaults(
+        con,
+        "INSERT INTO t_clk (id, name) SELECT 4, 'sel' WHERE NOT EXISTS (SELECT 1 FROM t_clk WHERE id=4)",
+        pinned,
+    )
+    con.execute(q3)
+    rows = con.execute("SELECT id, created_at, updated_at, iso_at, expire_at FROM t_clk ORDER BY id").fetchall()
+    assert rows[0] == (1, "2026-12-28 06:20:00", "2026-12-28 06:20:00", "2026-12-28T06:20:00.000Z", "2028-02-01 06:20:00")
+    assert rows[1][1] == "2020-01-01 00:00:00" and rows[1][2] == "2026-12-28 06:20:00"
+    assert rows[2][1] == "2021-01-01 00:00:00" and rows[2][2] == "2026-12-28 06:20:00"
+    assert rows[3] == (4, "2026-12-28 06:20:00", "2026-12-28 06:20:00", "2026-12-28T06:20:00.000Z", "2028-02-01 06:20:00")
+    con.close()
+
+
+def test_sa_ruling_2_pre_market_sql_profile_and_dollar_param_conversion() -> None:
+    """SA Ruling #2: Pre-market SQL profile aggregates PG statements and converts $N -> %s safely."""
+    recs = [
+        w5b.ExecutedSqlRecord(
+            phase="pre_market", function="f", domain="core", direction="read", sha8="11111111",
+            canonical_sql="SELECT * FROM stocks WHERE id=?", registry_source="ts_pg_d1_adapter",
+            pg_sql="SELECT * FROM core.stocks WHERE id = $1 AND symbol <> 'a$1b'", sample_params=(1,), elapsed_ms=1.5,
+        ),
+        w5b.ExecutedSqlRecord(
+            phase="pre_market", function="f", domain="core", direction="read", sha8="11111111",
+            canonical_sql="SELECT * FROM stocks WHERE id=?", registry_source="ts_pg_d1_adapter",
+            pg_sql="SELECT * FROM core.stocks WHERE id = $1 AND symbol <> 'a$1b'", sample_params=(1,), elapsed_ms=2.5,
+        ),
+        w5b.ExecutedSqlRecord(
+            phase="intraday", function="g", domain="paper", direction="read", sha8="22222222",
+            canonical_sql="SELECT 1", registry_source="ts_pg_d1_adapter", pg_sql="SELECT 1", elapsed_ms=1.0,
+        ),
+    ]
+    prof = w5.build_pre_market_sql_profile(recs)
+    assert len(prof) == 1 and prof[0]["count"] == 2 and prof[0]["local_exec_ms"] == 4.0
+    psy_sql, psy_params = w5._pg_dollar_to_psycopg_params(prof[0]["pg_sql"], prof[0]["sample_params"])
+    assert psy_sql == "SELECT * FROM core.stocks WHERE id = %s AND symbol <> 'a$1b'"
+    assert psy_params == [1]
+    assert w5.CLOCK_MAX_SKEW_SECONDS == 2.0

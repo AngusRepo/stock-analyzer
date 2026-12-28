@@ -126,6 +126,9 @@ interface ExecutedSqlTelemetry {
   rows_returned: number
   rows_digest: string
   rows_order_digest: string
+  pg_sql?: string
+  sample_params?: unknown[]
+  elapsed_ms?: number
 }
 
 interface SqlErrorTelemetry {
@@ -486,6 +489,16 @@ interface PgTelemetryCollector {
   sql_errors: SqlErrorTelemetry[]
   last_query_rows: Record<string, unknown>[]
   last_query_row_count: number
+  last_pg_sql: string
+  last_pg_params: unknown[]
+  last_pg_elapsed_ms: number
+}
+
+function sanitizePremarketParam(v: unknown): unknown {
+  if (v === null || v === undefined || typeof v === 'boolean') return v
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  if (typeof v === 'string') return v.length <= 128 ? v : v.slice(0, 128)
+  return String(v).slice(0, 128)
 }
 
 function createObservedPgClientFactory(collector: PgTelemetryCollector) {
@@ -511,8 +524,13 @@ function createObservedPgClientFactory(collector: PgTelemetryCollector) {
       connect: () => realClient.connect(),
       end: () => realClient.end(),
       async query(config: string | PgQueryConfigLike): Promise<PgRawQueryResult> {
+        const t0 = performance.now()
         const res = await realClient.query(config)
+        const elapsed = Math.round((performance.now() - t0) * 1000) / 1000
         if (typeof config !== 'string') {
+          collector.last_pg_sql = typeof config.text === 'string' ? config.text : ''
+          collector.last_pg_params = Array.isArray(config.values) ? config.values.map(sanitizePremarketParam) : []
+          collector.last_pg_elapsed_ms = elapsed
           const rows = Array.isArray(res.rows) ? res.rows : []
           collector.last_query_row_count = Math.max(0, Number(res.rowCount ?? 0))
           if (config.rowMode === 'array' && res.fields) {
@@ -546,6 +564,7 @@ function wrapRealPgD1AdapterForTelemetry(
     const direction: 'read' | 'write' = isWriteSql(canon) ? 'write' : 'read'
     const tables = direction === 'write' ? extractWrittenTables(canon) : []
     const [rowsDigest, orderDigest] = direction === 'read' ? resultDigests(rows) : ['', '']
+    const isPremarket = activePhaseName === 'pre_market'
     collector.executed_sql.push({
       phase: activePhaseName,
       function: activeFunctionName,
@@ -559,6 +578,13 @@ function wrapRealPgD1AdapterForTelemetry(
       rows_returned: rows.length,
       rows_digest: rowsDigest,
       rows_order_digest: orderDigest,
+      ...(isPremarket && collector.last_pg_sql
+        ? {
+            pg_sql: collector.last_pg_sql,
+            ...(direction === 'read' ? { sample_params: collector.last_pg_params } : {}),
+            elapsed_ms: collector.last_pg_elapsed_ms,
+          }
+        : {}),
     })
     for (const tbl of tables) {
       collector.written_tables.add(`${domain}\0${tbl}`)
@@ -1099,6 +1125,9 @@ async function main(): Promise<void> {
     sql_errors: [],
     last_query_rows: [],
     last_query_row_count: 0,
+    last_pg_sql: '',
+    last_pg_params: [],
+    last_pg_elapsed_ms: 0,
   }
   let ports = basePorts
 

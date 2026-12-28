@@ -1,197 +1,5 @@
 {
   "accepted_gaps": [],
-  "non_daily_exclusions": [
-    {
-      "cadence": "on_deploy",
-      "domain": "paper",
-      "reason": "Wrangler D1 migration bookkeeping (0016_premarket_serving_authority.sql); runs only on schema deploy, never in daily trading flows",
-      "sha8": "01618cfc",
-      "signed_by": null,
-      "tables": [
-        "d1_migrations"
-      ]
-    },
-    {
-      "cadence": "on_deploy",
-      "domain": "paper",
-      "reason": "Wrangler D1 migration bookkeeping (0017_paper_order_sizing.sql); runs only on schema deploy, never in daily trading flows",
-      "sha8": "63d8ba1e",
-      "signed_by": null,
-      "tables": [
-        "d1_migrations"
-      ]
-    },
-    {
-      "cadence": "on_deploy",
-      "domain": "ops",
-      "reason": "Wrangler D1 migration bookkeeping (0035_market_sessions_retain.sql); runs only on schema deploy, never in daily trading flows",
-      "sha8": "f827b779",
-      "signed_by": null,
-      "tables": [
-        "d1_migrations"
-      ]
-    },
-    {
-      "cadence": "on_deploy",
-      "domain": "learning",
-      "reason": "Wrangler D1 migration bookkeeping (0086_l4_opb_arm_replay_v2_signal_date_index.sql); runs only on schema deploy, never in daily trading flows",
-      "sha8": "8bb91cb0",
-      "signed_by": null,
-      "tables": [
-        "d1_migrations"
-      ]
-    },
-    {
-      "cadence": "on_user_login",
-      "domain": "core",
-      "reason": "Interactive OAuth login profile/last_login update; triggered only by browser user login, not by daily trading cron flows",
-      "sha8": "36f3e4e9",
-      "signed_by": null,
-      "tables": [
-        "users"
-      ]
-    },
-    {
-      "cadence": "on_manual_backfill",
-      "domain": "ops",
-      "reason": "Historical FinLab backfill job ledger; runs only during explicit multi-year backfill, not during daily trading flows",
-      "sha8": "22799f1c",
-      "signed_by": null,
-      "tables": [
-        "finlab_backfill_runs"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "market",
-      "reason": "Cold-storage retention release ledger written by weekly/periodic archive scrub (R2/GCS retention job), not daily trading flows",
-      "sha8": "4d28e42b",
-      "signed_by": null,
-      "tables": [
-        "market_retention_releases_v1"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "market",
-      "reason": "Cold-storage retention release row-count update written by weekly/periodic archive scrub, not daily trading flows",
-      "sha8": "8190743f",
-      "signed_by": null,
-      "tables": [
-        "market_retention_releases_v1"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "ops",
-      "reason": "Data retention run ledger insert (running); executed by weekly retention scrub cron, not daily trading flows",
-      "sha8": "dc105900",
-      "signed_by": null,
-      "tables": [
-        "data_retention_runs"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "ops",
-      "reason": "Data retention run ledger update (status/counts); executed by weekly retention scrub cron, not daily trading flows",
-      "sha8": "e5a27e07",
-      "signed_by": null,
-      "tables": [
-        "data_retention_runs"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "ops",
-      "reason": "Data retention run ledger idempotent completion insert; executed by weekly retention scrub cron, not daily trading flows",
-      "sha8": "44b39238",
-      "signed_by": null,
-      "tables": [
-        "data_retention_runs"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "ops",
-      "reason": "Data retention run ledger summary insert; executed by weekly retention scrub cron, not daily trading flows",
-      "sha8": "144ecafb",
-      "signed_by": null,
-      "tables": [
-        "data_retention_runs"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "ops",
-      "reason": "Data retention per-dataset run item insert; executed by weekly retention scrub cron, not daily trading flows",
-      "sha8": "ed4fe32a",
-      "signed_by": null,
-      "tables": [
-        "data_retention_run_items"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "ops",
-      "reason": "Data retention per-dataset run item idempotent insert; executed by weekly retention scrub cron, not daily trading flows",
-      "sha8": "0e30bbcd",
-      "signed_by": null,
-      "tables": [
-        "data_retention_run_items"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "ops",
-      "reason": "Data retention cursor advance upsert; executed by weekly retention scrub cron, not daily trading flows",
-      "sha8": "9fa9d790",
-      "signed_by": null,
-      "tables": [
-        "data_retention_cursors"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "ops",
-      "reason": "Data retention cursor backlog update; executed by weekly retention scrub cron, not daily trading flows",
-      "sha8": "6fb3017e",
-      "signed_by": null,
-      "tables": [
-        "data_retention_cursors"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "learning",
-      "reason": "Learning retention release row-count update; executed by weekly retention scrub cron (learning is also non-blocking)",
-      "sha8": "9368a935",
-      "signed_by": null,
-      "tables": [
-        "learning_retention_releases_v1"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "learning",
-      "reason": "Learning retention release insert; executed by weekly retention scrub cron (learning is also non-blocking)",
-      "sha8": "c0163140",
-      "signed_by": null,
-      "tables": [
-        "learning_retention_releases_v1"
-      ]
-    },
-    {
-      "cadence": "weekly_retention_scrub",
-      "domain": "learning",
-      "reason": "Learning predictions retention release insert; executed by weekly retention scrub cron (learning is also non-blocking)",
-      "sha8": "10432722",
-      "signed_by": null,
-      "tables": [
-        "learning_retention_releases_v1"
-      ]
-    }
-  ],
   "inventory_cross_check": {
     "inventory_tables_total": 364,
     "inventory_write_statements_total": 972,
@@ -281,6 +89,217 @@
       }
     ]
   },
+  "non_daily_exclusions": [
+    {
+      "cadence": "on_deploy",
+      "domain": "paper",
+      "reason": "只有部署時寫 (Claude SA 12/28 簽名同意移出): Wrangler D1 migration bookkeeping (0016_premarket_serving_authority.sql); runs only on schema deploy, never in daily trading flows",
+      "sha8": "01618cfc",
+      "signed_by": "claude",
+      "tables": [
+        "d1_migrations"
+      ]
+    },
+    {
+      "cadence": "on_deploy",
+      "domain": "paper",
+      "reason": "只有部署時寫 (Claude SA 12/28 簽名同意移出): Wrangler D1 migration bookkeeping (0017_paper_order_sizing.sql); runs only on schema deploy, never in daily trading flows",
+      "sha8": "63d8ba1e",
+      "signed_by": "claude",
+      "tables": [
+        "d1_migrations"
+      ]
+    },
+    {
+      "cadence": "on_deploy",
+      "domain": "ops",
+      "reason": "只有部署時寫 (Claude SA 12/28 簽名同意移出): Wrangler D1 migration bookkeeping (0035_market_sessions_retain.sql); runs only on schema deploy, never in daily trading flows",
+      "sha8": "f827b779",
+      "signed_by": "claude",
+      "tables": [
+        "d1_migrations"
+      ]
+    },
+    {
+      "cadence": "on_deploy",
+      "domain": "learning",
+      "reason": "只有部署時寫 (Claude SA 12/28 簽名同意移出): Wrangler D1 migration bookkeeping (0086_l4_opb_arm_replay_v2_signal_date_index.sql); runs only on schema deploy, never in daily trading flows",
+      "sha8": "8bb91cb0",
+      "signed_by": "claude",
+      "tables": [
+        "d1_migrations"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/learningReleasedDateFloor.ts:89 -> retentionSourceRelease.ts -> retentionHotWindowDrain.ts (market_short_hot_v1 ONLY: retention-hot-window-drain-market-broker-rank [不恢復], retention-hot-window-drain-market-theme [不恢復], retention-hot-window-drain-market-short [PAUSED])",
+      "domain": "market",
+      "only_non_restored_jobs": true,
+      "reason": "Cold-storage retention release ledger written by weekly/periodic archive scrub (R2/GCS retention job), not daily trading flows",
+      "recommended_action": "request_claude_signature",
+      "sha8": "4d28e42b",
+      "signed_by": null,
+      "tables": [
+        "market_retention_releases_v1"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionSourceRelease.ts:94 -> retentionHotWindowDrain.ts (market_short_hot_v1 ONLY: retention-hot-window-drain-market-broker-rank [不恢復], retention-hot-window-drain-market-theme [不恢復], retention-hot-window-drain-market-short [PAUSED])",
+      "domain": "market",
+      "only_non_restored_jobs": true,
+      "reason": "Cold-storage retention release row-count update written by weekly/periodic archive scrub, not daily trading flows",
+      "recommended_action": "request_claude_signature",
+      "sha8": "8190743f",
+      "signed_by": null,
+      "tables": [
+        "market_retention_releases_v1"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionRunLedger.ts:21 -> ENABLED jobs (retention-archive-only, retention-hot-window-drain, retention-hot-window-drain-predictions, retention-hot-window-drain-decision-log) + non-restored jobs",
+      "domain": "ops",
+      "only_non_restored_jobs": false,
+      "reason": "Data retention run ledger insert (running); executed by weekly retention scrub cron, not daily trading flows",
+      "recommended_action": "single_statement_parity",
+      "sha8": "dc105900",
+      "signed_by": null,
+      "tables": [
+        "data_retention_runs"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionRunLedger.ts:145 -> ENABLED jobs (retention-archive-only, retention-hot-window-drain, retention-hot-window-drain-predictions, retention-hot-window-drain-decision-log) + non-restored jobs",
+      "domain": "ops",
+      "only_non_restored_jobs": false,
+      "reason": "Data retention run ledger update (status/counts); executed by weekly retention scrub cron, not daily trading flows",
+      "recommended_action": "single_statement_parity",
+      "sha8": "e5a27e07",
+      "signed_by": null,
+      "tables": [
+        "data_retention_runs"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionReleaseReconciliation.ts:62 + retentionColdRestamp.ts:340 -> ENABLED jobs (retention-hot-window-drain-predictions, retention-hot-window-drain-decision-log) + non-restored jobs",
+      "domain": "ops",
+      "only_non_restored_jobs": false,
+      "reason": "Data retention run ledger idempotent completion insert; executed by weekly retention scrub cron, not daily trading flows",
+      "recommended_action": "single_statement_parity",
+      "sha8": "44b39238",
+      "signed_by": null,
+      "tables": [
+        "data_retention_runs"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionEveningChainGuard.ts:279 -> adminTriggerWorkerDomainTasks.ts:1087,1876 (audit-json-retention + retention-hot-window-drain incl. ENABLED jobs)",
+      "domain": "ops",
+      "only_non_restored_jobs": false,
+      "reason": "Data retention run ledger summary insert; executed by weekly retention scrub cron, not daily trading flows",
+      "recommended_action": "single_statement_parity",
+      "sha8": "144ecafb",
+      "signed_by": null,
+      "tables": [
+        "data_retention_runs"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionRunLedger.ts:87 -> ENABLED jobs (retention-archive-only, retention-hot-window-drain-predictions, retention-hot-window-drain-decision-log) + non-restored jobs",
+      "domain": "ops",
+      "only_non_restored_jobs": false,
+      "reason": "Data retention per-dataset run item insert; executed by weekly retention scrub cron, not daily trading flows",
+      "recommended_action": "single_statement_parity",
+      "sha8": "ed4fe32a",
+      "signed_by": null,
+      "tables": [
+        "data_retention_run_items"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionReleaseReconciliation.ts:64 + retentionColdRestamp.ts:342 -> ENABLED jobs (retention-hot-window-drain-predictions, retention-hot-window-drain-decision-log) + non-restored jobs",
+      "domain": "ops",
+      "only_non_restored_jobs": false,
+      "reason": "Data retention per-dataset run item idempotent insert; executed by weekly retention scrub cron, not daily trading flows",
+      "recommended_action": "single_statement_parity",
+      "sha8": "0e30bbcd",
+      "signed_by": null,
+      "tables": [
+        "data_retention_run_items"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionRunLedger.ts:105 -> ENABLED jobs (retention-archive-only, retention-hot-window-drain-predictions, retention-hot-window-drain-decision-log) + non-restored jobs",
+      "domain": "ops",
+      "only_non_restored_jobs": false,
+      "reason": "Data retention cursor advance upsert; executed by weekly retention scrub cron, not daily trading flows",
+      "recommended_action": "single_statement_parity",
+      "sha8": "9fa9d790",
+      "signed_by": null,
+      "tables": [
+        "data_retention_cursors"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionReleaseReconciliation.ts:71 -> ENABLED jobs (retention-hot-window-drain-predictions, retention-hot-window-drain-decision-log) + non-restored jobs",
+      "domain": "ops",
+      "only_non_restored_jobs": false,
+      "reason": "Data retention cursor backlog update; executed by weekly retention scrub cron, not daily trading flows",
+      "recommended_action": "single_statement_parity",
+      "sha8": "6fb3017e",
+      "signed_by": null,
+      "tables": [
+        "data_retention_cursors"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionSourceRelease.ts:94 -> ENABLED learning jobs (retention-hot-window-drain-predictions, retention-hot-window-drain-decision-log)",
+      "domain": "learning",
+      "only_non_restored_jobs": false,
+      "reason": "Learning retention release row-count update; executed by weekly retention scrub cron (learning is also non-blocking)",
+      "recommended_action": "single_statement_parity",
+      "sha8": "9368a935",
+      "signed_by": null,
+      "tables": [
+        "learning_retention_releases_v1"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/learningReleasedDateFloor.ts:70 -> ENABLED learning jobs (retention-hot-window-drain-predictions, retention-hot-window-drain-decision-log)",
+      "domain": "learning",
+      "only_non_restored_jobs": false,
+      "reason": "Learning retention release insert; executed by weekly retention scrub cron (learning is also non-blocking)",
+      "recommended_action": "single_statement_parity",
+      "sha8": "c0163140",
+      "signed_by": null,
+      "tables": [
+        "learning_retention_releases_v1"
+      ]
+    },
+    {
+      "cadence": "weekly_retention_scrub",
+      "callers": "worker/src/lib/retentionSourceRelease.ts + retentionColdRestamp.ts:256 -> ENABLED learning job (retention-hot-window-drain-predictions)",
+      "domain": "learning",
+      "only_non_restored_jobs": false,
+      "reason": "Learning predictions retention release insert; executed by weekly retention scrub cron (learning is also non-blocking)",
+      "recommended_action": "single_statement_parity",
+      "sha8": "10432722",
+      "signed_by": null,
+      "tables": [
+        "learning_retention_releases_v1"
+      ]
+    }
+  ],
   "reads": [],
   "schema_version": "stockvision-cloudsql-w5-daily-writes-v2",
   "source_files": [

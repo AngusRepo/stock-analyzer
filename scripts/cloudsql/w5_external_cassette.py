@@ -626,6 +626,7 @@ class InMemoryGcsStore:
         self.read_misses = 0
         self.write_count = 0
         self.on_missing: Callable[[str], None] | None = None
+        self.on_write: Callable[[str], None] | None = None
 
     @staticmethod
     def _uri(bucket_name: str, blob_name: str) -> str:
@@ -666,6 +667,8 @@ class InMemoryGcsStore:
         self._blobs[uri] = payload
         self._generations[uri] = new_gen
         self.write_count += 1
+        if self.on_write is not None:
+            self.on_write(uri)
         return new_gen
 
     def list_uris(self, prefix: str = "") -> list[str]:
@@ -723,6 +726,14 @@ class _InMemoryGcsBucket:
 
     def blob(self, blob_name: str) -> _InMemoryGcsBlob:
         return _InMemoryGcsBlob(self._store, self.name, blob_name)
+
+    def list_blobs(self, prefix: str = "", **_kw: Any) -> list[_InMemoryGcsBlob]:
+        base = f"gs://{self.name}/"
+        full_prefix = base + prefix.lstrip("/")
+        return [
+            _InMemoryGcsBlob(self._store, self.name, uri[len(base) :])
+            for uri in self._store.list_uris(full_prefix)
+        ]
 
 
 class InMemoryGcsClient:
@@ -887,12 +898,35 @@ class CassetteReplayer:
         self.unrecorded_http: dict[tuple[str, str, str], int] = {}
         # (function, method, target, sha of what was sent) -> count; both engines must send the same things.
         self.external_calls: dict[tuple[str, str, str, str], int] = {}
-        self.gcs_store.on_missing = lambda uri: self.note_unrecorded("GCS", uri[5:])
+        # Track raw GCS miss URIs so check-before-create idempotency probes (download -> NotFound -> upload
+        # of the exact same output artifact, e.g. phases/node_write_d1.json.gz) do not cause false-positive
+        # missing-input gaps, while genuine missing GCS inputs remain NO_GO.
+        self._pending_gcs_misses: dict[str, tuple[str, str, str]] = {}
+
+        def _on_gcs_missing(uri: str) -> None:
+            miss = self._normalize_unrecorded("GCS", uri[5:])
+            self.unrecorded_http[miss] = self.unrecorded_http.get(miss, 0) + 1
+            self._pending_gcs_misses[uri] = miss
+
+        def _on_gcs_write(uri: str) -> None:
+            miss = self._pending_gcs_misses.pop(uri, None)
+            if miss is not None and miss in self.unrecorded_http:
+                rem = self.unrecorded_http[miss] - 1
+                if rem <= 0:
+                    del self.unrecorded_http[miss]
+                else:
+                    self.unrecorded_http[miss] = rem
+
+        self.gcs_store.on_missing = _on_gcs_missing
+        self.gcs_store.on_write = _on_gcs_write
         self.active_function: str = "unscoped"
         self.unreplayable_encounters: list[dict[str, str]] = []
 
+    def _normalize_unrecorded(self, method: str, target: str) -> tuple[str, str, str]:
+        return (self.active_function, method, re.sub(r"/[^/]*\d[^/]*(?=/|$)", "/<id>", target))
+
     def note_unrecorded(self, method: str, target: str) -> None:
-        miss = (self.active_function, method, re.sub(r"/[^/]*\d[^/]*(?=/|$)", "/<id>", target))
+        miss = self._normalize_unrecorded(method, target)
         self.unrecorded_http[miss] = self.unrecorded_http.get(miss, 0) + 1
 
     def note_external_call(self, function: str, method: str, target: str, payload: Any) -> None:

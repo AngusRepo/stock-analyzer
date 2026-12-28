@@ -238,6 +238,224 @@ def rewrite_sqlite_clock_sql(sql: str, now_utc_str: str) -> str:
     return "".join(output)
 
 
+_SQLITE_CLOCK_DEFAULT_CACHE: dict[tuple[int, str], list[tuple[str, str]]] = {}
+_INSERT_HEAD_RE = re.compile(
+    r"""^\s*(INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO)\s+(?:["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?\.)?["`\[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\s*""",
+    re.IGNORECASE,
+)
+
+
+def _eval_sqlite_clock_default_literal(dflt_kind: str, now_utc_str: str) -> str:
+    """Format a pinned UTC timestamp to match the SQLite column DEFAULT expression."""
+    base = dt.datetime.strptime(now_utc_str[:19], "%Y-%m-%d %H:%M:%S")
+    if dflt_kind == "iso_ms":
+        return base.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    if dflt_kind.startswith("days:"):
+        offset = int(dflt_kind.split(":", 1)[1])
+        return (base + dt.timedelta(days=offset)).strftime("%Y-%m-%d %H:%M:%S")
+    if dflt_kind.startswith("hours:"):
+        offset = int(dflt_kind.split(":", 1)[1])
+        return (base + dt.timedelta(hours=offset)).strftime("%Y-%m-%d %H:%M:%S")
+    return base.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _sqlite_table_clock_defaults(conn: Any, table_name: str) -> list[tuple[str, str]]:
+    """Return `[(col_name, default_kind), ...]` for columns whose SQLite DEFAULT uses real wall-clock time."""
+    key = (id(conn), table_name.lower())
+    cached = _SQLITE_CLOCK_DEFAULT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    out: list[tuple[str, str]] = []
+    try:
+        rows = conn.execute(f'PRAGMA table_info("{table_name.replace(chr(34), chr(34)*2)}")').fetchall()
+    except Exception:
+        return out
+    for row in rows:
+        col_name = str(row[1])
+        dflt = str(row[4] or "").strip()
+        if not dflt:
+            continue
+        low = dflt.lower()
+        if low == "current_timestamp":
+            out.append((col_name, "utc_sec"))
+        elif "strftime" in low and "'now'" in low:
+            out.append((col_name, "iso_ms" if "%f" in low or "t%h" in low else "utc_sec"))
+        elif "datetime" in low and "'now'" in low:
+            m_days = re.search(r"'\s*([+-]?\d+)\s+days?\s*'", low)
+            m_hours = re.search(r"'\s*([+-]?\d+)\s+hours?\s*'", low)
+            if m_days:
+                out.append((col_name, f"days:{int(m_days.group(1))}"))
+            elif m_hours:
+                out.append((col_name, f"hours:{int(m_hours.group(1))}"))
+            else:
+                out.append((col_name, "utc_sec"))
+    _SQLITE_CLOCK_DEFAULT_CACHE[key] = out
+    return out
+
+
+def _find_matching_paren(sql: str, open_idx: int) -> int:
+    """Find matching `)` for `sql[open_idx] == '('`, respecting single/double quotes and SQL comments."""
+    depth = 0
+    i = open_idx
+    n = len(sql)
+    in_q: str | None = None
+    while i < n:
+        ch = sql[i]
+        if in_q is not None:
+            if ch == in_q:
+                if i + 1 < n and sql[i + 1] == in_q:
+                    i += 2
+                    continue
+                in_q = None
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch in ("'", '"'):
+            in_q = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def inject_sqlite_clock_defaults(conn: Any, sql: str, now_utc_str: str) -> str:
+    """CR r4 #5/#16 + SA #5: Pin SQLite column DEFAULT wall-clock timestamps on INSERT statements.
+
+    SQLite's `DEFAULT CURRENT_TIMESTAMP` and `DEFAULT (datetime('now'))` read the live OS clock
+    whenever an INSERT omits the column. Injecting omitted clock-default columns with the exact
+    pinned `now_utc_str` guarantees D1 (SQLite) and PG16 (`public._w5_replay_clock`) produce
+    byte-identical timestamps (0.000s skew) even on long replays.
+    """
+    if not now_utc_str:
+        return sql
+    m = _INSERT_HEAD_RE.match(sql)
+    if not m:
+        return sql
+    table_name = m.group(2)
+    clock_cols = _sqlite_table_clock_defaults(conn, table_name)
+    if not clock_cols:
+        return sql
+    pos = m.end()
+    n = len(sql)
+    while pos < n and sql[pos].isspace():
+        pos += 1
+    if pos >= n:
+        return sql
+
+    # Case 1: INSERT INTO tbl DEFAULT VALUES ...
+    if re.match(r"DEFAULT\s+VALUES\b", sql[pos:], re.IGNORECASE):
+        m_dv = re.match(r"DEFAULT\s+VALUES\b", sql[pos:], re.IGNORECASE)
+        assert m_dv is not None
+        cols_s = ", ".join(f'"{c}"' for c, _ in clock_cols)
+        vals_s = ", ".join(f"'{_eval_sqlite_clock_default_literal(k, now_utc_str)}'" for _, k in clock_cols)
+        return f"{sql[:pos]}({cols_s}) VALUES ({vals_s}){sql[pos + m_dv.end():]}"
+
+    # Case 2: Explicit column list INSERT INTO tbl (col1, col2, ...) VALUES (...) / SELECT ...
+    if sql[pos] != "(":
+        return sql
+    col_close = _find_matching_paren(sql, pos)
+    if col_close == -1:
+        return sql
+    raw_cols = sql[pos + 1 : col_close]
+    present_cols = {
+        c.strip().strip('"`[]').lower()
+        for c in raw_cols.split(",")
+        if c.strip()
+    }
+    missing = [(c, k) for c, k in clock_cols if c.lower() not in present_cols]
+    if not missing:
+        return sql
+
+    after_cols = col_close + 1
+    while after_cols < n and sql[after_cols].isspace():
+        after_cols += 1
+
+    add_cols_sql = ", " + ", ".join(f'"{c}"' for c, _ in missing)
+    add_vals_sql = ", " + ", ".join(f"'{_eval_sqlite_clock_default_literal(k, now_utc_str)}'" for _, k in missing)
+
+    # Subcase 2a: VALUES (...), (...) [ON CONFLICT ... | RETURNING ...]
+    m_vals = re.match(r"VALUES\b", sql[after_cols:], re.IGNORECASE)
+    if m_vals:
+        cur_idx = after_cols + m_vals.end()
+        insert_points: list[int] = []
+        while cur_idx < n:
+            while cur_idx < n and sql[cur_idx].isspace():
+                cur_idx += 1
+            if cur_idx >= n or sql[cur_idx] != "(":
+                break
+            tup_close = _find_matching_paren(sql, cur_idx)
+            if tup_close == -1:
+                return sql
+            insert_points.append(tup_close)
+            cur_idx = tup_close + 1
+            while cur_idx < n and sql[cur_idx].isspace():
+                cur_idx += 1
+            if cur_idx < n and sql[cur_idx] == ",":
+                cur_idx += 1
+                continue
+            break
+        if not insert_points:
+            return sql
+        out_parts: list[str] = [sql[:col_close], add_cols_sql]
+        prev = col_close
+        for pt in insert_points:
+            out_parts.append(sql[prev:pt])
+            out_parts.append(add_vals_sql)
+            prev = pt
+        out_parts.append(sql[prev:])
+        return "".join(out_parts)
+
+    # Subcase 2b: Simple SELECT ... (without UNION/EXCEPT/INTERSECT at depth 0)
+    m_sel = re.match(r"SELECT\b", sql[after_cols:], re.IGNORECASE)
+    if m_sel:
+        depth = 0
+        in_q: str | None = None
+        i = after_cols + m_sel.end()
+        sel_insert_pos = n
+        while i < n:
+            ch = sql[i]
+            if in_q is not None:
+                if ch == in_q:
+                    if i + 1 < n and sql[i + 1] == in_q:
+                        i += 2
+                        continue
+                    in_q = None
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                in_q = ch
+                i += 1
+                continue
+            if ch == "(":
+                depth += 1
+                i += 1
+                continue
+            if ch == ")":
+                depth -= 1
+                i += 1
+                continue
+            if depth == 0:
+                rem = sql[i:]
+                if re.match(r"\b(?:UNION|INTERSECT|EXCEPT)\b", rem, re.IGNORECASE):
+                    return sql
+                if re.match(r"\b(?:FROM|WHERE|GROUP|ORDER|LIMIT|ON\s+CONFLICT|RETURNING)\b", rem, re.IGNORECASE):
+                    sel_insert_pos = i
+                    break
+            i += 1
+        return f"{sql[:col_close]}{add_cols_sql}{sql[col_close:sel_insert_pos]}{add_vals_sql} {sql[sel_insert_pos:]}"
+
+    return sql
+
+
 def rewrite_pg_clock_sql(pg_sql: str, now_utc_str: str) -> str:
     """SPEC §6.2 #7: Pin PG dynamic clock calls (`NOW()`, `CURRENT_TIMESTAMP`, `statement_timestamp()`)
     to the exact same trading-day UTC timestamp used by SQLite (`rewrite_sqlite_clock_sql`).
@@ -287,6 +505,9 @@ class ExecutedSqlRecord:
     rows_returned: int = 0
     rows_digest: str = ""
     rows_order_digest: str = ""
+    pg_sql: str = ""
+    sample_params: tuple[Any, ...] = ()
+    elapsed_ms: float = 0.0
 
 
 def find_worker_node_modules(repo_root: Path = REPO_ROOT, *, require_pg: bool = False) -> Path:

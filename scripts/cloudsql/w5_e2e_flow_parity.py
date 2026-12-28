@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import contextlib
 import copy
 import datetime as dt
@@ -381,13 +382,132 @@ def _assert_safe_local_trial_dsn(pg_dsn: str) -> str:
 
 
 PREMARKET_RTT_SAMPLES = 50
+CLOCK_MAX_SKEW_SECONDS = 2.0
+
+
+def _sanitize_premarket_profile_param(val: Any) -> Any:
+    """Keep only safe non-financial scalar bind parameters for `pre_market_sql_profile`."""
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, str):
+        return val[:128]
+    return str(val)[:128]
+
+
+def build_pre_market_sql_profile(executed_sql: Sequence[w5b.ExecutedSqlRecord]) -> list[dict[str, Any]]:
+    """Aggregate PG `pre_market` SQL statements for real read-only `sv_trial_*` latency execution (SA #2)."""
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for rec in executed_sql:
+        if rec.phase != "pre_market":
+            continue
+        pg_sql = (rec.pg_sql or "").strip()
+        if not pg_sql:
+            continue
+        key = (rec.domain, rec.sha8, rec.direction)
+        slot = grouped.get(key)
+        if slot is None:
+            grouped[key] = {
+                "domain": rec.domain,
+                "sha8": rec.sha8,
+                "direction": rec.direction,
+                "pg_sql": pg_sql,
+                "sample_params": [_sanitize_premarket_profile_param(v) for v in rec.sample_params]
+                if rec.direction == "read"
+                else [],
+                "count": 1,
+                "local_exec_ms": round(float(rec.elapsed_ms or 0.0), 3),
+            }
+        else:
+            slot["count"] += 1
+            slot["local_exec_ms"] = round(float(slot["local_exec_ms"]) + float(rec.elapsed_ms or 0.0), 3)
+    return sorted(grouped.values(), key=lambda e: (e["domain"], e["direction"], e["sha8"]))
+
+
+def _pg_dollar_to_psycopg_params(pg_sql: str, params: Sequence[Any]) -> tuple[str, list[Any]]:
+    """Convert PG `$1, $2, ...` positional placeholders outside quotes into psycopg `%s` + ordered param list."""
+    out: list[str] = []
+    ordered: list[Any] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(pg_sql)
+    while i < n:
+        ch = pg_sql[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and pg_sql[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            out.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and pg_sql[i + 1].isdigit():
+            j = i + 1
+            while j < n and pg_sql[j].isdigit():
+                j += 1
+            idx = int(pg_sql[i + 1 : j]) - 1
+            if idx < 0 or idx >= len(params):
+                raise ValueError(f"w5_premarket_sql_param_out_of_bounds:${idx + 1}:have={len(params)}")
+            out.append("%s")
+            ordered.append(params[idx])
+            i = j
+            continue
+        if ch == "%":
+            out.append("%%")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), ordered
+
+
+def _extract_pre_market_sql_profile(replay_report: Mapping[str, Any] | None) -> tuple[list[dict[str, Any]], int, float]:
+    """Select the heaviest replayed day's `pre_market_sql_profile` from a 3-day or single-day report."""
+    if not replay_report:
+        return [], 0, 0.0
+    best_profile: list[dict[str, Any]] = []
+    best_stmts = 0
+    best_write_ms = 0.0
+    candidates = list(replay_report.get("per_day") or []) or [replay_report]
+    if replay_report.get("pre_market_sql_profile") and not any(d.get("pre_market_sql_profile") for d in candidates):
+        candidates = [replay_report]
+    for day in candidates:
+        prof = [dict(e) for e in (day.get("pre_market_sql_profile") or []) if isinstance(e, Mapping) and str(e.get("pg_sql") or "").strip()]
+        if not prof:
+            continue
+        stmts = sum(max(1, int(e.get("count") or 1)) for e in prof)
+        write_ms = sum(float(e.get("local_exec_ms") or 0.0) for e in prof if str(e.get("direction") or "") == "write")
+        if stmts > best_stmts:
+            best_profile = prof
+            best_stmts = stmts
+            best_write_ms = round(write_ms, 3)
+    return best_profile, best_stmts, best_write_ms
 
 
 def project_premarket_ms(replay_report: Mapping[str, Any] | None, rtt_ms: float, probe_ms: float) -> tuple[float, int]:
-    """Slowest replayed day: its local PG pre-market time + one Cloud SQL round trip per statement it ran.
-
-    Returns `(0.0, 0)` when no replayed day carries pre-market statements; the caller must treat that as NO_GO.
-    """
+    """Legacy helper retained for unit inspection: local PG pre-market ms + statements * rtt_ms + probe_ms."""
     best = (0.0, 0)
     for day in (replay_report or {}).get("per_day") or ([replay_report] if replay_report else []):
         steps = (day.get("coverage") or {}).get("executed_functions") or []
@@ -405,21 +525,43 @@ def run_premarket_latency_probe(
     budget_ms: float = DEFAULT_PRE_MARKET_BUDGET_MS,
     git_sha: str | None = None,
     replay_report: Mapping[str, Any] | None = None,
+    cloud_run_rtt_ms: float | None = None,
+    cloud_run_rtt_source: str = "",
 ) -> dict[str, Any]:
-    """SA Decision D3/D5: Strict read-only 08:45 premarket latency measurement against local-proxied `sv_trial_*`.
+    """SA Decision D3/D5 + 12/28 SA Ruling #2: Real read-only pre-market SQL execution on `sv_trial_*`
+    combined with explicit Cloud Run same-region measured RTT.
 
     Safety invariants:
       1. Loopback host (`127.0.0.1`/`localhost`/`::1`) ONLY (Cloud SQL Auth Proxy tunnel).
       2. Database name MUST match `^sv_trial_[a-z0-9_]+$` (checked in DSN AND `SELECT current_database()`).
       3. Strict read-only session (`default_transaction_read_only=on` + `SET TRANSACTION READ ONLY` + verified).
-      4. Emits `target="trial"` and explicit `trial_db_name` per SA Decision D3.
+      4. Executes every recorded `pre_market` SELECT via `EXPLAIN (ANALYZE, FORMAT JSON)` on `sv_trial_*`
+         to measure actual server-side DB Planning + Execution time, plans writes via `EXPLAIN (FORMAT JSON)`
+         (strictly read-only), and adds `total_statements * cloud_run_rtt_ms` using the explicit Cloud Run
+         same-region measured RTT. Never accepts pure `COUNT(*)` projection without real pre-market SQLs
+         or without `--cloud-run-rtt-ms`.
     """
     import psycopg  # type: ignore[import-not-found]
 
     started_at = _utc_now_iso()
     expected_db = _assert_safe_local_trial_dsn(pg_dsn)
     probe_results: list[dict[str, Any]] = []
+    per_stmt_timings: list[dict[str, Any]] = []
+    blockers: list[str] = []
     t_all = time.perf_counter()
+
+    profile, profile_total_stmts, local_write_exec_ms = _extract_pre_market_sql_profile(replay_report)
+    if not profile or profile_total_stmts <= 0:
+        blockers.append("pre_market_sql_profile_missing")
+    has_valid_cr_rtt = cloud_run_rtt_ms is not None and math.isfinite(float(cloud_run_rtt_ms)) and float(cloud_run_rtt_ms) > 0.0
+    if not has_valid_cr_rtt:
+        blockers.append("cloud_run_rtt_ms_missing")
+
+    measured_select_db_exec_ms = 0.0
+    measured_write_plan_ms = 0.0
+    executed_select_count = 0
+    planned_write_count = 0
+    failed_sql_count = 0
 
     with psycopg.connect(pg_dsn, options="-c default_transaction_read_only=on") as conn:
         with conn.cursor() as cur:
@@ -464,16 +606,103 @@ def run_premarket_latency_probe(
                             "elapsed_ms": elapsed_ms,
                         }
                     )
+
+            # SA Ruling #2: Actually run every recorded pre-market SQL on sv_trial_* (read-only)
+            for idx, entry in enumerate(profile):
+                dom = str(entry.get("domain") or "core").strip().lower()
+                sha8 = str(entry.get("sha8") or f"stmt{idx}")
+                direction = str(entry.get("direction") or "read").strip().lower()
+                pg_sql = str(entry.get("pg_sql") or "").strip().rstrip(";")
+                count = max(1, int(entry.get("count") or 1))
+                sample_params = list(entry.get("sample_params") or [])
+                try:
+                    cur.execute("SAVEPOINT w5_pm_sql")
+                    if direction == "read":
+                        psy_sql, psy_params = _pg_dollar_to_psycopg_params(pg_sql, sample_params)
+                        cur.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {psy_sql}", psy_params)
+                        plan_json = cur.fetchone()[0]
+                        plan_node = plan_json[0] if isinstance(plan_json, list) and plan_json else {}
+                        plan_ms = float(plan_node.get("Planning Time") or 0.0)
+                        exec_ms = float(plan_node.get("Execution Time") or 0.0)
+                        single_db_ms = round(plan_ms + exec_ms, 3)
+                        weighted_ms = round(single_db_ms * count, 3)
+                        measured_select_db_exec_ms = round(measured_select_db_exec_ms + weighted_ms, 3)
+                        executed_select_count += count
+                        cur.execute("RELEASE SAVEPOINT w5_pm_sql")
+                        per_stmt_timings.append(
+                            {
+                                "domain": dom,
+                                "sha8": sha8,
+                                "direction": "read",
+                                "mode": "explain_analyze_on_trial",
+                                "status": "ok",
+                                "count": count,
+                                "single_db_ms": single_db_ms,
+                                "total_db_ms": weighted_ms,
+                            }
+                        )
+                    else:
+                        # Strictly read-only: EXPLAIN (without ANALYZE) plans the write without mutating sv_trial_*
+                        # Replace $N placeholders with NULL for generic plan timing when sample_params absent
+                        plan_sql = re.sub(r"\$\d+", "NULL", pg_sql)
+                        cur.execute(f"EXPLAIN (FORMAT JSON) {plan_sql}")
+                        plan_json = cur.fetchone()[0]
+                        plan_node = plan_json[0] if isinstance(plan_json, list) and plan_json else {}
+                        plan_ms = round(float(plan_node.get("Planning Time") or 0.0), 3)
+                        weighted_plan_ms = round(plan_ms * count, 3)
+                        measured_write_plan_ms = round(measured_write_plan_ms + weighted_plan_ms, 3)
+                        planned_write_count += count
+                        cur.execute("RELEASE SAVEPOINT w5_pm_sql")
+                        per_stmt_timings.append(
+                            {
+                                "domain": dom,
+                                "sha8": sha8,
+                                "direction": "write",
+                                "mode": "explain_plan_only_on_readonly_trial",
+                                "status": "ok",
+                                "count": count,
+                                "single_plan_ms": plan_ms,
+                                "total_plan_ms": weighted_plan_ms,
+                                "local_replay_exec_ms": round(float(entry.get("local_exec_ms") or 0.0), 3),
+                            }
+                        )
+                except Exception as exc:
+                    cur.execute("ROLLBACK TO SAVEPOINT w5_pm_sql")
+                    failed_sql_count += 1
+                    per_stmt_timings.append(
+                        {
+                            "domain": dom,
+                            "sha8": sha8,
+                            "direction": direction,
+                            "status": "error",
+                            "count": count,
+                            "error_code": str(getattr(exc, "sqlstate", "") or type(exc).__name__)[:40],
+                        }
+                    )
         conn.rollback()
 
     total_ms = round((time.perf_counter() - t_all) * 1000.0, 3)
-    all_ok = bool(probe_results) and all(p["status"] == "ok" for p in probe_results)
-    # A handful of COUNT(*) says nothing about the pre-market run; project its real statement count.
-    projected_ms, replayed_statements = project_premarket_ms(
-        replay_report, rtt_p95_ms, sum(float(p["elapsed_ms"]) for p in probe_results)
+    all_probes_ok = bool(probe_results) and all(p["status"] == "ok" for p in probe_results)
+    if not all_probes_ok:
+        blockers.append("trial_health_probes_failed")
+    if failed_sql_count > 0:
+        blockers.append(f"pre_market_sql_trial_exec_failed:{failed_sql_count}")
+
+    eff_cr_rtt = round(float(cloud_run_rtt_ms), 3) if has_valid_cr_rtt else 0.0
+    total_statements = executed_select_count + planned_write_count
+    added_network_rtt_ms = round(total_statements * eff_cr_rtt, 3) if has_valid_cr_rtt and total_statements > 0 else 0.0
+    write_db_component_ms = round(max(measured_write_plan_ms, local_write_exec_ms), 3)
+    projected_ms = (
+        round(measured_select_db_exec_ms + write_db_component_ms + added_network_rtt_ms, 3)
+        if (profile_total_stmts > 0 and has_valid_cr_rtt and failed_sql_count == 0)
+        else 0.0
     )
-    within_budget = replayed_statements > 0 and projected_ms <= float(budget_ms)
-    passed = all_ok and within_budget
+    represents_prod = bool(profile_total_stmts > 0 and has_valid_cr_rtt and failed_sql_count == 0 and executed_select_count > 0)
+    within_budget = represents_prod and projected_ms <= float(budget_ms)
+    if represents_prod and not within_budget:
+        blockers.append("pre_market_deadline_exceeded")
+    passed = all_probes_ok and represents_prod and within_budget and not blockers
+
     deadline = dt.datetime(2000, 1, 1, 8, 45)
     projected_finish = deadline - dt.timedelta(milliseconds=float(budget_ms)) + dt.timedelta(milliseconds=projected_ms)
     eff_date = trade_date or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
@@ -484,18 +713,46 @@ def run_premarket_latency_probe(
         "database_name": live_db,
         "deadline_tw": "08:45",
         "deadline_met": passed,
-        "projected_finish_tw": projected_finish.strftime("%H:%M") if replayed_statements else "",
+        "projected_finish_tw": projected_finish.strftime("%H:%M") if represents_prod else "",
         "projected_ms": projected_ms,
-        "replayed_pre_market_statements": replayed_statements,
+        "replayed_pre_market_statements": total_statements,
         "rtt_p95_ms": rtt_p95_ms,
+        "cloud_run_rtt_ms": eff_cr_rtt if has_valid_cr_rtt else None,
+        "blockers": sorted(set(blockers)),
         "verdict": "GO" if passed else "NO_GO",
         "cutover_verdict": "GO" if passed else "NO_GO",
         "passed": passed,
-        "represents_production_latency": replayed_statements > 0,
+        "represents_production_latency": represents_prod,
         "read_only_verified": True,
         "trial_db_name": live_db,
         "budget_ms": float(budget_ms),
         "total_elapsed_ms": total_ms,
+        "latency_breakdown": {
+            "measured_on_trial_db": {
+                "pre_market_select_statements_executed": executed_select_count,
+                "pre_market_select_db_exec_ms": measured_select_db_exec_ms,
+                "pre_market_write_statements_planned_only": planned_write_count,
+                "pre_market_write_plan_ms": measured_write_plan_ms,
+                "failed_statements": failed_sql_count,
+                "per_statement_timings": per_stmt_timings,
+            },
+            "measured_inputs_external": {
+                "cloud_run_same_region_rtt_ms": eff_cr_rtt if has_valid_cr_rtt else None,
+                "cloud_run_rtt_source": cloud_run_rtt_source or ("cli:--cloud-run-rtt-ms" if has_valid_cr_rtt else "missing"),
+                "local_replay_pre_market_write_exec_ms": local_write_exec_ms,
+                "local_proxy_select1_rtt_p95_ms": rtt_p95_ms,
+            },
+            "computed_projection": {
+                "formula": "measured_select_db_exec_ms + max(measured_write_plan_ms, local_replay_pre_market_write_exec_ms) + (total_pre_market_statements * cloud_run_same_region_rtt_ms)",
+                "total_pre_market_statements": total_statements,
+                "write_db_component_ms": write_db_component_ms,
+                "added_network_rtt_ms": added_network_rtt_ms,
+                "projected_ms": projected_ms,
+                "projected_finish_tw": projected_finish.strftime("%H:%M") if represents_prod else "",
+                "deadline_tw": "08:45",
+                "deadline_met": passed,
+            },
+        },
         "days": [
             {
                 "trade_date": eff_date,
@@ -504,7 +761,7 @@ def run_premarket_latency_probe(
                     "budget_ms": float(budget_ms),
                     "pg_ms": projected_ms,
                     "passed": passed,
-                    "represents_production_latency": replayed_statements > 0,
+                    "represents_production_latency": represents_prod,
                     "trial_db_name": live_db,
                 },
             }
@@ -1625,6 +1882,9 @@ class DualEngineSnapshotLoader:
                 )
                 self.initial_row_counts[domain] = counts
 
+            # CR r4 #5/#16 + SA #5: Pin PG16 column DEFAULT timestamps to replay clock
+            _install_pg_replay_clock_defaults(pg_conn, self.domains)
+
         return self.sqlite_conns, self.initial_row_counts
 
     def close(self) -> None:
@@ -1637,6 +1897,147 @@ class DualEngineSnapshotLoader:
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
             self._tmpdir = None
+
+
+_PG_CLOCK_OFFSET_RE = re.compile(r"\+\s*'([^']+)'::interval", re.IGNORECASE)
+_PG_CLOCK_FMT_RE = re.compile(r",\s*'([^']+)'::text\s*\)", re.IGNORECASE)
+
+
+def _install_pg_replay_clock_defaults(
+    pg_conn: Any,
+    domains: Sequence[str],
+    initial_utc_str: str = "2026-01-01 00:00:00",
+) -> int:
+    """CR r4 #5/#16 + SA #5: Replace dynamic wall-clock column DEFAULTs in the local `sv_test_*`
+    PG16 schemas with `public._w5_pinned_now_utc(fmt, offset)` reading `public._w5_replay_clock`.
+
+    Only runs inside the isolated local `sv_test_*` database (after `assert_safe_parity_test_database`).
+    Registers `public._w5_replay_clock` in `public._sv_parity_test_db_marker` so subsequent reloads
+    preserve strict marker ownership.
+    """
+    altered = 0
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS public._w5_replay_clock ("
+            "  id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "  pinned_utc TIMESTAMP NOT NULL"
+            ")"
+        )
+        cur.execute(
+            f"INSERT INTO {pnp.PARITY_TEST_MARKER_SCHEMA}.{pnp.PARITY_TEST_MARKER_TABLE} "
+            "(schema_name, table_name, created_by) VALUES ('public', '_w5_replay_clock', %s) "
+            "ON CONFLICT DO NOTHING",
+            (pnp.PARITY_TEST_MARKER_CREATOR,),
+        )
+        cur.execute(
+            "INSERT INTO public._w5_replay_clock (id, pinned_utc) VALUES (1, %s::timestamp) "
+            "ON CONFLICT (id) DO UPDATE SET pinned_utc = EXCLUDED.pinned_utc",
+            (initial_utc_str,),
+        )
+        cur.execute(
+            "CREATE OR REPLACE FUNCTION public._w5_pinned_now_utc("
+            "  fmt text, offset_interval interval DEFAULT INTERVAL '0 seconds'"
+            ") RETURNS text LANGUAGE sql STABLE AS $$ "
+            "  SELECT to_char("
+            "    COALESCE((SELECT pinned_utc FROM public._w5_replay_clock WHERE id = 1), "
+            "             statement_timestamp() AT TIME ZONE 'UTC') + offset_interval, "
+            "    fmt"
+            "  ); "
+            "$$"
+        )
+        cur.execute(
+            "SELECT table_schema, table_name, column_name, column_default "
+            "FROM information_schema.columns "
+            "WHERE table_schema = ANY(%s) AND column_default IS NOT NULL "
+            "  AND (column_default ILIKE '%%statement_timestamp%%' "
+            "       OR column_default ILIKE '%%now()%%' "
+            "       OR column_default ILIKE '%%current_timestamp%%')",
+            (list(domains),),
+        )
+        cols = cur.fetchall()
+        for schema_name, table_name, col_name, col_default in cols:
+            dflt_s = str(col_default or "")
+            m_fmt = _PG_CLOCK_FMT_RE.search(dflt_s)
+            fmt = m_fmt.group(1) if m_fmt else "YYYY-MM-DD HH24:MI:SS"
+            m_off = _PG_CLOCK_OFFSET_RE.search(dflt_s)
+            off = m_off.group(1) if m_off else "0 seconds"
+            safe_fmt = fmt.replace("'", "''")
+            safe_off = off.replace("'", "''")
+            cur.execute(
+                f'ALTER TABLE "{schema_name}"."{table_name}" '
+                f'ALTER COLUMN "{col_name}" '
+                f"SET DEFAULT public._w5_pinned_now_utc('{safe_fmt}', INTERVAL '{safe_off}')"
+            )
+            altered += 1
+    pg_conn.commit()
+    return altered
+
+
+def _set_pg_replay_clock(pg_dsn: str | None, now_utc_str: str) -> None:
+    """Update `public._w5_replay_clock` so every PG16 connection (Node PgD1Adapter, PR #980 proxy,
+    Python psycopg) evaluates column DEFAULT timestamps identically to SQLite's pinned clock.
+    """
+    if not pg_dsn or not now_utc_str:
+        return
+    import psycopg  # type: ignore[import-not-found]
+
+    try:
+        with psycopg.connect(pg_dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public._w5_replay_clock (id, pinned_utc) VALUES (1, %s::timestamp) "
+                    "ON CONFLICT (id) DO UPDATE SET pinned_utc = EXCLUDED.pinned_utc",
+                    (now_utc_str,),
+                )
+            conn.commit()
+    except Exception:
+        # Tables without `_w5_replay_clock` (e.g. unit-test minimal DBs) safely skip
+        pass
+
+
+@contextlib.contextmanager
+def _pinned_python_clock(now_utc_str: str) -> Iterator[None]:
+    """CR r4 #5/#16 + SA #5: Pin `datetime.now()` / `datetime.utcnow()` across loaded controller
+    service modules so Python-generated UTC timestamps match identically between D1 and PG16 runs.
+    """
+    if not now_utc_str:
+        yield
+        return
+    base_utc = dt.datetime.strptime(now_utc_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=dt.timezone.utc)
+
+    class _PinnedDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> dt.datetime:
+            return base_utc.astimezone(tz) if tz is not None else base_utc.replace(tzinfo=None)
+
+        @classmethod
+        def utcnow(cls) -> dt.datetime:
+            return base_utc.replace(tzinfo=None)
+
+    target_modules = (
+        "services.broker_execution_repository",
+        "services.verify_service",
+        "services.research_trial_ledger",
+        "services.recommendation_service",
+        "services.premarket_pipeline",
+        "services.premarket_publication",
+        "services.premarket_postclose",
+        "services.pipeline_canonical_window",
+        "services.hmm_decision_lineage",
+        "services.market_regime_state",
+        "graphs.daily_pipeline_v2",
+    )
+    saved: list[tuple[Any, Any]] = []
+    for mod_name in target_modules:
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "datetime") and getattr(mod, "datetime") is dt.datetime:
+            saved.append((mod, getattr(mod, "datetime")))
+            setattr(mod, "datetime", _PinnedDateTime)
+    try:
+        yield
+    finally:
+        for mod, orig in saved:
+            setattr(mod, "datetime", orig)
 
 
 # ---------------------------------------------------------------------------
@@ -1656,8 +2057,11 @@ class LocalSqliteD1Transport:
             raise RuntimeError(f"sqlite_domain_not_loaded:{norm}")
         return self._conns[norm]
 
-    def _pin_clock(self, sql: str) -> str:
-        return w5b.rewrite_sqlite_clock_sql(sql, self.now_utc_str) if self.now_utc_str else sql
+    def _pin_clock(self, conn: sqlite3.Connection, sql: str) -> str:
+        if not self.now_utc_str:
+            return sql
+        rewritten = w5b.rewrite_sqlite_clock_sql(sql, self.now_utc_str)
+        return w5b.inject_sqlite_clock_defaults(conn, rewritten, self.now_utc_str)
 
     def query(
         self,
@@ -1669,7 +2073,7 @@ class LocalSqliteD1Transport:
     ) -> list[dict[str, Any]]:
         del timeout
         conn = self._conn(domain)
-        cur = conn.execute(self._pin_clock(sql), list(params or ()))
+        cur = conn.execute(self._pin_clock(conn, sql), list(params or ()))
         if not cur.description:
             conn.commit()
             return []
@@ -1687,7 +2091,7 @@ class LocalSqliteD1Transport:
     ) -> dict[str, Any]:
         del timeout
         conn = self._conn(domain)
-        cur = conn.execute(self._pin_clock(sql), list(params or ()))
+        cur = conn.execute(self._pin_clock(conn, sql), list(params or ()))
         results: list[dict[str, Any]] = []
         if cur.description:
             cols = [d[0] for d in cur.description]
@@ -1717,7 +2121,7 @@ class LocalSqliteD1Transport:
         changes_total = 0
         try:
             for sql, params in statements:
-                cur = conn.execute(self._pin_clock(sql), list(params or ()))
+                cur = conn.execute(self._pin_clock(conn, sql), list(params or ()))
                 if cur.rowcount and cur.rowcount > 0:
                     changes_total += int(cur.rowcount)
             conn.commit()
@@ -1875,11 +2279,15 @@ class DualEngineRuntime:
         changes: int = 0,
         rows_returned: int = 0,
         rows: Sequence[Mapping[str, Any]] | None = None,
+        pg_sql: str = "",
+        sample_params: Sequence[Any] = (),
+        elapsed_ms: float = 0.0,
     ) -> None:
         canon = w5b.canonicalize_sql(sql)
         direction = "write" if w5b.is_write_sql(canon) else "read"
         tables = w5b.extract_written_tables(canon) if direction == "write" else ()
         digest, order_digest = w5b.result_digests(rows) if direction == "read" and rows is not None else ("", "")
+        is_pm = self._trace_phase == "pre_market"
         self.executed_sql.append(
             w5b.ExecutedSqlRecord(
                 phase=self._trace_phase,
@@ -1894,6 +2302,11 @@ class DualEngineRuntime:
                 rows_returned=rows_returned if rows is None else len(rows),
                 rows_digest=digest,
                 rows_order_digest=order_digest,
+                pg_sql=pg_sql if is_pm else "",
+                sample_params=tuple(_sanitize_premarket_profile_param(v) for v in sample_params)
+                if (is_pm and direction == "read")
+                else (),
+                elapsed_ms=round(float(elapsed_ms or 0.0), 3) if is_pm else 0.0,
             )
         )
         for tbl in tables:
@@ -1916,6 +2329,8 @@ class DualEngineRuntime:
             conn = self._sqlite._conn(norm_domain)
             effective_clock = now_utc_str or self._sqlite.now_utc_str
             exec_sql = w5b.rewrite_sqlite_clock_sql(sql, effective_clock) if effective_clock else sql
+            if effective_clock:
+                exec_sql = w5b.inject_sqlite_clock_defaults(conn, exec_sql, effective_clock)
             cur = conn.execute(exec_sql, list(params or ()))
             if cur.description is not None:
                 cols = [d[0] for d in cur.description]
@@ -1984,6 +2399,8 @@ class DualEngineRuntime:
                     if conn not in conns_touched:
                         conns_touched.append(conn)
                     exec_sql = w5b.rewrite_sqlite_clock_sql(sql, effective_clock) if effective_clock else sql
+                    if effective_clock:
+                        exec_sql = w5b.inject_sqlite_clock_defaults(conn, exec_sql, effective_clock)
                     cur = conn.execute(exec_sql, list(params or ()))
                     if cur.description is not None:
                         cols = [d[0] for d in cur.description]
@@ -2129,6 +2546,7 @@ class DualEngineRuntime:
             orig_query = prod_d1_client.query
             orig_execute = prod_d1_client.execute
             orig_batch = prod_d1_client.batch_execute
+            orig_raw_batch_exec = prod_d1_client._raw_batch_execute
             orig_atomic = prod_d1_client.atomic_batch_execute
             orig_raw_batch = prod_d1_client.read_raw_batch
             orig_post = prod_d1_client._post
@@ -2207,6 +2625,7 @@ class DualEngineRuntime:
             prod_d1_client.query = _d1_query  # type: ignore[assignment]
             prod_d1_client.execute = _d1_execute  # type: ignore[assignment]
             prod_d1_client.batch_execute = _d1_batch  # type: ignore[assignment]
+            prod_d1_client._raw_batch_execute = _d1_batch  # type: ignore[assignment]
             prod_d1_client.atomic_batch_execute = _d1_atomic  # type: ignore[assignment]
             prod_d1_client.read_raw_batch = _d1_raw_batch  # type: ignore[assignment]
             prod_d1_client._post = _d1_post  # type: ignore[assignment]
@@ -2217,6 +2636,7 @@ class DualEngineRuntime:
                 prod_d1_client.query = orig_query  # type: ignore[assignment]
                 prod_d1_client.execute = orig_execute  # type: ignore[assignment]
                 prod_d1_client.batch_execute = orig_batch  # type: ignore[assignment]
+                prod_d1_client._raw_batch_execute = orig_raw_batch_exec  # type: ignore[assignment]
                 prod_d1_client.atomic_batch_execute = orig_atomic  # type: ignore[assignment]
                 prod_d1_client.read_raw_batch = orig_raw_batch  # type: ignore[assignment]
                 prod_d1_client._post = orig_post  # type: ignore[assignment]
@@ -2282,23 +2702,70 @@ class DualEngineRuntime:
 
         def _pg_adapter_query(domain: str, d1_sql: str, params: Any = None, **kwargs: Any) -> list[dict]:
             self.statement_count += 1
+            t0 = time.perf_counter()
             rows = orig_pg_query(domain, d1_sql, params, **kwargs)
-            self._record_sql(domain, d1_sql, source=getattr(registry, "last_hit_source", "production"), rows=rows)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            pg_sql = ""
+            resolved_params: Sequence[Any] = params or ()
+            if self._trace_phase == "pre_market":
+                try:
+                    resolved = registry.resolve(domain, d1_sql, list(params or ()))
+                    if resolved is not None:
+                        pg_sql = str(getattr(resolved, "pg_sql", "") or "")
+                        resolved_params = list(getattr(resolved, "params", params or ()))
+                except Exception:
+                    pg_sql = ""
+            self._record_sql(
+                domain,
+                d1_sql,
+                source=getattr(registry, "last_hit_source", "production"),
+                rows=rows,
+                pg_sql=pg_sql,
+                sample_params=resolved_params,
+                elapsed_ms=elapsed_ms,
+            )
             return rows
 
         def _pg_adapter_execute(domain: str, d1_sql: str, params: Any = None, **kwargs: Any) -> dict:
             self.statement_count += 1
+            t0 = time.perf_counter()
             res = orig_pg_execute(domain, d1_sql, params, **kwargs)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             ch = int((res.get("meta") or {}).get("changes", 0))
-            self._record_sql(domain, d1_sql, source=getattr(registry, "last_hit_source", "production"), changes=ch)
+            pg_sql = ""
+            if self._trace_phase == "pre_market":
+                try:
+                    resolved = registry.resolve(domain, d1_sql, list(params or ()))
+                    if resolved is not None:
+                        pg_sql = str(getattr(resolved, "pg_sql", "") or "")
+                except Exception:
+                    pg_sql = ""
+            self._record_sql(
+                domain,
+                d1_sql,
+                source=getattr(registry, "last_hit_source", "production"),
+                changes=ch,
+                pg_sql=pg_sql,
+                elapsed_ms=elapsed_ms,
+            )
             return res
 
         def _pg_adapter_batch(domain: str, statements: Sequence[tuple[str, Sequence[Any]]], **kwargs: Any) -> dict:
             self.statement_count += len(statements)
+            t0 = time.perf_counter()
             res = orig_pg_batch(domain, statements, **kwargs)
+            elapsed_each = ((time.perf_counter() - t0) * 1000.0) / max(1, len(statements))
             src = getattr(registry, "last_hit_source", "production")
-            for stmt_sql, _p in statements:
-                self._record_sql(domain, stmt_sql, source=src)
+            for stmt_sql, stmt_p in statements:
+                pg_sql = ""
+                if self._trace_phase == "pre_market":
+                    try:
+                        resolved = registry.resolve(domain, stmt_sql, list(stmt_p or ()))
+                        if resolved is not None:
+                            pg_sql = str(getattr(resolved, "pg_sql", "") or "")
+                    except Exception:
+                        pg_sql = ""
+                self._record_sql(domain, stmt_sql, source=src, pg_sql=pg_sql, elapsed_ms=elapsed_each)
             return res
 
         prod_pg_adapter.pg_query = _pg_adapter_query  # type: ignore[assignment]
@@ -3201,13 +3668,28 @@ def _run_controller_production_flows(
     phase_stmts: dict[str, int] = {p: 0 for p in PHASES}
     wanted = set(phases)
 
+    _CTRL_PHASE_CLOCK_UTC = {
+        "pre_market": f"{trade_date} 00:15:00",
+        "intraday": f"{trade_date} 02:00:00",
+        "post_market": f"{trade_date} 07:30:00",
+        "strategy_learning": f"{trade_date} 08:00:00",
+    }
+
     def _run_ctrl(phase: str, fn_label: str, fn: Callable[[], Any]) -> None:
+        phase_utc = _CTRL_PHASE_CLOCK_UTC.get(phase, f"{trade_date} 05:30:00")
+        if runtime._sqlite is not None:
+            runtime._sqlite.now_utc_str = phase_utc
+        if runtime._pg_registry is not None and hasattr(runtime._pg_registry, "fixed_now_utc"):
+            runtime._pg_registry.fixed_now_utc = phase_utc
+        if runtime.engine == "pg":
+            _set_pg_replay_clock(runtime._pg_dsn, phase_utc)
         runtime.set_trace_context(phase, fn_label)
         cassette.active_function = fn_label
         before = runtime.statement_count
         t0 = time.perf_counter()
         try:
-            fn()
+            with _pinned_python_clock(phase_utc):
+                fn()
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             stmts = runtime.statement_count - before
             phase_stmts[phase] = phase_stmts.get(phase, 0) + stmts
@@ -3294,6 +3776,8 @@ def _run_controller_production_flows(
                     raise RuntimeError("premarket_input_gcs_uri_missing")
                 bucket_name = input_uri[5:].split("/", 1)[0] if input_uri.startswith("gs://") else ""
                 orig_bucket_env = os.environ.get("GCS_BUCKET_NAME")
+                orig_worker_url = os.environ.get("STOCKVISION_WORKER_URL")
+                orig_auth_tok = os.environ.get("STOCKVISION_AUTH_TOKEN")
                 orig_validate = _prod_premarket_pipeline.validate_context
 
                 def _pinned_validate_context(receipt: Any, context: Any, *, now: Any = None, read_holiday: Any = None) -> Any:
@@ -3308,6 +3792,10 @@ def _run_controller_production_flows(
                 try:
                     if bucket_name:
                         os.environ["GCS_BUCKET_NAME"] = bucket_name
+                    if not orig_worker_url:
+                        os.environ["STOCKVISION_WORKER_URL"] = "https://w5-frozen-worker.local"
+                    if not orig_auth_tok:
+                        os.environ["STOCKVISION_AUTH_TOKEN"] = "w5-frozen-token"
                     _prod_premarket_pipeline.validate_context = _pinned_validate_context  # type: ignore[assignment]
                     out = asyncio.run(_prod_pipeline_v2_pm.run_pipeline_v2_from_premarket(input_uri))
                     if isinstance(out, Mapping) and str(out.get("status") or "").lower() in ("error", "failed"):
@@ -3321,6 +3809,14 @@ def _run_controller_production_flows(
                         os.environ.pop("GCS_BUCKET_NAME", None)
                     else:
                         os.environ["GCS_BUCKET_NAME"] = orig_bucket_env
+                    if orig_worker_url is None:
+                        os.environ.pop("STOCKVISION_WORKER_URL", None)
+                    else:
+                        os.environ["STOCKVISION_WORKER_URL"] = orig_worker_url
+                    if orig_auth_tok is None:
+                        os.environ.pop("STOCKVISION_AUTH_TOKEN", None)
+                    else:
+                        os.environ["STOCKVISION_AUTH_TOKEN"] = orig_auth_tok
 
             _run_ctrl(
                 "pre_market",
@@ -3648,13 +4144,15 @@ def run_production_four_phase_e2e_flow(
     PR #980 D1-REST proxy endpoint. Missing HTTP fixtures fail closed by default.
     """
     hooks = phase_hooks or {}
-    # SPEC §6.2 #7: Pin Python RNG & SQL clock to the trading day identically on D1 and PG.
+    # SPEC §6.2 #7: Pin Python RNG & SQL clock (including PG16 column DEFAULTs) identically on D1 and PG.
     random.seed(f"w5:{trade_date}")
     day_clock_utc = f"{trade_date} 05:30:00"
     if runtime._sqlite is not None:
         runtime._sqlite.now_utc_str = day_clock_utc
     if runtime._pg_registry is not None and hasattr(runtime._pg_registry, "fixed_now_utc"):
         runtime._pg_registry.fixed_now_utc = day_clock_utc
+    if runtime.engine == "pg":
+        _set_pg_replay_clock(runtime._pg_dsn, day_clock_utc)
 
     bundle_path = w5b.ensure_node_flow_bundle(bundle_cache_dir, repo_root=REPO_ROOT)
 
@@ -3669,6 +4167,8 @@ def run_production_four_phase_e2e_flow(
             runtime._sqlite.now_utc_str = new_utc_str
         if runtime._pg_registry is not None and hasattr(runtime._pg_registry, "fixed_now_utc"):
             runtime._pg_registry.fixed_now_utc = new_utc_str
+        if runtime.engine == "pg":
+            _set_pg_replay_clock(runtime._pg_dsn, new_utc_str)
 
     support_srv = w5b.W5LocalSupportServer(
         engine=runtime.engine,
@@ -3774,6 +4274,9 @@ def run_production_four_phase_e2e_flow(
             rows_returned=int(item.get("rows_returned") or 0),
             rows_digest=str(item.get("rows_digest") or ""),
             rows_order_digest=str(item.get("rows_order_digest") or ""),
+            pg_sql=str(item.get("pg_sql") or ""),
+            sample_params=tuple(item.get("sample_params") or ()),
+            elapsed_ms=float(item.get("elapsed_ms") or 0.0),
         )
         runtime.executed_sql.append(rec)
         runtime.statement_count += 1
@@ -3925,6 +4428,8 @@ def run_single_statement_parity_probes(
     pnp.assert_safe_local_test_dsn(pg_dsn)
     results: list[dict[str, Any]] = []
 
+    if now_utc_str:
+        _set_pg_replay_clock(pg_dsn, now_utc_str)
     with psycopg.connect(pg_dsn) as pg_conn:
         for idx, probe in enumerate(probes):
             dom = str(probe.get("domain") or "").strip().lower()
@@ -3951,6 +4456,8 @@ def run_single_statement_parity_probes(
             d1_con.execute(f"SAVEPOINT {sp_name}")
             try:
                 exec_d1_sql = w5b.rewrite_sqlite_clock_sql(d1_sql, now_utc_str) if now_utc_str else d1_sql
+                if now_utc_str:
+                    exec_d1_sql = w5b.inject_sqlite_clock_defaults(d1_con, exec_d1_sql, now_utc_str)
                 cur = d1_con.execute(_returning_all_columns(exec_d1_sql), params)
                 cols = [d[0] for d in cur.description or ()]
                 d1_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -5650,15 +6157,17 @@ def _execute_one_day_on_loaded_engines(
             )
             pg_timings = pg_prod_meta["timings"]
     else:
-        with d1_cassette.active(allow_loopback=True), d1_runtime.active():
+        with d1_cassette.active(allow_loopback=True), d1_runtime.active(), _pinned_python_clock(day_clock_utc):
             d1_timings = run_four_phase_e2e_flow(trade_date, d1_runtime, d1_cassette, phase_hooks=phase_hooks)
 
-        with pg_cassette.active(allow_loopback=True), pg_runtime.active():
+        _set_pg_replay_clock(pg_dsn, day_clock_utc)
+        with pg_cassette.active(allow_loopback=True), pg_runtime.active(), _pinned_python_clock(day_clock_utc):
             pg_timings = run_four_phase_e2e_flow(trade_date, pg_runtime, pg_cassette, phase_hooks=phase_hooks)
 
     # SPEC §6.2 #2: Optional explicit single-statement parity fallback (ONLY for ops/market/research/learning)
     ss_parity_results: list[dict[str, Any]] = []
     if single_statement_probes:
+        _set_pg_replay_clock(pg_dsn, day_clock_utc)
         ss_parity_results = run_single_statement_parity_probes(
             probes=single_statement_probes,
             sqlite_conns=sqlite_conns,
@@ -5667,11 +6176,9 @@ def _execute_one_day_on_loaded_engines(
             now_utc_str=day_clock_utc,
         )
 
-    total_replay_s = (
-        sum(float(v["elapsed_ms"]) for v in d1_timings.values())
-        + sum(float(v["elapsed_ms"]) for v in pg_timings.values())
-    ) / 1000.0
-    clock_skew_budget_s = max(2.0, total_replay_s + 2.0)
+    # CR r4 #5 + SA #5: Never scale clock tolerance with replay wall-clock duration.
+    # All SQL/DEFAULT/JS/Python clocks are pinned deterministically; enforce strict <=2.0s skew cap.
+    clock_skew_budget_s = CLOCK_MAX_SKEW_SECONDS
 
     written_union = d1_runtime.written_tables | pg_runtime.written_tables
     with psycopg.connect(pg_dsn) as pg_conn:
@@ -5881,6 +6388,7 @@ def _execute_one_day_on_loaded_engines(
             p for p in PHASES if d1_timings[p]["status"] == "ok" and pg_timings[p]["status"] == "ok"
         ],
         "phase_latency": phase_latency,
+        "pre_market_sql_profile": build_pre_market_sql_profile(pg_runtime.executed_sql),
         "pre_market_deadline_check": {
             "deadline_tw": "08:45",
             "budget_ms": float(pre_market_budget_ms),
@@ -6359,10 +6867,12 @@ def run_multi_day_e2e_parity(
         if r.get("official_market_data_injected")
     ]
 
+    heaviest_pm_profile, _, _ = _extract_pre_market_sql_profile({"per_day": per_day})
     multi_report = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "mode": "multi_day",
         "expected_daily_sql_sha256": _manifest_sha256(expected_daily_sql),
+        "pre_market_sql_profile": heaviest_pm_profile,
         "flow_mode": flow_mode,
         "pg_adapter_mode": per_day[-1].get("pg_adapter_mode", "ts_pgD1Adapter_direct") if per_day else "ts_pgD1Adapter_direct",
         "node_pg_proxy": per_day[-1].get("node_pg_proxy") if per_day else {"active": False, "proxy_class": None, "port": None, "sql_count": 0},
@@ -6830,7 +7340,18 @@ def _main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--replay-report",
-        help="With --premarket-latency-only: the 3-day --out-json report whose pre-market statement counts are projected.",
+        help="With --premarket-latency-only: the 3-day --out-json report carrying `pre_market_sql_profile` to run on `sv_trial_*`.",
+    )
+    parser.add_argument(
+        "--cloud-run-rtt-ms",
+        type=float,
+        default=None,
+        help="SA #2: Cloud Run same-region measured SQL round-trip latency in ms (required for --premarket-latency-only GO).",
+    )
+    parser.add_argument(
+        "--cloud-run-rtt-source",
+        default="",
+        help="SA #2: Provenance note for `--cloud-run-rtt-ms` (e.g. rehearsal receipt filename or command).",
     )
     parser.add_argument(
         "--prior-parity-report",
@@ -6873,7 +7394,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-md", help="Write concise Markdown summary to this path.")
     args = parser.parse_args(argv)
 
-    # SA D3/D5: Strict read-only 08:45 latency probe against local-proxied `sv_trial_*` ONLY
+    # SA D3/D5 + SA #2: Strict read-only 08:45 latency probe against local-proxied `sv_trial_*` ONLY
     if args.premarket_latency_only:
         lat_report = run_premarket_latency_probe(
             pg_dsn=args.pg_dsn,
@@ -6881,6 +7402,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
             budget_ms=args.pre_market_budget_ms,
             git_sha=args.git_sha,
             replay_report=json.loads(Path(args.replay_report).read_text(encoding="utf-8")) if args.replay_report else None,
+            cloud_run_rtt_ms=args.cloud_run_rtt_ms,
+            cloud_run_rtt_source=args.cloud_run_rtt_source,
         )
         for out_path_str in (args.out_latency_receipt, args.out_json):
             if out_path_str:

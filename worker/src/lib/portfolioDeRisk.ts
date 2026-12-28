@@ -20,6 +20,7 @@ export interface PortfolioDeRiskPlan {
   currentPositionsValue: number
   targetPositionsValue: number
   projectedPositionsValue: number
+  deductedAllocatorSellValue: number
   fullExitSymbols: string[]
   reductions: Record<string, number>
 }
@@ -52,6 +53,11 @@ export function buildPortfolioDeRiskPlan(params: {
   /** Card #1013 A.3: 'plan_ehat' sorts unlocked holdings by lowest L4 plan Ê ascending (tie-break symbol ASCII),
    * matching `l4_sealed_execution.py:150,163`; 'weakness_fallback' sorts by weakness descending (tie-break symbol ASCII). */
   orderingMode?: PortfolioDeRiskOrderingMode
+  /** Card #1013 A.4: allocator's pending/unfilled planned sell shares for today's round (symbol -> shares).
+   * Deducted ONLY when `targetExposure > 0` (lamp/exposure de-risk); NEVER applied to P9 full liquidation (`targetExposure === 0`).
+   * If risk needs additional shares on a symbol that already has pending allocator shares, `reductions[symbol]` holds
+   * the combined shares (`l4Shares + extraShares`) so `resolvePositionExit` executes the full reduction in one order. */
+  pendingAllocatorSells?: Readonly<Record<string, number>>
 }): PortfolioDeRiskPlan {
   const minTradeValue = Number(params.minTradeValue)
   if (!Number.isFinite(minTradeValue) || minTradeValue < 0) throw new Error('portfolio_derisk_min_trade_value_invalid')
@@ -74,11 +80,26 @@ export function buildPortfolioDeRiskPlan(params: {
     : 0
   const targetPositionsValue = totalPortfolio * targetExposure
   const effectiveTargetPositionsValue = Math.max(targetPositionsValue, lockedPositionsValue)
-  let projectedPositionsValue = currentPositionsValue
+
+  // Card #1013 A.4: deduct allocator's pending/unfilled planned sells for de-risk ONLY (never when targetExposure === 0 / P9).
+  const l4PlannedBySymbol = new Map<string, number>()
+  let deductedAllocatorSellValue = 0
+  if (targetExposure > 0 && params.pendingAllocatorSells) {
+    for (const holding of holdings) {
+      if (locked?.has(holding.symbol)) continue
+      const planned = Math.min(holding.shares, Math.floor(finiteNonNegative(params.pendingAllocatorSells[holding.symbol])))
+      if (planned > 0) {
+        l4PlannedBySymbol.set(holding.symbol, planned)
+        deductedAllocatorSellValue += planned * holding.price
+      }
+    }
+  }
+
+  let projectedPositionsValue = Math.max(0, currentPositionsValue - deductedAllocatorSellValue)
   const fullExitSymbols: string[] = []
   const reductions: Record<string, number> = {}
 
-  if (totalPortfolio > 0 && currentPositionsValue > effectiveTargetPositionsValue) {
+  if (totalPortfolio > 0 && projectedPositionsValue > effectiveTargetPositionsValue) {
     const orderedHoldings = holdings
       .filter((holding) => !locked?.has(holding.symbol))
       .sort((a, b) => (
@@ -88,12 +109,17 @@ export function buildPortfolioDeRiskPlan(params: {
       ))
     for (const holding of orderedHoldings) {
       if (projectedPositionsValue <= effectiveTargetPositionsValue) break
-      // Odd lots are legal. Sell only the excess, rounded up by one share.
-      const shares = Math.min(holding.shares, Math.ceil((projectedPositionsValue - effectiveTargetPositionsValue) / holding.price))
-      if (shares < holding.shares && shares * holding.price < minTradeValue) continue
-      projectedPositionsValue -= shares * holding.price
-      reductions[holding.symbol] = shares
-      if (shares === holding.shares) fullExitSymbols.push(holding.symbol)
+      const l4Shares = l4PlannedBySymbol.get(holding.symbol) ?? 0
+      const availableShares = holding.shares - l4Shares
+      if (availableShares <= 0) continue
+      // Odd lots are legal. Sell only the remaining excess, rounded up by one share.
+      const extraShares = Math.min(availableShares, Math.ceil((projectedPositionsValue - effectiveTargetPositionsValue) / holding.price))
+      if (extraShares <= 0) continue
+      const combinedShares = l4Shares + extraShares
+      if (combinedShares < holding.shares && combinedShares * holding.price < minTradeValue) continue
+      projectedPositionsValue -= extraShares * holding.price
+      reductions[holding.symbol] = combinedShares
+      if (combinedShares === holding.shares) fullExitSymbols.push(holding.symbol)
     }
   }
 
@@ -105,6 +131,7 @@ export function buildPortfolioDeRiskPlan(params: {
     currentPositionsValue,
     targetPositionsValue,
     projectedPositionsValue: Math.max(0, projectedPositionsValue),
+    deductedAllocatorSellValue,
     fullExitSymbols,
     reductions,
   }

@@ -200,6 +200,10 @@ export interface TradingConfig {
     // config digest and hide a missing KV value), required in every mode.
     swingHardStopPct?: number
     swingMaxHoldSessions?: number
+    // Card #1013 (12/28 SA): opening grace window (minutes from 09:00 TW) for lamp/exposure de-risk
+    // when any non-halted holding lacks today's live traded price. Default 0 when omitted.
+    // Omitted from DEFAULT_TRADING_CONFIG to preserve Paper grant config identity.
+    deRiskOpeningGraceMinutes?: number
   }
   position: {
     dailyBuyLimit: number        // 每日自動買入上限 NT$
@@ -2695,6 +2699,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   // without them is never runnable and is rejected at write and load time instead of at the first exit.
   if (swingExitConfigError(config.exit))
     errors.push('exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1) are required: the swing exit owner')
+  if (config.exit.deRiskOpeningGraceMinutes !== undefined) {
+    const grace = resolveDeRiskOpeningGraceMinutes(config.exit)
+    if (grace.warning) errors.push(grace.warning)
+  }
   if (config.circuit.layer7 !== undefined) errors.push(...resolveP7CohortPolicy(config.circuit).errors)
   if (!(typeof config.circuit.layer7ScaleRatio === 'number' && config.circuit.layer7ScaleRatio >= 0 && config.circuit.layer7ScaleRatio <= 1))
     errors.push('circuit.layer7ScaleRatio must be in [0, 1]')
@@ -3106,4 +3114,29 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   if (delistingMax != null && (!Number.isInteger(delistingMax) || delistingMax < 0))
     errors.push('screener.delistingMonitorMaxRecentSessions must be an integer >= 0')
   return errors
+}
+
+export const DEFAULT_DERISK_OPENING_GRACE_MINUTES = 0
+export const MAX_DERISK_OPENING_GRACE_MINUTES = 60
+
+/**
+ * Card #1013 (12/28 SA): resolve configurable opening grace window (minutes from 09:00 TW)
+ * during which lamp/exposure de-risk waits when any non-halted holding lacks today's live traded price.
+ * Default 0 (disabled). Never applies to P9 or individual hard stops.
+ */
+export function resolveDeRiskOpeningGraceMinutes(
+  exit?: Partial<TradingConfig['exit']> | null,
+): { minutes: number; fallback: boolean; warning: string | null } {
+  const raw = exit?.deRiskOpeningGraceMinutes
+  if (raw === undefined) {
+    return { minutes: DEFAULT_DERISK_OPENING_GRACE_MINUTES, fallback: false, warning: null }
+  }
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 && raw <= MAX_DERISK_OPENING_GRACE_MINUTES) {
+    return { minutes: raw, fallback: false, warning: null }
+  }
+  return {
+    minutes: DEFAULT_DERISK_OPENING_GRACE_MINUTES,
+    fallback: true,
+    warning: `exit.deRiskOpeningGraceMinutes must be an integer in [0, ${MAX_DERISK_OPENING_GRACE_MINUTES}] (got ${JSON.stringify(raw)}); falling back to ${DEFAULT_DERISK_OPENING_GRACE_MINUTES}`,
+  }
 }

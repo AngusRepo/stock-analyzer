@@ -48,6 +48,7 @@ import {
   executionQuoteMaxAgeMs,
   getCurrentRegime as getCurrentSltpRegime,
   getTradingConfig,
+  resolveDeRiskOpeningGraceMinutes,
   resolveSltpForRegime,
   type ExecutionQuoteMaxAgeMs,
   type ResolvedExecutionQuoteMaxAgeMs,
@@ -855,6 +856,7 @@ export interface PortfolioExitRiskEvaluation {
   effectivePortfolioRisk: CircuitBreakerState
   deRiskPlan: PortfolioDeRiskPlan | null
   deRiskOrderingMode: PortfolioDeRiskOrderingMode | null
+  deRiskOpeningGraceDeferred: boolean
   deRiskSymbols: Set<string>
   deRiskEvidenceMissing: boolean
   l4CurrentNav: number | null
@@ -891,6 +893,31 @@ function buildPortfolioDeRiskExitDecision(params: {
     sellShares: params.sellShares,
     exitIntentKind: 'risk_stop',
     reason: `[PortfolioRisk] ${level} current=${(params.plan.currentExposure * 100).toFixed(1)}% target=${(params.plan.targetExposure * 100).toFixed(1)}% ${ownerTag}${substituteSuffix}${unvaluedSuffix}`,
+  }
+}
+
+async function loadUnreliableAllocatorSellSymbolsToday(
+  env: Bindings,
+  tradeDate: string,
+  symbols: string[],
+): Promise<Set<string>> {
+  const unique = [...new Set(symbols.filter(Boolean))]
+  if (unique.length === 0) return new Set()
+  try {
+    const placeholders = unique.map(() => '?').join(',')
+    const { results } = await paperDomainDatabase(env).prepare(`
+      SELECT DISTINCT symbol FROM paper_execution_events
+      WHERE +account_id=CAST(? AS INTEGER) AND trade_date=? AND side='sell' AND symbol IN (${placeholders})
+        AND (
+          (event_type='paper_order' AND status IN ('pending','skipped','partial','blocked','error')
+            AND COALESCE(reason, '') != 'l4_rotation_waiting_selected_leg')
+          OR (event_type='live_execution_shadow' AND status NOT IN ('pass','partial'))
+        )
+    `).bind(paperAccountId(), tradeDate, ...unique).all<{ symbol: string }>()
+    return new Set((results ?? []).map((row) => String(row.symbol)))
+  } catch (error) {
+    console.warn('[PortfolioRisk:intraday] failed to inspect prior sell attempts; skipping allocator deduction (fail-closed):', error)
+    return new Set(unique)
   }
 }
 
@@ -976,6 +1003,16 @@ export async function evaluatePortfolioExitRisk(
     baseRisk: CircuitBreakerState
     prevTradingDay?: string
     applicableL4Plan?: L4PortfolioPlan | null
+    /** Card #1013 A.4: allocator's pending/unfilled planned sell shares for this round (symbol -> shares). */
+    pendingAllocatorSells?: Readonly<Record<string, number>>
+    /** Card #1013 A.4: lazy resolver invoked only when lamp/exposure de-risk (`!p9Triggered && targetExposure > 0`) runs. */
+    resolvePendingAllocatorSells?: (ctx: {
+      effectivePriceMap: Map<string, number>
+      effectivePortfolioRisk: CircuitBreakerState
+      l4CurrentNav: number | null
+      lockedSymbols: ReadonlySet<string>
+      applicableL4Plan: L4PortfolioPlan | null
+    }) => Promise<Readonly<Record<string, number>> | undefined>
   },
 ): Promise<PortfolioExitRiskEvaluation> {
   const { mode, sessionDate, positions, quoteMap, cfg } = params
@@ -1147,6 +1184,7 @@ export async function evaluatePortfolioExitRisk(
       effectivePortfolioRisk: params.baseRisk,
       deRiskPlan: null,
       deRiskOrderingMode: null,
+      deRiskOpeningGraceDeferred: false,
       deRiskSymbols: new Set<string>(),
       deRiskEvidenceMissing,
       l4CurrentNav: null,
@@ -1184,6 +1222,7 @@ export async function evaluatePortfolioExitRisk(
   let l4CurrentNav: number | null = null
   let deRiskPlan: PortfolioDeRiskPlan | null = null
   let deRiskOrderingMode: PortfolioDeRiskOrderingMode | null = null
+  let deRiskOpeningGraceDeferred = false
   const allValued = effectivePriceMap.size === positions.length
   const canRunLatchedP9PartialLiquidation = !allValued && p9Latched && hasExecutableLiveQuote
   let deRiskEvidenceMissing = Boolean(
@@ -1251,23 +1290,59 @@ export async function evaluatePortfolioExitRisk(
       }
 
       if (effectivePortfolioRisk.deRiskExistingPositions && effectivePortfolioRisk.targetExposurePct != null) {
-        const resolvedPlan = params.applicableL4Plan !== undefined
-          ? params.applicableL4Plan
-          : await loadApplicableL4PlanForExit(env, cfg, params.prevTradingDay)
-        deRiskOrderingMode = resolvedPlan != null ? 'plan_ehat' : 'weakness_fallback'
-        deRiskPlan = buildPortfolioDeRiskPlan({
-          totalPortfolio,
-          targetExposure: canRunLatchedP9PartialLiquidation ? 0 : effectivePortfolioRisk.targetExposurePct,
-          minTradeValue: cfg.position.minPositionValue,
-          lockedSymbols: lockedSymbols.size > 0 ? lockedSymbols : undefined,
-          orderingMode: deRiskOrderingMode,
-          holdings: buildDeRiskHoldingsInput(valuedPositions, effectivePriceMap, resolvedPlan),
-        })
-        if (deRiskOrderingMode === 'weakness_fallback' && deRiskPlan.required) {
+        const effectiveTargetExposure = canRunLatchedP9PartialLiquidation ? 0 : effectivePortfolioRisk.targetExposurePct
+        const grace = resolveDeRiskOpeningGraceMinutes(cfg.exit)
+        if (grace.warning) {
+          console.warn(`[PortfolioRisk:${mode}] ${grace.warning}`)
+        }
+        const marketOpenMs = Date.parse(`${sessionDate}T09:00:00+08:00`)
+        const nowMs = paperExecutionNow()
+        const withinOpeningGraceWindow =
+          mode === 'intraday'
+          && !p9Triggered
+          && effectiveTargetExposure > 0
+          && grace.minutes > 0
+          && Number.isFinite(marketOpenMs)
+          && nowMs >= marketOpenMs
+          && nowMs < marketOpenMs + grace.minutes * 60_000
+          && missingQuotePositions.length > 0
+        if (withinOpeningGraceWindow) {
+          deRiskOpeningGraceDeferred = true
           console.warn(
-            `[PortfolioRisk:${mode}] no active L4 plan for today; de-risk ordering fell back to weakness score `
-            + `(reductions=${JSON.stringify(deRiskPlan.reductions)})`,
+            `[PortfolioRisk:intraday] deferring lamp de-risk during opening grace window `
+            + `(graceMinutes=${grace.minutes}, missing=${missingQuotePositions.map((p: any) => String(p.symbol)).sort().join(',')})`,
           )
+        } else {
+          const resolvedPlan = params.applicableL4Plan !== undefined
+            ? params.applicableL4Plan
+            : await loadApplicableL4PlanForExit(env, cfg, params.prevTradingDay)
+          const pendingAllocatorSells = !p9Triggered && effectiveTargetExposure > 0
+            ? (params.pendingAllocatorSells ?? (params.resolvePendingAllocatorSells
+              ? await params.resolvePendingAllocatorSells({
+                effectivePriceMap,
+                effectivePortfolioRisk,
+                l4CurrentNav,
+                lockedSymbols,
+                applicableL4Plan: resolvedPlan,
+              })
+              : undefined))
+            : undefined
+          deRiskOrderingMode = resolvedPlan != null ? 'plan_ehat' : 'weakness_fallback'
+          deRiskPlan = buildPortfolioDeRiskPlan({
+            totalPortfolio,
+            targetExposure: effectiveTargetExposure,
+            minTradeValue: cfg.position.minPositionValue,
+            lockedSymbols: lockedSymbols.size > 0 ? lockedSymbols : undefined,
+            orderingMode: deRiskOrderingMode,
+            pendingAllocatorSells,
+            holdings: buildDeRiskHoldingsInput(valuedPositions, effectivePriceMap, resolvedPlan),
+          })
+          if (deRiskOrderingMode === 'weakness_fallback' && deRiskPlan.required) {
+            console.warn(
+              `[PortfolioRisk:${mode}] no active L4 plan for today; de-risk ordering fell back to weakness score `
+              + `(reductions=${JSON.stringify(deRiskPlan.reductions)})`,
+            )
+          }
         }
       }
     }
@@ -1336,11 +1411,15 @@ export async function evaluatePortfolioExitRisk(
           : effectivePortfolioRisk.halt ? 'halt' : 'executed',
       riskState: effectivePortfolioRisk,
     })
-  } else if (p9Triggered || p9StatePresent || deRiskPlan?.required) {
+  } else if (p9Triggered || p9StatePresent || deRiskPlan?.required || deRiskOpeningGraceDeferred) {
     const { writeAuditEntry } = await import('./riskAudit')
     await writeAuditEntry(databaseForDataDomain(env, 'execution'), {
       triggerEvent: 'intraday_exit',
-      decision: deRiskPlan?.required ? 'adjusted' : effectivePortfolioRisk.halt ? 'halt' : 'executed',
+      decision: deRiskOpeningGraceDeferred
+        ? 'deferred'
+        : deRiskPlan?.required
+          ? 'adjusted'
+          : effectivePortfolioRisk.halt ? 'halt' : 'executed',
       side: 'sell',
       riskState: effectivePortfolioRisk,
     })
@@ -1351,6 +1430,7 @@ export async function evaluatePortfolioExitRisk(
     effectivePortfolioRisk,
     deRiskPlan,
     deRiskOrderingMode,
+    deRiskOpeningGraceDeferred,
     deRiskSymbols: new Set(Object.keys(deRiskPlan?.reductions ?? {})),
     deRiskEvidenceMissing,
     l4CurrentNav,
@@ -1760,6 +1840,15 @@ export async function pollIntradayStopLoss(
   }
   const intradayToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const applicableL4Plan = await loadApplicableL4PlanForExit(env, cfg)
+  let intradayForbiddenBuysPromise: Promise<Set<string>> | null = null
+  const getIntradayForbiddenBuys = (): Promise<Set<string>> | undefined => {
+    if (!applicableL4Plan) return undefined
+    if (!intradayForbiddenBuysPromise) {
+      intradayForbiddenBuysPromise = loadIntradayRotationForbiddenBuys(env, applicableL4Plan)
+    }
+    return intradayForbiddenBuysPromise
+  }
+  const preEvaluatedL4Decisions = new Map<string, ExitDecision | null>()
   const intradayRiskEval = await evaluatePortfolioExitRisk(env, {
     mode: 'intraday',
     sessionDate: intradayToday,
@@ -1768,6 +1857,52 @@ export async function pollIntradayStopLoss(
     cfg,
     baseRisk: effectivePortfolioRisk,
     applicableL4Plan,
+    resolvePendingAllocatorSells: async (ctx) => {
+      if (!ctx.applicableL4Plan || ctx.l4CurrentNav == null) return undefined
+      const candidatePositions = positions.filter((pos: any) => {
+        const sym = String(pos.symbol)
+        const q = quoteMap.get(sym)
+        return Boolean(q && Number.isFinite(q.last) && q.last > 0 && !ctx.lockedSymbols.has(sym))
+      })
+      if (candidatePositions.length === 0) return undefined
+      const unreliableSymbols = await loadUnreliableAllocatorSellSymbolsToday(
+        env,
+        intradayToday,
+        candidatePositions.map((pos: any) => String(pos.symbol)),
+      )
+      const pending: Record<string, number> = {}
+      const holdDecision: ExitDecision = { action: 'hold', reason: 'derisk_allocator_precheck' }
+      for (const pos of candidatePositions) {
+        const sym = String(pos.symbol)
+        const quote = quoteMap.get(sym)!
+        const l4Decision = await evaluateL4ExitDecision(env, {
+          tradeDate: intradayToday,
+          symbol: sym,
+          shares: Number(pos.shares),
+          originalShares: Number(pos.original_shares),
+          currentPrice: quote.last,
+          l4CurrentNav: ctx.l4CurrentNav,
+          applicableL4Plan: ctx.applicableL4Plan,
+          riskDecision: null,
+          positionDecision: holdDecision,
+          positions,
+          prices: ctx.effectivePriceMap,
+          cfg,
+          risk: ctx.effectivePortfolioRisk,
+          forbiddenBuys: ctx.applicableL4Plan.sealed_execution?.exit_rules[sym]
+            ? await getIntradayForbiddenBuys()
+            : undefined,
+        })
+        preEvaluatedL4Decisions.set(sym, l4Decision)
+        if (l4Decision && l4Decision.action !== 'hold' && !unreliableSymbols.has(sym)) {
+          const plannedShares = l4Decision.action === 'full_sell'
+            ? Number(pos.shares)
+            : Number(l4Decision.sellShares ?? 0)
+          if (plannedShares > 0) pending[sym] = plannedShares
+        }
+      }
+      return Object.keys(pending).length > 0 ? pending : undefined
+    },
   })
   const confirmedHaltedMap = intradayRiskEval.haltedResult.halted
   const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
@@ -1830,14 +1965,6 @@ export async function pollIntradayStopLoss(
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
   }
 
-  let intradayForbiddenBuysPromise: Promise<Set<string>> | null = null
-  const getIntradayForbiddenBuys = (): Promise<Set<string>> | undefined => {
-    if (!applicableL4Plan) return undefined
-    if (!intradayForbiddenBuysPromise) {
-      intradayForbiddenBuysPromise = loadIntradayRotationForbiddenBuys(env, applicableL4Plan)
-    }
-    return intradayForbiddenBuysPromise
-  }
   effectivePortfolioRisk = intradayRiskEval.effectivePortfolioRisk
   const l4CurrentNav = intradayRiskEval.l4CurrentNav
   const intradayDeRiskPlan = intradayRiskEval.deRiskPlan
@@ -1932,16 +2059,18 @@ export async function pollIntradayStopLoss(
         positionShares: Number(pos.shares), decision })
     decision = positionTakeProfit.decision
     holdingStage = 'l4_rotation_gate'
-    const l4Decision = await evaluateL4ExitDecision(env, {
-      tradeDate: intradayToday, symbol: pos.symbol,
-      shares: Number(pos.shares), originalShares: Number(pos.original_shares),
-      currentPrice, l4CurrentNav, applicableL4Plan, riskDecision, positionDecision: decision,
-      positions, prices: effectivePriceMap,
-      cfg, risk: effectivePortfolioRisk,
-      forbiddenBuys: applicableL4Plan?.sealed_execution?.exit_rules[pos.symbol] && !riskDecision && decision.action !== 'full_sell'
-        ? await getIntradayForbiddenBuys()
-        : undefined,
-    })
+    const l4Decision = !riskDecision && decision.action !== 'full_sell' && preEvaluatedL4Decisions.has(String(pos.symbol))
+      ? (preEvaluatedL4Decisions.get(String(pos.symbol)) ?? null)
+      : await evaluateL4ExitDecision(env, {
+        tradeDate: intradayToday, symbol: pos.symbol,
+        shares: Number(pos.shares), originalShares: Number(pos.original_shares),
+        currentPrice, l4CurrentNav, applicableL4Plan, riskDecision, positionDecision: decision,
+        positions, prices: effectivePriceMap,
+        cfg, risk: effectivePortfolioRisk,
+        forbiddenBuys: applicableL4Plan?.sealed_execution?.exit_rules[pos.symbol] && !riskDecision && decision.action !== 'full_sell'
+          ? await getIntradayForbiddenBuys()
+          : undefined,
+      })
     const exitResolution = resolvePositionExit({
       positionShares: Number(pos.shares), positionDecision: decision, l4Decision, riskDecision,
     })

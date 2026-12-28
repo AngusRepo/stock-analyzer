@@ -1800,7 +1800,8 @@ export function resolvePgD1AdapterForDomain(
     if (effectiveStrictFlag(env)) {
       throw new DbRoutingScopeMissingError(entry, domain)
     }
-    triggerBackgroundStrictRefresh(env?.KV)
+    // No Hyperdrive binding and no DB_ROUTING_STRICT marker: PG cannot be active, so D1 mode reads no KV here.
+    if (pgMayBeInUse(env, {})) triggerBackgroundStrictRefresh(env?.KV)
     return null
   }
 

@@ -740,10 +740,11 @@ def _optional_market_domain_tx(*, lock_key: str, hash_fn: str = "hashtextextende
     """Enter a `market` PG domain transaction when PG routing is active; D1 mode is a no-op."""
     import contextlib
 
-    try:
-        from services.pg_d1_adapter import advisory_lock, with_domain_transaction
-    except Exception:
+    if controller_d1_proxy_configured():
+        # The controller executes these writes and takes the lock there; holding it here would block it.
         return contextlib.nullcontext()
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
     return with_domain_transaction("market", [advisory_lock("market", lock_key, hash_fn=hash_fn)])
 
 
@@ -5158,7 +5159,7 @@ def materialize_canonical_to_d1(
     if not dry_run and market_statements:
         from services.finlab_canonical_materializer import execute_taxonomy_guarded_statements
 
-        if any("finlab_taxonomy_tags" in sql for sql, _ in market_statements):
+        if not controller_d1_proxy_configured() and any("finlab_taxonomy_tags" in sql for sql, _ in market_statements):
             market_result = execute_taxonomy_guarded_statements(
                 market_statements,
                 executor=market_batch,

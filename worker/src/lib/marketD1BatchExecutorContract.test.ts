@@ -12,7 +12,7 @@ assert(sources.s12.includes('marketDb.batch(chunk.map((bar) => marketDb.prepare'
 assert(!/databaseForDataDomain\(env, 'market'\)\.prepare\(`[\s\S]{0,1800}?env\.DB\.batch\(statements/.test(sources.maintenance))
 assert(sources.maintenance.includes('await marketDb.batch(statements.slice(i, i + 50))'))
 assert(!/databaseForDataDomain\(env, 'market'\)\.prepare\(`[\s\S]{0,1800}?env\.DB\.batch\(statements/.test(sources.restrictions))
-assert(sources.restrictions.includes('await marketDb.batch(statements.slice(i, i + 50))'))
+assert(sources.restrictions.includes('await marketDb.batch(chunk.slice(i, i + 50))'))
 assert(!fs.existsSync('src/lib/tagReclassifier.ts'), 'retired tag writer must not return')
 
 console.log('market D1 batch executor contract passed')

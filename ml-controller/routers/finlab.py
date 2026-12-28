@@ -1002,13 +1002,45 @@ async def finlab_backfill_d1_query(req: FinLabD1QueryRequest) -> dict:
                 "meta": {"mode": "controller_d1_proxy", "operation": "query"},
             }
         else:
-            result = await asyncio.to_thread(client.execute, req.sql, req.params, timeout=120.0)
+            result = await asyncio.to_thread(
+                _run_d1_proxy_write, req.domain, [(req.sql, req.params or [])],
+                lambda: client.execute(req.sql, req.params, timeout=120.0),
+            )
             item = {
                 "success": True,
                 "results": result.get("results", []),
                 "meta": {**(result.get("meta") or {}), "mode": "controller_d1_proxy", "operation": "execute"},
             }
     return {"success": True, "result": [item]}
+
+
+def _d1_proxy_required_locks(domain: str, statements: list[tuple[str, list[Any]]]) -> list[Any]:
+    """Locks for the daily FinLab writes: Modal has no PG connection, so this process must hold them (SPEC §4.1)."""
+    if str(domain or "").strip().lower() != "market":
+        return []
+    from services.finlab_canonical_materializer import FINLAB_TAXONOMY_OWNER_LOCK_KEY
+    from services.pg_d1_adapter import advisory_lock
+
+    sqls = {sql for sql, _ in statements}
+    locks: list[Any] = []
+    if any("canonical_trading_restrictions" in sql for sql in sqls):
+        locks.append(advisory_lock("market", "market:canonical_trading_restrictions:finlab.trading_attention"))
+    if any("external_evidence_items" in sql for sql in sqls):
+        locks.append(advisory_lock("market", "market:external_evidence_items:upsert", hash_fn="hashtext"))
+    if any("finlab_taxonomy_tags" in sql or "prune_pending" in sql or "prune_applied" in sql for sql in sqls):
+        locks.append(advisory_lock("market", FINLAB_TAXONOMY_OWNER_LOCK_KEY, hash_fn="hashtext"))
+    return locks
+
+
+def _run_d1_proxy_write(domain: str, statements: list[tuple[str, list[Any]]], write: Any) -> dict[str, Any]:
+    """D1 mode: `write()` only. PG mode: one transaction per proxied request (max 500 statements)."""
+    locks = _d1_proxy_required_locks(domain, statements)
+    if not locks:
+        return write()
+    from services.pg_d1_adapter import with_domain_transaction
+
+    with with_domain_transaction("market", locks):
+        return write()
 
 
 @router.post("/backfill/d1/batch")
@@ -1026,7 +1058,10 @@ async def finlab_backfill_d1_batch(req: FinLabD1BatchRequest) -> dict:
 
     async with _D1_PROXY_LOCK:
         client = _d1_proxy_client(req.domain)
-        result = await asyncio.to_thread(client.batch_execute, statements, timeout=120.0, chunk_size=req.chunk_size)
+        result = await asyncio.to_thread(
+            _run_d1_proxy_write, req.domain, statements,
+            lambda: client.batch_execute(statements, timeout=120.0, chunk_size=req.chunk_size),
+        )
     return {"ok": True, **result}
 
 

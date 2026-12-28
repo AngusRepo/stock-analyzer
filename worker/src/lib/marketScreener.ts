@@ -13,7 +13,7 @@ import type { Bindings } from '../types'
 import { macdHistogramLast } from './technicalSignalMath'
 import { CANONICAL_SELECTION_ADJUSTMENT_SOURCE } from './canonicalSelectionLabels'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
+import { advisoryLock, isPgRetryableLockError, withDomainTransaction } from './pgDomainTransaction'
 import { syncFinLabIndustryProjection } from './finlabTaxonomy'
 import {
   buildPitResidualCounterfactuals,
@@ -3261,6 +3261,7 @@ export async function updateScreenerWatchlist(db: D1Database, candidates: Screen
         await db.batch(batch.slice(i, i + BATCH_SIZE))
       }
     },
+    { onLockTimeout: 'retry' },
   )
 }
 
@@ -5477,6 +5478,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       (symbol) => Boolean(taxonomyProfiles.get(symbol)?.industry || industryMap.get(symbol)))
   } catch (e) {
     console.error('[Screener v2] Watchlist update failed:', e)
+    if (isPgRetryableLockError(e)) throw e // PG lock timeout after retries: never continue with yesterday's watchlist
   }
 
   // ── #15 Selection frequency tag (dannyquant_tw 啟發, 2026-04-21) ──────────

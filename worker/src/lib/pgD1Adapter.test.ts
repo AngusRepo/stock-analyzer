@@ -448,7 +448,10 @@ test('CR r1: an unknown strict value is strict, and unscoped lookups refresh str
   await runWithDbRouting(env, 'fetch', async () => assert.equal(currentDbRoutingScope()?.strict, true))
   resetDbRoutingScopeMissingCounts()
   const state = { reads: 0 }
-  const job = makeBaseEnv(kvFailing({}, () => false, state))
+  const unbound = makeBaseEnv(kvFailing({}, () => false, state))
+  assert.strictEqual(databaseForDataDomain(unbound, 'ops'), unbound.OPS_DB)
+  assert.equal(state.reads, 0, 'no Hyperdrive binding: PG cannot be active, so no KV read')
+  const job = makeBaseEnv(kvFailing({}, () => false, state), { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
   for (let i = 0; i < 50; i += 1) {
     assert.strictEqual(databaseForDataDomain(job, 'ops'), job.OPS_DB)
     await new Promise((resolve) => setImmediate(resolve))

@@ -47,11 +47,12 @@
     }
   },
   "summary": {
-    "total_locked_flows_audited": 139,
+    "total_locked_flows_audited": 141,
     "total_raw_non_single_row_rules_audited": 302,
-    "wired_flows_count": 63,
-    "wired_files_count": 45,
+    "wired_flows_count": 68,
+    "wired_files_count": 49,
     "wired_files": [
+      "ml-controller/routers/finlab.py",
       "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
       "ml-controller/services/finlab_canonical_materializer.py",
       "ml-controller/services/learning_write_outbox.py",
@@ -62,11 +63,13 @@
       "ml-controller/services/verify_service.py",
       "ml-controller/services/workers_ai_debate_budget.py",
       "tools/finlab_v4_remote_backfill.py",
+      "worker/src/lib/allocatorEvFeatureArchive.ts",
       "worker/src/lib/artifactExpiry.ts",
       "worker/src/lib/artifactLifecycle.ts",
       "worker/src/lib/expectedReturnServingRegistry.ts",
       "worker/src/lib/intradayExecutionLease.ts",
       "worker/src/lib/l4PortfolioPlan.ts",
+      "worker/src/lib/localMaintenance.ts",
       "worker/src/lib/maintenanceLease.ts",
       "worker/src/lib/marketRegimeState.ts",
       "worker/src/lib/marketScreener.ts",
@@ -82,6 +85,7 @@
       "worker/src/lib/pipelineL3SealAcceptance.ts",
       "worker/src/lib/pipelineProgress.ts",
       "worker/src/lib/pipelineStageLease.ts",
+      "worker/src/lib/pitResidualFunnelEnrichment.ts",
       "worker/src/lib/postVerifyTaskCheckpoint.ts",
       "worker/src/lib/premarketEventChain.ts",
       "worker/src/lib/premarketEvidenceStage.ts",
@@ -101,7 +105,7 @@
     "by_domain": {
       "ops": {
         "total": 35,
-        "wired_in_w3": 20
+        "wired_in_w3": 22
       },
       "paper": {
         "total": 20,
@@ -116,12 +120,12 @@
         "wired_in_w3": 1
       },
       "market": {
-        "total": 9,
-        "wired_in_w3": 8
+        "total": 11,
+        "wired_in_w3": 10
       },
       "core": {
         "total": 11,
-        "wired_in_w3": 4
+        "wired_in_w3": 5
       }
     }
   },
@@ -200,13 +204,11 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b2",
       "sample_sql_contains": "UPDATE artifact_hard_references SET active=0,released_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP",
-      "rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 S2): paired in the same transaction with recomputeArtifactHardRefCount under standalone per-artifact_id pg_advisory_xact_lock (`ops:artifact_hard_ref:<artifact_id>`) so concurrent reference release/retain operations cannot drift run_artifacts.hard_ref_count. Share",
-      "deferral_category": "deferred_post_w3_retention_archive_migration",
-      "deferral_rationale": "Deferred post-W3 per Card #1010: retention/archive/migration helper; D1 retention schedules are paused during 1/9 cutover (SPEC §8 #4: PG starts append-only for first 30 days, formal retention in Card #798)."
+      "rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 S2): paired in the same transaction with recomputeArtifactHardRefCount under standalone per-artifact_id pg_advisory_xact_lock (`ops:artifact_hard_ref:<artifact_id>`) so concurrent reference release/retain operations cannot drift run_artifacts.hard_ref_count. Share"
     },
     {
       "flow_id": "ops:artifactExpiry:035",
@@ -471,13 +473,11 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b4",
       "sample_sql_contains": "DELETE FROM screener_funnel_items WHERE run_id=? AND stage=?",
-      "rationale": "Card #956 956-b4 (SPEC #2-#4): DELETE + multi-row INSERT batch on ops.screener_funnel_items would insert duplicate residual rows under concurrent PG READ COMMITTED enrichment of the same screener run_id; serialized via ops:pit_residual_funnel_enrichment:<run_id> advisory lock + ORDER BY id ASC FOR U",
-      "deferral_category": "deferred_post_w3_ops_auxiliary",
-      "deferral_rationale": "Auxiliary ops/core observability or fallback helper outside Card #1010 critical daily chain (e.g., pitResidualFunnelEnrichment shadow enrichment, opsChainStageState non-blocking telemetry, strategyMarginalEdgeV4 learning-tx promotion event); single-writer / non-blocking at 1/9 cutover."
+      "rationale": "Card #956 956-b4 (SPEC #2-#4): DELETE + multi-row INSERT batch on ops.screener_funnel_items would insert duplicate residual rows under concurrent PG READ COMMITTED enrichment of the same screener run_id; serialized via ops:pit_residual_funnel_enrichment:<run_id> advisory lock + ORDER BY id ASC FOR U"
     },
     {
       "flow_id": "ops:postVerifyTaskCheckpoint:083",
@@ -2374,13 +2374,11 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b3",
       "sample_sql_contains": "INSERT INTO alert_notifications (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price)",
-      "rationale": "Paired with CHECK_ALERTS_DEACTIVATE_RULE_PG_SQL inside the same per-user advisory lock + FOR UPDATE transaction so overlapping checkAlerts runs never emit duplicate alert_notifications.",
-      "deferral_category": "deferred_post_w3_retention_archive_migration",
-      "deferral_rationale": "Deferred post-W3 per Card #1010: retention/archive/migration helper; D1 retention schedules are paused during 1/9 cutover (SPEC §8 #4: PG starts append-only for first 30 days, formal retention in Card #798)."
+      "rationale": "Paired with CHECK_ALERTS_DEACTIVATE_RULE_PG_SQL inside the same per-user advisory lock + FOR UPDATE transaction so overlapping checkAlerts runs never emit duplicate alert_notifications."
     },
     {
       "flow_id": "core:marketScreener:055",
@@ -2782,15 +2780,63 @@
         "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
         "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
       }
+    },
+    {
+      "flow_id": "market:finlab_proxy:140",
+      "file": "ml-controller/routers/finlab.py",
+      "runtime": "controller",
+      "domain": "market",
+      "global_lock_order_rank": 4,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
+      "source_batch": "card-955-item-b-pr985+card-1010",
+      "sample_sql_contains": "INSERT INTO external_evidence_items",
+      "rationale": "PR #985 + Card #1010: insert_finlab_cnyes_evidence (2 statements) runs in bounded <=250-row PG transactions under shared hashtext('market:external_evidence_items:upsert') advisory lock.",
+      "lock_key_literal": "market:external_evidence_items:upsert",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
+        "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
+      }
+    },
+    {
+      "flow_id": "market:finlab_proxy:141",
+      "file": "ml-controller/routers/finlab.py",
+      "runtime": "controller",
+      "domain": "market",
+      "global_lock_order_rank": 4,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
+      "source_batch": "card-955-item-b-pr985+card-1010",
+      "sample_sql_contains": "INSERT INTO canonical_trading_restrictions (",
+      "rationale": "PR #985 + Card #1010: insert_finlab_trading_restrictions (bounded <=250-row chunks) and cleanup_finlab_trading_restrictions (2 statements) acquire shared per-source market:canonical_trading_restrictions:finlab.trading_attention advisory xact lock.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
+        "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
+      }
     }
   ],
   "card_1010_pack_b": {
     "card": 1010,
     "spec_ref": "output/cloudsql-wiring-20261227/SPEC.md#4-w3",
     "prerequisite_pr985_merged": true,
-    "wired_flows_added_in_card_1010": 31,
+    "wired_flows_added_in_card_1010": 36,
     "wired_flow_ids_added_in_card_1010": [
       "core:finlab_canonical_materializer:006",
+      "core:localMaintenance:052",
       "core:marketScreener:055",
       "core:marketScreener:056",
       "core:recommendation_service:022",
@@ -2799,6 +2845,8 @@
       "learning:strategyLearning:105",
       "learning:strategyLearning:106",
       "learning:strategyLearning:107",
+      "market:finlab_proxy:140",
+      "market:finlab_proxy:141",
       "market:finlab_v4_remote_backfill:128",
       "market:finlab_v4_remote_backfill:139",
       "market:marketRegimeState:054",
@@ -2807,11 +2855,13 @@
       "market:sector_flow_service:027",
       "market:tradingRestrictions:120",
       "market:updateOrchestrator:138",
+      "ops:allocatorEvFeatureArchive:034",
       "ops:observabilityEvents:057",
       "ops:pipelineBatchProgress:078",
       "ops:pipelineL3SealAcceptance:079",
       "ops:pipelineProgress:080",
       "ops:pipelineStageLease:081",
+      "ops:pitResidualFunnelEnrichment:082",
       "ops:postVerifyTaskCheckpoint:083",
       "ops:premarketEventChain:085",
       "ops:premarketReadinessTickets:088",
@@ -3017,8 +3067,8 @@
       }
     },
     "unwired_deferral_counts": {
-      "deferred_post_w3_retention_archive_migration": 20,
-      "deferred_post_w3_ops_auxiliary": 7,
+      "deferred_post_w3_retention_archive_migration": 18,
+      "deferred_post_w3_ops_auxiliary": 6,
       "card_1009_paper_trading_path": 11,
       "learning_dual_write_1230": 25,
       "deferred_post_w3_user_settings_and_shadow": 5,

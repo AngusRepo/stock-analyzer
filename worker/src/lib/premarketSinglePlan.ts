@@ -2,6 +2,7 @@ import type { Bindings } from '../types'
 import { controllerJson } from './controllerClient'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import { paperExecutionNow, privateL4ResearchAllowed } from './paperExecutionScope'
 import { readL4PortfolioPlan,planIdFromWatchPoints } from './l4PortfolioPlan'
 import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
@@ -121,7 +122,7 @@ export async function finalizeSinglePlan(env:Bindings,date:string,input:Premarke
  } else if(review.planId!==plan.plan_id||review.contextHash!==input.context_hash)throw new Error('daily_plan_publication_conflict')
  // A retry after the atomic head commit only acknowledges already-delivered caps.
  for(const r of restrictions)if(review.weights[r.symbol]>r.maxWeight)throw new Error('daily_plan_unpublished_cap')
- if(rows.length)await db.batch(rows.map(r=>db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=? WHERE request_id=? AND status='pending'").bind(plan.plan_id,r.request_id)))
+ if(rows.length)await withDomainTransaction(env,'paper',[paperAccountHeadLock(plan.account_id)],()=>db.batch(rows.map(r=>db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=? WHERE request_id=? AND status='pending'").bind(plan.plan_id,r.request_id))))
  return {...input,ready:true,plan_id:plan.plan_id,review_checksum:review.checksum,pending_run_id:state.meta?.run_id,
    pending_status:state.meta?.status,symbols:state.pendingBuys.map(p=>p.symbol)}
 }

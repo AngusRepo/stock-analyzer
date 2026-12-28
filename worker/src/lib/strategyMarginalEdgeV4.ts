@@ -10,6 +10,7 @@ import {
   type LearningReadPacingOptions,
   type LearningReadPacingStats,
 } from './learningReadPacing'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 
 export const STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION_V6 = 'strategy-marginal-edge-v6'
 export const STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION = 'strategy-marginal-edge-v7'
@@ -1319,16 +1320,18 @@ export async function refreshStrategyMarginalEdgeV4(
     assertLease: options.assertLease,
     sharedState,
   })
+  const rawDb = db
   const pacedDb = createPacedLearningD1(db, writePacer)
   let writesCompleted = false
   try {
-    return await persistStrategyMarginalEdgeV4(pacedDb, asOfDate, source, options)
+    return await persistStrategyMarginalEdgeV4(pacedDb, rawDb, asOfDate, source, options)
   } finally {
     writePacer.finish(writesCompleted ? 'ok' : 'error')
   }
 
   async function persistStrategyMarginalEdgeV4(
     db: D1Database,
+    txTargetDb: D1Database,
     asOfDate: string,
     source: StrategyOutcomeStream,
     options: { allowPromotion?: boolean; assertLease?: () => Promise<void> },
@@ -1759,6 +1762,7 @@ export async function refreshStrategyMarginalEdgeV4(
           run_id=excluded.run_id, previous_run_id=strategy_marginal_edge_head_v4.run_id,
           promoted_at=CURRENT_TIMESTAMP
       `).bind(runId, previousHead?.run_id ?? null))
+      const promotionEventId = `strategy-edge-v7-promotion:${runId}`
       cutoverStatements.push(db.prepare(`
         INSERT INTO observability_events(
           event_id, date, severity, domain, source, status, title, summary,
@@ -1772,7 +1776,7 @@ export async function refreshStrategyMarginalEdgeV4(
            SELECT 1 FROM observability_events WHERE event_id=? AND date=?
          )
       `).bind(
-        `strategy-edge-v7-promotion:${runId}`,
+        promotionEventId,
         asOfDate,
         `replacements=${replacement.accepted.map((row) => row.candidateKey + '->' + row.incumbentKey).join(',')}`,
         JSON.stringify({
@@ -1789,11 +1793,16 @@ export async function refreshStrategyMarginalEdgeV4(
           holm_family_size: replacement.holmFamilySize,
           no_hard_top_k: true,
         }),
-        `strategy-edge-v7-promotion:${runId}`,
+        promotionEventId,
         asOfDate,
       ))
       cutoverStatements.push(db.prepare("UPDATE strategy_marginal_edge_runs_v4 SET status='promoted' WHERE run_id=?").bind(runId))
-      await db.batch(cutoverStatements)
+      await withDomainTransaction(
+        txTargetDb,
+        'ops',
+        [advisoryLock('ops', `ops:observability_event:${promotionEventId}:${asOfDate}`)],
+        () => db.batch(cutoverStatements),
+      )
     } else if (replacementStatements.length) {
       for (let offset = 0; offset < replacementStatements.length; offset += 100) {
         await db.batch(replacementStatements.slice(offset, offset + 100))

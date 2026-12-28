@@ -263,6 +263,18 @@
       "sql_contains": "INSERT INTO canonical_regime_context_daily",
       "lock": "single_row",
       "rationale": "Single-row PK(date, dataset, field, category, source) upsert on market.canonical_regime_context_daily; inspects no other rows."
+    },
+    {
+      "file": "ml-controller/services/pbo_audit_store.py",
+      "sql_contains": "INSERT OR REPLACE INTO pbo_results",
+      "lock": "single_row",
+      "rationale": "Card #1034: persist_pbo_audit executes a single atomic ON CONFLICT (run_date, source) DO UPDATE upsert on research.pbo_results with no prior SELECT or read-modify-write."
+    },
+    {
+      "file": "ml-controller/services/pbo_audit_store.py",
+      "sql_contains": "INSERT INTO research.pbo_results",
+      "lock": "single_row",
+      "rationale": "Card #1034: PG-native DualSql counterpart of persist_pbo_audit; single atomic ON CONFLICT (run_date, source) DO UPDATE upsert on research.pbo_results with no prior SELECT or read-modify-write."
     }
   ]
 }

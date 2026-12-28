@@ -11,6 +11,7 @@ from services.backtest_trade_evidence import (
     build_backtest_trade_evidence,
 )
 from services.d1_domain_client import D1DataDomain, client_for_domain
+from services.pg_d1_adapter import advisory_lock, with_domain_transaction
 from services.pg_native_routing import DualSql, routed_execute, routed_query
 
 REPLAY_BACKTEST_INSERT_PG_SQL = (
@@ -170,34 +171,38 @@ def persist_replay_backtest(
         strategy_lab_record=strategy_lab_record,
         walk_forward=walk_forward,
     )
-    existing = routed_query(
+    with with_domain_transaction(
         "research",
-        lambda q_sql, q_params=None: research_client.query(q_sql, q_params, timeout=60.0),
-        _REPLAY_BACKTEST_LOOKUP_SQL,
-        params[:3],
-        timeout=60.0,
-    )
-    if existing:
-        if str(existing[0].get("raw_results") or "") != str(params[-1]):
-            raise RuntimeError(
-                "immutable_backtest_evidence_conflict:"
-                f"run_date={params[0]}:strategy={params[1]}:timerange={params[2]}"
-            )
-        return {
-            "success": True,
-            "idempotent": True,
-            "existing_row_id": existing[0].get("id"),
-            "rows_written": 0,
-        }
-    result = routed_execute(
-        "research",
-        lambda ex_sql, ex_params=None: research_client.execute(ex_sql, params=ex_params, timeout=60.0),
-        DualSql(
-            statement_id=REPLAY_BACKTEST_INSERT_SQL.statement_id,
-            d1_sql=sql,
-            pg_sql=REPLAY_BACKTEST_INSERT_SQL.pg_sql,
-        ),
-        params,
-        timeout=60.0,
-    )
-    return {**result, "idempotent": False}
+        [advisory_lock("research", f"research:backtest_results:{params[0]}:{params[1]}:{params[2]}")],
+    ):
+        existing = routed_query(
+            "research",
+            lambda q_sql, q_params=None: research_client.query(q_sql, q_params, timeout=60.0),
+            _REPLAY_BACKTEST_LOOKUP_SQL,
+            params[:3],
+            timeout=60.0,
+        )
+        if existing:
+            if str(existing[0].get("raw_results") or "") != str(params[-1]):
+                raise RuntimeError(
+                    "immutable_backtest_evidence_conflict:"
+                    f"run_date={params[0]}:strategy={params[1]}:timerange={params[2]}"
+                )
+            return {
+                "success": True,
+                "idempotent": True,
+                "existing_row_id": existing[0].get("id"),
+                "rows_written": 0,
+            }
+        result = routed_execute(
+            "research",
+            lambda ex_sql, ex_params=None: research_client.execute(ex_sql, params=ex_params, timeout=60.0),
+            DualSql(
+                statement_id=REPLAY_BACKTEST_INSERT_SQL.statement_id,
+                d1_sql=sql,
+                pg_sql=REPLAY_BACKTEST_INSERT_SQL.pg_sql,
+            ),
+            params,
+            timeout=60.0,
+        )
+        return {**result, "idempotent": False}

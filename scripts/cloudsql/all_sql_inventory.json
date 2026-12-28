@@ -73518,7 +73518,7 @@
       "pg_native_status": "migrated_verified",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Card #1034: persist_pbo_audit executes a single atomic ON CONFLICT (run_date, source) DO UPDATE upsert on research.pbo_results with no prior SELECT or read-modify-write."
     },
     {
       "statement_key": "research:read:86c51992d4ce9608",

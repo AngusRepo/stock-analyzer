@@ -13,6 +13,7 @@ import {
 } from './retentionRunLedger'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
 import { markRowImageStatement } from './learningMirrorRecorder'
+import { PgD1Adapter } from './pgD1Adapter'
 
 export const AUDIT_JSON_ARCHIVE_KIND = 'd1_audit_json_archive'
 const AUDIT_JSON_RETENTION_POLICY_ID = 'audit_json_r2_v1'
@@ -802,6 +803,9 @@ async function scrubArchivedRows(
 ): Promise<number> {
   if (!rows.length) return 0
   if (target.mode === 'rewrite_move_seq') {
+    if (db instanceof PgD1Adapter) {
+      throw new Error(`audit_json_rewrite_move_seq_d1_only:${target.id}`)
+    }
     // C-1 (design.md §1.3): advance sqlite_sequence by rows.length first, then move each row
     // to (seq - rows.length + 1 + ord) with CAS scrub in one atomic D1 batch, then verify seq === MAX(id).
     const perStatement = 20

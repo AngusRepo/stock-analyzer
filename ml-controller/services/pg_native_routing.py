@@ -763,6 +763,14 @@ class PsycopgPgTransport:
         self._connect_fn = connect_fn
         self._domain = _assert_valid_domain(domain)
 
+    @staticmethod
+    def _active_domain_tx() -> Any:
+        try:
+            from services.pg_d1_adapter import _ACTIVE_PG_TX
+        except Exception:
+            return None
+        return _ACTIVE_PG_TX.get()
+
     @contextlib.contextmanager
     def _acquire_conn(self) -> Iterator[Any]:
         if self._conn is not None:
@@ -801,6 +809,18 @@ class PsycopgPgTransport:
         statement_id: str = "",
     ) -> list[dict[str, Any]]:
         timeout_ms = max(1, int(timeout * 1000))
+        active_tx = self._active_domain_tx()
+        if active_tx is not None:
+            if active_tx.aborted:
+                raise PgExecutionError("pg_tx_aborted", self._domain, statement_id)
+            try:
+                with self._open_raw_cursor(active_tx.conn) as cur:
+                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    cur.execute(sql, tuple(params) if params else None)
+                    return self._cursor_rows(cur)
+            except Exception as exc:
+                active_tx.aborted = True
+                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
         with self._acquire_conn() as conn:
             try:
                 with self._open_raw_cursor(conn) as cur:
@@ -825,6 +845,20 @@ class PsycopgPgTransport:
         statement_id: str = "",
     ) -> dict[str, Any]:
         timeout_ms = max(1, int(timeout * 1000))
+        active_tx = self._active_domain_tx()
+        if active_tx is not None:
+            if active_tx.aborted:
+                raise PgExecutionError("pg_tx_aborted", self._domain, statement_id)
+            try:
+                with self._open_raw_cursor(active_tx.conn) as cur:
+                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    cur.execute(sql, tuple(params) if params else None)
+                    rows = self._cursor_rows(cur)
+                    changes = max(0, int(cur.rowcount or 0))
+                return {"success": True, "meta": {"changes": changes}, "results": rows}
+            except Exception as exc:
+                active_tx.aborted = True
+                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
         with self._acquire_conn() as conn:
             try:
                 with self._open_raw_cursor(conn) as cur:
@@ -869,6 +903,27 @@ class PsycopgPgTransport:
             }
         timeout_ms = max(1, int(timeout * 1000))
         changes_total = 0
+        active_tx = self._active_domain_tx()
+        if active_tx is not None:
+            if active_tx.aborted:
+                raise PgExecutionError("pg_tx_aborted", self._domain, statement_id)
+            try:
+                with self._open_raw_cursor(active_tx.conn) as cur:
+                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    for sql, params in statements:
+                        cur.execute(sql, tuple(params) if params else None)
+                        if cur.rowcount and cur.rowcount > 0:
+                            changes_total += int(cur.rowcount)
+                return {
+                    "total": len(statements),
+                    "success_count": len(statements),
+                    "error_count": 0,
+                    "changes_total": changes_total,
+                    "atomic": True,
+                }
+            except Exception as exc:
+                active_tx.aborted = True
+                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
         with self._acquire_conn() as conn:
             try:
                 with self._open_raw_cursor(conn) as cur:

@@ -5,17 +5,22 @@ import {
   classifyDelistingAnnouncement,
   DELISTING_FORCED_EXIT_REASON,
   fetchFinLabDelistingAnnouncements,
+  formatDelistingAnnouncedMessage,
   isPastDelistingTerminationDate,
   isTemporaryDelistingBuyBlockCandidate,
+  notifyDelistingConfigMalformedOnce,
   notifyDelistingEventOnce,
   notifyDelistingSourceFailureOnce,
+  resolvePlannedDelistingSellDate,
   shouldTriggerDelistingAutoSell,
 } from './delistingEvents'
 import {
   buildChampionTradingConfig,
   DEFAULT_TRADING_CONFIG,
   DELISTING_AUTO_SELL_CONFIG_DEFAULTS,
+  invalidateConfigCache,
   isDelistingAutoSellEnabled,
+  readDelistingAutoSellConfig,
   resolveDelistingAutoSellConfig,
 } from './tradingConfig'
 import { withPaperExecutionScope } from './paperExecutionScope'
@@ -226,10 +231,12 @@ test('SA #1: delistingAutoSell.enabled is omitted from DEFAULT_TRADING_CONFIG, d
   assert.deepEqual(mergedTrue.delistingAutoSell, { enabled: true })
   assert.equal(isDelistingAutoSellEnabled(mergedTrue), true)
 
-  const degraded = resolveDelistingAutoSellConfig({ enabled: 'false' })
-  assert.equal(degraded.values.enabled, true)
-  assert.equal(degraded.source, 'default')
-  assert.ok(degraded.warnings.some((w) => w.field === 'delistingAutoSell.enabled'))
+  const malformed = resolveDelistingAutoSellConfig({ enabled: 'false' })
+  assert.equal(malformed.values.enabled, false, 'SA #2: malformed toggle must pause auto-sell')
+  assert.equal(malformed.source, 'malformed')
+  assert.equal(malformed.malformed, true)
+  assert.ok(malformed.malformedReason?.includes('boolean'))
+  assert.ok(malformed.warnings.some((w) => w.field === 'delistingAutoSell.enabled'))
 
   const manifest = JSON.parse(readFileSync('../config/kv/manifest.json', 'utf8'))
   const entry = manifest.keys['trading:config'].fields['delistingAutoSell.enabled']
@@ -237,6 +244,106 @@ test('SA #1: delistingAutoSell.enabled is omitted from DEFAULT_TRADING_CONFIG, d
   assert.equal(entry.optional, true)
   assert.equal(entry.default, true)
   assert.equal(entry.optuna, false)
+})
+
+test('SA #2 (r2): malformed toggle pauses auto-sell and alerts (dedup-after-send); missing field or unreadable config defaults to auto-sell', async () => {
+  // 1. Every malformed shape pauses auto-sell and survives buildChampionTradingConfig
+  for (const bad of [{ enabled: 'false' }, { enabled: 'true' }, { enabled: 0 }, { enabled: 1 }, { enabled: null }, 'false', false, null, []]) {
+    const res = resolveDelistingAutoSellConfig(bad)
+    assert.equal(res.values.enabled, false, `malformed ${JSON.stringify(bad)} must disable auto-sell`)
+    assert.equal(res.malformed, true)
+    assert.equal(res.source, 'malformed')
+    assert.ok(res.malformedReason)
+    const merged = buildChampionTradingConfig({ delistingAutoSell: bad } as any)
+    assert.equal(isDelistingAutoSellEnabled(merged), false)
+    assert.equal(resolveDelistingAutoSellConfig(merged.delistingAutoSell).malformed, true)
+  }
+
+  // 2. Absent field / empty object defaults to enabled=true without malformed flag
+  for (const absent of [undefined, {}]) {
+    const res = resolveDelistingAutoSellConfig(absent)
+    assert.equal(res.values.enabled, true)
+    assert.equal(res.malformed, false)
+    assert.equal(res.source, 'default')
+    const merged = buildChampionTradingConfig(absent === undefined ? {} : { delistingAutoSell: absent })
+    assert.equal('delistingAutoSell' in merged, false)
+    assert.equal(isDelistingAutoSellEnabled(merged), true)
+  }
+
+  // 3. Unreadable whole trading:config defaults to auto-sell (buys stop, sells proceed)
+  const throwingKv: any = { get: async () => { throw new Error('KV timeout') } }
+  const missingKv: any = { get: async () => null }
+  invalidateConfigCache()
+  for (const kv of [throwingKv, missingKv]) {
+    const res = await readDelistingAutoSellConfig(kv)
+    assert.equal(res.values.enabled, true)
+    assert.equal(res.malformed, false)
+    assert.equal(res.source, 'default')
+  }
+
+  // 4. Same-day malformed alert uses dedup-after-send
+  const { env, kvStore } = createMemoryEnv()
+  let status = 500
+  const send = () => notifyDelistingConfigMalformedOnce({ ...env }, '2026-11-11', 'delistingAutoSell.enabled must be boolean (got string)')
+  const original = globalThis.fetch
+  globalThis.fetch = (async () => new Response('', { status })) as typeof fetch
+  try {
+    assert.equal((await send()).sent, false)
+    assert.equal(kvStore.size, 0, 'failed delivery must not consume dedup key')
+    status = 200
+    assert.equal((await send()).sent, true)
+    assert.equal(kvStore.size, 1)
+    assert.equal((await send()).deduped, true)
+  } finally {
+    globalThis.fetch = original
+    invalidateConfigCache()
+  }
+})
+
+test('SA #3 (r2): planned sell date skips weekends/holidays and announced message always includes subject and planned sell date', async () => {
+  const holidays = new Map<string, string>([['holiday:2026-11-16', '1']])
+  const kv: any = { get: async (k: string) => holidays.get(k) ?? null }
+
+  // Tue evening -> Wed
+  assert.equal(
+    await resolvePlannedDelistingSellDate(kv, { announcementDate: '2026-11-10', terminationDate: '2026-12-21', currentTradeDate: '2026-11-10' }),
+    '2026-11-11',
+  )
+  // Fri evening with Mon holiday -> Tue
+  assert.equal(
+    await resolvePlannedDelistingSellDate(kv, { announcementDate: '2026-11-13', terminationDate: '2026-12-21', currentTradeDate: '2026-11-13' }),
+    '2026-11-17',
+  )
+  // Premarket on sell day -> today
+  assert.equal(
+    await resolvePlannedDelistingSellDate(kv, {
+      announcementDate: '2026-11-10',
+      terminationDate: '2026-12-21',
+      currentTradeDate: '2026-11-11',
+      nowMs: Date.parse('2026-11-11T08:15:00+08:00'),
+    }),
+    '2026-11-11',
+  )
+  // Already past termination -> null
+  assert.equal(
+    await resolvePlannedDelistingSellDate(kv, { announcementDate: '2026-10-01', terminationDate: '2026-11-10', currentTradeDate: '2026-11-10' }),
+    null,
+  )
+
+  const msgEnabled = formatDelistingAnnouncedMessage({
+    symbol: '2314', name: '台揚', announcementDate: '2026-11-10', terminationDate: '2026-12-21',
+    subject: '公告台揚（公司代號：2314）終止上市日期。', plannedSellDate: '2026-11-11', autoSellEnabled: true,
+  })
+  assert.match(msgEnabled, /預計賣出日 2026-11-11/)
+  assert.match(msgEnabled, /主旨：公告台揚（公司代號：2314）終止上市日期。/)
+  assert.match(msgEnabled, /全數自動賣出/)
+
+  const msgMalformed = formatDelistingAnnouncedMessage({
+    symbol: '2314', name: '台揚', announcementDate: '2026-11-10', terminationDate: '2026-12-21',
+    subject: '公告台揚（公司代號：2314）終止上市日期。', plannedSellDate: '2026-11-11', autoSellEnabled: false, configMalformed: true,
+  })
+  assert.match(msgMalformed, /自動賣開關格式異常/)
+  assert.doesNotMatch(msgMalformed, /全數自動賣出/)
 })
 
 test('SA #2/#3 helpers: termination cutoff stops auto-sell and undecided OTC notices qualify for temporary buy-block', () => {

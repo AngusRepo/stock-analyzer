@@ -53,6 +53,12 @@ DELISTING_AFFIRMATIVE_RE = re.compile(
     r")"
 )
 
+# Only filler words may stand between the two verbs, so "撤銷公開發行並終止上市" stays a real delisting.
+DELISTING_REVOKED_RE = re.compile(
+    r"(?:撤銷|取消|暫緩|停止執行)(?:原|前|其|之|該|所|公告|決定|處分|股票|普通股|有價證券|上市|上櫃|\s)*"
+    r"(?:終止(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)|下市|下櫃)"
+)
+
 NON_DELISTING_ONLY_ACTION_RE = re.compile(
     r"(?:變更交易方[法式]|恢復普通交易|恢復交易|處置事由|列為處置)"
 )
@@ -251,6 +257,19 @@ def classify_delisting_announcement(
             subject=subj,
             classification="excluded_rename_or_ticker_change",
             classification_reason="subject_rename_or_ticker_change",
+            source_dataset=source_dataset,
+        )
+
+    # Rule 2b: The notice withdraws an earlier delisting.
+    if DELISTING_REVOKED_RE.search(subj):
+        return ClassifiedDelistingAnnouncement(
+            symbol=sym,
+            market=mkt,
+            announcement_date=ann_date,
+            termination_date=term_date,
+            subject=subj,
+            classification="ambiguous_notify_only",
+            classification_reason="subject_delisting_revoked",
             source_dataset=source_dataset,
         )
 

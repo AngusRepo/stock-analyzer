@@ -5,14 +5,19 @@ import {
   DELISTING_LOOKBACK_DAYS,
   DELISTING_REFRESH_STATUS_KEY,
   DELISTING_RESTRICTION_SOURCE,
+  DELISTING_REVOKED_REASON,
   DELISTING_SOURCE_FAILURE_BACKOFF_MS,
   DELISTING_SOURCE_URL,
   fetchFinLabDelistingAnnouncements,
+  formatDelistingAnnouncedMessage,
   isTemporaryDelistingBuyBlockCandidate,
   normalizeDelistingMarket,
   normalizeIsoDate,
+  notifyDelistingConfigMalformedOnce,
   notifyDelistingEventOnce,
   notifyDelistingSourceFailureOnce,
+  resolveDelistingNoticeDuplicates,
+  resolvePlannedDelistingSellDate,
   type ActiveDelistingRecord,
   type ClassifiedDelistingAnnouncement,
   type DelistingFetchOptions,
@@ -23,6 +28,7 @@ import { twToday } from './dateUtils'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { listRecentTradingDays } from './l4UnfillableFeedback'
 import {
+  readDelistingAutoSellConfig,
   resolveDispositionPrecursorConfig,
   type ResolvedDispositionPrecursorConfig,
   type TradingConfig,
@@ -1878,7 +1884,8 @@ async function readHeldPositionNames(env: Bindings): Promise<Map<string, string>
 /**
  * Internal helper: load ALL active `finlab.delisting_announcements` rows (both confirmed
  * delistings and SA #3 temporary pending OTC buy-blocks) keyed by `${symbol}:${announcementDate}`.
- * Seeks (source, active) index.
+ * Seeks (source, active) index. A failed read throws: without the current rows a confirmed notice could be
+ * overwritten as undecided, so the whole refresh must fail and retry.
  */
 async function loadActiveDelistingRestrictionStates(
   env: Bindings,
@@ -1886,42 +1893,38 @@ async function loadActiveDelistingRestrictionStates(
   const out = new Map<string, { symbol: string; announcementDate: string; classification: string }>()
   const marketDb = databaseForDataDomain(env, 'market')
   if (!marketDb || typeof (marketDb as { prepare?: unknown }).prepare !== 'function') return out
-  try {
-    const { results } = await marketDb.prepare(`
-      SELECT symbol, start_date, source_date, lineage_json
-        FROM canonical_trading_restrictions
-       WHERE source = ?
-         AND active = 1
-         AND restriction_type = 'delisting'
-    `).bind(DELISTING_RESTRICTION_SOURCE).all<{
-      symbol: string | null
-      start_date: string | null
-      source_date: string | null
-      lineage_json: string | null
-    }>()
-    for (const row of results ?? []) {
-      const symbol = cleanSymbol(row.symbol)
-      if (!symbol) continue
-      let lineage: Record<string, unknown> | null = null
-      if (row.lineage_json) {
-        try {
-          const parsed = JSON.parse(row.lineage_json)
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            lineage = parsed as Record<string, unknown>
-          }
-        } catch {
-          lineage = null
+  const { results } = await marketDb.prepare(`
+    SELECT symbol, start_date, source_date, lineage_json
+      FROM canonical_trading_restrictions
+     WHERE source = ?
+       AND active = 1
+       AND restriction_type = 'delisting'
+  `).bind(DELISTING_RESTRICTION_SOURCE).all<{
+    symbol: string | null
+    start_date: string | null
+    source_date: string | null
+    lineage_json: string | null
+  }>()
+  for (const row of results ?? []) {
+    const symbol = cleanSymbol(row.symbol)
+    if (!symbol) continue
+    let lineage: Record<string, unknown> | null = null
+    if (row.lineage_json) {
+      try {
+        const parsed = JSON.parse(row.lineage_json)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          lineage = parsed as Record<string, unknown>
         }
+      } catch {
+        lineage = null
       }
-      const announcementDate = normalizeIsoDate(lineage?.announcement_date ?? row.start_date ?? row.source_date)
-      if (!announcementDate) continue
-      const classification = typeof lineage?.classification === 'string' && lineage.classification
-        ? lineage.classification
-        : 'confirmed_delisting'
-      out.set(`${symbol}:${announcementDate}`, { symbol, announcementDate, classification })
     }
-  } catch (error) {
-    console.warn('[TradingRestrictions] active delisting state read failed:', error)
+    const announcementDate = normalizeIsoDate(lineage?.announcement_date ?? row.start_date ?? row.source_date)
+    if (!announcementDate) continue
+    const classification = typeof lineage?.classification === 'string' && lineage.classification
+      ? lineage.classification
+      : 'confirmed_delisting'
+    out.set(`${symbol}:${announcementDate}`, { symbol, announcementDate, classification })
   }
   return out
 }
@@ -1959,10 +1962,19 @@ export async function refreshDelistingAnnouncements(
     const excludedRenames: ClassifiedDelistingAnnouncement[] = []
     const ambiguous: ClassifiedDelistingAnnouncement[] = []
 
-    for (const rawRow of response.announcements) {
-      // Re-classify defensively so upstream drift can never bypass exclusion rules.
-      const row = classifyDelistingAnnouncement(rawRow)
-      if (!row.symbol) continue
+    // Re-classify defensively so upstream drift can never bypass exclusion rules.
+    const notices = resolveDelistingNoticeDuplicates(
+      response.announcements.map((rawRow) => classifyDelistingAnnouncement(rawRow)).filter((row) => Boolean(row.symbol)),
+    )
+    // A withdrawal cancels every earlier notice of that symbol; a new notice after it counts again.
+    const revoked = new Map<string, ClassifiedDelistingAnnouncement>()
+    for (const row of notices) {
+      if (row.classificationReason !== DELISTING_REVOKED_REASON || !row.announcementDate) continue
+      if (row.announcementDate > (revoked.get(row.symbol)?.announcementDate ?? '')) revoked.set(row.symbol, row)
+    }
+    for (const row of notices) {
+      const withdrawal = revoked.get(row.symbol)
+      if (withdrawal && withdrawal !== row && (row.announcementDate ?? '') <= withdrawal.announcementDate!) continue
       if (row.classification === 'confirmed_delisting' && row.announcementDate) {
         confirmed.push(row)
       } else if (row.classification === 'excluded_transfer') {
@@ -1984,8 +1996,14 @@ export async function refreshDelistingAnnouncements(
     for (const row of confirmed) {
       rowsToWrite.push({ row, active: 1, temporaryBuyBlock: false })
     }
+    for (const prior of existingActive.values()) {
+      const withdrawal = revoked.get(prior.symbol)
+      if (withdrawal && prior.announcementDate <= withdrawal.announcementDate!) {
+        rowsToWrite.push({ row: { ...withdrawal, announcementDate: prior.announcementDate }, active: 0, temporaryBuyBlock: false })
+      }
+    }
     for (const row of ambiguous) {
-      if (!row.announcementDate) continue
+      if (!row.announcementDate || row.classificationReason === DELISTING_REVOKED_REASON) continue
       const key = `${row.symbol}:${row.announcementDate}`
       const priorState = existingActive.get(key)
       if (row.classificationReason === 'otc_transfer_registry_unavailable' && priorState?.classification === 'confirmed_delisting') {
@@ -2057,12 +2075,27 @@ export async function refreshDelistingAnnouncements(
     }
     await env.KV.put(DELISTING_REFRESH_STATUS_KEY, JSON.stringify(statusPayload), { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS })
 
-    // SPEC §B.2 & §B.5: notify held positions on confirmed announcement OR ambiguous/rename notice.
+    // SA #2 (12/28): Read toggle status once; malformed format pauses auto-sell and alerts same day.
+    const delistingToggle = await readDelistingAutoSellConfig(env.KV)
+    if (delistingToggle.malformed) {
+      await notifyDelistingConfigMalformedOnce(
+        env,
+        tradeDate,
+        delistingToggle.malformedReason ?? 'delistingAutoSell malformed',
+      )
+    }
+
+    // SPEC §B.2 & §B.5 + SA #3: notify held positions on confirmed announcement OR ambiguous/rename notice.
     const heldMap = await readHeldPositionNames(env)
     if (heldMap.size > 0) {
       for (const row of confirmed) {
         if (!heldMap.has(row.symbol)) continue
         const name = heldMap.get(row.symbol)!
+        const plannedSellDate = await resolvePlannedDelistingSellDate(env.KV, {
+          announcementDate: row.announcementDate!,
+          terminationDate: row.terminationDate,
+          currentTradeDate: tradeDate,
+        })
         await notifyDelistingEventOnce(env, {
           symbol: row.symbol,
           name,
@@ -2070,11 +2103,24 @@ export async function refreshDelistingAnnouncements(
           tradeDate: row.announcementDate!,
           ttlSeconds: DELISTING_ANNOUNCED_NOTIFY_TTL_SECONDS,
           level: 'warn',
-          message: `🚨 [持股下市公告] ${name}(${row.symbol}) 已公告下市（公告日 ${row.announcementDate}，終止日 ${row.terminationDate ?? '未知'}），已擋買並將於公告日後首個可交易日開盤全數自動賣出。主旨：${row.subject.slice(0, 140)}`,
+          message: formatDelistingAnnouncedMessage({
+            symbol: row.symbol,
+            name,
+            announcementDate: row.announcementDate!,
+            terminationDate: row.terminationDate,
+            subject: row.subject,
+            plannedSellDate,
+            autoSellEnabled: delistingToggle.values.enabled,
+            configMalformed: delistingToggle.malformed,
+          }),
           meta: {
             announcement_date: row.announcementDate,
             termination_date: row.terminationDate,
+            planned_sell_date: plannedSellDate,
+            subject: row.subject.slice(0, 140),
             classification: row.classification,
+            auto_sell_enabled: delistingToggle.values.enabled,
+            config_malformed: delistingToggle.malformed,
           },
         })
       }
@@ -2083,6 +2129,8 @@ export async function refreshDelistingAnnouncements(
         const name = heldMap.get(row.symbol)!
         const label = row.classification === 'excluded_rename_or_ticker_change'
           ? '更名／換代號（不自動賣出）'
+          : row.classificationReason === DELISTING_REVOKED_REASON
+            ? '公告撤銷下市（已解除擋買、不自動賣出）'
           : isTemporaryDelistingBuyBlockCandidate(row)
             ? '無法確認是否真下市（已暫時擋買、不自動賣出）'
             : '無法確認是否真下市（僅通知、不自動賣出）'
@@ -2181,153 +2229,106 @@ export async function refreshDelistingAnnouncementsIfStale(
 }
 
 /**
- * Load active confirmed delisting records written by `refreshDelistingAnnouncements`.
- * Only that source is classified, so only it may drive an auto-sell. Seeks (source, active):
- * without the source filter this walks every active attention row once per minute.
- * Never throws: a failed read alerts once a day and returns an empty map so other holdings still run.
+ * Confirmed notices written by `refreshDelistingAnnouncements`, one decision per symbol. Only that source is
+ * classified, so only it may drive an auto-sell. The latest notice owns the termination date (a delisting can be
+ * postponed or brought forward); the sale stays due from the earliest notice that is still running.
+ * Seeks (source, active) or the symbol key: without the source filter this walks every active attention row each minute.
  */
+async function readConfirmedDelistings(
+  env: Bindings,
+  tradeDate: string,
+  symbols: readonly string[] | null,
+): Promise<{ active: Map<string, ActiveDelistingRecord>; expired: Map<string, ActiveDelistingRecord> }> {
+  const active = new Map<string, ActiveDelistingRecord>()
+  const expired = new Map<string, ActiveDelistingRecord>()
+  const marketDb = databaseForDataDomain(env, 'market')
+  if (!marketDb || typeof (marketDb as { prepare?: unknown }).prepare !== 'function') return { active, expired }
+  const { results } = await marketDb.prepare(`
+    SELECT symbol, market_segment, start_date, end_date, source, source_date, title, lineage_json
+      FROM canonical_trading_restrictions
+     WHERE source = ?
+       AND active = 1
+       AND restriction_type = 'delisting'
+       AND (start_date IS NULL OR start_date <= ?)
+       ${symbols ? `AND symbol IN (${symbols.map(() => '?').join(',')})` : ''}
+  `).bind(DELISTING_RESTRICTION_SOURCE, tradeDate, ...(symbols ?? [])).all<{
+    symbol: string | null
+    market_segment: string | null
+    start_date: string | null
+    end_date: string | null
+    source: string | null
+    source_date: string | null
+    title: string | null
+    lineage_json: string | null
+  }>()
+  const notices = new Map<string, ActiveDelistingRecord[]>()
+  for (const row of results ?? []) {
+    const symbol = cleanSymbol(row.symbol)
+    if (!symbol) continue
+    let lineage: Record<string, unknown> | null = null
+    if (row.lineage_json) {
+      try {
+        const parsed = JSON.parse(row.lineage_json)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          lineage = parsed as Record<string, unknown>
+        }
+      } catch {
+        lineage = null
+      }
+    }
+    if (lineage?.classification && lineage.classification !== 'confirmed_delisting') continue
+    const announcementDate = normalizeIsoDate(lineage?.announcement_date ?? row.start_date ?? row.source_date)
+    if (!announcementDate) continue
+    notices.set(symbol, [...(notices.get(symbol) ?? []), {
+      symbol,
+      announcementDate,
+      terminationDate: normalizeIsoDate(lineage?.termination_date ?? row.end_date),
+      market: normalizeDelistingMarket(lineage?.market ?? row.market_segment),
+      subject: String(lineage?.subject ?? row.title ?? '').trim(),
+      source: String(row.source ?? DELISTING_RESTRICTION_SOURCE),
+    }])
+  }
+  for (const [symbol, rows] of notices) {
+    rows.sort((a, b) => a.announcementDate.localeCompare(b.announcementDate))
+    const latest = rows[rows.length - 1]
+    if (latest.terminationDate && latest.terminationDate < tradeDate) expired.set(symbol, latest)
+    else {
+      const running = rows.find((row) => !row.terminationDate || row.terminationDate >= tradeDate)!
+      active.set(symbol, { ...latest, announcementDate: running.announcementDate })
+    }
+  }
+  return { active, expired }
+}
+
+/** Never throws: a failed read alerts once a day and returns an empty map so other holdings still run. */
 export async function loadActiveDelistingAnnouncements(
   env: Bindings,
   tradeDate: string,
 ): Promise<Map<string, ActiveDelistingRecord>> {
-  const out = new Map<string, ActiveDelistingRecord>()
-  const marketDb = databaseForDataDomain(env, 'market')
-  if (!marketDb || typeof (marketDb as { prepare?: unknown }).prepare !== 'function') return out
-
-  const recordCandidate = (rec: ActiveDelistingRecord) => {
-    const existing = out.get(rec.symbol)
-    if (!existing || rec.announcementDate < existing.announcementDate) {
-      out.set(rec.symbol, rec)
-    }
-  }
-
   try {
-    const { results } = await marketDb.prepare(`
-      SELECT symbol, market_segment, start_date, end_date, source, source_date, title, lineage_json
-        FROM canonical_trading_restrictions
-       WHERE source = ?
-         AND active = 1
-         AND restriction_type = 'delisting'
-         AND (start_date IS NULL OR start_date <= ?)
-         AND (end_date IS NULL OR end_date >= ?)
-    `).bind(DELISTING_RESTRICTION_SOURCE, tradeDate, tradeDate).all<{
-      symbol: string | null
-      market_segment: string | null
-      start_date: string | null
-      end_date: string | null
-      source: string | null
-      source_date: string | null
-      title: string | null
-      lineage_json: string | null
-    }>()
-    for (const row of results ?? []) {
-      const symbol = cleanSymbol(row.symbol)
-      if (!symbol) continue
-      let lineage: Record<string, unknown> | null = null
-      if (row.lineage_json) {
-        try {
-          const parsed = JSON.parse(row.lineage_json)
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            lineage = parsed as Record<string, unknown>
-          }
-        } catch {
-          lineage = null
-        }
-      }
-      if (lineage?.classification && lineage.classification !== 'confirmed_delisting') continue
-      const announcementDate = normalizeIsoDate(lineage?.announcement_date ?? row.start_date ?? row.source_date)
-      if (!announcementDate) continue
-      const terminationDate = normalizeIsoDate(lineage?.termination_date ?? row.end_date)
-      const subject = String(lineage?.subject ?? row.title ?? '').trim()
-      recordCandidate({
-        symbol,
-        announcementDate,
-        terminationDate,
-        market: normalizeDelistingMarket(lineage?.market ?? row.market_segment),
-        subject,
-        source: String(row.source ?? DELISTING_RESTRICTION_SOURCE),
-      })
-    }
+    return (await readConfirmedDelistings(env, tradeDate, null)).active
   } catch (error) {
     console.error('[TradingRestrictions] canonical delisting read failed:', error)
     await notifyDelistingSourceFailureOnce(env, tradeDate, error instanceof Error ? error.message : String(error), 'restriction_read')
+    return new Map()
   }
-
-  return out
 }
 
 /**
- * SA #2: Load confirmed FinLab delisting rows whose termination date has already passed
- * (`end_date < tradeDate`) for the given currently-held symbols, so the exit path can stop
- * daily sell retries and emit a single manual-intervention alert while keeping the holding intact.
- * Seeks (source, active) index; never throws.
+ * SA #2: confirmed delistings of the held symbols whose termination date has passed, so the exit path can stop
+ * daily sell retries and emit a single manual-intervention alert while keeping the holding intact. Never throws.
  */
 export async function loadExpiredDelistingAnnouncementsForSymbols(
   env: Bindings,
   tradeDate: string,
   symbols: readonly string[],
 ): Promise<Map<string, ActiveDelistingRecord>> {
-  const out = new Map<string, ActiveDelistingRecord>()
   const cleanedSymbols = [...new Set(symbols.map((s) => cleanSymbol(s)).filter(Boolean))]
-  if (cleanedSymbols.length === 0) return out
-  const marketDb = databaseForDataDomain(env, 'market')
-  if (!marketDb || typeof (marketDb as { prepare?: unknown }).prepare !== 'function') return out
-
+  if (cleanedSymbols.length === 0) return new Map()
   try {
-    const placeholders = cleanedSymbols.map(() => '?').join(',')
-    const { results } = await marketDb.prepare(`
-      SELECT symbol, market_segment, start_date, end_date, source, source_date, title, lineage_json
-        FROM canonical_trading_restrictions
-       WHERE source = ?
-         AND active = 1
-         AND restriction_type = 'delisting'
-         AND end_date IS NOT NULL
-         AND end_date < ?
-         AND symbol IN (${placeholders})
-    `).bind(DELISTING_RESTRICTION_SOURCE, tradeDate, ...cleanedSymbols).all<{
-      symbol: string | null
-      market_segment: string | null
-      start_date: string | null
-      end_date: string | null
-      source: string | null
-      source_date: string | null
-      title: string | null
-      lineage_json: string | null
-    }>()
-    for (const row of results ?? []) {
-      const symbol = cleanSymbol(row.symbol)
-      if (!symbol) continue
-      let lineage: Record<string, unknown> | null = null
-      if (row.lineage_json) {
-        try {
-          const parsed = JSON.parse(row.lineage_json)
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            lineage = parsed as Record<string, unknown>
-          }
-        } catch {
-          lineage = null
-        }
-      }
-      if (lineage?.classification && lineage.classification !== 'confirmed_delisting') continue
-      const announcementDate = normalizeIsoDate(lineage?.announcement_date ?? row.start_date ?? row.source_date)
-      const terminationDate = normalizeIsoDate(lineage?.termination_date ?? row.end_date)
-      if (!announcementDate || !terminationDate || !(terminationDate < tradeDate)) continue
-      const subject = String(lineage?.subject ?? row.title ?? '').trim()
-      const existing = out.get(symbol)
-      if (!existing || !existing.terminationDate || terminationDate > existing.terminationDate) {
-        out.set(symbol, {
-          symbol,
-          announcementDate,
-          terminationDate,
-          market: normalizeDelistingMarket(lineage?.market ?? row.market_segment),
-          subject,
-          source: String(row.source ?? DELISTING_RESTRICTION_SOURCE),
-        })
-      }
-    }
+    return (await readConfirmedDelistings(env, tradeDate, cleanedSymbols)).expired
   } catch (error) {
     console.warn('[TradingRestrictions] expired delisting read failed:', error)
+    return new Map()
   }
-
-  return out
 }

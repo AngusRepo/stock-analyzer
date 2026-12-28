@@ -500,9 +500,10 @@ export interface TradingConfig {
   mlTraining?: MlTrainingConfig
   // ── Card #1014 (SA 12/28): Delisting forced auto-sell kill switch ──────────
   // Deliberately omitted from DEFAULT_TRADING_CONFIG and from mergeConfig output unless raw KV
-  // sets a valid boolean enabled, so absent KV leaves the merged config (Paper grant identity)
-  // unchanged. Absent defaults to enabled=true (Wei approved auto-sell). Disabling skips auto-sell
-  // only; buy-blocking and announcement/terminated notifications stay active.
+  // sets delistingAutoSell, so absent KV leaves the merged config (Paper grant identity)
+  // unchanged. Absent defaults to enabled=true (Wei approved auto-sell). Malformed values
+  // (e.g. string "false") pause auto-sell (enabled=false, malformed=true) and alert daily;
+  // buy-blocking and announcement/terminated notifications stay active.
   delistingAutoSell?: DelistingAutoSellConfig
   alphaFramework: AlphaFrameworkConfig
 }
@@ -1198,7 +1199,11 @@ function mergeConfig(partial: Partial<any>): TradingConfig {
     intraday: { ...d.intraday, ...partial.intraday },
     momentum: { ...d.momentum, ...partial.momentum },
     ...(resolvedMlTraining.source === 'trading:config' ? { mlTraining: resolvedMlTraining.values } : {}),
-    ...(resolvedDelistingAutoSell.source === 'trading:config' ? { delistingAutoSell: resolvedDelistingAutoSell.values } : {}),
+    ...(resolvedDelistingAutoSell.source === 'trading:config'
+      ? { delistingAutoSell: resolvedDelistingAutoSell.values }
+      : resolvedDelistingAutoSell.source === 'malformed'
+        ? { delistingAutoSell: partial.delistingAutoSell as DelistingAutoSellConfig }
+        : {}),
     alphaFramework: mergeAlphaFrameworkConfig(partial.alphaFramework ?? partial.alpha_framework),
   }
 }
@@ -2701,7 +2706,9 @@ export interface ResolvedDelistingAutoSellConfig {
 export interface DelistingAutoSellConfigResolution {
   values: ResolvedDelistingAutoSellConfig
   warnings: SwingEntryFieldError[]
-  source: 'trading:config' | 'default'
+  source: 'trading:config' | 'default' | 'malformed'
+  malformed: boolean
+  malformedReason: string | null
 }
 
 export const DELISTING_AUTO_SELL_CONFIG_DEFAULTS: Readonly<ResolvedDelistingAutoSellConfig> = Object.freeze({
@@ -2711,19 +2718,30 @@ export const DELISTING_AUTO_SELL_CONFIG_DEFAULTS: Readonly<ResolvedDelistingAuto
 const DELISTING_AUTO_SELL_CONFIG_KEYS = new Set<string>(['enabled'])
 
 /**
- * Card #1014 (SA 12/28): field-level resolution of trading:config.delistingAutoSell.
+ * Card #1014 (SA 12/28 r1 + r2 #2): field-level resolution of trading:config.delistingAutoSell.
  * - Absent section or absent `enabled` -> defaults to `enabled: true` (Wei approved auto-sell) without polluting merged config.
- * - Invalid section or non-boolean `enabled` -> degrades ONLY this field to `enabled: true` with warning; never fails validateTradingConfig.
+ * - Malformed section (non-plain-object) or non-boolean `enabled` (e.g. string `"false"`) -> pauses auto-sell
+ *   (`enabled: false`, `malformed: true`) with warning and daily operator alert; buy-blocking still applies
+ *   and `validateTradingConfig` never fails so other holdings still run.
  */
 export function resolveDelistingAutoSellConfig(raw: unknown): DelistingAutoSellConfigResolution {
   if (raw === undefined) {
-    return { values: { ...DELISTING_AUTO_SELL_CONFIG_DEFAULTS }, warnings: [], source: 'default' }
-  }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
       values: { ...DELISTING_AUTO_SELL_CONFIG_DEFAULTS },
-      warnings: [{ field: 'delistingAutoSell', reason: 'must be a plain object; degraded to default enabled=true' }],
+      warnings: [],
       source: 'default',
+      malformed: false,
+      malformedReason: null,
+    }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    const reason = 'delistingAutoSell must be a plain object'
+    return {
+      values: { enabled: false },
+      warnings: [{ field: 'delistingAutoSell', reason: `${reason}; auto-sell paused (malformed)` }],
+      source: 'malformed',
+      malformed: true,
+      malformedReason: reason,
     }
   }
   const obj = raw as Record<string, unknown>
@@ -2734,19 +2752,54 @@ export function resolveDelistingAutoSellConfig(raw: unknown): DelistingAutoSellC
     }
   }
   if (obj.enabled === undefined) {
-    return { values: { ...DELISTING_AUTO_SELL_CONFIG_DEFAULTS }, warnings, source: 'default' }
+    return {
+      values: { ...DELISTING_AUTO_SELL_CONFIG_DEFAULTS },
+      warnings,
+      source: 'default',
+      malformed: false,
+      malformedReason: null,
+    }
   }
   if (typeof obj.enabled !== 'boolean') {
-    warnings.push({ field: 'delistingAutoSell.enabled', reason: 'must be boolean; degraded to true' })
-    return { values: { ...DELISTING_AUTO_SELL_CONFIG_DEFAULTS }, warnings, source: 'default' }
+    const gotType = obj.enabled === null ? 'null' : Array.isArray(obj.enabled) ? 'array' : typeof obj.enabled
+    const reason = `delistingAutoSell.enabled must be boolean (got ${gotType})`
+    warnings.push({ field: 'delistingAutoSell.enabled', reason: `${reason}; auto-sell paused (malformed)` })
+    return {
+      values: { enabled: false },
+      warnings,
+      source: 'malformed',
+      malformed: true,
+      malformedReason: reason,
+    }
   }
-  return { values: { enabled: obj.enabled }, warnings, source: 'trading:config' }
+  return {
+    values: { enabled: obj.enabled },
+    warnings,
+    source: 'trading:config',
+    malformed: false,
+    malformedReason: null,
+  }
 }
 
 export function isDelistingAutoSellEnabled(
   config?: Pick<TradingConfig, 'delistingAutoSell'> | null,
 ): boolean {
   return resolveDelistingAutoSellConfig(config?.delistingAutoSell).values.enabled
+}
+
+/**
+ * SA #2 (12/28): Read delistingAutoSell toggle from KV. If the whole trading:config is missing or
+ * unreadable, falls back to default (`enabled: true`, `malformed: false`) matching "buys stop, sells proceed".
+ */
+export async function readDelistingAutoSellConfig(
+  kv: KVNamespace,
+): Promise<DelistingAutoSellConfigResolution> {
+  try {
+    const cfg = await getTradingConfig(kv)
+    return resolveDelistingAutoSellConfig(cfg.delistingAutoSell)
+  } catch {
+    return resolveDelistingAutoSellConfig(undefined)
+  }
 }
 
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {

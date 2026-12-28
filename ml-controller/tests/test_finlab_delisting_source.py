@@ -288,3 +288,16 @@ def test_b7_simulation_reports_a_still_trading_stock_classified_as_delisting():
     transfers = report["otc_to_twse_transfers_verification"]
     assert transfers["false_auto_sell_real_feed"] == 1
     assert report["still_trading_confirmed_symbols"] == ["9999"]
+
+
+@pytest.mark.parametrize("subject, revoked", [
+    ("某公司（公司代號：9999）撤銷原公告終止上市。", True),
+    ("某公司（公司代號：9999）暫緩終止上市。", True),
+    ("某公司（公司代號：9999）撤銷公開發行並終止上市。", False),
+    ("某公司（公司代號：9999）經停止買賣，終止上市有價證券。", False),
+])
+def test_a_withdrawn_delisting_is_not_a_delisting(subject, revoked):
+    res = classify_delisting_announcement(
+        symbol="9999", market="sii", announcement_date="2026-11-10", termination_date="2026-12-01", subject=subject)
+    assert (res.classification_reason == "subject_delisting_revoked") is revoked
+    assert (res.classification == "confirmed_delisting") is not revoked

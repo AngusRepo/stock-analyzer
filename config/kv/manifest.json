@@ -411,7 +411,7 @@
           "optional": true,
           "default_owner": "worker/src/lib/tradingConfig.ts:DELISTING_AUTO_SELL_CONFIG_DEFAULTS",
           "optuna": false,
-          "note": "Card #1014 (SA 12/28): kill switch for delisting forced auto-sell. Absent defaults to true (Wei approved auto-sell). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Setting enabled=false skips delisting forced auto-sell only; buy-blocking (canonical_trading_restrictions) and announcement/terminated notifications remain active. Invalid values degrade to enabled=true with warning without failing validateTradingConfig. Not in any Optuna search space."
+          "note": "Card #1014 (SA 12/28 r1+r2): kill switch for delisting forced auto-sell. Absent field or unreadable trading:config defaults to enabled=true (Wei approved auto-sell; buys stop, sells proceed). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Setting enabled=false skips delisting forced auto-sell only; buy-blocking (canonical_trading_restrictions) and announcement/terminated notifications remain active. Malformed values (e.g. non-boolean enabled such as string 'false', or non-object section) pause auto-sell (enabled=false) and emit a same-day operator alert (dedup-after-send) without failing validateTradingConfig while buy-blocking continues. Not in any Optuna search space."
         },
         "strategyGovernance.minEvaluableDecisions": {
           "owner": "trading:config",

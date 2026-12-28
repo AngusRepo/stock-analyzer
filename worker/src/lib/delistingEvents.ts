@@ -1,6 +1,6 @@
 import type { Bindings } from '../types'
 import { resolveReportDeliveryChannel } from './reportDeliveryChannel'
-import { capturePaperNotification, paperExecutionDate, paperExecutionFetch } from './paperExecutionScope'
+import { capturePaperNotification, paperExecutionDate, paperExecutionFetch, paperExecutionNow } from './paperExecutionScope'
 
 /**
  * Delisting announcement classifier, FinLab controller fetcher, trigger gate,
@@ -101,6 +101,10 @@ const RENAME_OR_TICKER_CHANGE_RE =
 const DELISTING_AFFIRMATIVE_RE =
   /(?:終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處(?:所買賣|\.\.\.)|終止櫃買|終止(?:其|)(?:上市|上櫃|原上市|)有價證券|下市|下櫃|停止(?:櫃檯|在證券商營業處所)買賣[，,](?:並自|自|\.\.\.)|(?:起|日)終(?:止(?:櫃|在|上|市)?)?\.\.\.)/
 
+// Only filler words may stand between the two verbs, so "撤銷公開發行並終止上市" stays a real delisting.
+const DELISTING_REVOKED_RE =
+  /(?:撤銷|取消|暫緩|停止執行)(?:原|前|其|之|該|所|公告|決定|處分|股票|普通股|有價證券|上市|上櫃|\s)*(?:終止(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)|下市|下櫃)/
+
 const NON_DELISTING_ONLY_ACTION_RE =
   /(?:變更交易方[法式]|恢復普通交易|恢復交易|處置事由|列為處置)/
 
@@ -111,6 +115,7 @@ const SUBJECT_SYMBOL_RE =
 const OTC_LISTING_MENTION_RE = /證券交易所|集中交易市場|(?<!終止)上市/
 
 const OTC_TRANSFER_WINDOW_DAYS = 45
+export const DELISTING_REVOKED_REASON = 'subject_delisting_revoked' as const
 /** Rows whose termination is older than this are not fetched or written again (they already expired in D1). */
 export const DELISTING_LOOKBACK_DAYS = 180
 
@@ -270,6 +275,19 @@ export function classifyDelistingAnnouncement(
     }
   }
 
+  if (DELISTING_REVOKED_RE.test(subject)) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'ambiguous_notify_only',
+      classificationReason: DELISTING_REVOKED_REASON,
+      sourceDataset,
+    }
+  }
+
   if (!DELISTING_AFFIRMATIVE_RE.test(subject)) {
     return {
       symbol,
@@ -335,7 +353,31 @@ export function isTemporaryDelistingBuyBlockCandidate(
     && row.classificationReason !== 'invalid_symbol'
     && row.classificationReason !== 'invalid_or_missing_dates'
     && row.classificationReason !== 'omnibus_notice_symbol_clause_not_delisting'
+    && row.classificationReason !== DELISTING_REVOKED_REASON
   )
+}
+
+/**
+ * The source can hold several rows for one notice (same symbol and announcement date) but D1 keeps one, so pick it
+ * here instead of letting the last write win: not-a-delisting > undecided > confirmed > unrelated, then the later date.
+ */
+export function resolveDelistingNoticeDuplicates(
+  rows: readonly ClassifiedDelistingAnnouncement[],
+): ClassifiedDelistingAnnouncement[] {
+  const rank = (row: ClassifiedDelistingAnnouncement): number => {
+    if (row.classification === 'excluded_transfer' || row.classification === 'excluded_rename_or_ticker_change') return 3
+    if (row.classificationReason === DELISTING_REVOKED_REASON) return 3
+    if (isTemporaryDelistingBuyBlockCandidate(row)) return 2
+    return row.classification === 'confirmed_delisting' ? 1 : 0
+  }
+  const picked = new Map<string, ClassifiedDelistingAnnouncement>()
+  for (const row of rows) {
+    const key = `${row.symbol}:${row.announcementDate ?? ''}`
+    const prior = picked.get(key)
+    const order = prior ? rank(row) - rank(prior) : 1
+    if (order > 0 || (order === 0 && (row.terminationDate ?? '') > (prior!.terminationDate ?? ''))) picked.set(key, row)
+  }
+  return [...picked.values()]
 }
 
 /**
@@ -372,6 +414,98 @@ export function shouldTriggerDelistingAutoSell(
 
 export function isDelistingForcedExitReason(reason: unknown): boolean {
   return String(reason ?? '').trim().includes(DELISTING_FORCED_EXIT_REASON)
+}
+
+/**
+ * Next TW trading day strictly after `afterDate` (skips weekends and KV `holiday:YYYY-MM-DD`).
+ * Never throws: if KV read fails, falls back to the next weekday.
+ */
+export async function nextTwTradingDay(
+  kv: Pick<KVNamespace, 'get'> | null | undefined,
+  afterDate: string,
+): Promise<string | null> {
+  const base = normalizeIsoDate(afterDate)
+  if (!base) return null
+  const startMs = Date.parse(`${base}T00:00:00Z`)
+  if (!Number.isFinite(startMs)) return null
+  let firstWeekday: string | null = null
+  for (let i = 1; i <= 30; i++) {
+    const d = new Date(startMs + i * 86_400_000)
+    const dow = d.getUTCDay()
+    if (dow === 0 || dow === 6) continue
+    const candidate = d.toISOString().slice(0, 10)
+    if (!firstWeekday) firstWeekday = candidate
+    const isHoliday = kv ? await kv.get(`holiday:${candidate}`).catch(() => null) : null
+    if (!isHoliday) return candidate
+  }
+  return firstWeekday
+}
+
+/**
+ * SA #3 (12/28): Compute the planned auto-sell trading date for a confirmed delisting notice so
+ * the prior-evening alert gives Wei the exact announcement subject and planned sell date to
+ * disable via kill-switch if needed (e.g. TWSE->OTC transfer).
+ */
+export async function resolvePlannedDelistingSellDate(
+  kv: Pick<KVNamespace, 'get'> | null | undefined,
+  input: {
+    announcementDate: string
+    terminationDate?: string | null
+    currentTradeDate?: string | null
+    nowMs?: number
+  },
+): Promise<string | null> {
+  const ann = normalizeIsoDate(input.announcementDate)
+  if (!ann) return null
+  const term = normalizeIsoDate(input.terminationDate)
+  const cur = normalizeIsoDate(input.currentTradeDate)
+  let planned: string | null
+  if (!cur || cur <= ann) {
+    planned = await nextTwTradingDay(kv, ann)
+  } else {
+    const twNowDate = new Date((input.nowMs ?? paperExecutionNow()) + 8 * 3600_000)
+    const twMinutes = twNowDate.getUTCHours() * 60 + twNowDate.getUTCMinutes()
+    const isAfterClose = twMinutes >= 13 * 60 + 30
+    if (isAfterClose) {
+      planned = await nextTwTradingDay(kv, cur)
+    } else {
+      const curDow = new Date(`${cur}T00:00:00Z`).getUTCDay()
+      const curHoliday = kv ? await kv.get(`holiday:${cur}`).catch(() => null) : null
+      planned = curDow !== 0 && curDow !== 6 && !curHoliday ? cur : await nextTwTradingDay(kv, cur)
+    }
+  }
+  if (planned && term && planned > term) return null
+  return planned
+}
+
+/**
+ * SA #3 + G5 + SA #2: Shared formatter for confirmed delisting announcement alerts.
+ * Always includes the announcement subject and planned sell date, and never promises auto-sell
+ * when the toggle is explicitly disabled or malformed.
+ */
+export function formatDelistingAnnouncedMessage(input: {
+  symbol: string
+  name: string
+  announcementDate: string
+  terminationDate: string | null
+  subject: string
+  plannedSellDate: string | null
+  autoSellEnabled: boolean
+  configMalformed?: boolean
+}): string {
+  const subjectText = input.subject.trim() ? input.subject.trim().slice(0, 140) : '（無主旨）'
+  const plannedText = input.plannedSellDate ?? '無（已逾終止日）'
+  let plan: string
+  if (input.configMalformed) {
+    plan = '已擋買（自動賣開關格式異常，暫不自動賣出，請人工確認並修正設定）'
+  } else if (!input.autoSellEnabled) {
+    plan = '已擋買（自動賣開關已關閉，暫不自動賣出，請人工確認）'
+  } else if (input.plannedSellDate) {
+    plan = `已擋買，預計賣出日 ${input.plannedSellDate} 開盤全數自動賣出（若屬轉板等誤判請於開盤前以開關關閉）`
+  } else {
+    plan = '已擋買（已逾終止日，無法自動賣出，請人工處理）'
+  }
+  return `🚨 [持股下市公告] ${input.name}(${input.symbol}) 已公告下市（公告日 ${input.announcementDate}，終止日 ${input.terminationDate ?? '未知'}，預計賣出日 ${plannedText}），${plan}。主旨：${subjectText}`
 }
 
 /**
@@ -516,26 +650,29 @@ export async function notifyDelistingEventOnce(
 }
 
 /**
- * SPEC §B.6: Alert once per tradeDate when the delisting announcement source fails.
- * Never throws and never halts trading.
+ * SPEC §B.6 & SA #2 (12/28): Alert once per tradeDate (dedup-after-send) when the delisting
+ * announcement source fails, canonical restrictions read fails, or `delistingAutoSell` toggle
+ * format is malformed. Never throws and never halts trading.
  */
 export async function notifyDelistingSourceFailureOnce(
   env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>,
   tradeDate: string,
   errorMessage: string,
-  kind: 'source' | 'restriction_read' = 'source',
+  kind: 'source' | 'restriction_read' | 'config_malformed' = 'source',
 ): Promise<{ sent: boolean; deduped: boolean }> {
   const key = `${DELISTING_SOURCE_ALERT_DEDUP_PREFIX}${kind === 'source' ? '' : `${kind}:`}${tradeDate}`
   const text = kind === 'source'
     ? `⚠️ [下市公告來源異常] ${tradeDate} 抓取 FinLab 下市公告失敗（已保留既有下市名單，不中斷正常交易）：${errorMessage.slice(0, 240)}`
-    : `⚠️ [下市名單讀取異常] ${tradeDate} 讀不到已公告下市的名單，這一輪無法自動賣出下市持股，下一輪再試（其他買賣照常）：${errorMessage.slice(0, 240)}`
+    : kind === 'config_malformed'
+      ? `⚠️ [下市自動賣開關格式異常] ${tradeDate} trading:config.delistingAutoSell 格式錯誤（${errorMessage.slice(0, 240)}），今日已暫停下市自動賣出（擋買照舊），請人工確認並修正設定為布林值。`
+      : `⚠️ [下市名單讀取異常] ${tradeDate} 讀不到已公告下市的名單，這一輪無法自動賣出下市持股，下一輪再試（其他買賣照常）：${errorMessage.slice(0, 240)}`
   try {
     const existing = await env.KV.get(key)
     if (existing != null) return { sent: false, deduped: true }
     if (await deliverDelistingOperatorMessage(env, text) === 'failed') return { sent: false, deduped: false }
     await env.KV.put(
       key,
-      JSON.stringify({ trade_date: tradeDate, error: errorMessage.slice(0, 240), alerted_at: paperExecutionDate().toISOString() }),
+      JSON.stringify({ trade_date: tradeDate, kind, error: errorMessage.slice(0, 240), alerted_at: paperExecutionDate().toISOString() }),
       { expirationTtl: DELISTING_NOTIFY_TTL_SECONDS },
     )
     return { sent: true, deduped: false }
@@ -543,4 +680,13 @@ export async function notifyDelistingSourceFailureOnce(
     console.warn('[Delisting] notifyDelistingSourceFailureOnce failed:', error)
     return { sent: false, deduped: false }
   }
+}
+
+/** SA #2 (12/28): Same-day dedup-after-send alert when `trading:config.delistingAutoSell` is malformed. */
+export async function notifyDelistingConfigMalformedOnce(
+  env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>,
+  tradeDate: string,
+  reason: string,
+): Promise<{ sent: boolean; deduped: boolean }> {
+  return notifyDelistingSourceFailureOnce(env, tradeDate, reason, 'config_malformed')
 }

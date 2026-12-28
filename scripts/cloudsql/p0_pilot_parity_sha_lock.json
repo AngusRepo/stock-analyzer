@@ -58,7 +58,7 @@
     "research.mining.update_run": "6af0fea1e2ff7fea9de7ce7ce8a55c95c113d9999ac113eca9d44d20eb678d7e",
     "research.mining.upsert_candidate": "8f390ca359fe3608c4778ffb46d691bfbf06a87e39c69e495546b35e6903982b",
     "research.mining.upsert_promotion_packet": "89f5cfb217e633a3a16038833b5da2bb3251c27cfb4aee4be42abcd2e7bf90b7",
-    "research.mining.upsert_run": "7cca540e7b5d2b1db4bbad30381c0b1c2bad9e64ca1242663c382bd39538b508",
+    "research.mining.upsert_run": "2944b122d9ca8656d864bd105a0557af5645f0b8ee644cc624041767b75f2419",
     "research.mining.upsert_similarity": "5525c9d4a879bd64e956d784643c210a3daeb23c38b82438287bcf977e13b671",
     "research.observability.latest_validation_packet": "0a9dc8e1bb71bd40a2aaa57854a162bd4bd85e12c3983f4c54cc28d17db7b615",
     "research.pbo.backtest_by_date": "407999b6ac807b092a9022367525c1aadca738b0d58199719e8fe6398d66d9f2",

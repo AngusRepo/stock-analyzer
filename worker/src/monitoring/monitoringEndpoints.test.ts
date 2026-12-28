@@ -567,6 +567,7 @@ test('/v1/capacity: SELECT 1 per binding plus 45 days of history', async () => {
 })
 
 test('/v1/evidence-clocks: shadow A walks dates by index; RFS totals are not served', async () => {
+  await fx.kv.put('db:routing:v1:execution', JSON.stringify({ mode: 'd1_only' }))
   const body = await endpoint('/v1/evidence-clocks', 5_000)
   const clocks = Object.fromEntries(body.rows.map((row: any) => [row.mechanism, row]))
   assert.equal(clocks.shadow_a.status, 'pending_maturity')
@@ -574,6 +575,30 @@ test('/v1/evidence-clocks: shadow A walks dates by index; RFS totals are not ser
   assert.equal(clocks.rfs_allocator.latest_evidence_date, X)
   assert.deepEqual(body.details.rfs_allocator.not_served, ['cohort_totals', 'matured_outcomes'])
   assert.equal(clocks.execution_parity.status, 'not_applicable_no_real_intents')
+})
+
+test('/v1/evidence-clocks: missing db:routing:v1:execution KV displays owner_read_unavailable with routing_config_missing blocker while other clocks stay served', async () => {
+  await fx.kv.delete('db:routing:v1:execution')
+  try {
+    const keys = await accessKeys()
+    const handler = createMonitoringHandler({ now: () => NOW, fetch: keys.fetcher, cache: null })
+    const env = { ...fx.env, ACCESS_TEAM_DOMAIN: TEST_TEAM, ACCESS_AUD: TEST_AUD, MONITORING_READ_TOKEN: TEST_TOKEN }
+    const response = await handler(
+      new Request('https://monitoring.test/v1/evidence-clocks', { headers: await accessHeaders(keys, NOW) }),
+      env as never,
+    )
+    assert.equal(response.status, 200)
+    const body = (await response.json()) as any
+    const clocks = Object.fromEntries(body.rows.map((row: any) => [row.mechanism, row]))
+    assert.equal(clocks.execution_parity.status, 'owner_read_unavailable')
+    assert.equal(clocks.execution_parity.blocker_count, 1)
+    assert.equal(clocks.execution_parity.blockers, 'owner_read_failed:routing_config_missing:execution')
+    assert.equal(clocks.execution_parity.sample_count, 0)
+    assert.equal(clocks.shadow_a.status, 'pending_maturity', 'shadow_a remains served when execution routing KV is missing')
+    assert.equal(clocks.rfs_allocator.latest_evidence_date, X, 'rfs_allocator remains served when execution routing KV is missing')
+  } finally {
+    await fx.kv.put('db:routing:v1:execution', JSON.stringify({ mode: 'd1_only' }))
+  }
 })
 
 test('/v1/trading-day and holiday gating: a typhoon closure is not a trading day and raises no alerts', async () => {

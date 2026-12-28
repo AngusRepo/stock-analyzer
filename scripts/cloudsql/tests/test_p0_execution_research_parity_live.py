@@ -1033,7 +1033,7 @@ class TestResearchDomainParityLive(unittest.TestCase):
         # ── 8. strategy_mining_job_main (18: runs, candidates, backtests, similarity, promotion, supersede) ──
         _run_catalog_case(
             self, self.runner, executed, "research.mining.upsert_run",
-            params=("run-prev", "2026-11-15", "monthly", "pymoo_nsga3", "v1", 137, 20, 10, '{"k":1}', '{"done":true}'),
+            params=("run-prev", "2026-11-15", "monthly", "pymoo_nsga3", "v1", 137, 20, 10, '{"k":1}', '{"done":true}', "running"),
             verify_d1_sql="SELECT run_id, run_date, status, config_json, telemetry_json FROM strategy_mining_runs ORDER BY run_id",
             verify_pg_sql="SELECT run_id, run_date, status, config_json, telemetry_json FROM research.strategy_mining_runs ORDER BY run_id",
             json_columns=("config_json", "telemetry_json"),
@@ -1057,7 +1057,7 @@ class TestResearchDomainParityLive(unittest.TestCase):
         _run_catalog_case(
             self, self.runner, executed, "research.mining.upsert_run",
             case_suffix=".run_curr",
-            params=("run-curr", "2026-12-20", "monthly", "pymoo_nsga3", "v1", 137, 20, 10, '{"k":2}', '{}'),
+            params=("run-curr", "2026-12-20", "monthly", "pymoo_nsga3", "v1", 137, 20, 10, '{"k":2}', '{}', "running"),
             verify_d1_sql="SELECT run_id, run_date, status, config_json, telemetry_json FROM strategy_mining_runs ORDER BY run_id",
             verify_pg_sql="SELECT run_id, run_date, status, config_json, telemetry_json FROM research.strategy_mining_runs ORDER BY run_id",
             json_columns=("config_json", "telemetry_json"),

@@ -199,7 +199,10 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
         for dom in EXTENDED_DOMAINS:
             inv_path = REPO_ROOT / "scripts" / "cloudsql" / f"{dom}_writer_inventory.json"
             inv = json.loads(inv_path.read_text(encoding="utf-8"))
-            exp_cnt = int(inv["table_count"]) - len(excl_by_domain.get(dom, set()))
+            inv_tables = {str(t).lower() for t in (inv.get("written_domain_tables") or [])} | {
+                str(t).lower() for t in (inv.get("unwritten_domain_tables") or [])
+            }
+            exp_cnt = len(inv_tables - excl_by_domain.get(dom, set()))
             cat = self.schemas[dom]
             self.assertEqual(cat.domain, dom)
             self.assertEqual(len(cat.tables), exp_cnt, f"Unexpected table count for {dom}")

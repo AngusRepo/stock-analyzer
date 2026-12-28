@@ -1684,3 +1684,117 @@ test('SA Decision #2 (PR #895 rebase): broker HTTP 502/503/504/530 halts buys (b
     }
   }
 })
+
+test('CR r8 + SA Supplement (PR #895 rebase): odd-lot holding (300 shares) with same-day board_trade_price under proxy_disconnected or stream_heartbeat_stale runs stop-loss/P9 ("賣照常") AND halts new buys (broker_unreachable, buy=0, alert=1)', async () => {
+  const cases = [
+    { label: 'proxy_disconnected', status: 'proxy_disconnected', confirmationMode: null as string | null },
+    { label: 'stream_heartbeat_stale_status', status: 'stream_heartbeat_stale', confirmationMode: null as string | null },
+    { label: 'stream_heartbeat_stale_mode', status: 'stale_depth', confirmationMode: 'stream_heartbeat_stale' },
+  ] as const
+
+  for (const tc of cases) {
+    resetDailyAlertDedupeForTests()
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:50:00Z', // 10:50 TW
+      routingMode: 'd1_only',
+    })
+    fx.enableClock()
+    try {
+      // Replace 1000-share board-lot holding with 300-share odd-lot holding (stop=93, same-day board_trade_price=91.5 triggers stop-loss).
+      fx.f.sqls.paper.exec("UPDATE paper_positions SET shares = 300, original_shares = 300 WHERE symbol = '2330'")
+      const boardTradeIso = new Date(Date.now() - 8_000).toISOString()
+      const baseFetch = globalThis.fetch
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const bodyStr = String(init?.body ?? '')
+        if (url.includes('/orderbook') && (url.includes('2330') || bodyStr.includes('2330'))) {
+          const err: Record<string, unknown> = {
+            status: tc.status,
+            symbol: '2330',
+            lot_type: 'odd_lot',
+            depth_available: false,
+            board_trade_price: 91.5,
+            board_trade_source_time: boardTradeIso,
+            board_trade_age_ms: 8_000,
+            session_epoch: 17,
+          }
+          if (tc.confirmationMode) err.confirmation_mode = tc.confirmationMode
+          return Response.json({
+            detail: {
+              status: 'empty',
+              count: 0,
+              error_count: 1,
+              data: {},
+              errors: { '2330': err },
+              lot_type: 'odd_lot',
+            },
+          }, { status: 503 })
+        }
+        if ((url.includes('/quotes') || url.includes('/snapshots')) && (url.includes('2330') || bodyStr.includes('2330'))) {
+          return Response.json({
+            status: 'empty',
+            count: 0,
+            error_count: 1,
+            data: {},
+            errors: { '2330': { status: tc.status } },
+          })
+        }
+        return baseFetch(input, init)
+      }) as typeof fetch
+
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14',
+        status: 'ready',
+        sourceRecoDate: '2026-09-11',
+        pendingBuys: [
+          {
+            symbol: '2317',
+            name: 'HonHai',
+            signal: 'BUY',
+            confidence: 0.85,
+            ml_entry_price: 50,
+            ml_stop_loss: 46,
+            ml_target1: 55,
+            ml_target2: 60,
+            reason: 'fixture_buy',
+            watch_points: [],
+            debate_verdict: 'APPROVE',
+            risk_pct: 0.015,
+            kelly_pct: null,
+          },
+        ],
+      })
+
+      await assert.rejects(
+        runIntradayCheck(fx.f.env),
+        (err: unknown) =>
+          err instanceof ExitPreconditionUnreadableError
+          && err.code === 'prices_unreadable'
+          && String(err.message).includes('broker_unreachable'),
+        `${tc.label}: odd-lot disconnect with same-day board_trade_price MUST halt buys with broker_unreachable`,
+      )
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 }, `${tc.label}: must buy 0`)
+      const haltAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: broker connection unreachable'))
+      assert.equal(haltAlerts.length, 1, `${tc.label}: must emit 1 halt alert`)
+
+      // Verify "賣照常" + board#816 CR r3 F1: stop-loss & P9/NAV still evaluated with read-only board_trade_price=91.5!
+      const events = fx.f.sqls.paper.prepare(
+        "SELECT status, reason, detail_json FROM paper_execution_events WHERE symbol='2330'",
+      ).all() as Array<{ status: string; reason: string; detail_json: string }>
+      assert.ok(
+        events.some((e) => e.status === 'pending' && e.reason === 'tw_equity_odd_lot_book_required' && String(e.detail_json).includes('停損')),
+        `${tc.label}: stop-loss must still evaluate using read-only board_trade_price before halting buys`,
+      )
+      assert.ok(
+        events.some((e) => e.reason === 'holding_authoritative_market_data_unavailable'),
+        `${tc.label}: must record holding_authoritative_market_data_unavailable`,
+      )
+      const p9Row = fx.f.sqls.paper.prepare(
+        "SELECT trade_date, last_nav FROM paper_intraday_nav_risk_v1 WHERE account_id=1 AND trade_date='2026-09-14'",
+      ).get() as any
+      assert.ok(p9Row, `${tc.label}: P9/NAV must still compute and persist before halting buys`)
+    } finally {
+      fx.cleanup()
+    }
+  }
+})

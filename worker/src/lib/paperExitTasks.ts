@@ -1343,6 +1343,14 @@ export async function pollIntradayStopLoss(
   options?: {
     routingError?: unknown
     onAuditAlert?: (alert: import('./riskAudit').RiskAuditAlertEvent) => void
+    /**
+     * When true (passed by `runIntradayCheck`), if all non-halted holdings have no live quote
+     * due to broker disconnect/outage (including dead-connection read-only odd-lot fallback quotes
+     * where `effectivePriceMap.size > 0`), finish stop-loss / TP / P9 / NAV evaluation FIRST
+     * ("賣照常") and then emit alert + throw `ExitPreconditionUnreadableError('prices_unreadable', 'broker_unreachable')`
+     * so new buys halt ("停買").
+     */
+    haltOnBrokerDisconnect?: boolean
   },
 ): Promise<IntradayStopLossPollResult> {
   let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = flowRouting ?? null
@@ -1567,33 +1575,46 @@ export async function pollIntradayStopLoss(
   const isMonitoringUnreachableStatus = (status: string): boolean =>
     /^monitoring_(?:snapshots|quotes)_(?:fetch_failed|http_(?:502|503|504|530))$/.test(status)
 
-  if (![...quoteMap.values()].some((quote) => quote.connectionAlive !== false) && missingQuotePositions.length > 0) {
-    // R2 + SA Decision (Card #953 CR r6/r8) + board#816 odd-lot disconnect preservation:
-    // Check that NO quote in `quoteMap` has a live connection (`connectionAlive !== false`) BEFORE
-    // `effectivePriceMap.size === 0` so neither a halted holding's last_close NOR a dead-connection
-    // read-only odd-lot board_trade_price (`connectionAlive === false`) masks a broker outage.
-    // Halt buys + alert ONLY when every non-halted missing holding hit broker disconnect
-    // (`batch_fetch_failed` / `proxy_disconnected`) or gateway outage (`http_502` / `http_504` /
-    // `http_530`, or unstructured `http_503` where monitoring endpoints also failed with
-    // 502/503/504/530 or fetch error — keeping single-lot 503 while proxy `/snapshots` & `/quotes`
-    // respond 200, `simtrade_active`, `simtrade_only`, `stale_depth`, zero quote, and missing-symbol
-    // responses on the prior-close buy path).
-    const allBrokerDisconnected = missingQuotePositions.every((pos: any) => {
-      const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
-      const requiredLotType = shares >= 1000 ? 'board_lot' : 'odd_lot'
-      const parsed = (holdingQuoteDiagnostics.get(String(pos.symbol)) ?? []).map(orderbookDiagnosticFields)
-      const book = [...parsed].reverse().find(fields => fields.lot_type === requiredLotType && !fields.status.startsWith('monitoring_'))
-      if (book?.status === 'batch_fetch_failed' || book?.status === 'proxy_disconnected' || isBrokerGatewayStatus(book?.status)) {
-        return true
-      }
-      if (book?.status === 'http_503') {
-        const monitoring = parsed.filter(fields => fields.status.startsWith('monitoring_'))
-        return monitoring.length === 0 || monitoring.every(fields => isMonitoringUnreachableStatus(fields.status))
-      }
-      return false
-    })
+  // R2 + SA Decision (Card #953 CR r6/r8) + SA Supplement (`stream_heartbeat_stale`) + board#816 odd-lot disconnect:
+  // Check that NO quote in `quoteMap` has a live connection (`connectionAlive !== false`) so neither
+  // a halted holding's last_close NOR a dead-connection read-only odd-lot board_trade_price
+  // (`connectionAlive === false`) masks a broker outage.
+  // Halt buys + alert ONLY when every non-halted missing holding hit broker disconnect
+  // (`batch_fetch_failed` / `proxy_disconnected` / `stream_heartbeat_stale` / dead odd-lot connection)
+  // or gateway outage (`http_502` / `http_504` / `http_530`, or unstructured `http_503` where monitoring
+  // endpoints also failed with 502/503/504/530 or fetch error — keeping single-lot 503 while proxy
+  // `/snapshots` & `/quotes` respond 200, `simtrade_active`, `simtrade_only`, `stale_depth` with alive
+  // connection, zero quote, and missing-symbol responses on the prior-close buy path).
+  const hasLiveHoldingQuote = [...quoteMap.values()].some((quote) => quote.connectionAlive !== false)
+  const allBrokerDisconnected = !hasLiveHoldingQuote && missingQuotePositions.length > 0 && missingQuotePositions.every((pos: any) => {
+    const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
+    const requiredLotType = shares >= 1000 ? 'board_lot' : 'odd_lot'
+    const parsed = (holdingQuoteDiagnostics.get(String(pos.symbol)) ?? []).map(orderbookDiagnosticFields)
+    const book = [...parsed].reverse().find(fields => fields.lot_type === requiredLotType && !fields.status.startsWith('monitoring_'))
+    if (
+      book?.status === 'batch_fetch_failed'
+      || book?.status === 'proxy_disconnected'
+      || book?.status === 'stream_heartbeat_stale'
+      || book?.confirmation_mode === 'proxy_disconnected'
+      || book?.confirmation_mode === 'stream_heartbeat_stale'
+      || book?.odd_lot_connection_alive === 'false'
+      || isBrokerGatewayStatus(book?.status)
+    ) {
+      return true
+    }
+    if (book?.status === 'http_503') {
+      const monitoring = parsed.filter(fields => fields.status.startsWith('monitoring_'))
+      return monitoring.length === 0 || monitoring.every(fields => isMonitoringUnreachableStatus(fields.status))
+    }
+    return false
+  })
+
+  // Early-return ONLY when NO position has a usable price at all (do not short-circuit when positions
+  // have dead-connection read-only prices, confirmed halted last closes, or resume-day valuation marks,
+  // so stop-loss / TP / P9 evaluation still runs — board#816 CR r3 F1 & "賣照常").
+  if (effectivePriceMap.size === 0) {
+    await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
     if (allBrokerDisconnected) {
-      await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
       await sendDailyDedupedDiscordAlert(
         env,
         'stop_loss:zero_quotes',
@@ -1601,9 +1622,6 @@ export async function pollIntradayStopLoss(
       )
       throw new ExitPreconditionUnreadableError('prices_unreadable', 'broker_unreachable')
     }
-  }
-  if (effectivePriceMap.size === 0) {
-    await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
   }
 
@@ -2226,6 +2244,16 @@ export async function pollIntradayStopLoss(
     return quote != null && quote.connectionAlive !== false
   }).length
   console.log(`[Intraday] checked ${positions.length} positions with ${quoteMap.size} quotes (live=${liveQuotedCount})`)
+  if (allBrokerDisconnected && options?.haltOnBrokerDisconnect) {
+    // Card #953 CR r8 + SA Supplement + board#816: stop-loss / TP / P9 / NAV finished above using
+    // read-only fallback or halted marks ("賣照常"); now halt new buys + alert ("停買").
+    await sendDailyDedupedDiscordAlert(
+      env,
+      'stop_loss:zero_quotes',
+      '[IntradayStopLoss/F8] HALTED: broker connection unreachable for held positions; retrying next cycle.',
+    )
+    throw new ExitPreconditionUnreadableError('prices_unreadable', 'broker_unreachable')
+  }
   return {
     status: missingQuotePositions.length > 0 ? 'partial' : 'ok',
     positions: positions.length,

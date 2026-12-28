@@ -565,6 +565,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   try {
     holdingPoll = await pollIntradayStopLoss(env, baseCb, executionRouting, {
       routingError: executionRoutingError,
+      haltOnBrokerDisconnect: true,
     })
   } catch (error) {
     // F3 (Card #953 CR r3) + CR r5 Polish #1: Never swallow unreadable holdings/broker-quote preconditions

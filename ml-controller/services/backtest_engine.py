@@ -2235,11 +2235,16 @@ def replay_screener_for_date(
             pnp, cnp, market_return_5d, screener
         )
         if alpha_policy:
+            # The replay is raw-price only (see _load_prices): it holds no adjusted close. The alpha
+            # framework reads adj_close alone, so the replay hands it its own single raw series.
+            # Without it every candidate is graded adj_close_missing (extreme, skip, no momentum).
             alpha_payload_by_symbol[symbol] = {
+                "adj_close_basis": "backtest_raw_close",
                 "prices": [
                     {
                         "date": str(day)[:10],
                         "close": float(close),
+                        "adj_close": float(close),
                         "high": float(high),
                         "low": float(low),
                         "volume": float(volume),

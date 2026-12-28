@@ -1073,6 +1073,9 @@ function MarketOverviewBlock() {
           <h2 className="text-sm font-bold text-slate-100">市場概況與風險</h2>
         </div>
         <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+          {risk?.premarketStatus?.label && (
+            <StatusBadge tone="warn">盤前{risk.premarketStatus.label}</StatusBadge>
+          )}
           {commonScope && <HeaderMeta>{commonScope}</HeaderMeta>}
           <HeaderMeta>資料日 {formatDate(panelDate ?? indices?.updatedAt)}</HeaderMeta>
         </div>

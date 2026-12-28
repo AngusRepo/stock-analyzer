@@ -9,6 +9,8 @@ import { gatherNewsEvidence, parseNewsAssessments, filterNewsEvidence, type News
 import { runPremarketEvidenceStage } from './premarketEvidenceStage'
 import { isReadyUSSignal } from './usLeading'
 import { getPrevTradingDay } from './paperMarketData'
+import { isPastPremarketOptionalSourcesDeadline } from './tradingConfig'
+import { normalizePremarketMissingSources, type PremarketOptionalSource } from './premarketOptionalSources'
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -53,6 +55,8 @@ interface GatheredContext {
   top_concepts?: Array<{ concept: string; mention_count: number; sentiment_avg: number }>
   /** Evidence-source warnings (e.g. the US macro feed failed); kept in the report and the run summary. */
   evidence_warnings?: string[]
+  /** SPEC §G.8: optional premarket macro sources absent past the configured deadline. */
+  missing_sources?: PremarketOptionalSource[]
 }
 
 /** `sessionFloor` (YYYY-MM-DD) also accepts an older night session opened on or after
@@ -133,16 +137,48 @@ async function gatherContext(env: NewsAnalystEnv, today: string): Promise<Gather
   out.cutoff = news.cutoff
   out.evidence = news.evidence
   if (news.warnings.length) out.evidence_warnings = news.warnings
-  if (!isReadyUSSignal(out.us_signal, today)) throw new Error('premarket_wait:us-leading')
+  const rawCfg = await env.KV.get('trading:config', 'json').catch(() => null)
+  const pastDeadline = isPastPremarketOptionalSourcesDeadline(today, paperExecutionNow(), rawCfg).past
+
+  // SPEC §G.3/G.4: validate optional sources strictly; stale/malformed payloads are cleared
+  // (never substituted as valid data).
+  const usReady = isReadyUSSignal(out.us_signal, today)
+  if (!usReady) out.us_signal = undefined
+
   // The producer resolves the floor and records it, so the Paper reader never consults a calendar.
   // getPrevTradingDay is the owner of the premarket signal date; ordinary days skip it.
   if (out.taifex_night && !isReadyNight(out.taifex_night)) {
     out.taifex_session_floor = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, today)
   }
-  if (!isReadyNight(out.taifex_night, paperExecutionNow(), validSessionFloor(out.taifex_session_floor, today))) {
-    throw new Error('premarket_wait:taifex-night')
+  const nightReady = isReadyNight(out.taifex_night, paperExecutionNow(), validSessionFloor(out.taifex_session_floor, today))
+  if (!nightReady) {
+    out.taifex_night = undefined
+    out.taifex_session_floor = undefined
   }
-  if (!out.evidence.length) throw new Error('premarket_wait:news-headlines')
+  const headlinesReady = Boolean(out.evidence.length)
+
+  if (!pastDeadline) {
+    if (!usReady) throw new Error('premarket_wait:us-leading')
+    if (!nightReady) throw new Error('premarket_wait:taifex-night')
+    if (!headlinesReady) throw new Error('premarket_wait:news-headlines')
+    return out
+  }
+
+  // SPEC §G.8: past deadline, LLM news report still runs when headlines are available even if
+  // US leading or TAIFEX night is absent; record missing sources into warnings and metadata.
+  if (!headlinesReady) throw new Error('premarket_wait:news-headlines')
+  const missingMacro: PremarketOptionalSource[] = []
+  const warnings = [...(out.evidence_warnings ?? [])]
+  if (!usReady) {
+    missingMacro.push('us-leading')
+    if (!warnings.includes('us_leading_missing')) warnings.push('us_leading_missing')
+  }
+  if (!nightReady) {
+    missingMacro.push('taifex-night')
+    if (!warnings.includes('taifex_night_missing')) warnings.push('taifex_night_missing')
+  }
+  if (warnings.length) out.evidence_warnings = warnings
+  if (missingMacro.length) out.missing_sources = missingMacro.sort()
   return out
 }
 
@@ -187,6 +223,13 @@ export function buildPrompts(today: string, ctx: GatheredContext): { system: str
       `${c.concept}(${c.mention_count}次, 情緒${c.sentiment_avg >= 0 ? '+' : ''}${c.sentiment_avg.toFixed(2)})`
     )
     parts.push(`今日熱門題材：${bits.join(' / ')}`)
+  }
+
+  if (ctx.missing_sources && ctx.missing_sources.length > 0) {
+    const labels = ctx.missing_sources.map((s) =>
+      s === 'us-leading' ? '美股前夜' : s === 'taifex-night' ? '台指期夜盤' : s
+    )
+    parts.push(`缺少盤前資料（已過期限，請勿猜測或引用）：${labels.join('、')}`)
   }
 
   if (parts.length === 0) {
@@ -352,7 +395,8 @@ export async function runDailyNewsAnalysis(env: NewsAnalystEnv): Promise<NewsAna
         status: 'ready', cutoff: ctx.cutoff, evidence: ctx.evidence,
         macro_evidence: { us_signal: ctx.us_signal, taifex_night: ctx.taifex_night, taifex_session_floor: ctx.taifex_session_floor,
           market_risk: ctx.market_risk, market_breadth: ctx.market_breadth,
-          ...(ctx.evidence_warnings?.length ? { evidence_warnings: ctx.evidence_warnings } : {}) } }
+          ...(ctx.evidence_warnings?.length ? { evidence_warnings: ctx.evidence_warnings } : {}),
+          ...(ctx.missing_sources?.length ? { missing_sources: ctx.missing_sources } : {}) } }
       await assertOwner()
       const payload = JSON.stringify(report)
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(payload))
@@ -391,10 +435,21 @@ export async function readCurrentNewsReport(
 ): Promise<NewsAnalystReport | null> {
   try {
     const report = await kv.get(`market:news_analyst:${today}`, 'json') as NewsAnalystReport | null
-    if (!report || report.date !== today || report.schema_version !== 'news-evidence-v2' || report.status !== 'ready' ||
-      !isReadyUSSignal(report.macro_evidence?.us_signal, today) ||
-      !isReadyNight(report.macro_evidence?.taifex_night as GatheredContext['taifex_night'], paperExecutionNow(),
-        validSessionFloor(report.macro_evidence?.taifex_session_floor, today)) ||
+    if (!report || report.date !== today || report.schema_version !== 'news-evidence-v2' || report.status !== 'ready') return null
+    const missingMacro = normalizePremarketMissingSources(report.macro_evidence?.missing_sources)
+    const usDeclaredMissing = missingMacro.includes('us-leading')
+    const nightDeclaredMissing = missingMacro.includes('taifex-night')
+    const usOk = usDeclaredMissing
+      ? report.macro_evidence?.us_signal == null
+      : isReadyUSSignal(report.macro_evidence?.us_signal, today)
+    const nightOk = nightDeclaredMissing
+      ? report.macro_evidence?.taifex_night == null
+      : isReadyNight(
+          report.macro_evidence?.taifex_night as GatheredContext['taifex_night'],
+          paperExecutionNow(),
+          validSessionFloor(report.macro_evidence?.taifex_session_floor, today),
+        )
+    if (!usOk || !nightOk ||
       !report.evidence?.length || !report.cutoff || Date.parse(report.cutoff) > paperExecutionNow() ||
       new Date(Date.parse(report.cutoff) + 8 * 3600_000).toISOString().slice(0, 10) !== today ||
       filterNewsEvidence(report.evidence, report.cutoff).length !== report.evidence.length || !parseReportJson(JSON.stringify(report), report.evidence)) return null

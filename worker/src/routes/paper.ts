@@ -21,6 +21,10 @@ import { closureMemo, swingExitView } from '../lib/paperSwingExitView'
 import { costHurdle, decayState, entryEhat, entryPlanRefs, ehatFromPlanRow, nextDecayCheck, readDecayChecks, readEntryPlanTargets,
   readHeadPlanTargets, type DecayCheckRecord, type PlanTargetRow } from '../lib/positionEhat'
 import { requirePaperOwner } from '../lib/auth'
+import {
+  formatPremarketMissingSourcesLabel,
+  readPremarketMissingSourcesRecord,
+} from '../lib/premarketOptionalSources'
 import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, resolveSltpForRegime } from '../lib/tradingConfig'
 import { getStockName } from '../lib/paperMarketData'
 import { batchGetAtrByDomain, getLatestPriceByDomain } from '../lib/paperMarketDomainData'
@@ -1296,6 +1300,18 @@ paper.get('/pending-buys', async (c) => {
   // A run that never became today's finalized daily plan by 08:45 is shown as a failed flow, not ready.
   displayMeta = await premarketPublicationDisplayMeta(c.env, snapshot.date, displayMeta)
   const state = buildPendingBuyStateSummary(snapshot.pendingBuys, displayMeta)
+  // SPEC §G.7: surface missing optional premarket sources on today's pending-buy display meta (never show degraded as normal).
+  if (snapshot.date === twToday) {
+    const missingPremarket = await readPremarketMissingSourcesRecord(c.env.KV, twToday)
+    const missingLabel = missingPremarket ? formatPremarketMissingSourcesLabel(missingPremarket.missing_sources) : null
+    if (missingPremarket && missingLabel) {
+      displayMeta = {
+        ...(displayMeta ?? {}),
+        premarket_missing_sources: missingPremarket.missing_sources,
+        premarket_missing_label: missingLabel,
+      }
+    }
+  }
   const sourceRecoDate = await resolvePendingBuySourceRecoDate(
     c.env,
     snapshot.date,

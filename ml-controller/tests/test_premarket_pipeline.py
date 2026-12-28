@@ -610,13 +610,21 @@ def test_long_closure_session_floor_lifts_only_the_night_age_limit(monkeypatch):
         r=m.seal_l3(state,client=s);j=Jobs();m.dispatch(r,c,jobs_client=j,client=s)
         uri=j.calls[0]['env_overrides']['PIPELINE_PREMARKET_INPUT_GCS_URI'];seen=[]
         async def l4(value):
-            seen.append(value['premarket_information']['source_age_seconds']['taifex-night']);return {}
+            seen.append(value['premarket_information']);return {}
         asyncio.run(m.resume(uri,nodes=[l4],merge=lambda st,up:st.update(up),client=s))
         return seen[0]
-    assert run('2026-10-22')>96*3600
+    ok=run('2026-10-22')
+    assert ok['source_age_seconds']['taifex-night']>96*3600
+    assert 'degraded_sources' not in ok
+    # Card #1018 SPEC §G: without a valid session floor, a >96h night session is rejected as stale
+    # (never substituted into source_age_seconds/changes) and degrades to missing rather than halting the plan.
     for floor,opened in [(None,'20261022'),('2026-10-12','20261022'),('2026-10-27','20261022'),
                          ('2026-10-23','20261022'),('20261022','20261022')]:
-        with pytest.raises(ValueError,match='premarket_source_stale:taifex-night'):run(floor,opened)
+        degraded=run(floor,opened)
+        assert 'taifex-night' not in degraded['source_age_seconds']
+        assert all(ch['source_key']!='taifex-night' for ch in degraded['changes'])
+        assert 'taifex-night' in degraded['missing']
+        assert degraded['degraded_sources']=={'taifex-night':'stale'}
     for opened in ('2026/10/22','2026-10-22X'):
         assert m.taifex_night_max_age({'macro_evidence':{'taifex_session_floor':'2026-10-22',
             'taifex_night':{**night,'date':opened}}},'2026-10-27')==96*3600
@@ -867,3 +875,75 @@ def test_resume_reads_each_calendar_key_once(monkeypatch):
     asyncio.run(m.resume(j.calls[0]['env_overrides']['PIPELINE_PREMARKET_INPUT_GCS_URI'],
         nodes=[a,b],merge=lambda st,up:st.update(up),client=s))
     assert sorted(reads)==['holiday:2026-11-27','holiday:2026-11-30']
+
+
+@pytest.mark.parametrize('drop_mode,expected_degraded', [
+    ('us', {'us-leading': 'missing'}),
+    ('news', {'news': 'missing'}),
+    ('night', {'taifex-night': 'missing'}),
+    ('all', {'news': 'missing', 'taifex-night': 'missing', 'us-leading': 'missing'}),
+    ('malformed_night', {'taifex-night': 'malformed'}),
+])
+def test_resume_succeeds_with_missing_or_malformed_optional_sources(f, drop_mode, expected_degraded):
+    """SPEC §G.3/G.4/G.9: Controller resume proceeds when 1 or all 3 optional sources are missing or malformed."""
+    s, state, c = f
+    ctx = {k: v for k, v in c.items() if k != 'checksum'}
+    if drop_mode == 'us':
+        ctx['us'] = None
+        ctx['missing_sources'] = ['us-leading']
+    elif drop_mode == 'news':
+        ctx['taifex_night'] = ctx['news']['macro_evidence']['taifex_night']
+        ctx['news'] = None
+        ctx['missing_sources'] = ['news-headlines']
+    elif drop_mode == 'night':
+        ctx['news'] = {**ctx['news'], 'macro_evidence': {}}
+        ctx['missing_sources'] = ['taifex-night']
+    elif drop_mode == 'all':
+        ctx['us'] = None
+        ctx['news'] = None
+        ctx['missing_sources'] = ['news-headlines', 'taifex-night', 'us-leading']
+    elif drop_mode == 'malformed_night':
+        ctx['news'] = {**ctx['news'], 'macro_evidence': {'taifex_night': {'date': 'bad-date', 'time': 'bad'}}}
+        ctx['missing_sources'] = ['taifex-night']
+    ctx['checksum'] = m.worker_digest(ctx)
+    r = m.seal_l3(state, client=s)
+    j = Jobs()
+    m.dispatch(r, ctx, jobs_client=j, client=s)
+    uri = j.calls[0]['env_overrides']['PIPELINE_PREMARKET_INPUT_GCS_URI']
+    captured = []
+    async def l4(value):
+        captured.append(value['premarket_information'])
+        return {'final_recommendations': [{'symbol': '2330'}]}
+    res = asyncio.run(m.resume(uri, nodes=[l4], merge=lambda st, up: st.update(up), client=s))
+    assert res['final_recommendations'] == [{'symbol': '2330'}]
+    info = captured[0]
+    assert info['degraded_sources'] == expected_degraded
+    assert sorted(info['missing']) == sorted(expected_degraded.keys())
+    assert info['scores_modified'] is False
+    # Retry with same context_hash yields identical result without re-running L4 (SPEC §G.6).
+    res_retry = asyncio.run(m.resume(uri, nodes=[l4], merge=lambda st, up: st.update(up), client=s))
+    assert len(captured) == 1
+    assert res_retry['final_recommendations'] == res['final_recommendations']
+    # Late arrival after plan emitted cannot dispatch a second plan (SPEC §G.6).
+    ctx_late = {**c}
+    with pytest.raises(ValueError, match='immutable'):
+        m.dispatch(r, ctx_late, jobs_client=j, client=s)
+
+
+def test_resume_all_optional_sources_present_matches_baseline_without_degraded_key(f):
+    """SPEC §G.9: when all 3 optional sources are present, premarket_information omits degraded_sources."""
+    s, state, c = f
+    r = m.seal_l3(state, client=s)
+    j = Jobs()
+    m.dispatch(r, c, jobs_client=j, client=s)
+    uri = j.calls[0]['env_overrides']['PIPELINE_PREMARKET_INPUT_GCS_URI']
+    captured = []
+    async def l4(value):
+        captured.append(value['premarket_information'])
+        return {'ok': True}
+    asyncio.run(m.resume(uri, nodes=[l4], merge=lambda st, up: st.update(up), client=s))
+    info = captured[0]
+    assert 'degraded_sources' not in info
+    assert info['missing'] == []
+    assert sorted(info['source_age_seconds'].keys()) == ['news', 'taifex-night', 'us-leading']
+

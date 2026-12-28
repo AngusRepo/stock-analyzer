@@ -139,6 +139,14 @@ export interface TradingConfig {
   l4R2Learning?: import('./l4R2LearningConfig').L4R2LearningConfig
   /** Regime-conditional knobs (regimePolicyConfig.ts). Optional: absent = program defaults (pre-move values). */
   regimePolicy?: RegimePolicyConfig
+  /**
+   * Card #1018 SPEC §G.2: Premarket optional-source (US/news/night) deadline config.
+   * Deliberately omitted from DEFAULT_TRADING_CONFIG so absent KV leaves Paper grant identity unchanged;
+   * resolves to PREMARKET_CONFIG_DEFAULTS ('08:00' TW) via resolvePremarketConfig().
+   */
+  premarket?: {
+    optionalSourcesDeadlineTw?: string
+  }
   l4Distribution?: { policy_schema?: typeof import('./l4PolicySchema').L4_POLICY_V2; scope: 'paper' | 'private_research'; artifact: Record<string, unknown>; constraints: Record<string, unknown>; opb?: Record<string, unknown>; operating_mode?: import('./paperStrategyMode').SingleBMode; strategy_role?: 'B';sealedExecution?:Record<string,unknown>;sealedExecutionCalibration?:Record<string,unknown> }
 
   fees: {
@@ -2675,11 +2683,89 @@ export function resolveDispositionPrecursorConfig(
   return { values, warnings }
 }
 
+export const PREMARKET_CONFIG_DEFAULTS = Object.freeze({
+  optionalSourcesDeadlineTw: '08:00',
+})
+export const PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS = Object.freeze({
+  minTw: '06:45',
+  maxTw: '08:30',
+  minMinutes: 6 * 60 + 45,
+  maxMinutes: 8 * 60 + 30,
+})
+
+export function parsePremarketOptionalSourcesDeadlineTw(raw: unknown): {
+  valid: boolean
+  deadlineTw: string
+  minutes: number
+} {
+  if (typeof raw !== 'string') {
+    return { valid: false, deadlineTw: PREMARKET_CONFIG_DEFAULTS.optionalSourcesDeadlineTw, minutes: 8 * 60 }
+  }
+  const trimmed = raw.trim()
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(trimmed)
+  if (!match) {
+    return { valid: false, deadlineTw: PREMARKET_CONFIG_DEFAULTS.optionalSourcesDeadlineTw, minutes: 8 * 60 }
+  }
+  const minutes = Number(match[1]) * 60 + Number(match[2])
+  if (
+    minutes < PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS.minMinutes
+    || minutes > PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS.maxMinutes
+  ) {
+    return { valid: false, deadlineTw: PREMARKET_CONFIG_DEFAULTS.optionalSourcesDeadlineTw, minutes: 8 * 60 }
+  }
+  return { valid: true, deadlineTw: trimmed, minutes }
+}
+
+export function resolvePremarketConfig(
+  cfg?: Pick<TradingConfig, 'premarket'> | null,
+): { optionalSourcesDeadlineTw: string; deadlineMinutes: number; fromKv: boolean } {
+  const raw = cfg?.premarket?.optionalSourcesDeadlineTw
+  if (raw === undefined || raw === null) {
+    return {
+      optionalSourcesDeadlineTw: PREMARKET_CONFIG_DEFAULTS.optionalSourcesDeadlineTw,
+      deadlineMinutes: 8 * 60,
+      fromKv: false,
+    }
+  }
+  const parsed = parsePremarketOptionalSourcesDeadlineTw(raw)
+  return {
+    optionalSourcesDeadlineTw: parsed.deadlineTw,
+    deadlineMinutes: parsed.minutes,
+    fromKv: parsed.valid,
+  }
+}
+
+export function isPastPremarketOptionalSourcesDeadline(
+  tradeDate: string,
+  nowMs: number,
+  cfg?: Pick<TradingConfig, 'premarket'> | null,
+): { past: boolean; deadlineTw: string; deadlineMs: number } {
+  const { optionalSourcesDeadlineTw } = resolvePremarketConfig(cfg)
+  const deadlineMs = Date.parse(`${tradeDate}T${optionalSourcesDeadlineTw}:00+08:00`)
+  return {
+    past: Number.isFinite(deadlineMs) && nowMs >= deadlineMs,
+    deadlineTw: optionalSourcesDeadlineTw,
+    deadlineMs,
+  }
+}
+
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {
   // Optional v2 controls are deliberately unset until their calibration is reviewed.
   const errors: string[] = []
   errors.push(...validateR2Learning(config.l4R2Learning))
   errors.push(...validateRegimePolicy(config.regimePolicy))
+  if (config.premarket !== undefined) {
+    if (!config.premarket || typeof config.premarket !== 'object' || Array.isArray(config.premarket)) {
+      errors.push('premarket must be an object')
+    } else if (
+      config.premarket.optionalSourcesDeadlineTw !== undefined
+      && !parsePremarketOptionalSourcesDeadlineTw(config.premarket.optionalSourcesDeadlineTw).valid
+    ) {
+      errors.push(
+        `premarket.optionalSourcesDeadlineTw must be HH:MM within [${PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS.minTw}, ${PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS.maxTw}]`,
+      )
+    }
+  }
   const isFiniteNumber = (value: unknown): value is number =>
     typeof value === 'number' && Number.isFinite(value)
   if (config.fees.commissionDiscountFactor != null && !commissionDiscountFactorValid(config.fees.commissionDiscountFactor))

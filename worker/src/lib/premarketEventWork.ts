@@ -12,11 +12,11 @@ import { readPremarketNoEntryDay } from './l1NoNewEntriesDay'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
 import { flushL4Replans } from './l4Replan'
 import { readL4PortfolioPlan, planIdFromWatchPoints } from './l4PortfolioPlan'
-import { getTradingConfig } from './tradingConfig'
+import { getTradingConfig, isPastPremarketOptionalSourcesDeadline } from './tradingConfig'
 import type { PremarketWork } from './premarketEventChain'
 import { prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks } from './paperIntradayData'
 import { paperDomainDatabase } from './paperDomainDatabase'
-import { paperAccountId } from './paperExecutionScope'
+import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
 
 async function contextIdentity(env: Bindings, date: string): Promise<string> {
   const report = await readCurrentNewsReport(env.KV,date)
@@ -63,9 +63,24 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
     }
     await guard()
     if (stage === 'context') {
-      const us = await deps.fetchAndStoreUSLeading(env)
-      if (!isReadyUSSignal(us,date)) throw new Error('premarket_wait:us-leading')
-      await deps.runDailyNewsAnalysis(env)
+      const rawCfg = await env.KV?.get?.('trading:config', 'json').catch(() => null)
+      const pastDeadline = isPastPremarketOptionalSourcesDeadline(date, paperExecutionNow(), rawCfg).past
+      if (pastDeadline && dailyPlanOwner(env)) {
+        // SPEC §G: past configured deadline (default 08:00 TW), refresh optional sources best-effort
+        // and let singlePlanContext degrade missing/stale sources into missing_sources + alert.
+        await deps.fetchAndStoreUSLeading(env).catch((error) => {
+          console.warn('[premarket] optional us-leading unavailable past deadline:', String(error).slice(0, 200))
+          return null
+        })
+        await deps.runDailyNewsAnalysis(env).catch((error) => {
+          console.warn('[premarket] optional news-analyst unavailable past deadline:', String(error).slice(0, 200))
+          return null
+        })
+      } else {
+        const us = await deps.fetchAndStoreUSLeading(env)
+        if (!isReadyUSSignal(us,date)) throw new Error('premarket_wait:us-leading')
+        await deps.runDailyNewsAnalysis(env)
+      }
       const signalDate = await deps.getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV,date)
       if(dailyPlanOwner(env)) {
         // board#519 A: a no-entry signal day has no L3 seal to wait for. An unreadable record falls back to the seal wait.

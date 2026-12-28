@@ -6,8 +6,15 @@ import { paperExecutionNow, privateL4ResearchAllowed } from './paperExecutionSco
 import { readL4PortfolioPlan,planIdFromWatchPoints } from './l4PortfolioPlan'
 import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
 import { sealDailyReview,persistDailyReview,type RiskRestriction } from './paperDailyPlan'
-import { readCurrentNewsReport } from './newsAnalyst'
+import { isReadyNight, readCurrentNewsReport, validSessionFloor } from './newsAnalyst'
 import { isReadyUSSignal } from './usLeading'
+import { getPrevTradingDay } from './paperMarketData'
+import { isPastPremarketOptionalSourcesDeadline } from './tradingConfig'
+import {
+  normalizePremarketMissingSources,
+  recordPremarketMissingSourcesAndAlert,
+  type PremarketOptionalSource,
+} from './premarketOptionalSources'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import type { PremarketPayload } from './premarketEventChain'
 import { verifyStoredPublication,type ServingPublication } from './premarketPublicationReceipt'
@@ -48,16 +55,100 @@ async function checksum(value:any) {
    .map(x=>x.toString(16).padStart(2,'0')).join('')
 }
 export async function singlePlanContext(env:Bindings,date:string,signalDate:string) {
+ // SPEC §G.6: once today's context has already been emitted (and sealed into premarket_v3:context),
+ // late-arriving optional sources must never regenerate a second plan or change context_hash.
+ const existingContext=await databaseForDataDomain(env,'ops').prepare(
+   "SELECT cursor_key FROM pipeline_stage_runs WHERE business_date=? AND canonical_run_id=? AND stage='premarket_v3:context' AND status='success'")
+   .bind(date,`${date}:premarket-v3`).first<{cursor_key:string|null}>().catch(()=>null)
+ if(existingContext?.cursor_key) {
+   try {
+     const parsed=JSON.parse(existingContext.cursor_key) as {output?:Record<string,any>}
+     const out=parsed?.output
+     if(out && typeof out.context_hash==='string' && out.morning_context?.trade_date===date) {
+       return out as any
+     }
+   } catch { /* fall through if cursor_key is not a valid emitted context */ }
+ }
+ // SPEC §G.5: L3 source, L3 seal, and controller reachability remain strictly required (never relaxed).
  const stage=await databaseForDataDomain(env,'ops').prepare("SELECT canonical_run_id FROM pipeline_stage_runs WHERE business_date=? AND stage='pipeline_execution'")
    .bind(signalDate).first<{canonical_run_id:string}>()
  if(!stage)throw new Error('premarket_wait:l3_source')
  const seal=await controllerOrWait<{status:string;receipt:any}>(env,'/pipeline/v2/premarket-state?'+new URLSearchParams({date:signalDate,run_id:stage.canonical_run_id}))
  if(seal.status!=='sealed')throw new Error('premarket_wait:l3_seal')
- const [us,news]=await Promise.all([env.KV.get('us:leading:'+date,'json'),readCurrentNewsReport(env.KV,date)])
- if(!isReadyUSSignal(us,date)||!news?.evidence_receipt)throw new Error('premarket_wait:context')
- const body={trade_date:date,cutoff:new Date(paperExecutionNow()).toISOString(),us,news}
+ const rawCfg=await env.KV.get('trading:config','json').catch(()=>null)
+ const deadlineState=isPastPremarketOptionalSourcesDeadline(date,paperExecutionNow(),rawCfg)
+ const [rawUs,rawNews]=await Promise.all([
+   env.KV.get('us:leading:'+date,'json').catch(()=>null),
+   readCurrentNewsReport(env.KV,date),
+ ])
+ // SPEC §G.3/G.4: stale or malformed optional sources are strictly treated as absent (never substitute old data).
+ const us=isReadyUSSignal(rawUs,date)?rawUs:null
+ const news=rawNews?.evidence_receipt?rawNews:null
+ let standaloneTaifexNight:{lastPrice:number;changePct:number;changePoints:number;date:string;time:string}|null=null
+ let standaloneTaifexSessionFloor:string|undefined
+ let nightReady=false
+ if(news) {
+   const newsNight=(news.macro_evidence as any)?.taifex_night
+   const newsFloor=validSessionFloor((news.macro_evidence as any)?.taifex_session_floor,date)
+   nightReady=isReadyNight(newsNight,paperExecutionNow(),newsFloor)
+ } else if(deadlineState.past && !privateL4ResearchAllowed(env.KV)) {
+   // News report is unavailable past deadline; probe TAIFEX night directly so missing_sources
+   // accurately records only the feeds that are actually absent.
+   try {
+     const { fetchTaifexNightClose }=await import('./twseApi')
+     const tf=await fetchTaifexNightClose(env.ML_CONTROLLER_URL,env.ML_CONTROLLER_SECRET)
+     if(tf) {
+       const candidate={date:tf.date,time:tf.time,lastPrice:tf.lastPrice,changePct:tf.changePct,changePoints:tf.changePoints}
+       let floor:string|null=null
+       if(!isReadyNight(candidate,paperExecutionNow())) {
+         const prevDay=await getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV,date).catch(()=>null)
+         floor=validSessionFloor(prevDay,date)
+       }
+       if(isReadyNight(candidate,paperExecutionNow(),floor)) {
+         standaloneTaifexNight=candidate
+         if(floor)standaloneTaifexSessionFloor=floor
+         nightReady=true
+       }
+     }
+   } catch { /* unavailable past deadline -> treated as missing */ }
+ }
+ const missingSources:PremarketOptionalSource[]=[]
+ if(!us)missingSources.push('us-leading')
+ if(!nightReady)missingSources.push('taifex-night')
+ if(!news)missingSources.push('news-headlines')
+ missingSources.sort()
+ if(missingSources.length>0 && !deadlineState.past)throw new Error('premarket_wait:context')
+ const cutoff=new Date(paperExecutionNow()).toISOString()
+ if(missingSources.length===0) {
+   // SPEC §G.9: when all 3 optional sources are present, output and context_hash are identical to main.
+   const body={trade_date:date,cutoff,us,news}
+   const hash=await checksum(body)
+   return {signal_date:signalDate,l3_receipt:seal.receipt,morning_context:{...body,checksum:hash},context_hash:hash}
+ }
+ const body={
+   trade_date:date,
+   cutoff,
+   us,
+   news,
+   missing_sources:missingSources,
+   ...(standaloneTaifexNight?{taifex_night:standaloneTaifexNight}:{}),
+   ...(standaloneTaifexSessionFloor?{taifex_session_floor:standaloneTaifexSessionFloor}:{}),
+ }
  const hash=await checksum(body)
- return {signal_date:signalDate,l3_receipt:seal.receipt,morning_context:{...body,checksum:hash},context_hash:hash}
+ await recordPremarketMissingSourcesAndAlert(env,{
+   date,
+   missing_sources:missingSources,
+   deadline_tw:deadlineState.deadlineTw,
+   cutoff,
+   context_hash:hash,
+ })
+ return {
+   signal_date:signalDate,
+   l3_receipt:seal.receipt,
+   morning_context:{...body,checksum:hash},
+   context_hash:hash,
+   missing_sources:missingSources,
+ }
 }
 export async function dispatchSinglePlan(env:Bindings,input:PremarketPayload) {
  const receipt=input.l3_receipt as {run_id:string;run_date:string;checksum:string}
@@ -186,6 +277,13 @@ export async function finalizeSinglePlan(
  // A retry after the atomic head commit only acknowledges already-delivered caps.
  for(const r of restrictions)if(review.weights[r.symbol]>r.maxWeight)throw new Error('daily_plan_unpublished_cap')
  if(rows.length)await db.batch(rows.map(r=>db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=? WHERE request_id=? AND status='pending'").bind(plan.plan_id,r.request_id)))
- return {...input,ready:true,plan_id:plan.plan_id,review_checksum:review.checksum,pending_run_id:state.meta?.run_id,
-   pending_status:state.meta?.status,symbols:state.pendingBuys.map(p=>p.symbol)}
+ const missingSources=normalizePremarketMissingSources(
+   input.missing_sources ?? (input.morning_context as {missing_sources?:unknown}|undefined)?.missing_sources,
+ )
+ return {
+   ...input,
+   ...(missingSources.length?{missing_sources:missingSources}:{}),
+   ready:true,plan_id:plan.plan_id,review_checksum:review.checksum,pending_run_id:state.meta?.run_id,
+   pending_status:state.meta?.status,symbols:state.pendingBuys.map(p=>p.symbol),
+ }
 }

@@ -27,7 +27,9 @@ def test_classifier_confirms_true_twse_and_tpex_delistings():
         ("1589", "sii", "2026-10-08", "2026-11-18",
          "永冠能源科技集團有限公司（代號：1589）上市有價證券終止上市暨停止公開發行日期。"),
         ("8183", "otc", "2026-09-03", "2026-10-01",
-         "公告台灣精星科技股份有限公司上櫃之有價證券(股票代號：8183)自115年9月23日起停止櫃檯買賣，並自115年10月1日起終止櫃檯買賣。"),
+         "公告台灣精星科技股份有限公司上櫃之有價證券(股票代號：8183，以下簡稱精星公司)自115年9月23日起停止櫃檯買賣，並自115年10月1日..."),
+        ("3426", "otc", "2026-04-23", "2026-06-08",
+         "公告台興電子股份有限公司上櫃之有價證券（股票代號：3426，以下簡稱台興公司）自115年6月2日起停止櫃檯買賣，並自115年6月8日起終止櫃..."),
         ("6806", "sii", "2026-05-13", "2026-06-23",
          "森崴能源股份有限公司（公司代號：6806）上市有價證券繼續列為變更交易辦法並加採行分盤集合競價方式暨終止上市。"),
         ("3454", "sii", "2026-02-23", "2026-03-27",
@@ -170,3 +172,63 @@ def test_normalize_and_fetch_fail_closed_on_source_error():
     # Missing required columns MUST raise DelistingSourceError
     with pytest.raises(DelistingSourceError, match="finlab_delisting_schema_missing"):
         normalize_delisting_frames(pd.DataFrame([{"symbol": "2314"}]))
+
+
+def test_b7_simulation_counts_and_days_only_catches_delistings_and_never_sells_transfers():
+    repo_root = ML_CONTROLLER_ROOT.parent
+    if str(repo_root / "scripts") not in sys.path:
+        sys.path.insert(0, str(repo_root / "scripts"))
+    from verify_delisting_10y_simulation import simulate_10y_delisting_counts
+
+    dates = pd.bdate_range("2026-10-01", "2026-12-24")
+    close_df = pd.DataFrame(index=dates)
+    # 2314: true delisting, trades until 2026-11-25 after 2026-11-10 announcement
+    close_df["2314"] = [20.0 if d <= pd.Timestamp("2026-11-25") else float("nan") for d in dates]
+    # 1589: already halted before 2026-10-08 announcement
+    close_df["1589"] = [10.0 if d <= pd.Timestamp("2026-10-05") else float("nan") for d in dates]
+    # 5371: holding-company ticker change (excluded from auto-sell)
+    close_df["5371"] = [80.0 if d <= pd.Timestamp("2026-11-05") else float("nan") for d in dates]
+    # 6488: OTC -> TWSE transfer, still trading through 2026-12-24
+    close_df["6488"] = [350.0 for _ in dates]
+
+    delisting_ann_df = pd.DataFrame([
+        {
+            "stock_id": "2314", "市場別": "sii",
+            "公告日期": pd.Timestamp("2026-11-10"), "終止日期": pd.Timestamp("2026-12-01"),
+            "主旨": "台揚科技股份有限公司（公司代號：2314）上市有價證券終止上市日期。",
+        },
+        {
+            "stock_id": "1589", "市場別": "sii",
+            "公告日期": pd.Timestamp("2026-10-08"), "終止日期": pd.Timestamp("2026-11-18"),
+            "主旨": "永冠能源科技集團有限公司（代號：1589）上市有價證券終止上市暨停止公開發行日期。",
+        },
+        {
+            "stock_id": "5371", "市場別": "otc",
+            "公告日期": pd.Timestamp("2026-10-28"), "終止日期": pd.Timestamp("2026-11-06"),
+            "主旨": "公告中光電投資控股股份有限公司(證券代號：3718)普通股股票於115年11月6日開始在證券商營業處所買賣，暨中強光電股份有限公司(證券代號：5371)有價證券自同日起終止在證券商營業處所買賣。",
+        },
+    ])
+    otc_delisted_df = pd.DataFrame([
+        {"stock_id": "6488", "終止上櫃日期": pd.Timestamp("2026-11-01"), "下櫃轉上市": "Y"},
+    ])
+
+    report = simulate_10y_delisting_counts(
+        close_df=close_df,
+        delisting_ann_df=delisting_ann_df,
+        otc_delisted_df=otc_delisted_df,
+        start_date="2026-01-01",
+    )
+    ended = report["ended_4digit_common_stocks"]
+    assert ended["caught_confirmed_delistings"] == 2
+    assert ended["caught_sellable_after_announcement"] == 1
+    assert ended["caught_already_halted_at_announcement"] == 1
+    assert ended["excluded_holding_co_ticker_changes"] == 1
+    assert ended["trading_days_to_first_sell_after_announcement"]["immediate_next_session_count"] == 1
+
+    transfers = report["otc_to_twse_transfers_verification"]
+    assert transfers["total_transfers_since_start"] == 1
+    assert transfers["still_trading_at_market_last_date"] == 1
+    assert transfers["false_auto_sell_real_feed"] == 0
+    assert transfers["false_auto_sell_adversarial_subject"] == 0
+    assert transfers["false_auto_sell_adversarial_registry"] == 0
+

@@ -45,7 +45,11 @@ RENAME_OR_TICKER_CHANGE_RE = re.compile(
 DELISTING_AFFIRMATIVE_RE = re.compile(
     r"(?:"
     r"終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處所買賣|終止櫃買|"
-    r"終止其?(?:上市|上櫃|原上市)?有價證券|下市|下櫃"
+    r"終止其?(?:上市|上櫃|原上市)?有價證券|下市|下櫃|"
+    # FinLab truncates TPEX delisting subjects at ~80 chars with `...`:
+    # e.g. `...自115年9月23日起停止櫃檯買賣，並自115年10月1日...` or `...起終止櫃...`
+    r"停止(?:櫃檯|在證券商營業處所)買賣[，,](?:並?自|\.\.\.)|"
+    r"(?:起|日)終(?:止(?:櫃|在|上|市)?)?\.\.\."
     r")"
 )
 

@@ -41,6 +41,16 @@ test('B.1/B.2 TS classifier confirms true delistings and excludes transfers, ren
   assert.equal(confirmed.classification, 'confirmed_delisting')
   assert.equal(confirmed.market, 'LISTED')
 
+  const confirmedTruncatedOtc = classifyDelistingAnnouncement({
+    symbol: '8183',
+    market: 'otc',
+    announcementDate: '2026-09-03',
+    terminationDate: '2026-10-01',
+    subject: '公告台灣精星科技股份有限公司上櫃之有價證券(股票代號：8183，以下簡稱精星公司)自115年9月23日起停止櫃檯買賣，並自115年10月1日...',
+  })
+  assert.equal(confirmedTruncatedOtc.classification, 'confirmed_delisting')
+  assert.equal(confirmedTruncatedOtc.market, 'OTC')
+
   const otcTransfer = classifyDelistingAnnouncement({
     symbol: '6488',
     market: 'otc',

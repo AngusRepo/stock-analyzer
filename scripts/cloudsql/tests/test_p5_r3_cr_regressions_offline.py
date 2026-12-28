@@ -109,7 +109,6 @@ def test_each_service_gets_its_own_token(monkeypatch: pytest.MonkeyPatch) -> Non
         return io.BytesIO(json.dumps(_service_body(None, VERSION)).encode())
 
     fz.build_prod_writer_probes(
-        modal_status_url="https://m.invalid/",
         admin_status_url="https://w.invalid/",
         controller_status_url="https://c.invalid/",
         gateway_status_url="https://g.invalid/",
@@ -138,7 +137,6 @@ def test_prod_freeze_refuses_when_one_service_url_is_missing_or_the_wait_is_shor
             states,
             tmp_path / "a.json",
             writer_probes=None,
-            modal_status_url="https://m.invalid",
             **urls,
             kv_put=kv.__setitem__,
             kv_get=kv.get,

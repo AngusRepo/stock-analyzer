@@ -9,7 +9,7 @@
     "git_sha": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",
-      "description": "Exact 40-hex git commit SHA of the checkout that generated the receipt (must match HEAD for cutover GO)."
+      "description": "Exact 40-hex git commit SHA of the checkout that generated the receipt (accepted when matching HEAD or when git diff receipt_sha..HEAD touches zero PG registry/adapter/inventory/sv_compat/writer paths; fail-closed if diff unavailable)."
     },
     "started_at": {
       "type": "string",
@@ -24,8 +24,12 @@
     "target": {
       "type": "string",
       "enum": ["formal", "trial"],
-      "cutover_go_required": "formal",
-      "description": "Target environment ('formal' for prod stockvision cutover; 'trial' for sv_trial_20270102 — trial receipts are NO_GO for formal cutover)."
+      "description": "Target environment ('formal' or 'trial'). Allowed values are enforced per receipt below (SA #1: w5_parity_receipt and premarket_latency_receipt allow 'trial' when database_name is provided; the other 4 require 'formal')."
+    },
+    "database_name": {
+      "type": "string",
+      "required_when_target": "trial",
+      "description": "Exact target database name (e.g., 'sv_trial_20270102' or 'stockvision'). Mandatory whenever target='trial' (SA #1)."
     },
     "raw_output_sha256": {
       "type": "string",
@@ -39,6 +43,8 @@
       "producer": "Card #990 (W4 role EXPLAIN / scope permission audit tool)",
       "filename": "scope_audit_receipt.json",
       "gate_id": "db_routing_scope_missing",
+      "allowed_targets": ["formal"],
+      "require_database_name_when_trial": false,
       "max_age_hours": 48,
       "required_fields": {
         "db_routing_scope_missing": {
@@ -52,6 +58,8 @@
       "producer": "Card #988 / #1008 (PG SQL registry --check tool)",
       "filename": "registry_receipt.json",
       "gate_id": "registry_missing",
+      "allowed_targets": ["formal"],
+      "require_database_name_when_trial": false,
       "max_age_hours": 48,
       "required_fields": {
         "registry_missing_by_domain": {
@@ -66,6 +74,8 @@
       "producer": "Card #991 (W5 3-day E2E D1-vs-PG flow parity tool)",
       "filename": "w5_parity_receipt.json",
       "gate_id": "w5_e2e_parity_3day",
+      "allowed_targets": ["trial", "formal"],
+      "require_database_name_when_trial": true,
       "max_age_hours": 336,
       "required_fields": {
         "trading_days": {
@@ -89,6 +99,8 @@
       "producer": "Card #991 (prior trading day clean healthcheck tool)",
       "filename": "prior_day_receipt.json",
       "gate_id": "prior_trading_day_clean",
+      "allowed_targets": ["formal"],
+      "require_database_name_when_trial": false,
       "max_age_hours": 48,
       "required_fields": {
         "trading_date": {
@@ -106,6 +118,8 @@
       "producer": "Card #991 (08:45 TW pre-market latency benchmark tool)",
       "filename": "premarket_latency_receipt.json",
       "gate_id": "premarket_latency_budget",
+      "allowed_targets": ["trial", "formal"],
+      "require_database_name_when_trial": true,
       "max_age_hours": 336,
       "required_fields": {
         "projected_finish_tw": {
@@ -127,6 +141,8 @@
       "producer": "Card #958 (scripts/cloudsql/p5_infra_prereqs_probe.py — M1-c read-only infra probe)",
       "filename": "infra_prereqs_receipt.json",
       "gate_id": "db_routing_strict_precheck",
+      "allowed_targets": ["formal"],
+      "require_database_name_when_trial": false,
       "max_age_hours": 24,
       "required_fields": {
         "role_grants_verified": {"type": "boolean", "const": true},

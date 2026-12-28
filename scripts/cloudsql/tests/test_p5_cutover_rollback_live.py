@@ -649,14 +649,24 @@ def test_sa1_market_trigger_write_overhead_under_10_percent_live(tmp_path: Path)
             _toggle_triggers(c, True)
         med_wo = statistics.median(wo_times)
         med_wi = statistics.median(wi_times)
-        pct = ((med_wi - med_wo) / med_wo) * 100.0 if med_wo > 0 else 0.0
-        measured[op_name] = pct
+        delta_sec = max(0.0, med_wi - med_wo)
+        per_stmt_ms = (delta_sec * 1000.0) / float(n_batches)
+        measured[op_name] = delta_sec
         print(
-            f"\n[SPEC §8.2 #9 BENCHMARK] {op_name:11s} market.theme_signals {n_batches * rows_per_batch}-row batch "
-            f"({n_batches}x{rows_per_batch}): without={med_wo*1000:.2f}ms, with_trigger={med_wi*1000:.2f}ms, overhead={pct:+.2f}%"
+            f"\n[SPEC §8.2 #9 / SA #5 BENCHMARK] {op_name:11s} market.theme_signals {n_batches * rows_per_batch}-row batch "
+            f"({n_batches}x{rows_per_batch}): without={med_wo*1000:.2f}ms, with_trigger={med_wi*1000:.2f}ms, "
+            f"delta={delta_sec:.4f}s (per_batch_stmt={per_stmt_ms:.4f}ms)"
         )
-        assert pct < 10.0, f"SPEC §8.2 #9 {op_name} trigger overhead {pct:.2f}% exceeded 10% budget!"
+        assert delta_sec <= common.TRIGGER_OVERHEAD_MAX_DAILY_BATCH_SEC, (
+            f"SA #5 {op_name} batch trigger overhead {delta_sec:.4f}s exceeded "
+            f"{common.TRIGGER_OVERHEAD_MAX_DAILY_BATCH_SEC}s budget!"
+        )
     assert set(measured.keys()) == {"INSERT", "UPDATE", "ON_CONFLICT"}
+    # Also verify single-row INSERT & UPSERT statements against SA #5 (<= 0.2 ms/stmt, <= 5.0 s max daily batch)!
+    bench = export_import.benchmark_changelog_trigger_overhead(
+        pg_dsn=pg_dsn, single_row_stmts=1000, daily_max_batch_stmts=2300, rounds=5
+    )
+    assert bench["ok"] is True, f"SA #5 single-row trigger overhead exceeded budget: {bench}"
 
 
 @pytest.mark.live_pg

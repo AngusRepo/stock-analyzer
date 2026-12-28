@@ -128,7 +128,7 @@ def _preseeded_kv() -> dict[str, str]:
 def test_sa1_changelog_migration_headers_and_additive_hygiene() -> None:
     sql = common.CHANGELOG_MIGRATION_PATH.read_text(encoding="utf-8")
     lines = [l.strip() for l in sql.splitlines()[:10]]
-    assert "-- pg-migrate: kind=additive" in lines
+    assert "-- pg-migrate: kind=destructive" in lines
     assert "-- pg-migrate: tx=on" in lines
     assert "-- pg-migrate: baseline=run" in lines
     assert "SET search_path = sv_compat, pg_temp" in sql
@@ -182,10 +182,10 @@ def test_freeze_writes_plan_and_prod_go_guard(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "bad_probe",
     [
-        {"cloud_run_jobs": lambda: None, "cloudflare_queues": lambda: 0, "modal_callbacks": lambda: 0, "admin_apis": lambda: 0},
-        {"cloud_run_jobs": lambda: -1, "cloudflare_queues": lambda: 0, "modal_callbacks": lambda: 0, "admin_apis": lambda: 0},
-        {"cloud_run_jobs": lambda: 0, "cloudflare_queues": lambda: (_ for _ in ()).throw(RuntimeError("cf_503")), "modal_callbacks": lambda: 0, "admin_apis": lambda: 0},
-        {"cloud_run_jobs": lambda: 0, "cloudflare_queues": lambda: 0, "modal_callbacks": lambda: 0},  # missing admin_apis
+        {"cloud_run_jobs": lambda: None, "cloudflare_queues": lambda: 0, "worker_running_tickets": lambda: 0, "admin_apis": lambda: 0},
+        {"cloud_run_jobs": lambda: -1, "cloudflare_queues": lambda: 0, "worker_running_tickets": lambda: 0, "admin_apis": lambda: 0},
+        {"cloud_run_jobs": lambda: 0, "cloudflare_queues": lambda: (_ for _ in ()).throw(RuntimeError("cf_503")), "worker_running_tickets": lambda: 0, "admin_apis": lambda: 0},
+        {"cloud_run_jobs": lambda: 0, "cloudflare_queues": lambda: 0, "worker_running_tickets": lambda: 0},  # missing admin_apis
     ],
 )
 def test_sa3_freeze_fails_closed_when_any_writer_probe_unknown(

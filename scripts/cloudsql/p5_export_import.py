@@ -1281,6 +1281,140 @@ def run_export_import(
     return receipt
 
 
+def benchmark_changelog_trigger_overhead(
+    *,
+    pg_dsn: str,
+    single_row_stmts: int = 1000,
+    daily_max_batch_stmts: int = 2300,
+    rounds: int = 5,
+    max_per_stmt_ms: float = common.TRIGGER_OVERHEAD_MAX_PER_STMT_MS,
+    max_daily_batch_sec: float = common.TRIGGER_OVERHEAD_MAX_DAILY_BATCH_SEC,
+    allow_formal: bool = False,
+) -> dict[str, Any]:
+    """CR r3 SA #5: Measure changelog trigger write overhead on realistic single-row INSERT & UPSERT
+    statements (matching `stock_prices`/`chip_data` write pattern) and check absolute budgets:
+      - per-statement overhead <= 0.2 ms (`max_per_stmt_ms`)
+      - largest daily batch overhead <= 5.0 s (`max_daily_batch_sec`)
+    Never auto-passes if either budget is exceeded; returns `ok: False` so M1-c escalates to Wei.
+    """
+    import statistics
+
+    if psycopg is None:
+        raise RuntimeError("psycopg is required for trigger overhead benchmark")
+    if not allow_formal:
+        pg_loader.assert_safe_test_dsn(pg_dsn)
+    if single_row_stmts <= 0 or daily_max_batch_stmts <= 0 or rounds <= 0:
+        raise ValueError("single_row_stmts, daily_max_batch_stmts, and rounds must be > 0")
+
+    def _toggle_triggers(conn: Any, enable: bool) -> None:
+        action = "ENABLE" if enable else "DISABLE"
+        for trg in ("p5_chg_trg_ins", "p5_chg_trg_upd", "p5_chg_trg_del"):
+            conn.execute(f"ALTER TABLE market.theme_signals {action} TRIGGER {trg}")
+
+    base_id = 500_000
+    rows_data = [
+        (base_id + i, "2027-01-09", f"Bench{i}", "news", 0.5, "2027-01-09T01:00:00Z", "2027-01-09T01:00:00Z")
+        for i in range(single_row_stmts)
+    ]
+    ins_sql = (
+        "INSERT INTO market.theme_signals (id, date, concept, source, score, generated_at, created_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s)"
+    )
+    upsert_sql = ins_sql + " ON CONFLICT (id) DO UPDATE SET score = EXCLUDED.score + 0.01"
+
+    def _prep_empty(enable_after: bool) -> None:
+        with psycopg.connect(pg_dsn) as c:
+            _toggle_triggers(c, False)
+            c.execute("DELETE FROM market.theme_signals WHERE id >= %s", (base_id,))
+            c.execute("TRUNCATE TABLE sv_compat.p5_cutover_changelog_v1")
+            _toggle_triggers(c, enable_after)
+            c.commit()
+
+    def _prep_seeded(enable_after: bool) -> None:
+        with psycopg.connect(pg_dsn) as c:
+            _toggle_triggers(c, False)
+            c.execute("DELETE FROM market.theme_signals WHERE id >= %s", (base_id,))
+            c.execute("TRUNCATE TABLE sv_compat.p5_cutover_changelog_v1")
+            with c.cursor() as cur:
+                cur.executemany(ins_sql, rows_data)
+            _toggle_triggers(c, enable_after)
+            c.commit()
+
+    def _run_single_insert(enable: bool) -> float:
+        _prep_empty(enable)
+        with psycopg.connect(pg_dsn) as conn:
+            t0 = time.perf_counter()
+            with conn.cursor() as cur:
+                for row in rows_data:
+                    cur.execute(ins_sql, row, prepare=True)
+            conn.commit()
+            return time.perf_counter() - t0
+
+    def _run_single_upsert(enable: bool) -> float:
+        _prep_seeded(enable)
+        with psycopg.connect(pg_dsn) as conn:
+            t0 = time.perf_counter()
+            with conn.cursor() as cur:
+                for row in rows_data:
+                    cur.execute(upsert_sql, row, prepare=True)
+            conn.commit()
+            return time.perf_counter() - t0
+
+    results: dict[str, dict[str, Any]] = {}
+    all_ok = True
+    try:
+        for op_name, fn in (("single_row_insert", _run_single_insert), ("single_row_upsert", _run_single_upsert)):
+            fn(False)
+            fn(True)
+            wo: list[float] = []
+            wi: list[float] = []
+            for r in range(rounds):
+                if r % 2 == 0:
+                    wo.append(fn(False))
+                    wi.append(fn(True))
+                else:
+                    wi.append(fn(True))
+                    wo.append(fn(False))
+            med_wo = statistics.median(wo)
+            med_wi = statistics.median(wi)
+            delta_sec = max(0.0, med_wi - med_wo)
+            per_stmt_ms = round((delta_sec * 1000.0) / float(single_row_stmts), 6)
+            daily_batch_sec = round((delta_sec / float(single_row_stmts)) * float(daily_max_batch_stmts), 4)
+            per_stmt_ok = per_stmt_ms <= max_per_stmt_ms
+            daily_batch_ok = daily_batch_sec <= max_daily_batch_sec
+            op_ok = per_stmt_ok and daily_batch_ok
+            if not op_ok:
+                all_ok = False
+            results[op_name] = {
+                "stmts_measured": single_row_stmts,
+                "daily_max_batch_stmts": daily_max_batch_stmts,
+                "median_without_trigger_ms": round(med_wo * 1000.0, 3),
+                "median_with_trigger_ms": round(med_wi * 1000.0, 3),
+                "overhead_per_stmt_ms": per_stmt_ms,
+                "max_per_stmt_ms": max_per_stmt_ms,
+                "per_stmt_ok": per_stmt_ok,
+                "projected_daily_batch_overhead_sec": daily_batch_sec,
+                "max_daily_batch_sec": max_daily_batch_sec,
+                "daily_batch_ok": daily_batch_ok,
+                "ok": op_ok,
+            }
+    finally:
+        with psycopg.connect(pg_dsn, autocommit=True) as c:
+            _toggle_triggers(c, False)
+            c.execute("DELETE FROM market.theme_signals WHERE id >= %s", (base_id,))
+            c.execute("TRUNCATE TABLE sv_compat.p5_cutover_changelog_v1")
+            _toggle_triggers(c, True)
+
+    return {
+        "schema_version": "stockvision-p5-trigger-overhead-benchmark-v1",
+        "measured_at_utc": common.utc_now_iso(),
+        "max_per_stmt_ms": max_per_stmt_ms,
+        "max_daily_batch_sec": max_daily_batch_sec,
+        "operations": results,
+        "ok": all_ok,
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="P5 Tool 2: Recapture schemas, rebuild PG DDL+triggers, run 6-domain ordered adaptive export/import/verify, measure working set, install changelog triggers."

@@ -106,6 +106,14 @@ class D1PostT0DriftError(RuntimeError):
     """Raised fail-closed (CR #12) when D1 diverged from its T0 baseline due to a leaked writer."""
 
 
+class UnindexedFullScanForbiddenError(RuntimeError):
+    """Raised fail-closed (CR r3 D3) when an unindexed full-table date scan is attempted outside freeze or >1x."""
+
+
+PRE_UNFREEZE_COMPARE_SCHEMA_VERSION = "stockvision-p5-pre-unfreeze-full-compare-v1"
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
 @dataclass(frozen=True)
 class ParameterizedStatement:
     domain: str
@@ -217,20 +225,53 @@ class SqliteD1BatchWriter:
         domain: str,
         table_date_cols: Sequence[tuple[str, str]],
         limit: int = RECENT_TRADING_DAYS_WINDOW,
+        indexed_tables: set[str] | None = None,
     ) -> dict[str, list[str]]:
         conn = self.conn_for(domain)
+        today = _today_tw()
+        tomorrow = _next_iso_day(today)
+        idx_set = indexed_tables or set()
         out: dict[str, list[str]] = {}
         for tbl, dcol in table_date_cols:
-            rows = conn.execute(
-                f"SELECT DISTINCT substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) AS d "
-                f"FROM {common.qident(tbl)} "
-                f"WHERE {common.qident(dcol)} IS NOT NULL "
-                f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) <= ? "
-                f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' "
-                f"ORDER BY d DESC LIMIT ?",
-                (_today_tw(), int(limit)),
-            ).fetchall()
-            out[tbl] = [str(r[0]) for r in rows if r and r[0]]
+            q_tbl = common.qident(tbl)
+            q_col = common.qident(dcol)
+            if tbl in idx_set:
+                # CR r3 D3: Iterative B-tree range seek (no substr/CAST on indexed column!).
+                found: list[str] = []
+                upper = tomorrow
+                for _ in range(int(limit) * 4):
+                    if len(found) >= int(limit):
+                        break
+                    row = conn.execute(
+                        f"SELECT {q_col} FROM {q_tbl} "
+                        f"WHERE {q_col} >= '1900-01-01' AND {q_col} < ? "
+                        f"ORDER BY {q_col} DESC LIMIT 1",
+                        (upper,),
+                    ).fetchone()
+                    if not row or row[0] is None:
+                        break
+                    raw_val = str(row[0])
+                    day = raw_val[:10]
+                    if _ISO_DATE_RE.fullmatch(day) and day <= today:
+                        if not found or found[-1] != day:
+                            found.append(day)
+                        upper = day
+                    else:
+                        if raw_val >= upper:
+                            break
+                        upper = raw_val
+                out[tbl] = found
+            else:
+                rows = conn.execute(
+                    f"SELECT DISTINCT substr(CAST({q_col} AS TEXT), 1, 10) AS d "
+                    f"FROM {q_tbl} "
+                    f"WHERE {q_col} IS NOT NULL "
+                    f"  AND {q_col} >= '1900-01-01' AND {q_col} < ? "
+                    f"  AND substr(CAST({q_col} AS TEXT), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' "
+                    f"ORDER BY d DESC LIMIT ?",
+                    (tomorrow, int(limit)),
+                ).fetchall()
+                out[tbl] = [str(r[0]) for r in rows if r and r[0] and str(r[0]) <= today]
         return out
 
     def fetch_rows_for_dates(
@@ -245,13 +286,22 @@ class SqliteD1BatchWriter:
             return []
         conn = self.conn_for(domain)
         col_sql = ", ".join(common.qident(c) for c in cols)
-        placeholders = ", ".join("?" for _ in dates)
-        rows = conn.execute(
-            f"SELECT {col_sql} FROM {common.qident(table)} "
-            f"WHERE substr(CAST({common.qident(date_col)} AS TEXT), 1, 10) IN ({placeholders})",
-            list(dates),
-        ).fetchall()
-        return [{c: v for c, v in zip(cols, r)} for r in rows]
+        q_tbl = common.qident(table)
+        q_col = common.qident(date_col)
+        date_set = {str(d)[:10] for d in dates if _ISO_DATE_RE.fullmatch(str(d)[:10])}
+        intervals = _iso_date_intervals(sorted(date_set))
+        out: list[dict[str, Any]] = []
+        for lo, hi in intervals:
+            # CR r3 D3: Bare-column range predicate enables B-tree index SEARCH on all 48 indexed tables.
+            rows = conn.execute(
+                f"SELECT {col_sql} FROM {q_tbl} WHERE {q_col} >= ? AND {q_col} < ?",
+                (lo, hi),
+            ).fetchall()
+            for r in rows:
+                rec = {c: v for c, v in zip(cols, r)}
+                if str(rec.get(date_col) or "")[:10] in date_set:
+                    out.append(rec)
+        return out
 
     def fetch_table_rows_all(
         self,
@@ -505,22 +555,77 @@ class D1RestBatchWriter:
         domain: str,
         table_date_cols: Sequence[tuple[str, str]],
         limit: int = RECENT_TRADING_DAYS_WINDOW,
+        indexed_tables: set[str] | None = None,
     ) -> dict[str, list[str]]:
-        """Batch top-N distinct ISO dates for all dated tables in a domain into <= ceil(N/100) REST requests."""
-        out: dict[str, list[str]] = {}
-        for i in range(0, len(table_date_cols), self.max_batch_size):
-            chunk = list(table_date_cols[i : i + self.max_batch_size])
+        """Batch top-N distinct ISO dates for dated tables in a domain (CR r3 D3).
+
+        - Tables in `indexed_tables`: iterative B-tree range seeks (`col >= '1900-01-01' AND col < ? ORDER BY col DESC LIMIT 1`),
+          batched across tables (at most `limit` small batches, zero full-table scans!).
+        - Tables without a leading date index: single-pass range-bounded DISTINCT scan.
+        """
+        today = _today_tw()
+        tomorrow = _next_iso_day(today)
+        idx_set = indexed_tables or set()
+        out: dict[str, list[str]] = {tbl: [] for tbl, _ in table_date_cols}
+
+        indexed_pairs = [(tbl, dcol) for tbl, dcol in table_date_cols if tbl in idx_set]
+        unindexed_pairs = [(tbl, dcol) for tbl, dcol in table_date_cols if tbl not in idx_set]
+
+        if indexed_pairs:
+            upper_by_tbl: dict[str, str] = {tbl: tomorrow for tbl, _ in indexed_pairs}
+            active: list[tuple[str, str]] = list(indexed_pairs)
+            for _ in range(int(limit) * 4):
+                active = [(t, c) for t, c in active if len(out[t]) < int(limit)]
+                if not active:
+                    break
+                next_active: list[tuple[str, str]] = []
+                for i in range(0, len(active), self.max_batch_size):
+                    chunk = active[i : i + self.max_batch_size]
+                    batch = [
+                        {
+                            "sql": (
+                                f"SELECT {common.qident(dcol)} AS v "
+                                f"FROM {common.qident(tbl)} "
+                                f"WHERE {common.qident(dcol)} >= '1900-01-01' AND {common.qident(dcol)} < ? "
+                                f"ORDER BY {common.qident(dcol)} DESC LIMIT 1"
+                            ),
+                            "params": [upper_by_tbl[tbl]],
+                        }
+                        for tbl, dcol in chunk
+                    ]
+                    res = self._post_query(domain, {"batch": batch})
+                    if len(res) != len(chunk):
+                        raise RuntimeError(f"d1_rest_recent_dates_mismatch:{domain}:{len(res)}!={len(chunk)}")
+                    for (tbl, dcol), entry in zip(chunk, res):
+                        rows = entry.get("results") or []
+                        if not rows or not isinstance(rows[0], dict) or rows[0].get("v") is None:
+                            continue
+                        raw_val = str(rows[0]["v"])
+                        day = raw_val[:10]
+                        if _ISO_DATE_RE.fullmatch(day) and day <= today:
+                            if not out[tbl] or out[tbl][-1] != day:
+                                out[tbl].append(day)
+                            upper_by_tbl[tbl] = day
+                            if len(out[tbl]) < int(limit):
+                                next_active.append((tbl, dcol))
+                        elif raw_val < upper_by_tbl[tbl]:
+                            upper_by_tbl[tbl] = raw_val
+                            next_active.append((tbl, dcol))
+                active = next_active
+
+        for i in range(0, len(unindexed_pairs), self.max_batch_size):
+            chunk = unindexed_pairs[i : i + self.max_batch_size]
             batch = [
                 {
                     "sql": (
                         f"SELECT DISTINCT substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) AS d "
                         f"FROM {common.qident(tbl)} "
                         f"WHERE {common.qident(dcol)} IS NOT NULL "
-                        f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) <= ? "
+                        f"  AND {common.qident(dcol)} >= '1900-01-01' AND {common.qident(dcol)} < ? "
                         f"  AND substr(CAST({common.qident(dcol)} AS TEXT), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' "
                         f"ORDER BY d DESC LIMIT ?"
                     ),
-                    "params": [_today_tw(), int(limit)],
+                    "params": [tomorrow, int(limit)],
                 }
                 for tbl, dcol in chunk
             ]
@@ -529,7 +634,7 @@ class D1RestBatchWriter:
                 raise RuntimeError(f"d1_rest_recent_dates_mismatch:{domain}:{len(res)}!={len(chunk)}")
             for (tbl, _dcol), entry in zip(chunk, res):
                 rows = entry.get("results") or []
-                out[tbl] = [str(r["d"]) for r in rows if isinstance(r, dict) and r.get("d")]
+                out[tbl] = [str(r["d"]) for r in rows if isinstance(r, dict) and r.get("d") and str(r["d"]) <= today]
         return out
 
     def fetch_rows_for_dates(
@@ -543,24 +648,31 @@ class D1RestBatchWriter:
         if not dates:
             return []
         col_sql = ", ".join(common.qident(c) for c in cols)
-        placeholders = ", ".join("?" for _ in dates)
+        q_tbl = common.qident(table)
+        q_col = common.qident(date_col)
+        date_set = {str(d)[:10] for d in dates if _ISO_DATE_RE.fullmatch(str(d)[:10])}
+        intervals = _iso_date_intervals(sorted(date_set))
         page_size = min(STREAM_CHUNK_SIZE, common.WIDE_TABLE_DEFAULT_PAGE_SIZES.get(table, STREAM_CHUNK_SIZE))
         out: list[dict[str, Any]] = []
-        offset = 0
-        while True:
-            sql = (
-                f"SELECT {col_sql} FROM {common.qident(table)} "
-                f"WHERE substr(CAST({common.qident(date_col)} AS TEXT), 1, 10) IN ({placeholders}) "
-                f"LIMIT ? OFFSET ?"
-            )
-            params = list(dates) + [int(page_size), int(offset)]
-            res = self._post_query(domain, {"sql": sql, "params": params})
-            rows = (res[0].get("results") or []) if res else []
-            for r in rows:
-                out.append(dict(r))
-            if len(rows) < page_size:
-                break
-            offset += page_size
+        for lo, hi in intervals:
+            offset = 0
+            while True:
+                # CR r3 D3: Bare-column range predicate enables B-tree index SEARCH on all 48 indexed tables.
+                sql = (
+                    f"SELECT {col_sql} FROM {q_tbl} "
+                    f"WHERE {q_col} >= ? AND {q_col} < ? "
+                    f"LIMIT ? OFFSET ?"
+                )
+                params = [lo, hi, int(page_size), int(offset)]
+                res = self._post_query(domain, {"sql": sql, "params": params})
+                rows = (res[0].get("results") or []) if res else []
+                for r in rows:
+                    rec = dict(r)
+                    if str(rec.get(date_col) or "")[:10] in date_set:
+                        out.append(rec)
+                if len(rows) < page_size:
+                    break
+                offset += page_size
         return out
 
     def fetch_table_rows_all(
@@ -776,6 +888,57 @@ def _pk_json_key(pk_cols: Sequence[str], row: Mapping[str, Any]) -> str:
 def _today_tw() -> str:
     """Rows dated in the future (calendars, corporate actions) must not use up the recent-days window."""
     return dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+
+
+def _next_iso_day(iso_day: str) -> str:
+    return (dt.date.fromisoformat(iso_day) + dt.timedelta(days=1)).isoformat()
+
+
+def _iso_date_intervals(dates: Sequence[str]) -> list[tuple[str, str]]:
+    """Merge sorted ISO YYYY-MM-DD strings into minimal half-open [lo, hi) intervals for B-tree range queries."""
+    valid = sorted({str(d)[:10] for d in dates if _ISO_DATE_RE.fullmatch(str(d)[:10])})
+    if not valid:
+        return []
+    intervals: list[tuple[str, str]] = []
+    start = dt.date.fromisoformat(valid[0])
+    end = start
+    for item in valid[1:]:
+        cur = dt.date.fromisoformat(item)
+        if cur == end + dt.timedelta(days=1):
+            end = cur
+        else:
+            intervals.append((start.isoformat(), (end + dt.timedelta(days=1)).isoformat()))
+            start = end = cur
+    intervals.append((start.isoformat(), (end + dt.timedelta(days=1)).isoformat()))
+    return intervals
+
+
+def _leading_indexed_columns_by_table(logical: Mapping[str, Any]) -> dict[str, set[str]]:
+    """CR r3 D3: Map table_name -> set of columns that lead a non-partial B-tree index, PK, or UNIQUE constraint."""
+    out: dict[str, set[str]] = defaultdict(set)
+    for idx in logical.get("indexes") or []:
+        if idx.get("where"):
+            continue
+        cols = idx.get("cols") or []
+        if cols:
+            first = str(cols[0]).strip().split()[0].strip('"')
+            if first:
+                out[str(idx["table"])].add(first)
+    for tmeta in logical.get("tables") or []:
+        tname = str(tmeta["name"])
+        pk_cols = [
+            str(c["name"])
+            for c in sorted([c for c in (tmeta.get("columns") or []) if c.get("pk")], key=lambda x: x["pk"])
+        ]
+        if pk_cols:
+            out[tname].add(pk_cols[0])
+        for u in tmeta.get("uniques") or []:
+            ucols = u.get("cols") if isinstance(u, Mapping) else u
+            if ucols:
+                first = str(ucols[0]).strip().split()[0].strip('"')
+                if first:
+                    out[tname].add(first)
+    return dict(out)
 
 
 def _detect_date_column(columns: Sequence[str]) -> str | None:
@@ -1189,6 +1352,8 @@ def _verify_no_unrecorded_diffs_chunked(
     pk_cols: Sequence[str],
     recorded_pks: set[tuple[str, ...]],
     archived_pks: set[tuple[str, ...]],
+    ignore_d1_only_rows: bool = False,
+    ignored_d1_only_out: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """SA #1: Bounded-chunk check ensuring ZERO unrecorded keys differ between D1 and PG!
 
@@ -1297,22 +1462,26 @@ def _verify_no_unrecorded_diffs_chunked(
             pg_next = next(pg_iter, None)
 
     if unmatched_d1:
-        diffs.append(
-            {
-                "domain": domain,
-                "table": table,
-                "unrecorded_d1_only_count": len(unmatched_d1),
-                "reason": "pg_missing_key_unrecorded_and_not_in_r2_archive",
-                "financial_redacted": common.is_financial_table(table),
-            }
-        )
+        if ignore_d1_only_rows:
+            if ignored_d1_only_out is not None:
+                ignored_d1_only_out.append(len(unmatched_d1))
+        else:
+            diffs.append(
+                {
+                    "domain": domain,
+                    "table": table,
+                    "unrecorded_d1_only_count": len(unmatched_d1),
+                    "reason": "pg_missing_key_unrecorded_and_not_in_r2_archive",
+                    "financial_redacted": common.is_financial_table(table),
+                }
+            )
     if unmatched_pg:
         diffs.append(
             {
                 "domain": domain,
                 "table": table,
                 "unrecorded_pg_only_count": len(unmatched_pg),
-                "reason": "pg_extra_key_not_in_changelog",
+                "reason": "pre_rollback_row_missing_in_d1" if ignore_d1_only_rows else "pg_extra_key_not_in_changelog",
                 "financial_redacted": common.is_financial_table(table),
             }
         )
@@ -1330,8 +1499,10 @@ def _verify_full_table_unrecorded_diffs_via_backend(
     recorded_pks: set[tuple[str, ...]],
     archived_pks: set[tuple[str, ...]],
     verification_mode: str = "full_table_pre_flip",
+    ignore_d1_only_rows: bool = False,
+    ignored_d1_only_out: list[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """SPEC §8.2 #4: Full-table unrecorded-diff check working across BOTH local SQLite and D1 REST."""
+    """SPEC §8.2 #4 + CR r3 SA #3: Full-table unrecorded-diff check working across BOTH local SQLite and D1 REST."""
     if isinstance(backend, SqliteD1BatchWriter):
         diffs = _verify_no_unrecorded_diffs_chunked(
             p_cur=p_cur,
@@ -1342,6 +1513,8 @@ def _verify_full_table_unrecorded_diffs_via_backend(
             pk_cols=pk_cols,
             recorded_pks=recorded_pks,
             archived_pks=archived_pks,
+            ignore_d1_only_rows=ignore_d1_only_rows,
+            ignored_d1_only_out=ignored_d1_only_out,
         )
         for d in diffs:
             d["verification_mode"] = verification_mode
@@ -1372,16 +1545,20 @@ def _verify_full_table_unrecorded_diffs_via_backend(
     d1_only = [pk for pk in d1_map if pk not in pg_map and pk not in archived_pks]
     pg_only = [pk for pk in pg_map if pk not in d1_map]
     if d1_only:
-        diffs.append(
-            {
-                "domain": domain,
-                "table": table,
-                "verification_mode": verification_mode,
-                "unrecorded_d1_only_count": len(d1_only),
-                "reason": "pg_missing_key_unrecorded_and_not_in_r2_archive",
-                "financial_redacted": common.is_financial_table(table),
-            }
-        )
+        if ignore_d1_only_rows:
+            if ignored_d1_only_out is not None:
+                ignored_d1_only_out.append(len(d1_only))
+        else:
+            diffs.append(
+                {
+                    "domain": domain,
+                    "table": table,
+                    "verification_mode": verification_mode,
+                    "unrecorded_d1_only_count": len(d1_only),
+                    "reason": "pg_missing_key_unrecorded_and_not_in_r2_archive",
+                    "financial_redacted": common.is_financial_table(table),
+                }
+            )
     if pg_only:
         diffs.append(
             {
@@ -1389,7 +1566,7 @@ def _verify_full_table_unrecorded_diffs_via_backend(
                 "table": table,
                 "verification_mode": verification_mode,
                 "unrecorded_pg_only_count": len(pg_only),
-                "reason": "pg_extra_key_not_in_changelog",
+                "reason": "pre_rollback_row_missing_in_d1" if ignore_d1_only_rows else "pg_extra_key_not_in_changelog",
                 "financial_redacted": common.is_financial_table(table),
             }
         )
@@ -1455,6 +1632,7 @@ def _verify_count_and_recent_5_days_unrecorded_diffs(
     recorded_pks: set[tuple[str, ...]],
     archived_pks: set[tuple[str, ...]],
     d1_recent_dates: Sequence[str],
+    date_col_indexed: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     """SPEC §8.2 #4 (Phase 1 pre-flip for non-execution/non-paper domains):
     Verify exact unrecorded row count + recent 5 trading days canonical content hash.
@@ -1490,31 +1668,98 @@ def _verify_count_and_recent_5_days_unrecorded_diffs(
         return diffs, mode_label
 
     if date_col is not None:
+        today = _today_tw()
+        tomorrow = _next_iso_day(today)
+        q_dom = common.qident(domain)
+        q_tbl = common.qident(table)
+        q_col = common.qident(date_col)
         p_cur.execute(
-            f"SELECT DISTINCT left(COALESCE({common.qident(date_col)}::text, ''), 10) AS d "
-            f"FROM {common.qident(domain)}.{common.qident(table)} "
-            f"WHERE left(COALESCE({common.qident(date_col)}::text, ''), 10) ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$' "
-            f"  AND left({common.qident(date_col)}::text, 10) <= %s "
-            f"ORDER BY d DESC LIMIT %s",
-            (_today_tw(), RECENT_TRADING_DAYS_WINDOW),
+            "SELECT data_type FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = %s AND column_name = %s",
+            (domain, table, date_col),
         )
-        pg_dates = [str(r[0]) for r in p_cur.fetchall() if r and r[0]]
+        dtype_row = p_cur.fetchone()
+        pg_dtype = str(dtype_row[0]).lower() if dtype_row and dtype_row[0] else "text"
+        is_pg_text = pg_dtype in ("text", "character varying", "character")
+
+        if date_col_indexed and is_pg_text:
+            # CR r3 D3: Iterative B-tree range seek on PG indexed text date column.
+            pg_dates: list[str] = []
+            upper = tomorrow
+            for _ in range(RECENT_TRADING_DAYS_WINDOW * 4):
+                if len(pg_dates) >= RECENT_TRADING_DAYS_WINDOW:
+                    break
+                p_cur.execute(
+                    f"SELECT {q_col} FROM {q_dom}.{q_tbl} "
+                    f"WHERE {q_col} >= '1900-01-01' AND {q_col} < %s "
+                    f"ORDER BY {q_col} DESC LIMIT 1",
+                    (upper,),
+                )
+                row = p_cur.fetchone()
+                if not row or row[0] is None:
+                    break
+                raw_val = str(row[0])
+                day = raw_val[:10]
+                if _ISO_DATE_RE.fullmatch(day) and day <= today:
+                    if not pg_dates or pg_dates[-1] != day:
+                        pg_dates.append(day)
+                    upper = day
+                else:
+                    if raw_val >= upper:
+                        break
+                    upper = raw_val
+        elif pg_dtype == "date":
+            p_cur.execute(
+                f"SELECT DISTINCT to_char({q_col}, 'YYYY-MM-DD') AS d "
+                f"FROM {q_dom}.{q_tbl} "
+                f"WHERE {q_col} >= DATE '1900-01-01' AND {q_col} < %s::date "
+                f"ORDER BY d DESC LIMIT %s",
+                (tomorrow, RECENT_TRADING_DAYS_WINDOW),
+            )
+            pg_dates = [str(r[0]) for r in p_cur.fetchall() if r and r[0]]
+        else:
+            p_cur.execute(
+                f"SELECT DISTINCT left(COALESCE({q_col}::text, ''), 10) AS d "
+                f"FROM {q_dom}.{q_tbl} "
+                f"WHERE left(COALESCE({q_col}::text, ''), 10) ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$' "
+                f"  AND left({q_col}::text, 10) <= %s "
+                f"ORDER BY d DESC LIMIT %s",
+                (today, RECENT_TRADING_DAYS_WINDOW),
+            )
+            pg_dates = [str(r[0]) for r in p_cur.fetchall() if r and r[0]]
+
         recent_dates = sorted(set(pg_dates) | set(d1_recent_dates), reverse=True)[:RECENT_TRADING_DAYS_WINDOW]
         if recent_dates:
             col_sql = ", ".join(common.qident(c) for c in cols)
-            p_cur.execute(
-                f"SELECT {col_sql} FROM {common.qident(domain)}.{common.qident(table)} "
-                f"WHERE left(COALESCE({common.qident(date_col)}::text, ''), 10) = ANY(%s)",
-                (recent_dates,),
-            )
+            recent_set = set(recent_dates)
+            intervals = _iso_date_intervals(recent_dates)
             pg_map: dict[tuple[str, ...], dict[str, Any]] = {}
-            for raw in p_cur.fetchall():
-                rec = {c: _coerce_pg_value_for_sqlite(v) for c, v in zip(cols, raw)}
-                if domain == "ops" and table == "run_artifacts" and common.is_archive_class_run_artifact(rec):
-                    continue
-                pk = _normalize_pk_tuple(rec, pk_cols)
-                if pk not in recorded_pks:
-                    pg_map[pk] = rec
+            for lo, hi in intervals:
+                if is_pg_text:
+                    p_cur.execute(
+                        f"SELECT {col_sql} FROM {q_dom}.{q_tbl} WHERE {q_col} >= %s AND {q_col} < %s",
+                        (lo, hi),
+                    )
+                elif pg_dtype == "date":
+                    p_cur.execute(
+                        f"SELECT {col_sql} FROM {q_dom}.{q_tbl} WHERE {q_col} >= %s::date AND {q_col} < %s::date",
+                        (lo, hi),
+                    )
+                else:
+                    p_cur.execute(
+                        f"SELECT {col_sql} FROM {q_dom}.{q_tbl} "
+                        f"WHERE left(COALESCE({q_col}::text, ''), 10) >= %s AND left(COALESCE({q_col}::text, ''), 10) < %s",
+                        (lo, hi),
+                    )
+                for raw in p_cur.fetchall():
+                    rec = {c: _coerce_pg_value_for_sqlite(v) for c, v in zip(cols, raw)}
+                    if str(rec.get(date_col) or "")[:10] not in recent_set:
+                        continue
+                    if domain == "ops" and table == "run_artifacts" and common.is_archive_class_run_artifact(rec):
+                        continue
+                    pk = _normalize_pk_tuple(rec, pk_cols)
+                    if pk not in recorded_pks:
+                        pg_map[pk] = rec
 
             d1_rows = backend.fetch_rows_for_dates(domain, table, cols, date_col, recent_dates)
             d1_map: dict[tuple[str, ...], dict[str, Any]] = {}
@@ -1631,6 +1876,7 @@ def run_pg_to_d1_backfill(
     allow_custom_order: bool = False,
     r2_archive_dir: Path | None = None,
     freeze_receipt: Mapping[str, Any] | None = None,
+    freeze_active: bool | None = None,
     checkpoint_file: Path | None = None,
     max_batch_size: int = common.D1_MAX_BATCH_STATEMENTS,
     verify_unrecorded_diffs: bool = True,
@@ -1698,6 +1944,18 @@ def run_pg_to_d1_backfill(
     all_r2_idempotent_ok = True
     reconciliation_diffs: list[dict[str, Any]] = []
     verification_modes_by_domain: dict[str, dict[str, str]] = {}
+    d3_audit_by_domain: dict[str, dict[str, Any]] = {}
+    total_indexed_range_tables = 0
+    total_unindexed_scan_tables = 0
+    total_unindexed_scans_executed = 0
+    total_estimated_unindexed_scan_rows = 0
+    unindexed_scanned_domains: set[str] = set(ckpt.get("unindexed_scan_completed_domains") or ())
+    cached_unindexed_dates: dict[str, dict[str, list[str]]] = dict(ckpt.get("unindexed_recent_dates_cache") or {})
+    effective_freeze_active = (
+        bool(freeze_active)
+        if freeze_active is not None
+        else ((freeze_receipt or {}).get("status") == "FROZEN_OK")
+    )
     per_domain_summary: dict[str, Any] = {}
     planned_statements_by_domain: dict[str, list[ParameterizedStatement]] = defaultdict(list)
 
@@ -1764,24 +2022,85 @@ def run_pg_to_d1_backfill(
                             continue
                         active_tmetas.append(tmeta)
 
-                    # SPEC §8.2 #4: Batch domain-wide D1 row counts and recent trading dates upfront
-                    # so D1 REST uses <= 2 HTTP requests per domain instead of 1 per table!
+                    # SPEC §8.2 #4 + CR r3 D3: Batch domain-wide D1 row counts and recent trading dates upfront.
+                    # Indexed dated tables (48 tables) use B-tree range seeks; unindexed dated tables print
+                    # estimated read rows upfront and are allowed at most ONCE per freeze session!
                     d1_table_counts: dict[str, int] = {}
                     d1_recent_dates_by_tbl: dict[str, list[str]] = {}
+                    leading_idx_cols = _leading_indexed_columns_by_table(logical)
+                    indexed_dated_tables: set[str] = set()
+                    unindexed_dated_tables: list[str] = []
+                    dom_est_unindexed_rows = 0
                     if changelog_active and verify_unrecorded_diffs and hasattr(backend, "fetch_domain_table_counts"):
                         d1_table_counts = backend.fetch_domain_table_counts(
                             domain, [str(t["name"]) for t in active_tmetas]
                         )
                         if domain not in FULL_PRE_FLIP_DOMAINS and hasattr(backend, "fetch_domain_recent_dates"):
-                            dated_non_empty: list[tuple[str, str]] = []
+                            indexed_non_empty: list[tuple[str, str]] = []
+                            unindexed_non_empty: list[tuple[str, str]] = []
                             for tm in active_tmetas:
                                 tn = str(tm["name"])
+                                dc = _detect_date_column([str(c["name"]) for c in tm["columns"]])
+                                if dc is None:
+                                    continue
+                                is_idx = dc in leading_idx_cols.get(tn, set())
+                                if is_idx:
+                                    indexed_dated_tables.add(tn)
                                 if d1_table_counts.get(tn, 0) > 0:
-                                    dc = _detect_date_column([str(c["name"]) for c in tm["columns"]])
-                                    if dc is not None:
-                                        dated_non_empty.append((tn, dc))
-                            if dated_non_empty:
-                                d1_recent_dates_by_tbl = backend.fetch_domain_recent_dates(domain, dated_non_empty)
+                                    if is_idx:
+                                        indexed_non_empty.append((tn, dc))
+                                    else:
+                                        unindexed_non_empty.append((tn, dc))
+                                        unindexed_dated_tables.append(tn)
+                                        dom_est_unindexed_rows += int(d1_table_counts.get(tn, 0))
+                            if indexed_non_empty:
+                                d1_recent_dates_by_tbl.update(
+                                    backend.fetch_domain_recent_dates(
+                                        domain, indexed_non_empty, indexed_tables=indexed_dated_tables
+                                    )
+                                )
+                            dom_unindexed_executed = 0
+                            if unindexed_non_empty:
+                                if allow_formal_pg and not effective_freeze_active:
+                                    raise UnindexedFullScanForbiddenError(
+                                        f"REFUSED (CR r3 D3): unindexed dated full-table scan for domain={domain} "
+                                        f"(tables={len(unindexed_dated_tables)}, estimated_rows={dom_est_unindexed_rows}) "
+                                        "is only allowed during an active write freeze"
+                                    )
+                                if domain in unindexed_scanned_domains and domain in cached_unindexed_dates:
+                                    # Freeze-session resume: NEVER execute a second unindexed full-table scan on D1!
+                                    d1_recent_dates_by_tbl.update(cached_unindexed_dates[domain])
+                                elif domain in unindexed_scanned_domains:
+                                    raise UnindexedFullScanForbiddenError(
+                                        f"REFUSED (CR r3 D3): unindexed dated full-table scan for domain={domain} "
+                                        "already ran once in this freeze session"
+                                    )
+                                else:
+                                    print(
+                                        f"[D3 unindexed-scan] domain={domain} tables={len(unindexed_dated_tables)} "
+                                        f"estimated_d1_rows_read={dom_est_unindexed_rows}",
+                                        file=sys.stderr,
+                                    )
+                                    scanned_unidx = backend.fetch_domain_recent_dates(
+                                        domain, unindexed_non_empty, indexed_tables=set()
+                                    )
+                                    d1_recent_dates_by_tbl.update(scanned_unidx)
+                                    dom_unindexed_executed = len(unindexed_non_empty)
+                                    unindexed_scanned_domains.add(domain)
+                                    cached_unindexed_dates[domain] = scanned_unidx
+                                    ckpt["unindexed_scan_completed_domains"] = sorted(unindexed_scanned_domains)
+                                    ckpt["unindexed_recent_dates_cache"] = cached_unindexed_dates
+                                    _save_checkpoint(checkpoint_file, ckpt)
+                            total_indexed_range_tables += len(indexed_dated_tables)
+                            total_unindexed_scan_tables += len(unindexed_dated_tables)
+                            total_unindexed_scans_executed += dom_unindexed_executed
+                            total_estimated_unindexed_scan_rows += dom_est_unindexed_rows
+                            d3_audit_by_domain[domain] = {
+                                "indexed_range_tables_count": len(indexed_dated_tables),
+                                "unindexed_scan_tables_count": len(unindexed_dated_tables),
+                                "unindexed_scans_executed": dom_unindexed_executed,
+                                "estimated_unindexed_scan_rows": dom_est_unindexed_rows,
+                            }
 
                     for tmeta in active_tmetas:
                         tname = str(tmeta["name"])
@@ -1989,6 +2308,7 @@ def run_pg_to_d1_backfill(
                                         recorded_pks=recorded_pks_norm,
                                         archived_pks=arch_pks,
                                         d1_recent_dates=d1_recent_dates_by_tbl.get(tname, ()),
+                                        date_col_indexed=(tname in indexed_dated_tables),
                                     )
                                     dom_verification_modes[tname] = vmode
                                     reconciliation_diffs.extend(unrec_diffs)
@@ -2238,6 +2558,14 @@ def run_pg_to_d1_backfill(
             else ("full" if (not changelog_active and isinstance(backend, SqliteD1BatchWriter)) else "not_run")
         ),
         "unrecorded_diff_verification_modes": verification_modes_by_domain,
+        "d3_index_scan_audit": {
+            "indexed_range_tables_count": total_indexed_range_tables,
+            "unindexed_scan_tables_count": total_unindexed_scan_tables,
+            "unindexed_scans_executed": total_unindexed_scans_executed,
+            "estimated_unindexed_scan_rows": total_estimated_unindexed_scan_rows,
+            "unindexed_scan_once_guard_enforced": True,
+            "per_domain": d3_audit_by_domain,
+        },
         "d1_drift_check": (
             "full" if sqlite_dir is not None and (freeze_receipt or {}).get("baseline_table_digests") else "not_run"
         ),
@@ -2248,6 +2576,111 @@ def run_pg_to_d1_backfill(
     common.assert_receipt_clean(receipt)
     if out_path is not None:
         common.atomic_write_json(out_path, receipt)
+    return receipt
+
+
+def run_pre_unfreeze_full_table_compare(
+    *,
+    domains: Sequence[str] = common.ROLLBACK_DOMAIN_ORDER,
+    t0_utc: str,
+    pg_dsn: str,
+    sqlite_dir: Path | None = None,
+    d1_backend: D1BatchBackend | None = None,
+    allow_formal_pg: bool = False,
+    r2_archive_dir: Path | None = None,
+    rev: str = "HEAD",
+    abort_on_diff: bool = True,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """CR r3 SA #3: Full-table exact 0-diff compare IMMEDIATELY after rollback write-back finishes,
+    BEFORE unfreezing/re-enabling schedulers! Raises `ReconciliationMismatchError` on any diff when
+    `abort_on_diff=True` so schedulers are NEVER resumed with divergent D1 state.
+    """
+    if psycopg is None:
+        raise RuntimeError("psycopg is required for pre-unfreeze full-table compare")
+    if not allow_formal_pg:
+        pg_loader.assert_safe_test_dsn(pg_dsn)
+
+    t_start = time.monotonic()
+    started_at = common.utc_now_iso()
+    exclusions = ddl_builder.load_exclusions()
+
+    owns_sqlite = False
+    backend: Any
+    if d1_backend is not None:
+        backend = d1_backend
+    else:
+        if sqlite_dir is None:
+            raise ValueError("Either --sqlite-dir or a D1RestBatchWriter backend is required")
+        backend = SqliteD1BatchWriter(sqlite_dir)
+        owns_sqlite = True
+
+    diffs: list[dict[str, Any]] = []
+    tables_checked = 0
+    try:
+        with psycopg.connect(pg_dsn) as p_conn:
+            with p_conn.cursor() as p_cur:
+                for domain in domains:
+                    logical = schema_logical.extract_logical_from_repo(domain, rev=rev)
+                    r2_info = load_post_t0_pg_retention_archives(
+                        p_cur=p_cur,
+                        domain=domain,
+                        t0_utc=t0_utc,
+                        r2_archive_dir=r2_archive_dir,
+                    )
+                    archived_by_table: dict[str, list[dict[str, Any]]] = r2_info["archived_rows_by_table"]
+                    for tmeta in logical.get("tables", []):
+                        tname = str(tmeta["name"])
+                        if ddl_builder.is_excluded_table(domain, tname, exclusions):
+                            continue
+                        if common.is_excluded_backfill_table(tname):
+                            continue
+                        cols = [str(c["name"]) for c in tmeta["columns"]]
+                        pk_cols = [str(c["name"]) for c in d1_exporter.pk_columns_of(tmeta)]
+                        if not pk_cols and isinstance(backend, SqliteD1BatchWriter):
+                            pk_cols = common.get_sqlite_pk_columns(backend.conn_for(domain), tname)
+                        if not pk_cols:
+                            pk_cols = list(cols)
+                        arch_pks = {_normalize_pk_tuple(ar, pk_cols) for ar in archived_by_table.get(tname, [])}
+                        tbl_diffs = _verify_full_table_unrecorded_diffs_via_backend(
+                            p_cur=p_cur,
+                            backend=backend,
+                            domain=domain,
+                            table=tname,
+                            cols=cols,
+                            pk_cols=pk_cols,
+                            recorded_pks=set(),
+                            archived_pks=arch_pks,
+                            verification_mode="full_table_pre_unfreeze",
+                            ignore_d1_only_rows=False,
+                        )
+                        tables_checked += 1
+                        diffs.extend(tbl_diffs)
+    finally:
+        if owns_sqlite and isinstance(backend, SqliteD1BatchWriter):
+            backend.close_all()
+
+    receipt: dict[str, Any] = {
+        "schema_version": PRE_UNFREEZE_COMPARE_SCHEMA_VERSION,
+        "git_sha": common.git_head_sha(),
+        "started_at": started_at,
+        "finished_at": common.utc_now_iso(),
+        "t0_utc": t0_utc,
+        "domains": list(domains),
+        "tables_checked": tables_checked,
+        "diff_count": len(diffs),
+        "diffs": diffs,
+        "exact_match": len(diffs) == 0,
+        "elapsed_sec": round(time.monotonic() - t_start, 4),
+        "status": "PASS" if len(diffs) == 0 else "DIFF_FOUND",
+    }
+    common.assert_receipt_clean(receipt)
+    if out_path is not None:
+        common.atomic_write_json(out_path, receipt)
+    if abort_on_diff and len(diffs) > 0:
+        raise ReconciliationMismatchError(
+            f"pre_unfreeze_full_table_diff_found:{len(diffs)}:{json.dumps(diffs[:10], ensure_ascii=False)}"
+        )
     return receipt
 
 
@@ -2266,9 +2699,12 @@ def run_post_flip_full_table_audit(
     rev: str = "HEAD",
     out_path: Path | None = None,
 ) -> dict[str, Any]:
-    """SPEC §8.2 #4 (Phase 2 post-flip full-table audit within 24h):
-    Runs full-table compare across non-execution/non-paper domains AFTER KV has flipped back to `d1_only`.
-    NEVER blocks or reverts rollback; sets `alert_required=True` and invokes `alert_fn` on any diff or >24h breach.
+    """SPEC §8.2 #4 + CR r3 SA #3 (Phase 2 post-flip 24h audit):
+    Compares ONLY pre-rollback rows (rows present in PG at rollback) against D1 across
+    non-execution/non-paper domains AFTER schedulers resume. Newly written D1 rows created after
+    unfreeze are ignored (counted in `post_rollback_new_d1_rows_ignored`) so normal trading writes
+    never cause false alerts! NEVER blocks rollback; sets `alert_required=True` and invokes
+    `alert_fn` on any pre-rollback row diff/deletion or >24h breach.
     """
     if psycopg is None:
         raise RuntimeError("psycopg is required for post-flip full-table audit")
@@ -2293,6 +2729,7 @@ def run_post_flip_full_table_audit(
 
     diffs: list[dict[str, Any]] = []
     verification_modes: dict[str, dict[str, str]] = {}
+    ignored_new_d1_counts: list[int] = []
     tables_checked = 0
 
     try:
@@ -2331,6 +2768,8 @@ def run_post_flip_full_table_audit(
                             recorded_pks=set(),
                             archived_pks=arch_pks,
                             verification_mode="full_table_post_flip",
+                            ignore_d1_only_rows=True,
+                            ignored_d1_only_out=ignored_new_d1_counts,
                         )
                         dom_modes[tname] = "full_table_post_flip"
                         tables_checked += 1
@@ -2368,6 +2807,8 @@ def run_post_flip_full_table_audit(
         "within_24h": within_24h,
         "domains": list(domains),
         "tables_checked": tables_checked,
+        "pre_rollback_rows_only": True,
+        "post_rollback_new_d1_rows_ignored": sum(ignored_new_d1_counts),
         "diff_count": len(diffs),
         "diffs": diffs,
         "verification_modes": verification_modes,

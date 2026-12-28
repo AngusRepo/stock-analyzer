@@ -29,10 +29,11 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -76,6 +77,117 @@ EXTERNAL_RECEIPT_MAX_AGE_HOURS: dict[str, int] = {
     "infra_prereqs_receipt": 24,
 }
 
+# CR r3 SA #2: Paths whose modification between receipt `git_sha` and cutover HEAD invalidates
+# prior external receipts (PG SQL registry, DB adapters/routing, SQL inventories, sv_compat/,
+# and all write-path code across Worker / Controller / Gateway / Cloud SQL tools).
+RECEIPT_SENSITIVE_PATH_PREFIXES: tuple[str, ...] = (
+    "worker/src/lib/",
+    "worker/src/routes/",
+    "worker/src/monitoring/",
+    "worker/src/node-runner/",
+    "worker/src/index.ts",
+    "worker/domain-schemas/",
+    "worker/domain-migrations/",
+    "worker/wrangler",
+    "ml-controller/",
+    "shioaji-proxy/",
+    "scripts/cloudsql/pg_migrations/",
+    "scripts/cloudsql/p5_",
+    "scripts/cloudsql/pg_native_routing_switch.py",
+    "scripts/cloudsql/build_pg_ddl.py",
+    "scripts/cloudsql/load_pg_domain.py",
+    "scripts/cloudsql/export_d1_domain.py",
+    "scripts/cloudsql/capture_prod_schema.py",
+    "scripts/cloudsql/roles_w4.sql",
+    "scripts/cloudsql/grants_w4.sql",
+    "scripts/cloudsql/kv_routing_runtime_registry.json",
+    "scripts/cloudsql/all_sql_inventory.json",
+    "scripts/cloudsql/inventory_all_sql.py",
+    "scripts/cloudsql/scan_domain_writers.py",
+    "scripts/cloudsql/scan_learning_writers.py",
+    "scripts/cloudsql/learning_dynamic_sql_dispositions.json",
+)
+RECEIPT_SENSITIVE_SUFFIXES: tuple[str, ...] = (
+    "_writer_inventory.json",
+    "_registry.json",
+)
+
+
+def is_receipt_sensitive_path(rel_path: str) -> bool:
+    """Return True if a repo-relative path affects PG SQL registry, adapters, SQL inventory, sv_compat, or writers."""
+    norm = str(rel_path or "").strip().replace("\\", "/").lstrip("./")
+    if not norm:
+        return True
+    # Ignore pure test files under worker/src/ so adding tests does not needlessly invalidate receipts.
+    if norm.startswith("worker/src/") and (norm.endswith(".test.ts") or norm.endswith(".spec.ts")):
+        return False
+    if norm.startswith("ml-controller/tests/") or norm.startswith("scripts/cloudsql/tests/"):
+        return False
+    for prefix in RECEIPT_SENSITIVE_PATH_PREFIXES:
+        if norm == prefix or norm.startswith(prefix):
+            return True
+    for suffix in RECEIPT_SENSITIVE_SUFFIXES:
+        if norm.startswith("scripts/cloudsql/") and norm.endswith(suffix):
+            return True
+    return False
+
+
+def _git_diff_changed_files(base_sha: str, head_sha: str) -> list[str]:
+    """Return changed repo-relative paths between `base_sha` and `head_sha`; raise on any git failure."""
+    verify = subprocess.run(
+        ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
+        cwd=str(common.REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if verify.returncode != 0:
+        raise RuntimeError(f"git_commit_unknown:{base_sha}")
+    res = subprocess.run(
+        ["git", "diff", "--name-only", f"{base_sha}..{head_sha}"],
+        cwd=str(common.REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"git_diff_failed:{res.returncode}")
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def check_receipt_git_sha_freshness(
+    receipt_sha: str,
+    head_sha: str,
+    *,
+    diff_files_fn: Callable[[str, str], Sequence[str]] | None = None,
+) -> tuple[bool, list[str], str | None]:
+    """CR r3 SA #2: Semantic git_sha validation.
+
+    - Exact match (`receipt_sha == head_sha`): valid immediately.
+    - Different valid 40-hex SHA: compare changed files via `git diff receipt_sha..head_sha`.
+      - If diff fails / commit unavailable -> FAIL CLOSED (`git_sha_diff_unavailable`).
+      - If zero sensitive files changed -> valid (receipt does not need re-run!).
+      - If any sensitive file changed -> invalid (`git_sha_relevant_files_changed`) + exact changed file list.
+    """
+    clean_sha = str(receipt_sha or "").strip()
+    if not clean_sha or clean_sha == "unknown" or not _GIT_SHA_RE.fullmatch(clean_sha):
+        return False, [], "git_sha"
+    if not head_sha or head_sha == "unknown" or not _GIT_SHA_RE.fullmatch(head_sha):
+        return False, [], "git_sha"
+    if clean_sha == head_sha:
+        return True, [], None
+    fn = diff_files_fn or _git_diff_changed_files
+    try:
+        changed = list(fn(clean_sha, head_sha))
+    except Exception:
+        return False, [], "git_sha_diff_unavailable"
+    relevant = sorted({p for p in changed if is_receipt_sensitive_path(p)})
+    if relevant:
+        return False, relevant, "git_sha_relevant_files_changed"
+    return True, [], None
+
 
 def load_external_receipt_schemas(path: Path | None = None) -> dict[str, Any]:
     """Load machine-checkable SPEC §8.2 #7 schema contract for the 6 external receipts."""
@@ -92,20 +204,25 @@ def validate_external_receipt_envelope(
     receipt_name: str,
     expected_schema_version: str,
     max_age_hours: int | None = None,
-    require_formal_target: bool = True,
+    require_formal_target: bool | None = None,
     now_utc: dt.datetime | None = None,
     raw_file_sha256: str | None = None,
     check_raw_file: bool = False,
+    diff_files_fn: Callable[[str, str], Sequence[str]] | None = None,
+    changed_files_out: list[str] | None = None,
 ) -> list[str]:
-    """SPEC §8.2 #7 strict validator for the 6 external gate receipts.
+    """SPEC §8.2 #7 + CR r3 SA #1 & SA #2 strict validator for the 6 external gate receipts.
 
     Enforces:
       - exact `schema_version`
-      - `git_sha` matches current checkout HEAD (valid 40-hex, not 'unknown')
+      - `git_sha` matches HEAD OR git diff `receipt_sha..HEAD` touches zero sensitive PG/adapter/
+        inventory/sv_compat/writer paths (fail-closed if diff unavailable; SA #2)
       - `started_at` and `finished_at` valid UTC ISO-8601, `started_at <= finished_at`,
         and `finished_at` is neither stale (> max_age_hours) nor in the future
-      - `target` in ('formal', 'trial'), and strictly `'formal'` when `require_formal_target=True`
-      - `raw_output_sha256` valid 64-hex SHA-256 digest
+      - `target` allowed per `p5_receipt_schemas.json` (`allowed_targets` for this receipt_name;
+        SA #1: `w5_parity_receipt` & `premarket_latency_receipt` allow `trial` WITH `database_name`,
+        the other 4 require `formal`)
+      - `raw_output_sha256` valid 64-hex SHA-256 digest matching `<name>_raw.json`
     Returns a list of machine-readable problem codes (empty list == valid).
     """
     problems: list[str] = []
@@ -114,8 +231,13 @@ def validate_external_receipt_envelope(
 
     git_sha = str(receipt.get("git_sha") or "").strip()
     head_sha = common.git_head_sha()
-    if not git_sha or git_sha == "unknown" or not _GIT_SHA_RE.fullmatch(git_sha) or git_sha != head_sha:
-        problems.append("git_sha")
+    sha_ok, rel_changed, sha_err = check_receipt_git_sha_freshness(
+        git_sha, head_sha, diff_files_fn=diff_files_fn
+    )
+    if not sha_ok:
+        problems.append(sha_err or "git_sha")
+        if changed_files_out is not None and rel_changed:
+            changed_files_out.extend(rel_changed)
 
     started_raw = receipt.get("started_at")
     finished_raw = receipt.get("finished_at")
@@ -149,11 +271,28 @@ def validate_external_receipt_envelope(
         if age_sec < -60.0 or age_sec > limit_hours * 3600:
             problems.append("stale")
 
+    # SA #1: Enforce per-receipt `allowed_targets` and `require_database_name_when_trial` from p5_receipt_schemas.json.
+    schemas = load_external_receipt_schemas()
+    rec_schema = (schemas.get("receipts") or {}).get(receipt_name) or {}
+    if require_formal_target is True:
+        allowed_targets = ("formal",)
+        require_db_when_trial = False
+    elif require_formal_target is False:
+        allowed_targets = ("formal", "trial")
+        require_db_when_trial = bool(rec_schema.get("require_database_name_when_trial", False))
+    else:
+        allowed_targets = tuple(str(t).strip().lower() for t in (rec_schema.get("allowed_targets") or ("formal",)))
+        require_db_when_trial = bool(rec_schema.get("require_database_name_when_trial", False))
+
     target_val = str(receipt.get("target") or "").strip().lower()
     if target_val not in ("formal", "trial"):
         problems.append("missing_or_invalid_target")
-    elif require_formal_target and target_val != "formal":
+    elif target_val not in allowed_targets:
         problems.append("non_formal_target")
+    elif target_val == "trial" and require_db_when_trial:
+        db_name = str(receipt.get("database_name") or "").strip()
+        if not db_name:
+            problems.append("missing_database_name")
 
     raw_sha = str(receipt.get("raw_output_sha256") or "").strip().lower()
     if not raw_sha or not _SHA256_RE.fullmatch(raw_sha):
@@ -191,11 +330,23 @@ def _past_weekday(raw: Any, max_age_days: int) -> dt.date | None:
     return day if day.weekday() < 5 and 0 <= (_today_tw() - day).days <= max_age_days else None
 
 
-def _raw_provenance_problems(receipt: Mapping[str, Any], *, time_field: str, max_age_hours: int) -> list[str]:
-    """A gate receipt must come from this checkout, recently. (Not a signature: a determined forger still passes.)"""
+def _raw_provenance_problems(
+    receipt: Mapping[str, Any],
+    *,
+    time_field: str,
+    max_age_hours: int,
+    diff_files_fn: Callable[[str, str], Sequence[str]] | None = None,
+    changed_files_out: list[str] | None = None,
+) -> list[str]:
+    """A gate receipt must come from this checkout (or a version with no sensitive PG/writer diffs), recently."""
     problems: list[str] = []
-    if receipt.get("git_sha") in (None, "unknown") or receipt.get("git_sha") != common.git_head_sha():
-        problems.append("git_sha")
+    sha_ok, rel_changed, sha_err = check_receipt_git_sha_freshness(
+        str(receipt.get("git_sha") or ""), common.git_head_sha(), diff_files_fn=diff_files_fn
+    )
+    if not sha_ok:
+        problems.append(sha_err or "git_sha")
+        if changed_files_out is not None and rel_changed:
+            changed_files_out.extend(rel_changed)
     try:
         ts = common.parse_utc_iso(str(receipt.get(time_field)))
         age = (common.parse_utc_iso(common.utc_now_iso()) - ts).total_seconds()
@@ -327,6 +478,7 @@ def evaluate_cutover_gates(
     pg_dsn: str | None = None,
     rev: str = "HEAD",
     require_raw_receipts: bool = False,
+    diff_files_fn: Callable[[str, str], Sequence[str]] | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate all 8 mandatory cutover gates fail-closed and return GO or NO_GO report."""
@@ -375,8 +527,15 @@ def evaluate_cutover_gates(
             )
         ]
         provenance: list[str] = []
+        ei_changed_files: list[str] = []
         if raw_mode:
-            provenance = _raw_provenance_problems(ei, time_field="completed_at_utc", max_age_hours=24)
+            provenance = _raw_provenance_problems(
+                ei,
+                time_field="completed_at_utc",
+                max_age_hours=24,
+                diff_files_fn=diff_files_fn,
+                changed_files_out=ei_changed_files,
+            )
             if ei.get("mode") != "prod" or ei.get("formal_db") != "stockvision":
                 provenance.append("not_formal_import")
             if (ei.get("changelog_triggers") or {}).get("ok") is not True:
@@ -399,6 +558,7 @@ def evaluate_cutover_gates(
                 "source": "raw_export_import_receipt",
                 "status": ei.get("status"),
                 "provenance_problems": provenance,
+                "changed_relevant_files": ei_changed_files,
                 "missing_domains": missing_doms,
                 "failing_domains": bad_doms,
             },
@@ -431,6 +591,7 @@ def evaluate_cutover_gates(
     scope_rec = evidence.get("scope_audit_receipt")
     if isinstance(scope_rec, Mapping):
         scope_missing = scope_rec.get("db_routing_scope_missing")
+        scope_changed_files: list[str] = []
         scope_problems = (
             validate_external_receipt_envelope(
                 scope_rec,
@@ -438,6 +599,8 @@ def evaluate_cutover_gates(
                 raw_file_sha256=raw_shas.get("scope_audit_receipt"),
                 check_raw_file=True,
                 expected_schema_version=SCOPE_AUDIT_SCHEMA_VERSION,
+                diff_files_fn=diff_files_fn,
+                changed_files_out=scope_changed_files,
             )
             if raw_mode
             else ([] if scope_rec.get("schema_version") == SCOPE_AUDIT_SCHEMA_VERSION else ["schema_version"])
@@ -451,6 +614,7 @@ def evaluate_cutover_gates(
                 "value": scope_missing,
                 "required": 0,
                 "provenance_problems": scope_problems,
+                "changed_relevant_files": scope_changed_files,
             },
         )
     elif raw_mode:
@@ -481,6 +645,7 @@ def evaluate_cutover_gates(
                     bad_reg[d] = v
         else:
             bad_reg["*"] = "missing_map"
+        reg_changed_files: list[str] = []
         reg_problems = (
             validate_external_receipt_envelope(
                 reg_rec,
@@ -488,6 +653,8 @@ def evaluate_cutover_gates(
                 raw_file_sha256=raw_shas.get("registry_receipt"),
                 check_raw_file=True,
                 expected_schema_version=REGISTRY_AUDIT_SCHEMA_VERSION,
+                diff_files_fn=diff_files_fn,
+                changed_files_out=reg_changed_files,
             )
             if raw_mode
             else ([] if reg_rec.get("schema_version") == REGISTRY_AUDIT_SCHEMA_VERSION else ["schema_version"])
@@ -501,6 +668,7 @@ def evaluate_cutover_gates(
                 "failing_domains": bad_reg,
                 "checked_domains": target_domains,
                 "provenance_problems": reg_problems,
+                "changed_relevant_files": reg_changed_files,
             },
         )
     elif raw_mode:
@@ -526,6 +694,7 @@ def evaluate_cutover_gates(
     if not isinstance(w5, Mapping):
         _record("w5_e2e_parity_3day", False, {"reason": "missing_w5_3day_parity_receipt"})
     else:
+        w5_changed_files: list[str] = []
         w5_problems = (
             validate_external_receipt_envelope(
                 w5,
@@ -533,6 +702,8 @@ def evaluate_cutover_gates(
                 raw_file_sha256=raw_shas.get("w5_parity_receipt"),
                 check_raw_file=True,
                 expected_schema_version=W5_PARITY_SCHEMA_VERSION,
+                diff_files_fn=diff_files_fn,
+                changed_files_out=w5_changed_files,
             )
             if raw_mode
             else []
@@ -563,6 +734,9 @@ def evaluate_cutover_gates(
                 "unexplained_diffs": unexplained,
                 "failing_domains": bad_w5_doms,
                 "provenance_problems": w5_problems,
+                "changed_relevant_files": w5_changed_files,
+                "target": w5.get("target"),
+                "database_name": w5.get("database_name"),
             },
         )
 
@@ -578,8 +752,17 @@ def evaluate_cutover_gates(
         # SA #4: If drill reports extrapolated_full_day_sec, that must ALSO be < 1800s!
         extrapolated = rb.get("extrapolated_full_day_sec")
         # A drill of a few rows proves nothing about a trading day, so raw mode requires the full-day number.
+        drill_changed_files: list[str] = []
         drill_problems = (
-            _raw_provenance_problems(rb, time_field="completed_at_utc", max_age_hours=14 * 24) if raw_mode else []
+            _raw_provenance_problems(
+                rb,
+                time_field="completed_at_utc",
+                max_age_hours=14 * 24,
+                diff_files_fn=diff_files_fn,
+                changed_files_out=drill_changed_files,
+            )
+            if raw_mode
+            else []
         )
         extrap_ok = not raw_mode
         if extrapolated is not None:
@@ -609,6 +792,7 @@ def evaluate_cutover_gates(
                 "rollback_wall_clock_sec": rb_elapsed,
                 "extrapolated_full_day_sec": extrapolated,
                 "provenance_problems": drill_problems,
+                "changed_relevant_files": drill_changed_files,
                 "sla_max_sec": common.ROLLBACK_SLA_MAX_SECONDS,
                 "reconciliation_diff_count": rb_reconcile_diff,
             },
@@ -619,6 +803,7 @@ def evaluate_cutover_gates(
     if not isinstance(prior, Mapping):
         _record("prior_trading_day_clean", False, {"reason": "missing_prior_trading_day_receipt"})
     else:
+        prior_changed_files: list[str] = []
         prior_problems = (
             validate_external_receipt_envelope(
                 prior,
@@ -626,6 +811,8 @@ def evaluate_cutover_gates(
                 raw_file_sha256=raw_shas.get("prior_day_receipt"),
                 check_raw_file=True,
                 expected_schema_version=PRIOR_DAY_SCHEMA_VERSION,
+                diff_files_fn=diff_files_fn,
+                changed_files_out=prior_changed_files,
             )
             if raw_mode
             else []
@@ -644,6 +831,7 @@ def evaluate_cutover_gates(
                 "trading_date": trading_date,
                 "failures": failures,
                 "provenance_problems": prior_problems,
+                "changed_relevant_files": prior_changed_files,
             },
         )
 
@@ -652,6 +840,7 @@ def evaluate_cutover_gates(
     if not isinstance(pm, Mapping):
         _record("premarket_latency_budget", False, {"reason": "missing_premarket_latency_evidence"})
     else:
+        pm_changed_files: list[str] = []
         pm_problems = (
             validate_external_receipt_envelope(
                 pm,
@@ -659,6 +848,8 @@ def evaluate_cutover_gates(
                 raw_file_sha256=raw_shas.get("premarket_latency_receipt"),
                 check_raw_file=True,
                 expected_schema_version=PREMARKET_LATENCY_SCHEMA_VERSION,
+                diff_files_fn=diff_files_fn,
+                changed_files_out=pm_changed_files,
             )
             if raw_mode
             else []
@@ -681,6 +872,9 @@ def evaluate_cutover_gates(
                 "deadline_tw": PREMARKET_DEADLINE_HHMM,
                 "deadline_met": deadline_met_flag,
                 "provenance_problems": pm_problems,
+                "changed_relevant_files": pm_changed_files,
+                "target": pm.get("target"),
+                "database_name": pm.get("database_name"),
             },
         )
 
@@ -700,8 +894,15 @@ def evaluate_cutover_gates(
         missing_pre_doms = [d for d in target_domains if d not in pre_domains]
         pre_schema_ok = (not raw_mode) or (strict_pre.get("schema_version") == STRICT_PRECHECK_SCHEMA_VERSION)
         pre_problems: list[str] = []
+        pre_changed_files: list[str] = []
         if raw_mode:
-            pre_problems = _raw_provenance_problems(strict_pre, time_field="evaluated_at_utc", max_age_hours=24)
+            pre_problems = _raw_provenance_problems(
+                strict_pre,
+                time_field="evaluated_at_utc",
+                max_age_hours=24,
+                diff_files_fn=diff_files_fn,
+                changed_files_out=pre_changed_files,
+            )
             if strict_pre.get("target") != "prod" or strict_pre.get("action") != "apply":
                 pre_problems.append("not_prod_apply")
         pre_ok = (
@@ -713,6 +914,7 @@ def evaluate_cutover_gates(
         )
         infra_missing: list[str] = []
         infra_provenance: list[str] = []
+        infra_changed_files: list[str] = []
         if isinstance(infra_pre, Mapping):
             if raw_mode:
                 infra_provenance = validate_external_receipt_envelope(
@@ -721,6 +923,8 @@ def evaluate_cutover_gates(
                     raw_file_sha256=raw_shas.get("infra_prereqs_receipt"),
                     check_raw_file=True,
                     expected_schema_version=PREREQ_CHECKS_SCHEMA_VERSION,
+                    diff_files_fn=diff_files_fn,
+                    changed_files_out=infra_changed_files,
                 )
                 for p_err in infra_provenance:
                     infra_missing.append(f"infra_provenance:{p_err}")
@@ -751,6 +955,7 @@ def evaluate_cutover_gates(
                 "strict_enableable": strict_pre.get("strict_enableable") is True,
                 "missing_domains": missing_pre_doms,
                 "provenance_problems": pre_problems,
+                "changed_relevant_files": sorted(set(pre_changed_files) | set(infra_changed_files)),
                 "infra_provenance_problems": infra_provenance,
                 "infra_prereq_failures": infra_missing,
                 "kv_runtime_registry_valid": registry_valid,

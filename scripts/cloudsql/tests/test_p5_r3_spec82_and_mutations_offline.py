@@ -83,9 +83,9 @@ def test_spec82_2_write_freeze_flag_written_first_then_wait_120s_then_probe_serv
     # Service status endpoint starts as frozen=False BEFORE kv_put + 120s wait, and returns frozen=True AFTER!
     def opener(req: Any, timeout: int = 30) -> _Resp:
         url = req.full_url
-        if "modal" in url:
-            events.append("probe:modal")
-            return _Resp({"active_calls": 0})
+        if "/d1/database/" in url:
+            events.append("probe:worker_running_tickets")
+            return _Resp({"success": True, "result": [{"results": [{"cnt": 0}], "success": True}]})
         if "worker" in url or "controller" in url:
             events.append(f"probe:{url}")
             flag = json.loads(kv.get(common.WRITE_FREEZE_KV_KEY) or "{}")
@@ -96,11 +96,11 @@ def test_spec82_2_write_freeze_flag_written_first_then_wait_120s_then_probe_serv
     probes = {
         "cloud_run_jobs": lambda: 0,
         "cloudflare_queues": lambda: 0,
-        "modal_callbacks": lambda: freeze_writes.probe_http_inflight_endpoint(
-            probe_name="modal_callbacks",
-            url="https://example.invalid/modal-status",
+        "worker_running_tickets": lambda: freeze_writes.probe_worker_running_tickets_d1(
+            account_id="a" * 32,
+            api_token="tok",
+            ops_database_id="ops-db-id",
             opener=opener,
-            require_active_count_only=True,
         ),
         "admin_apis": lambda: freeze_writes.probe_services_write_freeze_status(
             service_urls={
@@ -132,10 +132,10 @@ def test_spec82_2_write_freeze_flag_written_first_then_wait_120s_then_probe_serv
     idx_sleep = events.index("sleep:120.0")
     idx_probe_worker = events.index("probe:https://example.invalid/worker-freeze")
     idx_probe_ctrl = events.index("probe:https://example.invalid/controller-freeze")
-    idx_probe_modal = events.index("probe:modal")
+    idx_probe_tickets = events.index("probe:worker_running_tickets")
     assert idx_put < idx_sleep < idx_probe_worker
     assert idx_sleep < idx_probe_ctrl
-    assert idx_sleep < idx_probe_modal
+    assert idx_sleep < idx_probe_tickets
 
 
 def test_spec82_3_modal_probe_requires_active_calls_and_fails_closed_if_unreadable() -> None:
@@ -618,7 +618,7 @@ def test_cr_r2_mut3_prod_probe_returning_none_fails_closed(tmp_path: Path) -> No
             go=True,
             list_scheduler_states_fn=lambda: dict(states),
             pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
-            writer_probes={**QUIET, "modal_callbacks": lambda: None},
+            writer_probes={**QUIET, "worker_running_tickets": lambda: None},
             out_path=tmp_path / "freeze_none1.json",
         )
     states2 = _job_states()

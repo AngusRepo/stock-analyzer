@@ -59,6 +59,13 @@ CHANGELOG_MIGRATION_PATH: Path = (
 CHANGELOG_TABLE_FQN = "sv_compat.p5_cutover_changelog_v1"
 CHANGELOG_TRIGGER_PREFIX = "p5_chg_trg_"
 
+# CR r3 D1: Worker background execution tickets running window (minutes).
+WORKER_RUNNING_TICKETS_WINDOW_MINUTES = 20
+
+# CR r3 SA #5: Changelog trigger overhead budgets (per-statement ms & largest daily batch sec).
+TRIGGER_OVERHEAD_MAX_PER_STMT_MS = 0.2
+TRIGGER_OVERHEAD_MAX_DAILY_BATCH_SEC = 5.0
+
 # SA Decision #9: All originally-enabled jobs must be restored before 2027-01-10 20:00 TW.
 SCHEDULER_RESTORE_DEADLINE_TW = "2027-01-10T20:00:00+08:00"
 

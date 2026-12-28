@@ -131,6 +131,7 @@ def run_rollback_to_d1(
             pause_fn=pause_fn,
             kv_put=kv_put,
             kv_get=kv_get,
+            ops_tickets_pg_dsn=(pg_dsn if target == "prod" else None),
             active_freeze_receipt=freeze_receipt,
             sleeper=sleeper,
             out_path=out_path.with_suffix(".freeze.json") if out_path is not None else None,
@@ -167,6 +168,7 @@ def run_rollback_to_d1(
         allow_custom_order=allow_custom_order,
         r2_archive_dir=r2_archive_dir,
         freeze_receipt=freeze_receipt,
+        freeze_active=bool(apply),
         checkpoint_file=checkpoint_file,
         rev=rev,
         apply=apply,
@@ -335,10 +337,58 @@ def run_rollback_to_d1(
             f"REFUSED: rollback wall-clock {rollback_wall_clock_sec}s exceeded SLA {max_rollback_sec}s"
         )
 
+    # ── Step 4B (CR r3 SA #3): Full-table exact 0-diff compare AFTER write-back finishes,
+    #    BEFORE unfreezing / re-enabling schedulers! Must be 0-diff before Step 5 unfreeze! ──
+    pre_unfreeze_compare: dict[str, Any] | None = None
+    if apply:
+        s4b_t0 = time.monotonic()
+        s4b_start = common.utc_now_iso()
+        pre_unfreeze_compare = backfill_mod.run_pre_unfreeze_full_table_compare(
+            domains=ordered_domains,
+            t0_utc=t0_utc,
+            pg_dsn=pg_dsn,
+            sqlite_dir=sqlite_dir,
+            d1_backend=d1_backend,
+            allow_formal_pg=(target == "prod"),
+            r2_archive_dir=r2_archive_dir,
+            rev=rev,
+            abort_on_diff=False,
+        )
+        step_timings["step4b_pre_unfreeze_full_table_compare"] = {
+            "start_utc": s4b_start,
+            "end_utc": common.utc_now_iso(),
+            "elapsed_sec": round(time.monotonic() - s4b_t0, 4),
+            "tables_checked": pre_unfreeze_compare["tables_checked"],
+            "diff_count": pre_unfreeze_compare["diff_count"],
+            "exact_match": pre_unfreeze_compare["exact_match"],
+            "status": pre_unfreeze_compare["status"],
+        }
+        if int(pre_unfreeze_compare["diff_count"]) != 0:
+            if out_path is not None:
+                common.atomic_write_json(
+                    out_path,
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "action": "apply",
+                        "target": target,
+                        "domains": ordered_domains,
+                        "reconciliation_diff_count": int(pre_unfreeze_compare["diff_count"]),
+                        "pre_unfreeze_full_table_compare": pre_unfreeze_compare,
+                        "unfreeze_blocked": True,
+                        "step_timings": step_timings,
+                        "status": "PRE_UNFREEZE_VERIFY_FAILED",
+                    },
+                )
+            raise backfill_mod.ReconciliationMismatchError(
+                f"pre_unfreeze_full_table_diff_found:{pre_unfreeze_compare['diff_count']}:"
+                f"{json.dumps(pre_unfreeze_compare['diffs'][:10], ensure_ascii=False)}"
+            )
+
     # ── Step 5 (outside 30-min SLA per #798 §6 #7 & SA #9): Restore ONLY originally-enabled jobs ──
     resumed_d1_retention_jobs: list[str] = []
     resumed_write_schedulers: list[str] = []
-    if apply and resume_d1_retention and reconcile_diff == 0:
+    pre_unfreeze_ok = (pre_unfreeze_compare is not None and int(pre_unfreeze_compare["diff_count"]) == 0)
+    if apply and resume_d1_retention and reconcile_diff == 0 and pre_unfreeze_ok:
         s5_t0 = time.monotonic()
         s5_start = common.utc_now_iso()
         # Prod: this run's own freeze already carries the cutover states when that freeze was never released.
@@ -404,6 +454,16 @@ def run_rollback_to_d1(
         "checkpoint_role": backfill_receipt.get("checkpoint_role", "log_only"),
         "unrecorded_diff_check": backfill_receipt["unrecorded_diff_check"],
         "unrecorded_diff_verification_modes": backfill_receipt.get("unrecorded_diff_verification_modes", {}),
+        "pre_unfreeze_full_table_compare": (
+            {
+                "tables_checked": pre_unfreeze_compare["tables_checked"],
+                "diff_count": pre_unfreeze_compare["diff_count"],
+                "exact_match": pre_unfreeze_compare["exact_match"],
+                "status": pre_unfreeze_compare["status"],
+            }
+            if pre_unfreeze_compare is not None
+            else None
+        ),
         "post_flip_full_audit_required_within_24h": bool(
             any(d not in backfill_mod.FULL_PRE_FLIP_DOMAINS for d in ordered_domains)
         ),

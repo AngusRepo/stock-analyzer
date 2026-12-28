@@ -1,4 +1,4 @@
--- pg-migrate: kind=additive
+-- pg-migrate: kind=destructive
 -- pg-migrate: tx=on
 -- pg-migrate: baseline=run
 -- ============================================================================
@@ -13,7 +13,7 @@
 --   execution, ops, paper) and block TRUNCATE fail-closed
 --   (`p5_cutover_truncate_forbidden`).
 --
--- Performance Design (< 10% write overhead on largest `market` batch):
+-- Performance Design (SA #5: <= 0.2 ms/stmt, <= 5.0 s max daily batch):
 --   - Statement-level transition tables (`REFERENCING NEW TABLE AS new_rows` /
 --     `OLD TABLE AS old_rows`) write ONE compact batch row per SQL statement
 --     using `ARRAY(SELECT pk_col::text FROM new_rows)` (for single-column PKs)
@@ -23,10 +23,12 @@
 --   - ZERO secondary indexes on `sv_compat.p5_cutover_changelog_v1` during
 --     normal writes (append-only heap; emergency rollback scans sequentially).
 --
--- Lifecycle:
---   - Additive migration (`baseline=run`): safe to apply before cutover switch.
+-- Lifecycle (CR r3 D4 + SA #7):
+--   - Declared `kind=destructive` (`baseline=run`) because dynamic EXECUTE/SELECT
+--     DDL classification in PR #975 `pg_migrate.py check-ci` requires it; applied
+--     manually by M1-c on 1/9 with explicit Wei approval (never auto-deployed).
 --   - Removing these triggers / table after the rollback window permanently
---     closes is a DESTRUCTIVE migration requiring explicit Wei approval.
+--     closes is also a DESTRUCTIVE migration requiring explicit Wei approval.
 -- ============================================================================
 
 CREATE SCHEMA IF NOT EXISTS sv_compat;

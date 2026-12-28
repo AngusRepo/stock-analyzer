@@ -38,13 +38,18 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import p5_common as common  # noqa: E402
 
+try:
+    import psycopg
+except ImportError:  # pragma: no cover - offline CI without psycopg
+    psycopg = None  # type: ignore[assignment]
+
 SCHEMA_VERSION = "stockvision-p5-freeze-receipt-v1"
 UNFREEZE_SCHEMA_VERSION = "stockvision-p5-unfreeze-receipt-v1"
 PROD_WRITE_FREEZE_PROPAGATION_WAIT_SEC = 120.0
 REQUIRED_WRITER_PROBES: tuple[str, ...] = (
     "cloud_run_jobs",
     "cloudflare_queues",
-    "modal_callbacks",
+    "worker_running_tickets",
     "admin_apis",
 )
 
@@ -399,19 +404,128 @@ def probe_services_write_freeze_status(
     return total
 
 
+def probe_worker_running_tickets_d1(
+    *,
+    account_id: str | None = None,
+    api_token: str | None = None,
+    ops_database_id: str | None = None,
+    wrangler_toml: Path | None = None,
+    window_minutes: int = common.WORKER_RUNNING_TICKETS_WINDOW_MINUTES,
+    now_utc: dt.datetime | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> int:
+    """CR r3 D1: Verify `ops.scheduler_execution_tickets_v1` has 0 `status='running'` tickets started within 20 min (D1 REST)."""
+    import tomllib
+
+    acct = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    tok = (api_token or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+    if not acct or not tok:
+        raise WriteFreezeProbeUnknownError(
+            "worker_running_tickets_probe_unconfigured: missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN"
+        )
+    db_id = (ops_database_id or os.environ.get("CF_D1_OPS_DB_ID") or "").strip()
+    if not db_id:
+        toml_path = wrangler_toml or (common.REPO_ROOT / "worker" / "wrangler.toml")
+        try:
+            db_names = common.resolve_d1_database_names_from_wrangler(toml_path)
+            ops_name = db_names.get("ops")
+            cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            for entry in cfg.get("d1_databases") or []:
+                if entry.get("database_name") == ops_name and entry.get("database_id"):
+                    db_id = str(entry["database_id"]).strip()
+                    break
+        except Exception as exc:
+            raise WriteFreezeProbeUnknownError(
+                f"worker_running_tickets_ops_db_resolve_failed:{type(exc).__name__}"
+            ) from exc
+    if not db_id:
+        raise WriteFreezeProbeUnknownError("worker_running_tickets_probe_unconfigured: ops database_id missing")
+
+    ref_now = now_utc or dt.datetime.now(dt.timezone.utc)
+    cutoff_str = (ref_now - dt.timedelta(minutes=int(window_minutes))).strftime("%Y-%m-%d %H:%M:%S")
+    url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/d1/database/{db_id}/query"
+    sql = (
+        "SELECT COUNT(*) AS cnt FROM scheduler_execution_tickets_v1 "
+        "WHERE status = 'running' "
+        "  AND datetime(COALESCE(NULLIF(started_at, ''), NULLIF(accepted_at, ''), created_at)) >= datetime(?)"
+    )
+    body = json.dumps({"sql": sql, "params": [cutoff_str]}, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+    )
+    fn = opener or urllib.request.urlopen
+    try:
+        with fn(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(
+            f"worker_running_tickets_probe_failed:{common.sanitize_text(str(exc), (tok, acct, db_id))[:160]}"
+        ) from exc
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise WriteFreezeProbeUnknownError("worker_running_tickets_probe_unsuccessful")
+    result = payload.get("result")
+    if not isinstance(result, list) or not result or not isinstance(result[0], dict):
+        raise WriteFreezeProbeUnknownError("worker_running_tickets_probe_invalid_result")
+    rows = result[0].get("results")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        raise WriteFreezeProbeUnknownError("worker_running_tickets_probe_empty_result")
+    cnt = rows[0].get("cnt")
+    if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
+        raise WriteFreezeProbeUnknownError(f"worker_running_tickets_invalid_count:{cnt!r}")
+    return cnt
+
+
+def probe_worker_running_tickets_pg(
+    *,
+    pg_dsn: str,
+    window_minutes: int = common.WORKER_RUNNING_TICKETS_WINDOW_MINUTES,
+    now_utc: dt.datetime | None = None,
+) -> int:
+    """CR r3 D1: Verify `ops.scheduler_execution_tickets_v1` has 0 `status='running'` tickets started within 20 min (PG)."""
+    if psycopg is None:
+        raise WriteFreezeProbeUnknownError("worker_running_tickets_pg_probe_failed: psycopg missing")
+    ref_now = now_utc or dt.datetime.now(dt.timezone.utc)
+    cutoff_iso = (ref_now - dt.timedelta(minutes=int(window_minutes))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        with psycopg.connect(pg_dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL TIME ZONE 'UTC'")
+                cur.execute(
+                    "SELECT COUNT(*) FROM ops.scheduler_execution_tickets_v1 "
+                    "WHERE status = 'running' "
+                    "  AND COALESCE(NULLIF(started_at::text, ''), NULLIF(accepted_at::text, ''), created_at::text)::timestamptz >= %s::timestamptz",
+                    (cutoff_iso,),
+                )
+                row = cur.fetchone()
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(
+            f"worker_running_tickets_pg_probe_failed:{common.sanitize_text(str(exc))[:160]}"
+        ) from exc
+    if not row or isinstance(row[0], bool) or not isinstance(row[0], int) or row[0] < 0:
+        raise WriteFreezeProbeUnknownError(f"worker_running_tickets_pg_invalid_count:{row!r}")
+    return int(row[0])
+
+
 def build_prod_writer_probes(
     *,
     region: str = "asia-east1",
-    modal_status_url: str | None = None,
     admin_status_url: str | None = None,
     controller_status_url: str | None = None,
     gateway_status_url: str | None = None,
     admin_token: str | None = None,
+    ops_tickets_pg_dsn: str | None = None,
+    ops_database_id: str | None = None,
     opener: Callable[..., Any] | None = None,
     expected_freeze_version: str | None = None,
 ) -> dict[str, Callable[[], int | None]]:
-    """Construct real prod fail-closed writer probes across all 4 non-scheduler classes (SA #3 + SPEC §8.2 #2-#3)."""
-    modal_url = modal_status_url or os.environ.get("STOCKVISION_MODAL_STATUS_URL")
+    """Construct real prod fail-closed writer probes across all 4 non-scheduler classes (SA #3, CR r3 D1 + SA #4).
+
+    SA #4: Modal active-calls endpoint removed (ml-service has zero direct DB writes; guarded by static AST test).
+    D1: Added `worker_running_tickets` checking `ops.scheduler_execution_tickets_v1` (status='running' within 20 min == 0).
+    """
     worker_url = (
         admin_status_url
         or os.environ.get("STOCKVISION_WORKER_FREEZE_STATUS_URL")
@@ -425,16 +539,15 @@ def build_prod_writer_probes(
         "controller_write_freeze": ctrl_url,
         "execution_gateway": gateway_status_url or os.environ.get("STOCKVISION_GATEWAY_FREEZE_STATUS_URL"),
     }
+    tickets_probe: Callable[[], int] = (
+        (lambda: probe_worker_running_tickets_pg(pg_dsn=ops_tickets_pg_dsn))
+        if ops_tickets_pg_dsn
+        else (lambda: probe_worker_running_tickets_d1(ops_database_id=ops_database_id, opener=opener))
+    )
     return {
         "cloud_run_jobs": lambda: probe_cloud_run_inflight_gcloud(region=region),
         "cloudflare_queues": lambda: probe_cloudflare_queues_rest(opener=opener),
-        "modal_callbacks": lambda: probe_http_inflight_endpoint(
-            probe_name="modal_callbacks",
-            url=modal_url,
-            bearer_token=token,
-            opener=opener,
-            require_active_count_only=True,
-        ),
+        "worker_running_tickets": tickets_probe,
         "admin_apis": lambda: probe_services_write_freeze_status(
             service_urls=service_urls,
             bearer_token=token,
@@ -451,7 +564,6 @@ def build_prod_writer_probes(
 
 def _preflight_prod_probe_config(
     *,
-    modal_status_url: str | None = None,
     admin_status_url: str | None = None,
     controller_status_url: str | None = None,
     gateway_status_url: str | None = None,
@@ -464,9 +576,6 @@ def _preflight_prod_probe_config(
         raise WriteFreezeProbeUnknownError(
             "cloudflare_queues_probe_unconfigured: missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN"
         )
-    modal_url = (modal_status_url or os.environ.get("STOCKVISION_MODAL_STATUS_URL") or "").strip()
-    if not modal_url:
-        raise WriteFreezeProbeUnknownError("modal_callbacks_probe_unconfigured: status URL missing")
     worker_url = (
         admin_status_url
         or os.environ.get("STOCKVISION_WORKER_FREEZE_STATUS_URL")
@@ -630,10 +739,10 @@ def run_freeze_writes(
     drain_timeout_sec: float = 120.0,
     write_freeze_propagation_wait_sec: float | None = None,
     sleeper: Callable[[float], None] = time.sleep,
-    modal_status_url: str | None = None,
     worker_status_url: str | None = None,
     controller_status_url: str | None = None,
     gateway_status_url: str | None = None,
+    ops_tickets_pg_dsn: str | None = None,
     inflight_probe_fn: Callable[[], int] | None = None,
     writer_probes: Mapping[str, Callable[[], Any]] | None = None,
     list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
@@ -674,6 +783,8 @@ def run_freeze_writes(
     drain_elapsed_sec = 0.0
     write_freeze_waited_sec = 0.0
     write_freeze_flag_written_before_probe = False
+    pre_flag_queue_verified_empty = False
+    pre_flag_queue_backlog: int | None = None
     writer_probe_counts: dict[str, int] = {}
     baseline_counts: dict[str, dict[str, int]] = {}
     baseline_digests: dict[str, dict[str, dict[str, Any]]] = {}
@@ -824,19 +935,40 @@ def run_freeze_writes(
             effective_probes: Mapping[str, Callable[[], Any]] | None = writer_probes
             if effective_probes is None and inflight_probe_fn is None:
                 _preflight_prod_probe_config(
-                    modal_status_url=modal_status_url,
                     admin_status_url=worker_status_url,
                     controller_status_url=controller_status_url,
                     gateway_status_url=gateway_status_url,
                 )
                 effective_probes = build_prod_writer_probes(
                     region=location,
-                    modal_status_url=modal_status_url,
                     admin_status_url=worker_status_url,
                     controller_status_url=controller_status_url,
                     gateway_status_url=gateway_status_url,
+                    ops_tickets_pg_dsn=ops_tickets_pg_dsn,
                     expected_freeze_version=freeze_version if kv_put is not None else None,
                 )
+
+            # SA #6: BEFORE writing `db:maintenance:write_freeze` or pausing schedulers, confirm Cloudflare Queues
+            # backlog is strictly 0 (fail closed if non-empty or unreadable, leaving KV & schedulers untouched!).
+            if effective_probes is not None and "cloudflare_queues" in effective_probes:
+                try:
+                    q_before = effective_probes["cloudflare_queues"]()
+                except WriteFreezeProbeUnknownError:
+                    raise
+                except Exception as exc:
+                    raise WriteFreezeProbeUnknownError(
+                        f"pre_flag_cloudflare_queues_probe_failed:{common.sanitize_text(str(exc))[:160]}"
+                    ) from exc
+                if q_before is None or isinstance(q_before, bool) or not isinstance(q_before, int) or q_before < 0:
+                    raise WriteFreezeProbeUnknownError(
+                        f"REFUSED (SA #6): pre-flag cloudflare_queues returned unknown status {q_before!r}"
+                    )
+                pre_flag_queue_backlog = q_before
+                if q_before != 0:
+                    raise WriteFreezeProbeUnknownError(
+                        f"REFUSED (SA #6): cloudflare_queues backlog must be 0 before writing freeze flag (got {q_before})"
+                    )
+                pre_flag_queue_verified_empty = True
 
             # SA #9 / CR #18: Query live scheduler states BEFORE pausing!
             list_fn = list_scheduler_states_fn or (lambda: list_scheduler_states_gcloud(location=location))
@@ -994,6 +1126,8 @@ def run_freeze_writes(
         "paused_retention_jobs": paused_retention_verified,
         "paused_write_schedulers": paused_write_verified,
         "admin_write_freeze_verified": admin_write_freeze_verified,
+        "pre_flag_queue_verified_empty": pre_flag_queue_verified_empty,
+        "pre_flag_queue_backlog": pre_flag_queue_backlog,
         "write_freeze_flag_written_before_probe": write_freeze_flag_written_before_probe,
         "write_freeze_version": freeze_version if write_freeze_flag_written_before_probe else None,
         "write_freeze_propagation_wait_sec": write_freeze_waited_sec,
@@ -1236,10 +1370,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Seconds to wait after writing db:maintenance:write_freeze (default: 120s in prod, 0s in local)",
     )
-    p.add_argument("--modal-status-url", default=None)
     p.add_argument("--worker-freeze-status-url", default=None)
     p.add_argument("--controller-freeze-status-url", default=None)
     p.add_argument("--gateway-freeze-status-url", default=None)
+    p.add_argument(
+        "--ops-tickets-pg-dsn",
+        default=None,
+        help="Optional PG DSN for ops.scheduler_execution_tickets_v1 check (used during rollback freeze when ops is on PG; omit on cutover freeze to check ops D1)",
+    )
     p.add_argument("--out", type=Path, default=None, help="Output redacted receipt JSON path")
     return p
 
@@ -1282,10 +1420,10 @@ def main(argv: list[str] | None = None) -> int:
                 location=args.location,
                 drain_timeout_sec=args.drain_timeout_sec,
                 write_freeze_propagation_wait_sec=args.write_freeze_wait_sec,
-                modal_status_url=args.modal_status_url,
                 worker_status_url=args.worker_freeze_status_url,
                 controller_status_url=args.controller_freeze_status_url,
                 gateway_status_url=args.gateway_freeze_status_url,
+                ops_tickets_pg_dsn=args.ops_tickets_pg_dsn,
                 kv_put=kv_put,
                 kv_get=kv_get,
                 out_path=args.out,

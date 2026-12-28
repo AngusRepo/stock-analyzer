@@ -818,3 +818,108 @@ test('E2E LIVE PG16 #10: Swing daily-evidence failure alert uses its own dedup k
     await admin.end()
   }
 })
+
+// ─── 11. CR r2: a due swing exit whose state write fails is a missed sell ─────
+
+test('E2E LIVE PG16 #11: a due 20-session exit whose state write fails raises the sell-failure alert even after an earlier daily-evidence alert', { skip: SKIP_LIVE_PG, timeout: 45_000 }, async () => {
+  const admin = await openPgClient(LIVE_PG_URL)
+  registerPgSqlRegistry(createW3PackAPgRegistry())
+  const origNow = Date.now
+  const origErr = console.error
+  console.error = () => {}
+  const discordAlerts: string[] = []
+  const restoreFetch = installMockFetch({ '2330': makeQuote('2330', 100, 100, '2026-09-14T02:20:00.000Z') }, discordAlerts)
+  try {
+    await seedFullMarketAndRiskOnPg(admin)
+    await admin.query("INSERT INTO core.stocks (id, symbol, name, market, listing_market, sector) VALUES (50, '0050', 'ETF', 'TWSE', 'TWSE', 'ETF') ON CONFLICT DO NOTHING")
+    // 25 completed weekday sessions before 2026-09-14: the 20-session limit is already behind us.
+    await admin.query(`
+      INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, volume)
+      SELECT s.id, to_char(d, 'YYYY-MM-DD'), 100, 100, 100, 100, 1
+        FROM generate_series('2026-08-10'::timestamp, '2026-09-11'::timestamp, '1 day') d, (VALUES (1), (50)) s(id)
+       WHERE extract(isodow FROM d) < 6 ON CONFLICT DO NOTHING`)
+    const rules = swingExitRules(SWING_CFG)
+    await admin.query(`
+      INSERT INTO paper.paper_positions(
+        account_id, symbol, name, shares, avg_cost, entry_price, entry_date,
+        initial_stop, trailing_stop, highest_since_entry, stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json
+      ) VALUES (1, '2330', 'TSMC', 1000, 100, 100, '2026-08-10', 80, 80, 100, 2.0, 150, 160, 0, 1000, $1)
+    `, [writeSwingState({ version: 'canonical_trade_lifecycle_v1' },
+      { policy: SWING_POLICY_VERSION, entryDate: '2026-08-10', entryPrice: 100, entryOrLow: 80 }, rules)])
+    const env = await makeExitPgEnv()
+    const sellFailKey = `${SELL_FAILURE_ALERT_DEDUP_PREFIX}1:2026-09-14:2330`
+    const failOn = (match: (sql: string, values: readonly unknown[]) => boolean) => createInstrumentedPgClientFactory(LIVE_PG_URL, {
+      failQueryWhen: (sql, _index, values) => match(sql, values)
+        ? Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
+        : null,
+    })
+
+    // A morning price-history timeout: evidence only, nothing is known to be due yet.
+    Date.now = () => Date.parse('2026-09-14T10:20:00+08:00')
+    await runWithDbRouting(env, 'e2e_due_exit_read_fail', () => pollIntradayStopLoss(env), {
+      clientFactory: failOn((sql, values) => /market\.stock_prices/i.test(sql) && values.map(Number).includes(260)),
+    })
+    assert.equal(failureAlertsOnly(discordAlerts).length, 1)
+    assert.match(failureAlertsOnly(discordAlerts)[0], /swing daily evidence failed/i)
+    assert.equal(await env.KV.get(sellFailKey), null)
+
+    // The exit is due now, but its state write fails: nothing is sold, so this must be reported as a missed sell.
+    Date.now = () => Date.parse('2026-09-14T10:21:00+08:00')
+    const writeFails = failOn((sql) => /UPDATE\s+paper\.paper_positions\s+SET\s+trade_lifecycle_json/i.test(sql))
+    await runWithDbRouting(env, 'e2e_due_exit_write_fail', () => pollIntradayStopLoss(env), { clientFactory: writeFails })
+    assert.equal(((await admin.query("SELECT 1 FROM paper.paper_orders WHERE side='sell'")).rows as any[]).length, 0)
+    const alerts = failureAlertsOnly(discordAlerts)
+    assert.equal(alerts.length, 2, 'a due exit that was not sold must alert even after a daily-evidence alert')
+    assert.match(alerts[1], /sell failed/i)
+    assert.equal(await env.KV.get(sellFailKey), '1')
+
+    // EOD: same failure, still one missed-sell alert per symbol per day.
+    Date.now = () => Date.parse('2026-09-14T13:20:00+08:00')
+    await assert.rejects(runWithDbRouting(env, 'e2e_due_exit_eod', () => runEODExit(env), { clientFactory: writeFails }), /paper_eod_exit_incomplete:2330/)
+    assert.equal(failureAlertsOnly(discordAlerts).length, 2)
+
+    // Once the write works the same exit sells exactly once.
+    await runWithDbRouting(env, 'e2e_due_exit_recovers', () => runEODExit(env))
+    const orders = (await admin.query("SELECT note FROM paper.paper_orders WHERE side='sell'")).rows as any[]
+    assert.equal(orders.length, 1)
+    assert.match(String(orders[0].note), /swing_20_sessions/)
+  } finally {
+    console.error = origErr
+    Date.now = origNow
+    restoreFetch()
+    await admin.end()
+  }
+})
+
+test('E2E LIVE PG16 #12: an EOD daily-evidence failure also leaves the sell-failure alert unused', { skip: SKIP_LIVE_PG, timeout: 45_000 }, async () => {
+  const admin = await openPgClient(LIVE_PG_URL)
+  registerPgSqlRegistry(createW3PackAPgRegistry())
+  const origNow = Date.now
+  const origErr = console.error
+  console.error = () => {}
+  const discordAlerts: string[] = []
+  const restoreFetch = installMockFetch({ '2330': makeQuote('2330', 100, 100, '2026-09-14T05:20:00.000Z') }, discordAlerts)
+  try {
+    await seedFullMarketAndRiskOnPg(admin)
+    await admin.query("INSERT INTO core.stocks (id, symbol, name, market, listing_market, sector) VALUES (50, '0050', 'ETF', 'TWSE', 'TWSE', 'ETF') ON CONFLICT DO NOTHING")
+    await admin.query("INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, volume) VALUES (50, '2026-09-11', 100, 100, 100, 100, 1) ON CONFLICT DO NOTHING")
+    await seedHeldSwing(admin, '2330', 1000)
+    Date.now = () => Date.parse('2026-09-14T13:20:00+08:00')
+    const env = await makeExitPgEnv()
+    const factory = createInstrumentedPgClientFactory(LIVE_PG_URL, {
+      failQueryWhen: (sql) => /UPDATE\s+paper\.paper_positions\s+SET\s+trade_lifecycle_json/i.test(sql)
+        ? Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
+        : null,
+    })
+    await assert.rejects(runWithDbRouting(env, 'e2e_eod_evidence_alert', () => runEODExit(env), { clientFactory: factory }), /paper_eod_exit_incomplete:2330/)
+    assert.equal(failureAlertsOnly(discordAlerts).length, 1)
+    assert.match(failureAlertsOnly(discordAlerts)[0], /swing daily evidence failed/i)
+    assert.equal(await env.KV.get(`${SWING_EVIDENCE_ALERT_DEDUP_PREFIX}1:2026-09-14:2330`), '1')
+    assert.equal(await env.KV.get(`${SELL_FAILURE_ALERT_DEDUP_PREFIX}1:2026-09-14:2330`), null)
+  } finally {
+    console.error = origErr
+    Date.now = origNow
+    restoreFetch()
+    await admin.end()
+  }
+})

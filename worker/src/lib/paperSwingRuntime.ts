@@ -82,6 +82,7 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
       pos.trade_lifecycle_json=json
       return assessSwingExit(readSwingState(json)!,{date,nowMs,price,calendar:[]},rules)
     }
+    let exitDue=false
     try {
       evidence ??= loadMarketPriceHistoryBySymbols(env,['0050',...positions.filter(p=>readSwingState(p.trade_lifecycle_json)).map(p=>p.symbol)],
         {beforeDate:date,rowsPerSymbol:260,requireQuerySuccess:true})
@@ -126,6 +127,7 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
         }
       }
       const decision=assessSwingExit(state,{date,nowMs,price,calendar},rules)
+      exitDue=decision.action!=='hold'
       // Save an unfilled day-20 exit before fetching depth; retries cannot lose it.
       if(decision.reason==='swing_20_sessions' && !state.pendingExit)
         state={...state,pendingExit:{reason:'swing_20_sessions',notBeforeMs:nowMs}}
@@ -150,7 +152,8 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
       // PG transaction / lock / commit-unknown failures must propagate to the exit caller so it alerts instead of
       // silently holding, except when a risk sell is due: missing daily evidence must never cancel that sell.
       if (!options.riskSellPending && (error instanceof PgD1AdapterError || error instanceof PgSqlMissingError)) {
-        swingDailyEvidenceErrors.add(error)
+        // An exit that is already due but could not be saved is a missed sell, not an evidence problem.
+        if(!exitDue) swingDailyEvidenceErrors.add(error)
         throw error
       }
       // No fall-through to legacy TP/ML exits on a missing calendar or daily bar.

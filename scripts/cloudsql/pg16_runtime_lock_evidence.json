@@ -1,0 +1,629 @@
+{
+  "schema_version": "stockvision-cloudsql-pg16-runtime-lock-evidence-v1",
+  "spec_ref": "stockvision-board#1028",
+  "record_count": 24,
+  "records": [
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "6fc312ec",
+      "normalized_sql_sha8": "3fc4aed8",
+      "dynamic_pattern": "UPDATE daily_recommendations SET score = 0, signal = 'NO_SIGNAL', confidence = NULL, reason = 'Formal ML gate filtered this screener seed; not allocation eligible', has_buy_signal = 0, eligible_for_ml = 0, eligible_for_pending_buy = 0, ml_score = 0, ml_vote_summary = json_object( 'status', 'filtered', 'reason', 'formal_ml_gate_filtered' ), score_components = json_object( 'version', 'score_v2_filtered_v1', 'finalScore', 0, 'screenerSeedScore', score, 'eligibleForAllocation', 0, 'reason', 'formal_ml_gate_filtered' ), watch_points = CASE WHEN json_valid(watch_points) THEN json_insert( watch_points, '$[#]', 'ml_filter:preserved_screener_seed_not_buy' ) ELSE json_array('ml_filter:preserved_screener_seed_not_buy') END, alpha_allocation = json(?) WHERE date = ? AND symbol = ?",
+      "d1_sql_preview": "UPDATE daily_recommendations SET score = 0, signal = 'NO_SIGNAL', confidence = NULL, reason = 'Formal ML gate filtered this screener seed; not allocation eligib",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "core",
+          "hash_fn": "hashtextextended",
+          "key": "core:daily_recommendations:date:2027-01-11",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "7553916c",
+      "normalized_sql_sha8": "7553916c",
+      "dynamic_pattern": "UPDATE daily_recommendations SET symbol=? WHERE date=? AND stock_id=?",
+      "d1_sql_preview": "UPDATE daily_recommendations SET symbol=? WHERE date=? AND stock_id=?",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "core",
+          "hash_fn": "hashtextextended",
+          "key": "core:daily_recommendations:date:2027-01-11",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "b6074c4d",
+      "normalized_sql_sha8": "01fc9d87",
+      "dynamic_pattern": "INSERT INTO sector_taxonomy_snapshot_runs_v1 ( snapshot_date, tag_type, snapshot_id, membership_checksum, expected_row_count, persisted_row_count, status ) VALUES (?, ?, ?, ?, ?, 0, 'writing') ON CONFLICT(snapshot_date, tag_type) DO UPDATE SET snapshot_id=excluded.snapshot_id, membership_checksum=excluded.membership_checksum, expected_row_count=excluded.expected_row_count, persisted_row_count=0, status='writing', error_code=NULL, updated_at=CURRENT_TIMESTAMP",
+      "d1_sql_preview": "INSERT INTO sector_taxonomy_snapshot_runs_v1 ( snapshot_date, tag_type, snapshot_id, membership_checksum, expected_row_count, persisted_row_count, status ) VALU",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "03b16491",
+      "normalized_sql_sha8": "1d4ddb31",
+      "dynamic_pattern": "UPDATE sector_taxonomy_snapshot_runs_v1 SET persisted_row_count=?, status='ready', error_code=NULL, completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE snapshot_date=? AND tag_type=? AND snapshot_id=?",
+      "d1_sql_preview": "UPDATE sector_taxonomy_snapshot_runs_v1 SET persisted_row_count=?, status='ready', error_code=NULL, completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "3de6955d",
+      "normalized_sql_sha8": "3de6955d",
+      "dynamic_pattern": "DELETE FROM finlab_taxonomy_tags WHERE tag_type IN ('industry','industry_theme','subindustry') AND NOT ((tag_type='industry' AND source='finlab.security_categories') OR (tag_type IN ('industry_theme','subindustry') AND source='finlab.security_industry_themes'))",
+      "d1_sql_preview": "DELETE FROM finlab_taxonomy_tags WHERE tag_type IN ('industry','industry_theme','subindustry') AND NOT ((tag_type='industry' AND source='finlab.security_categor",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "45281f4b",
+      "normalized_sql_sha8": "45281f4b",
+      "dynamic_pattern": "INSERT INTO finlab_taxonomy_tags (symbol, tag, tag_type, source, weight, lineage_json, as_of_date) VALUES (?+) ON CONFLICT(symbol, tag, tag_type, source) DO UPDATE SET weight=excluded.weight, lineage_json=excluded.lineage_json, as_of_date=excluded.as_of_date",
+      "d1_sql_preview": "INSERT INTO finlab_taxonomy_tags (symbol, tag, tag_type, source, weight, lineage_json, as_of_date) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(symbol, tag, tag_typ",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "0bf5ff3c",
+      "normalized_sql_sha8": "487ad9a9",
+      "dynamic_pattern": "INSERT OR IGNORE INTO sector_taxonomy_membership_snapshots_v1 ( snapshot_date, snapshot_id, tag_type, tag, symbol, source, source_as_of_date, source_lineage_json, membership_checksum ) VALUES (?+)",
+      "d1_sql_preview": "INSERT OR IGNORE INTO sector_taxonomy_membership_snapshots_v1 ( snapshot_date, snapshot_id, tag_type, tag, symbol, source, source_as_of_date, source_lineage_jso",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "7191c162",
+      "normalized_sql_sha8": "7191c162",
+      "dynamic_pattern": "DELETE FROM finlab_taxonomy_tags WHERE source=? AND tag_type=? AND COALESCE(json_extract(lineage_json,'$.materialization_id'),'')<>? AND EXISTS (SELECT 1 FROM source_quality_metrics WHERE source=? AND dataset=? AND as_of_date=? AND latest_materialization=? AND freshness_status='prune_applied')",
+      "d1_sql_preview": "DELETE FROM finlab_taxonomy_tags WHERE source=? AND tag_type=? AND COALESCE(json_extract(lineage_json,'$.materialization_id'),'')<>? AND EXISTS (SELECT 1 FROM s",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "9738c288",
+      "normalized_sql_sha8": "754e33ae",
+      "dynamic_pattern": "INSERT INTO sector_flow_stocks (date, theme, symbol, name, net_amount, foreign_net, trust_net, volume_ratio, classification) VALUES (?+)",
+      "d1_sql_preview": "INSERT INTO sector_flow_stocks (date, theme, symbol, name, net_amount, foreign_net, trust_net, volume_ratio, classification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "808bc5cd",
+      "normalized_sql_sha8": "808bc5cd",
+      "dynamic_pattern": "DELETE FROM finlab_taxonomy_tags WHERE symbol=? AND tag=? AND tag_type=? AND source=?",
+      "d1_sql_preview": "DELETE FROM finlab_taxonomy_tags WHERE symbol=? AND tag=? AND tag_type=? AND source=?",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "a4d47740",
+      "normalized_sql_sha8": "a4d47740",
+      "dynamic_pattern": "UPDATE source_quality_metrics SET freshness_status=CASE WHEN json_extract(metrics_json,'$.retained_rows') >= json_extract(metrics_json,'$.min_retained_ratio') * json_extract(metrics_json,'$.baseline_rows') THEN 'prune_applied' ELSE 'prune_skipped' END, metrics_json=json_set(metrics_json, '$.consecutive_skips', CASE WHEN json_extract(metrics_json,'$.retained_rows') >= json_extract(metrics_json,'$.min_retained_ratio') * json_extract(metrics_json,'$.baseline_rows') THEN 0 ELSE json_extract(metrics_json,'$.prior_consecutive_skips') + 1 END, '$.next_baseline_rows', CASE WHEN json_extract(metrics_json,'$.min_retained_ratio') = 0 THEN json_extract(metrics_json,'$.retained_rows') WHEN json_extract(metrics_json,'$.retained_rows') >= json_extract(metrics_json,'$.min_retained_ratio') * json_extract(metrics_json,'$.baseline_rows') THEN MAX(json_extract(metrics_json,'$.retained_rows'), json_extract(metrics_json,'$.baseline_rows')) ELSE json_extract(metrics_json,'$.baseline_rows') END, '$.next_baseline_source', CASE WHEN json_extract(metrics_json,'$.min_retained_ratio') = 0 THEN 'accepted_snapshot' WHEN json_extract(metrics_json,'$.retained_rows') >= json_extract(metrics_json,'$.min_retained_ratio') * json_extract(metrics_json,'$.baseline_rows') AND json_extract(metrics_json,'$.retained_rows') > json_extract(metrics_json,'$.baseline_rows') THEN 'last_applied_snapshot' ELSE json_extract(metrics_json,'$.baseline_source') END) WHERE source=? AND dataset=? AND as_of_date=? AND latest_materialization=? AND freshness_status='prune_pending'",
+      "d1_sql_preview": "UPDATE source_quality_metrics SET freshness_status=CASE WHEN json_extract(metrics_json,'$.retained_rows') >= json_extract(metrics_json,'$.min_retained_ratio') *",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "efa0b630",
+      "normalized_sql_sha8": "efa0b630",
+      "dynamic_pattern": "INSERT INTO source_quality_metrics (source, dataset, as_of_date, freshness_status, latest_materialization, metrics_json) SELECT ?, ?, ?, 'prune_pending', ?, json_object('materialization_id', ?, 'min_retained_ratio', ?, 'group_rows_before', g.n, 'baseline_rows', COALESCE(json_extract(p.m,'$.next_baseline_rows'), json_extract(p.m,'$.baseline_rows'), g.n), 'baseline_source', COALESCE(json_extract(p.m,'$.next_baseline_source'), json_extract(p.m,'$.baseline_source'), 'group_rows_before'), 'prior_consecutive_skips', CASE WHEN p.d=? THEN COALESCE(json_extract(p.m,'$.prior_consecutive_skips'), 0) ELSE COALESCE(json_extract(p.m,'$.consecutive_skips'), json_extract(p.m,'$.prior_consecutive_skips'), 0) END) FROM (SELECT COUNT(*) AS n FROM finlab_taxonomy_tags WHERE source=? AND tag_type=?) AS g LEFT JOIN (SELECT metrics_json AS m, as_of_date AS d FROM source_quality_metrics WHERE source=? AND dataset=? ORDER BY as_of_date DESC LIMIT 1) AS p ON 1 WHERE 1 ON CONFLICT(source, dataset, as_of_date) DO UPDATE SET freshness_status=excluded.freshness_status, latest_materialization=excluded.latest_materialization, metrics_json=excluded.metrics_json",
+      "d1_sql_preview": "INSERT INTO source_quality_metrics (source, dataset, as_of_date, freshness_status, latest_materialization, metrics_json) SELECT ?, ?, ?, 'prune_pending', ?, jso",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "f06e6920",
+      "normalized_sql_sha8": "f06e6920",
+      "dynamic_pattern": "UPDATE source_quality_metrics SET metrics_json=json_set(metrics_json, '$.retained_rows', (SELECT COUNT(*) FROM finlab_taxonomy_tags WHERE source=? AND tag_type=? AND COALESCE(json_extract(lineage_json,'$.materialization_id'),'')=?), '$.group_rows_after_upsert', (SELECT COUNT(*) FROM finlab_taxonomy_tags WHERE source=? AND tag_type=?)) WHERE source=? AND dataset=? AND as_of_date=? AND latest_materialization=? AND freshness_status='prune_pending'",
+      "d1_sql_preview": "UPDATE source_quality_metrics SET metrics_json=json_set(metrics_json, '$.retained_rows', (SELECT COUNT(*) FROM finlab_taxonomy_tags WHERE source=? AND tag_type=",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "market",
+      "direction": "write",
+      "sql_sha8": "fc90291b",
+      "normalized_sql_sha8": "fc90291b",
+      "dynamic_pattern": "DELETE FROM sector_flow_stocks WHERE date = ?",
+      "d1_sql_preview": "DELETE FROM sector_flow_stocks WHERE date = ?",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "market",
+          "hash_fn": "hashtext",
+          "key": "market:finlab_taxonomy_owner:repair",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtext($1::text))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "ops",
+      "direction": "write",
+      "sql_sha8": "d1218afa",
+      "normalized_sql_sha8": "ccfef4b7",
+      "dynamic_pattern": "INSERT INTO sector_flow_pit_rebuild_runs_v1 ( run_id, signal_date, status, reconstruction_mode, taxonomy_snapshot_ids_json, membership_checksums_json ) SELECT ?, ?, 'running', 'native', '{}', '{}' WHERE NOT EXISTS ( SELECT 1 FROM sector_flow_pit_rebuild_runs_v1 WHERE signal_date = ? AND status = 'running' AND started_at > datetime('now', ?) )",
+      "d1_sql_preview": "INSERT INTO sector_flow_pit_rebuild_runs_v1 ( run_id, signal_date, status, reconstruction_mode, taxonomy_snapshot_ids_json, membership_checksums_json ) SELECT ?",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "ops",
+          "hash_fn": "hashtextextended",
+          "key": "ops:sector_flow_closure:2027-01-11",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('ops:sector_flow_closure:' || $1::text, 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "controller",
+      "test_file": "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
+      "domain": "paper",
+      "direction": "write",
+      "sql_sha8": "b5ade38d",
+      "normalized_sql_sha8": "b5ade38d",
+      "dynamic_pattern": "DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date < ?",
+      "d1_sql_preview": "DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date < ?",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "domain": "paper",
+          "hash_fn": "hashtextextended",
+          "key": "paper:premarket_serving_predictions",
+          "kind": "advisory",
+          "lock_tag": "",
+          "sql": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('paper:premarket_serving_predictions', 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "worker",
+      "test_file": "worker/src/lib/perStatementLockEvidence.test.ts",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "04a7e822",
+      "normalized_sql_sha8": "04a7e822",
+      "dynamic_pattern": "UPDATE stocks SET in_current_watchlist=1, name=?, sector=? WHERE id=?",
+      "d1_sql_preview": "UPDATE stocks SET in_current_watchlist=1, name=?, sector=? WHERE id=?",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "kind": "advisory",
+          "domain": "core",
+          "key": "core:stocks:screener_watchlist",
+          "hash_fn": "hashtextextended",
+          "sql": "",
+          "lock_tag": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "worker",
+      "test_file": "worker/src/lib/perStatementLockEvidence.test.ts",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "084ea972",
+      "normalized_sql_sha8": "084ea972",
+      "dynamic_pattern": "UPDATE stocks SET in_current_watchlist=0 WHERE id=?",
+      "d1_sql_preview": "UPDATE stocks SET in_current_watchlist=0 WHERE id=?",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "kind": "advisory",
+          "domain": "core",
+          "key": "core:stocks:screener_watchlist",
+          "hash_fn": "hashtextextended",
+          "sql": "",
+          "lock_tag": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "worker",
+      "test_file": "worker/src/lib/perStatementLockEvidence.test.ts",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "27a21139",
+      "normalized_sql_sha8": "45fba313",
+      "dynamic_pattern": "INSERT INTO alert_notifications (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price) VALUES (?+)",
+      "d1_sql_preview": "INSERT INTO alert_notifications (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price) VALUES (?,?,?,?,?,?)",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "kind": "advisory",
+          "domain": "core",
+          "key": "core:alert_rules:user:1",
+          "hash_fn": "hashtextextended",
+          "sql": "",
+          "lock_tag": ""
+        }
+      ],
+      "required_locks": [],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "worker",
+      "test_file": "worker/src/lib/perStatementLockEvidence.test.ts",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "72f85788",
+      "normalized_sql_sha8": "72f85788",
+      "dynamic_pattern": "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0",
+      "d1_sql_preview": "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "kind": "advisory",
+          "domain": "core",
+          "key": "core:stocks:screener_watchlist",
+          "hash_fn": "hashtextextended",
+          "sql": "",
+          "lock_tag": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "worker",
+      "test_file": "worker/src/lib/perStatementLockEvidence.test.ts",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "8827d011",
+      "normalized_sql_sha8": "8827d011",
+      "dynamic_pattern": "INSERT INTO alert_rules (user_id, stock_id, rule_type, threshold) VALUES (?+)",
+      "d1_sql_preview": "INSERT INTO alert_rules (user_id, stock_id, rule_type, threshold) VALUES (?,?,?,?)",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "kind": "advisory",
+          "domain": "core",
+          "key": "core:alert_rules:user:1",
+          "hash_fn": "hashtextextended",
+          "sql": "",
+          "lock_tag": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1::text, 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "worker",
+      "test_file": "worker/src/lib/perStatementLockEvidence.test.ts",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "c639d50f",
+      "normalized_sql_sha8": "c639d50f",
+      "dynamic_pattern": "INSERT INTO stocks (symbol, name, market, sector) VALUES (?+) RETURNING id",
+      "d1_sql_preview": "INSERT INTO stocks (symbol, name, market, sector) VALUES (?,?,?,?) RETURNING id",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "kind": "advisory",
+          "domain": "core",
+          "key": "core:stocks:screener_watchlist",
+          "hash_fn": "hashtextextended",
+          "sql": "",
+          "lock_tag": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "worker",
+      "test_file": "worker/src/lib/perStatementLockEvidence.test.ts",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "cb53fcc9",
+      "normalized_sql_sha8": "cb53fcc9",
+      "dynamic_pattern": "UPDATE alert_rules SET last_triggered=datetime('now'), is_active=0 WHERE id=?",
+      "d1_sql_preview": "UPDATE alert_rules SET last_triggered=datetime('now'), is_active=0 WHERE id=?",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "kind": "advisory",
+          "domain": "core",
+          "key": "core:alert_rules:user:1",
+          "hash_fn": "hashtextextended",
+          "sql": "",
+          "lock_tag": ""
+        }
+      ],
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1::text, 0))"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    },
+    {
+      "runtime": "worker",
+      "test_file": "worker/src/lib/perStatementLockEvidence.test.ts",
+      "domain": "core",
+      "direction": "write",
+      "sql_sha8": "cdee3fb5",
+      "normalized_sql_sha8": "cdee3fb5",
+      "dynamic_pattern": "UPDATE users SET approval_status=? WHERE id=?",
+      "d1_sql_preview": "UPDATE users SET approval_status=? WHERE id=?",
+      "in_tx": true,
+      "held_locks": [
+        {
+          "kind": "row",
+          "domain": "core",
+          "key": "core:users:42",
+          "hash_fn": "hashtextextended",
+          "sql": "SELECT id, email, name, approval_status FROM core.users WHERE id = $1 FOR UPDATE",
+          "lock_tag": ""
+        }
+      ],
+      "required_locks": [
+        "SELECT id, email, name, approval_status FROM core.users WHERE id = $1 FOR UPDATE"
+      ],
+      "lock_satisfied": true,
+      "pg16_verified": true
+    }
+  ]
+}

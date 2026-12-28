@@ -1063,7 +1063,9 @@ export async function evaluatePortfolioExitRisk(
         //  2) NEVER newly trigger P9 unless a committed peak already exists AND the conservative
         //     upper-bound NAV (missing `prev_close` holdings at TWSE/OTC daily limit-up) still
         //     proves drawdown >= threshold. Already-latched P9 (`halted=1`) stays latched.
-        const prevCloseGuardActive = valuation.usesPrevCloseFallback || valuation.intradayCacheReadFailed
+        const prevCloseGuardActive = valuation.usesPrevCloseFallback
+          || valuation.usesStaleIntradayQuoteFallback
+          || valuation.intradayCacheReadFailed
         const proof = prevCloseGuardActive
           ? await computeP9UpperBoundProofNav(env, {
             positions: valuedPositions.map((p: any) => ({ symbol: String(p.symbol), shares: Number(p.shares ?? 0) })),

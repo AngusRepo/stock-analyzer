@@ -1139,7 +1139,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     //  2) NEVER newly trigger P9 unless a committed peak already exists AND the conservative
     //     upper-bound NAV (missing `prev_close` holdings at TWSE/OTC daily limit-up) still
     //     proves drawdown >= threshold. Already-latched P9 (`halted=1`) stays latched.
-    const prevCloseGuardActive = entryHoldingValuation.usesPrevCloseFallback || entryHoldingValuation.intradayCacheReadFailed
+    const prevCloseGuardActive = entryHoldingValuation.usesPrevCloseFallback
+      || entryHoldingValuation.usesStaleIntradayQuoteFallback
+      || entryHoldingValuation.intradayCacheReadFailed
     const proof = prevCloseGuardActive
       ? await computeP9UpperBoundProofNav(env, {
         positions: (positions ?? []).map((pos: any) => ({
@@ -1169,6 +1171,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     if (risk.newTriggerDeferred) {
       const deferredSymbols = [...new Set([
         ...entryHoldingValuation.prevCloseSymbols,
+        ...entryHoldingValuation.staleIntradayQuoteSymbols,
         ...entryHoldingValuation.intradayCacheFailedSymbols,
         ...entryHoldingValuation.substituteValuations.map((v) => v.symbol),
       ])].sort()
@@ -1188,6 +1191,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           p9_triggered: false,
           p9_new_trigger_deferred: true,
           prev_close_symbols: entryHoldingValuation.prevCloseSymbols,
+          stale_intraday_quote_symbols: entryHoldingValuation.staleIntradayQuoteSymbols,
           intraday_cache_read_failed: entryHoldingValuation.intradayCacheReadFailed,
           intraday_cache_failed_symbols: entryHoldingValuation.intradayCacheFailedSymbols,
           substitute_prices: entryHoldingValuation.substituteValuations,

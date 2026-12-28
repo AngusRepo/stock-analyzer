@@ -11,7 +11,8 @@ import { fixtureProvenance, fixtureQuality } from './riskProtocol.testSupport'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import { OFFICIAL_RESTRICTION_CHECKED_AT_KEY, OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY } from './tradingRestrictions'
-import { buildSubstituteValuationAuditDedupKey } from './holdingValuation'
+import { buildSubstituteValuationAuditDedupKey, resolveHoldingValuations } from './holdingValuation'
+import { processCorporateActionsFromSource } from './paperCorporateActions'
 import type { CircuitBreakerState } from './riskTypes'
 
 const TRADE_DATE = '2026-09-14'
@@ -39,11 +40,13 @@ function makeBrokerQuote(
   price: number,
   lotType: 'board_lot' | 'odd_lot' = 'board_lot',
   quoteAgeMs = 0,
+  extra?: { referencePrice?: number | null; sourceTime?: string },
 ) {
-  const quoteTime = new Date(nowMs - quoteAgeMs).toISOString()
+  const quoteTime = extra?.sourceTime ?? new Date(nowMs - quoteAgeMs).toISOString()
   const nowIso = new Date(nowMs).toISOString()
   const tick = price < 50 ? 0.05 : price < 100 ? 0.1 : 0.5
   const odd = lotType === 'odd_lot'
+  const refPrice = extra && 'referencePrice' in extra ? extra.referencePrice : price
   return {
     symbol,
     status: 'ok',
@@ -59,7 +62,7 @@ function makeBrokerQuote(
     open: price,
     high: +(price + 5 * tick).toFixed(2),
     low: +(price - 5 * tick).toFixed(2),
-    reference_price: price,
+    reference_price: refPrice,
     total_volume: 100_000,
     bid: +(price - tick).toFixed(2),
     ask: price,
@@ -210,7 +213,7 @@ async function setupCard1023Fixture(opts: Card1023FixtureOpts = {}) {
   }
 
   const setLiveQuotes = (
-    prices: Record<string, number | { price: number; ageMs?: number } | null>,
+    prices: Record<string, number | { price: number; ageMs?: number; referencePrice?: number | null; sourceTime?: string } | null>,
   ) => {
     f.ports.fetchFrozen = async (input: any, init?: any) => {
       const url = String(input)
@@ -221,7 +224,10 @@ async function setupCard1023Fixture(opts: Card1023FixtureOpts = {}) {
         const entry = prices[sym]
         if (entry == null) return null
         if (typeof entry === 'number') return makeBrokerQuote(f.ports.nowMs, sym, entry, lot, 0)
-        return makeBrokerQuote(f.ports.nowMs, sym, entry.price, lot, entry.ageMs ?? 0)
+        return makeBrokerQuote(f.ports.nowMs, sym, entry.price, lot, entry.ageMs ?? 0, {
+          ...('referencePrice' in entry ? { referencePrice: entry.referencePrice } : {}),
+          ...(entry.sourceTime ? { sourceTime: entry.sourceTime } : {}),
+        })
       }
       if (/\/(orderbooks|snapshots|quotes)$/.test(url)) {
         const data: Record<string, any> = {}
@@ -606,5 +612,459 @@ test('Card #1023 #4: dedup KV read and write failures must NEVER block sell orde
     assert.ok(sells.length >= 1, 'sell orders MUST execute normally even when dedup KV read/write fails')
     assert.ok(sells.every((o) => o.symbol !== '2206'), 'missing-quote 2206 remains locked')
     assert.equal(s.events().filter((e) => e.reason === 'derisk_evaluated_with_substitute_prices').length, 1)
+  } finally { s.f.close() }
+})
+
+const haltFromToday = (s: Awaited<ReturnType<typeof setupCard1023Fixture>>, symbols: string[]) => {
+  for (const symbol of symbols) {
+    s.f.sqls.market.prepare(
+      `INSERT INTO canonical_trading_restrictions
+        (symbol,restriction_type,market_segment,start_date,end_date,source,source_date,title,source_url,lineage_json,active)
+       VALUES(?,'halted','LISTED',?,NULL,'official.twse_halt',?,'halted','https://twse.example','{}',1)`,
+    ).run(symbol, TRADE_DATE, TRADE_DATE)
+  }
+}
+
+test('Card #1023: a holding halted during the session keeps its last trade of today, so an up day never reads as a P9 drawdown', async () => {
+  for (const entry of [false, true]) {
+    for (const kvFails of [false, true]) {
+      const s = await setupCard1023Fixture({ withPendingBuy: entry, shares: { '2330': 1000, '2206': 4000, '2454': 3000 } })
+      try {
+        s.setLiveQuotes({ '2330': 108, '2206': 43.2, '2454': 86.4, '2317': 100 })
+        await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+        const peak = s.p9Rows()[0].peak_nav
+        assert.equal(peak, 590_000)
+
+        haltFromToday(s, ['2206', '2454'])
+        if (kvFails) {
+          const origGet = s.f.env.KV.get.bind(s.f.env.KV)
+          s.f.env.KV.get = (async (key: string, ...rest: any[]) => {
+            if (key.startsWith('intraday:price:')) throw new Error('simulated_kv_intraday_price_read_error')
+            return (origGet as any)(key, ...rest)
+          }) as any
+        }
+        s.f.ports.nowMs = Date.parse(`${TRADE_DATE}T10:05:00+08:00`)
+        s.setLiveQuotes({ '2330': 108, '2206': null, '2454': null, '2317': 100 })
+        await withPaperExecutionScope(s.f.ports, async () => {
+          if (entry) await runIntradayCheck(s.f.env)
+          else await pollIntradayStopLoss(s.f.env, BASE_RISK)
+        })
+        const label = `entry=${entry} kvFails=${kvFails}`
+        assert.deepEqual({ ...s.p9Rows()[0], trade_date: undefined }, { trade_date: undefined, peak_nav: peak, last_nav: peak, halted: 0 }, label)
+        assert.equal(s.sells().length, 0, label)
+        assert.equal(s.events().filter((e) => e.reason === 'p9_new_trigger_deferred_prev_close').length, kvFails ? 1 : 0, label)
+      } finally { s.f.close() }
+    }
+  }
+})
+
+test('Card #1023: a holding halted since the open (no trade today) still seeds the P9 peak and a real drop still triggers', async () => {
+  const s = await setupCard1023Fixture()
+  try {
+    haltFromToday(s, ['2206'])
+    s.setLiveQuotes({ '2330': 100, '2206': null, '2454': 80 })
+    await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+    assert.equal(s.p9Rows()[0].peak_nav, 490_000)
+    s.f.ports.nowMs = Date.parse(`${TRADE_DATE}T10:01:00+08:00`)
+    s.setLiveQuotes({ '2330': 94, '2206': null, '2454': 74 })
+    await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+    assert.equal(s.p9Rows()[0].last_nav, 466_000)
+    assert.equal(s.p9Rows()[0].halted, 0)
+    s.f.ports.nowMs = Date.parse(`${TRADE_DATE}T10:02:00+08:00`)
+    s.setLiveQuotes({ '2330': 93, '2206': null, '2454': 74 })
+    await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+    assert.equal(s.p9Rows()[0].halted, 1)
+  } finally { s.f.close() }
+})
+
+test('Card #1023: a failed halt price check on a halted holding falls back to the previous close and does not stop new buys', async () => {
+  const s = await setupCard1023Fixture({ withPendingBuy: true })
+  try {
+    haltFromToday(s, ['2454'])
+    let failures = 0
+    for (const binding of Object.values(s.f.env) as any[]) {
+      if (typeof binding?.prepare !== 'function') continue
+      const prepare = binding.prepare.bind(binding)
+      binding.prepare = (sql: string) => {
+        if (/FROM stock_prices/.test(sql) && /date < \?/.test(sql) && /volume IS NOT NULL/.test(sql)) {
+          failures++
+          throw new Error('simulated_prior_close_read_error')
+        }
+        return prepare(sql)
+      }
+    }
+    s.setLiveQuotes({ '2330': 100, '2206': 40, '2454': null, '2317': 100 })
+    await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+    assert.ok(failures > 0, 'must have exercised the failing halt price check')
+    assert.equal(s.events().filter((e) => e.reason === 'intraday_nav_marks_missing').length, 0)
+  } finally { s.f.close() }
+})
+
+test('Card #1023 SA #2 (Exit): failed halt price check falls back to prev_close without triggering P9, raising peak, or stop-selling the unquoted holding', async () => {
+  const injectPriorCloseFailure = (s: Awaited<ReturnType<typeof setupCard1023Fixture>>) => {
+    let failures = 0
+    for (const binding of Object.values(s.f.env) as any[]) {
+      if (typeof binding?.prepare !== 'function') continue
+      const prepare = binding.prepare.bind(binding)
+      binding.prepare = (sql: string) => {
+        if (/FROM stock_prices/.test(sql) && /date < \?/.test(sql) && /volume IS NOT NULL/.test(sql)) {
+          failures++
+          throw new Error('simulated_prior_close_read_error')
+        }
+        return prepare(sql)
+      }
+    }
+    return () => failures
+  }
+
+  // Case A: No existing peak (and existing lower peak 480k) -> fallback to prev_close (NAV 490k) MUST NOT seed or raise peak.
+  for (const p9Row of [undefined, { peakNav: 480_000, lastNav: 480_000, halted: 0 as const }]) {
+    const s = await setupCard1023Fixture({ p9Row })
+    try {
+      haltFromToday(s, ['2454'])
+      const failures = injectPriorCloseFailure(s)
+      // Set 2454's initial_stop ABOVE prev_close (85 > 80): without a fresh quote, individual stop-loss MUST NOT sell 2454!
+      s.f.sqls.paper.prepare("UPDATE paper_positions SET initial_stop=85 WHERE symbol='2454'").run()
+      s.setLiveQuotes({ '2330': 100, '2206': 40, '2454': null })
+      await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+      assert.ok(failures() > 0, 'must have exercised failing halt price check')
+      assert.equal(s.p9Rows()[0]?.peak_nav, p9Row?.peakNav, 'failed halt check prev_close must NOT seed or raise P9 peak')
+      assert.equal(s.p9Rows()[0]?.halted ?? 0, 0)
+      assert.equal(s.sells().length, 0, 'unquoted halted holding must NOT be stop-sold via prev_close')
+    } finally { s.f.close() }
+  }
+
+  // Case B: Existing higher peak 520k -> prev_close causes apparent -5.77% drop (490k), while upper bound with 2454@88 is 506k (-2.69% < 5%).
+  // Exit MUST defer P9 (halted=0), NOT sell unquoted 2454 even with stop=85, and STILL run normal individual stop-loss on quoted 2330!
+  {
+    const s = await setupCard1023Fixture({ p9Row: { peakNav: 520_000, lastNav: 520_000, halted: 0 } })
+    try {
+      haltFromToday(s, ['2454'])
+      const failures = injectPriorCloseFailure(s)
+      s.f.sqls.paper.prepare("UPDATE paper_positions SET initial_stop=85 WHERE symbol='2454'").run()
+      s.f.sqls.paper.prepare("UPDATE paper_positions SET initial_stop=105 WHERE symbol='2330'").run()
+      s.setLiveQuotes({ '2330': 100, '2206': 40, '2454': null })
+      await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+      assert.ok(failures() > 0, 'must have exercised failing halt price check')
+      assert.equal(s.p9Rows()[0].halted, 0, 'failed halt check prev_close must NOT falsely trigger P9')
+      assert.equal(s.p9Rows()[0].peak_nav, 520_000)
+      assert.equal(s.events().filter((e) => e.reason === 'p9_new_trigger_deferred_prev_close').length, 1)
+      // Quoted 2330 triggers its normal individual stop-loss, while unquoted 2454 is untouched!
+      assert.deepEqual(s.sells().map((o) => o.symbol), ['2330'])
+    } finally { s.f.close() }
+  }
+})
+
+test('Card #1023 SA #3 + Mutation #1: entry >90s same-day quote values ahead of prev_close when KV is empty, without raising peak or triggering P9', async () => {
+  // Subcase A: 2454 has a 120s-old (>90s) same-day quote at 86.4 (ref=80, prev_close=80), KV empty, existing peak=500k (last_nav=495k).
+  // - Valuation uses 86.4 (NAV=502,800 -> last_nav moves up to 500,000, NOT prev_close 490,000!)
+  // - P9 peak stays 500,000 (NOT raised to 502,800 — kills mutation treating >90s quote as live!)
+  {
+    const s = await setupCard1023Fixture({
+      withPendingBuy: true,
+      p9Row: { peakNav: 500_000, lastNav: 495_000, halted: 0 },
+    })
+    try {
+      let inEntryPhase = false
+      s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        const req: string[] = body.symbols ?? []
+        const lot: 'board_lot' | 'odd_lot' = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+        if (/\/(orderbooks|snapshots|quotes)$/.test(url)) {
+          if (req.includes('2317')) {
+            inEntryPhase = true
+            return Response.json({ data: { '2317': makeBrokerQuote(s.f.ports.nowMs, '2317', 100, lot, 0) } })
+          }
+          if (!inEntryPhase) return Response.json({ data: {} }) // exit poll gets no quotes -> KV stays empty
+          return Response.json({
+            data: {
+              '2330': makeBrokerQuote(s.f.ports.nowMs, '2330', 100, lot, 0, { referencePrice: 100 }),
+              '2206': makeBrokerQuote(s.f.ports.nowMs, '2206', 40, lot, 0, { referencePrice: 40 }),
+              '2454': makeBrokerQuote(s.f.ports.nowMs, '2454', 86.4, lot, 120_000, { referencePrice: 80 }),
+            },
+          })
+        }
+        return new Response('not_found', { status: 404 })
+      }
+      await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      assert.equal(s.p9Rows()[0].peak_nav, 500_000, 'stale >90s same-day quote must NOT raise P9 peak (kills >90s-as-live mutant)')
+      assert.equal(s.p9Rows()[0].last_nav, 500_000, 'entry must value 2454 at stale today quote 86.4 (502.8k capped at 500k), NOT prev_close 80 (490k)')
+      assert.equal(s.p9Rows()[0].halted, 0)
+    } finally { s.f.close() }
+  }
+
+  // Subcase B: No prior P9 row + 120s-old same-day quote -> must NOT seed a P9 peak!
+  {
+    const s = await setupCard1023Fixture({ withPendingBuy: true })
+    try {
+      let inEntryPhase = false
+      s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        const req: string[] = body.symbols ?? []
+        const lot: 'board_lot' | 'odd_lot' = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+        if (/\/(orderbooks|snapshots|quotes)$/.test(url)) {
+          if (req.includes('2317')) {
+            inEntryPhase = true
+            return Response.json({ data: { '2317': makeBrokerQuote(s.f.ports.nowMs, '2317', 100, lot, 0) } })
+          }
+          if (!inEntryPhase) return Response.json({ data: {} })
+          return Response.json({
+            data: {
+              '2330': makeBrokerQuote(s.f.ports.nowMs, '2330', 100, lot, 0, { referencePrice: 100 }),
+              '2206': makeBrokerQuote(s.f.ports.nowMs, '2206', 40, lot, 0, { referencePrice: 40 }),
+              '2454': makeBrokerQuote(s.f.ports.nowMs, '2454', 86.4, lot, 120_000, { referencePrice: 80 }),
+            },
+          })
+        }
+        return new Response('not_found', { status: 404 })
+      }
+      await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      assert.equal(s.p9Rows().length, 0, 'stale >90s same-day quote must NOT seed a new P9 peak')
+    } finally { s.f.close() }
+  }
+
+  // Subcase C: 120s-old low same-day quote (2454=72, ref=80, prev_close=80) creates apparent -6.27% drop vs peak 510k
+  // (while staying above P8 daily loss threshold vs 490k prev close: 478k = -2.45%), and upper bound with 2454@88
+  // limit-up is 510k (0% < 5%) -> MUST NOT newly trigger P9 (kills >90s-as-live mutant)!
+  {
+    const s = await setupCard1023Fixture({
+      withPendingBuy: true,
+      p9Row: { peakNav: 510_000, lastNav: 510_000, halted: 0 },
+    })
+    try {
+      let inEntryPhase = false
+      s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        const req: string[] = body.symbols ?? []
+        const lot: 'board_lot' | 'odd_lot' = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+        if (/\/(orderbooks|snapshots|quotes)$/.test(url)) {
+          if (req.includes('2317')) {
+            inEntryPhase = true
+            return Response.json({ data: { '2317': makeBrokerQuote(s.f.ports.nowMs, '2317', 100, lot, 0) } })
+          }
+          if (!inEntryPhase) return Response.json({ data: {} })
+          return Response.json({
+            data: {
+              '2330': makeBrokerQuote(s.f.ports.nowMs, '2330', 102, lot, 0, { referencePrice: 100 }),
+              '2206': makeBrokerQuote(s.f.ports.nowMs, '2206', 40, lot, 0, { referencePrice: 40 }),
+              '2454': makeBrokerQuote(s.f.ports.nowMs, '2454', 72, lot, 120_000, { referencePrice: 80 }),
+            },
+          })
+        }
+        return new Response('not_found', { status: 404 })
+      }
+      await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      assert.equal(s.p9Rows()[0].halted, 0, 'stale >90s low quote must NOT trigger P9')
+      assert.equal(s.p9Rows()[0].last_nav, 510_000)
+      const deferred = s.events().filter((e) => e.reason === 'p9_new_trigger_deferred_prev_close')
+      assert.equal(deferred.length, 1)
+      const detail = JSON.parse(deferred[0].detail_json!)
+      assert.deepEqual(detail.stale_intraday_quote_symbols, ['2454'])
+      assert.equal(detail.current_nav, 478_000)
+      assert.equal(detail.upper_bound_nav, 510_000)
+    } finally { s.f.close() }
+  }
+
+  // Subcase D: Prior-session stale broker quote (dated PREV_TRADE_DATE) is rejected and falls back to prev_close!
+  {
+    const s = await setupCard1023Fixture()
+    try {
+      const quoteMap = new Map([
+        ['2330', { last: 100, quoteTime: `${TRADE_DATE}T10:00:00+08:00`, referencePrice: 100 }],
+        ['2454', { last: 95, quoteTime: `${PREV_TRADE_DATE}T13:25:00+08:00`, referencePrice: 80 }],
+      ])
+      const liveQuotePrices = new Map([['2330', 100]])
+      const res = (await withPaperExecutionScope(s.f.ports, () => resolveHoldingValuations(s.f.env, {
+        sessionDate: TRADE_DATE,
+        positions: [{ symbol: '2330' }, { symbol: '2454' }],
+        quoteMap,
+        liveQuotePrices,
+        requireExecutableLiveQuoteForSubstitutes: false,
+        prevTradingDay: PREV_TRADE_DATE,
+      }))).result
+      assert.equal(res.effectivePriceMap.get('2454'), 80, 'prior-session broker quote must be ignored in favor of prev_close')
+      assert.deepEqual(res.prevCloseSymbols, ['2454'])
+      assert.deepEqual(res.staleIntradayQuoteSymbols, [])
+    } finally { s.f.close() }
+  }
+})
+
+test('Card #1023 SA #4 (Mutation #2): P9 upper-bound proof uses corporateBounds.upper, NOT corporateBounds.lower (exit + entry)', async () => {
+  // Unsettled subscription rights on 2330: 2000 * 0.1 = 200 rights -> lower = 0, upper = 200 * 100 = 20,000.
+  // Peak = 525,200; 2330=100 (200k), 2454=80 (160k), 2206 missing (prev_close=40 -> limitUp=44 = 88k), cash=50k.
+  // - Apparent NAV (using lower=0): 490,000 (-6.70% >= 5%)
+  // - Proof NAV with corporateBounds.upper (20k): 518,000 (-1.37% < 5%) -> P9 DEFERRED (halted=0)
+  // - Proof NAV with corporateBounds.lower (0, MUTANT): 498,000 (-5.18% >= 5%) -> would falsely trigger P9!
+  for (const entry of [false, true]) {
+    const s = await setupCard1023Fixture({
+      withPendingBuy: entry,
+      p9Row: { peakNav: 525_200, lastNav: 525_200, halted: 0 },
+    })
+    try {
+      const rightsJson = JSON.stringify({
+        ratio: 0.1,
+        issued_ratio: 0.1,
+        subscription_price: 80,
+        payment_start: TRADE_DATE,
+        payment_deadline: '2026-09-20',
+        policy: 'do_not_subscribe',
+        expiry_policy: 'unexercised_original_holder_rights_expire',
+        fractional_policy: 'retain_no_automatic_pooling',
+        fair_value_per_right: null,
+        valuation_status: 'unobservable',
+        promotion_eligible: false,
+        evidence_checksums: ['c'.repeat(64)],
+        quantity: 200,
+        whole_quantity: 200,
+      })
+      s.f.sqls.paper.prepare(
+        `INSERT INTO paper_corporate_entitlements_v1
+          (account_id,action_id,symbol,kind,ex_date,eligible_shares,terms_json,source_checksum,recognized_at,rights_json)
+         VALUES(1,'sub-2330','2330','subscription',?,2000,'[]',?,?,?)`,
+      ).run(TRADE_DATE, '0'.repeat(64), `${TRADE_DATE}T00:30:00Z`, rightsJson)
+
+      if (entry) {
+        let inEntryPhase = false
+        s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+          const url = String(input)
+          const body = init?.body ? JSON.parse(String(init.body)) : {}
+          const req: string[] = body.symbols ?? []
+          const lot: 'board_lot' | 'odd_lot' = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+          if (/\/(orderbooks|snapshots|quotes)$/.test(url)) {
+            if (req.includes('2317')) {
+              inEntryPhase = true
+              return Response.json({ data: { '2317': makeBrokerQuote(s.f.ports.nowMs, '2317', 100, lot, 0) } })
+            }
+            if (!inEntryPhase) return Response.json({ data: {} })
+            return Response.json({
+              data: {
+                '2330': makeBrokerQuote(s.f.ports.nowMs, '2330', 100, lot, 0),
+                '2454': makeBrokerQuote(s.f.ports.nowMs, '2454', 80, lot, 0),
+              },
+            })
+          }
+          return new Response('not_found', { status: 404 })
+        }
+        await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      } else {
+        s.setLiveQuotes({ '2330': 100, '2206': null, '2454': 80 })
+        await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+      }
+
+      const label = `entry=${entry}`
+      assert.equal(s.p9Rows()[0].halted, 0, `${label}: upper bound with corporateBounds.upper (518k) must defer P9`)
+      const deferred = s.events().filter((e) => e.reason === 'p9_new_trigger_deferred_prev_close')
+      assert.equal(deferred.length, 1, label)
+      const detail = JSON.parse(deferred[0].detail_json!)
+      assert.equal(detail.upper_bound_nav, 518_000, `${label}: upper_bound_nav must include corporateBounds.upper (20k)`)
+    } finally { s.f.close() }
+  }
+})
+
+test('Card #1023 SA #4 (Mutation #3): P9 upper-bound proof widens today intraday_last to daily limit-up when reference_price is known', async () => {
+  // Peak = 500,000; 2330 live @ 90 (180k); 2206 missing -> prev_close=40 (limitUp=44 -> 88k);
+  // 2454 missing -> KV intraday_last=72 with reference_price=80 (limitUp=88 -> 176k; un-widened=144k); cash=50k.
+  // - Apparent NAV: 50k + 180k + 80k + 144k = 454,000 (-9.20% >= 5%)
+  // - Proof NAV WITH widening 2454 to 88: 50k + 180k + 88k + 176k = 494,000 (-1.20% < 5%) -> P9 DEFERRED (halted=0)
+  // - Proof NAV WITHOUT widening 2454 (MUTANT keeps 72): 462,000 (-7.60% >= 5%) -> would falsely trigger P9!
+  const s = await setupCard1023Fixture({
+    p9Row: { peakNav: 500_000, lastNav: 500_000, halted: 0 },
+  })
+  try {
+    await withPaperExecutionScope(s.f.ports, () =>
+      putIntradayPrice(s.f.env.KV, '2454', 72, undefined, {
+        quoteTime: `${TRADE_DATE}T09:58:00+08:00`,
+        updatedAt: `${TRADE_DATE}T01:58:00Z`,
+        referencePrice: 80,
+      }),
+    )
+    s.setLiveQuotes({ '2330': 90, '2206': null, '2454': null })
+    await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+    assert.equal(s.p9Rows()[0].halted, 0, 'widening intraday_last 2454 to limit-up 88 (494k) must defer P9')
+    const deferred = s.events().filter((e) => e.reason === 'p9_new_trigger_deferred_prev_close')
+    assert.equal(deferred.length, 1)
+    const detail = JSON.parse(deferred[0].detail_json!)
+    assert.equal(detail.current_nav, 454_000)
+    assert.equal(detail.upper_bound_nav, 494_000, 'upper_bound_nav must widen intraday_last 2454 from 72 to 88')
+  } finally { s.f.close() }
+})
+
+test('Card #1023 SA #4 (Mutation #4): post-exchange resume day (exchange_ratio != null) treats price band as uncomputable and defers P9', async () => {
+  // 2454 was suspended for a share exchange (ratio=0.5, stop_date=PREV_TRADE_DATE, resume_date=TRADE_DATE),
+  // pre-halt 4000 shares @ close 40 on 2026-09-10 -> converted on TRADE_DATE to 2000 shares, adjusted close = 40 / 0.5 = 80.
+  // Peak = 500,000; 2330 live @ 80 (160k), 2206 live @ 40 (80k), 2454 missing (adjusted prior close = 80 -> 160k), cash = 50k.
+  // - Apparent NAV: 450,000 (-10.0% >= 5%)
+  // - Naive +10% limit-up on 2454 (88, MUTANT): 466,000 (-6.8% >= 5%) -> would falsely trigger P9!
+  // - Real code: exchange_ratio != null -> price_band_uncomputable (upper_bound_nav=null) -> P9 DEFERRED (halted=0)!
+  const s = await setupCard1023Fixture({
+    prevClose: { '2330': 100, '2206': 40, '2454': 40 },
+    shares: { '2330': 2000, '2206': 2000, '2454': 4000 },
+    p9Row: { peakNav: 500_000, lastNav: 500_000, halted: 0 },
+  })
+  try {
+    const id2454 = (s.f.sqls.core.prepare("SELECT id FROM stocks WHERE symbol='2454'").get() as any).id
+    s.f.sqls.market.prepare('DELETE FROM stock_prices WHERE stock_id=?').run(id2454)
+    s.f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,volume) VALUES(?,?,?,?,?,?,?)')
+      .run(id2454, '2026-09-10', 40, 40, 40, 40, 50_000)
+
+    const checkedAt = `${TRADE_DATE}T00:30:00Z`
+    const prevSnapshot = {
+      schema_version: 'paper-corporate-source-v1',
+      session_date: PREV_TRADE_DATE,
+      observed_at: `${PREV_TRADE_DATE}T14:00:00Z`,
+      source_checksum: '0'.repeat(64),
+      covered_symbols: ['2330', '2206', '2454', '2317'],
+      actions: [],
+      suspensions: [{
+        symbol: '2454',
+        stop_date: PREV_TRADE_DATE,
+        resume_date: TRADE_DATE,
+        kind: 'exchange',
+        exchange: 'twse',
+        official_source: 'official.corporate_suspension',
+      }],
+      blockers: {},
+      tax_basis: 'gross_before_personal_tax',
+    }
+    const todaySnapshot = {
+      schema_version: 'paper-corporate-source-v1',
+      session_date: TRADE_DATE,
+      observed_at: checkedAt,
+      source_checksum: '0'.repeat(64),
+      covered_symbols: ['2330', '2206', '2454', '2317'],
+      actions: [{
+        action_id: 'ex-2454-resume',
+        symbol: '2454',
+        kind: 'exchange',
+        ex_date: TRADE_DATE,
+        payable_date: TRADE_DATE,
+        stock_per_share: 0.5,
+        cash_per_share: 0,
+        stop_date: PREV_TRADE_DATE,
+      }],
+      suspensions: [],
+      blockers: {},
+      tax_basis: 'gross_before_personal_tax',
+    }
+    s.f.kvs.set(`market:corporate_actions:v1:${PREV_TRADE_DATE}`, JSON.stringify(prevSnapshot))
+    s.f.kvs.set(`market:corporate_actions:v1:${TRADE_DATE}`, JSON.stringify(todaySnapshot))
+    s.f.ports.nowMs = Date.parse(`${TRADE_DATE}T08:40:00+08:00`)
+    await withPaperExecutionScope(s.f.ports, () => processCorporateActionsFromSource(s.f.env, TRADE_DATE))
+    assert.equal((s.f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='2454'").get() as any).shares, 2000)
+    s.f.ports.nowMs = Date.parse(`${TRADE_DATE}T10:00:00+08:00`)
+
+    s.setLiveQuotes({ '2330': 80, '2206': 40, '2454': null })
+    await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+    assert.equal(s.p9Rows()[0].halted, 0, 'post-exchange resume day (exchange_ratio != null) must treat band as uncomputable and defer P9')
+    const deferred = s.events().filter((e) => e.reason === 'p9_new_trigger_deferred_prev_close')
+    assert.equal(deferred.length, 1)
+    const detail = JSON.parse(deferred[0].detail_json!)
+    assert.equal(detail.upper_bound_computable, false)
+    assert.equal(detail.upper_bound_nav, null)
+    assert.equal(detail.upper_bound_reason, 'price_band_uncomputable')
+    assert.deepEqual(detail.uncomputable_symbols, ['2454'])
   } finally { s.f.close() }
 })

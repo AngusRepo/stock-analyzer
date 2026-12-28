@@ -199,6 +199,7 @@ export async function checkP9IntradayDrawdown(
       // `allowPeakUpdate=false`, and ONLY newly flip `halted` 0 -> 1 when `proofNav` is computable
       // AND `(latestPeak - proofNav) / latestPeak >= threshold`. Never overwrite `last_nav` with an
       // unconfirmed prev_close breach when new trigger is deferred.
+      // Drawdown is compared by multiplication: the PG translation refuses a bound parameter inside a division.
       const allowNewTriggerBit = proofNav != null ? 1 : 0
       const proofCompareNav = proofNav ?? effectiveUpper
       const insertHalted = allowNewTriggerBit === 1 && (effectiveUpper - proofCompareNav) / effectiveUpper >= threshold ? 1 : 0
@@ -208,13 +209,13 @@ export async function checkP9IntradayDrawdown(
           peak_nav=MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav),
           last_nav=CASE
             WHEN paper_intraday_nav_risk_v1.halted=1
-              OR (?=1 AND (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-?)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)>=?)
+              OR (?=1 AND MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-?>=?*MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav))
               OR (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-excluded.last_nav)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)<?
             THEN excluded.last_nav
             ELSE paper_intraday_nav_risk_v1.last_nav
           END,
           halted=MAX(paper_intraday_nav_risk_v1.halted,
-            CASE WHEN ?=1 AND (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-?)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)>=? THEN 1 ELSE 0 END),
+            CASE WHEN ?=1 AND MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-?>=?*MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav) THEN 1 ELSE 0 END),
           updated_at=excluded.updated_at
         RETURNING account_id,trade_date,peak_nav,last_nav,halted,updated_at`)
         .bind(

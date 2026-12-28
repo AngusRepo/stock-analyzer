@@ -1,6 +1,7 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { withD1ReadRetry } from './d1TransientRetry'
+import { intradayQuoteObservedAtMs, twDateAt } from './executionBookTiming'
 import {
   resolveConfirmedHaltedHoldings,
   resolvePriorSessionHaltedValuationFallback,
@@ -10,7 +11,7 @@ import {
 } from './haltedHoldings'
 import { computePaperTotalValue } from './paperAccountValue'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
-import { paperAccountId } from './paperExecutionScope'
+import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
 import type { IntradayOHLC } from './paperIntradayData'
 import { getIntradayPriceMap } from './paperIntradayPriceCache'
 import { getPrevTradingDay } from './paperMarketData'
@@ -23,6 +24,38 @@ import { resolveTwEquityPriceBand } from './twEquityMarketContract'
 function positiveNumber(value: unknown): number | null {
   const n = Number(value)
   return Number.isFinite(n) && n > 0 ? n : null
+}
+
+/**
+ * Extracts a same-session broker quote when the quote was not fresh enough to be a live mark
+ * (e.g., entry-side >90s quote from earlier today, Card #1023 SA #3). Rejects prior-session
+ * or undated quotes so they still fall through to `prev_close`.
+ */
+function sameSessionStaleBrokerQuote(
+  quote: IntradayOHLC | undefined,
+  sessionDate: string,
+  nowMs: number,
+): { price: number; asOf: string; referencePrice: number | null } | null {
+  if (!quote) return null
+  const price = positiveNumber(quote.last)
+  if (price == null) return null
+  if (quote.lastTradeTime != null && quoteSessionDate(quote.lastTradeTime) !== sessionDate) return null
+  const staticBook = quote.confirmationMode === 'quote_session_static_book'
+  const explicitTs = staticBook
+    ? (quote.confirmationTime ?? null)
+    : (quote.lastTradeTime ?? quote.quoteTime ?? null)
+  if (explicitTs != null) {
+    if (quoteSessionDate(explicitTs) !== sessionDate) return null
+    return { price, asOf: explicitTs, referencePrice: positiveNumber(quote.referencePrice) }
+  }
+  if (!quote.timingReceipt) return null
+  const observedAtMs = intradayQuoteObservedAtMs(quote, nowMs)
+  if (!Number.isFinite(observedAtMs) || twDateAt(observedAtMs) !== sessionDate) return null
+  return {
+    price,
+    asOf: new Date(observedAtMs).toISOString(),
+    referencePrice: positiveNumber(quote.referencePrice),
+  }
 }
 
 const HALTED_VALUATION_BLOCKER_REASONS = new Set<HaltedHoldingBlocker['reason']>([
@@ -67,6 +100,10 @@ export interface HoldingValuationsResult<T extends { symbol: string }> {
   prevCloseSymbols: string[]
   /** True whenever any holding used `prev_close` or resume-day `prior_session_halted_close`. */
   usesPrevCloseFallback: boolean
+  /** Symbols valued via an in-hand earlier same-session broker quote (>signal max age) when KV lacked `intraday_last` (SA #3). */
+  staleIntradayQuoteSymbols: string[]
+  /** True whenever any holding used an earlier same-session broker quote fallback (must not trigger P9 or raise peak). */
+  usesStaleIntradayQuoteFallback: boolean
   /** True when reading today's `intraday_last` KV cache failed and fell through to `prev_close`. */
   intradayCacheReadFailed: boolean
   intradayCacheFailedSymbols: string[]
@@ -193,17 +230,40 @@ export async function resolveHoldingValuations<T extends { symbol: string }>(
 
   const substituteValuations: ValuationSubstituteEvidence[] = []
   const prevCloseSymbolSet = new Set<string>()
+  const staleIntradayQuoteSymbolSet = new Set<string>()
   const priorHaltedRecords = new Map<string, HaltedHoldingRecord>()
   const intradayReferencePrices = new Map<string, number>()
   let intradayCacheReadFailed = false
   let intradayCacheFailedSymbols: string[] = []
   let prevTradingDayUsed: string | null = params.prevTradingDay ?? null
 
+  // A holding halted during today's session may have traded this morning: that trade is newer than the halt record's
+  // close (dated before today). No trade seen today keeps the halted close; an unreadable cache cannot tell the two
+  // apart, so the round is treated like any other previous-close round (no new P9 trigger, no peak update).
+  const haltedToday = [...confirmedHaltedMap.values()].filter((record) => record.halt_start_date === sessionDate)
+  if (haltedToday.length > 0) {
+    const symbols = haltedToday.map((record) => record.symbol)
+    try {
+      const cached = await getIntradayPriceMap(env.KV, symbols)
+      for (const symbol of symbols) {
+        const snap = cached.get(symbol)
+        const price = positiveNumber(snap?.price)
+        if (!snap || price == null || quoteSessionDate(snap.quote_time ?? snap.as_of) !== sessionDate) continue
+        effectivePriceMap.set(symbol, price)
+        fallbackPrices.set(symbol, price)
+      }
+    } catch (error) {
+      intradayCacheReadFailed = true
+      intradayCacheFailedSymbols = [...symbols]
+      for (const symbol of symbols) prevCloseSymbolSet.add(symbol)
+      console.warn(`${logPrefix} intraday price cache lookup failed for holdings halted today:`, error)
+    }
+  }
+
+  // Only a halt whose valuation is known to be unsafe blocks the previous-session close. A halt check that merely failed
+  // (e.g. a transient D1 error) keeps it, so new buys are not stopped (as on main).
   const valuationCandidates = rawMissingQuoteSymbols.filter(
-    (symbol) =>
-      !effectivePriceMap.has(symbol)
-      && !haltedResult.confirmedHaltSymbols.has(symbol)
-      && !haltedBlockedSymbols.has(symbol),
+    (symbol) => !effectivePriceMap.has(symbol) && !haltedBlockedSymbols.has(symbol),
   )
 
   const allowSubstitutes = !requireExecutableLiveQuoteForSubstitutes || hasExecutableLiveQuote
@@ -213,7 +273,7 @@ export async function resolveHoldingValuations<T extends { symbol: string }>(
     if (allowSubstitutes) {
       const cachedIntraday = await getIntradayPriceMap(env.KV, valuationCandidates).catch((error) => {
         intradayCacheReadFailed = true
-        intradayCacheFailedSymbols = [...valuationCandidates]
+        intradayCacheFailedSymbols = [...new Set([...intradayCacheFailedSymbols, ...valuationCandidates])]
         console.warn(`${logPrefix} intraday price cache lookup failed (continuing to prev_close):`, error)
         return new Map<string, { price: number; quote_time: string | null; as_of: string; reference_price?: number | null }>()
       })
@@ -238,6 +298,27 @@ export async function resolveHoldingValuations<T extends { symbol: string }>(
             via: 'intraday_price_cache',
           })
         }
+      }
+
+      // Tier 1b (Card #1023 SA #3): if KV lacked today's `intraday_last` (or KV read failed),
+      // prefer an in-hand earlier same-session broker quote over `prev_close` for valuation,
+      // while flagging `staleIntradayQuoteSymbols` so P9 neither newly triggers nor raises peak.
+      const nowMs = paperExecutionNow()
+      for (const symbol of valuationCandidates) {
+        if (effectivePriceMap.has(symbol)) continue
+        const stale = sameSessionStaleBrokerQuote(quoteMap.get(symbol), sessionDate, nowMs)
+        if (!stale) continue
+        effectivePriceMap.set(symbol, stale.price)
+        fallbackPrices.set(symbol, stale.price)
+        lockedSymbols.add(symbol)
+        staleIntradayQuoteSymbolSet.add(symbol)
+        if (stale.referencePrice != null) intradayReferencePrices.set(symbol, stale.referencePrice)
+        substituteValuations.push({
+          symbol,
+          source: 'intraday_last',
+          price: stale.price,
+          asOf: stale.asOf,
+        })
       }
     }
 
@@ -323,6 +404,7 @@ export async function resolveHoldingValuations<T extends { symbol: string }>(
     .map((pos) => String(pos.symbol))
     .filter((symbol) => !effectivePriceMap.has(symbol))
   const prevCloseSymbols = [...prevCloseSymbolSet].sort()
+  const staleIntradayQuoteSymbols = [...staleIntradayQuoteSymbolSet].sort()
 
   return {
     effectivePriceMap,
@@ -333,6 +415,8 @@ export async function resolveHoldingValuations<T extends { symbol: string }>(
     substituteValuations,
     prevCloseSymbols,
     usesPrevCloseFallback: prevCloseSymbols.length > 0,
+    staleIntradayQuoteSymbols,
+    usesStaleIntradayQuoteFallback: staleIntradayQuoteSymbols.length > 0,
     intradayCacheReadFailed,
     intradayCacheFailedSymbols,
     priorHaltedRecords,
@@ -373,7 +457,7 @@ export async function computeP9UpperBoundProofNav(
     valuation: Pick<
       HoldingValuationsResult<any>,
       'effectivePriceMap' | 'liveQuoteSymbols' | 'haltedResult' | 'prevCloseSymbols' | 'priorHaltedRecords' | 'intradayReferencePrices'
-    >
+    > & { staleIntradayQuoteSymbols?: string[] }
     settledCash: number
     netUnsettledSettlement: number
     corporateReceivablesUpper: number
@@ -381,8 +465,10 @@ export async function computeP9UpperBoundProofNav(
 ): Promise<P9UpperBoundProofResult> {
   const { positions, valuation, settledCash, netUnsettledSettlement, corporateReceivablesUpper } = params
   const prevCloseSet = new Set(valuation.prevCloseSymbols)
+  const staleQuoteSet = new Set(valuation.staleIntradayQuoteSymbols ?? [])
   const symbolsToCheckVenue = [...new Set([
     ...valuation.prevCloseSymbols,
+    ...staleQuoteSet,
     ...valuation.intradayReferencePrices.keys(),
   ])]
 
@@ -395,7 +481,7 @@ export async function computeP9UpperBoundProofNav(
         computable: false,
         upperBoundNav: null,
         reason: 'stock_venue_lookup_failed',
-        uncomputableSymbols: [...valuation.prevCloseSymbols],
+        uncomputableSymbols: [...new Set([...valuation.prevCloseSymbols, ...staleQuoteSet])].sort(),
         symbolUpperBounds: {},
       }
     }
@@ -417,7 +503,7 @@ export async function computeP9UpperBoundProofNav(
     }
 
     // Live quotes and confirmed halted holdings have exact intraday prices.
-    if (valuation.liveQuoteSymbols.has(symbol) || valuation.haltedResult.halted.has(symbol)) {
+    if (valuation.liveQuoteSymbols.has(symbol) || (valuation.haltedResult.halted.has(symbol) && !prevCloseSet.has(symbol))) {
       symbolUpperBounds[symbol] = basePrice
       upperPositionsValue += basePrice * shares
       continue
@@ -437,6 +523,30 @@ export async function computeP9UpperBoundProofNav(
         continue
       }
       const band = resolveTwEquityPriceBand(basePrice)
+      if (band.limitUp == null || !Number.isFinite(band.limitUp) || band.limitUp < basePrice) {
+        uncomputableSymbols.push(symbol)
+        continue
+      }
+      symbolUpperBounds[symbol] = band.limitUp
+      upperPositionsValue += band.limitUp * shares
+      continue
+    }
+
+    if (staleQuoteSet.has(symbol)) {
+      // Card #1023 SA #3: stale same-session broker quote (>signal max age) must not trigger P9;
+      // require a provable standard TWSE/OTC daily limit-up from reference price, else uncomputable.
+      const refPrice = valuation.intradayReferencePrices.get(symbol)
+      if (refPrice == null) {
+        uncomputableSymbols.push(symbol)
+        continue
+      }
+      const identity = identities.get(symbol)
+      const venue = identity ? String(resolveVenue(identity) ?? '').trim().toUpperCase() : ''
+      if (!STANDARD_TW_PRICE_BAND_VENUES.has(venue)) {
+        uncomputableSymbols.push(symbol)
+        continue
+      }
+      const band = resolveTwEquityPriceBand(refPrice)
       if (band.limitUp == null || !Number.isFinite(band.limitUp) || band.limitUp < basePrice) {
         uncomputableSymbols.push(symbol)
         continue

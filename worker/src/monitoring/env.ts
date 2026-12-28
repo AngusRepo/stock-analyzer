@@ -17,6 +17,8 @@ export type MonitoringEnv = AuthEnv & {
   DB?: D1Database
   /** Dedicated read-only Cloudflare Hyperdrive PG binding for monitoring Worker (Card #988 W1). */
   HYPERDRIVE_MONITORING?: HyperdriveBinding
+  /** Deploy-time cutover marker (SPEC §2.7 / §8.3 #2): when "true", PG routing is read from KV and fails closed if HYPERDRIVE_MONITORING is missing. */
+  DB_ROUTING_STRICT?: string
   /** Main Worker KV; read-only allowlisted keys only (holiday/TWSE closure, serving state, pg-mirror routing & parity summaries). */
   KV: KVNamespace
   /** Optional override of the contract's 18:30 (Taiwan): a trading day with no chain row after it is a missed chain. */

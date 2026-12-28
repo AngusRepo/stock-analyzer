@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { CI_GATE_STEP, CICD_REPO, cicdReport, classifyRun, CONTROLLER_CONSISTENCY_URL, DEPLOY_WORKFLOWS, isMainMovedNoop, limiter, MANUAL_RELEASE_STEP, MODAL_SPLIT_NOTE, STALE_LIVE_NOTE, TIP_STEP } from './cicd'
 import type { Memo, MonitoringEnv } from './env'
 import { CICD_ROUTES, createMonitoringHandler, TIMELINE_TTL_S } from './index'
-import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from './monitoringAuth.testSupport'
+import { accessHeaders, accessKeys, fakeCache, TEST_AUD, TEST_TEAM, TEST_TOKEN } from './monitoringAuth.testSupport'
 
 // 2026-12-04 (Fri) 19:00 TW.
 const NOW = Date.parse('2026-12-04T11:00:00Z')
@@ -556,5 +556,55 @@ test('/v1/cicd/status: behind Access and the Bearer, 300 s cache, token not in t
   assert.equal(body.cache_ttl_s, TIMELINE_TTL_S)
   assert.equal(body.status, 'ok')
   assert.equal(body.units.length, 8)
+  assert.deepEqual(body.pg_routing, { strict: false, hyperdrive_bound: false })
   assert.deepEqual(Object.keys(CICD_ROUTES), ['/v1/cicd/status'])
+})
+
+test('Card #988 SA #2 / SPEC §8.3 #5: monitoring /v1/cicd/status reports live pg_routing { strict, hyperdrive_bound } (including on cache HIT) and never leaks DSN', async () => {
+  const keys = await accessKeys()
+  const routes = { ...lives, ...github(), [CONTROLLER_CONSISTENCY_URL]: consistencyBody(sha('8')) }
+  const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => new URL(String(input)).host === TEST_TEAM
+    ? keys.fetcher(input, init) : stubFetch(routes)(input, init)) as typeof fetch
+  const cache = fakeCache(() => NOW)
+  const handler = createMonitoringHandler({ now: () => NOW, fetch: fetcher, cache: cache as never })
+  const secretToken = 'synthetic_mon_pw_never_leaked'
+  const secretDsn = ['postgres://sv_ro', `${secretToken}@127.0.0.1:5432/sv_test`].join(':')
+
+  const baseEnv = {
+    ...token,
+    MONITORING_CONTROLLER_READ_TOKEN: CONSISTENCY_TOKEN,
+    ACCESS_TEAM_DOMAIN: TEST_TEAM,
+    ACCESS_AUD: TEST_AUD,
+    MONITORING_READ_TOKEN: TEST_TOKEN,
+  } as unknown as MonitoringEnv
+
+  // Cold MISS before strict/Hyperdrive deploy -> { strict: false, hyperdrive_bound: false }
+  const beforeDeploy = await handler(
+    new Request('https://monitoring.test/v1/cicd/status', { headers: await accessHeaders(keys, NOW) }),
+    baseEnv,
+  )
+  assert.equal(beforeDeploy.status, 200)
+  assert.equal(beforeDeploy.headers.get('x-monitoring-cache'), 'MISS')
+  assert.deepEqual((await beforeDeploy.json() as any).pg_routing, { strict: false, hyperdrive_bound: false })
+
+  // Warm cache HIT after deploy enables DB_ROUTING_STRICT + HYPERDRIVE_MONITORING -> live { strict: true, hyperdrive_bound: true }
+  const afterDeployEnv = {
+    ...baseEnv,
+    DB_ROUTING_STRICT: 'true',
+    HYPERDRIVE_MONITORING: { connectionString: secretDsn },
+  } as unknown as MonitoringEnv
+  const afterDeploy = await handler(
+    new Request('https://monitoring.test/v1/cicd/status', { headers: await accessHeaders(keys, NOW) }),
+    afterDeployEnv,
+  )
+  assert.equal(afterDeploy.status, 200)
+  assert.equal(afterDeploy.headers.get('x-monitoring-cache'), 'HIT')
+  const afterText = await afterDeploy.text()
+  assert.ok(!afterText.includes(secretToken))
+  assert.ok(!afterText.includes('postgres://'))
+  assert.deepEqual(JSON.parse(afterText).pg_routing, { strict: true, hyperdrive_bound: true })
+
+  // Direct cicdReport with strict only (no Hyperdrive) -> { strict: true, hyperdrive_bound: false }
+  const direct = await cicdReport({ ...baseEnv, DB_ROUTING_STRICT: 'true' }, NOW, { fetch: stubFetch(routes) }) as any
+  assert.deepEqual(direct.pg_routing, { strict: true, hyperdrive_bound: false })
 })

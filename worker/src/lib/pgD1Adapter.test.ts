@@ -6,6 +6,7 @@ import { DATA_DOMAINS, databaseForDataDomain, shadowDatabaseForDataDomain } from
 import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import {
+  buildPgRoutingStatus,
   createStaticPgSqlRegistry,
   currentDbRoutingScope,
   DB_ROUTING_CACHE_TTL_MS,
@@ -30,11 +31,11 @@ import {
   type PgQueryConfigLike,
   type PgRawQueryResult,
 } from './pgD1Adapter'
-import { DomainRoutingConfigError, freezeFlowRouting } from './pgNativeRouting'
+import { DomainRoutingConfigError, freezeFlowRouting, PgTransportUnavailableError, routedExecute } from './pgNativeRouting'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from '../monitoring/monitoringAuth.testSupport'
 import { createMonitoringHandler } from '../monitoring/index'
-import { withAllowlistedMonitoringKv, type MonitoringEnv } from '../monitoring/env'
+import { monitoringDomainDb, withAllowlistedMonitoringKv, type MonitoringEnv } from '../monitoring/env'
 import { OUTBOX_ACTIVE_COUNTS_SQL, OUTBOX_OLDEST_PENDING_SQL } from '../monitoring/pgMirror'
 
 function makeFakeD1(label: string): D1Database {
@@ -678,6 +679,151 @@ test('CR r4: a slow older routing read never replaces a newer cached snapshot', 
   release()
   assert.equal(await slow, 'd1')
   assert.equal(await engine(), 'pg')
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r4 SA #2: DB_ROUTING_STRICT=true without Hyperdrive fails closed on PG-routed domains and never writes/reads D1 (main + monitoring Workers)', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const kv = createMemoryKV()
+  for (const domain of DATA_DOMAINS) {
+    await kv.put(`db:routing:v1:${domain}`, '{"mode":"d1_only"}')
+  }
+  await kv.put('db:routing:v1:ops', '{"mode":"pg_only"}')
+  await kv.put('db:routing:v1:execution', '{"mode":"pg_only"}')
+
+  let mainOpsCalls = 0
+  let mainExecCalls = 0
+  const spyD1 = (onCall: () => void): D1Database => ({
+    prepare() {
+      onCall()
+      return {
+        bind() { return this },
+        async first() { return null },
+        async all() { return { results: [], success: true, meta: { rows_read: 0 } } },
+        async run() { return { results: [], success: true, meta: { changes: 1 } } },
+        async raw() { return [] },
+      }
+    },
+    async batch() { onCall(); return [] },
+  } as unknown as D1Database)
+
+  // Main Worker: DB_ROUTING_STRICT='true', HYPERDRIVE intentionally unbound
+  const mainEnv = makeBaseEnv(kv, {
+    DB_ROUTING_STRICT: 'true',
+    OPS_DB: spyD1(() => { mainOpsCalls += 1 }),
+    EXECUTION_DB: spyD1(() => { mainExecCalls += 1 }),
+  })
+  assert.deepEqual(buildPgRoutingStatus(mainEnv, 'HYPERDRIVE'), { strict: true, hyperdrive_bound: false })
+
+  await runWithDbRouting(mainEnv, 'fetch', async () => {
+    await assert.rejects(
+      databaseForDataDomain(mainEnv, 'ops').prepare('INSERT INTO ops_test VALUES (1)').run(),
+      (err: unknown) => err instanceof PgD1AdapterError && err.code === 'pg_hyperdrive_binding_missing',
+    )
+    const flow = await freezeFlowRouting(mainEnv, ['execution'])
+    await assert.rejects(
+      routedExecute({
+        domain: 'execution',
+        db: mainEnv.EXECUTION_DB!,
+        routing: flow,
+        sql: { d1Sql: 'INSERT INTO exec_test VALUES (1)', pgSql: 'INSERT INTO exec_test VALUES (1)' },
+        params: [],
+      }),
+      (err: unknown) => err instanceof PgTransportUnavailableError && err.code === 'pg_transport_not_configured',
+    )
+  })
+  assert.equal(mainOpsCalls, 0, 'main Worker must never silently write/read D1 when routed to PG without Hyperdrive')
+  assert.equal(mainExecCalls, 0, 'routedExecute must never fall back to D1 when routed to PG without Hyperdrive')
+
+  // Monitoring Worker: DB_ROUTING_STRICT='true', HYPERDRIVE_MONITORING intentionally unbound
+  resetDbRoutingScopeMissingCounts()
+  let monOpsCalls = 0
+  const monEnv = {
+    ...makeBaseEnv(kv, {
+      DB_ROUTING_STRICT: 'true',
+      OPS_DB: spyD1(() => { monOpsCalls += 1 }),
+    }),
+    ACCESS_TEAM_DOMAIN: TEST_TEAM,
+    ACCESS_AUD: TEST_AUD,
+    MONITORING_READ_TOKEN: TEST_TOKEN,
+  } as unknown as MonitoringEnv
+  assert.deepEqual(buildPgRoutingStatus(monEnv, 'HYPERDRIVE_MONITORING'), { strict: true, hyperdrive_bound: false })
+
+  await runWithDbRouting(
+    withAllowlistedMonitoringKv(monEnv) as unknown as Partial<Bindings>,
+    'monitoring:fetch',
+    async () => {
+      await assert.rejects(
+        monitoringDomainDb(monEnv, 'ops').prepare('SELECT 1').first(),
+        (err: unknown) => err instanceof PgD1AdapterError && err.code === 'pg_hyperdrive_binding_missing',
+      )
+    },
+    { hyperdriveBinding: monEnv.HYPERDRIVE_MONITORING, readOnly: true },
+  )
+  assert.equal(monOpsCalls, 0, 'monitoring Worker must never fall back to D1 when routed to PG without HYPERDRIVE_MONITORING')
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r4 SA #2: DB_ROUTING_STRICT=true with d1_only routing leaves D1 behavior unchanged without Hyperdrive (main + monitoring Workers)', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const kv = createMemoryKV()
+  await kv.put(DB_ROUTING_STRICT_KV_KEY, 'true')
+  for (const domain of DATA_DOMAINS) {
+    await kv.put(`db:routing:v1:${domain}`, '{"mode":"d1_only"}')
+  }
+
+  // Main Worker: DB_ROUTING_STRICT='true', no HYPERDRIVE, all domains d1_only -> exact original D1 binding untouched
+  const mainEnv = makeBaseEnv(kv, { DB_ROUTING_STRICT: 'true' })
+  await runWithDbRouting(mainEnv, 'fetch', async () => {
+    for (const domain of DATA_DOMAINS) {
+      assert.equal(currentDbRoutingScope()?.getEngine(domain), 'd1')
+    }
+    assert.strictEqual(databaseForDataDomain(mainEnv, 'ops'), mainEnv.OPS_DB)
+    assert.strictEqual(databaseForDataDomain(mainEnv, 'paper'), mainEnv.PAPER_DB)
+    const runRes = await databaseForDataDomain(mainEnv, 'ops').prepare('SELECT 1').run()
+    assert.equal(runRes.success, true)
+  })
+
+  // Monitoring Worker: DB_ROUTING_STRICT='true', no HYPERDRIVE_MONITORING, all domains d1_only -> HTTP 200 reading D1 normally
+  resetDbRoutingScopeMissingCounts()
+  let monOpsReads = 0
+  const keys = await accessKeys()
+  const nowMs = Date.parse('2026-12-28T06:00:00Z')
+  const monOpsDb = {
+    prepare(sql: string) {
+      monOpsReads += 1
+      return {
+        bind() { return this },
+        async first() {
+          if (sql === OUTBOX_ACTIVE_COUNTS_SQL) {
+            return {
+              pending: 0, poison: 0, quarantined_unknown_table: 0,
+              pending_payload: 0, pending_table_dirty: 0, pending_key_dirty: 0,
+              total_payload: 0, total_table_dirty: 0, total_key_dirty: 0,
+            }
+          }
+          if (sql === OUTBOX_OLDEST_PENDING_SQL) return null
+          return null
+        },
+        async all() { return { results: [], success: true, meta: { rows_read: 1 } } },
+      }
+    },
+  } as unknown as D1Database
+  const monEnv = {
+    ...makeBaseEnv(kv, { DB_ROUTING_STRICT: 'true', OPS_DB: monOpsDb }),
+    ACCESS_TEAM_DOMAIN: TEST_TEAM,
+    ACCESS_AUD: TEST_AUD,
+    MONITORING_READ_TOKEN: TEST_TOKEN,
+  } as unknown as MonitoringEnv
+  const handler = createMonitoringHandler({ now: () => nowMs, fetch: keys.fetcher, cache: null })
+  const response = await handler(
+    new Request('https://monitoring.test/v1/pg-mirror/learning', { headers: await accessHeaders(keys, nowMs) }),
+    monEnv,
+  )
+  assert.equal(response.status, 200)
+  const body = await response.json() as Record<string, unknown>
+  assert.deepEqual(body.pg_routing, { strict: true, hyperdrive_bound: false })
+  assert.ok(monOpsReads >= 1, 'd1_only monitoring request reads D1 normally when DB_ROUTING_STRICT=true')
   resetDbRoutingScopeMissingCounts()
 })
 

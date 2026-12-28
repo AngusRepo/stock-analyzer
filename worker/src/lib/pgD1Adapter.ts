@@ -1165,13 +1165,47 @@ async function readKvTextSettled(kv: KVNamespace, key: string): Promise<KvReadOu
   }
 }
 
+export interface PgRoutingStatusReport {
+  readonly strict: boolean
+  readonly hyperdrive_bound: boolean
+}
+
+/**
+ * Deploy-time PG routing readiness snapshot for Worker status endpoints (SPEC §8.3 #2/#5).
+ * Reports two booleans only — never returns connection strings, env values, or secrets.
+ */
+export function buildPgRoutingStatus(
+  env: {
+    DB_ROUTING_STRICT?: unknown
+    HYPERDRIVE?: HyperdriveBinding
+    HYPERDRIVE_MONITORING?: HyperdriveBinding
+  } | null | undefined,
+  hyperdriveKey: 'HYPERDRIVE' | 'HYPERDRIVE_MONITORING' = 'HYPERDRIVE',
+): PgRoutingStatusReport {
+  let strict = false
+  let hyperdriveBound = false
+  try {
+    const rawStrict = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_STRICT
+    strict = typeof rawStrict === 'string' && parseDbRoutingStrictRaw(rawStrict)
+  } catch {
+    strict = false
+  }
+  try {
+    const binding = (env as Record<string, unknown> | null | undefined)?.[hyperdriveKey] as HyperdriveBinding | undefined
+    hyperdriveBound = Boolean(binding?.connectionString?.trim())
+  } catch {
+    hyperdriveBound = false
+  }
+  return { strict, hyperdrive_bound: hyperdriveBound }
+}
+
 /**
  * Deploy-time marker that PG may be in use: a Hyperdrive binding or `DB_ROUTING_STRICT`.
  * Until one of them is deployed no domain can be on PG, so an unreadable KV keeps the D1 path
  * (production is unchanged). Once present, an unreadable KV never falls back to D1.
  */
 function pgMayBeInUse(env: Partial<Bindings> | null | undefined, options: DbRoutingScopeOptions): boolean {
-  if (options.hyperdriveBinding || env?.HYPERDRIVE) return true
+  if (options.hyperdriveBinding?.connectionString?.trim() || env?.HYPERDRIVE?.connectionString?.trim()) return true
   const marker = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_STRICT
   return typeof marker === 'string' && parseDbRoutingStrictRaw(marker)
 }

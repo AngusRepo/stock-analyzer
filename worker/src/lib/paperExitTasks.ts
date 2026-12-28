@@ -2177,7 +2177,10 @@ export async function pollIntradayStopLoss(
       })
       const shadowReferencePrice = Number(executionQuote.referencePrice ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? currentPrice)
       const shadowBand = resolveTwEquityPriceBand(shadowReferencePrice)
-      const shadowPhase = resolveTwEquitySessionPhase()
+      const rawShadowPhase = resolveTwEquitySessionPhase()
+      // Card #1013 §H #5: TWSE continuous matching runs 09:00–13:24:59.999 (13:25–13:30 is closing auction);
+      // align live shadow with paper so 13:15–13:24 continuous-session exits pass the continuous phase gate.
+      const shadowPhase = rawShadowPhase === 'close_window' && isPaperContinuousSession() ? 'continuous' : rawShadowPhase
       holdingStage = 'full_sell_execution_shadow'
       const executionShadow = await runLiveExecutionShadow({
         env: env as any,
@@ -2348,7 +2351,9 @@ export async function pollIntradayStopLoss(
       })
       const shadowReferencePrice = Number(executionQuote.referencePrice ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? currentPrice)
       const shadowBand = resolveTwEquityPriceBand(shadowReferencePrice)
-      const shadowPhase = resolveTwEquitySessionPhase()
+      const rawShadowPhase = resolveTwEquitySessionPhase()
+      // Card #1013 §H #5: TWSE continuous matching runs 09:00–13:24:59.999 (13:25–13:30 is closing auction).
+      const shadowPhase = rawShadowPhase === 'close_window' && isPaperContinuousSession() ? 'continuous' : rawShadowPhase
       holdingStage = 'partial_sell_execution_shadow'
       const executionShadow = await runLiveExecutionShadow({
         env: env as any,

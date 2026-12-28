@@ -204,6 +204,10 @@ export interface TradingConfig {
     // when any non-halted holding lacks today's live traded price. Default 0 when omitted.
     // Omitted from DEFAULT_TRADING_CONFIG to preserve Paper grant config identity.
     deRiskOpeningGraceMinutes?: number
+    // Card #1013 (§H): earliest TW clock (HH:MM in 13:00..13:24) for max-hold (swing_20_sessions) exit.
+    // Default '13:15' when omitted; out-of-range falls back to '13:15' + alert (never fails validateTradingConfig).
+    // Omitted from DEFAULT_TRADING_CONFIG to preserve Paper grant config identity.
+    swingMaxHoldExitClock?: string
   }
   position: {
     dailyBuyLimit: number        // 每日自動買入上限 NT$

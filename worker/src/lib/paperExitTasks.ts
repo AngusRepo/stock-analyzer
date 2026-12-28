@@ -662,7 +662,7 @@ async function runPostExitDiscipline(
       { enableRerank: rerankEnabled, maxPositions: cfg.position.maxPositions, cooldownDays: cfg.position.cooldownDays },
     )
     console.log(
-      `[${logPrefix}] post-exit ${symbol}: category=${outcome.category} cooldown=${outcome.cooldown_days}d freeze=${outcome.freeze_applied} rerank=${outcome.rerank_queued} (${outcome.reason ?? ''})`,
+      `[${logPrefix}] post-exit ${symbol}: category=${outcome.category} cooldown=${outcome.cooldown_days}d rerank=${outcome.rerank_queued} (${outcome.reason ?? ''})`,
     )
   } catch (e) {
     console.warn(`[${logPrefix}] post-exit hook failed (non-fatal):`, e)

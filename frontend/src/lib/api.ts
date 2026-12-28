@@ -2074,14 +2074,6 @@ export interface AccountRiskStateResponse {
       expires_date_tw: string | null
     }>
   }
-  stop_day_freeze: {
-    status: 'ok' | 'error'
-    error: string | null
-    active: boolean
-    trigger_symbol: string | null
-    category: string | null
-    set_at: string | null
-  }
 }
 
 export const paperApi = {

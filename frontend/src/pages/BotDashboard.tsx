@@ -1607,7 +1607,7 @@ export default function BotDashboard() {
               <PortfolioSummary />
             </BotSection>
 
-            {/* Row 2.5：全寬帳戶風控防線（Card #812 方案 A：P1 / P5 / P8 / P9 / 出場冷卻 / 停損當日凍結）。 */}
+            {/* Row 2.5：全寬帳戶風控防線（Card #812 方案 A：P1 / P5 / P8 / P9 / 出場冷卻）。 */}
             <AccountRiskPanel />
 
             {/* Row 3：均衡雙欄：左欄 持倉 → 成交明細；右欄 組合風險 → 強弱軌跡。 */}

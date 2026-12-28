@@ -4,8 +4,7 @@ import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
  *
  * After a sell is executed, we:
  * 1. set per-symbol cooldown
- * 2. activate stop-day freeze for hard stop / init stop exits
- * 3. optionally enqueue one replacement candidate back into pending buys
+ * 2. optionally enqueue one replacement candidate back into pending buys
  */
 
 import { appendPendingBuy, loadPendingBuySnapshot } from './pendingBuyStore'
@@ -35,7 +34,6 @@ export interface PostExitContext {
 export interface PostExitOutcome {
   category: ExitReasonCategory
   cooldown_days: number
-  freeze_applied: boolean
   rerank_queued: boolean
   rerank_symbol?: string
   reason?: string
@@ -46,7 +44,6 @@ export const COOLDOWN_DAYS: Readonly<Record<ExitReasonCategory, number>> = DEFAU
 const TRADING_DAY_SECONDS = Math.round(1.5 * 86400)
 const COOLDOWN_PREFIX = 'paper:cooldown:'
 const cooldownKey = (symbol: string) => `${COOLDOWN_PREFIX}${symbol}`
-const stopDayFreezeKey = (today: string) => `paper:stop_day_freeze:${today}`
 
 export function classifyExitReason(raw: string): ExitReasonCategory {
   const s = (raw ?? '').toString()
@@ -138,34 +135,6 @@ export async function isOnCooldown(kv: KVNamespace, symbol: string): Promise<boo
   }
 }
 
-export async function markStopDayFreeze(
-  kv: KVNamespace,
-  today: string,
-  triggerSymbol: string,
-  category: ExitReasonCategory,
-): Promise<void> {
-  const payload = {
-    date: today,
-    trigger_symbol: triggerSymbol,
-    category,
-    set_at: paperExecutionDate().toISOString(),
-  }
-  try {
-    await kv.put(stopDayFreezeKey(today), JSON.stringify(payload), { expirationTtl: 86400 })
-    console.warn(`[PostExit] Stop-day freeze ACTIVE (${today}) | trigger=${triggerSymbol} reason=${category}`)
-  } catch (error) {
-    console.warn('[PostExit] markStopDayFreeze failed:', error)
-  }
-}
-
-export async function isStopDayFrozen(kv: KVNamespace, today: string): Promise<boolean> {
-  try {
-    return (await kv.get(stopDayFreezeKey(today))) != null
-  } catch {
-    return false
-  }
-}
-
 export async function onPostExit(
   ctx: PostExitContext,
   opts: {
@@ -180,18 +149,10 @@ export async function onPostExit(
   const outcome: PostExitOutcome = {
     category,
     cooldown_days: 0,
-    freeze_applied: false,
     rerank_queued: false,
   }
 
   outcome.cooldown_days = await setCooldown(ctx.env.KV, ctx.soldSymbol, category, opts.cooldownDays)
-
-  if (category === 'HardStop' || category === 'InitStop') {
-    await markStopDayFreeze(ctx.env.KV, ctx.today, ctx.soldSymbol, category)
-    outcome.freeze_applied = true
-    outcome.reason = `stop_day_freeze(${category})`
-    return outcome
-  }
 
   if (!opts.enableRerank) {
     outcome.reason = 'rerank_disabled'
@@ -205,11 +166,6 @@ export async function onPostExit(
     const nHoldings = Number(holdingsRow?.n ?? 0)
     if (nHoldings >= opts.maxPositions) {
       outcome.reason = `position_cap(${nHoldings}/${opts.maxPositions})`
-      return outcome
-    }
-
-    if (await isStopDayFrozen(ctx.env.KV, ctx.today)) {
-      outcome.reason = 'stop_day_frozen_earlier'
       return outcome
     }
 

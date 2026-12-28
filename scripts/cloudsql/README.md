@@ -96,3 +96,14 @@ brew install postgresql@16
 ```
 
 Offline unit tests under `scripts/cloudsql/tests/test_*.py` (excluding `*_live.py` and `-m "not live_pg and not local_wrangler"`) also run automatically in GitHub CI (`ci/run_suite.sh`, `controller-1` shard).
+
+---
+
+## Per-Statement Write Lock Auditor (Card #1028)
+
+- **Auditor**: `scripts/cloudsql/audit_per_statement_write_locks.py` (regenerate committed JSON/MD snapshots with `--write`).
+- **Ratchet & Exemptions**: `scripts/cloudsql/tests/test_per_statement_write_lock_ratchet.py` + `scripts/cloudsql/per_statement_write_lock_exemptions.json` (one entry per unverified daily statement with `owner` + `reason`, plus tracked `pg_native_writes_not_audited`; ceilings may only shrink).
+- **Live PG16 Runtime Evidence**: `scripts/cloudsql/pg16_runtime_lock_evidence.json` (bound by `lock_code_fingerprints`; stale evidence automatically expires to `unproven` when locking code changes).
+- **Known Static-Analysis False-Positive Boundaries (fail-strict, no prod workaround required)**:
+  1. **Aliased imports** — importing transaction/lock helpers under an alias (e.g., `with_domain_transaction as tx` or `import { withDomainTransaction as tx }`) is not recognized by the static AST/regex matcher; keep canonical helper names (`with_domain_transaction`, `run_in_domain_transaction`, `advisory_lock`, `withDomainTransaction`, `advisoryLock`).
+  2. **Helper-generated lock specs/keys** — returning lock lists or lock keys from a helper function instead of writing inline `advisory_lock(...)` / `advisoryLock(...)` calls at the transaction site is conservatively flagged as unverified/missing lock; construct lock specs inline at the transaction boundary (or prove via live PG16 runtime evidence).

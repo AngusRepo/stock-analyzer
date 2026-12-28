@@ -28,6 +28,7 @@ import re
 import subprocess
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -49,10 +50,16 @@ PRE_FIX_COMMIT = "6bc92ad96"
 EXEMPTIONS_PATH = SCRIPT_DIR / "per_statement_write_lock_exemptions.json"
 # The list may only shrink. Lower this number when entries are removed; raising it needs a CR decision.
 EXEMPTION_CEILING = 135
+# Direct PG-syntax writes bypassed by the SQLite-origin inventory (tracked for Card #1034; may only shrink).
+PG_NATIVE_WRITE_CEILING = 37
 
 
 def load_exemptions() -> dict[str, dict[str, str]]:
     return json.loads(EXEMPTIONS_PATH.read_text(encoding="utf-8-sig"))["exemptions"]
+
+
+def load_pg_native_exemptions() -> list[dict[str, str]]:
+    return json.loads(EXEMPTIONS_PATH.read_text(encoding="utf-8-sig")).get("pg_native_writes_not_audited", [])
 
 
 def _without_line_numbers(st: dict[str, Any]) -> dict[str, Any]:
@@ -210,6 +217,28 @@ class TestPerStatementWriteLockRatchet(unittest.TestCase):
         self.assertEqual(len(exemptions), EXEMPTION_CEILING, "the exemption list may only shrink (lower the ceiling with it)")
         for sid, entry in exemptions.items():
             self.assertTrue(entry.get("owner") and entry.get("reason"), f"exemption without owner/reason: {sid}")
+            self.assertNotEqual(entry.get("owner"), "SA 待分派", f"unassigned SA placeholder left in exemptions: {sid}")
+
+    def test_pg_native_writes_not_audited_tracked_with_owner(self) -> None:
+        listed = load_pg_native_exemptions()
+        self.assertEqual(
+            len(listed),
+            PG_NATIVE_WRITE_CEILING,
+            "pg_native_writes_not_audited list may only shrink (lower PG_NATIVE_WRITE_CEILING with it)",
+        )
+        for idx, entry in enumerate(listed):
+            self.assertTrue(entry.get("owner") and entry.get("reason"), f"pg_native entry #{idx} missing owner/reason")
+            self.assertNotEqual(entry.get("owner"), "SA 待分派", f"unassigned SA placeholder in pg_native entry #{idx}")
+        live_counts = Counter(
+            (e["file"], e["function"], e["sql_preview"])
+            for e in self.live_audit.get("pg_native_writes_not_audited", [])
+        )
+        listed_counts = Counter((e["file"], e["function"], e["sql_preview"]) for e in listed)
+        self.assertEqual(
+            live_counts,
+            listed_counts,
+            "Live pg_native_writes_not_audited drifted from per_statement_write_lock_exemptions.json",
+        )
 
     def test_mutation_red_daily_unproven_or_missing_lock_fails_ci(self) -> None:
         # 1. Injecting a daily `unproven` statement MUST fail CI RED!

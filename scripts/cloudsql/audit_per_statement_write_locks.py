@@ -21,6 +21,26 @@ Honest Static Uncertainty Rule:
     lock-execution evidence (`scripts/cloudsql/pg16_runtime_lock_evidence.json`).
   - Any concrete unlocked call path is ALWAYS marked `missing_lock` (`漏鎖`)
     regardless of runtime evidence on other paths.
+
+Known Static-Analysis False-Positive Boundaries (Conservative / Fail-Strict):
+  The following two valid coding patterns are intentionally NOT traced by the
+  static analyzer and will be flagged as false positives (`missing_lock` or
+  `unproven`) rather than silently passed:
+  1. Aliased imports of transaction or lock helpers:
+     - e.g. Python `from services.pg_d1_adapter import with_domain_transaction as tx`
+       or TypeScript `import { withDomainTransaction as tx, advisoryLock as lock } ...`.
+     - The static matcher recognizes the canonical helper identifiers
+       (`with_domain_transaction`, `run_in_domain_transaction`, `advisory_lock`,
+       `withDomainTransaction`, `advisoryLock`). Follow repo convention and import
+       them under their canonical names without aliasing.
+  2. Helper-generated lock specifications / lock keys:
+     - e.g. passing a lock list or lock key constructed by an external/local helper
+       function (`locks = build_locks(...)`; `withDomainTransaction(env, dom, makeLocks(), ...)`)
+       instead of inline `advisory_lock(...)` / `advisoryLock(...)` expressions at the
+       transaction site.
+     - The static analyzer does not evaluate arbitrary helper return values into lock
+       expressions. Declare lock specs inline at the transaction boundary (or verify
+       via live PG16 runtime lock-execution evidence).
 """
 from __future__ import annotations
 

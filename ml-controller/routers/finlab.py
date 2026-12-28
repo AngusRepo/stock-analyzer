@@ -1014,11 +1014,13 @@ async def finlab_backfill_d1_query(req: FinLabD1QueryRequest) -> dict:
     return {"success": True, "result": [item]}
 
 
+_FINLAB_TAXONOMY_OWNER_LOCK_KEY = "market:finlab_taxonomy_owner:repair"  # shared with services/finlab_canonical_materializer.py
+
+
 def _d1_proxy_required_locks(domain: str, statements: list[tuple[str, list[Any]]]) -> list[Any]:
     """Locks for the daily FinLab writes: Modal has no PG connection, so this process must hold them (SPEC §4.1)."""
     if str(domain or "").strip().lower() != "market":
         return []
-    from services.finlab_canonical_materializer import FINLAB_TAXONOMY_OWNER_LOCK_KEY
     from services.pg_d1_adapter import advisory_lock
 
     sqls = {sql for sql, _ in statements}
@@ -1028,7 +1030,7 @@ def _d1_proxy_required_locks(domain: str, statements: list[tuple[str, list[Any]]
     if any("external_evidence_items" in sql for sql in sqls):
         locks.append(advisory_lock("market", "market:external_evidence_items:upsert", hash_fn="hashtext"))
     if any("finlab_taxonomy_tags" in sql or "prune_pending" in sql or "prune_applied" in sql for sql in sqls):
-        locks.append(advisory_lock("market", FINLAB_TAXONOMY_OWNER_LOCK_KEY, hash_fn="hashtext"))
+        locks.append(advisory_lock("market", _FINLAB_TAXONOMY_OWNER_LOCK_KEY, hash_fn="hashtext"))
     return locks
 
 

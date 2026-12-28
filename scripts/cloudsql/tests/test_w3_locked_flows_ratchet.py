@@ -160,6 +160,10 @@ def evaluate_w3_locked_flows_ratchet(
         else:
             if not str(flow.get("deferral_category") or "").strip() or not str(flow.get("deferral_rationale") or "").strip():
                 errors.append(f"unwired_flow_missing_deferral_metadata:{flow['flow_id']}:{flow['file']}")
+            if not str(flow.get("caller_or_schedule") or "").strip():
+                errors.append(f"unwired_flow_missing_caller_or_schedule:{flow['flow_id']}:{flow['file']}")
+            if not isinstance(flow.get("runs_on_2026_01_11"), bool) or not str(flow.get("runs_on_2026_01_11_reason") or "").strip():
+                errors.append(f"unwired_flow_missing_jan11_audit:{flow['flow_id']}:{flow['file']}")
 
     # 5. Summary counts MUST match flows exactly.
     summary = manifest.get("summary", {})
@@ -205,7 +209,7 @@ class TestW3LockedFlowsRatchet(unittest.TestCase):
             [],
             f"W3 check-then-write manifest ratchet failed ({len(errors)} violations): {errors[:10]}",
         )
-        self.assertEqual(self.manifest["summary"]["wired_flows_count"], 68)
+        self.assertEqual(self.manifest["summary"]["wired_flows_count"], 71)
 
     def test_mutation_red_unregistered_check_then_write_sql_fails(self) -> None:
         # Simulate adding a new production file with an INSERT ... SELECT ... WHERE NOT EXISTS statement

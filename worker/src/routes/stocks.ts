@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { mergeArchivedMarketHistory } from '../lib/retentionMarketReader'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from '../lib/pgDomainTransaction'
 import { loadPrimaryFinLabIndustries } from '../lib/finlabTaxonomy'
 
 // ── 安全的 ID 解析（parseInt NaN 防護）─────────────────────────────────────
@@ -200,27 +201,38 @@ stocks.post('/', rateLimitMiddleware('api'), authMiddleware, adminMiddleware, as
 
   const sym = symbol.toUpperCase()
   const canonicalSector = (await loadPrimaryFinLabIndustries(c.env)).get(sym) ?? null
-  const existing = await databaseForDataDomain(c.env, 'core').prepare(
-    'SELECT id, in_current_watchlist FROM stocks WHERE symbol=?'
-  ).bind(sym).first<{ id: number; in_current_watchlist: number }>()
+  const outcome = await withDomainTransaction(
+    c.env,
+    'core',
+    [advisoryLock('core', 'core:stocks:screener_watchlist')],
+    async () => {
+      const existing = await databaseForDataDomain(c.env, 'core').prepare(
+        'SELECT id, in_current_watchlist FROM stocks WHERE symbol=?'
+      ).bind(sym).first<{ id: number; in_current_watchlist: number }>()
 
-  if (existing?.in_current_watchlist) return c.json({ error: '股票已存在' }, 409)
+      if (existing?.in_current_watchlist) return { status: 409 as const }
 
-  if (existing) {
-    await databaseForDataDomain(c.env, 'core').prepare('UPDATE stocks SET in_current_watchlist=1, name=?, sector=? WHERE id=?')
-      .bind(name, canonicalSector, existing.id).run()
-    const row = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(existing.id).first()
-    return c.json(row, 201)
-  }
+      if (existing) {
+        await databaseForDataDomain(c.env, 'core').prepare('UPDATE stocks SET in_current_watchlist=1, name=?, sector=? WHERE id=?')
+          .bind(name, canonicalSector, existing.id).run()
+        const row = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(existing.id).first()
+        return { status: 201 as const, row }
+      }
 
-  const result = await databaseForDataDomain(c.env, 'core').prepare(
-    'INSERT INTO stocks (symbol, name, market, sector) VALUES (?,?,?,?) RETURNING id'
-  ).bind(sym, name, market, canonicalSector).first<{ id: number }>()
+      const result = await databaseForDataDomain(c.env, 'core').prepare(
+        'INSERT INTO stocks (symbol, name, market, sector) VALUES (?,?,?,?) RETURNING id'
+      ).bind(sym, name, market, canonicalSector).first<{ id: number }>()
 
-  if (!result) return c.json({ error: '新增失敗' }, 500)
+      if (!result) return { status: 500 as const }
 
-  const row = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(result.id).first()
-  return c.json(row, 201)
+      const row = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(result.id).first()
+      return { status: 201 as const, row }
+    },
+  )
+
+  if (outcome.status === 409) return c.json({ error: '股票已存在' }, 409)
+  if (outcome.status === 500) return c.json({ error: '新增失敗' }, 500)
+  return c.json(outcome.row, 201)
 })
 
 // ─── DELETE /api/stocks/:id (admin only) ─────────────────────────────────────

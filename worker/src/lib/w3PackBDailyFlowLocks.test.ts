@@ -3,11 +3,15 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import type { Bindings } from '../types'
+import { signJWT } from './auth'
 import { DATA_DOMAINS, databaseForDataDomain } from './dataDomainRegistry'
 import { checkAlerts } from './localMaintenance'
 import { updateScreenerWatchlist } from './marketScreener'
 import { createStaticPgSqlRegistry, getActivePgSqlRegistry, registerPgSqlRegistry, runWithDbRouting } from './pgD1Adapter'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
+import { auth } from '../routes/auth'
+import { alerts } from '../routes/other'
+import { stocks } from '../routes/stocks'
 
 const SERVER_PG_URL = process.env.PG16_TEST_URL || ''
 const SKIP = !SERVER_PG_URL && process.env.CI !== 'true' && process.env.REQUIRE_LIVE_PG_TESTS !== '1'
@@ -30,6 +34,7 @@ async function pgEnv(): Promise<Bindings> {
   const poison = { prepare: (sql: string) => { throw new Error(`unexpected_d1:${sql.slice(0, 40)}`) } }
   return { DB: poison, CORE_DB: poison, MARKET_DB: poison, LEARNING_DB: poison, OPS_DB: poison, EXECUTION_DB: poison,
     PAPER_DB: poison, RESEARCH_DB: poison, MULTI_D1_ACTIVE_DOMAINS: DATA_DOMAINS.join(','), MULTI_D1_STRICT: 'true',
+    JWT_SECRET: 'test-jwt-secret-card-1010',
     KV, HYPERDRIVE: { connectionString: LIVE } } as unknown as Bindings
 }
 
@@ -43,17 +48,24 @@ before(async () => {
   await server(`CREATE DATABASE ${TEST_DB}`)
   raw = await connect(LIVE)
   await raw.query(`CREATE SCHEMA core;
-    CREATE TABLE core.stocks(id bigint primary key, symbol text, market text, source text, pinned int, in_current_watchlist int);
-    CREATE TABLE core.alert_rules(id bigint primary key, user_id text, stock_id bigint, rule_type text, threshold float8, is_active int, last_triggered text);
+    CREATE SCHEMA market;
+    CREATE TABLE core.users(id bigint primary key, email text, name text, approval_status text);
+    CREATE TABLE core.stocks(id bigserial primary key, symbol text unique, name text, market text, sector text, source text default 'manual', pinned int default 0, in_current_watchlist int default 1);
+    CREATE TABLE core.alert_rules(id bigserial primary key, user_id text, stock_id bigint, rule_type text, threshold float8, is_active int default 1, last_triggered text);
     CREATE TABLE core.alert_notifications(user_id text, alert_id bigint, stock_symbol text, rule_type text, threshold float8, triggered_price float8 CHECK (triggered_price < 1000));
-    INSERT INTO core.stocks VALUES (1,'AAA','TWSE','screener',0,1)`)
+    CREATE TABLE market.finlab_taxonomy_tags(symbol text, tag text, tag_type text, source text, as_of_date text);
+    INSERT INTO core.stocks(id, symbol, name, market, sector, source, pinned, in_current_watchlist) VALUES (1,'AAA','Alpha','TWSE','Tech','screener',0,1);
+    SELECT setval(pg_get_serial_sequence('core.stocks','id'), 10);
+    INSERT INTO market.finlab_taxonomy_tags VALUES ('2330','半導體業','industry','finlab.security_categories','2026-12-26')`)
   const watchlistLock = "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
+  const alertUserLock = "pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1::text, 0))"
+  const userRowLock = 'SELECT id, email, name, approval_status FROM core.users WHERE id = $1 FOR UPDATE'
   entries = [
     { domain: 'core', direction: 'read', d1Sql: 'SELECT a.*, s.symbol, s.market FROM alert_rules a JOIN stocks s ON a.stock_id=s.id WHERE a.is_active=1',
       pgSql: 'SELECT a.*, s.symbol, s.market FROM core.alert_rules a JOIN core.stocks s ON a.stock_id=s.id WHERE a.is_active=1' },
     { domain: 'core', direction: 'write', d1Sql: "UPDATE alert_rules SET last_triggered=datetime('now'), is_active=0 WHERE id=?",
       pgSql: 'UPDATE core.alert_rules SET last_triggered=now()::text, is_active=0 WHERE id=$1',
-      locks: ["pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1::text, 0))"] },
+      locks: [alertUserLock] },
     { domain: 'core', direction: 'write', d1Sql: `
         INSERT INTO alert_notifications
           (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price)
@@ -62,6 +74,42 @@ before(async () => {
       pgSql: 'INSERT INTO core.alert_notifications (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price) VALUES ($1,$2,$3,$4,$5,$6)' },
     { domain: 'core', direction: 'write', d1Sql: "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0",
       pgSql: "UPDATE core.stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0", locks: [watchlistLock] },
+    // SA #2: auth.ts (/admin/approve + /admin/users/:userId/status)
+    { domain: 'core', direction: 'read', d1Sql: 'SELECT id, email, name, approval_status FROM users WHERE id=?',
+      pgSql: 'SELECT id, email, name, approval_status FROM core.users WHERE id=$1' },
+    { domain: 'core', direction: 'read', d1Sql: 'SELECT id, email, name FROM users WHERE id=?',
+      pgSql: 'SELECT id, email, name FROM core.users WHERE id=$1' },
+    { domain: 'core', direction: 'write', d1Sql: 'UPDATE users SET approval_status=? WHERE id=?',
+      pgSql: 'UPDATE core.users SET approval_status=$1 WHERE id=$2', locks: [userRowLock] },
+    // SA #2: other.ts (alerts.post)
+    { domain: 'core', direction: 'read', d1Sql: 'SELECT COUNT(*) as cnt FROM alert_rules WHERE user_id=? AND is_active=1',
+      pgSql: 'SELECT COUNT(*)::int as cnt FROM core.alert_rules WHERE user_id=$1::text AND is_active=1' },
+    { domain: 'core', direction: 'write', d1Sql: 'INSERT INTO alert_rules (user_id, stock_id, rule_type, threshold) VALUES (?,?,?,?)',
+      pgSql: 'INSERT INTO core.alert_rules (user_id, stock_id, rule_type, threshold) VALUES ($1::text,$2,$3,$4)', locks: [alertUserLock] },
+    // SA #2: stocks.ts (stocks.post)
+    { domain: 'market', direction: 'read', d1Sql: `
+    SELECT symbol, tag
+    FROM (
+      SELECT symbol, tag,
+             ROW_NUMBER() OVER (
+               PARTITION BY symbol
+               ORDER BY date(as_of_date) DESC, tag ASC
+             ) AS rn
+      FROM finlab_taxonomy_tags
+      WHERE tag_type='industry' AND source=?
+    )
+    WHERE rn=1
+    ORDER BY symbol
+  `,
+      pgSql: `SELECT symbol, tag FROM (SELECT symbol, tag, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY as_of_date DESC, tag ASC) AS rn FROM market.finlab_taxonomy_tags WHERE tag_type='industry' AND source=$1) sub WHERE rn=1 ORDER BY symbol` },
+    { domain: 'core', direction: 'read', d1Sql: 'SELECT id, in_current_watchlist FROM stocks WHERE symbol=?',
+      pgSql: 'SELECT id, in_current_watchlist FROM core.stocks WHERE symbol=$1' },
+    { domain: 'core', direction: 'write', d1Sql: 'UPDATE stocks SET in_current_watchlist=1, name=?, sector=? WHERE id=?',
+      pgSql: 'UPDATE core.stocks SET in_current_watchlist=1, name=$1, sector=$2 WHERE id=$3', locks: [watchlistLock] },
+    { domain: 'core', direction: 'write', d1Sql: 'INSERT INTO stocks (symbol, name, market, sector) VALUES (?,?,?,?) RETURNING id',
+      pgSql: 'INSERT INTO core.stocks (symbol, name, market, sector) VALUES ($1,$2,$3,$4) RETURNING id', locks: [watchlistLock] },
+    { domain: 'core', direction: 'read', d1Sql: 'SELECT * FROM stocks WHERE id=?',
+      pgSql: 'SELECT * FROM core.stocks WHERE id=$1' },
   ]
   registerPgSqlRegistry(createStaticPgSqlRegistry(entries))
 })
@@ -120,4 +168,108 @@ test('the screener does not swallow a watchlist lock timeout, and the PIT residu
   assert.match(read('./allocatorEvFeatureArchive.ts'), /advisoryLock\('ops', `ops:artifact_hard_ref:\$\{artifactId\}`\)\], \(\) => ops\.batch\(/)
   assert.match(read('./pitResidualFunnelEnrichment.ts'),
     /withDomainTransaction\(opsDb, 'ops',\s+\[advisoryLock\('ops', `ops:pit_residual_funnel_enrichment:\$\{canonical\.run_id\}`\)\], \(\) => opsDb\.batch\(statements\)\)/)
+})
+
+async function adminJwt(env: Bindings): Promise<string> {
+  return signJWT(
+    { sub: 1, email: 'admin@stockvision.test', name: 'Admin', role: 'admin', exp: Math.floor(Date.now() / 1000) + 3600 },
+    env.JWT_SECRET,
+  )
+}
+
+test('SA #2: auth.ts /admin/approve and /admin/users/:userId/status hold core.users FOR UPDATE lock on PG', { skip: SKIP }, async () => {
+  await raw.query(`TRUNCATE core.users; INSERT INTO core.users VALUES (42,'u42@test.dev','User 42','pending')`)
+  const env = await pgEnv()
+  const jwt = await adminJwt(env)
+  await env.KV.put('approval:token:tok-42', JSON.stringify({ userId: 42, action: 'pending' }))
+  const res1 = await runWithDbRouting(env, 'test_auth_approve', () =>
+    auth.request('/admin/approve', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tok-42', action: 'approve' }),
+    }, env))
+  assert.equal(res1.status, 200)
+  assert.equal((await raw.query('SELECT approval_status FROM core.users WHERE id=42')).rows[0].approval_status, 'approved')
+
+  // Missing user returns 404 (requireRow: false avoids pg_lock_row_missing)
+  await env.KV.put('approval:token:tok-999', JSON.stringify({ userId: 999, action: 'pending' }))
+  const resMissing = await runWithDbRouting(env, 'test_auth_approve_missing', () =>
+    auth.request('/admin/approve', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tok-999', action: 'approve' }),
+    }, env))
+  assert.equal(resMissing.status, 404)
+
+  // Direct status update also holds FOR UPDATE lock
+  const res2 = await runWithDbRouting(env, 'test_auth_status', () =>
+    auth.request('/admin/users/42/status', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'rejected' }),
+    }, env))
+  assert.equal(res2.status, 200)
+  assert.equal((await raw.query('SELECT approval_status FROM core.users WHERE id=42')).rows[0].approval_status, 'rejected')
+})
+
+test('SA #2: other.ts alerts.post holds core:alert_rules:user:<id> lock and enforces 20-alert quota on PG', { skip: SKIP }, async () => {
+  await raw.query('TRUNCATE core.alert_rules')
+  const env = await pgEnv()
+  const jwt = await adminJwt(env)
+  const res = await runWithDbRouting(env, 'test_alerts_create', () =>
+    alerts.request('/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stockId: 1, ruleType: 'price_above', threshold: 100 }),
+    }, env))
+  assert.equal(res.status, 201)
+  assert.equal(Number((await raw.query("SELECT count(*) n FROM core.alert_rules WHERE user_id='1' AND is_active=1")).rows[0].n), 1)
+
+  // Fill to 20 active alerts and confirm quota rejection
+  for (let i = 2; i <= 20; i += 1) {
+    await raw.query("INSERT INTO core.alert_rules (user_id, stock_id, rule_type, threshold, is_active) VALUES ('1', 1, 'price_above', $1, 1)", [100 + i])
+  }
+  const resFull = await runWithDbRouting(env, 'test_alerts_quota', () =>
+    alerts.request('/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stockId: 1, ruleType: 'price_above', threshold: 999 }),
+    }, env))
+  assert.equal(resFull.status, 400)
+})
+
+test('SA #2: stocks.ts stocks.post holds core:stocks:screener_watchlist lock on PG (insert, reactivate, 409)', { skip: SKIP }, async () => {
+  await raw.query("DELETE FROM core.stocks WHERE symbol IN ('2330','2317')")
+  const env = await pgEnv()
+  const jwt = await adminJwt(env)
+  const resInsert = await runWithDbRouting(env, 'test_stocks_insert', () =>
+    stocks.request('/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: '2330', name: '台積電', market: 'TWSE' }),
+    }, env))
+  assert.equal(resInsert.status, 201)
+  const inserted = await resInsert.json() as any
+  assert.equal(inserted.symbol, '2330')
+  assert.equal(inserted.sector, '半導體業')
+
+  // Duplicate active stock -> 409
+  const resDup = await runWithDbRouting(env, 'test_stocks_dup', () =>
+    stocks.request('/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: '2330', name: '台積電', market: 'TWSE' }),
+    }, env))
+  assert.equal(resDup.status, 409)
+
+  // Inactive stock -> reactivate (201)
+  await raw.query("UPDATE core.stocks SET in_current_watchlist=0 WHERE symbol='2330'")
+  const resReactivate = await runWithDbRouting(env, 'test_stocks_reactivate', () =>
+    stocks.request('/', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: '2330', name: '台積電新名', market: 'TWSE' }),
+    }, env))
+  assert.equal(resReactivate.status, 201)
+  assert.equal((await raw.query("SELECT name FROM core.stocks WHERE symbol='2330'")).rows[0].name, '台積電新名')
 })

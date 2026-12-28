@@ -528,6 +528,7 @@ def test_mandatory8_cli_dry_load_flag_prints_json_and_exits_0_or_2(
     _calls_ok, fake_ok = _make_fake_launchctl(gui_bootstrap_rc=125, user_bootstrap_rc=0, user_kickstart_rc=0)
     monkeypatch.setattr(wd.subprocess, "run", fake_ok)
     monkeypatch.setattr(wd.os, "getuid", lambda: 502)
+    monkeypatch.setattr(wd.sys, "platform", "darwin")  # launchctl only loads on macOS; CI is Linux
 
     rc_ok = wd.main(["--dry-load-test", "--launchd-dir", str(la_dir)])
     out_ok = json.loads(capsys.readouterr().out.strip())

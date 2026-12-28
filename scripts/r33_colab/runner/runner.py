@@ -41,6 +41,7 @@ import tarfile
 import tempfile
 import time
 from typing import Any, Callable, Collection, Iterable, Iterator, Literal, Mapping, NoReturn, Sequence
+from urllib.parse import urlsplit
 import uuid
 
 from scripts.r33_colab.shim.bucket_guard import verify_staged_manifests_single_source_bucket
@@ -130,6 +131,10 @@ HARD_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
 DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
 HARD_PUBLIC_API_SESSION_CU_CAP = 15.0
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60
+COLAB_CLI_TOKEN_REFRESH_MARGIN_S = 5 * 60.0  # Mirrors `google-colab-cli 0.8.1` `common.py:118`
+DEFAULT_PUBLIC_API_TOKEN_REFRESH_MAX_ATTEMPTS = 3
+DEFAULT_PUBLIC_API_TOKEN_REFRESH_RETRY_DELAY_S = 30.0
+PUBLIC_API_TOKEN_REFRESH_SOFT_PROCEED_BUFFER_S = 30.0
 DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS = 3
 DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S = 90.0
 DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S = 20.0
@@ -155,6 +160,326 @@ def detect_boot_abuse_signal(exc_or_text: Any) -> str | None:
         if sig is not None:
             return sig
     return _boot_ledger_detect_abuse_signal(exc_or_text)
+
+
+_RICH_BOX_CHARS_RE = re.compile(r"[╭╮╰╯│─━═┌┐└┘├┤┬┴┼]+")
+_WS_RUN_RE = re.compile(r"\s+")
+_COLAB_DEV_URL_RE = re.compile(r"https?://[^\s'\"<>]*\.colab\.dev[^\s'\"<>]*", re.IGNORECASE)
+_URL_TOKEN_RE = re.compile(r"https?://[^\s'\"<>)\]]+")
+_RUNTIME_PATH_ID_RE = re.compile(r"(/v1beta/runtimes/)([^/?#\s'\"<>:]+)")
+_NON_ABUSE_CONFIG_403_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bSERVICE_DISABLED\b", re.IGNORECASE),
+    re.compile(r"\bUSER_PROJECT_DENIED\b", re.IGNORECASE),
+    re.compile(r"requires\s+a\s+quota\s+project", re.IGNORECASE),
+    re.compile(r"API\s+has\s+not\s+been\s+used\s+in\s+project", re.IGNORECASE),
+    re.compile(r"has\s+not\s+been\s+used\s+in\s+project\b.*\bor\s+it\s+is\s+disabled", re.IGNORECASE | re.DOTALL),
+    re.compile(r"x-goog-user-project\s+header\s+(?:is\s+)?(?:missing|required|not\s+set)", re.IGNORECASE),
+)
+_REAL_ABUSE_403_OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bRESOURCE_EXHAUSTED\b", re.IGNORECASE),
+    re.compile(r"\bACCOUNT_SUSPENDED\b", re.IGNORECASE),
+    re.compile(r"\bUSER_SUSPENDED\b", re.IGNORECASE),
+    re.compile(r"suspected\s+abusive\s+activity", re.IGNORECASE),
+    re.compile(r"\bINELIGIBLE_RUNTIME_SPEC\b", re.IGNORECASE),
+    re.compile(r"""["']?outcome["']?\s*[:=]\s*5\b""", re.IGNORECASE),
+    re.compile(r"\bABUSIVE\b", re.IGNORECASE),
+    re.compile(r"\bsuspended\b|_SUSPENDED\b", re.IGNORECASE),
+    re.compile(r"\baccount\b.{0,40}\b(?:blocked|disabled|banned|restricted)\b", re.IGNORECASE | re.DOTALL),
+    re.compile(r"\b(?:temporarily|permanently)\s+(?:blocked|banned)\b", re.IGNORECASE),
+    re.compile(r"terms\s+of\s+service", re.IGNORECASE),
+)
+
+
+def _rejoin_wrapped_urls(text: str) -> str:
+    """Rejoin 80-col wrapped URL lines (e.g. Rich tracebacks from google-colab-cli) before extraction."""
+    lines = str(text or "").splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        cur = lines[i].rstrip()
+        if re.search(r"https?://\S+$", cur):
+            while i + 1 < len(lines):
+                nxt = lines[i + 1].strip()
+                if not nxt or nxt.startswith(("╭", "╰", "│", "─")):
+                    break
+                if re.match(r"^[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", nxt):
+                    parts = nxt.split(None, 1)
+                    cur += parts[0]
+                    i += 1
+                    if len(parts) > 1:
+                        cur += " " + parts[1]
+                        break
+                    continue
+                break
+        out.append(cur)
+        i += 1
+    return "\n".join(out)
+
+
+def _extract_safe_url_host_path(text: str, *, api_base: str | None = None) -> str | None:
+    """Return `host/path` (query/token stripped, runtime ID masked, *.colab.dev excluded) or None."""
+    for m in _URL_TOKEN_RE.finditer(text or ""):
+        raw_url = m.group(0).rstrip(".,;:")
+        if ".colab.dev" in raw_url.lower():
+            continue
+        try:
+            parts = urlsplit(raw_url)
+        except Exception:
+            continue
+        host = (parts.hostname or "").strip()
+        path = (parts.path or "").strip() or "/"
+        if not host and api_base:
+            try:
+                host = (urlsplit(api_base).hostname or "").strip()
+            except Exception:
+                host = ""
+        safe_path = _RUNTIME_PATH_ID_RE.sub(r"\1{runtime_id}", path)
+        return f"{host}{safe_path}" if host else safe_path
+    return None
+
+
+def _collect_exception_text(exc_or_text: Any) -> str:
+    parts: list[str] = []
+    if isinstance(exc_or_text, BaseException):
+        for attr in ("error_code", "error_reason"):
+            v = getattr(exc_or_text, attr, None)
+            if v:
+                parts.append(str(v))
+        reasons = getattr(exc_or_text, "error_reasons", None)
+        if isinstance(reasons, (list, tuple)):
+            parts.extend(str(r) for r in reasons if r)
+        parts.append(str(exc_or_text))
+        for attr in ("response_excerpt", "stdout", "stderr"):
+            v = getattr(exc_or_text, attr, None)
+            if v:
+                parts.append(str(v))
+    else:
+        parts.append(str(exc_or_text or ""))
+    return "\n".join(p for p in parts if p)
+
+
+def is_non_abuse_config_403(exc_or_text: Any) -> bool:
+    """Return True ONLY for explicit missing-quota-project / SERVICE_DISABLED config 403s (Card #992 / #971).
+
+    Fail-closed by default:
+    - Any real abuse/quota/suspension marker (`RESOURCE_EXHAUSTED`, `ACCOUNT_SUSPENDED`,
+      `suspected abusive activity`, `INELIGIBLE_RUNTIME_SPEC`, `outcome: 5`, etc.) ALWAYS returns False.
+    - Plain `PERMISSION_DENIED` or generic `403 Forbidden` without an explicit quota-project /
+      `SERVICE_DISABLED` marker ALWAYS returns False (treated as real abuse -> writes `global_block`).
+    """
+    blob = _collect_exception_text(exc_or_text)
+    if not blob:
+        return False
+    for pat in _REAL_ABUSE_403_OVERRIDE_PATTERNS:
+        if pat.search(blob):
+            return False
+    return any(pat.search(blob) for pat in _NON_ABUSE_CONFIG_403_PATTERNS)
+
+
+def format_global_block_reason(
+    prefix: str,
+    trigger: str,
+    exc_or_text: Any,
+    *,
+    extra_secrets: Iterable[str] = (),
+    api_base: str | None = None,
+    max_chars: int = 280,
+) -> str:
+    """Build a compact, redacted `global_block` reason with HTTP/status/reason/url FIRST (Card #986 Item 5).
+
+    Strips Rich traceback borders, masks proxy URLs (`*.colab.dev`) and runtime IDs, redacts all
+    secrets/project IDs, and stays within `max_chars` (<= 280 chars) so real 403 causes are never
+    buried behind box-drawing characters.
+    """
+    secrets_tuple = tuple(str(s).strip() for s in extra_secrets if s and str(s).strip())
+
+    http_status: int | None = None
+    api_status: str | None = None
+    api_reason: str | None = None
+    raw_parts: list[str] = []
+
+    if isinstance(exc_or_text, BaseException):
+        code = getattr(exc_or_text, "status_code", None)
+        if isinstance(code, int) and 100 <= code <= 599:
+            http_status = code
+        ec = getattr(exc_or_text, "error_code", None)
+        if ec and str(ec).strip():
+            api_status = str(ec).strip()
+        er = getattr(exc_or_text, "error_reason", None)
+        if er and str(er).strip():
+            api_reason = str(er).strip()
+        elif isinstance(getattr(exc_or_text, "error_reasons", None), (list, tuple)):
+            rs = [str(x).strip() for x in getattr(exc_or_text, "error_reasons") if x and str(x).strip()]
+            if rs:
+                api_reason = rs[0]
+        raw_parts.append(str(exc_or_text))
+        for attr in ("response_excerpt", "stdout", "stderr"):
+            val = getattr(exc_or_text, attr, None)
+            if val:
+                raw_parts.append(str(val))
+    else:
+        raw_parts.append(str(exc_or_text or ""))
+
+    raw_text = "\n".join(p for p in raw_parts if p)
+    tail_text = raw_text
+    if "╰" in raw_text:
+        after_box = raw_text.rsplit("╰", 1)[-1]
+        if "\n" in after_box:
+            cand = after_box.split("\n", 1)[1].strip()
+            if cand:
+                tail_text = cand
+
+    rejoined_all = _rejoin_wrapped_urls(raw_text)
+    rejoined_tail = _rejoin_wrapped_urls(tail_text)
+    search_blob = f"{rejoined_tail}\n{rejoined_all}"
+
+    if http_status is None:
+        m_http = re.search(
+            r"(?i)(?:\bpublic_api_http_(\d{3})\b|\bhttp(?:_|\s+error\s+|\s+)(\d{3})\b|"
+            r"\bstatus(?:_?code)?\s*[:=]\s*(\d{3})\b|[\"']?code[\"']?\s*[:=]\s*(4\d\d|5\d\d)\b)",
+            search_blob,
+        )
+        if m_http:
+            for grp in m_http.groups():
+                if grp:
+                    http_status = int(grp)
+                    break
+        elif re.search(
+            r"(?i)\b(?:ColabRequestError|Failed\s+to\s+issue\s+request)\b.*\bForbidden\b",
+            _WS_RUN_RE.sub(" ", _RICH_BOX_CHARS_RE.sub(" ", search_blob)),
+        ):
+            http_status = 403
+        elif trigger in ("http_403", "colab_cli_forbidden"):
+            http_status = 403
+
+    if not api_status:
+        m_st = re.search(
+            r"""(?:["']?status["']?\s*[:=]\s*|\bcode=)["']?([A-Z][A-Z0-9_]{2,})["']?""",
+            search_blob,
+        )
+        if m_st:
+            api_status = m_st.group(1)
+
+    if not api_reason:
+        m_rs = re.search(
+            r"""["']?reason["']?\s*[:=]\s*["']?([A-Z][A-Z0-9_]{2,})["']?""",
+            search_blob,
+        )
+        if m_rs:
+            api_reason = m_rs.group(1)
+        elif re.search(r"(?i)INELIGIBLE_RUNTIME_SPEC", search_blob):
+            api_reason = "INELIGIBLE_RUNTIME_SPEC"
+        elif re.search(r"""(?i)["']?outcome["']?\s*[:=]\s*5\b""", search_blob):
+            api_reason = "outcome_5"
+        elif re.search(r"(?i)suspected\s+abusive\s+activity", search_blob):
+            api_reason = "suspected_abusive_activity"
+
+    url_host_path = _extract_safe_url_host_path(rejoined_tail, api_base=api_base) or _extract_safe_url_host_path(
+        rejoined_all, api_base=api_base
+    )
+
+    clean_tail = _RICH_BOX_CHARS_RE.sub(" ", rejoined_tail)
+    clean_tail = _COLAB_DEV_URL_RE.sub("<REDACTED_COLAB_URL>", clean_tail)
+    clean_tail = _RUNTIME_PATH_ID_RE.sub(r"\1{runtime_id}", clean_tail)
+    clean_tail = _WS_RUN_RE.sub(" ", clean_tail).strip()
+    clean_tail = _redact_secrets(clean_tail, extra_secrets=secrets_tuple)
+
+    header_tokens: list[str] = []
+    if http_status is not None:
+        header_tokens.append(f"http={http_status}")
+    if api_status:
+        header_tokens.append(f"status={api_status}")
+    if api_reason:
+        header_tokens.append(f"reason={api_reason}")
+    if url_host_path:
+        header_tokens.append(f"url={url_host_path}")
+
+    head = f"{prefix}:{trigger}"
+    if header_tokens:
+        head = f"{head}:{' '.join(header_tokens)}"
+    full = f"{head} msg={clean_tail}" if clean_tail else head
+    full = _COLAB_DEV_URL_RE.sub("<REDACTED_COLAB_URL>", full)
+    full = _redact_secrets(full, extra_secrets=secrets_tuple)
+    if max_chars > 0 and len(full) > max_chars:
+        return full[:max_chars]
+    return full
+
+
+def _resolve_colab_cli_settings_path(
+    sessions_store_path: Path | str | None = None,
+    *,
+    settings_path: Path | str | None = None,
+) -> Path:
+    if settings_path is not None and str(settings_path).strip():
+        return Path(settings_path)
+    if sessions_store_path is not None and str(sessions_store_path).strip():
+        p = Path(sessions_store_path)
+        return (p / "settings.json") if p.is_dir() else (p.parent / "settings.json")
+    override_dir = os.environ.get("COLAB_CLI_CONFIG_DIR", "").strip()
+    base_dir = Path(override_dir) if override_dir else (Path.home() / ".config" / "colab-cli")
+    return base_dir / "settings.json"
+
+
+def ensure_colab_cli_settings_public_api_supported(
+    sessions_store_path: Path | str | None = None,
+    *,
+    settings_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Card #986 Addendum #1 / Card #992: Reset `settings.json`'s `public_api_supported` from `false` -> `true`.
+
+    `google-colab-cli 0.8.1` (`client.py:261`) caches `public_api_supported: false` after any 401/403
+    from `colaboratory.googleapis.com`. Before Public API boot/reconnect, inspect ONLY that key under
+    the shared `_sessions_store_lock`, preserving every other key and NEVER touching credentials/keyring.
+    """
+    target = _resolve_colab_cli_settings_path(sessions_store_path, settings_path=settings_path)
+    if not target.exists():
+        return {"path": str(target), "existed": False, "repaired": False}
+
+    pub = _load_public_api_module()
+    with pub._sessions_store_lock(target, write=True):
+        if not target.exists():
+            return {"path": str(target), "existed": False, "repaired": False}
+        try:
+            raw = target.read_text(encoding="utf-8")
+            if not raw.strip():
+                return {"path": str(target), "existed": True, "repaired": False}
+            data = json.loads(raw)
+        except Exception as exc:
+            return {"path": str(target), "existed": True, "repaired": False, "error": type(exc).__name__}
+
+        if not isinstance(data, dict):
+            return {"path": str(target), "existed": True, "repaired": False}
+
+        prev_val = data.get("public_api_supported")
+        if prev_val is not False:
+            return {
+                "path": str(target),
+                "existed": True,
+                "repaired": False,
+                "previous": prev_val,
+                "current": prev_val,
+            }
+
+        data["public_api_supported"] = True
+        fd = os.open(str(target), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+
+    return {
+        "path": str(target),
+        "existed": True,
+        "repaired": True,
+        "previous": False,
+        "current": True,
+    }
 
 
 _SHARED_LEDGER_TERMINAL_ABSENT_OUTCOMES: frozenset[str] = frozenset({
@@ -572,6 +897,25 @@ class UnconfirmedVmError(RunnerError):
         self.session_name = session_name
 
 
+class PublicApiTokenRefreshFailedError(RunnerError):
+    """Raised fail-closed when proactive proxy token refresh fails near/past CLI 5m cliff or endpoint drifts (Card #992 / #986)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "runtime_token_refresh_failed",
+        attempts: int = 0,
+        token_expired: bool = False,
+        endpoint_changed: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.attempts = int(attempts)
+        self.token_expired = bool(token_expired)
+        self.endpoint_changed = bool(endpoint_changed)
+
+
 @dataclass(frozen=True)
 class SessionOwnershipPartition:
     """Strict VM ownership partition applied across crash recovery, pre-retry, and teardown (Card #924).
@@ -856,10 +1200,13 @@ class RunnerConfig:
     public_api_max_runtime_s: int = DEFAULT_PUBLIC_API_MAX_RUNTIME_S
     public_api_session_cu_cap: float = DEFAULT_PUBLIC_API_SESSION_CU_CAP
     public_api_token_refresh_margin_s: float = float(DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S)
+    public_api_token_refresh_max_attempts: int = DEFAULT_PUBLIC_API_TOKEN_REFRESH_MAX_ATTEMPTS
+    public_api_token_refresh_retry_delay_s: float = DEFAULT_PUBLIC_API_TOKEN_REFRESH_RETRY_DELAY_S
     public_api_warmup_max_attempts: int = DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS
     public_api_warmup_timeout_s: float = DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S
     public_api_warmup_retry_delay_s: float = DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S
     public_api_sessions_store_path: Path | None = None
+    public_api_cli_settings_path: Path | None = None
     public_api_watchdog_enabled: bool = True
     public_api_watchdog_poll_interval_s: float = DEFAULT_PUBLIC_API_WATCHDOG_POLL_INTERVAL_S
     public_api_watchdog_ready_timeout_s: float = DEFAULT_PUBLIC_API_WATCHDOG_READY_TIMEOUT_S
@@ -913,6 +1260,17 @@ class RunnerConfig:
             if not math.isfinite(float(self.public_api_token_refresh_margin_s)) or float(self.public_api_token_refresh_margin_s) <= 0.0:
                 raise ValueError(
                     f"invalid_public_api_token_refresh_margin_s:{self.public_api_token_refresh_margin_s!r}"
+                )
+            if int(self.public_api_token_refresh_max_attempts) < 1:
+                raise ValueError(
+                    f"invalid_public_api_token_refresh_max_attempts:{self.public_api_token_refresh_max_attempts!r}"
+                )
+            if (
+                not math.isfinite(float(self.public_api_token_refresh_retry_delay_s))
+                or float(self.public_api_token_refresh_retry_delay_s) < 0.0
+            ):
+                raise ValueError(
+                    f"invalid_public_api_token_refresh_retry_delay_s:{self.public_api_token_refresh_retry_delay_s!r}"
                 )
             if int(self.public_api_warmup_max_attempts) < 1:
                 raise ValueError(
@@ -2311,6 +2669,89 @@ class R33ColabRunner:
             return Path(self.config.public_api_sessions_store_path)
         return Path.home() / ".config" / "colab-cli" / "sessions.json"
 
+    def _public_api_cli_settings_path(self) -> Path:
+        if self.config.public_api_cli_settings_path is not None:
+            return Path(self.config.public_api_cli_settings_path)
+        if self.config.public_api_sessions_store_path is not None:
+            return Path(self.config.public_api_sessions_store_path).parent / "settings.json"
+        return _resolve_colab_cli_settings_path()
+
+    def _repair_public_api_cli_settings_if_needed(self, *, phase: str, session_name: str) -> dict[str, Any]:
+        info = ensure_colab_cli_settings_public_api_supported(
+            settings_path=self._public_api_cli_settings_path(),
+        )
+        if info.get("repaired"):
+            self._log(
+                f"public_api_cli_settings_repaired:phase={phase}:path={info.get('path')}"
+            )
+            append_ledger_event(
+                self.config.run_dir,
+                "public_api_cli_settings_repaired",
+                {
+                    "phase": phase,
+                    "session_name": session_name,
+                    "previous": False,
+                    "current": True,
+                },
+                extra_secrets=self._extra_secrets,
+            )
+        return info
+
+    def _read_public_api_cli_store_entry(self, session_name: str) -> dict[str, Any] | None:
+        store_path = self._public_api_sessions_store_path()
+        if not session_name or not store_path.exists():
+            return None
+        pub = _load_public_api_module()
+        with pub._sessions_store_lock(store_path, write=False):
+            if not store_path.exists():
+                return None
+            try:
+                raw = store_path.read_text(encoding="utf-8")
+                if not raw.strip():
+                    return None
+                parsed = json.loads(raw)
+            except Exception:
+                return None
+        if not isinstance(parsed, Mapping):
+            return None
+        entry = parsed.get(session_name)
+        return dict(entry) if isinstance(entry, Mapping) else None
+
+    def _list_session_entries_for_active_backend(self) -> list[ColabSessionEntry]:
+        """List live sessions using own `client.list_runtimes()` in `public_api` mode (Card #992 / #971).
+
+        Avoids header-less `colab --public-api sessions` (`GET /v1beta/runtimes` without
+        `x-goog-user-project`, which triggers false 403 `SERVICE_DISABLED`). Legacy `cli` mode
+        continues calling `self.transport.list_session_entries()` with zero behavior change.
+        """
+        if self.config.boot_backend != "public_api" and not self.transport.use_public_api:
+            return self.transport.list_session_entries()
+        client = self._get_public_api_client()
+        live_runtimes = client.list_runtimes()
+        own_rt = str(self._public_api_runtime_id or "").strip()
+        own_name = str(self._public_api_session_name or "").strip()
+        entries: list[ColabSessionEntry] = []
+        for item in live_runtimes or ():
+            if not isinstance(item, Mapping):
+                continue
+            ep = str(
+                item.get("endpoint")
+                or str(item.get("name") or "").removeprefix("runtimes/")
+            ).strip()
+            if not ep:
+                continue
+            accel = str(item.get("accelerator") or "").strip() or None
+            is_own = bool(own_rt and ep == own_rt and own_name)
+            entries.append(
+                ColabSessionEntry(
+                    identifier=(own_name if is_own else ep),
+                    is_unnamed_orphan=False,
+                    endpoint=ep,
+                    hardware=accel,
+                )
+            )
+        return entries
+
     def _public_api_token_remaining_minutes(self) -> float | None:
         if self._public_api_token_expires_at is None:
             return None
@@ -2374,14 +2815,23 @@ class R33ColabRunner:
         self,
         op: str,
         *,
+        cmd_timeout_s: float = 0.0,
         force_refresh: bool = False,
         raise_on_transient: bool = False,
     ) -> bool:
-        """Enforce SPEC §3.4 (missing registration recovery) & §3.5 (T-10m proactive token refresh).
+        """Enforce SPEC §3.4 (missing registration recovery) & Card #992 / #986 proactive token refresh.
 
-        Returns True if a GET refresh/re-registration succeeded, False if no action was needed
-        or a transient non-404 error occurred (when `raise_on_transient=False`).
-        Raises `PublicApiRuntimeGoneError` ONLY when `GET /v1beta/runtimes/{id}` explicitly returns 404.
+        - Triggers refresh whenever `remaining <= margin + cmd_timeout_s` (default 10m + timeout),
+          strictly ahead of `google-colab-cli 0.8.1`'s 5-minute cliff (`common.py:118`).
+        - Retries transient failures / non-advancing `expire_time` up to
+          `public_api_token_refresh_max_attempts` (default 3) with
+          `public_api_token_refresh_retry_delay_s` (default 30s) backoff.
+        - Never soft-proceeds on HTTP 404 (`PublicApiRuntimeGoneError`), HTTP 403/abuse
+          (`BootAbuseBlockedError`), or endpoint drift (`PublicApiTokenRefreshFailedError`).
+        - After retries exhaust on transient failure:
+          - If local registration exists AND old token remaining > `5m + 30s + cmd_timeout_s`:
+            soft-proceeds (logs warning + ledger event, returns False).
+          - Otherwise fails closed by raising `PublicApiTokenRefreshFailedError`.
         """
         runtime_id = self._public_api_runtime_id
         session_name = self._public_api_session_name
@@ -2395,114 +2845,288 @@ class R33ColabRunner:
             expected_endpoint=runtime_id,
             sessions_store_path=store_path,
         )
+
+        old_exp_dt = self._public_api_token_expires_at
+        if old_exp_dt is None and not missing_local:
+            store_entry = self._read_public_api_cli_store_entry(session_name)
+            if isinstance(store_entry, Mapping):
+                self._register_runtime_secret(
+                    str(store_entry.get("token") or ""),
+                    str(store_entry.get("url") or ""),
+                )
+                parsed_store_exp = pub.parse_expire_time_utc(store_entry.get("token_expires_at"))
+                if parsed_store_exp is not None:
+                    old_exp_dt = parsed_store_exp
+                    self._public_api_token_expires_at = parsed_store_exp
+
         now_utc = self.now_fn().astimezone(timezone.utc)
-        margin = timedelta(seconds=float(self.config.public_api_token_refresh_margin_s))
+        eff_cmd_timeout_s = max(0.0, float(cmd_timeout_s or 0.0))
+        eff_margin_s = max(0.0, float(self.config.public_api_token_refresh_margin_s)) + eff_cmd_timeout_s
+        remaining_s = (old_exp_dt - now_utc).total_seconds() if old_exp_dt is not None else -1.0
         needs_token_refresh = (
             force_refresh
-            or self._public_api_token_expires_at is None
-            or (self._public_api_token_expires_at - now_utc) <= margin
+            or old_exp_dt is None
+            or remaining_s <= eff_margin_s
         )
         if not missing_local and not needs_token_refresh:
             return False
 
-        prev_expire_iso = (
-            self._public_api_token_expires_at.isoformat()
-            if self._public_api_token_expires_at is not None
-            else None
-        )
+        prev_expire_iso = old_exp_dt.isoformat() if old_exp_dt is not None else None
         client = self._get_public_api_client()
-        try:
-            rt = client.get_runtime(runtime_id, allow_404=False)
-        except pub.PublicApiRuntimeGoneError:
-            # SPEC §3.4: ONLY explicit 404 counts as VM disappeared.
-            raise
-        except Exception as exc:
-            # CR r3 F2: Mid-run 403 / abuse signal on token refresh or GET MUST abort so `finally:`
-            # stops the VM FIRST and then records `global_block` in the shared boot ledger!
-            abuse_sig = detect_boot_abuse_signal(exc)
-            if abuse_sig is not None:
-                raise BootAbuseBlockedError(
-                    _redact_secrets(
-                        f"BLOCKED:public_api_mid_run_abuse_detected:op={op}:signal={abuse_sig}:{exc}",
+        attempts_limit = max(1, int(self.config.public_api_token_refresh_max_attempts))
+        eff_delay_s = max(0.0, float(self.config.public_api_token_refresh_retry_delay_s))
+        last_exc: Exception | None = None
+        last_failure_detail = "unknown"
+
+        for attempt in range(1, attempts_limit + 1):
+            try:
+                rt = client.get_runtime(runtime_id, allow_404=False)
+            except pub.PublicApiRuntimeGoneError:
+                # SPEC §3.4: ONLY explicit 404 counts as VM disappeared (no global_block, no soft-proceed).
+                raise
+            except Exception as exc:
+                # CR r3 F2 / #986: Mid-run 403 / abuse signal on token refresh MUST abort immediately
+                # (no soft-proceed) so `finally:` stops the VM FIRST and then writes `global_block`!
+                abuse_sig = detect_boot_abuse_signal(exc)
+                if abuse_sig is not None:
+                    compact = format_global_block_reason(
+                        f"public_api_token_refresh_{op}",
+                        abuse_sig,
+                        exc,
                         extra_secrets=self._extra_secrets,
-                    ),
-                    abuse_signal=abuse_sig,
-                ) from exc
-            # SPEC §3.4: non-404 error (500, timeout, network) is transient — NEVER mark as gone!
+                        api_base=self.config.public_api_base,
+                    )
+                    raise BootAbuseBlockedError(
+                        _redact_secrets(
+                            f"BLOCKED:public_api_mid_run_abuse_detected:op={op}:signal={abuse_sig}:{compact}",
+                            extra_secrets=self._extra_secrets,
+                        ),
+                        abuse_signal=abuse_sig,
+                    ) from exc
+                last_exc = exc
+                last_failure_detail = _redact_secrets(
+                    f"transient_error:{type(exc).__name__}:{exc}",
+                    extra_secrets=self._extra_secrets,
+                )
+                self._log(
+                    f"public_api_get_transient_error:op={op}:attempt={attempt}/{attempts_limit}"
+                    f":missing_local={missing_local}:{last_failure_detail}"
+                )
+                append_ledger_event(
+                    self.config.run_dir,
+                    "public_api_get_transient_error",
+                    {
+                        "op": op,
+                        "attempt": attempt,
+                        "max_attempts": attempts_limit,
+                        "runtime_id": runtime_id,
+                        "session_name": session_name,
+                        "missing_local": missing_local,
+                        "error": last_failure_detail,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+                if attempt < attempts_limit:
+                    if eff_delay_s > 0.0:
+                        self.sleep_fn(eff_delay_s)
+                    continue
+                break
+
+            if rt is None:
+                last_failure_detail = "runtime_none"
+                if attempt < attempts_limit:
+                    if eff_delay_s > 0.0:
+                        self.sleep_fn(eff_delay_s)
+                    continue
+                break
+
+            self._register_runtime_secret(
+                getattr(rt, "proxy_token", None),
+                getattr(rt, "proxy_url", None),
+            )
+
+            # Card #986: Endpoint drift MUST fail closed immediately (NEVER soft-proceed).
+            new_endpoint = str(getattr(rt, "endpoint", "") or "").strip()
+            if not new_endpoint or new_endpoint != runtime_id:
+                err_msg = _redact_secrets(
+                    f"runtime_token_refresh_failed:endpoint_mismatch:op={op}:session={session_name}"
+                    f":expected={runtime_id}:got={new_endpoint}",
+                    extra_secrets=self._extra_secrets,
+                )
+                self._log(err_msg)
+                append_ledger_event(
+                    self.config.run_dir,
+                    "public_api_token_refresh_endpoint_mismatch",
+                    {
+                        "op": op,
+                        "attempt": attempt,
+                        "expected_endpoint": runtime_id,
+                        "got_endpoint": new_endpoint,
+                        "session_name": session_name,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+                now_mismatch = self.now_fn().astimezone(timezone.utc)
+                raise PublicApiTokenRefreshFailedError(
+                    err_msg,
+                    reason="endpoint_mismatch",
+                    attempts=attempt,
+                    token_expired=(old_exp_dt is None or now_mismatch >= old_exp_dt),
+                    endpoint_changed=True,
+                )
+
+            # Card #986: Validate `expire_time` exceeds CLI 5m cliff AND (when refreshing) strictly advances.
+            new_exp_dt = rt.expire_datetime_utc()
+            now_after = self.now_fn().astimezone(timezone.utc)
+            cli_safe_floor = now_after + timedelta(seconds=COLAB_CLI_TOKEN_REFRESH_MARGIN_S)
+            if needs_token_refresh:
+                valid_exp = (
+                    new_exp_dt is not None
+                    and new_exp_dt > cli_safe_floor
+                    and (old_exp_dt is None or new_exp_dt > old_exp_dt)
+                )
+            else:
+                # Pure local re-registration recovery (token not near expiry): accept same valid token > 5m.
+                valid_exp = new_exp_dt is not None and new_exp_dt > cli_safe_floor
+
+            if not valid_exp:
+                last_failure_detail = (
+                    f"expire_time_not_advanced:old={prev_expire_iso}"
+                    f":new={new_exp_dt.isoformat() if new_exp_dt is not None else None}"
+                )
+                self._log(
+                    f"public_api_token_refresh_not_advanced:op={op}:attempt={attempt}/{attempts_limit}"
+                    f":{last_failure_detail}"
+                )
+                if attempt < attempts_limit:
+                    if eff_delay_s > 0.0:
+                        self.sleep_fn(eff_delay_s)
+                    continue
+                break
+
+            self._apply_public_api_runtime_registration(
+                rt,
+                session_name=session_name,
+                preserve_kernel_state=(not missing_local),
+            )
+            refreshed_at_iso = now_after.isoformat()
+            if missing_local:
+                self._log(
+                    f"public_api_session_reregistered:op={op}:runtime_id={runtime_id}"
+                    f":attempts={attempt}:new_expire_time={rt.expire_time}"
+                )
+                append_ledger_event(
+                    self.config.run_dir,
+                    "public_api_session_reregistered",
+                    {
+                        "op": op,
+                        "reason": "missing_local_registration",
+                        "attempts": attempt,
+                        "runtime_id": runtime_id,
+                        "session_name": session_name,
+                        "reregistered_at_utc": refreshed_at_iso,
+                        "new_expire_time": rt.expire_time,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+            else:
+                self._public_api_token_refresh_count += 1
+                self._log(
+                    f"public_api_token_refreshed:op={op}:count={self._public_api_token_refresh_count}"
+                    f":attempts={attempt}:new_expire_time={rt.expire_time}"
+                )
+                append_ledger_event(
+                    self.config.run_dir,
+                    "public_api_token_refreshed",
+                    {
+                        "op": op,
+                        "runtime_id": runtime_id,
+                        "session_name": session_name,
+                        "attempts": attempt,
+                        "remaining_before_s": round(remaining_s, 3),
+                        "threshold_s": round(eff_margin_s, 3),
+                        "refreshed_at_utc": refreshed_at_iso,
+                        "previous_expire_time": prev_expire_iso,
+                        "new_expire_time": rt.expire_time,
+                        "refresh_count": self._public_api_token_refresh_count,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+            return True
+
+        # All refresh attempts failed.
+        if raise_on_transient and last_exc is not None:
+            raise last_exc
+
+        now_final = self.now_fn().astimezone(timezone.utc)
+        usable_floor_s = (
+            COLAB_CLI_TOKEN_REFRESH_MARGIN_S
+            + PUBLIC_API_TOKEN_REFRESH_SOFT_PROCEED_BUFFER_S
+            + eff_cmd_timeout_s
+        )
+        remaining_final_s = (
+            (old_exp_dt - now_final).total_seconds() if old_exp_dt is not None else -1.0
+        )
+        if not missing_local and old_exp_dt is not None and remaining_final_s > usable_floor_s:
             self._log(
-                f"public_api_get_transient_error:op={op}:missing_local={missing_local}"
-                f":{type(exc).__name__}:{exc}"
+                f"runtime_token_refresh_deferred:op={op}:attempts={attempts_limit}"
+                f":remaining_s={round(remaining_final_s, 3)}:usable_floor_s={round(usable_floor_s, 3)}"
+                f":{last_failure_detail}"
             )
             append_ledger_event(
                 self.config.run_dir,
-                "public_api_get_transient_error",
+                "public_api_token_refresh_deferred",
                 {
                     "op": op,
                     "runtime_id": runtime_id,
                     "session_name": session_name,
-                    "missing_local": missing_local,
-                    "error": f"{type(exc).__name__}:{exc}",
+                    "attempts": attempts_limit,
+                    "remaining_s": round(remaining_final_s, 3),
+                    "usable_floor_s": round(usable_floor_s, 3),
+                    "last_error": last_failure_detail,
                 },
                 extra_secrets=self._extra_secrets,
             )
-            if raise_on_transient:
-                raise
             return False
 
-        assert rt is not None
-        self._apply_public_api_runtime_registration(
-            rt,
-            session_name=session_name,
-            preserve_kernel_state=(not missing_local),
+        is_expired = (old_exp_dt is None) or (now_final >= old_exp_dt)
+        fail_msg = _redact_secrets(
+            f"runtime_token_refresh_failed:op={op}:session={session_name}:attempts={attempts_limit}"
+            f":expired={is_expired}:remaining_s={round(remaining_final_s, 3)}"
+            f":usable_floor_s={round(usable_floor_s, 3)}:{last_failure_detail}",
+            extra_secrets=self._extra_secrets,
         )
-        refreshed_at_iso = self.now_fn().astimezone(timezone.utc).isoformat()
-        if missing_local:
-            self._log(
-                f"public_api_session_reregistered:op={op}:runtime_id={runtime_id}"
-                f":new_expire_time={rt.expire_time}"
-            )
-            append_ledger_event(
-                self.config.run_dir,
-                "public_api_session_reregistered",
-                {
-                    "op": op,
-                    "reason": "missing_local_registration",
-                    "runtime_id": runtime_id,
-                    "session_name": session_name,
-                    "reregistered_at_utc": refreshed_at_iso,
-                    "new_expire_time": rt.expire_time,
-                },
-                extra_secrets=self._extra_secrets,
-            )
-        else:
-            self._public_api_token_refresh_count += 1
-            self._log(
-                f"public_api_token_refreshed:op={op}:count={self._public_api_token_refresh_count}"
-                f":new_expire_time={rt.expire_time}"
-            )
-            append_ledger_event(
-                self.config.run_dir,
-                "public_api_token_refreshed",
-                {
-                    "op": op,
-                    "runtime_id": runtime_id,
-                    "session_name": session_name,
-                    "refreshed_at_utc": refreshed_at_iso,
-                    "previous_expire_time": prev_expire_iso,
-                    "new_expire_time": rt.expire_time,
-                    "refresh_count": self._public_api_token_refresh_count,
-                },
-                extra_secrets=self._extra_secrets,
-            )
-        return True
+        self._log(fail_msg)
+        append_ledger_event(
+            self.config.run_dir,
+            "public_api_token_refresh_failed",
+            {
+                "op": op,
+                "runtime_id": runtime_id,
+                "session_name": session_name,
+                "attempts": attempts_limit,
+                "expired": is_expired,
+                "remaining_s": round(remaining_final_s, 3),
+                "usable_floor_s": round(usable_floor_s, 3),
+                "last_error": last_failure_detail,
+            },
+            extra_secrets=self._extra_secrets,
+        )
+        raise PublicApiTokenRefreshFailedError(
+            fail_msg,
+            reason="runtime_token_refresh_failed",
+            attempts=attempts_limit,
+            token_expired=is_expired,
+        )
 
-    def _public_api_before_cli_hook(self, op: str) -> None:
+    def _public_api_before_cli_hook(self, op: str, cmd_timeout_s: float = 0.0) -> None:
         if self._public_api_in_hook or not self._public_api_runtime_id:
             return
         self._public_api_in_hook = True
         try:
             self._ensure_public_api_registration_and_token(
                 op,
+                cmd_timeout_s=cmd_timeout_s,
                 force_refresh=False,
                 raise_on_transient=False,
             )
@@ -3565,8 +4189,9 @@ class R33ColabRunner:
         backend: str | None = None,
         attempt_id: str | None = None,
         phase: str = "",
+        exc: BaseException | None = None,
     ) -> tuple[bool, str | None]:
-        """CR r3 F2: Persist `global_block` to shared `boot_attempts.jsonl`; NEVER swallow write errors!
+        """CR r3 F2 / Card #986 Item 5: Persist compact redacted `global_block` to shared `boot_attempts.jsonl`; NEVER swallow write errors!
 
         If persisting `global_block` fails, emits a loud `boot_ledger_block_persist_failed` alert
         explicitly stating 「封鎖沒有記到」 and returns `(False, redacted_error)`.
@@ -3574,7 +4199,14 @@ class R33ColabRunner:
         boot_ledger_path = resolve_boot_attempts_ledger_path(self.config.boot_attempts_ledger)
         boot_card_label = str(self.config.boot_card_id or self.config.run_key or "702")
         eff_transport = str(backend or self.config.boot_backend or "cli")
-        safe_reason = _redact_secrets(reason, extra_secrets=self._extra_secrets)
+        safe_reason = format_global_block_reason(
+            phase or eff_transport,
+            abuse_signal,
+            exc if exc is not None else reason,
+            extra_secrets=self._extra_secrets,
+            api_base=(self.config.public_api_base if eff_transport == "public_api" else None),
+            max_chars=280,
+        )
         try:
             record_boot_abuse_block(
                 boot_ledger_path,
@@ -3584,7 +4216,7 @@ class R33ColabRunner:
                 accelerator=ALLOWED_GPU_TYPE,
                 transport=eff_transport,
                 abuse_signal=abuse_signal,
-                reason=f"{abuse_signal}:{safe_reason}",
+                reason=safe_reason,
                 attempt_id=attempt_id,
             )
         except Exception as write_exc:
@@ -3768,6 +4400,16 @@ class R33ColabRunner:
         backoff_sched = tuple(self.config.stop_retry_backoff_s or (1.0, 2.0, 4.0))
         pub = _load_public_api_module()
         wd = _load_watchdog_module()
+        # Best-effort only: a settings.json lock/permission/disk error must NEVER prevent the DELETE below.
+        try:
+            self._repair_public_api_cli_settings_if_needed(
+                phase="public_api_teardown",
+                session_name=session_name,
+            )
+        except Exception as repair_exc:
+            self._log(
+                f"public_api_cli_settings_repair_skipped:phase=public_api_teardown:{type(repair_exc).__name__}"
+            )
         client = self._get_public_api_client()
         own_name = str(session_name or "").strip()
         clean_rt_id = str(runtime_id or "").strip()
@@ -3782,15 +4424,40 @@ class R33ColabRunner:
         last_list_absent = False
         last_usage_zero = False
         last_own_alive: tuple[str, ...] = ()
+        last_foreign: tuple[str, ...] = ()
         last_reason: str | None = None
         teardown_abuse_signal: str | None = None
         teardown_abuse_detail: str = ""
+        teardown_abuse_exc: BaseException | None = None
+        teardown_abuse_step: str = "teardown_public_api"
+        teardown_non_abuse_config_403: str | None = None
 
         def _capture_teardown_abuse(exc_obj: BaseException, step: str) -> None:
-            nonlocal teardown_abuse_signal, teardown_abuse_detail
+            nonlocal teardown_abuse_signal, teardown_abuse_detail, teardown_abuse_exc, teardown_abuse_step
+            nonlocal teardown_non_abuse_config_403
             sig = detect_boot_abuse_signal(exc_obj)
-            if sig is not None and teardown_abuse_signal is None:
+            if sig is None:
+                return
+            # Card #992 / #971: Do NOT trigger `global_block` on non-abuse config 403s
+            # (e.g. missing quota project / SERVICE_DISABLED); real abuse 403s (RESOURCE_EXHAUSTED,
+            # PERMISSION_DENIED, ACCOUNT_SUSPENDED, suspected abusive activity, generic 403) ALWAYS trip!
+            if is_non_abuse_config_403(exc_obj):
+                if teardown_non_abuse_config_403 is None:
+                    teardown_non_abuse_config_403 = format_global_block_reason(
+                        f"teardown_config_{step}",
+                        sig,
+                        exc_obj,
+                        extra_secrets=self._extra_secrets,
+                        api_base=self.config.public_api_base,
+                    )
+                    self._log(
+                        f"public_api_teardown_config_403_not_abuse:step={step}:{teardown_non_abuse_config_403}"
+                    )
+                return
+            if teardown_abuse_signal is None:
                 teardown_abuse_signal = sig
+                teardown_abuse_exc = exc_obj
+                teardown_abuse_step = f"teardown_{step}"
                 teardown_abuse_detail = f"{step}:{type(exc_obj).__name__}:{exc_obj}"
 
         with shield_termination_signals():
@@ -3828,19 +4495,29 @@ class R33ColabRunner:
                         extra_secrets=self._extra_secrets,
                     )
 
-                # Verification 2: GET /v1beta/runtimes (API list) MUST NOT contain our runtime.
+                # Verification 2: GET /v1beta/runtimes (own API client with x-goog-user-project)
+                # MUST NOT contain our runtime; any OTHER runtime is a peer/foreign VM (untouched!).
                 list_ok = False
                 list_absent = False
                 list_err: str | None = None
+                peer_runtimes: list[str] = []
                 try:
                     live_runtimes = client.list_runtimes()
                     list_ok = True
-                    still_listed = any(
-                        str(r.get("endpoint") or "").strip() == rt_short_id
-                        or str(r.get("name") or "").strip() == rt_full_name
-                        for r in live_runtimes
-                    )
+                    still_listed = False
+                    for r in live_runtimes:
+                        if not isinstance(r, Mapping):
+                            continue
+                        ep = str(
+                            r.get("endpoint") or str(r.get("name") or "").removeprefix("runtimes/")
+                        ).strip()
+                        r_name = str(r.get("name") or "").strip()
+                        if ep == rt_short_id or r_name == rt_full_name:
+                            still_listed = True
+                        elif ep and ep not in peer_runtimes:
+                            peer_runtimes.append(ep)
                     list_absent = not still_listed
+                    last_foreign = tuple(peer_runtimes)
                     if still_listed:
                         list_err = f"public_api_runtime_still_in_list:{rt_short_id}"
                 except Exception as l_exc:
@@ -3850,7 +4527,8 @@ class R33ColabRunner:
                         extra_secrets=self._extra_secrets,
                     )
 
-                # Verification 3: `colab usage` Active assignments MUST be 0.
+                # Verification 3: `colab usage` Active assignments MUST be 0 (or <= len(peer_runtimes)
+                # when our API `list_runtimes()` explicitly accounts for untouched peer VMs).
                 usage_ok = False
                 usage_zero = False
                 usage_err: str | None = None
@@ -3860,7 +4538,8 @@ class R33ColabRunner:
                     last_aa = usage_snap.active_assignments
                     if last_aa is not None:
                         usage_ok = True
-                        if int(last_aa) == 0:
+                        expected_max_aa = len(peer_runtimes) if (list_ok and list_absent) else 0
+                        if int(last_aa) <= expected_max_aa:
                             usage_zero = True
                         else:
                             usage_err = f"usage_active_assignments_nonzero:{last_aa}"
@@ -3933,22 +4612,33 @@ class R33ColabRunner:
                         },
                         extra_secrets=self._extra_secrets,
                     )
+                    if teardown_non_abuse_config_403 is not None and teardown_abuse_signal is None:
+                        self._emit_alert(
+                            code="public_api_teardown_config_403_not_abuse",
+                            message=teardown_non_abuse_config_403,
+                            session_name=own_name,
+                            details={
+                                "runtime_id": rt_short_id,
+                                "global_block_written": False,
+                            },
+                        )
                     if teardown_abuse_signal is not None:
                         self._record_global_block_or_alert(
                             abuse_signal=teardown_abuse_signal,
                             reason=teardown_abuse_detail,
                             session_name=own_name,
                             backend="public_api",
-                            phase="teardown_public_api",
+                            phase=teardown_abuse_step,
+                            exc=teardown_abuse_exc,
                         )
                     return VerifiedStopResult(
                         verified=True,
                         own_targets_stopped=tuple(stopped_targets),
                         own_still_alive=(),
-                        foreign_sessions=(),
+                        foreign_sessions=last_foreign,
                         unconfirmed_unnamed=(),
                         usage=last_usage,
-                        active_assignments=0,
+                        active_assignments=(int(last_aa) if last_aa is not None else 0),
                         sessions_ok=True,
                         usage_ok=True,
                         stop_errors={},
@@ -3968,13 +4658,24 @@ class R33ColabRunner:
                     if delay > 0.0:
                         self.sleep_fn(delay)
 
+        if teardown_non_abuse_config_403 is not None and teardown_abuse_signal is None:
+            self._emit_alert(
+                code="public_api_teardown_config_403_not_abuse",
+                message=teardown_non_abuse_config_403,
+                session_name=own_name,
+                details={
+                    "runtime_id": rt_short_id,
+                    "global_block_written": False,
+                },
+            )
         if teardown_abuse_signal is not None:
             self._record_global_block_or_alert(
                 abuse_signal=teardown_abuse_signal,
                 reason=teardown_abuse_detail,
                 session_name=own_name,
                 backend="public_api",
-                phase="teardown_public_api",
+                phase=teardown_abuse_step,
+                exc=teardown_abuse_exc,
             )
 
         failure_reason = last_reason or "public_api_delete_verification_failed"
@@ -4000,7 +4701,7 @@ class R33ColabRunner:
             verified=False,
             own_targets_stopped=tuple(stopped_targets),
             own_still_alive=last_own_alive,
-            foreign_sessions=(),
+            foreign_sessions=last_foreign,
             unconfirmed_unnamed=(),
             usage=last_usage,
             active_assignments=last_aa,
@@ -5232,6 +5933,10 @@ class R33ColabRunner:
             raise
         pub = _load_public_api_module()
         wd = _load_watchdog_module()
+        self._repair_public_api_cli_settings_if_needed(
+            phase="public_api_boot",
+            session_name=session_name,
+        )
         client = self._get_public_api_client()
 
         # Pre-flight 1: ensure 0 active Colab runtimes (SPEC §5.3 & Wei AQ: max 1 VM, never touch foreign).
@@ -7457,7 +8162,9 @@ class R33ColabRunner:
             if not fail_on_sha_mismatch:
                 try:
                     self.transport.download_file(session_name, remote_src, local_dest)
-                except (TransportError, subprocess.TimeoutExpired) as exc:
+                except (TransportError, subprocess.TimeoutExpired, PublicApiTokenRefreshFailedError) as exc:
+                    if isinstance(exc, PublicApiTokenRefreshFailedError) and exc.endpoint_changed:
+                        raise
                     local_dest.unlink(missing_ok=True)
                     err_text = f"{type(exc).__name__}:{exc}"
                     self._log(f"outbox_download_transient_error:{rel}:{err_text}")
@@ -7481,7 +8188,9 @@ class R33ColabRunner:
                         self.transport.download_file(session_name, remote_src, local_dest)
                         last_dl_exc = None
                         break
-                    except (TransportError, subprocess.TimeoutExpired) as exc:
+                    except (TransportError, subprocess.TimeoutExpired, PublicApiTokenRefreshFailedError) as exc:
+                        if isinstance(exc, PublicApiTokenRefreshFailedError) and exc.endpoint_changed:
+                            raise
                         local_dest.unlink(missing_ok=True)
                         last_dl_exc = exc
                         err_text = f"{type(exc).__name__}:{exc}"
@@ -8426,6 +9135,7 @@ class R33ColabRunner:
 
         mid_run_abuse_signal: str | None = None
         mid_run_abuse_detail: str = ""
+        token_refresh_failing_alerted = False
         try:
             while True:
                 poll_count += 1
@@ -8440,12 +9150,12 @@ class R33ColabRunner:
                 #    conservative `max(wall_cu, usage_delta)` behavior (S1).
                 poll_confirmed_foreign_vms: list[str] = []
                 try:
-                    poll_entries = self.transport.list_session_entries()
+                    poll_entries = self._list_session_entries_for_active_backend()
                 except BootAbuseBlockedError:
                     raise
                 except Exception as sess_exc:
                     sess_abuse = detect_boot_abuse_signal(sess_exc)
-                    if sess_abuse is not None:
+                    if sess_abuse is not None and not is_non_abuse_config_403(sess_exc):
                         raise BootAbuseBlockedError(
                             _redact_secrets(
                                 f"BLOCKED:poll_sessions_abuse:signal={sess_abuse}:{sess_exc}",
@@ -8617,6 +9327,35 @@ class R33ColabRunner:
                             force_refresh=False,
                             raise_on_transient=False,
                         )
+                    except PublicApiTokenRefreshFailedError as refresh_exc:
+                        # Endpoint drift still fails closed. Any other refresh failure is a Mac-side
+                        # network/API outage: the detached VM job keeps running and the next GET mints a
+                        # new token, so keep polling (bounded by CU cap, max runtime, and watchdog).
+                        if refresh_exc.endpoint_changed:
+                            raise
+                        consecutive_status_errors += 1
+                        self._log(
+                            f"poll_token_refresh_transient_error:streak={consecutive_status_errors}"
+                            f":expired={refresh_exc.token_expired}"
+                        )
+                        if not token_refresh_failing_alerted:
+                            token_refresh_failing_alerted = True
+                            self._emit_alert(
+                                code="public_api_token_refresh_failing",
+                                message=str(refresh_exc),
+                                session_name=session_name,
+                                details={
+                                    "poll": poll_count,
+                                    "token_expired": refresh_exc.token_expired,
+                                    "vm_kept_running": True,
+                                },
+                            )
+                        if consecutive_status_errors >= status_err_threshold:
+                            if _check_session_liveness_on_error_streak(error_source="token_refresh"):
+                                break
+                        _maybe_emit_idle_alert(self.monotonic_fn())
+                        self.sleep_fn(self.config.poll_interval_seconds)
+                        continue
                     except Exception as poll_pub_exc:
                         if not _is_public_api_runtime_gone_exc(poll_pub_exc):
                             raise
@@ -8702,6 +9441,7 @@ class R33ColabRunner:
 
                 # Status fetch succeeded -> VM confirmed alive at this instant.
                 last_alive_mono = self.monotonic_fn()
+                token_refresh_failing_alerted = False
 
                 # 3. Write Mac GCS heartbeat (C4 contract) after confirming VM liveness.
                 try:
@@ -9904,6 +10644,10 @@ class R33ColabRunner:
             self.transport.use_public_api = True
             self.transport.before_cli_hook = self._public_api_before_cli_hook
             self.transport.on_session_not_found_hook = self._public_api_on_session_not_found_hook
+            self._repair_public_api_cli_settings_if_needed(
+                phase="reconnect",
+                session_name=session_name,
+            )
         # CR r2 F1: Re-check `colab sessions` + `colab usage` before declaring `session_lost`!
         # - Retries transient `list_session_entries()` failures and empty-list glitches.
         # - If `session_name` reappears -> continue straight to `_poll_loop` (NEVER stop VM!).
@@ -10327,6 +11071,7 @@ def settle_closed_session(
     extra_secrets: tuple[str, ...] = (),
     boot_attempts_ledger: Path | None = None,
     boot_card_id: str = "",
+    public_api_client: Any | None = None,
 ) -> dict[str, Any]:
     """Formally settle an unclosed `session_state.json` entry with verified stop evidence (Card #702 F5).
 
@@ -10451,12 +11196,21 @@ def settle_closed_session(
                     f"settle_blocked_active_public_api_machine_in_shared_ledger:{summary}"
                 )
 
-        # Point 2: Live remote verification — MUST confirm 0 running VMs via BOTH `sessions` & `usage`!
+        # Point 2: Live remote verification — MUST confirm 0 running VMs via BOTH `sessions`/`list_runtimes` & `usage`!
         def _record_settle_abuse_if_any(exc_obj: BaseException, step: str) -> None:
             sig = detect_boot_abuse_signal(exc_obj)
             if sig is None:
                 return
+            if is_non_abuse_config_403(exc_obj):
+                return
             ledger_p = resolve_boot_attempts_ledger_path(boot_attempts_ledger)
+            compact_reason = format_global_block_reason(
+                f"settle_{step}",
+                sig,
+                exc_obj,
+                extra_secrets=extra_secrets,
+                api_base=(getattr(public_api_client, "api_base", None) if public_api_client is not None else None),
+            )
             try:
                 record_boot_abuse_block(
                     ledger_p,
@@ -10466,7 +11220,7 @@ def settle_closed_session(
                     accelerator=ALLOWED_GPU_TYPE,
                     transport=("public_api" if getattr(transport, "use_public_api", False) else "cli"),
                     abuse_signal=sig,
-                    reason=f"settle_{step}:{type(exc_obj).__name__}:{exc_obj}",
+                    reason=compact_reason,
                 )
             except Exception as write_exc:
                 raise BootAbuseBlockedError(
@@ -10478,7 +11232,28 @@ def settle_closed_session(
                 ) from exc_obj
 
         try:
-            live_entries = transport.list_session_entries()
+            if getattr(transport, "use_public_api", False) or public_api_client is not None:
+                eff_api_client = public_api_client
+                if eff_api_client is None:
+                    pub = _load_public_api_module()
+                    eff_api_client = pub.ColabPublicApiClient()
+                live_runtimes = eff_api_client.list_runtimes()
+                live_entries = [
+                    ColabSessionEntry(
+                        identifier=str(
+                            r.get("endpoint") or str(r.get("name") or "").removeprefix("runtimes/")
+                        ).strip(),
+                        is_unnamed_orphan=False,
+                        endpoint=str(
+                            r.get("endpoint") or str(r.get("name") or "").removeprefix("runtimes/")
+                        ).strip(),
+                        hardware=str(r.get("accelerator") or "").strip() or None,
+                    )
+                    for r in (live_runtimes or ())
+                    if isinstance(r, Mapping)
+                ]
+            else:
+                live_entries = transport.list_session_entries()
         except Exception as exc:
             _record_settle_abuse_if_any(exc, "sessions")
             raise RunnerError(

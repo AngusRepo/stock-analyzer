@@ -532,6 +532,47 @@ test('Card #1013 A.4 regression: a failed allocator sell that fills on retry is 
   }
 })
 
+test('Card #1013 A.4 regression: retries run before other holdings, size on filled shares, and keep the credited allocator sells', async () => {
+  const nowMs = Date.parse(`${TRADE_DATE}T10:30:00+08:00`)
+  const target = (weight: number, ehat: number) => ({ weight, current_weight: 0.25, expected_return_gross: ehat })
+  for (const c of [
+    // The retry (2454) is last in the book: it must still be tried before risk sells the lowest-Ê 2317.
+    { name: 'retry is last in the book', retry: '2454',
+      plan: makePlan({ '2317': target(0.25, -0.03), '2330': target(0.25, 0.01), '2454': target(0, 0.05) }),
+      expected: [['2454', 2000]] },
+    // The allocator only trims 2317 by half: risk still owes the other 1000 shares.
+    { name: 'allocator partial target', retry: '2317',
+      plan: makePlan({ '2317': target(0.125, 0.05), '2330': target(0.25, 0.01), '2454': target(0.25, -0.03) }),
+      expected: [['2317', 1000], ['2454', 1000]] },
+    // 2317 is a retry, 2330 is a normal credited allocator sell: together they cover the excess, 2454 stays.
+    { name: 'retry plus credited sell', retry: '2317',
+      plan: makePlan({ '2317': target(0.125, 0.05), '2330': target(0.125, 0.01), '2454': target(0.25, -0.03) }),
+      expected: [['2317', 1000], ['2330', 1000]] },
+  ]) {
+    const { f } = seedFixtureBase(nowMs, { plan: c.plan })
+    try {
+      f.ports.fetchFrozen = async (input, init) => {
+        const url = String(input)
+        const req: string[] = (init?.body ? JSON.parse(String(init.body)) : {}).symbols ?? ['2317', '2330', '2454']
+        if (url.endsWith('/orderbooks') || url.endsWith('/snapshots') || url.endsWith('/quotes')) {
+          return Response.json({ data: Object.fromEntries(req.map((s) => [s, makeQuote(nowMs, s, 100)])) })
+        }
+        const m = /\/(orderbook|snapshot)\/(\w+)/.exec(url)
+        return m ? Response.json({ data: makeQuote(nowMs, m[2], 100) }) : new Response('not_found', { status: 404 })
+      }
+      f.sqls.paper.prepare(`INSERT INTO paper_execution_events
+        (account_id, trade_date, symbol, side, event_type, status, reason, detail_json, source)
+        VALUES (1, ?, ?, 'sell', 'paper_order', 'pending', 'no_bid', '{}', 'fixture')`).run(TRADE_DATE, c.retry)
+      await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, RED_RISK))
+      const sells = (f.sqls.paper.prepare("SELECT symbol, shares FROM paper_orders WHERE side='sell' ORDER BY id").all() as any[])
+        .map((r) => [r.symbol, r.shares])
+      assert.deepEqual(sells, c.expected, c.name)
+    } finally {
+      f.close()
+    }
+  }
+})
+
 test('Card #1013 12/28 SA opening grace window (paper + live shadow): config validation, defer until quoted, expire fallback to PR #991, never blocks P9 or hard stop', async () => {
   // Config contract: omitted from DEFAULT_TRADING_CONFIG (preserves Paper grant identity); defaults to 0; rejects out-of-range
   assert.equal('deRiskOpeningGraceMinutes' in DEFAULT_TRADING_CONFIG.exit, false)

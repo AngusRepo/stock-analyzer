@@ -73,6 +73,12 @@ case "$suite" in
     # Shard 1 runs the ones pytest does not already spawn with its own fixture, plus Cloud SQL
     # offline tests (scripts/r33_colab/verify_publish/tests runs exclusively in the r33_colab suite).
     [ "$shard" = 1 ] || { echo "== $suite failures: $(wc -l < "$out")"; exit 0; }
+    # Node -> loopback proxy -> PG16 (SPEC §2.5 / §4.1 #6): marked live_pg, so the shard run above deselects them.
+    if [ -n "${PG16_TEST_URL:-}" ] && grep -q 'live_pg' tests/test_node_pg_proxy.py 2>/dev/null; then
+      PYTHONPATH="$(cd .. && pwd):$PWD:$(cd ../ml-service && pwd)" python -m pytest tests/test_node_pg_proxy.py \
+        -m live_pg -q -p no:cacheprovider --timeout=300 --junitxml="$RUNNER_TEMP/junit-node-pg.xml" || true
+      python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-node-pg.xml" >> "$out" || fail "controller-1: node pg proxy live tests produced no report"
+    fi
     # Cloud SQL Stage 0 + Stage 1 (S1-0 / S1-1) offline unit & ratchet tests (non-live, non-local-wrangler).
     if [ -d ../scripts/cloudsql/tests ]; then
       mapfile -t cs_files < <(find ../scripts/cloudsql/tests -maxdepth 1 -name 'test_*.py' ! -name '*_live.py' | sort)

@@ -12,11 +12,14 @@ import {
   completeExitRefillOrNull,
   forceDayTradeClose,
   isConfirmedLimitDownNoBid,
+  isLimitDownNoDepth,
+  pollIntradayStopLoss,
   resolvePositionExitSellFill,
   runEODExit,
   sendSellFailureDiscordAlertOnce,
   SELL_FAILURE_ALERT_DEDUP_PREFIX,
 } from './paperExitTasks'
+import { resolveTwEquityPriceBand } from './twEquityMarketContract'
 import {
   executePaperSellBatch,
   PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR,
@@ -46,7 +49,7 @@ interface Scenario {
   /** Changes a symbol's quote per fetch; `n` counts order-book fetches from 1. */
   quote?: (symbol: string, n: number) => Record<string, unknown>
   /** Optional raw response override for broker quote requests after initial fetch (e.g. HTTP 503 on refresh). */
-  onRefreshFetch?: () => Response | undefined
+  onRefreshFetch?: (url: string) => Response | undefined
 }
 
 function buildFixture(entryDate: string) {
@@ -131,7 +134,7 @@ async function runScenario(s: Scenario, run: (env: Bindings) => Promise<unknown>
   const fetchFrozen = async (input: RequestInfo | URL): Promise<Response> => {
     if (String(input).endsWith('/orderbooks')) fetches += 1
     if (fetches > 1) {
-      const custom = s.onRefreshFetch?.()
+      const custom = s.onRefreshFetch?.(String(input))
       if (custom) return custom
     }
     const data = Object.fromEntries([baseQuote('2330', 92, 100), baseQuote('2317', 46, 50)]
@@ -253,6 +256,96 @@ for (const [name, loop] of Object.entries(loops)) {
     assert.equal(r.error, '')
     assert.deepEqual(r.left, [])
     assert.equal(r.orders.find((o) => o.symbol === '2317')?.price, 45.95)
+    assert.deepEqual(r.alerts, [])
+  })
+
+  test(`${name}: proxy 503 no_depth on refresh at limit-down (from previous close) aborts sell, keeps position and alerts (SA r3 §6)`, async () => {
+    const noDepth503 = () => Response.json(
+      { detail: { status: 'empty', count: 0, error_count: 1, data: {}, errors: { '2317': { symbol: '2317', status: 'no_depth', lot_type: 'board_lot' } } } },
+      { status: 503 },
+    )
+    // EOD can already be at limit-down in pass 1 (with no monitoring quote on pass 2);
+    // both EOD and 13:24 daytrade can start above limit-down in pass 1 and hit limit-down + no_depth on retry.
+    const variants = name === 'eod'
+      ? [{ pass1Px: 45, monitoringPx: null }, { pass1Px: 46, monitoringPx: 45 }]
+      : [{ pass1Px: 46, monitoringPx: 45 }]
+    for (const v of variants) {
+      const r = await runScenario({
+        ...loop,
+        onSell: (symbol, n) => {
+          if (symbol !== '2317' || n !== 1) return
+          advancePaperExecutionClock(at(loop.start) + 6_000)
+          throw lockTimeout()
+        },
+        quote: (symbol) => ({
+          reference_price: undefined,
+          ...(symbol === '2317'
+            ? { last: v.pass1Px, price: v.pass1Px, bid: v.pass1Px, ask: v.pass1Px + 0.05, bid_prices: [v.pass1Px], bid_volumes: [100], ask_prices: [v.pass1Px + 0.05], ask_volumes: [100] }
+            : {}),
+        }),
+        onRefreshFetch: (url) => {
+          if (url.includes('/orderbook')) return noDepth503()
+          return v.monitoringPx != null
+            ? Response.json({ status: 'ok', data: { '2317': { symbol: '2317', last: v.monitoringPx, price: v.monitoringPx } } })
+            : new Response('unavailable', { status: 503 })
+        },
+      }, loop.run)
+      assert.deepEqual(r.left, ['2317'], `variant=${JSON.stringify(v)}: locked holding must stay in paper_positions`)
+      assert.deepEqual(r.orders.map((o) => o.symbol), ['2330'], `variant=${JSON.stringify(v)}: other holdings still sell`)
+      assert.deepEqual(r.settlements.map((o) => o.symbol), ['2330'])
+      assert.match(r.error, /_incomplete:2317/)
+      assert.equal(r.alerts.length, 1)
+      assert.match(r.alerts[0], /tw_equity_limit_down_unfilled/)
+    }
+  })
+
+  test(`${name}: proxy 503 no_depth on refresh when NOT at limit-down falls back to original price and still sells (SA r3 §6)`, async () => {
+    const r = await runScenario({
+      ...loop,
+      onSell: (symbol, n) => {
+        if (symbol !== '2317' || n !== 1) return
+        advancePaperExecutionClock(at(loop.start) + 6_000)
+        throw lockTimeout()
+      },
+      quote: () => ({ reference_price: undefined }),
+      onRefreshFetch: (url) => url.includes('/orderbook')
+        ? Response.json(
+          { detail: { status: 'empty', count: 0, error_count: 1, data: {}, errors: { '2317': { symbol: '2317', status: 'no_depth', lot_type: 'board_lot' } } } },
+          { status: 503 },
+        )
+        : new Response('unavailable', { status: 503 }),
+    }, loop.run)
+    assert.equal(r.error, '')
+    assert.deepEqual(r.left, [])
+    assert.equal(r.orders.find((o) => o.symbol === '2317')?.price, 45.95)
+    assert.deepEqual(r.alerts, [])
+  })
+
+  test(`${name}: other 5xx (stale_depth) at limit-down still falls back to original price and sells (SA r3 §6)`, async () => {
+    const pass1Px = name === 'eod' ? 45 : 46
+    const r = await runScenario({
+      ...loop,
+      onSell: (symbol, n) => {
+        if (symbol !== '2317' || n !== 1) return
+        advancePaperExecutionClock(at(loop.start) + 6_000)
+        throw lockTimeout()
+      },
+      quote: (symbol) => ({
+        reference_price: undefined,
+        ...(symbol === '2317'
+          ? { last: pass1Px, price: pass1Px, bid: pass1Px, ask: pass1Px + 0.05, bid_prices: [pass1Px], bid_volumes: [100], ask_prices: [pass1Px + 0.05], ask_volumes: [100] }
+          : {}),
+      }),
+      onRefreshFetch: (url) => url.includes('/orderbook')
+        ? Response.json(
+          { detail: { status: 'empty', count: 0, error_count: 1, data: {}, errors: { '2317': { symbol: '2317', status: 'stale_depth', lot_type: 'board_lot' } } } },
+          { status: 503 },
+        )
+        : Response.json({ status: 'ok', data: { '2317': { symbol: '2317', last: 45, price: 45 } } }),
+    }, loop.run)
+    assert.equal(r.error, '')
+    assert.deepEqual(r.left, [])
+    assert.equal(r.orders.find((o) => o.symbol === '2317')?.price, Number((pass1Px - 0.05).toFixed(2)))
     assert.deepEqual(r.alerts, [])
   })
 
@@ -396,14 +489,172 @@ test('eod: an unreadable previous close never blocks the retry; the holding stil
   assert.deepEqual(r.left, [])
 })
 
-test('every sell-retry refresh aborts on a confirmed limit-down lock and can fall back to the previous close', () => {
+test('every sell-retry refresh aborts on a confirmed limit-down lock or limit-down no_depth and can fall back to the previous close', () => {
   const source = fs.readFileSync(new URL('./paperExitTasks.ts', import.meta.url), 'utf8')
   const refreshes = source.split('refreshSellOnRetry: async () => {').slice(1).map((chunk) => chunk.slice(0, chunk.indexOf('statements: ')))
   assert.equal(refreshes.length, 5)
   for (const [i, body] of refreshes.entries()) {
     assert.match(body, /isConfirmedLimitDownNoBid\([\s\S]*throw new PaperSellAbortError\(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR\)/, `refresh ${i}`)
+    assert.match(body, /isLimitDownNoDepth\([\s\S]*throw new PaperSellAbortError\(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR\)/, `refresh ${i}`)
     assert.match(body, /quote\.referencePrice \?\? (prevCloseRow\?\.close|pass2PrevCloses\.get|prevCloseMapSell\.get)/, `refresh ${i}`)
     if (body.includes('refreshedBooks')) assert.match(body, /NoBid\(refreshedBooks\.boardLot, fallbackRef\) \|\|\s+isConfirmedLimitDownNoBid\(refreshedBooks\.oddLot, fallbackRef\)/, `refresh ${i}`)
+  }
+})
+
+test('isLimitDownNoDepth uses TW equity tick-size limit-down band and never triggers on non-no_depth, above-limit, 0, NaN or missing ref (SA r3 §6)', () => {
+  const band555 = resolveTwEquityPriceBand(55.5)
+  assert.ok(band555.limitDown != null)
+  assert.equal(isLimitDownNoDepth(true, [{ last: 45 }], 50), true)
+  assert.equal(isLimitDownNoDepth(true, [null, { last: band555.limitDown }], 55.5), true)
+  assert.equal(isLimitDownNoDepth(true, [{ last: 46 }], 50), false)
+  assert.equal(isLimitDownNoDepth(false, [{ last: 45 }], 50), false)
+  assert.equal(isLimitDownNoDepth(true, [{ last: 0 }, { last: Number.NaN }], 50), false)
+  assert.equal(isLimitDownNoDepth(true, [{ last: 45 }], undefined), false)
+})
+
+async function runIntradayRetryScenario(input: {
+  initialPx2317: number
+  pass1BookPx2317: number
+  refreshStatus: 'no_depth' | 'stale_depth' | 'http_503'
+}) {
+  const f = buildFixture('2026-09-10')
+  f.kvs.set('db:routing:v1:paper', JSON.stringify({ mode: 'pg_only' }))
+  ;(f.env as any).HYPERDRIVE = { connectionString: 'postgres://mock.local/paper' }
+  let nowMs = at('10:15:00')
+  let forUpdateCalls = 0
+  let retryOrderbook2317Fetches = 0
+  let initialQuoteServed = false
+  const alerts: string[] = []
+  const realNow = Date.now
+  const realFetch = globalThis.fetch
+  const origConsoleError = console.error
+  const makeQuote = (symbol: string, px: number) => {
+    const iso = new Date(nowMs).toISOString()
+    return {
+      symbol, status: 'ok', source: 'shioaji', source_time: iso, received_at: iso, confirmed_at: iso, quote_time: iso,
+      quote_age_ms: 0, source_age_ms: 0, lot_type: 'board_lot', volume_unit: 'lots',
+      last: px, price: px, open: px, high: px, low: px, total_volume: 50000,
+      bid: px, ask: px + 0.1, bid_volume: 100, ask_volume: 100,
+      bid_prices: [px, px - 0.1, px - 0.2, px - 0.3, px - 0.4], ask_prices: [px + 0.1, px + 0.2, px + 0.3, px + 0.4, px + 0.5],
+      bid_volumes: [100, 100, 100, 100, 100], ask_volumes: [100, 100, 100, 100, 100],
+    }
+  }
+  registerPgSqlRegistry({
+    resolve(_domain, d1Sql, params) {
+      return {
+        pgSql: d1Sql,
+        params,
+        direction: /^\s*(SELECT|PRAGMA|WITH)\b/i.test(d1Sql) ? 'read' : 'write',
+        sha8: 'mock0000',
+      }
+    },
+  })
+  Date.now = () => nowMs
+  console.error = () => {}
+  globalThis.fetch = (async (reqInput: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(reqInput)
+    if (url.includes('discord.test')) {
+      const body = typeof init?.body === 'string' ? init.body : ''
+      if (/sell failed for|lock timeout/.test(body)) alerts.push(body)
+      return new Response(null, { status: 204 })
+    }
+    const bodyText = typeof init?.body === 'string' ? init.body : ''
+    const symbols: string[] = bodyText ? (JSON.parse(bodyText).symbols ?? []) : []
+    if (url.includes('/orderbook') && symbols.includes('2317') && forUpdateCalls >= 1) {
+      retryOrderbook2317Fetches += 1
+      if (input.refreshStatus === 'http_503') return new Response('upstream_unavailable', { status: 503 })
+      return Response.json(
+        { detail: { status: 'empty', count: 0, error_count: 1, data: {}, errors: { '2317': { symbol: '2317', status: input.refreshStatus, lot_type: 'board_lot' } } } },
+        { status: 503 },
+      )
+    }
+    const px2317 = initialQuoteServed ? input.pass1BookPx2317 : input.initialPx2317
+    if (url.includes('/orderbook') && symbols.includes('2317')) initialQuoteServed = true
+    const data = Object.fromEntries(
+      [['2330', 92] as const, ['2317', px2317] as const]
+        .filter(([sym]) => symbols.length === 0 || symbols.includes(sym))
+        .map(([sym, px]) => [sym, makeQuote(sym, px)]),
+    )
+    return Response.json({ status: 'ok', quotes: data, orderbooks: data, data })
+  }) as typeof fetch
+  try {
+    await runWithDbRouting(
+      f.env,
+      'intraday_no_depth_test',
+      () => pollIntradayStopLoss(f.env),
+      {
+        clientFactory: () => ({
+          async connect() {},
+          async end() {},
+          async query(cfg) {
+            const text = typeof cfg === 'string' ? cfg : cfg.text
+            const values = typeof cfg === 'string' ? [] : [...(cfg.values ?? [])] as any[]
+            const trimmed = text.trim()
+            if (/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL|SAVEPOINT|RELEASE SAVEPOINT)/i.test(trimmed)) {
+              return { rows: [], rowCount: 0, command: trimmed.split(/\s+/)[0].toUpperCase() }
+            }
+            if (/FOR UPDATE/i.test(trimmed)) {
+              forUpdateCalls += 1
+              if (forUpdateCalls === 1) {
+                nowMs += 6_000
+                throw Object.assign(new Error('lock_not_available'), { code: '55P03' })
+              }
+              return { rows: [{ plan_id: 'p' }], rowCount: 1, command: 'SELECT' }
+            }
+            if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+              const rows = f.sqls.paper.prepare(trimmed).all(...values) as Record<string, unknown>[]
+              return { rows, rowCount: rows.length, command: 'SELECT' }
+            }
+            const res = f.sqls.paper.prepare(trimmed).run(...values)
+            return { rows: [], rowCount: Number(res.changes ?? 0), command: 'EXECUTE' }
+          },
+        }),
+      },
+    )
+    const all = (sql: string) => f.sqls.paper.prepare(sql).all() as any[]
+    return {
+      forUpdateCalls,
+      retryOrderbook2317Fetches,
+      alerts,
+      orders: all('SELECT symbol, shares, price, total_cost FROM paper_orders ORDER BY id'),
+      settlements: all('SELECT symbol, amount FROM paper_settlements ORDER BY id'),
+      errors: all("SELECT symbol, status, detail_json FROM paper_execution_events WHERE status='error' ORDER BY id"),
+      left: all('SELECT symbol FROM paper_positions WHERE shares>0').map((r) => r.symbol),
+    }
+  } finally {
+    Date.now = realNow
+    globalThis.fetch = realFetch
+    console.error = origConsoleError
+    registerPgSqlRegistry(null)
+  }
+}
+
+test('intraday stop-loss: proxy 503 no_depth on retry at limit-down aborts sell, keeps holding, logs error and alerts; other holdings still sell (SA r3 §6)', async () => {
+  const r = await runIntradayRetryScenario({ initialPx2317: 45.05, pass1BookPx2317: 45, refreshStatus: 'no_depth' })
+  assert.ok(r.forUpdateCalls >= 2, 'must hit simulated 55P03 lock timeout and retry')
+  assert.ok(r.retryOrderbook2317Fetches >= 1, 'retry must re-fetch orderbook')
+  assert.deepEqual(r.left, ['2317'], 'locked limit-down holding must stay in paper_positions')
+  assert.deepEqual(r.orders.map((o) => o.symbol), ['2330'], 'no order for locked 2317; 2330 still sells')
+  assert.deepEqual(r.settlements.map((o) => o.symbol), ['2330'])
+  assert.equal(r.errors.length, 1)
+  assert.equal(r.errors[0].symbol, '2317')
+  assert.match(String(r.errors[0].detail_json), /tw_equity_limit_down_unfilled/)
+  assert.equal(r.alerts.length, 1)
+  assert.match(r.alerts[0], /tw_equity_limit_down_unfilled/)
+})
+
+test('intraday stop-loss: proxy 503 no_depth when NOT at limit-down, or other 5xx at limit-down, falls back and still sells (SA r3 §6)', async () => {
+  for (const cfg of [
+    { initialPx2317: 46, pass1BookPx2317: 46, refreshStatus: 'no_depth' as const },
+    { initialPx2317: 45.05, pass1BookPx2317: 45, refreshStatus: 'stale_depth' as const },
+    { initialPx2317: 45.05, pass1BookPx2317: 45, refreshStatus: 'http_503' as const },
+  ]) {
+    const r = await runIntradayRetryScenario(cfg)
+    assert.ok(r.retryOrderbook2317Fetches >= 1, `case ${JSON.stringify(cfg)}: retry must re-fetch orderbook`)
+    assert.deepEqual(r.left, [], `case ${JSON.stringify(cfg)}: must still sell on fallback`)
+    assert.deepEqual(r.orders.map((o) => o.symbol).sort(), ['2317', '2330'])
+    assert.deepEqual(r.errors, [])
+    assert.deepEqual(r.alerts, [])
   }
 })
 

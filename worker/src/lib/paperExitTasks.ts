@@ -642,19 +642,37 @@ async function fetchFreshPositionExitBooks(
   symbol: string,
   shares: number,
   env: { SHIOAJI_PROXY_URL?: string; PROXY_SERVICE_TOKEN?: string },
-): Promise<{ boardLot: IntradayOHLC | null; oddLot: IntradayOHLC | null }> {
+): Promise<{ boardLot: IntradayOHLC | null; oddLot: IntradayOHLC | null; boardLotNoDepth: boolean; oddLotNoDepth: boolean }> {
   const normalizedShares = Math.max(0, Math.floor(Number(shares)))
+  let sawBoardLotNoDepth = false
+  let sawOddLotNoDepth = false
   const [boardLotMap, oddLotMap] = await Promise.all([
     normalizedShares >= 1000
-      ? batchGetExecutionOrderbooks([symbol], { ...env, marketDataLotType: 'board_lot' })
+      ? batchGetExecutionOrderbooks([symbol], {
+        ...env,
+        marketDataLotType: 'board_lot',
+        onOrderbookDiagnostic: (_sym, diag) => {
+          if (orderbookDiagnosticFields(diag).status === 'no_depth') sawBoardLotNoDepth = true
+        },
+      })
       : Promise.resolve(new Map<string, IntradayOHLC>()),
     normalizedShares % 1000 !== 0
-      ? batchGetExecutionOrderbooks([symbol], { ...env, marketDataLotType: 'odd_lot' })
+      ? batchGetExecutionOrderbooks([symbol], {
+        ...env,
+        marketDataLotType: 'odd_lot',
+        onOrderbookDiagnostic: (_sym, diag) => {
+          if (orderbookDiagnosticFields(diag).status === 'no_depth') sawOddLotNoDepth = true
+        },
+      })
       : Promise.resolve(new Map<string, IntradayOHLC>()),
   ])
+  const boardLot = boardLotMap.get(symbol) ?? null
+  const oddLot = oddLotMap.get(symbol) ?? null
   return {
-    boardLot: boardLotMap.get(symbol) ?? null,
-    oddLot: oddLotMap.get(symbol) ?? null,
+    boardLot,
+    oddLot,
+    boardLotNoDepth: boardLot == null && sawBoardLotNoDepth,
+    oddLotNoDepth: oddLot == null && sawOddLotNoDepth,
   }
 }
 
@@ -755,19 +773,55 @@ export function isConfirmedLimitDownNoBid(
   return !(hasBidPrice && hasBidVolume) && !hasBidLevel
 }
 
-/** SPEC §4.1 #2: Re-fetch a single symbol's quote once on sell retry (returns null on failure). */
-async function refreshSingleExitQuote(env: Bindings, symbol: string): Promise<IntradayOHLC | null> {
+/**
+ * SA decision (PR #983 r3 §6): when a retry orderbook refresh returns proxy 503 `no_depth`
+ * (empty bid array on a locked limit-down book) and the pass-1 or refreshed price is already
+ * at or below the previous-close limit-down band, treat it identically to confirmed no-bid.
+ * Non-limit-down `no_depth`, timeouts, other 5xx, 0 and NaN continue to use the fallback quote.
+ */
+export function isLimitDownNoDepth(
+  noDepth: boolean,
+  quotes: ReadonlyArray<Pick<IntradayOHLC, 'last' | 'referencePrice'> | null | undefined>,
+  fallbackReferencePrice?: number | null,
+): boolean {
+  if (!noDepth) return false
+  for (const q of quotes) {
+    if (!q) continue
+    const last = Number(q.last)
+    if (!Number.isFinite(last) || last <= 0) continue
+    const ref = Number(q.referencePrice ?? fallbackReferencePrice ?? 0)
+    const limitDown = resolveTwEquityPriceBand(ref).limitDown
+    if (limitDown != null && last <= limitDown) return true
+  }
+  return false
+}
+
+/** SPEC §4.1 #2 + SA r3 §6: Re-fetch a single symbol's quote once on sell retry, preserving proxy `no_depth` signal. */
+async function refreshSingleExitQuote(
+  env: Bindings,
+  symbol: string,
+): Promise<{ quote: IntradayOHLC | null; noDepth: boolean }> {
+  let sawNoDepth = false
   try {
     const refreshed = await batchGetIntradayOHLC([symbol], {
       SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
       PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
       requireBrokerQuote: true,
+      onOrderbookDiagnostic: (_sym, diag) => {
+        if (orderbookDiagnosticFields(diag).status === 'no_depth') sawNoDepth = true
+      },
     })
-    const freshQuote = refreshed.get(symbol)
-    if (!freshQuote || !Number.isFinite(freshQuote.last) || freshQuote.last <= 0) return null
-    return freshQuote
+    const rawQuote = refreshed.get(symbol)
+    const freshQuote = rawQuote && Number.isFinite(rawQuote.last) && rawQuote.last > 0 ? rawQuote : null
+    const hasExecutableBook = Boolean(
+      freshQuote && (
+        (Number.isFinite(Number(freshQuote.bid)) && Number(freshQuote.bid) > 0) ||
+        (Number.isFinite(Number(freshQuote.ask)) && Number(freshQuote.ask) > 0)
+      ),
+    )
+    return { quote: freshQuote, noDepth: sawNoDepth && !hasExecutableBook }
   } catch {
-    return null
+    return { quote: null, noDepth: false }
   }
 }
 
@@ -960,11 +1014,15 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
       isRetryPass: pass === 2,
       quoteFetchedAtMs,
       refreshSellOnRetry: async () => {
-        const freshQuote = await refreshSingleExitQuote(env, pos.symbol)
-        if (!freshQuote) return null
-        if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice ?? prevCloseRow?.close)) {
+        const { quote: freshQuote, noDepth } = await refreshSingleExitQuote(env, pos.symbol)
+        const fallbackRef = quote.referencePrice ?? prevCloseRow?.close
+        if (
+          isConfirmedLimitDownNoBid(freshQuote, fallbackRef) ||
+          isLimitDownNoDepth(noDepth, [freshQuote, quote], fallbackRef)
+        ) {
           throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
         }
+        if (!freshQuote) return null
         const refreshedCalc = computeDayTradeSell(freshQuote)
         if (!refreshedCalc.fillable) return null
         return {
@@ -1403,11 +1461,15 @@ export async function runEODExit(
           isRetryPass: pass === 2,
           quoteFetchedAtMs: exitQuoteFetchedAtMs,
           refreshSellOnRetry: async () => {
-            const freshQuote = await refreshSingleExitQuote(env, pos.symbol)
-            if (!freshQuote) return null
-            if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice ?? pass2PrevCloses.get(pos.symbol)?.close)) {
+            const { quote: freshQuote, noDepth } = await refreshSingleExitQuote(env, pos.symbol)
+            const fallbackRef = quote.referencePrice ?? pass2PrevCloses.get(pos.symbol)?.close
+            if (
+              isConfirmedLimitDownNoBid(freshQuote, fallbackRef) ||
+              isLimitDownNoDepth(noDepth, [freshQuote, quote], fallbackRef)
+            ) {
               throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
             }
+            if (!freshQuote) return null
             const refreshedCalc = computeEodFullSell(freshQuote)
             if (!refreshedCalc.fillable) return null
             return {
@@ -1510,11 +1572,15 @@ export async function runEODExit(
         isRetryPass: pass === 2,
         quoteFetchedAtMs: exitQuoteFetchedAtMs,
         refreshSellOnRetry: async () => {
-          const freshQuote = await refreshSingleExitQuote(env, pos.symbol)
-          if (!freshQuote) return null
-          if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice ?? pass2PrevCloses.get(pos.symbol)?.close)) {
+          const { quote: freshQuote, noDepth } = await refreshSingleExitQuote(env, pos.symbol)
+          const fallbackRef = quote.referencePrice ?? pass2PrevCloses.get(pos.symbol)?.close
+          if (
+            isConfirmedLimitDownNoBid(freshQuote, fallbackRef) ||
+            isLimitDownNoDepth(noDepth, [freshQuote, quote], fallbackRef)
+          ) {
             throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
           }
+          if (!freshQuote) return null
           const refreshedCalc = computeEodPartialSell(freshQuote)
           if (!refreshedCalc.fillable) return null
           return {
@@ -2268,7 +2334,9 @@ export async function pollIntradayStopLoss(
             const fallbackRef = quote.referencePrice ?? prevCloseMapSell.get(pos.symbol)
             if (
               isConfirmedLimitDownNoBid(refreshedBooks.boardLot, fallbackRef) ||
-              isConfirmedLimitDownNoBid(refreshedBooks.oddLot, fallbackRef)
+              isConfirmedLimitDownNoBid(refreshedBooks.oddLot, fallbackRef) ||
+              isLimitDownNoDepth(refreshedBooks.boardLotNoDepth, [freshExecutionBooks.boardLot, quote], fallbackRef) ||
+              isLimitDownNoDepth(refreshedBooks.oddLotNoDepth, [freshExecutionBooks.oddLot, quote], fallbackRef)
             ) {
               throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
             }
@@ -2505,7 +2573,9 @@ export async function pollIntradayStopLoss(
             const fallbackRef = quote.referencePrice ?? prevCloseMapSell.get(pos.symbol)
             if (
               isConfirmedLimitDownNoBid(refreshedBooks.boardLot, fallbackRef) ||
-              isConfirmedLimitDownNoBid(refreshedBooks.oddLot, fallbackRef)
+              isConfirmedLimitDownNoBid(refreshedBooks.oddLot, fallbackRef) ||
+              isLimitDownNoDepth(refreshedBooks.boardLotNoDepth, [freshExecutionBooks.boardLot, quote], fallbackRef) ||
+              isLimitDownNoDepth(refreshedBooks.oddLotNoDepth, [freshExecutionBooks.oddLot, quote], fallbackRef)
             ) {
               throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
             }

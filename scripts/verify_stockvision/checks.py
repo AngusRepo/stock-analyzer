@@ -52,6 +52,12 @@ ENSEMBLE_ERROR_CODES = (
     "formal_layer3_active8_ensemble_failed",
     "formal_layer3_active8_ensemble_incomplete",
 )
+WAITING_STATUS = "等待中"
+OFFICIAL_HOLIDAY_SCHEDULE_SOURCES = frozenset({
+    "twse.openapi.holidaySchedule",
+    "twse.rwd.holidaySchedule",
+})
+PREMARKET_EXPECTED_COMPLETION_HM = (8, 45)
 
 
 class ModalUnavailableError(ReadUnavailableError):
@@ -91,7 +97,7 @@ class CheckResult:
     index: int
     key: str
     label: str
-    status: str  # PASS | FAIL | FAIL(scan) | unavailable | skipped
+    status: str  # PASS | FAIL | FAIL(scan) | unavailable | skipped | 等待中
     observed: str
     expected: str
     evidence: str  # 已證實 | 推論 | —
@@ -1786,6 +1792,106 @@ def _render_d1_query_sql(sql: str, target_date: date, name: str) -> str:
     return rendered
 
 
+def _read_twse_holiday_schedule(
+    year: int,
+    *,
+    repo_root: Path,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+) -> tuple[frozenset[str] | None, str]:
+    """Read & validate market:twse_holiday_schedule:v2:<year> from KV (cached per year)."""
+    cache = cached if cached is not None else {}
+    schedules: dict[int, tuple[frozenset[str] | None, str]] = cache.setdefault("twse_holiday_schedules", {})
+    if year in schedules:
+        return schedules[year]
+    key = f"market:twse_holiday_schedule:v2:{year}"
+    wrangler_cmd = resolve_wrangler_cmd(repo_root)
+    try:
+        rc, out, err = run_readonly(
+            [*wrangler_cmd, "kv", "key", "get", "--binding=KV", "--remote", key],
+            tool_kind="wrangler",
+            cwd=repo_root / "worker",
+            timeout=30,
+            env=env,
+            runner=runner,
+        )
+    except ReadUnavailableError:
+        result: tuple[frozenset[str] | None, str] = (None, "unavailable")
+        schedules[year] = result
+        return result
+    if rc != 0:
+        combined = f"{err} {out}".lower()
+        reason = "missing" if ("404" in combined or "not found" in combined or "could not find" in combined) else "unavailable"
+        result = (None, reason)
+        schedules[year] = result
+        return result
+    raw = out.strip()
+    if not raw:
+        result = (None, "missing")
+        schedules[year] = result
+        return result
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        result = (None, "invalid_json")
+        schedules[year] = result
+        return result
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schemaVersion") != "twse-holiday-schedule-v2"
+        or doc.get("source") not in OFFICIAL_HOLIDAY_SCHEDULE_SOURCES
+        or not isinstance(doc.get("dates"), list)
+        or len(doc["dates"]) == 0
+    ):
+        result = (None, "invalid_schema")
+        schedules[year] = result
+        return result
+    year_prefix = f"{year}-"
+    parsed_dates: set[str] = set()
+    for item in doc["dates"]:
+        if not isinstance(item, str) or not _ISO_DATE_RE.fullmatch(item) or not item.startswith(year_prefix):
+            result = (None, "invalid_dates")
+            schedules[year] = result
+            return result
+        parsed_dates.add(item)
+    result = (frozenset(parsed_dates), "ok")
+    schedules[year] = result
+    return result
+
+
+def _is_official_trading_day_strict(
+    day: date,
+    *,
+    repo_root: Path = REPO_ROOT,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+) -> tuple[bool | None, str]:
+    """Fail-closed official TWSE trading-day check.
+
+    - Sat/Sun (including Taiwan government Saturday makeup workdays) are always closed on TWSE.
+    - Weekdays require BOTH the official annual TWSE schedule (`market:twse_holiday_schedule:v2:<year>`)
+      and a readable per-date override/ad-hoc closure key (`holiday:<YYYY-MM-DD>`).
+    - Returns (None, reason) whenever the calendar cannot be read or validated.
+    """
+    if day.weekday() >= 5:
+        return False, "weekend"
+    sched_dates, sched_status = _read_twse_holiday_schedule(
+        day.year, repo_root=repo_root, runner=runner, env=env, cached=cached,
+    )
+    if sched_dates is None:
+        return None, f"twse_schedule_{sched_status}:{day.year}"
+    if day.isoformat() in sched_dates:
+        return False, "twse_schedule_holiday"
+    hol_state = _read_holiday_kv(day, repo_root=repo_root, runner=runner, env=env, cached=cached)
+    if hol_state == "unavailable":
+        return None, f"holiday_kv_unavailable:{day.isoformat()}"
+    if hol_state == "set":
+        return False, "holiday_kv"
+    return True, "trading_day"
+
+
 def _resolve_previous_trading_day(
     reference_date: date,
     *,
@@ -1808,6 +1914,97 @@ def _resolve_previous_trading_day(
     while fallback.weekday() >= 5:
         fallback -= timedelta(days=1)
     return fallback, "lookback_exhausted"
+
+
+def _resolve_previous_trading_day_strict(
+    reference_date: date,
+    *,
+    repo_root: Path = REPO_ROOT,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+    max_lookback: int = 21,
+) -> tuple[date | None, str]:
+    """Return the most recent official trading day strictly before reference_date (fail-closed)."""
+    cand = reference_date - timedelta(days=1)
+    for _ in range(max_lookback):
+        is_td, note = _is_official_trading_day_strict(
+            cand, repo_root=repo_root, runner=runner, env=env, cached=cached,
+        )
+        if is_td is None:
+            return None, note
+        if is_td:
+            return cand, note
+        cand -= timedelta(days=1)
+    return None, "lookback_exhausted"
+
+
+def _resolve_next_trading_day_strict(
+    reference_date: date,
+    *,
+    repo_root: Path = REPO_ROOT,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+    max_lookahead: int = 21,
+) -> tuple[date | None, str]:
+    """Return the first official trading day strictly after reference_date (fail-closed)."""
+    cand = reference_date + timedelta(days=1)
+    for _ in range(max_lookahead):
+        is_td, note = _is_official_trading_day_strict(
+            cand, repo_root=repo_root, runner=runner, env=env, cached=cached,
+        )
+        if is_td is None:
+            return None, note
+        if is_td:
+            return cand, note
+        cand += timedelta(days=1)
+    return None, "lookahead_exhausted"
+
+
+def compute_session_expected_completion_tw(
+    session_date: date,
+    *,
+    repo_root: Path = REPO_ROOT,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+) -> tuple[datetime | None, str]:
+    """Compute a trading session's expected pipeline_execution completion time in Asia/Taipei.
+
+    Evening chain seals L3 on `session_date` night and parks `pipeline_execution` in `waiting`
+    until next official trading day's premarket L4 publication cutoff (08:45 TW).
+    Returns (None, reason) when the official trading calendar cannot be read (fail-closed).
+    """
+    next_td, note = _resolve_next_trading_day_strict(
+        session_date, repo_root=repo_root, runner=runner, env=env, cached=cached,
+    )
+    if next_td is None:
+        return None, note
+    hour, minute = PREMARKET_EXPECTED_COMPLETION_HM
+    return datetime(next_td.year, next_td.month, next_td.day, hour, minute, tzinfo=TW_TZ), "ok"
+
+
+def _resolve_quiet_window_trading_day(
+    day: date,
+    *,
+    repo_root: Path,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Conservative trading-day check for D1 quiet windows (consults holiday:<date> + TWSE schedule)."""
+    is_td, note = resolve_is_trading_day(
+        day, repo_root=repo_root, runner=runner, env=env, cached=cached,
+    )
+    if not is_td or note == "holiday_read_failed_assumed_trading_day":
+        return is_td, note
+    sched_dates, _ = _read_twse_holiday_schedule(
+        day.year, repo_root=repo_root, runner=runner, env=env, cached=cached,
+    )
+    if sched_dates is not None and day.isoformat() in sched_dates:
+        return False, "twse_schedule_holiday"
+    return True, "trading_day"
 
 
 def _format_base_models_summary(base_counts: Mapping[str, int]) -> str:
@@ -1853,7 +2050,7 @@ def check_ensemble_coverage(
     # 1b. Skip trading-day evening chain window (>= 21:45 TW on a trading day).
     if hm >= (21, 45):
         if is_trading_day is None:
-            today_is_trading, td_note = resolve_is_trading_day(
+            today_is_trading, td_note = _resolve_quiet_window_trading_day(
                 today, repo_root=repo_root, runner=runner, env=env, cached=cache,
             )
         else:
@@ -1873,7 +2070,7 @@ def check_ensemble_coverage(
     # 1c. Skip overnight/premarket window (< 07:35 TW when yesterday was a trading day).
     if hm < (7, 35):
         yesterday = today - timedelta(days=1)
-        yest_is_trading, yest_note = resolve_is_trading_day(
+        yest_is_trading, yest_note = _resolve_quiet_window_trading_day(
             yesterday, repo_root=repo_root, runner=runner, env=env, cached=cache,
         )
         if yest_is_trading:
@@ -1888,13 +2085,24 @@ def check_ensemble_coverage(
                 evidence="已證實",
             )
 
-    # 2. Resolve target date (most recent trading day whose evening selection should have completed).
+    # 2. Resolve target date (most recent official trading day; fail-closed if calendar unreadable).
     if target_date is not None:
-        resolved_date, resolved_note = target_date, "explicit"
+        resolved_date = target_date
     else:
-        resolved_date, resolved_note = _resolve_previous_trading_day(
+        resolved_date, resolved_note = _resolve_previous_trading_day_strict(
             today, repo_root=repo_root, runner=runner, env=env, cached=cache,
         )
+        if resolved_date is None:
+            return CheckResult(
+                index=9,
+                key="ensemble_coverage",
+                label="ensemble coverage",
+                status="FAIL",
+                observed=redact(f"date=unknown error=calendar_unreadable({resolved_note})", env=env),
+                expected=expected_str,
+                evidence="已證實",
+                meta={"reason": "calendar_unreadable", "calendar_error": resolved_note},
+            )
     iso = resolved_date.isoformat()
 
     # 3. Load and render the two pre-approved EXPLAIN-gated D1 queries.
@@ -2025,17 +2233,6 @@ def check_ensemble_coverage(
 
     # 4d. Missing or non-success pipeline_execution row.
     if ops_row is None:
-        if resolved_note == "holiday_read_failed_assumed_trading_day" and not model_counts:
-            return CheckResult(
-                index=9,
-                key="ensemble_coverage",
-                label="ensemble coverage",
-                status="unavailable",
-                observed=f"date={iso} pipeline=missing {counts_str} (holiday_read_failed_assumed_trading_day)",
-                expected=expected_str,
-                evidence="—",
-                meta={"target_date": iso},
-            )
         return CheckResult(
             index=9,
             key="ensemble_coverage",
@@ -2045,6 +2242,121 @@ def check_ensemble_coverage(
             expected=expected_str,
             evidence="已證實",
             meta={"target_date": iso, "pipeline_status": "missing", "reason": "other_error"},
+        )
+
+    assert ensemble_count is not None
+    if stage_status == "waiting":
+        # Missing data / count mismatch ALWAYS fails even if pipeline status is waiting.
+        if model_counts:
+            if ensemble_count <= 0:
+                return CheckResult(
+                    index=9,
+                    key="ensemble_coverage",
+                    label="ensemble coverage",
+                    status="FAIL",
+                    observed=f"date={iso} pipeline=waiting {counts_str} error=ensemble_missing",
+                    expected=expected_str,
+                    evidence="已證實",
+                    meta={
+                        "target_date": iso,
+                        "pipeline_status": "waiting",
+                        "ensemble_count": ensemble_count,
+                        "base_model_count": len(base_counts),
+                    },
+                )
+            if not base_counts:
+                return CheckResult(
+                    index=9,
+                    key="ensemble_coverage",
+                    label="ensemble coverage",
+                    status="FAIL",
+                    observed=f"date={iso} pipeline=waiting {counts_str} error=base_models_missing",
+                    expected=expected_str,
+                    evidence="已證實",
+                    meta={
+                        "target_date": iso,
+                        "pipeline_status": "waiting",
+                        "ensemble_count": ensemble_count,
+                        "base_model_count": 0,
+                    },
+                )
+            if any(cnt != ensemble_count for cnt in base_counts.values()):
+                return CheckResult(
+                    index=9,
+                    key="ensemble_coverage",
+                    label="ensemble coverage",
+                    status="FAIL",
+                    observed=f"date={iso} pipeline=waiting {counts_str} error=ensemble_count_mismatch",
+                    expected=expected_str,
+                    evidence="已證實",
+                    meta={
+                        "target_date": iso,
+                        "pipeline_status": "waiting",
+                        "ensemble_count": ensemble_count,
+                        "base_model_count": len(base_counts),
+                    },
+                )
+
+        expected_at, cal_note = compute_session_expected_completion_tw(
+            resolved_date, repo_root=repo_root, runner=runner, env=env, cached=cache,
+        )
+        if expected_at is None:
+            return CheckResult(
+                index=9,
+                key="ensemble_coverage",
+                label="ensemble coverage",
+                status="FAIL",
+                observed=redact(
+                    f"date={iso} pipeline=waiting {counts_str} error=calendar_unreadable({cal_note})",
+                    env=env,
+                ),
+                expected=expected_str,
+                evidence="已證實",
+                meta={
+                    "target_date": iso,
+                    "pipeline_status": "waiting",
+                    "reason": "calendar_unreadable",
+                    "calendar_error": cal_note,
+                    "ensemble_count": ensemble_count,
+                    "base_model_count": len(base_counts),
+                },
+            )
+        expected_display = expected_at.strftime("%Y-%m-%d %H:%M TW")
+        if current_tw < expected_at:
+            return CheckResult(
+                index=9,
+                key="ensemble_coverage",
+                label="ensemble coverage",
+                status=WAITING_STATUS,
+                observed=f"date={iso} pipeline=waiting {counts_str}（預計完成：{expected_display}）",
+                expected=expected_str,
+                evidence="已證實",
+                meta={
+                    "target_date": iso,
+                    "pipeline_status": "waiting",
+                    "expected_completion_at": expected_at.isoformat(),
+                    "expected_completion_tw": expected_display,
+                    "ensemble_count": ensemble_count,
+                    "base_model_count": len(base_counts),
+                },
+            )
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="FAIL",
+            observed=f"date={iso} pipeline=waiting(已逾時，應完成：{expected_display}) {counts_str}",
+            expected=expected_str,
+            evidence="已證實",
+            meta={
+                "target_date": iso,
+                "pipeline_status": "waiting",
+                "reason": "overdue",
+                "expected_completion_at": expected_at.isoformat(),
+                "expected_completion_tw": expected_display,
+                "ensemble_count": ensemble_count,
+                "base_model_count": len(base_counts),
+            },
         )
 
     if stage_status != "success":
@@ -2060,7 +2372,6 @@ def check_ensemble_coverage(
         )
 
     # 4e. pipeline_execution == success: verify ensemble > 0 and equals every base model count.
-    assert ensemble_count is not None
     if ensemble_count <= 0:
         return CheckResult(
             index=9,
@@ -2130,10 +2441,10 @@ def check_ensemble_coverage(
 
 
 def compute_verdict(results: Sequence[CheckResult]) -> str:
-    """D4 verdict rule: any FAIL* -> FAIL; else any unavailable/skipped -> PARTIAL; else PASS."""
+    """D4 verdict rule: any FAIL* -> FAIL; else any unavailable/skipped/等待中 -> PARTIAL; else PASS."""
     if any(r.status == "FAIL" or r.status.startswith("FAIL(") for r in results):
         return "FAIL"
-    if any(r.status in ("unavailable", "skipped") for r in results):
+    if any(r.status in ("unavailable", "skipped", WAITING_STATUS) for r in results):
         return "PARTIAL"
     return "PASS"
 
@@ -2150,7 +2461,7 @@ def format_markdown_report(
     now = at_tw or datetime.now(TW_TZ)
     weekday = TW_WEEKDAYS[now.weekday()]
     verdict = compute_verdict(results)
-    partial_notes = [f"{r.index} {r.status}" for r in results if r.status in ("unavailable", "skipped")]
+    partial_notes = [f"{r.index} {r.status}" for r in results if r.status in ("unavailable", "skipped", WAITING_STATUS)]
     fail_notes = [f"{r.index} {r.status}" for r in results if r.status == "FAIL" or r.status.startswith("FAIL(")]
     suffix = ""
     if fail_notes:

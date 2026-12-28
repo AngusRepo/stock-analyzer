@@ -2900,6 +2900,50 @@ DEFAULT_TAXONOMY_PRUNE_MIN_RETAINED_RATIO = 0.95
 TAXONOMY_PRUNE_SKIP_ESCALATE_ENV = "FINLAB_TAXONOMY_PRUNE_SKIP_ESCALATE_AFTER"
 DEFAULT_TAXONOMY_PRUNE_SKIP_ESCALATE_AFTER = 3
 TAXONOMY_PRUNE_GUARD_DATASET = "finlab_taxonomy_tags.prune_guard:"
+# Bounded PG transaction chunk limits (Card #1010):
+# Never wrap an entire multi-thousand-row canonical batch in one PG transaction;
+# chunk into <= 250 statements per transaction (max_tx_duration <= 5s lock_timeout)
+# and serialize taxonomy prune-guard writes under shared hashtext advisory lock.
+FINLAB_TAXONOMY_OWNER_LOCK_KEY = "market:finlab_taxonomy_owner:repair"
+FINLAB_CANONICAL_TX_MAX_ROWS = 250
+FINLAB_CANONICAL_TX_MAX_DURATION_MS = 5_000
+
+
+def execute_taxonomy_guarded_statements(
+    statements: list[tuple[str, list[Any]]],
+    *,
+    executor: Any,
+    chunk_size: int = FINLAB_CANONICAL_TX_MAX_ROWS,
+) -> dict[str, Any]:
+    """Execute market statements in bounded <= 250-statement PG transactions.
+
+    Taxonomy prune-guard baseline/cleanup batches run under the shared
+    `market:finlab_taxonomy_owner:repair` (`hashtext`) advisory lock (aligned with
+    `sector_flow_service.py`, `sector_flow_pit_history.py`, and
+    `repair_finlab_taxonomy_owner.py`). In D1 mode `with_domain_transaction` is a
+    zero-overhead no-op, delegating verbatim to `executor(chunk)`.
+    """
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    if not statements:
+        return {"total": 0, "success_count": 0, "error_count": 0, "changes_total": 0}
+    bounded_chunk = max(1, min(int(chunk_size or FINLAB_CANONICAL_TX_MAX_ROWS), FINLAB_CANONICAL_TX_MAX_ROWS))
+    totals = {"total": 0, "success_count": 0, "error_count": 0, "changes_total": 0}
+    lock = advisory_lock("market", FINLAB_TAXONOMY_OWNER_LOCK_KEY, hash_fn="hashtext")
+    for offset in range(0, len(statements), bounded_chunk):
+        chunk = statements[offset : offset + bounded_chunk]
+        needs_taxonomy_lock = any(
+            "finlab_taxonomy_tags" in sql or "prune_pending" in sql or "prune_applied" in sql
+            for sql, _ in chunk
+        )
+        if needs_taxonomy_lock:
+            with with_domain_transaction("market", [lock]):
+                res = executor(chunk)
+        else:
+            res = executor(chunk)
+        for key in ("total", "success_count", "error_count", "changes_total"):
+            totals[key] += int((res or {}).get(key) or 0)
+    return totals
 
 
 def taxonomy_prune_min_retained_ratio() -> float:

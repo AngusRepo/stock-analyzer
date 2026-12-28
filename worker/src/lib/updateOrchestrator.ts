@@ -1,4 +1,5 @@
 import { closeHandedOffIndicatorRun } from './indicatorQueueDispatch'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { readOfficialRestrictionReadiness, type OfficialRefresh } from './tradingRestrictionReadiness'
 import { withIndicatorFinalizeLease } from './indicatorFinalizeLease'
@@ -1521,6 +1522,53 @@ function d1ChangeCount(result: unknown): number {
   return Number.isFinite(n) ? n : 0
 }
 
+// Bounded tx chunking for market.financials writes (Card #1010 + PR #985):
+// max 50 statements (~25-50 stocks) per PG transaction, <= 5s lock_timeout.
+// Acquires advisory locks `market:financials:<stock_id>` for EVERY distinct stock_id
+// in the chunk in strict ascending order at tx start (preventing 40P01 cross-connection deadlocks).
+export const UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_STATEMENTS = 50
+export const UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_DURATION_MS = 5_000
+
+export async function runLockedFinancialsBatches(
+  marketDb: D1Database,
+  entries: ReadonlyArray<{ stockId: number; statements: readonly D1PreparedStatement[] }>,
+): Promise<number> {
+  let changes = 0
+  const chunkStatements: D1PreparedStatement[] = []
+  const chunkStockIds = new Set<number>()
+
+  const flushChunk = async () => {
+    if (!chunkStatements.length) return
+    const batch = chunkStatements.splice(0, chunkStatements.length)
+    const sortedStockIds = [...chunkStockIds].sort((a, b) => a - b)
+    chunkStockIds.clear()
+    const locks = sortedStockIds.map((stockId) =>
+      advisoryLock('market', `market:financials:${stockId}`),
+    )
+    const results = await withDomainTransaction(marketDb, 'market', locks, () =>
+      marketDb.batch(batch),
+    )
+    changes += results.reduce((sum, result) => sum + d1ChangeCount(result), 0)
+  }
+
+  for (const entry of entries) {
+    if (!entry.statements.length) continue
+    if (
+      chunkStatements.length > 0 &&
+      chunkStatements.length + entry.statements.length > UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_STATEMENTS
+    ) {
+      await flushChunk()
+    }
+    chunkStockIds.add(entry.stockId)
+    chunkStatements.push(...entry.statements)
+    if (chunkStatements.length >= UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_STATEMENTS) {
+      await flushChunk()
+    }
+  }
+  await flushChunk()
+  return changes
+}
+
 async function runMarketStatements(db: D1Database, statements: D1PreparedStatement[]): Promise<number> {
   let changes = 0
   for (let offset = 0; offset < statements.length; offset += 50) {
@@ -1783,7 +1831,7 @@ export async function syncLegacyFinancialsFromFinLabCanonical(
 ): Promise<{ financialRows: number; valuationRows: number }> {
   const marketDb = databaseForDataDomain(env, 'market')
   const identities = await loadActiveCoreStockIdentities(env)
-  const valuationStatements: D1PreparedStatement[] = []
+  const valuationEntries: Array<{ stockId: number; statements: D1PreparedStatement[] }> = []
   const currentQuarter = quarterFromIsoDate(targetDate)
   // D1 enforces a hard 100 bound-parameter limit per statement: 90 symbols + 2 targetDate binds = 92 <= 100.
   for (const chunk of activeIdentityChunks(identities, LEGACY_MIRROR_SYMBOLS_PER_STATEMENT)) {
@@ -1796,7 +1844,9 @@ export async function syncLegacyFinancialsFromFinLabCanonical(
     for (const row of valuations ?? []) {
       const identity = identities.get(String(row.stock_id))
       if (!identity) continue
-      valuationStatements.push(marketDb.prepare(`
+      valuationEntries.push({
+        stockId: identity.id,
+        statements: [marketDb.prepare(`
         INSERT INTO financials (stock_id, period, period_type, pe, pb, dividend_yield)
         VALUES (
           ?, COALESCE((SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%'), ?),
@@ -1805,12 +1855,13 @@ export async function syncLegacyFinancialsFromFinLabCanonical(
         ON CONFLICT(stock_id, period) DO UPDATE SET
           pe=COALESCE(excluded.pe, financials.pe), pb=COALESCE(excluded.pb, financials.pb),
           dividend_yield=COALESCE(excluded.dividend_yield, financials.dividend_yield)
-      `).bind(identity.id, identity.id, currentQuarter, row.pe, row.pb, row.dividend_yield))
+      `).bind(identity.id, identity.id, currentQuarter, row.pe, row.pb, row.dividend_yield)],
+      })
     }
   }
   return {
     financialRows: 0,
-    valuationRows: await runMarketStatements(marketDb, valuationStatements),
+    valuationRows: await runLockedFinancialsBatches(marketDb, valuationEntries),
   }
 }
 
@@ -4086,26 +4137,29 @@ export async function fetchWave2Data(
 
       const marketDb = databaseForDataDomain(env, 'market')
       const identities = await loadCoreStockIdentitiesBySymbols(env, valRows.map((row) => row.symbol))
-      const stmts = valRows
+      const entries = valRows
         .filter((v) => v.pe !== null || v.pb !== null || v.dividend_yield !== null)
         .flatMap((v) => {
           const identity = identities.get(v.symbol)
           if (!identity) return []
-          return [
-            marketDb.prepare(`
+          return [{
+            stockId: identity.id,
+            statements: [
+              marketDb.prepare(`
               UPDATE financials SET pe=?, pb=?, dividend_yield=?
                WHERE stock_id=?
                  AND period=(SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%')
             `).bind(v.pe, v.pb, v.dividend_yield, identity.id, identity.id),
-            marketDb.prepare(`
+              marketDb.prepare(`
               INSERT INTO financials (stock_id, period, period_type, pe, pb, dividend_yield)
               SELECT ?, ?, 'quarterly', ?, ?, ?
                WHERE NOT EXISTS (SELECT 1 FROM financials WHERE stock_id=? AND period LIKE '%Q%')
             `).bind(identity.id, currentQ, v.pe, v.pb, v.dividend_yield, identity.id),
-          ]
+            ],
+          }]
         })
 
-      await runMarketStatements(marketDb, stmts)
+      await runLockedFinancialsBatches(marketDb, entries)
 
       console.log(
         `[Wave2] PER/PBR: ${valRows.length} stocks (TWSE ${twseVal.status === 'fulfilled' ? twseVal.value.length : 0} + TPEX ${tpexVal.status === 'fulfilled' ? tpexVal.value.length : 0})`,
@@ -4174,13 +4228,15 @@ export async function fetchWave2Data(
     if (finRows.length) {
       const marketDb = databaseForDataDomain(env, 'market')
       const identities = await loadCoreStockIdentitiesBySymbols(env, finRows.map((row) => row.symbol))
-      const stmts = finRows
+      const entries = finRows
         .filter((row) => row.eps !== null)
         .flatMap((row) => {
           const identity = identities.get(row.symbol)
           if (!identity) return []
           const period = `${row.year}Q${row.quarter}`
-          return [marketDb.prepare(`
+          return [{
+            stockId: identity.id,
+            statements: [marketDb.prepare(`
             INSERT INTO financials (
               stock_id, period, period_type, eps, revenue, roe,
               operating_income, net_income, total_assets, total_liabilities
@@ -4194,12 +4250,13 @@ export async function fetchWave2Data(
               total_assets=COALESCE(excluded.total_assets, financials.total_assets),
               total_liabilities=COALESCE(excluded.total_liabilities, financials.total_liabilities)
           `).bind(
-            identity.id, period, row.eps, row.revenue, row.roe,
-            row.operating_income, row.net_income, row.total_assets, row.total_liabilities,
-          )]
+              identity.id, period, row.eps, row.revenue, row.roe,
+              row.operating_income, row.net_income, row.total_assets, row.total_liabilities,
+            )],
+          }]
         })
 
-      await runMarketStatements(marketDb, stmts)
+      await runLockedFinancialsBatches(marketDb, entries)
 
       console.log(
         `[Wave2] Financials: ${finRows.length} entries (TWSE ${twseFin.status === 'fulfilled' ? twseFin.value.length : 0} + TPEX ${tpexFin.status === 'fulfilled' ? tpexFin.value.length : 0})`,
@@ -6290,3 +6347,464 @@ export async function processUpdateBatch(
 
   await markShardComplete(msg, env, deps)
 }
+
+// ============================================================================
+// Card #955 Item B (955-wait) — Additive PG-Native SQL Constants & Builders
+// (0 deleted lines; D1 execution path untouched byte-for-byte)
+//
+// Shared write-lock contract (SPEC 12/25 & 12/26):
+//   - market.financials (sole repo writer): all 4 writes acquire
+//     UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL + UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL($stock_id)
+//     (and standalone UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL before MAX(period)/NOT EXISTS writes).
+//   - runMarketStatements() puts 50 statements (several stocks) in one transaction, in source order. Take every
+//     stock's lock first with UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL($1 = JSON array of stock ids);
+//     locking per statement deadlocks when two runs list the stocks in a different order (40P01).
+//   - The lock parameter is the stock id. It is NOT $1 of the UPDATE (there it is the 4th bind).
+// ============================================================================
+
+export const UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
+
+export const UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL = `
+SELECT pg_advisory_xact_lock(hashtextextended('market:financials:' || ids.stock_id::text, 0))
+  FROM (SELECT DISTINCT value::bigint AS stock_id
+          FROM jsonb_array_elements_text($1::jsonb)
+         ORDER BY 1 ASC) AS ids
+`.trim()
+
+export const UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL = `
+SELECT id, period
+  FROM market.financials
+ WHERE stock_id = $1
+   AND period LIKE '%Q%'
+ ORDER BY period ASC, id ASC
+ FOR UPDATE
+`.trim()
+
+const FINLAB_CANONICAL_LATEST_DATE_PG_SQL_BY_TABLE: Readonly<Record<string, string>> = {
+  canonical_market_daily: 'SELECT MAX(date) AS latest_date FROM market.canonical_market_daily',
+  canonical_chip_daily: 'SELECT MAX(date) AS latest_date FROM market.canonical_chip_daily',
+  canonical_institutional_amount_daily: 'SELECT MAX(date) AS latest_date FROM market.canonical_institutional_amount_daily',
+}
+
+const FINLAB_CANONICAL_COUNT_PG_SQL_BY_TABLE: Readonly<Record<string, string>> = {
+  canonical_market_daily: 'SELECT COUNT(*) AS count FROM market.canonical_market_daily WHERE date = $1',
+  canonical_chip_daily: 'SELECT COUNT(*) AS count FROM market.canonical_chip_daily WHERE date = $1',
+  canonical_institutional_amount_daily: 'SELECT COUNT(*) AS count FROM market.canonical_institutional_amount_daily WHERE date = $1',
+}
+
+export function buildFinLabCanonicalTableLatestDatePgSql(table: string): string {
+  const sql = FINLAB_CANONICAL_LATEST_DATE_PG_SQL_BY_TABLE[table]
+  if (!sql) {
+    throw new Error(`invalid_finlab_canonical_stats_table:${table}`)
+  }
+  return sql
+}
+
+export function buildFinLabCanonicalTableCountPgSql(table: string): string {
+  const sql = FINLAB_CANONICAL_COUNT_PG_SQL_BY_TABLE[table]
+  if (!sql) {
+    throw new Error(`invalid_finlab_canonical_stats_table:${table}`)
+  }
+  return sql
+}
+
+export const REGIME_CONTEXT_DAILY_COUNTS_PG_SQL =
+  'SELECT dataset, COUNT(*) AS count FROM market.canonical_regime_context_daily WHERE date = $1 GROUP BY dataset'
+
+export const REGIME_CONTEXT_RECEIPT_ROW_COUNT_PG_SQL = `
+SELECT row_count
+  FROM ops.finlab_materialization_receipts_v1
+ WHERE run_id >= $1 AND run_id < $2
+   AND dataset = 'canonical_regime_context_daily'
+   AND data_date = $3
+   AND status = 'write_acknowledged'
+ ORDER BY persisted_at DESC, generated_at DESC, run_id DESC, receipt_id ASC
+ LIMIT 1
+`.trim()
+
+export const SOURCE_KEY_CANONICAL_PARITY_READINESS_PG_SQL = `
+SELECT status, target_rows, latest_date
+  FROM ops.source_key_report
+ WHERE target_date = $1 AND lane = $2 AND field = $3
+ ORDER BY updated_at DESC, api_key ASC
+ LIMIT 1
+`.trim()
+
+export const TRADING_RESTRICTIONS_QUALITY_METRICS_READINESS_PG_SQL = `
+SELECT freshness_status, missing_rate, latest_materialization, metrics_json
+  FROM market.source_quality_metrics
+ WHERE source = 'finlab'
+   AND dataset = 'trading_restrictions'
+   AND as_of_date = $1
+ ORDER BY latest_materialization DESC, id ASC
+ LIMIT 1
+`.trim()
+
+export const TRADING_RESTRICTIONS_CANONICAL_READINESS_PG_SQL = `
+SELECT COUNT(*) AS count,
+       MAX(source_date) AS latest_source_date,
+       MAX(updated_at) AS latest_materialization
+  FROM market.canonical_trading_restrictions
+ WHERE source = 'finlab.trading_attention'
+   AND source_date <= $1
+   AND (end_date IS NULL OR end_date >= $2)
+`.trim()
+
+export const EVENING_CHAIN_TWII_INDEX_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS count FROM market.canonical_market_index_daily WHERE date = $1 AND symbol IN ('TWII', 'TAIEX')"
+
+export const EVENING_CHAIN_TWOII_INDEX_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS count FROM market.canonical_market_index_daily WHERE date = $1 AND symbol IN ('TWOII', 'OTC', 'TPEX')"
+
+export const EVENING_CHAIN_FUTURES_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS count FROM market.canonical_futures_daily WHERE date = $1 AND symbol IN ('TXF', 'TX') AND session = 'day'"
+
+export const EVENING_CHAIN_MARKET_SUMMARY_COUNT_PG_SQL =
+  "SELECT COUNT(DISTINCT market_segment) AS count FROM market.canonical_market_summary_daily WHERE date = $1 AND market_segment IN ('LISTED', 'OTC')"
+
+export const EVENING_CHAIN_FUNDAMENTAL_PE_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS count FROM market.canonical_fundamental_features WHERE available_date = $1 AND as_of_date <= $2 AND source = 'finlab.daily_valuation' AND pe IS NOT NULL"
+
+export const EVENING_CHAIN_FUNDAMENTAL_PB_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS count FROM market.canonical_fundamental_features WHERE available_date = $1 AND as_of_date <= $2 AND source = 'finlab.daily_valuation' AND pb IS NOT NULL"
+
+export const FETCHED_FINLAB_SOURCE_LANES_PG_SQL = `
+SELECT dataset_lane, MAX(finlab_rows) AS finlab_rows
+  FROM ops.source_diff_report
+ WHERE source = 'finlab'
+   AND run_id LIKE $1
+ GROUP BY dataset_lane
+`.trim()
+
+export function buildFinLabSourceKeyReportForTargetPgSql(laneCount: number): string {
+  const placeholders = Array.from({ length: laneCount }, (_, idx) => `$${idx + 2}`).join(',')
+  return `
+      SELECT lane, field, api_key, required, status, rows, target_rows, latest_date
+        FROM ops.source_key_report
+       WHERE target_date = $1
+         AND lane IN (${placeholders})
+    `
+}
+
+export const SYNC_LEGACY_MARKET_CANONICAL_PRICES_PG_SQL = `
+SELECT stock_id, date, open, high, low, close, adj_close, volume, avg_price
+  FROM market.canonical_market_daily
+ WHERE date = $1
+   AND source IN ('finlab.price', 'finlab.rotc_price')
+   AND close IS NOT NULL
+ ORDER BY stock_id ASC, source ASC
+`.trim()
+
+export const SYNC_LEGACY_MARKET_CANONICAL_CHIPS_PG_SQL = `
+SELECT stock_id, date,
+       MAX(foreign_buy) AS foreign_buy, MAX(foreign_sell) AS foreign_sell,
+       MAX(foreign_net) AS foreign_net, MAX(trust_buy) AS trust_buy,
+       MAX(trust_sell) AS trust_sell, MAX(trust_net) AS trust_net,
+       MAX(dealer_buy) AS dealer_buy, MAX(dealer_sell) AS dealer_sell,
+       MAX(dealer_net) AS dealer_net, MAX(margin_balance) AS margin_balance,
+       MAX(short_balance) AS short_balance
+  FROM market.canonical_chip_daily
+ WHERE date = $1 AND source LIKE 'finlab.%'
+ GROUP BY stock_id, date
+`.trim()
+
+export const SYNC_LEGACY_STOCK_PRICES_UPSERT_PG_SQL = `
+INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT(stock_id, date) DO UPDATE SET
+  open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low, close=EXCLUDED.close,
+  adj_close=COALESCE(EXCLUDED.adj_close, market.stock_prices.adj_close), volume=EXCLUDED.volume,
+  avg_price=COALESCE(market.stock_prices.avg_price, EXCLUDED.avg_price)
+`.trim()
+
+export const SYNC_LEGACY_CHIP_DATA_UPSERT_PG_SQL = `
+INSERT INTO market.chip_data (
+  symbol, date, foreign_buy, foreign_sell, foreign_net, trust_buy, trust_sell,
+  trust_net, dealer_buy, dealer_sell, dealer_net, margin_balance, short_balance
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+ON CONFLICT(symbol, date) DO UPDATE SET
+  foreign_buy=COALESCE(EXCLUDED.foreign_buy, market.chip_data.foreign_buy),
+  foreign_sell=COALESCE(EXCLUDED.foreign_sell, market.chip_data.foreign_sell),
+  foreign_net=COALESCE(EXCLUDED.foreign_net, market.chip_data.foreign_net),
+  trust_buy=COALESCE(EXCLUDED.trust_buy, market.chip_data.trust_buy),
+  trust_sell=COALESCE(EXCLUDED.trust_sell, market.chip_data.trust_sell),
+  trust_net=COALESCE(EXCLUDED.trust_net, market.chip_data.trust_net),
+  dealer_buy=COALESCE(EXCLUDED.dealer_buy, market.chip_data.dealer_buy),
+  dealer_sell=COALESCE(EXCLUDED.dealer_sell, market.chip_data.dealer_sell),
+  dealer_net=COALESCE(EXCLUDED.dealer_net, market.chip_data.dealer_net),
+  margin_balance=COALESCE(EXCLUDED.margin_balance, market.chip_data.margin_balance),
+  short_balance=COALESCE(EXCLUDED.short_balance, market.chip_data.short_balance)
+`.trim()
+
+export const SYNC_LEGACY_MARGIN_DATA_UPSERT_PG_SQL = `
+INSERT INTO market.margin_data (
+  stock_id, date, margin_buy, margin_sell, margin_balance,
+  short_buy, short_sell, short_balance, margin_usage_pct, short_ratio
+) VALUES ($1, $2, NULL, NULL, $3, NULL, NULL, $4, NULL, $5)
+ON CONFLICT(stock_id, date) DO UPDATE SET
+  margin_balance=COALESCE(EXCLUDED.margin_balance, market.margin_data.margin_balance),
+  short_balance=COALESCE(EXCLUDED.short_balance, market.margin_data.short_balance),
+  short_ratio=COALESCE(EXCLUDED.short_ratio, market.margin_data.short_ratio)
+`.trim()
+
+export const SYNC_MARKET_BREADTH_CURRENT_VS_PREV_PG_SQL = `
+WITH current_prices AS (
+  SELECT stock_id, date, close, source
+    FROM market.canonical_market_daily
+   WHERE date = $1 AND source IN ('finlab.price', 'finlab.rotc_price')
+     AND close IS NOT NULL AND close > 0
+), prev_dates AS (
+  SELECT cur.stock_id, cur.close, cur.source, (
+    SELECT prev.date FROM market.canonical_market_daily prev
+     WHERE prev.stock_id = cur.stock_id AND prev.date < cur.date
+       AND prev.source IN ('finlab.price', 'finlab.rotc_price')
+       AND prev.close IS NOT NULL AND prev.close > 0
+     ORDER BY prev.date DESC, prev.stock_id ASC, prev.source ASC LIMIT 1
+  ) AS prev_date
+    FROM current_prices cur
+)
+SELECT pd.stock_id, pd.close, pd.source, prev.close AS prev_close
+  FROM prev_dates pd
+  JOIN market.canonical_market_daily prev
+    ON prev.stock_id = pd.stock_id AND prev.date = pd.prev_date
+   AND prev.source IN ('finlab.price', 'finlab.rotc_price')
+`.trim()
+
+export const SYNC_MARKET_BREADTH_UPSERT_PG_SQL = `
+INSERT INTO market.market_breadth (
+  date, advance_count, decline_count, unchanged_count, advance_ratio, sample_size, limit_down_count
+) VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT(date) DO UPDATE SET
+  advance_count=EXCLUDED.advance_count, decline_count=EXCLUDED.decline_count,
+  unchanged_count=EXCLUDED.unchanged_count, advance_ratio=EXCLUDED.advance_ratio,
+  sample_size=EXCLUDED.sample_size, limit_down_count=EXCLUDED.limit_down_count
+`.trim()
+
+export const ENSURE_DAILY_MARKET_BREADTH_READ_PG_SQL =
+  'SELECT advance_count, decline_count, unchanged_count, sample_size FROM market.market_breadth WHERE date = $1'
+
+export function buildSyncLegacyRevenueReadPgSql(symbolCount: number): string {
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 1}`).join(',')
+  const pLo = `$${symbolCount + 1}`
+  const pHi = `$${symbolCount + 2}`
+  return `
+      SELECT stock_id, revenue_month, revenue, yoy, mom
+        FROM market.canonical_revenue_monthly
+       WHERE stock_id IN (${placeholders}) AND source LIKE 'finlab.%'
+         AND revenue_month >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(sv_compat.sqlite_datetime(${pLo}, 'start of month'), '-18 months'))
+         AND revenue_month <= sv_compat.sqlite_date(${pHi}) AND revenue IS NOT NULL
+       ORDER BY stock_id ASC, revenue_month ASC, source ASC
+    `
+}
+
+export const SYNC_LEGACY_MONTHLY_REVENUE_UPSERT_PG_SQL = `
+INSERT INTO market.monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT(stock_id, date) DO UPDATE SET
+  revenue=EXCLUDED.revenue, revenue_yoy=EXCLUDED.revenue_yoy, revenue_mom=EXCLUDED.revenue_mom
+`.trim()
+
+export function buildFinLabLegacyValuationMirrorPgSql(symbolCount: number): string {
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 1}`).join(',')
+  const pAvail = `$${symbolCount + 1}`
+  const pAsof = `$${symbolCount + 2}`
+  return `
+    SELECT stock_id, pe, pb, dividend_yield
+      FROM market.canonical_fundamental_features
+     WHERE stock_id IN (${placeholders}) AND source = 'finlab.daily_valuation'
+       AND available_date = ${pAvail} AND as_of_date <= ${pAsof}
+       AND (pe IS NOT NULL OR pb IS NOT NULL OR dividend_yield IS NOT NULL)
+  `
+}
+
+export const SYNC_LEGACY_FINANCIALS_VALUATION_UPSERT_PG_SQL = `
+INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield)
+VALUES (
+  $1, COALESCE((SELECT MAX(period) FROM market.financials WHERE stock_id = $2 AND period LIKE '%Q%'), $3),
+  'quarterly', $4, $5, $6
+)
+ON CONFLICT(stock_id, period) DO UPDATE SET
+  pe=COALESCE(EXCLUDED.pe, market.financials.pe), pb=COALESCE(EXCLUDED.pb, market.financials.pb),
+  dividend_yield=COALESCE(EXCLUDED.dividend_yield, market.financials.dividend_yield)
+`.trim()
+
+export const WATCHLIST_PRICE_DEPTH_PROBE_PG_SQL =
+  'SELECT stock_id FROM market.stock_prices WHERE stock_id = $1 ORDER BY date ASC, id ASC LIMIT 1 OFFSET 19'
+
+export const ACQUIRE_FINALIZE_LOCK_PG_SQL = `
+INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT(lock_key) DO UPDATE SET
+  owner=EXCLUDED.owner,
+  run_date=EXCLUDED.run_date,
+  run_id=EXCLUDED.run_id,
+  created_at=EXCLUDED.created_at,
+  expires_at=EXCLUDED.expires_at
+WHERE ops.scheduler_locks.expires_at IS NULL
+   OR ops.scheduler_locks.expires_at <= EXCLUDED.created_at
+`.trim()
+
+export const RENEW_FINALIZE_LOCK_PG_SQL = `
+UPDATE ops.scheduler_locks
+   SET expires_at = $1
+ WHERE lock_key = $2
+   AND owner = $3
+   AND run_date = $4
+   AND run_id = $5
+   AND expires_at > $6
+`.trim()
+
+export const TAKE_OVER_FINALIZE_LOCK_PG_SQL = `
+UPDATE ops.scheduler_locks
+   SET owner = $1, expires_at = $2
+ WHERE lock_key = $3
+   AND owner = $4
+   AND run_date = $5
+   AND run_id = $6
+   AND expires_at > $7
+`.trim()
+
+export const LOAD_FINALIZE_LOCK_PG_SQL = `
+SELECT owner, expires_at
+  FROM ops.scheduler_locks
+ WHERE lock_key = $1
+ ORDER BY lock_key ASC
+ LIMIT 1
+`.trim()
+
+export const HAS_SUCCESSFUL_SCREENER_RUN_PG_SQL = `
+SELECT run_id
+  FROM ops.screener_funnel_runs
+ WHERE date = $1
+   AND status = 'success'
+ ORDER BY created_at DESC, run_id ASC
+ LIMIT 1
+`.trim()
+
+export const HAS_PIPELINE_EVIDENCE_PREDICTIONS_PG_SQL = `
+SELECT id
+  FROM learning.predictions
+ WHERE prediction_date = $1
+ ORDER BY id ASC
+ LIMIT 1
+`.trim()
+
+export const HAS_PIPELINE_EVIDENCE_RECOMMENDATIONS_PG_SQL = `
+SELECT id
+  FROM core.daily_recommendations
+ WHERE date = $1
+   AND (
+     signal IS NOT NULL
+     OR COALESCE(ml_score, 0) <> 0
+     OR alpha_allocation IS NOT NULL
+   )
+ ORDER BY id ASC
+ LIMIT 1
+`.trim()
+
+export const OFFICIAL_MARKET_BREADTH_UPSERT_PG_SQL = `
+INSERT INTO market.market_breadth (date, advance_count, decline_count, unchanged_count, advance_ratio)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT(date) DO UPDATE SET
+  advance_count=EXCLUDED.advance_count,
+  decline_count=EXCLUDED.decline_count,
+  unchanged_count=EXCLUDED.unchanged_count,
+  advance_ratio=EXCLUDED.advance_ratio
+`.trim()
+
+export const OFFICIAL_FINANCIALS_VALUATION_UPDATE_PG_SQL = `
+UPDATE market.financials SET pe = $1, pb = $2, dividend_yield = $3
+ WHERE stock_id = $4
+   AND period = (SELECT MAX(period) FROM market.financials WHERE stock_id = $5 AND period LIKE '%Q%')
+`.trim()
+
+export const OFFICIAL_FINANCIALS_VALUATION_INSERT_IF_MISSING_PG_SQL = `
+INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield)
+SELECT $1, $2, 'quarterly', $3, $4, $5
+ WHERE NOT EXISTS (SELECT 1 FROM market.financials WHERE stock_id = $6 AND period LIKE '%Q%')
+`.trim()
+
+export const OFFICIAL_MONTHLY_REVENUE_UPSERT_PG_SQL = `
+INSERT INTO market.monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT(stock_id, date) DO UPDATE SET
+  revenue=EXCLUDED.revenue, revenue_yoy=EXCLUDED.revenue_yoy, revenue_mom=EXCLUDED.revenue_mom
+`.trim()
+
+export const OFFICIAL_FINANCIALS_QUARTERLY_UPSERT_PG_SQL = `
+INSERT INTO market.financials (
+  stock_id, period, period_type, eps, revenue, roe,
+  operating_income, net_income, total_assets, total_liabilities
+) VALUES ($1, $2, 'quarterly', $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT(stock_id, period) DO UPDATE SET
+  eps=COALESCE(EXCLUDED.eps, market.financials.eps),
+  revenue=COALESCE(EXCLUDED.revenue, market.financials.revenue),
+  roe=COALESCE(EXCLUDED.roe, market.financials.roe),
+  operating_income=COALESCE(EXCLUDED.operating_income, market.financials.operating_income),
+  net_income=COALESCE(EXCLUDED.net_income, market.financials.net_income),
+  total_assets=COALESCE(EXCLUDED.total_assets, market.financials.total_assets),
+  total_liabilities=COALESCE(EXCLUDED.total_liabilities, market.financials.total_liabilities)
+`.trim()
+
+export const EXECUTION_TICKET_READ_PG_SQL = `
+SELECT ticket_id, status, metadata_json, accepted_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1 AND run_id = $2 AND business_date = $3 AND task = $4
+ ORDER BY ticket_id ASC
+ LIMIT 1
+`.trim()
+
+export const EXECUTION_TICKET_UPDATE_AUTH_REMINDER_PG_SQL = `
+UPDATE ops.scheduler_execution_tickets_v1
+   SET metadata_json = jsonb_set(
+         COALESCE(NULLIF(metadata_json, ''), '{}')::jsonb,
+         '{last_auth_reminder_at}',
+         to_jsonb($1::text),
+         true
+       )::text
+ WHERE ticket_id = $2 AND run_id = $3
+`.trim()
+
+export const SCREENER_STAGE_STATUS_READ_PG_SQL = `
+SELECT status, cursor_key
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'screener_v2'
+`.trim()
+
+export const STRATEGY_LABEL_MATRIX_RUN_READ_PG_SQL = `
+SELECT reference_candidate_count, strategy_count, expected_cell_count
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE signal_date = $1 AND producer_run_id = $2 AND status = 'ready'
+`.trim()
+
+export const STRATEGY_DECISION_PREFILL_COUNT_PG_SQL = `
+SELECT COUNT(*) AS row_count
+  FROM learning.strategy_decision_log d
+ WHERE d.date = $1 AND EXISTS (
+   SELECT 1 FROM learning.selection_reference_snapshots_v1 r
+    WHERE r.signal_date = d.date AND r.symbol = d.symbol
+      AND r.producer_run_id = $2 AND r.hard_gate_passed = 1
+ )
+`.trim()
+
+export const POST_SCREENER_GUARD_CURSOR_UPDATE_PG_SQL = `
+UPDATE ops.pipeline_stage_runs
+   SET cursor_key = $1,
+       updated_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id = $4
+   AND lease_owner = $5
+   AND lease_expires_at >= to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+`.trim()
+
+export const UPDATE_ORCHESTRATOR_SHARD_STOCKS_PG_SQL = `SELECT id, symbol, market, name, in_current_watchlist
+       FROM core.stocks
+      WHERE ${UPDATE_UNIVERSE_WHERE}
+        AND id > $1
+        AND (id % $2) = $3
+      ORDER BY id ASC
+      LIMIT $4`

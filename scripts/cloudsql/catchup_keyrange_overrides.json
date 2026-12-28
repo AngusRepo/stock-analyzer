@@ -26,7 +26,7 @@
         "worker/src/lib/selectionReferenceEvidence.ts:1323 (INSERT INTO strategy_label_matrix_v4 ...)",
         "worker/src/lib/selectionReferenceEvidence.ts:1810 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
         "worker/src/lib/selectionReferenceEvidence.ts:1817 (INSERT INTO strategy_label_matrix_v4 ...)",
-        "worker/src/lib/strategyLearning.ts:5286 (UPDATE WHERE signal_date=? AND producer_run_id=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyLearning.ts:5299 (UPDATE WHERE signal_date=? AND producer_run_id=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/dataDomainShadowBackfill.ts:109,121,198,423 (retired migration-era shadow backfill dynamic INSERT/DELETE on strategy_label_matrix_v4)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:109-114 (retention DELETE by signal_date; currently code-blocked)"
       ],
@@ -43,7 +43,7 @@
       ],
       "where_evidence": [
         "worker/src/lib/strategyLearning.ts:1941,3012 (INSERT daily decisions)",
-        "worker/src/lib/strategyLearning.ts:5438 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyLearning.ts:5452 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/strategyNeutralRelabel.ts:2319,2847 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/legacyStrategyEvidenceMigration.ts:222 (UPDATE WHERE decision_id=? ...)",
         "worker/src/lib/auditJsonArchive.ts:148-172,243-276,784 (UPDATE JSON blob scrub WHERE decision_id IN ... AND date < ?)",
@@ -64,10 +64,10 @@
       "where_evidence": [
         "ml-controller/services/recommendation_service.py:174 (DELETE WHERE prediction_date=?)",
         "ml-controller/services/recommendation_service.py:194 (DELETE WHERE prediction_date=? AND stock_id IN ...)",
-        "ml-controller/services/recommendation_service.py:5055,5060,5804 (DELETE/INSERT daily predictions)",
+        "ml-controller/services/recommendation_service.py:5068,5073,5839 (DELETE/INSERT daily predictions)",
         "ml-controller/services/learning_write_outbox.py:71,773,780 (outbox idempotent replay DELETE/INSERT predictions by prediction_date)",
         "ml-controller/services/_predictions_schema.py:52,61 -> ml-controller/services/verify_service.py:581,591 (batch UPDATE via UPDATE_VERIFY_SQL and clear_verification_labels UPDATE predictions by id; VERIFICATION_HORIZON_SESSIONS=5, stale_grace_days=10)",
-        "worker/src/routes/other.ts:2662 (manual prediction INSERT)",
+        "worker/src/routes/other.ts:2636 (manual prediction INSERT)",
         "ml-controller/scripts/backfill_predictions_run_contract.py:30 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
         "ml-controller/scripts/decompact_predictions_run_contract.py:33 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:175 (retention DELETE by prediction_date)"
@@ -136,7 +136,7 @@
       ],
       "where_evidence": [
         "worker/src/lib/selectionReferenceEvidence.ts:671,1288,1292,1853 (DELETE/INSERT/UPDATE WHERE signal_date=? AND producer_run_id=?)",
-        "worker/src/lib/strategyLearning.ts:5312 (UPDATE WHERE signal_date=? AND producer_run_id=?)",
+        "worker/src/lib/strategyLearning.ts:5325 (UPDATE WHERE signal_date=? AND producer_run_id=?)",
         "worker/src/lib/strategyLearningCutoverContinuity.ts:282 (UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
         "worker/src/lib/selectionReferenceRepair.ts:220,393 (repair INSERT OR IGNORE / UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:180 (archive source by signal_date)"

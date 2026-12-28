@@ -19,7 +19,11 @@ def _code_takes_lock(flow: dict) -> bool:
     source = (ROOT / flow["file"]).read_text(encoding="utf-8")
     if flow["lock_kind"] == "row":
         return any(name in source for name in ("paperAccountHeadLock(", "paperSecondBreakoutLock(", "FOR UPDATE", "FOR SHARE"))
-    key = re.search(r"'([^']+)'", flow["lock_expression"]).group(1)
+    match = re.search(r"'([^']+)'", flow["lock_expression"])
+    if not match:
+        key_literal = str(flow.get("lock_key_literal") or "").strip()
+        return bool(key_literal) and key_literal in source and "hashtext" in source
+    key = match.group(1)
     if key in source:
         return True
     if "learningChampionPromotionLocks(" not in source:

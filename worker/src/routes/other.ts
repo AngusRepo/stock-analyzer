@@ -218,6 +218,7 @@ async function buildMarketRiskFallback(env: Bindings, reason: string) {
 
 import type { Bindings, Variables } from '../types'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from '../lib/pgDomainTransaction'
 import { optionalLegacyDatabase } from '../lib/legacyDatabase'
 import { PIT_FACTOR_MAX_SYMBOLS, loadPitFactorFlowMap } from '../lib/pitFactorFlowMap'
 import { authMiddleware, adminMiddleware, requireAdminOrServiceToken } from '../lib/auth'
@@ -2452,14 +2453,23 @@ alerts.post('/', async (c) => {
   const userId = c.get('userId')
   const { stockId, ruleType, threshold } = await c.req.json()
 
-  const count = await databaseForDataDomain(c.env, 'core').prepare(
-    'SELECT COUNT(*) as cnt FROM alert_rules WHERE user_id=? AND is_active=1'
-  ).bind(userId).first<{ cnt: number }>()
-  if ((count?.cnt ?? 0) >= 20) return c.json({ error: '最多設定 20 個警報' }, 400)
+  const outcome = await withDomainTransaction(
+    c.env,
+    'core',
+    [advisoryLock('core', `core:alert_rules:user:${userId}`)],
+    async () => {
+      const count = await databaseForDataDomain(c.env, 'core').prepare(
+        'SELECT COUNT(*) as cnt FROM alert_rules WHERE user_id=? AND is_active=1'
+      ).bind(userId).first<{ cnt: number }>()
+      if ((count?.cnt ?? 0) >= 20) return { limitExceeded: true as const }
 
-  await databaseForDataDomain(c.env, 'core').prepare(
-    'INSERT INTO alert_rules (user_id, stock_id, rule_type, threshold) VALUES (?,?,?,?)'
-  ).bind(userId, stockId, ruleType, threshold ?? null).run()
+      await databaseForDataDomain(c.env, 'core').prepare(
+        'INSERT INTO alert_rules (user_id, stock_id, rule_type, threshold) VALUES (?,?,?,?)'
+      ).bind(userId, stockId, ruleType, threshold ?? null).run()
+      return { limitExceeded: false as const }
+    },
+  )
+  if (outcome.limitExceeded) return c.json({ error: '最多設定 20 個警報' }, 400)
   return c.json({ success: true }, 201)
 })
 

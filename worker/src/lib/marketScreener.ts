@@ -13,6 +13,7 @@ import type { Bindings } from '../types'
 import { macdHistogramLast } from './technicalSignalMath'
 import { CANONICAL_SELECTION_ADJUSTMENT_SOURCE } from './canonicalSelectionLabels'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, isPgRetryableLockError, withDomainTransaction } from './pgDomainTransaction'
 import { syncFinLabIndustryProjection } from './finlabTaxonomy'
 import {
   buildPitResidualCounterfactuals,
@@ -1371,38 +1372,46 @@ async function writeScreenerFunnel(
   }
 }
 
+// Bounded tx chunking for daily_recommendations seed prune: max 200 symbols per tx, <= 5s lock_timeout.
+export const SCREENER_PRUNE_TX_MAX_ROWS = 200
+
 export async function pruneScreenerSeedRows(
   db: D1Database,
   date: string,
   symbols: string[],
 ): Promise<number> {
   const keep = new Set(symbols.map(symbol => String(symbol || '').trim()).filter(Boolean))
+  const lock = advisoryLock('core', `core:daily_recommendations:date:${date}`)
   if (!keep.size) {
-    const result = await db.prepare('DELETE FROM daily_recommendations WHERE date = ?').bind(date).run()
-    assertScreenerSeedWriteResults([result], 1)
-    return Number(result.meta?.changes ?? result.meta?.rows_written ?? 0)
+    return withDomainTransaction(db, 'core', [lock], async () => {
+      const result = await db.prepare('DELETE FROM daily_recommendations WHERE date = ?').bind(date).run()
+      assertScreenerSeedWriteResults([result], 1)
+      return Number(result.meta?.changes ?? result.meta?.rows_written ?? 0)
+    })
   }
 
-  const response = await db.prepare(
-    'SELECT symbol FROM daily_recommendations WHERE date = ?',
-  ).bind(date).all<{ symbol: string }>()
-  if (!response.success || !Array.isArray(response.results)) throw new Error('screener_seed_prune_read_failed')
-  const stale = response.results
-    .map(row => String(row.symbol || '').trim())
-    .filter(symbol => symbol && !keep.has(symbol))
-  let deleted = 0
-  for (const chunk of chunkArray(stale, D1_IN_CHUNK_SIZE)) {
-    const batch = chunk.map(symbol => db.prepare(
-      'DELETE FROM daily_recommendations WHERE date = ? AND symbol = ?',
-    ).bind(date, symbol))
-    const batchResults = await db.batch(batch)
-    assertScreenerSeedWriteResults(batchResults, batch.length)
-    deleted += batchResults.reduce(
-      (sum, result) => sum + Number(result.meta?.changes ?? result.meta?.rows_written ?? 0),
-      0,
-    )
-  }
-  return deleted
+  return withDomainTransaction(db, 'core', [lock], async () => {
+    const response = await db.prepare(
+      'SELECT symbol FROM daily_recommendations WHERE date = ?',
+    ).bind(date).all<{ symbol: string }>()
+    if (!response.success || !Array.isArray(response.results)) throw new Error('screener_seed_prune_read_failed')
+    const stale = response.results
+      .map(row => String(row.symbol || '').trim())
+      .filter(symbol => symbol && !keep.has(symbol))
+    let deleted = 0
+    for (const chunk of chunkArray(stale, D1_IN_CHUNK_SIZE)) {
+      const batch = chunk.map(symbol => db.prepare(
+        'DELETE FROM daily_recommendations WHERE date = ? AND symbol = ?',
+      ).bind(date, symbol))
+      const batchResults = await db.batch(batch)
+      assertScreenerSeedWriteResults(batchResults, batch.length)
+      deleted += batchResults.reduce(
+        (sum, result) => sum + Number(result.meta?.changes ?? result.meta?.rows_written ?? 0),
+        0,
+      )
+    }
+    return deleted
+  })
 }
 
 /** Clamp value to [min, max] */
@@ -3201,36 +3210,41 @@ function scoreCreditLendingPressure(
 export async function updateScreenerWatchlist(db: D1Database, candidates: ScreenerCandidate[], tpexSymbolSet: Set<string>,
   hasOwnerIndustry: (symbol: string) => boolean): Promise<void> {
   const candidateSymbols = candidates.map(c => c.symbol)
+  // Bounded atomic watchlist rotation (~<= 100 symbols total, batched in 40/50 chunks, <= 5s lock_timeout).
+  await withDomainTransaction(
+    db,
+    'core',
+    [advisoryLock('core', 'core:stocks:screener_watchlist')],
+    async () => {
+      // ── Step 1: 停用上一輪的非 pinned screener 股票 ─────────────────────────
+      // source='screener' 且非 pinned → 全部先停用，再由 Step 2 重新啟用本輪候選
+      // pinned=1（使用者手動加的）永遠不被 screener 輪換影響
+      if (!candidates.length) {
+        await db.prepare("UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0").run()
+        return
+      }
 
-  // ── Step 1: 停用上一輪的非 pinned screener 股票 ─────────────────────────
-  // source='screener' 且非 pinned → 全部先停用，再由 Step 2 重新啟用本輪候選
-  // pinned=1（使用者手動加的）永遠不被 screener 輪換影響
-  if (!candidates.length) {
-    await db.prepare("UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0").run()
-    return
-  }
+      const keep = new Set(candidateSymbols)
+      const { results: currentRows } = await db.prepare(
+        "SELECT symbol FROM stocks WHERE source='screener' AND COALESCE(pinned,0)=0 AND in_current_watchlist=1",
+      ).all<{ symbol: string }>()
+      const staleSymbols = (currentRows ?? [])
+        .map(row => String(row.symbol || '').trim())
+        .filter(symbol => symbol && !keep.has(symbol))
+      for (const chunk of chunkArray(staleSymbols, D1_IN_CHUNK_SIZE)) {
+        const batch = chunk.map(symbol => db.prepare(
+          "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0 AND symbol=?",
+        ).bind(symbol))
+        await db.batch(batch)
+      }
 
-  const keep = new Set(candidateSymbols)
-  const { results: currentRows } = await db.prepare(
-    "SELECT symbol FROM stocks WHERE source='screener' AND COALESCE(pinned,0)=0 AND in_current_watchlist=1",
-  ).all<{ symbol: string }>()
-  const staleSymbols = (currentRows ?? [])
-    .map(row => String(row.symbol || '').trim())
-    .filter(symbol => symbol && !keep.has(symbol))
-  for (const chunk of chunkArray(staleSymbols, D1_IN_CHUNK_SIZE)) {
-    const batch = chunk.map(symbol => db.prepare(
-      "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0 AND symbol=?",
-    ).bind(symbol))
-    await db.batch(batch)
-  }
-
-  // ── Step 2: Upsert 候選股票 ────────────────────────────────────────────
-  // pinned 股票：只更新 in_current_watchlist=1、sector，不動 source
-  // 非 pinned 股票：source 設為 screener，下一輪可被正確輪換
-  const batch = candidates.map(c => {
-    // 根據資料來源判斷市場：TPEX API 來的是 OTC，其餘為 TWSE
-    const market = tpexSymbolSet.has(c.symbol) ? 'OTC' : 'TWSE'
-    return db.prepare(`
+      // ── Step 2: Upsert 候選股票 ────────────────────────────────────────────
+      // pinned 股票：只更新 in_current_watchlist=1、sector，不動 source
+      // 非 pinned 股票：source 設為 screener，下一輪可被正確輪換
+      const batch = candidates.map(c => {
+        // 根據資料來源判斷市場：TPEX API 來的是 OTC，其餘為 TWSE
+        const market = tpexSymbolSet.has(c.symbol) ? 'OTC' : 'TWSE'
+        return db.prepare(`
       INSERT INTO stocks (symbol, name, market, sector, in_current_watchlist, source)
       VALUES (?, ?, ?, ?, 1, 'screener')
       ON CONFLICT(symbol) DO UPDATE SET
@@ -3240,12 +3254,15 @@ export async function updateScreenerWatchlist(db: D1Database, candidates: Screen
         sector=COALESCE(excluded.sector, stocks.sector),
         updated_at=datetime('now')
     `).bind(c.symbol, c.name, market, hasOwnerIndustry(c.symbol) ? c.sector : null)
-  })
+      })
 
-  const BATCH_SIZE = 50
-  for (let i = 0; i < batch.length; i += BATCH_SIZE) {
-    await db.batch(batch.slice(i, i + BATCH_SIZE))
-  }
+      const BATCH_SIZE = 50
+      for (let i = 0; i < batch.length; i += BATCH_SIZE) {
+        await db.batch(batch.slice(i, i + BATCH_SIZE))
+      }
+    },
+    { onLockTimeout: 'retry' },
+  )
 }
 
 async function storeSectorHeat(
@@ -5461,6 +5478,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       (symbol) => Boolean(taxonomyProfiles.get(symbol)?.industry || industryMap.get(symbol)))
   } catch (e) {
     console.error('[Screener v2] Watchlist update failed:', e)
+    if (isPgRetryableLockError(e)) throw e // PG lock timeout after retries: never continue with yesterday's watchlist
   }
 
   // ── #15 Selection frequency tag (dannyquant_tw 啟發, 2026-04-21) ──────────
@@ -5566,23 +5584,37 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       )
     })
     recBatch.push(...emergingRecBatch)
-    await writeScreenerSeedBatches(databaseForDataDomain(env, 'core'), recBatch)
-
+    const coreDb = databaseForDataDomain(env, 'core')
     const seedSymbols = [
       ...finalCandidates.map(c => c.symbol),
       ...emergingResearchCandidates.map(c => c.symbol),
     ].map(s => String(s || '').trim()).filter(Boolean)
-    await pruneScreenerSeedRows(databaseForDataDomain(env, 'core'), endDate, seedSymbols)
+    await withDomainTransaction(
+      coreDb,
+      'core',
+      [advisoryLock('core', `core:daily_recommendations:date:${endDate}`)],
+      async () => {
+        await writeScreenerSeedBatches(coreDb, recBatch)
+        await pruneScreenerSeedRows(coreDb, endDate, seedSymbols)
+      },
+    )
 
     // 保證所有候選都 in_current_watchlist=1（防止 updateScreenerWatchlist batch 失敗的邊界情況）
     if (finalCandidates.length > 0) {
-      for (const chunk of chunkArray(finalCandidates.map(c => c.symbol), D1_IN_CHUNK_SIZE)) {
-        const ph = chunk.map(() => '?').join(',')
-        const watchlistResult = await databaseForDataDomain(env, 'core').prepare(
-          `UPDATE stocks SET in_current_watchlist=1 WHERE symbol IN (${ph})`
-        ).bind(...chunk).run()
-        assertScreenerSeedWriteResults([watchlistResult], 1)
-      }
+      await withDomainTransaction(
+        coreDb,
+        'core',
+        [advisoryLock('core', 'core:stocks:screener_watchlist')],
+        async () => {
+          for (const chunk of chunkArray(finalCandidates.map(c => c.symbol), D1_IN_CHUNK_SIZE)) {
+            const ph = chunk.map(() => '?').join(',')
+            const watchlistResult = await coreDb.prepare(
+              `UPDATE stocks SET in_current_watchlist=1 WHERE symbol IN (${ph})`
+            ).bind(...chunk).run()
+            assertScreenerSeedWriteResults([watchlistResult], 1)
+          }
+        },
+      )
     }
 
     debugLog.push(

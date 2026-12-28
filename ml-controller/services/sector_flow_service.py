@@ -18,7 +18,7 @@ import logging
 import math
 from bisect import bisect_right
 from datetime import datetime, timezone
-from typing import Literal, Optional, TypedDict
+from typing import Any, Literal, Optional, TypedDict
 
 from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
 from services._rrg_calculator import build_rotation_model, build_rrg_point, RrgHistoryPoint, RrgPoint
@@ -351,6 +351,16 @@ def _load_persisted_taxonomy_snapshot(
     return by_tag
 
 
+def _taxonomy_owner_tx() -> Any:
+    """One PG transaction holding the shared taxonomy lock; a no-op in D1 mode."""
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    return with_domain_transaction(
+        "market",
+        [advisory_lock("market", "market:finlab_taxonomy_owner:repair", hash_fn="hashtext")],
+    )
+
+
 def _write_unchanged_taxonomy_receipt(
     tag_type: TagType,
     as_of_date: str,
@@ -441,42 +451,44 @@ def _persist_taxonomy_snapshot(
 ) -> tuple[str, str]:
     snapshot_id, checksum = _taxonomy_snapshot_identity(tag_type, as_of_date, tag_members)
     expected_count = sum(len(set(symbols)) for symbols in tag_members.values())
-    existing = MARKET_D1_CLIENT.query(
-        """
+    # PG: check + "writing" marker commit together; rows follow in short transactions of <= 100 rows.
+    with _taxonomy_owner_tx():
+        existing = MARKET_D1_CLIENT.query(
+            """
         SELECT snapshot_id, membership_checksum, status
           FROM sector_taxonomy_snapshot_runs_v1
          WHERE snapshot_date=? AND tag_type=?
          LIMIT 1
         """,
-        [as_of_date, tag_type],
-    )
-    if existing:
-        existing_id = str(existing[0].get("snapshot_id") or "").strip()
-        existing_checksum = str(existing[0].get("membership_checksum") or "").strip()
-        if existing_id != snapshot_id or existing_checksum != checksum:
-            raise RuntimeError(f"sector_taxonomy_snapshot_immutable_conflict:{as_of_date}:{tag_type}")
-        if str(existing[0].get("status") or "") == "ready":
+            [as_of_date, tag_type],
+        )
+        if existing:
+            existing_id = str(existing[0].get("snapshot_id") or "").strip()
+            existing_checksum = str(existing[0].get("membership_checksum") or "").strip()
+            if existing_id != snapshot_id or existing_checksum != checksum:
+                raise RuntimeError(f"sector_taxonomy_snapshot_immutable_conflict:{as_of_date}:{tag_type}")
+            if str(existing[0].get("status") or "") == "ready":
+                return snapshot_id, checksum
+
+        canonical_rows: dict[tuple[str, str], dict] = {}
+        for row in rows:
+            tag = str(row.get("tag") or "").strip()
+            symbol = str(row.get("symbol") or "").strip()
+            if tag and symbol:
+                canonical_rows.setdefault((tag, symbol), row)
+        payload: list[tuple] = []
+        for (tag, symbol), row in sorted(canonical_rows.items()):
+            source = str(row.get("source") or "").strip()
+            if source != FINLAB_TAXONOMY_SOURCES[tag_type]:
+                raise RuntimeError(f"sector_taxonomy_snapshot_source_invalid:{tag_type}:{source or 'missing'}")
+            source_as_of = str(row.get("source_as_of_date") or as_of_date).strip() or as_of_date
+            payload.append((tag, symbol, source, source_as_of, row.get("lineage_json")))
+
+        if _write_unchanged_taxonomy_receipt(tag_type, as_of_date, snapshot_id, checksum, payload):
             return snapshot_id, checksum
 
-    canonical_rows: dict[tuple[str, str], dict] = {}
-    for row in rows:
-        tag = str(row.get("tag") or "").strip()
-        symbol = str(row.get("symbol") or "").strip()
-        if tag and symbol:
-            canonical_rows.setdefault((tag, symbol), row)
-    payload: list[tuple] = []
-    for (tag, symbol), row in sorted(canonical_rows.items()):
-        source = str(row.get("source") or "").strip()
-        if source != FINLAB_TAXONOMY_SOURCES[tag_type]:
-            raise RuntimeError(f"sector_taxonomy_snapshot_source_invalid:{tag_type}:{source or 'missing'}")
-        source_as_of = str(row.get("source_as_of_date") or as_of_date).strip() or as_of_date
-        payload.append((tag, symbol, source, source_as_of, row.get("lineage_json")))
-
-    if _write_unchanged_taxonomy_receipt(tag_type, as_of_date, snapshot_id, checksum, payload):
-        return snapshot_id, checksum
-
-    MARKET_D1_CLIENT.execute(
-        """
+        MARKET_D1_CLIENT.execute(
+            """
         INSERT INTO sector_taxonomy_snapshot_runs_v1 (
           snapshot_date, tag_type, snapshot_id, membership_checksum,
           expected_row_count, persisted_row_count, status
@@ -490,8 +502,8 @@ def _persist_taxonomy_snapshot(
           error_code=NULL,
           updated_at=CURRENT_TIMESTAMP
         """,
-        [as_of_date, tag_type, snapshot_id, checksum, expected_count],
-    )
+            [as_of_date, tag_type, snapshot_id, checksum, expected_count],
+        )
 
     statements: list[tuple[str, list]] = []
     for tag, symbol, source, source_as_of, lineage_json in payload:
@@ -508,8 +520,9 @@ def _persist_taxonomy_snapshot(
             ],
         ))
     try:
-        if statements:
-            MARKET_D1_CLIENT.batch_execute(statements, chunk_size=100)
+        for offset in range(0, len(statements), 100):
+            with _taxonomy_owner_tx():
+                MARKET_D1_CLIENT.batch_execute(statements[offset:offset + 100], chunk_size=100)
         counts = MARKET_D1_CLIENT.query(
             """
             SELECT COUNT(*) row_count,
@@ -532,24 +545,26 @@ def _persist_taxonomy_snapshot(
                 f"sector_taxonomy_snapshot_write_incomplete:{as_of_date}:{tag_type}:"
                 f"{persisted_count}/{expected_count}"
             )
-        MARKET_D1_CLIENT.execute(
-            """
+        with _taxonomy_owner_tx():
+            MARKET_D1_CLIENT.execute(
+                """
             UPDATE sector_taxonomy_snapshot_runs_v1
                SET persisted_row_count=?, status='ready', error_code=NULL,
                    completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
              WHERE snapshot_date=? AND tag_type=? AND snapshot_id=?
             """,
-            [persisted_count, as_of_date, tag_type, snapshot_id],
-        )
+                [persisted_count, as_of_date, tag_type, snapshot_id],
+            )
     except Exception as exc:
-        MARKET_D1_CLIENT.execute(
-            """
+        with _taxonomy_owner_tx():
+            MARKET_D1_CLIENT.execute(
+                """
             UPDATE sector_taxonomy_snapshot_runs_v1
                SET status='failed', error_code=?, updated_at=CURRENT_TIMESTAMP
              WHERE snapshot_date=? AND tag_type=? AND snapshot_id=?
             """,
-            [str(exc)[:500], as_of_date, tag_type, snapshot_id],
-        )
+                [str(exc)[:500], as_of_date, tag_type, snapshot_id],
+            )
         raise
     return snapshot_id, checksum
 
@@ -845,10 +860,11 @@ def write_sector_flow_stock_details(
                 ],
             ))
 
-    if len(statements) == 1:
-        MARKET_D1_CLIENT.execute(statements[0][0], statements[0][1])
-        return 0
-    result = MARKET_D1_CLIENT.batch_execute(statements, chunk_size=100)
+    with _taxonomy_owner_tx():
+        if len(statements) == 1:
+            MARKET_D1_CLIENT.execute(statements[0][0], statements[0][1])
+            return 0
+        result = MARKET_D1_CLIENT.batch_execute(statements, chunk_size=100)
     written = max(0, int(result.get("success_count") or result.get("total") or 0) - 1)
     logger.info(f"[sector_flow] Wrote {written} sector_flow_stocks rows for {as_of_date}")
     return written
@@ -1094,12 +1110,19 @@ def write_sector_flow(
             ],
         ))
 
-    if len(statements) == 1:
-        # An empty canonical membership is still a complete replacement: clear
-        # any rows left by the prior owner for this date/classification.
-        MARKET_D1_CLIENT.batch_execute(statements)
-        return 0
-    result = MARKET_D1_CLIENT.batch_execute(statements)
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    # Bounded slice replacement (~30-150 tags per classification, max <= 250 rows/tx, <= 5s lock_timeout).
+    with with_domain_transaction(
+        "market",
+        [advisory_lock("market", "market:finlab_taxonomy_owner:repair", hash_fn="hashtext")],
+    ):
+        if len(statements) == 1:
+            # An empty canonical membership is still a complete replacement: clear
+            # any rows left by the prior owner for this date/classification.
+            MARKET_D1_CLIENT.batch_execute(statements)
+            return 0
+        result = MARKET_D1_CLIENT.batch_execute(statements)
     written = max(0, int(result.get("success_count") or result.get("total") or 0) - 1)
     logger.info(f"[sector_flow] Wrote {written} {classification} rows for {as_of_date}")
     return written
@@ -1353,12 +1376,18 @@ SECTOR_FLOW_CLAIM_MINUTES = 15
 
 def _claim_sector_flow_closure(as_of_date: str) -> str | None:
     """Claim the date in one statement; None while another fresh run holds it."""
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
     claim_id = (
         f"sector-flow-claim:{as_of_date}:"
         f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"
     )
-    result = OPS_D1_CLIENT.execute(
-        """
+    with with_domain_transaction(
+        "ops",
+        [advisory_lock("ops", f"ops:sector_flow_closure:{as_of_date}")],
+    ):
+        result = OPS_D1_CLIENT.execute(
+            """
         INSERT INTO sector_flow_pit_rebuild_runs_v1 (
           run_id, signal_date, status, reconstruction_mode,
           taxonomy_snapshot_ids_json, membership_checksums_json
@@ -1370,8 +1399,8 @@ def _claim_sector_flow_closure(as_of_date: str) -> str | None:
               AND started_at > datetime('now', ?)
          )
         """,
-        [claim_id, as_of_date, as_of_date, f"-{SECTOR_FLOW_CLAIM_MINUTES} minutes"],
-    )
+            [claim_id, as_of_date, as_of_date, f"-{SECTOR_FLOW_CLAIM_MINUTES} minutes"],
+        )
     return claim_id if int((result.get("meta") or {}).get("changes") or 0) > 0 else None
 
 

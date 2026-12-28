@@ -23,7 +23,13 @@ def _utc(value: str) -> str:
 
 def publish_sector_generation(client: Any, *, generation_id: str, signal_date: str,
                               snapshot_ids: dict[str, str], expected_rows: int) -> dict[str, Any]:
-    rows = client.query("""
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        "market",
+        [advisory_lock("market", "market:finlab_taxonomy_owner:repair", hash_fn="hashtext")],
+    ):
+        rows = client.query("""
         SELECT date, sector, classification, rs_ratio, rs_momentum, rotation_score,
                rotation_regime, total_net, stock_count, up_count, turnover_share_delta,
                pit_lineage_version, taxonomy_snapshot_id, taxonomy_membership_checksum,
@@ -32,28 +38,28 @@ def publish_sector_generation(client: Any, *, generation_id: str, signal_date: s
            AND classification IN ('industry','industry_theme','subindustry')
          ORDER BY classification, sector
     """, [signal_date])
-    if len(rows) != expected_rows or {r["classification"] for r in rows} != set(LAYERS):
-        raise RuntimeError("sector_generation_projection_readback_incomplete")
-    for row in rows:
-        if row.get("taxonomy_snapshot_id") != snapshot_ids.get(row["classification"]):
-            raise RuntimeError("sector_generation_taxonomy_identity_mismatch")
-        if row.get("pit_lineage_version") != "sector-flow-pit-v1":
-            raise RuntimeError("sector_generation_lineage_mismatch")
-    # Publication time is now, never the historical date being reconstructed.
-    available_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-    load_frozen_memberships(client.query, snapshot_ids=snapshot_ids, rows=rows,
-                            available_at=available_at, symbols=[])
-    payload = _encode({"schema_version": "sector-flow-pit-generation-v1",
-                       "date": signal_date, "rows": rows, "snapshot_ids": snapshot_ids})
-    checksum = hashlib.sha256(payload.encode()).hexdigest()
-    client.execute("""
+        if len(rows) != expected_rows or {r["classification"] for r in rows} != set(LAYERS):
+            raise RuntimeError("sector_generation_projection_readback_incomplete")
+        for row in rows:
+            if row.get("taxonomy_snapshot_id") != snapshot_ids.get(row["classification"]):
+                raise RuntimeError("sector_generation_taxonomy_identity_mismatch")
+            if row.get("pit_lineage_version") != "sector-flow-pit-v1":
+                raise RuntimeError("sector_generation_lineage_mismatch")
+        # Publication time is now, never the historical date being reconstructed.
+        available_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        load_frozen_memberships(client.query, snapshot_ids=snapshot_ids, rows=rows,
+                                available_at=available_at, symbols=[])
+        payload = _encode({"schema_version": "sector-flow-pit-generation-v1",
+                           "date": signal_date, "rows": rows, "snapshot_ids": snapshot_ids})
+        checksum = hashlib.sha256(payload.encode()).hexdigest()
+        client.execute("""
         INSERT OR IGNORE INTO sector_flow_pit_generations_v1
           (generation_id, signal_date, available_at, payload_json, payload_checksum, row_count)
         VALUES (?, ?, ?, ?, ?, ?)
     """, [generation_id, signal_date, available_at, payload, checksum, len(rows)])
-    stored = client.query("SELECT * FROM sector_flow_pit_generations_v1 WHERE generation_id=?", [generation_id])
-    if len(stored) != 1 or stored[0]["payload_checksum"] != checksum or stored[0]["payload_json"] != payload:
-        raise RuntimeError("sector_generation_immutable_readback_failed")
+        stored = client.query("SELECT * FROM sector_flow_pit_generations_v1 WHERE generation_id=?", [generation_id])
+        if len(stored) != 1 or stored[0]["payload_checksum"] != checksum or stored[0]["payload_json"] != payload:
+            raise RuntimeError("sector_generation_immutable_readback_failed")
     return {"generation_id": generation_id, "available_at": stored[0]["available_at"],
             "row_count": len(rows), "checksum": checksum}
 

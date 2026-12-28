@@ -1935,8 +1935,10 @@ export async function persistStrategyDecisionRows(
       } as StrategyDecisionLogRow & { context_id: string; evidence_artifact_id: string }
     })
   }
+  const floorLock = advisoryLock('learning', 'learning:decision_log_released_floor')
   for (let i = 0; i < contextStatements.length; i += STRATEGY_LEARNING_D1_BATCH_SIZE) {
-    await db.batch(contextStatements.slice(i, i + STRATEGY_LEARNING_D1_BATCH_SIZE))
+    const chunk = contextStatements.slice(i, i + STRATEGY_LEARNING_D1_BATCH_SIZE)
+    await withDomainTransaction(db, 'learning', [floorLock], () => db.batch(chunk))
   }
   const statements = persistedRows.map((row) => db.prepare(`
     INSERT INTO strategy_decision_log (
@@ -1985,7 +1987,7 @@ export async function persistStrategyDecisionRows(
   let persisted = 0
   for (let i = 0; i < statements.length; i += STRATEGY_LEARNING_D1_BATCH_SIZE) {
     const chunk = statements.slice(i, i + STRATEGY_LEARNING_D1_BATCH_SIZE)
-    await db.batch(chunk)
+    await withDomainTransaction(db, 'learning', [floorLock], () => db.batch(chunk))
     persisted += chunk.length
   }
   return persisted
@@ -3184,44 +3186,48 @@ export async function repairHistoricalStrategyDecisionGrid(
   }
   // An identical retry must not rewrite the full grid and every index. Compare
   // all persisted payload/lineage fields; created_at changes only with the row.
+  // Bounded per-segment PG tx (STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT symbols/tx, <= 5s lock_timeout).
+  const gridRepairLock = advisoryLock('learning', `learning:strategy_decision_grid_repair:${options.date}`)
   let persistedRows = 0
   for (let offset = 0; offset < symbols.length; offset += STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT) {
     const segment = symbols.slice(offset, offset + STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT)
-    const projection = repairScope === 'mismatched_symbols'
-      ? await markRowImageStatement(
-        db.prepare(
-          strategyDecisionGridRepairUpsertSql({ kind: 'in', count: segment.length }),
-        ).bind(options.date, options.canonicalProducerRunId, ...segment),
-        {
-          op: 'insert',
-          table: 'strategy_decision_log',
-          pk: ['decision_id'],
-          conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
-          columns: [
-            'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
-            'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
-            'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
-            'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
-          ],
-        },
-      ).run()
-      : await markRowImageStatement(
-        db.prepare(
-          strategyDecisionGridRepairUpsertSql({ kind: 'between' }),
-        ).bind(options.date, options.canonicalProducerRunId, segment[0], segment[segment.length - 1]),
-        {
-          op: 'insert',
-          table: 'strategy_decision_log',
-          pk: ['decision_id'],
-          conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
-          columns: [
-            'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
-            'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
-            'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
-            'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
-          ],
-        },
-      ).run()
+    const projection = await withDomainTransaction(db, 'learning', [gridRepairLock], () => (
+      repairScope === 'mismatched_symbols'
+        ? markRowImageStatement(
+          db.prepare(
+            strategyDecisionGridRepairUpsertSql({ kind: 'in', count: segment.length }),
+          ).bind(options.date, options.canonicalProducerRunId, ...segment),
+          {
+            op: 'insert',
+            table: 'strategy_decision_log',
+            pk: ['decision_id'],
+            conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
+            columns: [
+              'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
+              'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
+              'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
+              'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
+            ],
+          },
+        ).run()
+        : markRowImageStatement(
+          db.prepare(
+            strategyDecisionGridRepairUpsertSql({ kind: 'between' }),
+          ).bind(options.date, options.canonicalProducerRunId, segment[0], segment[segment.length - 1]),
+          {
+            op: 'insert',
+            table: 'strategy_decision_log',
+            pk: ['decision_id'],
+            conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
+            columns: [
+              'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
+              'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
+              'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
+              'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
+            ],
+          },
+        ).run()
+    ))
     persistedRows += Number(projection?.meta?.changes ?? 0)
   }
   const decisionRowsAfter = await countCanonicalHardGateDecisionRows(db, options)
@@ -3867,7 +3873,12 @@ export async function persistStrategyPolicyState(
     stateHash,
     state.updated_at,
   )
-  await db.batch([currentStatement, historyStatement])
+  await withDomainTransaction(
+    db,
+    'learning',
+    [advisoryLock('learning', 'learning:nav_adoption')],
+    () => db.batch([currentStatement, historyStatement]),
+  )
   return 2
 }
 
